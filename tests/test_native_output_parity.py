@@ -15,6 +15,9 @@ from .native_output_parity import (
     require_retired_checkpoint,
     require_v1_launch,
     require_v1_launch_lifetimes,
+    require_v1_scope_breakpoint,
+    require_v1_scope_result,
+    require_v1_scope_modules,
 )
 from .native_smoke_app_diagnostics import CONDITION, require_acquired
 
@@ -288,6 +291,82 @@ def test_v1_durable_diagnostic_preserves_first_outcome_without_retry(outcome):
         else:
             assert proof["cleanupStatus"]["reply"] == cleanup
         assert proof["lateWaits"][-1]["reply"]["data"] == (terminal if outcome == "late-stop" else expired)
+
+
+@pytest.mark.parametrize("defect", [None, "unverified", "relocated", "wrong-source", "changed-intent"])
+def test_v1_scope_arming_requires_a_verified_breakpoint_at_the_original_source(tmp_path, defect):
+    source = tmp_path / "Program.cs"
+    point = {"line": 30, "dap_line": None, "verified": True, "condition": None, "hit_count": 0}
+    points = {str(source): [point]}
+    if defect == "unverified":
+        point["verified"] = False
+    elif defect == "relocated":
+        point["dap_line"] = 31
+    elif defect == "wrong-source":
+        points = {str(source.parent / "Other.cs"): [point]}
+    elif defect == "changed-intent":
+        point["condition"] = "false"
+    if defect is None:
+        require_v1_scope_breakpoint(points, source, 30)
+    else:
+        with pytest.raises(ValueError, match="exact verified breakpoint"):
+            require_v1_scope_breakpoint(points, source, 30)
+
+
+@pytest.mark.parametrize("defect", [None, "skipped-clear", "adapter-as-actual", "unexpected-stop", "other-run", "wrong-mismatch"])
+def test_v1_scope_requires_the_exact_clear_and_owned_pid_outcomes(defect):
+    negative = defect in {"adapter-as-actual", "other-run", "wrong-mismatch"}
+    target, adapter = 41, 42
+    expected_pid, status = (adapter, "FAIL") if negative else (target, "PASS")
+    mismatch = {"kind": "process_id_mismatch", "expected": adapter, "actual": target}
+    fresh = {"phase": "freshness", "name": "verify_debug_freshness", "status": status, "result": {
+        "status": status, "process": {"process_id": target, "expected_process_id": expected_pid},
+        "warnings": [], "mismatches": [mismatch] if negative else [],
+    }}
+    clear = {"phase": "preflight", "name": "debug_hygiene_preflight", "status": "PASS", "result": {
+        "status": "PASS", "cleared": {"breakpoints": 1}, "remaining_breakpoints": [], "cleanup_errors": [],
+    }}
+    steps = [fresh] if negative else [clear, fresh]
+    result = {"status": status, "reason": "debug freshness mismatch" if negative else "runtime smoke scenario passed",
+              "action_count": len(steps), "completed_steps": steps, "failed_assertions": [],
+              "cleanup": {"status": "PASS", "attempted": [], "failures": [], "debug_stop": None}}
+    run_id = "original" if negative else None
+    if negative:
+        result.update(run_id=run_id, final=True, lifecycle_status="FAIL", stopped=False)
+        require_v1_scope_result(result, target, expected_pid, run_id=run_id)
+    if defect == "skipped-clear":
+        clear["result"]["cleared"]["breakpoints"] = 0
+    elif defect == "adapter-as-actual":
+        fresh["result"]["process"]["process_id"] = adapter
+    elif defect == "unexpected-stop":
+        result["cleanup"]["debug_stop"] = {"status": "PASS"}
+    elif defect == "other-run":
+        result["run_id"] = "foreign"
+    elif defect == "wrong-mismatch":
+        mismatch["actual"] = adapter
+    if defect is None:
+        require_v1_scope_result(result, target, expected_pid, run_id=run_id)
+    else:
+        with pytest.raises(ValueError, match="v1 scope"):
+            require_v1_scope_result(result, target, expected_pid, run_id=run_id)
+
+
+def test_v1_scope_rejects_modules_absent_from_the_original_session_inventory(tmp_path):
+    actual = {"name": "NativeOutputApp.dll", "path": str(tmp_path / "NativeOutputApp.dll")}
+    inventory = {"count": 1, "modules": [actual]}
+    modules = {"count": 1, "records": [dict(actual)], "paths": [actual["path"]],
+               "names": [actual["name"].casefold()], "expected": []}
+    require_v1_scope_modules(modules, inventory)
+    modules["records"][0]["name"] = "invented.dll"
+    with pytest.raises(ValueError, match="original session module inventory"):
+        require_v1_scope_modules(modules, inventory)
+
+
+@pytest.mark.parametrize("platform", ["windows-x64", "linux-x64"])
+def test_v1_scope_runs_one_fixture_per_installed_peer(platform):
+    assert capture_cells(platform, "smoke-v1-scope", diagnostic=False) == [
+        ("candidate", None), ("reference", None),
+    ]
 
 
 def test_v1_diagnostic_selects_only_native_linux_durable():

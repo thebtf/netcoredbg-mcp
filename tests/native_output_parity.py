@@ -28,8 +28,9 @@ FIXTURE = "NativeOutputApp"
 BASELINE_LAUNCH = "smoke-baseline-launch"
 V1_OUTPUT = "smoke-v1-output"
 V1_LAUNCH = "smoke-v1-launch"
+V1_SCOPE = "smoke-v1-scope"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
-PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", *PAIRED_MODES)
+PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -1047,6 +1048,154 @@ async def exercise_v1_launch(call, family, peer, workspace, program, evidence, a
         save(evidence / "v1-launch-observations.json", proof)
 
 
+def require_v1_scope_breakpoint(points, source, line):
+    require(len(points) == 1, "Expected one exact verified breakpoint in the original session")
+    file, rows = next(iter(points.items()))
+    require(Path(file).resolve() == source.resolve() and len(rows) == 1,
+            f"Expected one exact verified breakpoint on {source}:{line}, got {points}")
+    point = rows[0]
+    require(point["line"] == line and point["dap_line"] in (None, line) and point["verified"] is True
+            and point["condition"] is None and point["hit_count"] == 0,
+            f"Expected an exact verified breakpoint on {source}:{line}, got {point}")
+
+
+def require_v1_scope_result(result, actual_pid, expected_pid, *, run_id=None):
+    negative = run_id is not None
+    status = "FAIL" if negative else "PASS"
+    reason = "debug freshness mismatch" if negative else "runtime smoke scenario passed"
+    phases = [("freshness", "verify_debug_freshness", status)]
+    if not negative:
+        phases.insert(0, ("preflight", "debug_hygiene_preflight", "PASS"))
+    steps = result["completed_steps"]
+    require(result["status"] == status and result["reason"] == reason and result["failed_assertions"] == []
+            and result["action_count"] == len(phases)
+            and [(step["phase"], step["name"], step["status"]) for step in steps] == phases,
+            f"Unexpected v1 scope operation result: {result}")
+    if negative:
+        require(actual_pid != expected_pid and result["run_id"] == run_id and result["final"] is True
+                and result["lifecycle_status"] == "FAIL" and not result.get("stopped"),
+                "The v1 scope mismatch was not the original, uncancelled durable result")
+    else:
+        preflight = steps[0]["result"]
+        require(preflight["status"] == "PASS" and preflight["cleared"]["breakpoints"] == 1
+                and preflight["remaining_breakpoints"] == preflight["cleanup_errors"] == [],
+                f"The v1 scope preflight did not acknowledge removal of the original breakpoint: {preflight}")
+    freshness = steps[-1]["result"]
+    process = freshness["process"]
+    mismatches = [{"kind": "process_id_mismatch", "expected": expected_pid, "actual": actual_pid}] if negative else []
+    require(freshness["status"] == status and process["process_id"] == actual_pid
+            and process["expected_process_id"] == expected_pid and freshness["warnings"] == []
+            and freshness["mismatches"] == mismatches,
+            f"The v1 scope freshness result did not distinguish the original target and expected PID: {freshness}")
+    cleanup = result["cleanup"]
+    require(cleanup["status"] == "PASS" and cleanup["attempted"] == cleanup["failures"] == []
+            and cleanup["debug_stop"] is None,
+            f"The v1 scope plan reported an unexpected cleanup action: {cleanup}")
+    return freshness
+
+
+def require_v1_scope_modules(modules, inventory):
+    def identities(records):
+        return Counter((row["name"], Path(row["path"]).resolve() if row["path"] else None) for row in records)
+
+    records = modules["records"]
+    require(modules["expected"] == [] and modules["count"] == len(records) == inventory["count"]
+            and identities(records) == identities(inventory["modules"])
+            and modules["paths"] == [row["path"] for row in records if row["path"]]
+            and modules["names"] == sorted({(row["name"] or "").casefold() for row in records}),
+            "Freshness evidence disagreed with the original session module inventory")
+
+
+async def exercise_v1_scope(call, wire, family, workspace, program, evidence, adapter, target, ticks, nonce,
+                            launched_at, before_out, wait_outputs):
+    source = program.parents[3] / "Program.cs"
+    marker = "NCD042 after barrier"
+    lines = [line for line, text in enumerate(source.read_text(encoding="utf-8").splitlines(), 1)
+             if text.strip() == f'Console.WriteLine("{marker}");']
+    after_path, exit_path = (workspace / f"{nonce}.{phase}" for phase in ("after", "exit"))
+    proof = {"nonce": nonce, "fixtureTicks": ticks, "launchRequestedAt": launched_at,
+             "source": str(source), "sourceLines": lines, "beforeStdout": before_out, "peerPid": wire.process.pid}
+
+    def observe_owned(stage, *, live, after):
+        children = peer_descendants(family, wire.process)
+        rows = {role: process_observation(family, pid) for role, (pid, _) in owned.items()}
+        proof[stage] = {"processes": rows, "peerDescendants": children, "observedAt": monotonic(),
+                        "afterReleased": after_path.exists(), "exitReleased": exit_path.exists()}
+        require(proof[stage]["afterReleased"] is after and not proof[stage]["exitReleased"],
+                f"Wrong fixture barrier at {stage}")
+        for role, (pid, birth) in owned.items():
+            original_live = rows[role]["live"] and rows[role]["birth"] == birth
+            require(original_live is live and (not live or pid in children),
+                    f"Unexpected original {role} lifetime at {stage}: {rows[role]}")
+
+    try:
+        require(len(lines) == 1 and marker not in before_out, "The future breakpoint line was not uniquely identified")
+        line = lines[0]
+        require(family.sample(program) and family.current_targets() == [target],
+                "Could not observe the original fixture family")
+        adapters = family.current_adapters(str(adapter))
+        require(len(adapters) == 1 and adapters[0][0] != target[0],
+                f"Expected one distinct stock adapter for the original fixture, got {adapters}")
+        adapter_id = adapters[0]
+        owned = proof["owned"] = {"target": target, "adapter": adapter_id}
+        observe_owned("beforeArm", live=True, after=False)
+        armed = data(await call("add_breakpoint", "v1-scope-arm", file=str(source), line=line), state="running")
+        require(Path(armed["file"]).resolve() == source.resolve() and armed["line"] == line,
+                f"Breakpoint write did not acknowledge the original source line: {armed}")
+        points = data(await call("list_breakpoints", "v1-scope-armed"), state="running")
+        require_v1_scope_breakpoint(points, source, line)
+
+        plan = {"schema": "netcoredbg.runtime_smoke.v1", "cleanup": {"reset_runtime_smoke": False},
+                "freshness": {"expected_process_id": target[0]}}
+        positive = {**plan, "preflight": {"file": str(source), "clear_breakpoints": True, "clear_trace_log": False}}
+        negative = {**plan, "freshness": {"expected_process_id": adapter_id[0]}}
+        save(evidence / "v1-scope-positive-plan.json", positive)
+        save(evidence / "v1-scope-negative-plan.json", negative)
+        validation = data(await call("runtime_smoke_validate_plan", "v1-scope-validate", plan=positive))
+        require(validation["can_run"] is True and validation["status"] == "PASS"
+                and validation["validation_errors"] == [] and not validation.get("run_id"),
+                f"Validation did not admit the v1 scope plan without running it: {validation}")
+        after_validation = data(await call("list_breakpoints", "v1-scope-after-validation"), state="running")
+        require(after_validation == points, "Validation changed the original verified breakpoint")
+        observe_owned("afterValidation", live=True, after=False)
+
+        result = data(await call("run_runtime_smoke", "v1-scope-positive", plan=positive))
+        require_v1_scope_result(result, target[0], target[0])
+        require(data(await call("list_breakpoints", "v1-scope-after-preflight"), state="running") == {},
+                "The original breakpoint was still listed after v1 preflight")
+        observe_owned("beforeAfterRelease", live=True, after=False)
+        after_path.touch(exist_ok=False)
+        proof["afterReleasedAt"] = monotonic()
+        stdout, stderr = await wait_outputs(marker, "NCD042 final stderr")
+        proof["afterOutput"] = {"stdout": stdout, "stderr": stderr}
+        data(await call("get_debug_state", "v1-scope-running-past-breakpoint"), state="running")
+        observe_owned("pastBreakpoint", live=True, after=True)
+
+        admission = data(await call("runtime_smoke_run_plan", "v1-scope-admit-negative", plan=negative))
+        run_id = proof["runId"] = admission.get("run_id")
+        require(isinstance(run_id, str) and bool(run_id) and admission["validation"]["can_run"] is True,
+                f"The negative v1 scope plan was not admitted: {admission}")
+        await call("runtime_smoke_wait_for_result", "v1-scope-wait-negative", run_id=run_id, timeout_ms=10000)
+        result = data(await call("runtime_smoke_get_result", "v1-scope-final-negative", run_id=run_id))
+        freshness = require_v1_scope_result(result, target[0], adapter_id[0], run_id=run_id)
+        inventory = data(await call("get_modules", "v1-scope-module-inventory"), state="running")
+        require_v1_scope_modules(freshness["modules"], inventory)
+        data(await call("get_debug_state", "v1-scope-running-before-owner-stop"), state="running")
+        observe_owned("beforeOwnerStop", live=True, after=True)
+        proof["ownerStop"] = await stop_output_fixture(call, family, target, ticks, nonce)
+        async with asyncio.timeout(5):
+            while True:
+                remaining = process_observation(family, adapter_id[0])
+                if not remaining["live"] or remaining["birth"] != adapter_id[1]:
+                    break
+                await asyncio.sleep(.035)
+        observe_owned("afterOwnerStop", live=False, after=True)
+        data(await call("get_debug_state", "v1-scope-idle-before-eof"), state="idle")
+        return proof
+    finally:
+        save(evidence / "v1-scope-observations.json", proof)
+
+
 async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment,
                    mode=None, diagnostic=False):
     ids = count(1)
@@ -1123,6 +1272,10 @@ async def exercise(wire, family, workspace: Path, program: Path, side, evidence,
         return await exercise_owned_cleanup(
             call, family, wire.process, workspace, program, evidence, adapter, environment, target, ticks, nonce, launched_at,
         )
+
+    if journey == V1_SCOPE:
+        return await exercise_v1_scope(call, wire, family, workspace, program, evidence, adapter, target, ticks, nonce,
+                                       launched_at, before_out, wait_outputs)
 
     if journey != V1_OUTPUT:
         require_bound_status(await call("output_checkpoint", "mark-middle", name="middle"), "PASS")
