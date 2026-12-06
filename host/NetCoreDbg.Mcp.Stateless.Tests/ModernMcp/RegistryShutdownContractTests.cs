@@ -1767,6 +1767,64 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_OutputProbePhasesPreserveBeforeObservationAndAssertAfter()
+    {
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject
+            {
+                ["category"] = "stdout", ["output"] = "source=oracle reason=ready marker=original\n",
+            }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-output-phases";
+        var mark = Content(await harness.CallLegacyWithMetaAsync("output_checkpoint", new JsonObject { ["name"] = "before" }, "phase-mark", owner));
+        Assert.Equal("PASS", (string?)mark["data"]?["status"]);
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "phase-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"]);
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+            _ = await harness.CallLegacyWithMetaAsync("get_threads", new JsonObject(), "phase-barrier", owner);
+            var args = new JsonObject { ["plan"] = JsonNode.Parse("""
+                {"schema":"netcoredbg.runtime_smoke.v2", "cases":[{"id":"output", "transitions":[{
+                    "settle":{"idle_ms":0}, "probes":[
+                        {"kind":"output.since", "name":"implicit", "checkpoint":"before",
+                         "required":["marker=original"], "regex":false},
+                        {"kind":"output.field", "name":"explicit", "phases":["before","after"],
+                         "checkpoint":"before", "source":"oracle", "reason":"ready", "field":"marker", "expected":"different"}
+                    ]}]}]}
+                """) };
+            var validation = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", args, "phase-validate", owner));
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            var response = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", args, "phase-run", owner));
+            Assert.Equal("FAIL", (string?)response["data"]?["status"]);
+            var probes = response["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"];
+            foreach (var phase in new[] { "before", "after" })
+            {
+                var rows = Assert.IsType<JsonArray>(probes?[phase]);
+                Assert.Equal(2, rows.Count);
+                Assert.Equal("output.since.implicit", (string?)rows[0]?["path"]);
+                Assert.Equal("PASS", (string?)rows[0]?["status"]);
+                Assert.Equal(1, (int?)rows[0]?["value"]?["matched_line_count"]);
+                Assert.Equal("output.field.explicit", (string?)rows[1]?["path"]);
+                Assert.Equal(phase == "before" ? "PASS" : "FAIL", (string?)rows[1]?["status"]);
+                Assert.Equal("original", (string?)rows[1]?["value"]);
+                Assert.Equal("different", (string?)rows[1]?["expected"]);
+            }
+        }
+        finally
+        {
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "phase-stop", owner).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults()
     {
         var script = new JsonObject
