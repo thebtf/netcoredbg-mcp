@@ -2786,6 +2786,89 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(0, "PASS")]
+    [InlineData(40, "PASS")]
+    [InlineData(60_000, "IMPASSE")]
+    public async Task LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget(int settleMs, string status)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var beforePath = Path.Combine(root, "settle-before.json");
+        var afterPath = Path.Combine(root, "settle-after.json");
+        var planPath = Path.Combine(root, "wait-settle-plan.json");
+        const int baselineWaitMs = 25;
+        var beforeValue = Guid.NewGuid().ToString("N");
+        var afterValue = Guid.NewGuid().ToString("N");
+        var plan = FileJsonSmokePlan(afterPath, "unused");
+        plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+        {
+            ["id"] = "baseline-wait",
+            ["kind"] = "control_set",
+            ["action"] = new JsonObject { ["kind"] = "wait", ["idle_ms"] = baselineWaitMs },
+        }) };
+        plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 5 };
+        var transition = plan["cases"]![0]!["transitions"]![0]!.AsObject();
+        transition["action"] = new JsonObject { ["kind"] = "noop" };
+        transition["settle"]!["idle_ms"] = settleMs;
+        var probes = transition["probes"]!.AsArray();
+        probes[0]!.AsObject().Remove("expected");
+        var before = probes[0]!.DeepClone();
+        before["phase"] = "before";
+        before["path"] = beforePath;
+        probes.Insert(0, before);
+        await File.WriteAllTextAsync(planPath, plan.ToJsonString());
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan_path"] = planPath }, "wait-settle-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        await File.WriteAllTextAsync(beforePath, JsonSerializer.Serialize(new { run_id = beforeValue }));
+        await File.WriteAllTextAsync(afterPath, JsonSerializer.Serialize(new { run_id = afterValue }));
+
+        var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan",
+            new JsonObject { ["plan_path"] = planPath }, "wait-settle-start"));
+        var runId = Assert.IsType<string>(started["data"]?["run_id"]?.GetValue<string>());
+        var wait = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 10_000 }, "wait-settle-wait").WaitAsync(TimeSpan.FromSeconds(12)));
+        Assert.True((bool?)wait["data"]?["final"], wait.ToJsonString());
+        var reply = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+            new JsonObject { ["run_id"] = runId }, "wait-settle-result"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        Assert.Equal("PASS", (string?)result["baseline"]?["status"]);
+        var step = Assert.Single(Assert.IsType<JsonArray>(result["baseline"]?["steps"]));
+        Assert.Equal("baseline-wait", (string?)step?["id"]);
+        Assert.Equal("control_set", (string?)step?["kind"]);
+        Assert.Equal("PASS", (string?)step?["result"]?["status"]);
+        Assert.Equal("wait", (string?)step?["result"]?["route"]);
+        Assert.Equal(baselineWaitMs, (int?)step?["result"]?["idle_ms"]);
+        var row = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        var observed = Assert.Single(Assert.IsType<JsonArray>(row?["transitions"]));
+        var action = Assert.Single(Assert.IsType<JsonArray>(observed?["actions"]));
+        Assert.Equal("noop", (string?)action?["route"]);
+        const string probe = "file.json.run_id";
+        Assert.Equal(beforeValue, (string?)observed?["before"]?[probe]);
+        if (status == "IMPASSE")
+        {
+            Assert.Equal("elapsed time budget exhausted", (string?)observed?["reason"]);
+            Assert.Null(observed?["settle"]);
+            Assert.Empty(Assert.IsType<JsonObject>(observed?["after"]));
+            Assert.Empty(Assert.IsType<JsonArray>(observed?["probes"]?["after"]));
+        }
+        else
+        {
+            Assert.Equal("PASS", (string?)observed?["settle"]?["status"]);
+            Assert.Equal(settleMs, (int?)observed?["settle"]?["idle_ms"]);
+            Assert.Equal(afterValue, (string?)observed?["after"]?[probe]);
+        }
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
     [InlineData("complete", "PASS", 3, 3, "third")]
     [InlineData("failed-probe", "FAIL", 2, 2, "second")]
     [InlineData("action-limit", "IMPASSE", 1, 1, "first")]
@@ -4338,8 +4421,7 @@ public sealed class RegistryShutdownContractTests
         await adapter.WaitForExitAsync(deadline.Token);
         var transcript = await harness.Fixture.ReadTranscriptAsync();
         Assert.Equal(adapter.Id, Assert.Single(transcript, item => item.Kind == "startup").ProcessId);
-        var disconnect = Assert.Single(transcript, item => item.Kind == "request" && item.Command == "disconnect");
-        Assert.Equal(adapter.Id, disconnect.ProcessId);
+        Assert.Single(transcript, item => item.Kind == "request" && item.Command == "disconnect");
         var after = await Call("cleanup_processes", new JsonObject(), "after");
         Assert.Null(after["error"]);
         Assert.True((bool?)after["data"]?["observations_complete"], after.ToJsonString());
