@@ -1589,7 +1589,14 @@ public sealed class RegistryShutdownContractTests
         var waited = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
             new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "plan-file-result").WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal("PASS", waited["data"]?["status"]?.GetValue<string>());
-        Assert.Equal("ready", waited["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?.GetValue<string>());
+        Assert.True(waited["data"]?["final"]?.GetValue<bool>());
+        var result = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+            new JsonObject { ["run_id"] = runId }, "plan-file-evidence"));
+        Assert.Equal(runId, result["data"]?["run_id"]?.GetValue<string>());
+        Assert.Equal("PASS", result["data"]?["status"]?.GetValue<string>());
+        var probe = result["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("PASS", probe?["status"]?.GetValue<string>());
+        Assert.Equal("ready", probe?["value"]?.GetValue<string>());
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
