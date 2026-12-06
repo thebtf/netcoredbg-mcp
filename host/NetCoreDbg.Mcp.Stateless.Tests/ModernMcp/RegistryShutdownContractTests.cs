@@ -2959,6 +2959,74 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData("{\"max\":0}", false, false, "FAIL", "max")]
+    [InlineData("{\"min\":1000000.5}", false, false, "FAIL", "min")]
+    [InlineData("{\"max\":\"0\",\"min\":null}", false, true, "PASS", null)]
+    [InlineData("{\"max\":0}", true, false, "IMPASSE", "max")]
+    public async Task LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase(string bounds, bool actionLimit,
+        bool durable, string expectedStatus, string? breachedSide)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var plan = JsonNode.Parse("""
+            {
+              "schema": "netcoredbg.runtime_smoke.v2",
+              "cases": [{"id":"threshold-case", "transitions":[
+                {"id":"wait", "action":{"kind":"wait", "idle_ms":60}, "settle":{"idle_ms":0}, "probes":[]},
+                {"id":"settle", "action":{"kind":"noop"}, "settle":{"idle_ms":80}, "probes":[]}
+              ]}]
+            }
+            """)!.AsObject();
+        var limits = new JsonObject { ["action_latency_ms"] = JsonNode.Parse(bounds) };
+        plan["metrics_thresholds"] = limits;
+        if (actionLimit) plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
+        var arguments = new JsonObject { ["plan"] = plan };
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", arguments, "clock-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        JsonNode? result;
+        if (durable)
+        {
+            var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan", arguments, "clock-start"));
+            var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            var waited = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 10_000 }, "clock-wait"));
+            Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+            result = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = runId }, "clock-result"))["data"];
+            Assert.Equal(runId, (string?)result?["run_id"]);
+        }
+        else result = Content(await harness.CallLegacyAsync("run_runtime_smoke", arguments, "clock-run"))["data"];
+
+        Assert.Equal(expectedStatus, (string?)result?["status"]);
+        if (expectedStatus == "FAIL") Assert.Equal("metric threshold exceeded", (string?)result?["reason"]);
+        if (actionLimit) Assert.Equal("action budget exhausted", (string?)result?["reason"]);
+        Assert.True(JsonNode.DeepEquals(limits, result?["metrics_thresholds"]));
+        var row = Assert.Single(Assert.IsType<JsonArray>(result?["cases"]));
+        Assert.Equal(expectedStatus, (string?)row?["status"]);
+        var transitions = Assert.IsType<JsonArray>(row?["transitions"]);
+        Assert.Equal(actionLimit ? 1 : 2, transitions.Count);
+        var times = transitions.Select(transition => (long)transition!["metrics"]!["action_latency_ms"]!).ToArray();
+        Assert.True(times[0] >= 40);
+        if (!actionLimit) Assert.True(times[1] >= 60);
+        Assert.All(transitions, transition => Assert.Equal("PASS", (string?)transition?["status"]));
+        long latency = times.Sum();
+        Assert.Equal(latency, (long?)row?["metrics"]?["action_latency_ms"]);
+        var assertions = Assert.IsType<JsonArray>(row?["failed_assertions"]);
+        if (breachedSide is null) Assert.Empty(assertions);
+        else
+        {
+            var violation = Assert.Single(assertions);
+            Assert.Equal("metric_threshold", (string?)violation?["kind"]);
+            Assert.Equal("action_latency_ms", (string?)violation?["metric"]);
+            Assert.Equal(latency, (long?)violation?["value"]);
+            Assert.True(JsonNode.DeepEquals(limits["action_latency_ms"]?[breachedSide], violation?["threshold"]?[breachedSide]));
+        }
+        Assert.Equal("PASS", (string?)result?["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
     [InlineData("complete", "PASS", 3, 3, "third")]
     [InlineData("failed-probe", "FAIL", 2, 2, "second")]
     [InlineData("action-limit", "IMPASSE", 1, 1, "first")]

@@ -153,6 +153,7 @@ on:
             smoke-relative-probe,
             smoke-evaluation,
             smoke-evaluation-stock,
+            smoke-action-threshold,
             smoke-transitions,
             smoke-file-oracle,
             smoke-output-oracle,
@@ -1029,7 +1030,7 @@ jobs:
 
   smoke-plan-files:
     name: ${{ inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostics' || inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-evaluation' || inputs.scope == 'smoke-launch-diagnostics' || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-evaluation' || inputs.scope == 'smoke-launch-diagnostics' || inputs.scope == 'smoke-action-threshold' || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1109,6 +1110,14 @@ jobs:
           --filter 'FullyQualifiedName~LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch|FullyQualifiedName~LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check case latency thresholds and adjacent transition outcomes
+        if: inputs.scope == 'smoke-action-threshold'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase' || 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
         if: always() && inputs.scope != 'smoke-relative-probe'
         uses: actions/upload-artifact@v7
@@ -1117,11 +1126,11 @@ jobs:
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-action-threshold' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         with:
           python-version: "3.12"
       - name: Install isolated comparison dependencies
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-action-threshold' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Check the diagnostic failure controls
         if: inputs.scope == 'smoke-plan-files' || ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
