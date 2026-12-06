@@ -281,15 +281,16 @@ internal static class LegacyRuntimeSmokeV1
                 result["cleanup"] = cleanup;
             }
         }
-        if (cancellationToken.IsCancellationRequested) result["stopped"] = true;
         if (Text(result["cleanup"]?["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE"))
             (status, reason) = ("FAIL", "teardown failed");
 
         Summarize();
+        if (cancellationToken.IsCancellationRequested) MarkStopped(result);
         if (BoundedBytes(result, MaxEvidenceBytes) is not null) return result;
         result["cleanup"] = Compact(result["cleanup"], textLimit: 64, listLimit: 1);
+        result["compact"]!["cleanup"] = Compact(result["cleanup"]);
         result["cleanup_evidence_omitted"] = true;
-        return Summarize();
+        return result;
 
         bool Expired() => execution.IsCancellationRequested || started.Elapsed.TotalSeconds > maxSeconds;
 
@@ -309,7 +310,6 @@ internal static class LegacyRuntimeSmokeV1
             result["reason"] = reason;
             result["action_count"] = actionCount;
             result["elapsed_ms"] = started.ElapsedMilliseconds;
-            if ((bool?)result["stopped"] == true) MarkStopped(result);
             var compact = new JsonObject();
             foreach (string key in new[] { "status", "reason", "elapsed_ms", "action_count", "failed_assertions", "cleanup", "evidence_refs", "completed_steps" })
                 compact[key] = Compact(result[key]);

@@ -128,6 +128,8 @@ internal sealed class LegacyRuntimeSmokeFacade
         string? owner, LegacyRuntimeSmokeEffect? effect, CancellationToken cancellationToken) =>
         _runs.RunDirectAsync(plan, observer, owner, effect, cancellationToken);
 
+    internal bool HasOwnedDebuggerCleanup(string? owner) => _runs.HasOwnedDebuggerCleanup(owner);
+
     internal JsonObject GetResult(string runId, string? owner) => _runs.GetResult(runId, owner);
 
     internal JsonObject CleanupContract(string? owner, Action? resetEvidence) => _runs.CleanupContract(owner, resetEvidence);

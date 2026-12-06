@@ -202,6 +202,8 @@ internal sealed class LegacyRuntimeSmokeRuns
         {
             lock (_gate)
             {
+                if (run.StopRequested && effect?.V1 is not null && result is not null && (bool?)result["stopped"] != true)
+                    LegacyRuntimeSmokeV1.MarkStopped(result);
                 // Only an evaluation present in code with no observed outcome is genuinely unknown.
                 // A PASS confirmed before the cancellation arrived is not an unknown effect.
                 var cleanup = result?["cleanup"] as JsonObject ?? effect?.PlanCleanupEvidence;
@@ -389,6 +391,16 @@ internal sealed class LegacyRuntimeSmokeRuns
         return run is null ? Task.FromResult(NotFound(runId)) : StopRunAsync(run, cancellationToken);
     }
 
+    internal bool HasOwnedDebuggerCleanup(string? owner)
+    {
+        lock (_gate)
+        {
+            Execution? run = (Execution?)_active ?? _direct;
+            return run is { Effect: { } effect } && SameOwner(run, owner) &&
+                (effect.PlanCleanup is not null || effect.V1 is not null || effect.Tracepoints is not null);
+        }
+    }
+
     internal async Task<(JsonObject? Result, bool HasPlanCleanup)> StopActiveAsync(string? owner, CancellationToken cancellationToken)
     {
         Run? run;
@@ -437,7 +449,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private static async Task WaitForStopAsync(Execution run, CancellationToken cancellationToken)
     {
         try { await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false); }
-        catch (TimeoutException) { /* The registry still owns the active run until it drains. */ }
+        catch (TimeoutException) { }
     }
 
     public async Task CloseAsync(CancellationToken cancellationToken)
@@ -489,7 +501,6 @@ internal sealed class LegacyRuntimeSmokeRuns
 
     private JsonObject StoppedResult(Execution run)
     {
-        // A confirmed evaluation does not hold the next run; a retained file worker may still do so.
         var unknownEffect = run.Effect?.EvaluationUnresolved == true;
         var retainedWorker = _fileOwnership.UnresolvedReason;
         var failures = new JsonArray();
