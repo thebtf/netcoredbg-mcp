@@ -1,8 +1,5 @@
 using System.Buffers;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
 using System.Text;
-using Microsoft.Win32.SafeHandles;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
@@ -23,7 +20,8 @@ internal sealed class LegacyFixtureBaselineSpool : IDisposable
     internal static async Task<LegacyFixtureBaselineSpool> StageAsync(FileStream source, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var staged = new LegacyFixtureBaselineSpool(OperatingSystem.IsWindows() ? NativeShimStage.CreateFixtureSpool() : CreateUnixSpool());
+        var staged = new LegacyFixtureBaselineSpool(OperatingSystem.IsWindows()
+            ? NativeShimStage.CreateFixtureSpool() : LinuxRegularJsonFile.CreateFixtureSpool());
         try
         {
             await staged.ReadAsync(source, cancellationToken).ConfigureAwait(false);
@@ -102,38 +100,6 @@ internal sealed class LegacyFixtureBaselineSpool : IDisposable
     }
 
     private static IOException InvalidUtf8() => new("invalid UTF-8 bytes");
-
-    private static FileStream CreateUnixSpool()
-    {
-        var temporary = TempFile();
-        if (temporary == IntPtr.Zero) throw NativeError("Could not create the private fixture spool.");
-        try
-        {
-            int fd = FileNumber(temporary);
-            if (fd < 0) throw NativeError("Could not read the fixture spool descriptor.");
-            const int duplicateCloseOnExec = 1030;
-            int copied = FileControl(fd, duplicateCloseOnExec, 0);
-            if (copied < 0) throw NativeError("Could not retain the fixture spool descriptor.");
-            var handle = new SafeFileHandle((IntPtr)copied, ownsHandle: true);
-            try { return new FileStream(handle, FileAccess.ReadWrite, 8192, isAsync: false); }
-            catch { handle.Dispose(); throw; }
-        }
-        finally { CloseTemporary(temporary); }
-    }
-
-    private static IOException NativeError(string message) => new(message, new Win32Exception(Marshal.GetLastPInvokeError()));
-
-    [DllImport("libc", EntryPoint = "tmpfile", SetLastError = true)]
-    private static extern IntPtr TempFile();
-
-    [DllImport("libc", EntryPoint = "fileno", SetLastError = true)]
-    private static extern int FileNumber(IntPtr file);
-
-    [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)]
-    private static extern int FileControl(int descriptor, int command, int argument);
-
-    [DllImport("libc", EntryPoint = "fclose")]
-    private static extern int CloseTemporary(IntPtr file);
 
     public void Dispose() => Content.Dispose();
 }

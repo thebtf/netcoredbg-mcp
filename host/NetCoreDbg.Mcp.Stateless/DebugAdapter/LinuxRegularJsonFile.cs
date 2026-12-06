@@ -63,6 +63,18 @@ internal static class LinuxRegularJsonFile
         }
     }
 
+    internal static FileStream CreateFixtureSpool()
+    {
+        const string scratch = "/tmp";
+        using var directory = OpenScopedDescriptor(-100, scratch, PathOnly | DirectoryFlag, NoSymlinks);
+        RequireLocalVolume(directory, scratch, allowOverlay: true);
+        const ulong anonymousFile = 0x400000;
+        const ulong readWrite = 2;
+        var handle = OpenDestinationDescriptor(directory, ".", anonymousFile | DirectoryFlag | Exclusive | readWrite, mode: 384);
+        try { return new FileStream(handle, FileAccess.ReadWrite, 8192, isAsync: false); }
+        catch { handle.Dispose(); throw; }
+    }
+
     internal static SafeFileHandle OpenScopedDestinationParent(SafeFileHandle root, string relative) =>
         OpenDestinationDescriptor(root, relative, PathOnly | DirectoryFlag);
 
@@ -160,10 +172,12 @@ internal static class LinuxRegularJsonFile
         return info;
     }
 
-    private static void RequireLocalVolume(SafeFileHandle identity, string path)
+    private static void RequireLocalVolume(SafeFileHandle identity, string path, bool allowOverlay = false)
     {
         if (FileSystem(identity, out var fs) != 0) throw Error(path);
-        if (!LocalVolume(fs.Type)) throw new IOException("The JSON input file is not on a supported local file system.");
+        if (LocalVolume(fs.Type) || (allowOverlay && fs.Type == 0x794c7630)) return;
+        throw new IOException(allowOverlay ? "The fixture spool is not on a supported local file system."
+            : "The JSON input file is not on a supported local file system.");
     }
 
     private const uint StatInode = 0x100;
