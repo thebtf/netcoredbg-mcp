@@ -506,7 +506,8 @@ internal static class LegacyRuntimeSmokeFileRunner
     {
         if (LegacyRuntimeSmokeV1.IsPlan(plan))
             return await LegacyRuntimeSmokeV1.RunAsync(plan!.AsObject(), effect, cancellationToken).ConfigureAwait(false);
-        if (!UsesPlanCleanup(plan)) cancellationToken.ThrowIfCancellationRequested();
+        bool usesFixtureRestore = UsesFixtureRestore(plan);
+        if (!usesFixtureRestore && !UsesPlanCleanup(plan)) cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.StartNew();
         JsonObject admission = Prepare(plan, out var executable, out var planCleanup, out var baseline);
         if (Text(admission["status"]) != "PASS")
@@ -515,7 +516,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             return admission;
         }
 
-        using var fixtures = UsesFixtureRestore(plan) ? new FixtureEffects(effect?.FixtureProjectRoot) : null;
+        using var fixtures = usesFixtureRestore ? new FixtureEffects(effect?.FixtureProjectRoot) : null;
         var budgets = plan!["budgets"] as JsonObject;
         BigInteger? maxActions = budgets?["max_actions"] is { } actionsLimit
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
@@ -544,7 +545,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
             if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
 
-        int actionCount = 0;
+        int actionCount = 0, nextCase = 0;
         string status = "PASS";
         string reason = "runtime smoke v2 scenario passed";
         try
@@ -577,9 +578,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                 }
             }
 
-            foreach (var item in executable)
+            while (nextCase < executable.Count && status == "PASS")
             {
-                if (status != "PASS") break;
                 cancellationToken.ThrowIfCancellationRequested();
                 if (maxActions is BigInteger limit && actionCount >= limit)
                 {
@@ -592,6 +592,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     break;
                 }
 
+                var item = executable[nextCase++];
                 var caseResult = CreateCaseResult(item);
                 cases.Add(caseResult);
                 var caseCleanup = caseResult["cleanup"]!.AsObject();
@@ -801,13 +802,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             traceCleanup = await tracepoints.Cleanup().ConfigureAwait(false);
                             effect!.RecordTracepointCleanup(traceCleanup);
                         }
-                        if (item.Restores is { } restores)
-                        {
-                            var fileCleanup = Cleanup();
-                            for (int index = restores.Count - 1; index >= 0; index--)
-                                await RestoreCleanupAsync(fixtures, restores[index], admit: true, fileCleanup).ConfigureAwait(false);
-                            MergeCaseRestoreCleanup(caseCleanup, cleanup, fileCleanup);
-                        }
+                        await RestoreCaseFixturesAsync(item, caseCleanup).ConfigureAwait(false);
                     }
                 }
 
@@ -858,6 +853,9 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             finished.Cancel();
             await deadline.ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested && fixtures is not null)
+                while (nextCase < executable.Count)
+                    await RestoreCaseFixturesAsync(executable[nextCase++], null).ConfigureAwait(false);
             if (planCleanup is not null)
             {
                 var observedCleanup = await ExecutePlanCleanupAsync(planCleanup, effect?.PlanCleanup, fixtures).ConfigureAwait(false);
@@ -885,6 +883,15 @@ internal static class LegacyRuntimeSmokeFileRunner
             (status, reason) = ("FAIL", "teardown failed");
         UpdateSummary();
         return result;
+
+        async Task RestoreCaseFixturesAsync(SmokeCase item, JsonObject? caseCleanup)
+        {
+            if (item.Restores is not { } restores) return;
+            var observed = Cleanup();
+            for (int index = restores.Count - 1; index >= 0; index--)
+                await RestoreCleanupAsync(fixtures, restores[index], admit: true, observed).ConfigureAwait(false);
+            MergeCaseRestoreCleanup(Text(item.Data["id"]) ?? "", caseCleanup, cleanup, observed);
+        }
 
         bool DeadlineExpired() => maxSeconds is double limit &&
             (executionToken.IsCancellationRequested || started.Elapsed.TotalSeconds >= limit);
@@ -1030,17 +1037,13 @@ internal static class LegacyRuntimeSmokeFileRunner
         });
     }
 
-    private static void MergeCaseRestoreCleanup(JsonObject item, JsonObject plan, JsonObject restored)
+    private static void MergeCaseRestoreCleanup(string caseId, JsonObject? item, JsonObject plan, JsonObject restored)
     {
-        string? caseId = Text(item["case_id"]);
-        foreach (var attempt in restored["attempted"]!.AsArray())
-        {
-            item["attempted"]!.AsArray().Add(attempt?.DeepClone());
-            plan["attempted"]!.AsArray().Add($"case:{caseId}:{Text(attempt)}");
-        }
+        var attempted = restored["attempted"]!.AsArray();
+        foreach (var attempt in attempted) plan["attempted"]!.AsArray().Add($"case:{caseId}:{Text(attempt)}");
+        if (item is not null) MergePlanCleanup(item, restored);
         if (Text(restored["status"]) != "FAIL") return;
-        item["status"] = plan["status"] = "FAIL";
-        foreach (var failure in restored["failures"]!.AsArray()) item["failures"]!.AsArray().Add(failure?.DeepClone());
+        plan["status"] = "FAIL";
         plan["failed_case_cleanups"]!.AsArray().Add(new JsonObject
         {
             ["case_id"] = caseId, ["failures"] = restored["failures"]?.DeepClone(),
@@ -1119,6 +1122,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         foreach (var attempt in plan["attempted"]!.AsArray()) cleanup["attempted"]!.AsArray().Add(attempt?.DeepClone());
         foreach (var failure in plan["failures"]!.AsArray()) cleanup["failures"]!.AsArray().Add(failure?.DeepClone());
         if (Text(plan["status"]) == "FAIL") cleanup["status"] = "FAIL";
+        if (plan["failed_case_cleanups"] is JsonArray failedCases)
+            foreach (var failure in failedCases) cleanup["failed_case_cleanups"]!.AsArray().Add(failure?.DeepClone());
         cleanup["debug_stop"] = plan["debug_stop"]?.DeepClone();
         cleanup["process_registry_after"] = plan["process_registry_after"]?.DeepClone();
     }
