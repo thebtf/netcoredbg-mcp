@@ -3466,7 +3466,8 @@ public sealed class RegistryShutdownContractTests
             await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
             {
                 schema, app = new { name = "ReportingFixture" }, status = "PASS",
-                observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { ready, marker } } },
+                observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { ready, marker, detail = new string('x', 48) } } },
+                limits = new { max_text_length = 40, max_list_items = 8, max_json_bytes = 32_768 },
             }));
             var response = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), ready ? "diagnostics-ready" : "diagnostics-unready"));
             return response["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
@@ -3481,6 +3482,8 @@ public sealed class RegistryShutdownContractTests
         Assert.True((bool?)observed?["value"]?["wait_json"]?["condition"]?["matched"]);
         Assert.Equal(marker, (string?)observed?["value"]?["observations"]?[0]?["value"]?["marker"]);
         Assert.Equal("app-diagnostic.json", (string?)observed?["value"]?["manifest"]?["sources"]?[0]?["artifact_path"]);
+        Assert.Null(observed?["value"]?["observations"]?[0]?["value"]?["detail"]);
+        Assert.Equal(48, (int?)observed?["value"]?["observations"]?[0]?["value"]?["detail_length"]);
 
         var probe = plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!;
         var run = Content(await harness.CallLegacyAsync("runtime_smoke_run_probe",

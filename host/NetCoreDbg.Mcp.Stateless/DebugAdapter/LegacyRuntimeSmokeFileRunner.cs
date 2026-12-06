@@ -1895,14 +1895,20 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     internal static JsonObject BoundDiagnosticEvidence(JsonObject value, JsonObject limits)
     {
-        var compact = Compact(value, limits["max_text_length"]!.GetValue<int>(), limits["max_list_items"]!.GetValue<int>(), omitTrees: true)!.AsObject();
-        if (BoundedBytes(compact, limits["max_json_bytes"]!.GetValue<int>()) is not null) return compact;
+        var compact = Compact(value, ReadLimit("max_text_length"), ReadLimit("max_list_items"), omitTrees: true)!.AsObject();
+        if (BoundedBytes(compact, ReadLimit("max_json_bytes")) is not null) return compact;
         return new JsonObject
         {
             ["schema"] = compact["schema"]?.DeepClone(), ["status"] = compact["status"]?.DeepClone(),
             ["json_bytes"] = Encoding.UTF8.GetByteCount(compact.ToJsonString()),
             ["omitted_fields"] = new JsonArray("diagnostic_value")
         };
+
+        int ReadLimit(string name)
+        {
+            var number = limits[name]!.AsValue();
+            return number.TryGetValue<long>(out long integer) ? (int)integer : number.GetValue<int>();
+        }
     }
 
     private static async Task<JsonObject> ObserveAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,

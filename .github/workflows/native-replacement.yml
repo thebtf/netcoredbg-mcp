@@ -746,8 +746,16 @@ jobs:
           --filter 'FullyQualifiedName~LegacyRuntimeSmoke_OraclePack|FullyQualifiedName~ProcessMetricDeltaRequiresTheSameProcessBirth|FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhasesAssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluationPreservesOrderAndStopsOnUnknownOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
           --logger 'trx;LogFileName=nested-oracles.trx'
           --results-directory "${{ runner.temp }}/nested-oracle-managed"
+      - name: Check scoped app diagnostic artifact limits
+        if: inputs.scope == 'smoke-nested-oracles' && inputs.mode == 'diagnostic'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --logger 'trx;LogFileName=nested-diagnostic.trx'
+          --results-directory "${{ runner.temp }}/nested-oracle-managed"
       - name: Retain original focused nested source tests
-        if: always() && inputs.scope == 'smoke-nested-oracles' && inputs.mode != 'diagnostic'
+        if: always() && inputs.scope == 'smoke-nested-oracles'
         uses: actions/upload-artifact@v7
         with:
           name: managed-NCD-044-nested-oracles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
