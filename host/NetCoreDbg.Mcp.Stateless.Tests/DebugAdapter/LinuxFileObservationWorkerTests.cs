@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
+using System.Text.Json.Nodes;
 using Xunit;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
@@ -203,6 +204,50 @@ public sealed class LinuxFileObservationWorkerTests
         Assert.NotNull(UnresolvedReason(ownership));
         await DisposeAsync(session);
         exit.TrySetResult();
+    }
+
+    [Fact]
+    public async Task CancellingAnInFlightReadDoesNotReportCleanupWhileItsWorkerIsStillOwned()
+    {
+        var requests = new CaptureStream();
+        var exit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ownership = NewOwnership();
+        var released = 0;
+        var session = CreateSession(requests, new InertStream(), exit.Task, terminate: null,
+            () => Interlocked.Increment(ref released), TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(50), ownership);
+        Func<JsonObject, CancellationToken, Task<JsonObject>> run = async (_, token) =>
+        {
+            try
+            {
+                var (_, path) = await Observe(session, "/dev/shm/state.json", 4096, token);
+                return new JsonObject { ["status"] = "PASS", ["path"] = path };
+            }
+            finally { await DisposeAsync(session); }
+        };
+        var type = Production.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeRuns", true)!;
+        var registry = type.GetConstructor(Instance, null, [typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>), Ownership], null)!
+            .Invoke([run, ownership]);
+        var start = type.GetMethod("Start")!;
+        var cleanupContract = type.GetMethod("CleanupContract")!;
+        var admission = (JsonObject)start.Invoke(registry, [new JsonObject(), "owner"])!;
+        var runId = (string)admission["run_id"]!;
+        try
+        {
+            await requests.Written.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var stop = (Task<JsonObject>)type.GetMethod("StopAsync")!.Invoke(registry, [runId, "owner", CancellationToken.None])!;
+            var stopped = await stop.WaitAsync(TimeSpan.FromSeconds(5));
+            var pending = Assert.IsType<string>(UnresolvedReason(ownership));
+            Assert.Equal("STOPPED", (string?)stopped["lifecycle_status"]);
+            Assert.Equal("FAIL", (string?)stopped["cleanup"]!["status"]);
+            Assert.Equal(pending, (string?)stopped["cleanup"]!["pending_file_worker"]);
+            var blocked = (JsonObject)start.Invoke(registry, [new JsonObject(), "owner"])!;
+            Assert.Equal("BLOCKED", (string?)blocked["status"]);
+            Assert.Equal(0, Volatile.Read(ref released));
+        }
+        finally { exit.TrySetResult(); }
+        await WaitForReleased(() => released, 1);
+        var clean = (JsonObject)cleanupContract.Invoke(registry, ["owner"])!;
+        Assert.Equal("PASS", (string?)clean["status"]);
     }
 
     [Fact]

@@ -40,6 +40,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private const int MaxResultBytes = 256 * 1024;
     private const int StopTimeoutMs = 5000;
     private readonly Func<JsonObject, CancellationToken, Task<JsonObject>> _runner;
+    private readonly LinuxFileObservationOwnership _fileOwnership;
     private readonly object _gate = new();
     private readonly Dictionary<string, Run> _runs = new(StringComparer.Ordinal);
     private readonly Queue<string> _completed = new();
@@ -49,8 +50,13 @@ internal sealed class LegacyRuntimeSmokeRuns
     private TaskCompletionSource? _directCompletion;
     private bool _directCleanupUnconfirmed;
 
-    internal LegacyRuntimeSmokeRuns() : this(LegacyRuntimeSmokeFileRunner.RunAsync) { }
-    internal LegacyRuntimeSmokeRuns(Func<JsonObject, CancellationToken, Task<JsonObject>> runner) => _runner = runner;
+    internal LegacyRuntimeSmokeRuns() : this(LegacyRuntimeSmokeFileRunner.RunAsync, LinuxFileObservationOwnership.Shared) { }
+
+    internal LegacyRuntimeSmokeRuns(Func<JsonObject, CancellationToken, Task<JsonObject>> runner, LinuxFileObservationOwnership fileOwnership)
+    {
+        _runner = runner;
+        _fileOwnership = fileOwnership;
+    }
 
     private sealed class Run
     {
@@ -85,7 +91,7 @@ internal sealed class LegacyRuntimeSmokeRuns
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke registry is closed", ["run_created"] = false, ["final"] = false };
             if (_cleanupUnconfirmed is not null || _directCleanupUnconfirmed)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed", ["run_created"] = false, ["final"] = false };
-            if (LinuxFileObservationOwnership.Shared.UnresolvedReason is string retained)
+            if (_fileOwnership.UnresolvedReason is string retained)
                 return new JsonObject
                 {
                     ["status"] = "BLOCKED",
@@ -125,7 +131,7 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (_closed) return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke registry is closed" };
             if (_cleanupUnconfirmed is not null || _directCleanupUnconfirmed)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed" };
-            if (LinuxFileObservationOwnership.Shared.UnresolvedReason is string retained)
+            if (_fileOwnership.UnresolvedReason is string retained)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed: " + retained };
             if (_active is not null || _directCompletion is not null)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke run already active" };
@@ -278,7 +284,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         lock (_gate)
         {
             bool active = _active is not null || _directCompletion is not null;
-            string? workerRetained = LinuxFileObservationOwnership.Shared.UnresolvedReason;
+            string? workerRetained = _fileOwnership.UnresolvedReason;
             bool unconfirmed = _cleanupUnconfirmed is not null || _directCleanupUnconfirmed || workerRetained is not null;
             string status = active ? "BLOCKED" : unconfirmed ? "FAIL" : "PASS";
             string reason = active ? "runtime smoke run is still active" :

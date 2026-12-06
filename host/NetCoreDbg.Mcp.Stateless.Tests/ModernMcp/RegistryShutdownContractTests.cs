@@ -2436,10 +2436,11 @@ public sealed class RegistryShutdownContractTests
             RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless");
         var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(assemblyPath);
         var type = assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeRuns", throwOnError: true)!;
+        var ownership = assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationOwnership", throwOnError: true)!;
         var constructor = type.GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
-            [typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>)], null);
+            [typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>), ownership], null);
         Assert.NotNull(constructor);
-        return (constructor.Invoke([runner]), type);
+        return (constructor.Invoke([runner, Activator.CreateInstance(ownership, nonPublic: true)]), type);
     }
 
     private static JsonObject FileJsonSmokeProbe(string path) => new()
