@@ -146,3 +146,49 @@ def test_v2_outside_restore_requires_a_durable_baseline_failure_and_no_cases(tmp
     step["result"]["reason"] = "unsupported baseline step kind"
     assert smoke.restore_v2_result_error(reply, "saved-id", "outside-restore", destination, b"{}", outside=True)
 
+
+@pytest.fixture
+def restore_worker_evidence(tmp_path):
+    executable = str(tmp_path / "netcoredbg-mcp-native")
+    server = {"pid": 100, "create_time": 10.0, "executable": executable}
+    child = {"pid": 101, "create_time": 11.0, "executable": executable, "parent": (100, 10.0), "role": "server"}
+    witness = {**child, "ppid": 100, "argv": [executable, "--linux-file-observation-worker"],
+               "status": "sleeping", "seenNs": 21,
+               "exit": {"pid": 101, "create_time": None, "atNs": 22}}
+    evidence = {"server": server, "windowNs": [20, 23], "children": [witness], "errors": []}
+    return executable, [server, child], evidence
+
+
+def test_v2_accepts_only_a_witnessed_worker_with_original_exit(restore_worker_evidence):
+    executable, observed, evidence = restore_worker_evidence
+    assert smoke.restore_worker_error(evidence, observed, Path(executable)) is None
+    assert smoke.restore_worker_error({**evidence, "children": []}, observed[:1], Path(executable))
+    assert smoke.restore_worker_error({**evidence, "errors": ["unclassified child"]}, observed, Path(executable))
+    unrelated = {**observed[1], "pid": 102}
+    assert smoke.restore_worker_error(evidence, [*observed, unrelated], Path(executable))
+
+
+@pytest.mark.parametrize("change", [
+    {"seenNs": 19}, {"seenNs": 24}, {"parent": (100, 9.0)}, {"ppid": 99},
+    {"pid": 102}, {"create_time": 12.0}, {"executable": "other"}, {"role": "debugger"},
+    {"argv": None}, {"argv": ["other", "--linux-file-observation-worker"]},
+    {"argv": ["--linux-file-observation-worker"]}, {"status": "zombie"},
+    {"exit": None}, {"exit": {"pid": 102, "create_time": None, "atNs": 22}},
+    {"exit": {"pid": 101, "create_time": 11.0, "atNs": 22}},
+    {"exit": {"pid": 101, "create_time": None, "atNs": 24}},
+])
+def test_v2_rejects_misattributed_worker_evidence(restore_worker_evidence, change):
+    executable, observed, evidence = restore_worker_evidence
+    worker, = evidence["children"]
+    assert smoke.restore_worker_error({**evidence, "children": [{**worker, **change}]}, observed, Path(executable))
+
+
+def test_v2_rejects_extra_worker_arguments_and_unproven_server(restore_worker_evidence):
+    executable, observed, evidence = restore_worker_evidence
+    worker, = evidence["children"]
+    wrong_argv = {**worker, "argv": [*worker["argv"], "--other"]}
+    assert smoke.restore_worker_error({**evidence, "children": [wrong_argv]}, observed, Path(executable))
+    wrong_server = {**evidence["server"], "create_time": 9.0}
+    assert smoke.restore_worker_error({**evidence, "server": wrong_server}, observed, Path(executable))
+    assert smoke.restore_worker_error(evidence, observed, Path(executable).with_name("other"))
+

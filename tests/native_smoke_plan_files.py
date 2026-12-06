@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -25,6 +26,7 @@ RUN = "runtime_smoke_run_plan"
 RESULT = "runtime_smoke_get_result"
 STATE = "get_debug_state"
 EXPRESSION = "$.run_id"
+WORKER_ARGUMENT = "--linux-file-observation-worker"
 POSITIVE = ("inline", "json", "yaml", "relative-in-project")
 NEGATIVE = {
     "bad-json": "plan_path JSON parse failed",
@@ -356,6 +358,97 @@ async def exercise(peer: Peer, owned: Owned, inputs: dict, marker: Path, safe_ma
     record["afterRuns"] = await idle(peer)
 
 
+class _RestoreWorkerOwned(Owned):
+    def __init__(self, executable: Path, debugger: Path, fixture: Path) -> None:
+        super().__init__(executable, debugger, fixture)
+        self.window: list[int] = []
+        self.children: dict[tuple[int, float], dict] = {}
+        self.errors: list[str] = []
+
+    def bind(self, pid: int) -> None:
+        super().bind(pid)
+        (self.server,) = self.rows.values()
+
+    def admit(self, parent: tuple[int, float], process: psutil.Process) -> None:
+        if parent == self.client:
+            super().admit(parent, process)
+            return
+        try:
+            identity = (process.pid, process.create_time())
+            if identity in self.children:
+                if identity not in self.rows:
+                    super().admit(parent, process)
+                return
+            row = self.children[identity] = {"pid": identity[0], "create_time": identity[1],
+                                             "parent": parent, "seenNs": time.monotonic_ns()}
+            super().admit(parent, process)
+            live = self.live(identity)
+            if live is None:
+                raise ValueError("original child exited before its argv was captured")
+            row.update(self.rows[identity], ppid=live.ppid(), argv=live.cmdline(),
+                       executable=live.exe(), status=live.status())
+            require(self.live(identity) is not None and self.live(parent) is not None
+                    and live.ppid() == parent[0], "child or parent changed while capturing argv")
+        except (psutil.Error, OSError, ValueError, RuntimeError) as error:
+            self.errors.append(f"PID {process.pid}: {type(error).__name__}: {error}")
+
+    def capture(self) -> None:
+        super().capture()
+        for (pid, birth), row in self.children.items():
+            if "exit" in row:
+                continue
+            try:
+                observed_birth = psutil.Process(pid).create_time()
+            except psutil.ZombieProcess:
+                continue
+            except psutil.NoSuchProcess:
+                observed_birth = None
+            except (psutil.Error, OSError) as error:
+                self.errors.append(f"PID {pid}: could not observe original child exit: {error}")
+                continue
+            if observed_birth is None or observed_birth > birth:
+                row["exit"] = {"pid": pid, "create_time": observed_birth, "atNs": time.monotonic_ns()}
+
+    def evidence(self) -> dict:
+        return {"server": self.server, "windowNs": self.window,
+                "children": list(self.children.values()), "errors": self.errors}
+
+
+def restore_worker_error(evidence: dict, observed: list[dict], executable: Path) -> str | None:
+    try:
+        if evidence["errors"]:
+            return "the process observer could not classify a new child"
+        server = evidence["server"]
+        parent = (server["pid"], server["create_time"])
+        if server not in observed or not same_path(server["executable"], executable):
+            return "the originally bound installed server was not confirmed"
+        (worker,) = evidence["children"]
+        (admitted,) = [row for row in observed if row != server]
+        start, end = evidence["windowNs"]
+        pid, birth = worker["pid"], worker["create_time"]
+        argv = worker["argv"]
+        if not (
+            start <= worker["seenNs"] <= end
+            and (admitted["pid"], admitted["create_time"]) == (pid, birth)
+            and pid != parent[0] and birth >= parent[1]
+            and tuple(admitted["parent"]) == tuple(worker["parent"]) == parent
+            and worker["ppid"] == parent[0] and admitted["role"] == worker["role"] == "server"
+            and same_path(admitted["executable"], executable) and same_path(worker["executable"], executable)
+            and argv == [str(executable), WORKER_ARGUMENT]
+            and isinstance(worker["status"], str) and worker["status"]
+            and worker["status"] not in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
+        ):
+            return "the new descendant was not the installed server's original file worker in the positive run"
+        exit_sample = worker["exit"]
+        exit_birth = exit_sample["create_time"]
+        if not (exit_sample["pid"] == pid and worker["seenNs"] <= exit_sample["atNs"] <= end
+                and (exit_birth is None or exit_birth > birth)):
+            return "the original file worker's exit was not observed in the positive run"
+    except (KeyError, TypeError, ValueError):
+        return "incomplete or unexpected process evidence for the positive restore run"
+    return None
+
+
 async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Path, record: dict,
                            *, version: int) -> None:
     v2 = version == 2
@@ -385,6 +478,10 @@ async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Pa
     for name, path in paths.items():
         outside = name == "outside-restore"
         before = restore_snapshot(files, snapshots, f"{name}-before-run")
+        witness = owned if not outside and isinstance(owned, _RestoreWorkerOwned) else None
+        if witness is not None:
+            witness.capture()
+            witness.window.append(time.monotonic_ns())
         request, data, _ = await call(peer, RUN, {"plan_path": str(path)})
         row = rows[f"{name}/run"] = {"requestId": request, "data": data, "beforeBytes": before}
         run_id = run_id_of(data)
@@ -400,6 +497,9 @@ async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Pa
                 error = error or restore_v2_result_error(result, run_id, name, target, seeds["baseline"], outside=outside)
             else:
                 error = error or restore_result_error(result, run_id, files, outside=outside)
+        if witness is not None:
+            witness.capture()
+            witness.window.append(time.monotonic_ns())
         after = restore_snapshot(files, snapshots, f"{name}-after-run")
         row["afterBytes"] = after
         if v2:
@@ -418,9 +518,10 @@ async def exercise_restore(peer: Peer, owned: Owned, project: Path, evidence: Pa
 
 
 async def sample(owned: Owned) -> None:
+    interval = 0.001 if isinstance(owned, _RestoreWorkerOwned) else 0.02
     while True:
         owned.capture()
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(interval)
 
 
 async def close_peer(process: asyncio.subprocess.Process, owned: Owned, cleanup: dict) -> None:
@@ -451,6 +552,7 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
     safe_marker = project / "safe-outside-sentinel.json"
     record = {"rows": {}, "cleanup": {}, "issues": []}
     frames = []
+    worker_owner = None
     try:
         inputs = {} if restore_version else make_inputs(workspace, evidence, marker, safe_marker)
         env = pair.environment(workspace, executable, adapter)
@@ -465,7 +567,10 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
         record["command"] = command
         record["project"] = str(project)
         record["cwd"] = str(workspace)
-        owned = Owned(executable, adapter, project / "unused-debuggee.dll")
+        fixture = project / "unused-debuggee.dll"
+        if restore_version == 2 and side == "candidate" and sys.platform == "linux":
+            worker_owner = _RestoreWorkerOwned(executable, adapter, fixture)
+        owned = worker_owner if worker_owner is not None else Owned(executable, adapter, fixture)
         with (evidence / "stderr.txt").open("xb") as stderr:
             process = await asyncio.create_subprocess_exec(
                 *command, cwd=workspace, env=env, stdin=-1, stdout=-1, stderr=stderr,
@@ -514,7 +619,11 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
             record["issues"].append("natural MCP EOF and observed process cleanup not confirmed")
         if {"debugger", "debuggee"}.intersection(cleanup.get("roles", [])):
             record["issues"].append("adapter or debuggee activity was observed in the peer's process tree")
-        if restore_version and "initialProcesses" in record:
+        if worker_owner is not None and hasattr(worker_owner, "server"):
+            worker_evidence = record["fileWorker"] = worker_owner.evidence()
+            if error := restore_worker_error(worker_evidence, cleanup.get("observed", []), executable):
+                record["issues"].append(error)
+        elif restore_version and "initialProcesses" in record:
             initial = {(proc["pid"], proc["create_time"]) for proc in record["initialProcesses"]}
             if any((proc["pid"], proc["create_time"]) not in initial for proc in cleanup.get("observed", [])):
                 record["issues"].append("a new descendant appeared after fixture-restore validation began")
