@@ -1013,8 +1013,10 @@ async def exercise_action_threshold(peer: smoke.Peer, project: Path, evidence: P
     first_reads = row["firstReadsNs"] = {}
     with watch_relative_payloads(paths, observations) as poll:
         def sample():
-            for name in poll():
-                first_reads.setdefault(name, time.monotonic_ns())
+            ready = poll()
+            sampled_at = time.monotonic_ns()
+            for name in ready:
+                first_reads.setdefault(name, sampled_at)
 
         async def monitor():
             while True:

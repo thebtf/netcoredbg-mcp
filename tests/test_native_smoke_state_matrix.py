@@ -12,9 +12,9 @@ import pytest
 from tests import native_smoke_state_matrix as matrix
 
 
-@pytest.mark.parametrize("failure", [None, "wrong-run", "no-reads", "skipped-action-wait", "skipped-settle",
-                                    "invented-value", "wrong-limit", "wrong-witness"])
-def test_action_threshold_evidence_checks_completed_actions_and_retained_measurement(failure):
+@pytest.mark.parametrize("scenario", [None, "co-sampled-boundary", "wrong-run", "no-reads", "skipped-action-wait",
+                                     "skipped-settle", "invented-value", "wrong-limit", "wrong-witness"])
+def test_action_threshold_evidence_checks_completed_actions_and_retained_measurement(scenario):
     plan = matrix.action_threshold_plan({name: f"{name}.json" for name in matrix.THRESHOLD_MARKERS})
     wait_ms, settle_ms = matrix.THRESHOLD_WAITS
     wait = {"route": "wait", "idle_ms": wait_ms}
@@ -41,21 +41,23 @@ def test_action_threshold_evidence_checks_completed_actions_and_retained_measure
               "metrics_thresholds": deepcopy(plan["metrics_thresholds"])}
     reads = dict(zip(matrix.THRESHOLD_MARKERS, (10_000_000, 185_000_000, 205_000_000, 445_000_000), strict=True))
     timings = {"firstReadsNs": reads, "validationReads": [], "dispatchNs": 0, "externalMs": 600, "witnesses": witnesses}
-    if failure == "wrong-run":
+    if scenario == "co-sampled-boundary":
+        reads["settle-before"] = reads["wait-after"]
+    elif scenario == "wrong-run":
         result["run_id"] = "different"
-    elif failure == "no-reads":
+    elif scenario == "no-reads":
         reads.clear()
-    elif failure == "skipped-action-wait":
+    elif scenario == "skipped-action-wait":
         reads["wait-after"] = reads["wait-before"] + 5_000_000
-    elif failure == "skipped-settle":
+    elif scenario == "skipped-settle":
         reads["settle-after"] = reads["settle-before"] + 5_000_000
-    elif failure == "invented-value":
+    elif scenario == "invented-value":
         case["failed_assertions"][0]["value"] = latency + 1
-    elif failure == "wrong-limit":
+    elif scenario == "wrong-limit":
         case["failed_assertions"][1]["threshold"]["min"] = 1
-    elif failure == "wrong-witness":
+    elif scenario == "wrong-witness":
         second["probes"]["after"][0]["value"] = "other"
-    assert bool(matrix.action_threshold_errors(result, "original", plan, timings)) == (failure is not None)
+    assert bool(matrix.action_threshold_errors(result, "original", plan, timings)) == (scenario not in {None, "co-sampled-boundary"})
 
 
 def inputs(scenario):
