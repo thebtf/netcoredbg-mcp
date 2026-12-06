@@ -493,9 +493,36 @@ def test_ordered_witness_retains_the_prefix_after_a_held_wait(changed, diagnosti
     assert any(diagnostic in error for error in errors) if diagnostic else errors == []
 
 
+@pytest.mark.parametrize("mutation, diagnostic", [
+    (None, None), ("numeric-echo", "source value"), ("wrong-classification", "classification"),
+    ("missing-disagreement", "disagreement"),
+])
+def test_file_oracle_witness_requires_typed_sources_and_classification(mutation, diagnostic):
+    fixtures = {"left": {"count": 3}, "right": {"count": 3.0}}
+    kind, conflict = "file.json", "DISAGREEING_SOURCES"
+    source = [{"id": identity, "kind": kind, "status": "PASS", "evidence_ref": f"file:{identity}.json:$.value",
+               "value": deepcopy(value)} for identity, value in fixtures.items()]
+    manifest = [{key: row[key] for key in ("id", "kind", "status", "evidence_ref")} | {"classification": conflict}
+                for row in source]
+    probe = {"status": "BLOCKED", "reason": conflict, "classification": conflict,
+             "evidence_ref": "diagnostic:oracle_pack:file-oracle",
+             "value": {"source_count": 2, "sources": source, "manifest": {"sources": manifest},
+                       "source_values": deepcopy(fixtures)}, "requested": {"source_values": deepcopy(fixtures)}}
+    result = {"status": "BLOCKED", "run_id": "current", "final": True, "cleanup": {"status": "PASS"},
+              "cases": [{"id": "file-oracle", "transitions": [{"probes": {"after": [probe]}}]}]}
+    if mutation == "numeric-echo":
+        source[1]["value"]["count"] = 3
+    elif mutation == "wrong-classification":
+        manifest[1]["classification"] = "ORACLE_SOURCE_PASS"
+    elif mutation == "missing-disagreement":
+        probe["requested"]["source_values"].pop("right")
+    errors = matrix.file_oracle_errors(result, "current", "numeric-type", fixtures)
+    assert any(diagnostic in error for error in errors) if diagnostic else errors == []
+
+
 @pytest.mark.parametrize("platform, journey", [
     ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"),
-    ("linux-x64", "transitions"), ("windows-x64", None),
+    ("linux-x64", "transitions"), ("windows-x64", "file-oracle"), ("windows-x64", None),
 ])
 def test_smoke_journey_accepts_either_host_without_changing_default(monkeypatch, platform, journey):
     argv = ["state-matrix", "--platform", platform, "--source-sha", "exact-source", "--run-id", "12", "--attempt", "1"]

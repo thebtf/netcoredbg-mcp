@@ -932,6 +932,92 @@ async def exercise_ordered(peer: smoke.Peer, project: Path, evidence: Path, row:
     row["errors"] = ordered_errors(final, run_id, mode, files)
 
 
+FILE_ORACLE_SCENARIOS = {
+    "agree": ("PASS", "ORACLE_SOURCE_PASS", None),
+    "disagree": ("BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES"),
+    "numeric-type": ("BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES"),
+    "missing-source": ("FAIL", "ORACLE_SOURCE_FAILED", "oracle source failed"),
+}
+
+
+def file_oracle_errors(result: dict, run_id: str, mode: str, fixtures: dict) -> list[str]:
+    status, classification, reason = FILE_ORACLE_SCENARIOS[mode]
+    try:
+        smoke.require(result["run_id"] == run_id and result["final"] is True and result["status"] == status
+                      and result["cleanup"]["status"] == "PASS", "wrong terminal run, status, or cleanup")
+        case, = result["cases"]
+        transition, = case["transitions"]
+        observed, = transition["probes"]["after"]
+        smoke.require(case["id"] == "file-oracle" and observed["status"] == status and observed.get("reason") == reason
+                      and observed["evidence_ref"] == "diagnostic:oracle_pack:file-oracle", "wrong oracle projection")
+        value = observed["value"]
+        sources = value["sources"]
+        manifest = value["manifest"]["sources"]
+        smoke.require(value["source_count"] == 2 and [item["id"] for item in sources] == ["left", "right"]
+                      and [item["id"] for item in manifest] == ["left", "right"], "wrong source count or order")
+        for record, proof in zip(sources, manifest, strict=True):
+            identity = record["id"]
+            expected = fixtures[identity]
+            source_status = "FAIL" if expected is None else "PASS"
+            ref = None if expected is None else f"file:{identity}.json:$.value"
+            wanted_class = classification if identity == "right" or status == "BLOCKED" else "ORACLE_SOURCE_PASS"
+            smoke.require(record["kind"] == proof["kind"] == "file.json" and record["status"] == proof["status"] == source_status
+                          and record.get("evidence_ref") == proof.get("evidence_ref") == ref
+                          and proof["classification"] == wanted_class, "wrong source evidence or classification")
+            smoke.require(json.dumps(record.get("value"), sort_keys=True) == json.dumps(expected, sort_keys=True),
+                          "source value did not match its independent file")
+        if status == "BLOCKED":
+            smoke.require(observed["classification"] == classification
+                          and json.dumps(value["source_values"], sort_keys=True) == json.dumps(fixtures, sort_keys=True)
+                          and json.dumps(observed["requested"]["source_values"], sort_keys=True) == json.dumps(fixtures, sort_keys=True),
+                          "disagreement did not retain both typed observations")
+        else:
+            smoke.require("source_values" not in value, "agreeing or failed sources were reported as disagreement")
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        return [f"{mode}: {error}"]
+    return []
+
+
+async def exercise_file_oracle(peer: smoke.Peer, project: Path, evidence: Path, row: dict, mode: str) -> None:
+    evidence.mkdir()
+    inputs = project / mode
+    inputs.mkdir()
+    witness = uuid.uuid4().hex
+    fixtures = row["files"] = {"left": {"witness": witness, "count": 3}, "right": None}
+    if mode != "missing-source":
+        number = 4 if mode == "disagree" else 3.0 if mode == "numeric-type" else 3
+        fixtures["right"] = {"count": number, "witness": witness}
+    sources = []
+    for identity, value in fixtures.items():
+        file = inputs / f"{identity}.json"
+        if value is not None:
+            pair.save(evidence / file.name, {"value": value})
+            shutil.copyfile(evidence / file.name, file)
+        sources.append({"id": identity, "probe": {"kind": "file.json", "path": str(file), "jsonpath": "$.value"}})
+    probe = {"id": "file-oracle", "kind": "oracle_pack", "phase": "after",
+             "schema": "netcoredbg.runtime_smoke.diagnostics.v1", "status": "PASS", "checks": [], "sources": sources,
+             "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32_768}}
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "file-oracle", "transitions": [
+        {"id": "observe", "settle": {"idle_ms": 0}, "probes": [probe]},
+    ]}]}
+    pair.save(evidence / "plan.json", plan)
+    args = {"plan": plan}
+    req, validation, _ = await smoke.call(peer, smoke.VALIDATE, args)
+    row["validateRequestId"] = req
+    if error := smoke.validation_error(validation, None):
+        row["errors"] = [error]
+        row["observedRefusal"] = validation.get("status") == "BLOCKED" and no_run(validation)
+        return
+    req, started, _ = await smoke.call(peer, smoke.RUN, args)
+    row["runRequestId"] = req
+    run_id = smoke.run_id_of(started)
+    if run_id is None:
+        row["errors"] = ["no file oracle run was admitted"]
+        return
+    final = await smoke.durable(peer, run_id, row)
+    row["errors"] = file_oracle_errors(final, run_id, mode, fixtures)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix") -> dict:
     project = project_root / "project"
@@ -989,6 +1075,10 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                         for mode in ORDERED_SCENARIOS:
                             row = record["rows"][mode] = {}
                             await exercise_ordered(peer, project, evidence / mode, row, mode)
+                    elif journey == "file-oracle":
+                        for mode in FILE_ORACLE_SCENARIOS:
+                            row = record["rows"][mode] = {}
+                            await exercise_file_oracle(peer, project, evidence / mode, row, mode)
                     else:
                         seen_run_ids: set[str] = set()
                         for scenario in SCENARIOS:
@@ -1061,7 +1151,8 @@ def run(args: argparse.Namespace) -> int:
                 summary["processFamily"] = family()
             summary["issues"] = {side: record["issues"] for side, record in observed.items()}
             rows = (tuple(scenario.name for scenario in SCENARIOS) if args.journey == "matrix"
-                    else tuple(ORDERED_SCENARIOS) if args.journey == "transitions" else (args.journey,))
+                    else tuple(ORDERED_SCENARIOS) if args.journey == "transitions"
+                    else tuple(FILE_ORACLE_SCENARIOS) if args.journey == "file-oracle" else (args.journey,))
             if args.journey == "phases":
                 summary["phaseErrors"] = {side: record["rows"].get("phases", {}).get("errors")
                                           for side, record in observed.items()}
@@ -1091,7 +1182,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions"), default="matrix")
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle"), default="matrix")
     args = parser.parse_args()
     return run(args)
 
