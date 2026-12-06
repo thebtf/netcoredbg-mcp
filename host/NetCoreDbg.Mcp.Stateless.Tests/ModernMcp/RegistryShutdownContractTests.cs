@@ -1139,7 +1139,8 @@ public sealed class RegistryShutdownContractTests
     [Fact]
     public async Task LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint()
     {
-        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        // The fixture's continued-ack mode records raw responses, including setBreakpoints.
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: "continue-ack-only"));
         harness.EnableLegacyCompat();
         const string owner = "smoke-tracepoint-owner";
         const int originalLine = 6;

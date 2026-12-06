@@ -284,7 +284,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'instrumentation-stop-diagnostic' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'instrumentation-stop-diagnostic' && '["windows-x64"]' || (inputs.scope == 'smoke-tracepoint' && inputs.install_platform == 'windows-x64') && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -304,6 +304,14 @@ jobs:
       - name: Observe only the selected real stock instrumentation profile
         if: inputs.scope != 'qualification'
         run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'smoke-tracepoint' && 'smoke-tracepoint' || inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+      - name: Check controlled tracepoint retirement after stop
+        if: inputs.scope == 'smoke-tracepoint' && always() && !cancelled()
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint'
+          --results-directory "${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/managed"
+          --logger 'trx;LogFileName=tracepoint-stop.trx'
       - name: Observe stock traces and programmable breakpoints on one exact installed version
         if: inputs.scope == 'qualification'
         run: python -m tests.native_instrumentation_qualification exercise ${{ matrix.platform }}

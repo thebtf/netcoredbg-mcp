@@ -416,7 +416,7 @@ class Journey:
             "Could not remove the user checkpoint",
         )
         self.release("second")
-        await self.finish()
+        await self.finish(retained_checkpoint=checkpoint, cleared_trace=(cursor, delta))
 
     async def exercise(self, *, candidate_prefix=False):
         src = self.source
@@ -538,12 +538,34 @@ class Journey:
         self.release("second")
         await self.finish()
 
-    async def finish(self):
+    async def finish(self, *, retained_checkpoint=None, cleared_trace=None):
         self.release("exit")
         async with self.family.monitor_shutdown():
             reply = await self.wire.tool(
                 f"{next(self.ordinal)}:continue-through-natural-exit", "continue_execution"
             )
+            location = reply.get("location") or {}
+            if (
+                self.side == "reference" and os.name == "nt" and retained_checkpoint is not None
+                and reply.get("state") == "stopped" and not reply.get("timed_out")
+                and "error" not in reply and "protocolError" not in reply
+                and location.get("line") == retained_checkpoint
+                and isinstance(location.get("file"), str)
+                and Path(location["file"]).resolve() == self.source.resolve()
+            ):
+                await self.stop_at("second", "before-checkpoint", self.source, retained_checkpoint, "RunPass")
+                cursor, delta = cleared_trace
+                require(
+                    await self.call("get_trace_delta", "retired-trace-after-wheel-stop", cursor=cursor) == delta,
+                    "A retired tracepoint produced another evaluation on the second pass",
+                )
+                self.reference_difference = {
+                    "kind": "stopped-after-acknowledged-checkpoint-removal",
+                    "location": self.stops[-1],
+                }
+                reply = await self.wire.tool(
+                    f"{next(self.ordinal)}:continue-retained-user-breakpoint", "continue_execution"
+                )
             require(
                 terminal_continue_reply(reply, released=self.side == "reference"),
                 f"The fixture did not run through to its terminal event: {reply}",
