@@ -1083,6 +1083,88 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_V1ConfirmedFixtureRefusalDoesNotPermanentlyBlockLaterPlans(bool durable)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        const string owner = "v1-fixture-recovery-owner";
+        var baseline = Path.Combine(root, "baseline.txt");
+        var destination = Path.Combine(root, "original.txt");
+        await File.WriteAllTextAsync(baseline, "restored");
+        await File.WriteAllTextAsync(destination, "original");
+        var cleanupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.SetLegacySmokeTestSynchronization(() =>
+        {
+            cleanupEntered.TrySetResult();
+            return allowCleanup.Task;
+        }, static () => { });
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, id, owner, deadline.Token));
+        JsonObject Request() => new()
+        {
+            ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v1",
+                ["cleanup"] = new JsonObject
+                {
+                    ["restore_files"] = new JsonArray(new JsonObject { ["path"] = destination, ["baseline_file"] = baseline }),
+                    ["reset_runtime_smoke"] = false,
+                },
+            },
+        };
+        var validation = await Call("runtime_smoke_validate_plan", Request(), "fixture-recovery-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        var running = Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", Request(), "fixture-recovery-run");
+        try
+        {
+            await cleanupEntered.Task.WaitAsync(deadline.Token);
+            File.Move(baseline, baseline + ".moved");
+        }
+        finally { allowCleanup.TrySetResult(); }
+        var run = await running;
+        if (durable)
+        {
+            string runId = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+            var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "fixture-recovery-wait");
+            Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+            run = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "fixture-recovery-result");
+        }
+        var outcome = Assert.IsType<JsonObject>(run["data"]);
+        Assert.Equal("FAIL", (string?)outcome["status"]);
+        Assert.Equal("teardown failed", (string?)outcome["reason"]);
+        var failure = Assert.Single(Assert.IsType<JsonArray>(outcome["cleanup"]?["failures"]));
+        Assert.Equal("fixture.restore", (string?)failure?["operation"]);
+        Assert.Equal(destination, (string?)failure?["path"]);
+        Assert.Equal("original", await File.ReadAllTextAsync(destination));
+        JsonObject Successor() => new()
+        {
+            ["plan"] = JsonNode.Parse("""
+                {"schema":"netcoredbg.runtime_smoke.v1","steps":[{"op":"debug.output_checkpoint","name":"after-refusal"}]}
+                """),
+        };
+        if (durable)
+        {
+            var held = await Call("runtime_smoke_run_plan", Successor(), "fixture-recovery-held");
+            Assert.Null(held["data"]?["run_id"]);
+            Assert.Equal("BLOCKED", (string?)held["data"]?["status"]);
+            var reset = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "fixture-recovery-reset");
+            Assert.True((string?)reset["data"]?["status"] == "PASS", reset.ToJsonString());
+            Assert.Equal(new[] { "runtime_smoke_reset" }, reset["data"]?["cleanup_contract"]?["attempted"]?.Deserialize<string[]>());
+        }
+        var next = await Call("run_runtime_smoke", Successor(), "fixture-recovery-next");
+        Assert.True((string?)next["data"]?["status"] == "PASS", next.ToJsonString());
+        Assert.Single(Assert.IsType<JsonArray>(next["data"]?["completed_steps"]));
+        Assert.Equal("original", await File.ReadAllTextAsync(destination));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
     [InlineData("run_runtime_smoke")]
     [InlineData("runtime_smoke_run_plan")]
     [InlineData("runtime_smoke_run_probe")]
