@@ -842,6 +842,85 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(true, "PASS", "runtime smoke scenario passed")]
+    [InlineData(false, "FAIL", "debug freshness mismatch")]
+    public async Task LegacyRuntimeSmoke_V1FreshnessChecksOriginalOwnedProcess(bool matchingPid, string status, string reason)
+    {
+        const string owner = "v1-freshness-owner";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SpawnDescendant: true, LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        harness.SetProjectRoot(Path.GetDirectoryName(harness.ProgramPath)!);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller).WaitAsync(deadline.Token));
+
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-freshness-start");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("process", deadline.Token);
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-freshness-publish");
+        var before = await harness.Fixture.ReadTranscriptAsync();
+        var child = Assert.Single(before, static entry => entry.Kind == "descendant");
+        var adapter = Assert.Single(before, static entry => entry.Kind == "startup");
+        int actualPid = Assert.IsType<int>(child.ProcessId);
+        int adapterPid = Assert.IsType<int>(adapter.ProcessId);
+        Assert.NotEqual(actualPid, adapterPid);
+        int expectedPid = matchingPid ? actualPid : adapterPid;
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["freshness"] = new JsonObject { ["expected_process_id"] = expectedPid },
+            ["cleanup"] = new JsonObject { ["reset_runtime_smoke"] = false },
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-freshness-validate");
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+
+        var reply = await Call("run_runtime_smoke", Input(), "v1-freshness-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal(reason, (string?)result["reason"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["failed_assertions"]));
+        var step = Assert.Single(Assert.IsType<JsonArray>(result["completed_steps"]));
+        Assert.Equal("freshness", (string?)step?["phase"]);
+        Assert.Equal("verify_debug_freshness", (string?)step?["name"]);
+        Assert.Equal(status, (string?)step?["status"]);
+        var evidence = Assert.IsType<JsonObject>(step?["result"]);
+        Assert.Equal(status, (string?)evidence["status"]);
+        Assert.Equal(actualPid, (int?)evidence["process"]?["process_id"]);
+        Assert.Equal(expectedPid, (int?)evidence["process"]?["expected_process_id"]);
+        Assert.Empty(Assert.IsType<JsonArray>(evidence["warnings"]));
+        Assert.Equal(0, (int?)evidence["modules"]?["count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(evidence["modules"]?["records"]));
+        var mismatches = Assert.IsType<JsonArray>(evidence["mismatches"]);
+        if (matchingPid) Assert.Empty(mismatches);
+        else
+        {
+            var mismatch = Assert.Single(mismatches);
+            Assert.Equal("process_id_mismatch", (string?)mismatch?["kind"]);
+            Assert.Equal(expectedPid, (int?)mismatch?["expected"]);
+            Assert.Equal(actualPid, (int?)mismatch?["actual"]);
+        }
+
+        var foreign = await Call("stop_debug", new JsonObject(), "v1-freshness-foreign-stop", "v1-freshness-other");
+        Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        var stopped = await Call("stop_debug", new JsonObject(), "v1-freshness-owner-stop");
+        Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        var after = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Equal(adapterPid, Assert.Single(after, static entry => entry.Kind == "startup").ProcessId);
+        Assert.Equal(new[] { "launch", "disconnect" }, after
+            .Where(static entry => entry.Kind == "request" && entry.Command is "launch" or "disconnect").Select(static entry => entry.Command));
+    }
+
+    [Theory]
     [InlineData(false, "launch", null)]
     [InlineData(true, "step", null)]
     [InlineData(false, "launch", "pre_build")]
