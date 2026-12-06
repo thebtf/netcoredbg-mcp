@@ -2164,6 +2164,64 @@ public sealed class ModernProtocolContractTests
         finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause(bool breakpoint)
+    {
+        var pauseMode = breakpoint ? "ack-before-breakpoint-held" : "ack-before-stopped-held";
+        await using var driver = await ModernMcpProcessDriver.StartAsync(QuickEvaluateOptions(pauseMode));
+        var owner = new JsonObject { ["muxSessionId"] = "smoke-running-evaluation-owner" };
+        await StartQuickEvaluateSessionAsync(driver, owner);
+        try
+        {
+            var args = new JsonObject { ["plan"] = JsonNode.Parse("""
+                {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"running","transitions":[{
+                  "settle":{"idle_ms":0},"probes":[{"kind":"debug.evaluate","phase":"after","expression":"tupleVar"}]}]}]}
+                """) };
+            var before = (await driver.ReadNativeActionsAsync()).Count;
+            var validation = await LegacyConsoleCallAsync(driver, "runtime_smoke_validate_plan", args, owner);
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(before), a => a.Command is "pause" or "evaluate" or "continue");
+
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var pending = LegacyConsoleCallAsync(driver, "run_runtime_smoke", args, owner);
+            var pause = driver.WaitForFixtureRecordAsync("pause-stop-gated", deadline.Token);
+            if (await Task.WhenAny(pending, pause) == pending)
+            {
+                await deadline.CancelAsync();
+                Assert.Fail($"Smoke returned before requesting the owned pause: {await pending}");
+            }
+            await pause;
+            Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(before), a => a.Command is "evaluate" or "continue");
+            driver.ReleasePauseStoppedEvent();
+            var result = await pending.WaitAsync(deadline.Token);
+            var probe = result["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            var actions = (await driver.ReadNativeActionsAsync()).Skip(before)
+                .Where(a => a.Command is "pause" or "stackTrace" or "evaluate" or "continue").ToArray();
+            if (breakpoint)
+            {
+                Assert.Equal(new[] { "pause" }, actions.Select(a => a.Command));
+                Assert.Equal("BLOCKED", (string?)probe?["status"]);
+                Assert.Null(probe?["value"]);
+            }
+            else
+            {
+                Assert.Equal(new[] { "pause", "stackTrace", "evaluate", "continue" }, actions.Select(a => a.Command));
+                Assert.Equal(1, (int?)JsonNode.Parse(actions[2].Detail!)?["arguments"]?["frameId"]);
+                Assert.Equal("PASS", (string?)probe?["status"]);
+                Assert.Equal("(\"test\", 123)", (string?)probe?["value"]);
+            }
+            var state = await LegacyConsoleCallAsync(driver, "get_debug_state", new JsonObject(), owner);
+            Assert.Equal(breakpoint ? "stopped" : "running", (string?)state["state"]);
+        }
+        finally
+        {
+            driver.ReleasePauseStoppedEvent();
+            await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
+        }
+    }
+
     [Fact]
     public async Task LegacyCompat_QuickEvaluate_RunningWaitsForStopEvaluatesFrameAndResumesOnce()
     {

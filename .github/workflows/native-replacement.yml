@@ -1105,7 +1105,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhases|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluation|FullyQualifiedName~LegacyRuntimeSmoke_Evaluate|FullyQualifiedName~LegacyRuntimeSmoke_CancelledEvaluation'
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause' || 'FullyQualifiedName~LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause|FullyQualifiedName~LegacyCompat_QuickEvaluate|FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhases|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluation|FullyQualifiedName~LegacyRuntimeSmoke_Evaluate|FullyQualifiedName~LegacyRuntimeSmoke_CancelledEvaluation' }}'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Check stale and fresh original launch diagnostics
