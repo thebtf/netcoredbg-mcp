@@ -166,27 +166,32 @@ async def observe_explicit_hygiene(
     trace_id = trace.get("id")
     if not isinstance(trace_id, str) or not trace_id:
         raise ValueError("The real tracepoint was not identified")
+    async def wait_trace():
+        while not _trace_values(
+            await read("waitTrace", "get_trace_log", {}), source, trace_line, trace_id
+        ):
+            await asyncio.sleep(0.15)
+
     try:
-        async with asyncio.timeout(12):
-            while not _trace_values(
-                await read("waitTrace", "get_trace_log", {}), source, trace_line, trace_id
-            ):
-                await asyncio.sleep(0.15)
-    except TimeoutError as error:
+        await asyncio.wait_for(wait_trace(), 12)
+    except asyncio.TimeoutError as error:
         raise ValueError(
             "The owned heartbeat produced no real trace entry before hygiene"
         ) from error
 
+    async def wait_exception_stop():
+        while (observed := await state("exceptionState"))["state"] == "running":
+            require(
+                not completions[0].exists(),
+                "The enabled filter did not stop before the first catch",
+            )
+            await asyncio.sleep(0.1)
+        return observed
+
     requests[0].touch(exist_ok=False)
     try:
-        async with asyncio.timeout(12):
-            while (exception_stop := await state("exceptionState"))["state"] == "running":
-                require(
-                    not completions[0].exists(),
-                    "The enabled filter did not stop before the first catch",
-                )
-                await asyncio.sleep(0.1)
-    except TimeoutError as error:
+        exception_stop = await asyncio.wait_for(wait_exception_stop(), 12)
+    except asyncio.TimeoutError as error:
         raise ValueError(
             "The armed caught throw produced no observable first-chance stop"
         ) from error

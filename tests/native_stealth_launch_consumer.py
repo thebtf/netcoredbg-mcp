@@ -23,6 +23,7 @@ FRAME = (245, 245, 220)
 FILETIME_EPOCH_TICKS = 504911232000000000
 # Fixture UTC and the Python sampler round different Windows clocks.
 CLOCK_TICK = 160_000
+POST_RELEASE_SECONDS = 5
 TOOLS = {
     "start_debug",
     "get_debug_state",
@@ -515,9 +516,7 @@ async def positive_tools(wire, samples, original_dir, original, target, candidat
         )
 
     before = samples.take("before-explicit-activation")
-    require(
-        matches(before, original), "the target was already in foreground before explicit activation"
-    )
+    require_quiet(samples.rows, start, original)
     activated = await call(wire, "ui_bring_to_front", {})
     after = samples.take("after-explicit-activation")
     require(
@@ -643,7 +642,7 @@ async def launch(
             matches(samples.take("replacement-staged-without-activation"), original),
             "replacement stole foreground before launch",
         )
-    samples.take("release-held-debuggee")
+    release = samples.take("release-held-debuggee")
     signal(target_dir, "stealth.release")
     shown = await await_stage(target_dir, "released", timeout=5)
     target = samples.window(shown["hwnd"])
@@ -670,7 +669,8 @@ async def launch(
             "the exact original HWND did not retire with the admitted debuggee foreground",
         )
     shown_at = time.monotonic()
-    settle_at = max(published + 5.6, shown_at + 5.6 if case == "foreign" else shown_at + 0.8)
+    settle_at = max(published + 5.6, release["monotonicNs"] / 1_000_000_000 + POST_RELEASE_SECONDS,
+                    shown_at + (5.6 if case == "foreign" else 0.8))
     await asyncio.sleep(max(0, settle_at - time.monotonic()))
     state = await call(wire, "get_debug_state", {})
     require(state_pid(state) == target["pid"], "public DAP state names a different debuggee")

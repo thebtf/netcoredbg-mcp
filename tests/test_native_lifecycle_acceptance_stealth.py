@@ -346,6 +346,19 @@ def test_positive_launch_restoration_tracks_the_entire_owned_startup(tmp_path, m
             prove_stealth(tmp_path, identity)
 
 
+def test_foreground_must_stay_original_when_denial_guard_releases(tmp_path):
+    identity = archive(tmp_path)
+    directory = tmp_path / "stealth"
+    path = directory / "candidate-positive-foreground.json"
+    rows = read(path)
+    index = next(i for i, row in enumerate(rows) if row["stage"] == "before-explicit-activation")
+    target = read(directory / "candidate-positive-proof.json")["target"]
+    rows.insert(index, {**rows[index], "stage": None, "window": target})
+    save(path, rows)
+    with pytest.raises(ValueError, match="foreground or pointer moved"):
+        prove_stealth(tmp_path, identity)
+
+
 def test_foreign_window_must_remain_foreground_until_target_release(tmp_path):
     identity = archive(tmp_path)
     directory = tmp_path / "stealth"

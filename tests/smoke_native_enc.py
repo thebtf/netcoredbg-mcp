@@ -21,7 +21,7 @@ from mcp.shared.message import SessionMessage
 from netcoredbg_mcp import windows_process_owner as native
 
 _AUDITED_FIXTURE_SHA256 = {
-    "Program.cs": "0a3f5fb02958dbd4ca41c38ce6942db3641f8f442e0c56d931195b0008ec0fae",
+    "Program.cs": "95344c4753b19d6e1007382b69ea0ee6e499f7bb0aa96c96e71ff13650247af5",
     "NativePauseApp.csproj": "0aed8be5160e596c483ee53f51d9a82d2944ff5782b0668f47b34c18708a133d",
 }
 _UNCONFIRMED_OWNERS: list[Any] = []

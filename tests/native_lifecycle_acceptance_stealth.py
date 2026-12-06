@@ -14,6 +14,7 @@ from .native_stealth_launch_consumer import (
     CLOCK_TICK,
     FRAME,
     MARKER,
+    POST_RELEASE_SECONDS,
     hover_refusal,
     matches,
     png_result,
@@ -328,7 +329,7 @@ def prove_cell(directory, label, case, proof, historical, identity):
     require(before < after < release < settled and matches(rows[before], original) and matches(rows[after], original)
             and matches(rows[stage("original-ready")], original) and stage("original-ready") < before
             and rows[before]["monotonicNs"] <= launch[1] <= launch[2] <= rows[after]["monotonicNs"]
-            and rows[release]["monotonicNs"] + 5_000_000_000 <= state[1] <= state[2] <= rows[settled]["monotonicNs"]
+            and rows[release]["monotonicNs"] + POST_RELEASE_SECONDS * 1_000_000_000 <= state[1] <= state[2] <= rows[settled]["monotonicNs"]
             and fixture_window(original_ready, original) and fixture_window(target_released, target)
             and foreign_ready["visible"] is False and foreign_ready["hwnd"] == 0
             and target_ready["visible"] is False and target_ready["hwnd"] == 0
@@ -454,8 +455,8 @@ def prove_cell(directory, label, case, proof, historical, identity):
                     and "not supported" in (later[0].error or "").lower(),
                     "Raw hover outcomes do not distinguish denied and successful activation")
             guarded = bracket("before-guarded-denial", "after-guarded-denial", denial, retained)
-            require_quiet(guarded, 0, original)
             active = bracket("before-explicit-activation", "after-explicit-activation", activation, activation)
+            require_quiet(rows[rows.index(guarded[0]):rows.index(active[0]) + 1], 0, original)
             require(matches(active[0], original) and matches(active[-1], target)
                     and [active[0], active[-1]] == proof["activationBracket"],
                     "Explicit activation did not independently move foreground to the same target")

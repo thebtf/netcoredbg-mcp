@@ -10,6 +10,7 @@ import zipfile
 
 from .installed_python_reference import DIGEST, RELEASE, TESTS, release_counts
 from .installed_reference_compare import differences, verify_negative_controls
+from .native_installed_pair import sha256, stream_sha256
 from .native_replacement_inventory import inventory
 from .native_replacement_probe import MARKER, PROFILE, SOURCE
 from .native_replacement_provenance import attach_origins
@@ -38,11 +39,6 @@ def encoded(obj):
 
 def digest(obj):
     return hashlib.sha256(encoded(obj)).hexdigest()
-
-
-def sha256(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def load(path):
@@ -82,7 +78,7 @@ def identity(package, sha, runner_image, run_id, attempt, job_id, *, paired=True
             "incomplete native package",
         )
         with archive.open(HOST) as stream:
-            host_sha = hashlib.sha256(stream.read()).hexdigest()
+            host_sha = stream_sha256(stream)
     return {
         "card": CARD,
         "platform": PLATFORM,

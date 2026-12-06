@@ -1912,7 +1912,7 @@ jobs:
           --results-directory "${{ runner.temp }}/ncd-037-managed"
 
       - name: Verify Linux admission, original CLR FIFO leases and their cleanup without a desktop
-        if: matrix.platform == 'linux-x64' && (inputs.lifecycle_journey == 'attach' || env.LIFECYCLE_JOURNEY == 'compound')
+        if: matrix.platform == 'linux-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed' || env.LIFECYCLE_JOURNEY == 'compound')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true
           --filter 'FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LinuxClrAttachPipeLeaseTests|FullyQualifiedName~LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions|FullyQualifiedName~PassiveStockAdapterStageTests'
