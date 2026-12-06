@@ -14,10 +14,10 @@ internal static class LegacyRuntimeSmokeV2
     private static readonly Regex FullField = new(@"^\{([A-Za-z_][A-Za-z0-9_]*)\}$", RegexOptions.CultureInvariant);
     private static readonly Regex SafeExpression = new("^\\s*[+-]?\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*(?:\\[\\s*(?:\\d+|\"[^\"]*\"|'[^']*')\\s*\\])*)(?:\\.[A-Za-z_][A-Za-z0-9_]*(?:\\[\\s*(?:\\d+|\"[^\"]*\"|'[^']*')\\s*\\])*)*|(?:\\d+(?:\\.\\d+)?|true|false|null|None|\"[^\"]*\"|'[^']*'))(?:\\s*[+\\-*/]\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*(?:\\[\\s*(?:\\d+|\"[^\"]*\"|'[^']*')\\s*\\])*)(?:\\.[A-Za-z_][A-Za-z0-9_]*(?:\\[\\s*(?:\\d+|\"[^\"]*\"|'[^']*')\\s*\\])*)*|(?:\\d+(?:\\.\\d+)?|true|false|null|None|\"[^\"]*\"|'[^']*')))*\\s*\\z", RegexOptions.CultureInvariant);
 
-    internal static JsonObject Validate(JsonObject plan)
+    internal static JsonObject Validate(JsonObject plan, out List<JsonObject> generated)
     {
         var errors = new List<string>();
-        var generated = Generate(plan, errors);
+        generated = Generate(plan, errors);
         var declared = plan["cases"] as JsonArray;
         var cases = new List<JsonNode?>();
         if (declared is not null) cases.AddRange(declared);

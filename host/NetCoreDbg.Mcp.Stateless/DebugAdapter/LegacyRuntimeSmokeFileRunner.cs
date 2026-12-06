@@ -16,15 +16,22 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     private const int MaxEvidenceBytes = 255 * 1024;
 
-    internal static JsonObject Validate(JsonNode? plan)
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported after-only probes per case. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; no cleanup steps. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+
+    private sealed record SmokeCase(JsonObject Data, JsonObject Transition, JsonArray Probes, int? WaitMs, int SettleMs);
+
+    internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _);
+
+    private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable)
     {
-        var result = LegacyRuntimeSmokeValidation.ValidateNative(plan);
-        result["accepted_action_kinds"] = new JsonArray("ui.noop");
+        executable = [];
+        var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
+        result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
         result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate");
         result["accepted_probe_phases"] = new JsonArray("after");
-        result["native_execution_subset"] = "One v2 case with up to 16 after-only file.json (local regular files on Windows and Linux), output.since, output.field, or debug.evaluate probes in order; evaluation requires a selected stopped frame and can execute code. Optional ui.noop, default budgets, and no cleanup. Validation vocabulary does not imply broader execution support.";
+        result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
-        string? reason = Unsupported(plan);
+        string? reason = Unsupported(plan, generated, executable);
         if (reason is not null)
         {
             result["status"] = "BLOCKED";
@@ -34,39 +41,83 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 ["reason"] = reason,
                 ["requested"] = new JsonObject(),
-                ["accepted"] = new JsonObject { ["native_subset"] = "one v2 case with up to 16 supported after-only probes, optional ui.noop and default budgets, and no cleanup" },
+                ["accepted"] = new JsonObject { ["native_subset"] = ExecutionSubset },
                 ["next_step"] = "Use a supported plan or run this plan with the Python runtime."
             };
-        }
-        else
-        {
-            result["status"] = "PASS";
-            result["can_run"] = true;
         }
         return result;
     }
 
-    private static string? Unsupported(JsonNode? plan)
+    private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable)
     {
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
-        if (!Only(root, "schema", "name", "description", "cases", "budgets")) return "unsupported plan field";
-        if (root.ContainsKey("budgets") && (root["budgets"] is not JsonObject budgets || !Only(budgets, "max_actions", "max_elapsed_seconds") || budgets.Count != 2 || !IntegerEquals(budgets["max_actions"], 1) || !IntegerEquals(budgets["max_elapsed_seconds"], 5))) return "only default budgets max_actions=1 and max_elapsed_seconds=5 are supported";
-        if (root["cases"] is not JsonArray { Count: 1 } cases || cases[0] is not JsonObject item) return "exactly one case is supported";
-        if (!Only(item, "id", "transitions")) return "unsupported case field";
-        if (item["id"] is not null && Text(item["id"]) is null) return "case id must be a string";
-        if (item["transitions"] is not JsonArray { Count: 1 } transitions || transitions[0] is not JsonObject transition) return "exactly one transition is supported";
-        if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
-        if (transition.ContainsKey("action") && (transition["action"] is not JsonObject action || !Only(action, "kind") || Text(action["kind"]) != "ui.noop")) return "only ui.noop without extra action fields is supported";
-        if (transition["id"] is not null && Text(transition["id"]) is null) return "transition id must be a string";
-        if (transition.ContainsKey("settle") && (transition["settle"] is not JsonObject settle || !Only(settle, "idle_ms") || (settle.ContainsKey("idle_ms") && (settle["idle_ms"] is not JsonValue idle || !idle.TryGetValue<int>(out int ms) || ms != 0)))) return "only settle idle_ms=0 or the default settle is supported";
-        if (transition["probes"] is not JsonArray { Count: >= 1 and <= 16 } probes) return "one to 16 probes are supported";
-        foreach (var node in probes)
+        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets")) return "unsupported plan field";
+        if (root["budgets"] is JsonObject budgets && !Only(budgets, "max_actions", "max_elapsed_seconds")) return "unsupported budget field";
+        if (root["generate"] is JsonObject generate && !Only(generate, "template", "matrix", "id_pattern")) return "unsupported generate field";
+        foreach (var (item, rendered) in Cases(root, generated))
         {
-            if (node is not JsonObject candidate) return "each probe must be an object";
-            string? reason = UnsupportedProbe(candidate);
-            if (reason is not null) return reason;
+            if (!(rendered ? Only(item, "id", "transitions", "rendered_from") : Only(item, "id", "transitions"))) return "unsupported case field";
+            if (item["id"] is not null && Text(item["id"]) is null) return "case id must be a string";
+            if (item["transitions"] is not JsonArray { Count: 1 } transitions || transitions[0] is not JsonObject transition) return "exactly one transition per case is supported";
+            if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
+            if (transition["id"] is not null && Text(transition["id"]) is null) return "transition id must be a string";
+            int? waitMs = null;
+            if (transition.ContainsKey("action"))
+            {
+                if (transition["action"] is not JsonObject action) return "unsupported action";
+                switch (Text(action["kind"]))
+                {
+                    case "noop" or "ui.noop" when Only(action, "kind"):
+                        break;
+                    case "wait" when Only(action, "kind", "idle_ms"):
+                        if (!TryWaitDuration(action, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
+                        waitMs = duration;
+                        break;
+                    default:
+                        return "only noop, ui.noop and wait without extra action fields are supported";
+                }
+            }
+            int settleMs = 250;
+            if (transition.ContainsKey("settle"))
+            {
+                if (transition["settle"] is not JsonObject settle || !Only(settle, "idle_ms")) return "only settle idle_ms=0 or the default settle is supported";
+                if (settle.ContainsKey("idle_ms"))
+                {
+                    if (settle["idle_ms"] is not JsonValue idle || !idle.TryGetValue<int>(out int ms) || ms != 0) return "only settle idle_ms=0 or the default settle is supported";
+                    settleMs = 0;
+                }
+            }
+            if (transition["probes"] is not JsonArray { Count: >= 1 and <= 16 } probes) return "one to 16 probes are supported";
+            foreach (var node in probes)
+            {
+                if (node is not JsonObject candidate) return "each probe must be an object";
+                string? reason = UnsupportedProbe(candidate);
+                if (reason is not null) return reason;
+            }
+            executable.Add(new SmokeCase(item, transition, probes, waitMs, settleMs));
         }
         return null;
+    }
+
+    private static bool TryWaitDuration(JsonObject action, out int duration)
+    {
+        duration = 0;
+        if (!action.TryGetPropertyValue("idle_ms", out var raw)) return true;
+        long ms;
+        bool valid = Text(raw) is string text
+            ? long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out ms)
+            : JsonIntegerInput.TryRead(raw, out ms);
+        if (!valid || ms is < 0 or > int.MaxValue) return false;
+        duration = (int)ms;
+        return true;
+    }
+
+    private static IEnumerable<(JsonObject Case, bool Rendered)> Cases(JsonObject root, List<JsonObject>? generated = null)
+    {
+        if (root["cases"] is JsonArray declared)
+            foreach (var item in declared.OfType<JsonObject>()) yield return (item, false);
+        if (root["generate"] is not null)
+            foreach (var item in generated ?? LegacyRuntimeSmokeV2.Generate(root, [])) yield return (item, true);
     }
 
     private static string? UnsupportedProbe(JsonObject probe)
@@ -123,15 +174,18 @@ internal static class LegacyRuntimeSmokeFileRunner
         { return false; }
     }
 
-    private static JsonArray? Probes(JsonNode? plan) =>
-        plan is JsonObject root && root["cases"] is JsonArray { Count: 1 } cases && cases[0] is JsonObject item
-        && item["transitions"] is JsonArray { Count: 1 } transitions && transitions[0] is JsonObject transition
-        && transition["probes"] is JsonArray probes ? probes : null;
+    private static IEnumerable<JsonObject> Probes(JsonNode? plan)
+    {
+        if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") yield break;
+        foreach (var (item, _) in Cases(root))
+            if (item["transitions"] is JsonArray transitions)
+                foreach (var transition in transitions.OfType<JsonObject>())
+                    if (transition["probes"] is JsonArray probes)
+                        foreach (var probe in probes.OfType<JsonObject>()) yield return probe;
+    }
 
-    internal static bool UsesOutput(JsonNode? plan) => Probes(plan)?.Any(node =>
-        node is JsonObject probe && Text(probe["kind"]) is "output.since" or "output.field") == true;
-    internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan)?.Any(node =>
-        node is JsonObject probe && Text(probe["kind"]) == "debug.evaluate") == true;
+    internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
+    internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
 
     private static bool Patterns(JsonNode? node) => node is null ||
         (node is JsonArray { Count: <= 256 } items && items.All(item => Text(item) is string text && text.Length <= 4096));
@@ -139,239 +193,301 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static Task<JsonObject> RunAsync(JsonNode? plan, CancellationToken cancellationToken) =>
         RunAsync(plan, cancellationToken, null);
 
-
     internal static async Task<JsonObject> RunAsync(JsonNode? plan, CancellationToken cancellationToken,
         Func<JsonObject, CancellationToken, Task<JsonObject>>? probeObserver, LegacyRuntimeSmokeEffect? effect = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.StartNew();
-        JsonObject admission = Validate(plan);
+        JsonObject admission = Prepare(plan, out var executable);
         if (Text(admission["status"]) != "PASS")
         {
             admission["cleanup"] = Cleanup();
             return admission;
         }
-        var root = (JsonObject)plan!;
-        var item = (JsonObject)((JsonArray)root["cases"]!)[0]!;
-        var transition = (JsonObject)((JsonArray)item["transitions"]!)[0]!;
-        var probes = (JsonArray)transition["probes"]!;
-        var idleMs = transition["settle"] is JsonObject settle && settle.ContainsKey("idle_ms") ? 0 : 250;
-        bool budgeted = root.ContainsKey("budgets");
-        using var budgetCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (budgeted)
+
+        var budgets = plan!["budgets"] as JsonObject;
+        BigInteger? maxActions = budgets?["max_actions"] is { } actionsLimit
+            ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
+        double? maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsedLimit
+            ? double.Parse(elapsedLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
+        using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var finished = new CancellationTokenSource();
+        var deadline = maxSeconds is double seconds
+            ? ExpireAsync(seconds, started, execution, finished.Token) : Task.CompletedTask;
+        var executionToken = execution.Token;
+        var cases = new JsonArray();
+        var refs = new JsonArray();
+        var cleanup = Cleanup();
+        cleanup["failed_case_cleanups"] = new JsonArray();
+        var result = new JsonObject
         {
-            var remaining = TimeSpan.FromSeconds(5) - started.Elapsed;
-            if (remaining <= TimeSpan.Zero) budgetCancellation.Cancel();
-            else budgetCancellation.CancelAfter(remaining);
-        }
-        var executionToken = budgetCancellation.Token;
-        var actions = new JsonArray();
-        var metricClock = Stopwatch.StartNew();
-        var observed = new JsonArray();
-        bool settled = false;
-        bool timedOut = false;
-        bool unknownEffect = false;
-        string? fileCleanupFailure = null;
-        LegacyJsonPathException? evaluationFailure = null;
-        LinuxFileObservationSession? fileObservation = null;
-        if (OperatingSystem.IsLinux() && probes.Any(node => Text(node?["kind"]) == "file.json"))
-            fileObservation = new LinuxFileObservationSession();
+            ["completed_steps"] = new JsonArray(),
+            ["failed_assertions"] = new JsonArray(),
+            ["cleanup"] = cleanup,
+            ["evidence_refs"] = refs,
+            ["generated_case_count"] = admission["generated_case_count"]?.DeepClone(),
+            ["cases"] = cases,
+            ["baseline"] = null,
+            ["metrics_thresholds"] = null
+        };
+        foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
+            if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
+
+        int actionCount = 0;
+        string status = "PASS";
+        string reason = "runtime smoke v2 scenario passed";
         try
         {
-            try
+            foreach (var item in executable)
             {
-                executionToken.ThrowIfCancellationRequested();
-                if (transition.ContainsKey("action"))
-                    actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
-                if (idleMs != 0) await Task.Delay(idleMs, executionToken).ConfigureAwait(false);
-                settled = true;
-                metricClock.Stop();
-                foreach (var node in probes)
+                cancellationToken.ThrowIfCancellationRequested();
+                if (maxActions is BigInteger limit && actionCount >= limit)
                 {
-                    var probe = (JsonObject)node!;
-                    executionToken.ThrowIfCancellationRequested();
-                    var observation = Text(probe["kind"]) is "output.since" or "output.field" or "debug.evaluate"
-                        ? probeObserver is null
-                            ? new JsonObject { ["name"] = Text(probe["name"]) ?? Text(probe["kind"]), ["kind"] = Text(probe["kind"]), ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
-                            : await probeObserver(probe, executionToken).ConfigureAwait(false)
-                        : await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
-                    cancellationToken.ThrowIfCancellationRequested();
-                    observed.Add(observation);
-                    // A returned evaluation observation is an observed outcome: a dispatched
-                    // evaluation whose result arrived is known, so a later deadline cannot make it
-                    // unconfirmed. A confirmed PASS or a definitive FAIL both resolve the effect.
-                    if (Text(probe["kind"]) == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
-                        effect?.MarkEvaluationResolved();
-                    if (fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null)
-                    {
-                        unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
-                        break;
-                    }
-                    if (observation["outcome_unknown"]?.GetValue<bool>() == true)
-                    {
-                        unknownEffect = true;
-                        break;
-                    }
-                    if (budgeted && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5))) { timedOut = true; break; }
+                    (status, reason) = ("IMPASSE", "action budget exhausted");
+                    break;
                 }
-            }
-            catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
-            {
-                evaluationFailure = ex;
-            }
-            catch (OperationCanceledException) when (budgeted && !cancellationToken.IsCancellationRequested && executionToken.IsCancellationRequested)
-            {
-                timedOut = true;
+                if (DeadlineExpired())
+                {
+                    (status, reason) = ("IMPASSE", TimeoutReason(effect));
+                    break;
+                }
+
+                var actions = new JsonArray();
+                var observed = new JsonArray();
+                var metricClock = Stopwatch.StartNew();
+                bool settled = false;
+                bool timedOut = false;
+                bool unknownEffect = false;
+                LegacyJsonPathException? evaluationFailure = null;
+                LinuxFileObservationSession? fileObservation = null;
+                try
+                {
+                    CheckDeadline();
+                    if (item.WaitMs is int waitMs)
+                    {
+                        var actionClock = Stopwatch.StartNew();
+                        if (waitMs != 0) await Task.Delay(waitMs, executionToken).ConfigureAwait(false);
+                        CheckDeadline();
+                        actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = actionClock.ElapsedMilliseconds });
+                    }
+                    else if (item.Transition.ContainsKey("action"))
+                        actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
+                    if (item.SettleMs != 0) await Task.Delay(item.SettleMs, executionToken).ConfigureAwait(false);
+                    CheckDeadline();
+                    settled = true;
+                    metricClock.Stop();
+                    foreach (var probe in item.Probes.OfType<JsonObject>())
+                    {
+                        CheckDeadline();
+                        string kind = Text(probe["kind"])!;
+                        JsonObject observation;
+                        if (kind == "file.json")
+                        {
+                            if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
+                            observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            observation = probeObserver is null
+                                ? new JsonObject { ["name"] = Text(probe["name"]) ?? kind, ["kind"] = kind, ["status"] = "BLOCKED", ["reason"] = "probe observation is unavailable" }
+                                : await probeObserver(probe, executionToken).ConfigureAwait(false);
+                        }
+                        if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
+                            effect?.MarkEvaluationResolved();
+                        cancellationToken.ThrowIfCancellationRequested();
+                        observed.Add(observation);
+                        unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
+                        if (unknownEffect || fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null) break;
+                        CheckDeadline();
+                    }
+                }
+                catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
+                {
+                    evaluationFailure = ex;
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
+                {
+                    timedOut = true;
+                    observed.Clear();
+                }
+                finally
+                {
+                    metricClock.Stop();
+                    if (fileObservation is not null) await fileObservation.DisposeAsync().ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                string? workerReason = fileObservation?.CleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
+                if (evaluationFailure is not null && workerReason is null)
+                {
+                    var failure = LegacyRuntimeSmokeRuns.SelectionFailure(evaluationFailure, admission, started.ElapsedMilliseconds, Cleanup());
+                    result["exception"] = failure["exception"]!.DeepClone();
+                    (status, reason) = ("FAIL", Text(failure["reason"])!);
+                    UpdateSummary();
+                    if (BoundedBytes(result, MaxEvidenceBytes) is null) return failure;
+                    break;
+                }
+                bool unconfirmedEffect = effect?.EvaluationUnresolved == true && (timedOut || unknownEffect);
+                if (unconfirmedEffect) MarkUnconfirmed(cleanup);
+                if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
+                actionCount += actions.Count;
+                long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
+                var fileBudget = new FileEvidenceBudget(observed, item.Probes);
+                int priorRefs = refs.Count;
+                while (true)
+                {
+                    var (caseResult, caseStatus, caseReason) = ProjectCase(item, actions, observed, refs,
+                        latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, unconfirmedEffect, workerReason);
+                    cases.Add(caseResult);
+                    status = caseStatus;
+                    reason = status == "PASS" ? "runtime smoke v2 scenario passed" : caseReason;
+                    UpdateSummary();
+                    // Reserve room for a later cutoff to replace the run summary without losing earlier cases.
+                    if (BoundedBytes(result, MaxEvidenceBytes - 1024) is not null) break;
+                    cases.RemoveAt(cases.Count - 1);
+                    while (refs.Count > priorRefs) refs.RemoveAt(refs.Count - 1);
+                    if (fileBudget.HasValues)
+                    {
+                        observed.Parent!.AsObject().Remove("after");
+                        fileBudget.BlockLargest(observed);
+                        continue;
+                    }
+                    result["case_evidence_omitted"] = true;
+                    if (unknownEffect) reason = "Evaluation outcome is unknown. Do not retry automatically.";
+                    else if (!timedOut && workerReason is null)
+                        (status, reason) = ("BLOCKED", "The complete case evidence exceeds the native response budget.");
+                    break;
+                }
+                if (status != "PASS") break;
             }
         }
         finally
         {
-            metricClock.Stop();
-            // The worker is drained on every exit path, so its ownership is either confirmed by
-            // an observed exit or reported as unconfirmed. Every wait here is bounded.
-            if (fileObservation is not null)
-            {
-                try { await fileObservation.DisposeAsync().ConfigureAwait(false); }
-                finally { fileCleanupFailure = fileObservation.CleanupFailure; }
-            }
+            finished.Cancel();
+            await deadline.ConfigureAwait(false);
         }
         cancellationToken.ThrowIfCancellationRequested();
-        if (evaluationFailure is not null && fileCleanupFailure is null && LinuxFileObservationOwnership.Shared.UnresolvedReason is null)
-            return LegacyRuntimeSmokeRuns.SelectionFailure(evaluationFailure, admission, started.ElapsedMilliseconds, Cleanup());
-        if (timedOut) observed.Clear();
-        var fileBudget = observed.Any(node => Text(node?["kind"]) == "file.json") ? new FileEvidenceBudget(observed, probes) : null;
-        while (true)
+        UpdateSummary();
+        return result;
+
+        bool DeadlineExpired() => maxSeconds is double limit &&
+            (executionToken.IsCancellationRequested || started.Elapsed.TotalSeconds >= limit);
+
+        void CheckDeadline()
         {
-            var result = ProjectResult();
-            var fits = fileBudget?.HasValues != true || BoundedBytes(result, MaxEvidenceBytes) is not null;
-            cancellationToken.ThrowIfCancellationRequested();
-            if (budgeted && !timedOut && (executionToken.IsCancellationRequested || started.Elapsed >= TimeSpan.FromSeconds(5)))
-            {
-                timedOut = true;
-                observed.Parent?.AsObject().Remove("after");
-                observed.Clear();
-                return ProjectResult();
-            }
-            if (fits) return result;
-            // The exact envelope (including keys, escaped metadata and evidence refs) did
-            // not fit. Reproject without rerunning a probe or losing cleanup information.
-            observed.Parent?.AsObject().Remove("after");
-            fileBudget!.BlockLargest(observed);
+            executionToken.ThrowIfCancellationRequested();
+            if (DeadlineExpired()) throw new OperationCanceledException(executionToken);
         }
 
-        JsonObject ProjectResult()
+        void UpdateSummary()
         {
-            JsonObject? selectedFailure = null;
-            int failureRank = 0;
-            foreach (var row in observed.OfType<JsonObject>())
+            long elapsed = started.ElapsedMilliseconds;
+            result["status"] = status;
+            result["reason"] = reason;
+            result["elapsed_ms"] = elapsed;
+            result["action_count"] = actionCount;
+            var compact = new JsonObject
             {
-                int rank = Text(row["status"]) switch { "FAIL" => 3, "BLOCKED" => 2, "IMPASSE" => 1, "PASS" => 0, _ => 2 };
-                if (rank > failureRank || row["outcome_unknown"]?.GetValue<bool>() == true)
-                { failureRank = rank; selectedFailure = row; }
-            }
-            // An unowned-until-exit worker is a cleanup failure, not a passing run: it is reported
-            // in the status, every cleanup block and the compact payload.
-            string? workerReason = fileCleanupFailure ?? LinuxFileObservationOwnership.Shared.UnresolvedReason;
-            string status = unknownEffect ? "IMPASSE" : workerReason is not null ? "FAIL"
-                : timedOut ? "IMPASSE"
-                : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
-            string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Evaluation outcome is unknown. Do not retry automatically."
-                : workerReason is not null ? workerReason
-                : timedOut ? TimeoutReason(effect)
-                : status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed";
-            string caseReason = status == "PASS" ? "case passed" : reason;
-            string resultReason = status == "PASS" ? "runtime smoke v2 scenario passed" : reason;
-            var after = new JsonObject();
-            var diff = new JsonObject();
-            var refs = new JsonArray();
-            for (int i = 0; i < observed.Count; i++)
-            {
-                var probe = (JsonObject)probes[i]!;
-                var observation = (JsonObject)observed[i]!;
-                string kind = Text(probe["kind"])!;
-                string name = Text(probe["name"]) is string n && n.Length > 0 ? n : kind;
-                string key = ProbeKey(probe);
-                observation["path"] = key;
-                // One rule for both maps is enough: the v2 contract refuses a plan with two
-                // after-phase probes whose path is `kind` and `name` joined the same way, so no
-                // earlier row can hold a key this loop writes again.
-                JsonNode? value = observation["value"];
-                after[key] = value?.DeepClone();
-                if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
-                if (Text(observation["evidence_ref"]) is string evidence)
-                    refs.Add(new JsonObject { ["case_id"] = item["id"]?.DeepClone(), ["phase"] = "after", ["probe"] = name, ["evidence_ref"] = evidence });
-            }
-            var metrics = Metrics((long)Math.Round(metricClock.Elapsed.TotalMilliseconds));
-            var transitionResult = new JsonObject
-            {
-                ["id"] = transition["id"]?.DeepClone(),
                 ["status"] = status,
                 ["reason"] = reason,
-                ["actions"] = actions.DeepClone(),
-                ["metrics"] = metrics,
-                ["before"] = new JsonObject(),
-                ["after"] = after,
-                ["diff"] = diff,
-                ["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = observed }
-            };
-            if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = idleMs };
-            var caseCleanup = Cleanup();
-            // Only a dispatched evaluation with no observed outcome is an unknown effect. A PASS
-            // confirmed before a later probe's deadline expired stays confirmed.
-            bool unconfirmedEffect = effect?.EvaluationUnresolved == true && (timedOut || unknownEffect);
-            if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
-            if (workerReason is not null) MarkWorkerCleanupUnconfirmed(caseCleanup, workerReason);
-            caseCleanup["case_id"] = Text(item["id"]) ?? "";
-            var caseResult = new JsonObject
-            {
-                ["id"] = item["id"]?.DeepClone(),
-                ["status"] = status,
-                ["reason"] = caseReason,
-                ["actions"] = actions.DeepClone(),
-                ["transitions"] = new JsonArray(transitionResult),
-                ["before"] = new JsonObject(),
-                ["after"] = after.DeepClone(),
-                ["diff"] = diff.DeepClone(),
-                ["metrics"] = metrics.DeepClone(),
-                ["failed_assertions"] = new JsonArray(),
-                ["cleanup"] = caseCleanup
-            };
-            var cleanup = Cleanup();
-            if (unconfirmedEffect) MarkUnconfirmed(cleanup);
-            if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
-            cleanup["failed_case_cleanups"] = new JsonArray();
-            long elapsed = started.ElapsedMilliseconds;
-            var result = new JsonObject
-            {
-                ["status"] = status,
-                ["reason"] = resultReason,
                 ["elapsed_ms"] = elapsed,
-                ["action_count"] = actions.Count,
-                ["completed_steps"] = new JsonArray(),
-                ["failed_assertions"] = new JsonArray(),
-                ["cleanup"] = cleanup,
-                ["evidence_refs"] = refs,
-                ["generated_case_count"] = 0,
-                ["cases"] = new JsonArray(caseResult),
-                ["baseline"] = null,
-                ["metrics_thresholds"] = null
-            };
-            foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
-                if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
-            result["compact"] = new JsonObject
-            {
-                ["status"] = status,
-                ["reason"] = resultReason,
-                ["elapsed_ms"] = elapsed,
-                ["action_count"] = actions.Count,
-                ["generated_case_count"] = 0,
-                ["case_count"] = 1,
+                ["action_count"] = actionCount,
+                ["generated_case_count"] = result["generated_case_count"]?.DeepClone(),
+                ["case_count"] = cases.Count,
                 ["cleanup"] = Compact(cleanup),
                 ["evidence_refs"] = Compact(refs)
             };
-            cancellationToken.ThrowIfCancellationRequested();
-            return result;
+            if (result["exception"] is { } error) compact["exception"] = Compact(error);
+            if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
+            result["compact"] = compact;
         }
+    }
+
+    private static async Task ExpireAsync(double seconds, Stopwatch started, CancellationTokenSource execution,
+        CancellationToken finished)
+    {
+        try
+        {
+            double remaining;
+            while ((remaining = seconds - started.Elapsed.TotalSeconds) > 0)
+                await Task.Delay((int)Math.Clamp(Math.Ceiling(remaining * 1000), 1, int.MaxValue), finished).ConfigureAwait(false);
+            execution.Cancel();
+        }
+        catch (OperationCanceledException) when (finished.IsCancellationRequested) { }
+    }
+
+    private static (JsonObject Result, string Status, string Reason) ProjectCase(SmokeCase item, JsonArray actions,
+        JsonArray observed, JsonArray refs, long latency, bool settled, string? timeout, bool unknownEffect,
+        bool unconfirmedEffect, string? workerReason)
+    {
+        JsonObject? selectedFailure = null;
+        int failureRank = 0;
+        foreach (var row in observed.OfType<JsonObject>())
+        {
+            int rank = Text(row["status"]) switch { "FAIL" => 3, "BLOCKED" => 2, "IMPASSE" => 1, "PASS" => 0, _ => 2 };
+            if (rank > failureRank || row["outcome_unknown"]?.GetValue<bool>() == true)
+            {
+                failureRank = rank;
+                selectedFailure = row;
+            }
+        }
+        string status = unknownEffect ? "IMPASSE" : workerReason is not null ? "FAIL"
+            : timeout is not null ? "IMPASSE"
+            : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
+        string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Evaluation outcome is unknown. Do not retry automatically."
+            : workerReason ?? timeout
+            ?? (status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed");
+        var after = new JsonObject();
+        var diff = new JsonObject();
+        for (int i = 0; i < observed.Count; i++)
+        {
+            var probe = item.Probes[i]!.AsObject();
+            var observation = observed[i]!.AsObject();
+            string kind = Text(probe["kind"])!;
+            string name = Text(probe["name"]) is { Length: > 0 } n ? n : kind;
+            string key = ProbeKey(probe);
+            observation["path"] = key;
+            JsonNode? value = observation["value"];
+            after[key] = value?.DeepClone();
+            if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
+            if (Text(observation["evidence_ref"]) is string evidence)
+                refs.Add(new JsonObject { ["case_id"] = item.Data["id"]?.DeepClone(), ["phase"] = "after", ["probe"] = name, ["evidence_ref"] = evidence });
+        }
+        var metrics = Metrics(latency);
+        var transitionResult = new JsonObject
+        {
+            ["id"] = item.Transition["id"]?.DeepClone(),
+            ["status"] = status,
+            ["reason"] = reason,
+            ["actions"] = actions.DeepClone(),
+            ["metrics"] = metrics,
+            ["before"] = new JsonObject(),
+            ["after"] = after,
+            ["diff"] = diff,
+            ["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = observed }
+        };
+        if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = item.SettleMs };
+        var caseCleanup = Cleanup();
+        if (unconfirmedEffect) MarkUnconfirmed(caseCleanup);
+        if (workerReason is not null) MarkWorkerCleanupUnconfirmed(caseCleanup, workerReason);
+        caseCleanup["case_id"] = Text(item.Data["id"]) ?? "";
+        string caseReason = status == "PASS" ? "case passed" : reason;
+        var result = new JsonObject
+        {
+            ["id"] = item.Data["id"]?.DeepClone(),
+            ["status"] = status,
+            ["reason"] = caseReason,
+            ["actions"] = actions.DeepClone(),
+            ["transitions"] = new JsonArray(transitionResult),
+            ["before"] = new JsonObject(),
+            ["after"] = after.DeepClone(),
+            ["diff"] = diff.DeepClone(),
+            ["metrics"] = metrics.DeepClone(),
+            ["failed_assertions"] = new JsonArray(),
+            ["cleanup"] = caseCleanup
+        };
+        if (item.Data["rendered_from"] is { } rendered) result["rendered_from"] = rendered.DeepClone();
+        return (result, status, caseReason);
     }
 
     /// <summary>
@@ -717,6 +833,5 @@ internal static class LegacyRuntimeSmokeFileRunner
     };
 
     private static bool Only(JsonObject obj, params string[] accepted) => obj.All(pair => accepted.Contains(pair.Key, StringComparer.Ordinal));
-    private static bool IntegerEquals(JsonNode? node, int expected) => node is JsonValue value && value.TryGetValue<int>(out int actual) && actual == expected;
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 }

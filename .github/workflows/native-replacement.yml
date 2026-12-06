@@ -920,16 +920,16 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
-      - name: Exercise published plan file arguments without a desktop
-        if: inputs.scope == 'preflight'
+      - name: Exercise native smoke plan and result contracts without a desktop
+        if: inputs.scope == 'preflight' || inputs.scope == 'smoke-state-matrix'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath|FullyQualifiedName~LegacyRuntimeSmoke_Durable|FullyQualifiedName~LegacyRuntimeSmoke_Invalid|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyCompat_FrameSource_'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
-        if: always() && inputs.scope == 'preflight'
+        if: always() && (inputs.scope == 'preflight' || inputs.scope == 'smoke-state-matrix')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
