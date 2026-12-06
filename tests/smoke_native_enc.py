@@ -21,7 +21,7 @@ from mcp.shared.message import SessionMessage
 from netcoredbg_mcp import windows_process_owner as native
 
 _AUDITED_FIXTURE_SHA256 = {
-    "Program.cs": "fca9f3ec57a01bad6eb437b9f99761ecb5de90a6333890dd81a5f9fc09a20fe3",
+    "Program.cs": "95344c4753b19d6e1007382b69ea0ee6e499f7bb0aa96c96e71ff13650247af5",
     "NativePauseApp.csproj": "0aed8be5160e596c483ee53f51d9a82d2944ff5782b0668f47b34c18708a133d",
 }
 _UNCONFIRMED_OWNERS: list[Any] = []
@@ -394,7 +394,8 @@ async def run(candidate: Path, check: Callable[..., None]) -> None:
         edit_line = unique_line("iteration = unchecked(iteration + 1);")
         break_line = unique_line("if (iteration % 20 == 0)")
         env = os.environ.copy()
-        for key in ("NETCOREDBG_PROJECT_ROOT", "MCP_PROJECT_ROOT"):
+        for key in ("NETCOREDBG_PROJECT_ROOT", "MCP_PROJECT_ROOT", "NCD037_ATTACH_ORACLE_DIR",
+                    "NCD037_HYGIENE_ORACLE_DIR", "NCD_INSTALL_ENTRY_RECEIPT"):
             env.pop(key, None)
         env.update(
             NETCOREDBG_PATH=str(Path(debugger).resolve()),

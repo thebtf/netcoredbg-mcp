@@ -1,9 +1,17 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
+using NetCoreDbg.Mcp.Stateless.DebugAdapter;
+using NetCoreDbg.Mcp.Stateless.NativeScene;
+using ForegroundWindow = (long Hwnd, int Pid, uint ThreadId, long BirthUtcTicks);
+using WindowsProcess = NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession.WindowsNativeSceneProcess;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
+
+internal delegate Task<bool> StealthRestoreHandoff(Func<bool> preparedTargetCurrent, CancellationToken token);
 
 internal static class NativeForeground
 {
@@ -41,12 +49,240 @@ internal static class NativeForeground
         };
     }
 
+    internal static bool IsInForeground(long hwnd, int pid)
+    {
+        var front = GetForegroundWindow();
+        return front.ToInt64() == hwnd && Owner(front) == pid && GetForegroundWindow() == front;
+    }
+
     internal static JsonObject Observe(long hwnd, int pid, bool attempted, bool? apiResult, bool current)
     {
         var front = GetForegroundWindow();
         var foregroundPid = Owner(front);
         return Project(hwnd, pid, front.ToInt64() == hwnd ? foregroundPid : Owner(new IntPtr(hwnd)),
             front == IntPtr.Zero ? null : front.ToInt64(), foregroundPid, attempted, apiResult, current);
+    }
+
+    private static readonly int[] LaunchRestoreSamplesMs = [0, 50, 250, 750, 1750, 3250, 5250];
+    private static readonly TimeSpan LaunchRestoreDeadline = TimeSpan.FromMilliseconds(5500);
+
+    internal sealed class LaunchSnapshot : IDisposable
+    {
+        private PinnedForeground? _pin;
+
+        internal void Capture() => _pin = PinnedForeground.TryCapture();
+
+        internal PinnedForeground? Take()
+        {
+            var captured = _pin;
+            _pin = null;
+            return captured;
+        }
+
+        public void Dispose() => _pin?.Dispose();
+    }
+
+    internal sealed class PinnedForeground : IDisposable
+    {
+        private readonly ForegroundWindow _window;
+        private readonly SafeProcessHandle _process;
+
+        private PinnedForeground(ForegroundWindow window, SafeProcessHandle process) => (_window, _process) = (window, process);
+
+        internal static PinnedForeground? TryCapture()
+        {
+            var hwnd = GetForegroundWindow();
+            var thread = GetWindowThreadProcessId(hwnd, out var pid);
+            if (hwnd == IntPtr.Zero || pid is 0 or > int.MaxValue || thread == 0) return null;
+            var process = WindowsProcess.Open((int)pid);
+            if (TryReadWindow(hwnd, (int)pid, thread, process, out var window) && GetForegroundWindow() == hwnd)
+                return new PinnedForeground(window, process);
+            process.Dispose();
+            return null;
+        }
+
+        public void Dispose() => _process.Dispose();
+
+        internal async Task RestoreAsync(NetCoreDbgSession session, Func<Func<bool>, bool> withAdmission,
+            string requestId, string sessionId, long publishedAt, CancellationToken stop)
+        {
+            string? reason = null;
+            var dispatches = 0;
+            var admittedBirthUtcTicks = 0L;
+            ForegroundWindow foreground = default;
+            ForegroundWindow pendingDispatch = default;
+            ForegroundWindow restoredFrom = default;
+            ForegroundWindow pending = default;
+            NativeSceneTargetIdentity? admitted = null;
+            Task WaitForSample(int sampleMs, CancellationToken token)
+            {
+                var delay = TimeSpan.FromMilliseconds(sampleMs) - Stopwatch.GetElapsedTime(publishedAt);
+                return delay > TimeSpan.Zero ? Task.Delay(delay, token) : Task.CompletedTask;
+            }
+            string? Sample()
+            {
+                string? outcome = null;
+                if (!withAdmission(() =>
+                {
+                    if (stop.IsCancellationRequested || session.NativeUiInvokeAuthorityLost) return false;
+                    if (Stopwatch.GetElapsedTime(publishedAt) > LaunchRestoreDeadline)
+                    {
+                        outcome = "expired";
+                        return true;
+                    }
+                    if (session.TryGetNativeUiInvokeTargetIdentity(out var target))
+                    {
+                        if (admitted is not null && !admitted.Equals(target)) return false;
+                        if (admitted is null)
+                        {
+                            admitted = target;
+                            admittedBirthUtcTicks = NativeUiFallbackDiscovery.StartTicks(target.ProcessIdentity, target.ProcessId);
+                        }
+                    }
+                    else if (admitted is not null) return false;
+
+                    if (admitted is not null && pending.Hwnd != 0 &&
+                        !MatchesLaunchTarget(pending, admitted.ProcessId, admittedBirthUtcTicks))
+                    {
+                        foreground = pending;
+                        outcome = "foreign_foreground";
+                        return true;
+                    }
+                    var sample = RestoreStep(_window, admitted?.ProcessId ?? 0, admittedBirthUtcTicks,
+                        () => !stop.IsCancellationRequested && !session.NativeUiInvokeAuthorityLost &&
+                            (admitted is null || session.TryGetNativeUiInvokeTargetIdentity(out var live) && admitted.Equals(live)),
+                        DestinationCurrent, ReadForeground, Restore);
+                    foreground = sample.Foreground;
+                    if (sample.Dispatched)
+                    {
+                        dispatches++;
+                        pendingDispatch = foreground;
+                    }
+                    outcome = sample.Reason;
+                    if (outcome == "restored" || outcome is null && pendingDispatch.Hwnd != 0 && foreground == _window)
+                    {
+                        restoredFrom = pendingDispatch;
+                        pendingDispatch = default;
+                        outcome = "restored";
+                    }
+                    if (outcome is null && admitted is null && foreground.Hwnd != 0 && foreground != _window)
+                    {
+                        if (pending.Hwnd != 0 && (pending.Pid != foreground.Pid || pending.BirthUtcTicks != foreground.BirthUtcTicks))
+                            outcome = "foreign_foreground";
+                        else pending = foreground;
+                    }
+                    return true;
+                })) return "revoked";
+                return outcome;
+            }
+            try
+            {
+                reason = await RunLaunchRestoreScheduleAsync(WaitForSample, Sample, stop).ConfigureAwait(false);
+                if (reason == "restored") foreground = restoredFrom;
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { reason = "revoked"; }
+            finally
+            {
+                Dispose();
+                if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                {
+                    try
+                    {
+                        Console.Error.WriteLine("NATIVE_STEALTH_RESTORE " + JsonSerializer.Serialize(new
+                        {
+                            requestId,
+                            sessionId,
+                            reason = reason ?? "expired",
+                            dispatches,
+                            destination = TraceWindow(_window),
+                            foreground = TraceWindow(foreground),
+                            targetPid = admitted?.ProcessId,
+                            targetIdentity = admitted?.ProcessIdentity,
+                        }));
+                    }
+                    catch (IOException) { }
+                }
+            }
+        }
+
+        private bool DestinationCurrent() => TryReadWindow(new IntPtr(_window.Hwnd), _window.Pid, _window.ThreadId, _process, out var live) && live == _window;
+
+        private void Restore() => _ = SetForegroundWindow(new IntPtr(_window.Hwnd));
+    }
+
+    internal static async Task<string?> RunLaunchRestoreScheduleAsync(
+        Func<int, CancellationToken, Task> waitForSample, Func<string?> sample, CancellationToken stop)
+    {
+        var restored = false;
+        foreach (var sampleMs in LaunchRestoreSamplesMs)
+        {
+            await waitForSample(sampleMs, stop).ConfigureAwait(false);
+            stop.ThrowIfCancellationRequested();
+            var reason = sample();
+            if (reason == "restored") restored = true;
+            else if (reason is not null) return reason == "expired" && restored ? "restored" : reason;
+        }
+        return restored ? "restored" : null;
+    }
+
+    private static object? TraceWindow(ForegroundWindow window) => window.Hwnd == 0 ? null : new
+    {
+        hwnd = window.Hwnd,
+        pid = window.Pid,
+        birthUtcTicks = window.BirthUtcTicks,
+        threadId = window.ThreadId,
+    };
+
+    private static bool TryReadWindow(IntPtr hwnd, int pid, uint thread, SafeProcessHandle process, out ForegroundWindow window)
+    {
+        window = default;
+        if (!WindowsProcess.IsAlive(process) || !WindowsProcess.TryReadCreationFileTime(process, out var birth) ||
+            GetWindowThreadProcessId(hwnd, out var livePid) != thread || livePid != (uint)pid || !WindowsProcess.IsAlive(process))
+            return false;
+        window = (hwnd.ToInt64(), pid, thread, DateTime.FromFileTimeUtc(birth).Ticks);
+        return true;
+    }
+
+    private static ForegroundWindow ReadForeground()
+    {
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero) return default;
+        var thread = GetWindowThreadProcessId(hwnd, out var pid);
+        if (pid is > 0 and <= int.MaxValue && thread != 0)
+        {
+            using var process = WindowsProcess.Open((int)pid);
+            if (TryReadWindow(hwnd, (int)pid, thread, process, out var window) && GetForegroundWindow() == hwnd) return window;
+        }
+        return (hwnd.ToInt64(), 0, 0, 0);
+    }
+
+    private static bool MatchesLaunchTarget(ForegroundWindow window, int pid, long birthUtcTicks) =>
+        window.Pid == pid && window.BirthUtcTicks == birthUtcTicks;
+
+    internal static (string? Reason, bool Dispatched, ForegroundWindow Foreground) RestoreStep(
+        ForegroundWindow original, int targetPid, long targetBirthUtcTicks, Func<bool> current, Func<bool> originalCurrent,
+        Func<ForegroundWindow> sample, Action restore)
+    {
+        if (!current()) return ("revoked", false, default);
+        var foreground = sample();
+        if (!originalCurrent()) return ("destination_changed", false, foreground);
+        if (foreground.Hwnd == 0 || foreground == original) return (null, false, foreground);
+        if (foreground.Pid == 0) return ("source_changed", false, foreground);
+        if (targetPid == 0) return (null, false, foreground);
+        if (!MatchesLaunchTarget(foreground, targetPid, targetBirthUtcTicks)) return ("foreign_foreground", false, foreground);
+        if (!originalCurrent()) return ("destination_changed", false, foreground);
+        if (!current()) return ("revoked", false, foreground);
+        var latest = sample();
+        if (latest != foreground) return ("source_changed", false, latest);
+        if (!current()) return ("revoked", false, latest);
+
+        // Win32 supplies no atomic compare-and-activate operation. Recheck both endpoints before
+        // dispatch and use foreground readback, never the API return, to confirm restoration.
+        restore();
+        var readback = sample();
+        if (readback == original && originalCurrent()) return ("restored", true, foreground);
+        if (readback != foreground && readback.Hwnd != 0) return ("source_changed", true, readback);
+        return (null, true, foreground);
     }
 
     internal static bool MatchesPin(JsonObject request, JsonObject pin) => pin.Count == 3 &&

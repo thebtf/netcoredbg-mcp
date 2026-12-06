@@ -274,9 +274,26 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(targetMajor, data["targetRuntime"]?["major"]?.GetValue<int>());
         Assert.Equal("known", data["activeDbgshim"]?["status"]?.GetValue<string>());
         Assert.Equal(activeMajor, data["activeDbgshim"]?["major"]?.GetValue<int>());
-        Assert.Equal("unknown", data["verdict"]?.GetValue<string>());
-        Assert.Null(data["compatible"]);
-        Assert.Contains("may select a cached candidate", data["warning"]?.GetValue<string>());
+        // A major mismatch with no cached candidate for the target is a proven block, not a
+        // shrug: no peer runs .NET N on an (N+1).x shim. The verdict must follow the reported
+        // evidence rather than a fixed string, because the cache belongs to the real home.
+        var candidateStatus = data["cachedCandidate"]?["status"]?.GetValue<string>();
+        var candidateSelected = data["cachedCandidate"]?["path"]?.GetValue<string>() is not null;
+        var verdict = data["verdict"]?.GetValue<string>();
+        if (candidateStatus is "missing" or "no_match" && !candidateSelected)
+        {
+            Assert.Equal("blocked_no_matching_shim", verdict);
+            Assert.False(data["compatible"]?.GetValue<bool>());
+            Assert.Contains("No cached dbgshim matches", data["warning"]?.GetValue<string>());
+        }
+        else
+        {
+            // A selected candidate cannot be promised as a swap by this peer: it never
+            // replaces the shared debugger copy, so the verdict stays unknown and warns.
+            Assert.Equal("unknown", verdict);
+            Assert.Null(data["compatible"]);
+            Assert.Contains("does not replace the shared debugger copy", data["warning"]?.GetValue<string>());
+        }
         Assert.False(data["willMutateSharedDebugger"]?.GetValue<bool>());
         Assert.False(data["mutationPerformed"]?.GetValue<bool>());
         Assert.NotEqual("compatible_after_swap", data["verdict"]?.GetValue<string>());
@@ -347,8 +364,274 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("false")]
+    [InlineData("true")]
+    public async Task LegacyStartDebug_StealthModeStaysInLegacyProfileAcrossRestart(string? option)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var start = new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false };
+        if (option is not null) start["stealth_mode"] = JsonNode.Parse(option);
+
+        const string owner = "stealth-owner";
+        var launched = Content(await harness.CallLegacyWithMetaAsync("start_debug", start, "stealth-start", owner).WaitAsync(ObservationTimeout));
+        Assert.True(launched["data"]?["success"]?.GetValue<bool>());
+        var overlap = Content(await harness.CallLegacyWithMetaAsync("start_debug", start, "stealth-overlap", owner));
+        Assert.Contains("already active", (string?)overlap["error"]);
+        var foreignHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject(), "foreign-hover", "different-owner"));
+        Assert.Contains("owned by another agent", (string?)foreignHover["error"]);
+        var front = Content(await harness.CallLegacyWithMetaAsync("ui_bring_to_front", new JsonObject(), "stealth-front-unobserved", owner));
+        Assert.NotEqual(true, (bool?)front["data"]?["activated"]);
+        var hover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject { ["automation_id"] = "NeverLookup" }, "stealth-hover", owner));
+        var expectedHoverError = OperatingSystem.IsWindows() && option == "true" ? "call ui_bring_to_front" : "not supported";
+        Assert.Contains(expectedHoverError, hover["error"]?.GetValue<string>());
+        var restarted = Content(await harness.CallLegacyWithMetaAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "stealth-restart", owner).WaitAsync(ObservationTimeout));
+        Assert.Null(restarted["error"]);
+        var restartHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject { ["automation_id"] = "NeverLookup" }, "stealth-restart-hover", owner));
+        Assert.Contains(expectedHoverError, restartHover["error"]?.GetValue<string>());
+        var stopped = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "stealth-stop", owner).WaitAsync(ObservationTimeout));
+        Assert.Null(stopped["error"]);
+        var stoppedHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject(), "after-stealth-stop", owner));
+        Assert.Contains("not supported", (string?)stoppedHover["error"]);
+        var launches = (await harness.Fixture.ReadTranscriptAsync()).Where(entry => entry.Command == "launch").ToArray();
+        Assert.Equal(2, launches.Length);
+        Assert.All(launches, launch =>
+        {
+            using var payload = JsonDocument.Parse(Assert.IsType<string>(launch.RawPayload));
+            Assert.False(payload.RootElement.GetProperty("arguments").TryGetProperty("stealth_mode", out _));
+        });
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("1")]
+    [InlineData("\"true\"")]
+    public async Task LegacyStartDebug_NonBooleanStealthModeDoesNoAdapterWork(string option)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var response = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath,
+            ["pre_build"] = false,
+            ["stealth_mode"] = JsonNode.Parse(option),
+        }, "malformed-stealth"));
+        Assert.Contains("Invalid stealth_mode", response["error"]?.GetValue<string>());
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyStartDebug_OptionalMetadataTimeoutOrCancellationDoesNotStrandOwner(bool cancel)
+    {
+        using var caller = new CancellationTokenSource();
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        void BlockMetadata()
+        {
+            Interlocked.Increment(ref reads);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+        }
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(),
+            beforeLaunchMetadata: BlockMetadata, launchMetadataClock: clock);
+        harness.EnableLegacyCompat();
+        var args = new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false };
+        await File.WriteAllTextAsync(Path.ChangeExtension(harness.ProgramPath, ".runtimeconfig.json"),
+            """{"runtimeOptions":{"framework":{"name":"Microsoft.WindowsDesktop.App","version":"8.0.0"}}}""");
+        try
+        {
+            var start = harness.CallLegacyAsync("start_debug", args, "metadata-start", caller.Token);
+            await entered.Task.WaitAsync(ObservationTimeout);
+            var state = Content(await harness.CallLegacyAsync("get_debug_state", new JsonObject(), "metadata-state")
+                .WaitAsync(ObservationTimeout));
+            Assert.Equal("initializing", (string?)state["state"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+            if (cancel)
+            {
+                caller.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(ObservationTimeout));
+                harness.AssertNoPublishedSessions();
+                Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+                var retry = Content(await harness.CallLegacyAsync("start_debug", (JsonObject)args.DeepClone(), "metadata-retry")
+                    .WaitAsync(ObservationTimeout));
+                AssertMetadataOmitted(retry);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromSeconds(10));
+                AssertMetadataOmitted(Content(await start.WaitAsync(ObservationTimeout)));
+            }
+
+            var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "metadata-restart")
+                .WaitAsync(ObservationTimeout));
+            AssertMetadataOmitted(restart);
+            Assert.Equal(1, Volatile.Read(ref reads));
+            Assert.Equal(2, (await harness.Fixture.ReadTranscriptAsync()).Count(entry => entry.Command == "launch"));
+            var stop = Content(await harness.CallLegacyAsync("stop_debug", new JsonObject(), "metadata-stop")
+                .WaitAsync(ObservationTimeout));
+            Assert.Null(stop["error"]);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        static void AssertMetadataOmitted(JsonObject response)
+        {
+            Assert.Null(response["error"]);
+            var data = Assert.IsType<JsonObject>(response["data"]);
+            Assert.True((bool?)data["success"]);
+            Assert.True(data.TryGetPropertyValue("app_type", out var appType));
+            Assert.Null(appType);
+            Assert.False(data.ContainsKey("warning"));
+        }
+    }
+
     [Fact]
-    public async Task LegacyStartDebug_ResolvesRelativeExecutableToManagedAssembly()
+    public async Task LegacyStartDebug_CancelledAfterAdapterStartup_LeavesNoEffectiveStealthSession()
+    {
+        using var caller = new CancellationTokenSource();
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), beforePublishForTest: _ => caller.Cancel());
+        harness.EnableLegacyCompat();
+        var args = new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stealth_mode"] = true };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => harness.CallLegacyAsync("start_debug", args, "cancel-stealth-publication", caller.Token).WaitAsync(ObservationTimeout));
+        harness.AssertNoPublishedSessions();
+        var hover = Content(await harness.CallLegacyAsync("ui_hover", new JsonObject(), "after-cancelled-stealth"));
+        Assert.Contains("not supported", (string?)hover["error"]);
+        var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "after-cancelled-restart"));
+        Assert.Contains("No previous launch configuration", (string?)restart["error"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyStealth_RevocationJoinsWithoutLateDispatch(bool closing)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var registry = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
+        var slotType = registry.GetNestedType("SessionSlot", BindingFlags.NonPublic)!;
+        const BindingFlags methods = BindingFlags.Instance | BindingFlags.NonPublic;
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var revoked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stop = (CancellationToken _) => { stopped.TrySetResult(true); return Task.CompletedTask; };
+        var slot = Assert.Single(slotType.GetConstructors(methods)).Invoke([ObservationTimeout, stop, (Func<ValueTask>)(() => ValueTask.CompletedTask), (Action)(() => { }), null, null]);
+        slotType.GetProperty("RequestedStealth", methods)!.SetValue(slot, true);
+        var publish = slotType.GetMethod("TryPublishLegacyLaunch", methods)!;
+        var end = slotType.GetMethod("TryEndLegacyStealth", methods)!;
+        var grant = slotType.GetMethod("TryRestoreStealthForeground", methods)!;
+        var closeMethod = slotType.GetMethod("CloseAndDrainAsync", methods)!;
+        var isEffective = slotType.GetProperty("LegacyStealthEffective", methods)!;
+        Func<bool> current = () => true;
+        var dispatches = 0;
+        Func<bool> dispatch = () => { dispatches++; return true; };
+        Func<Func<CancellationToken, Task>?> factory = () => async token =>
+        {
+            using var registration = token.Register(() => revoked.TrySetResult(true));
+            entered.TrySetResult(true);
+            await release.Task;
+            grant.Invoke(slot, [dispatch]);
+        };
+        var publications = 0;
+        Action publishLaunch = () => publications++;
+        Task Close() => Assert.IsAssignableFrom<Task>(closeMethod.Invoke(slot, [CancellationToken.None]));
+        try
+        {
+            Assert.True((bool?)publish.Invoke(slot, [publishLaunch, factory]));
+            await entered.Task.WaitAsync(ObservationTimeout);
+            var join = closing ? Close() : Assert.IsAssignableFrom<Task>(slotType.GetMethod("RevokeStealthRestore", methods)!.Invoke(slot, null));
+            await revoked.Task.WaitAsync(ObservationTimeout);
+            Assert.False(join.IsCompleted);
+            Assert.False(stopped.Task.IsCompleted);
+            Assert.False((bool?)end.Invoke(slot, [current]));
+
+            release.TrySetResult(true);
+            await join.WaitAsync(ObservationTimeout);
+            Assert.Equal(0, dispatches);
+            Assert.True((bool?)isEffective.GetValue(slot));
+            Assert.False((bool?)end.Invoke(slot, [(Func<bool>)(() => false)]));
+            Assert.True((bool?)isEffective.GetValue(slot));
+            Assert.Equal(!closing, (bool)end.Invoke(slot, [current])!);
+            Assert.Equal(closing, (bool)isEffective.GetValue(slot)!);
+            Assert.False((bool?)publish.Invoke(slot, [publishLaunch, factory]));
+            Assert.Equal(1, publications);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+            await Close().WaitAsync(ObservationTimeout);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyStealth_ObservedWindowHandoffCancelsPendingSamplesAndRechecksOwnership(bool ownerChangesDuringJoin)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var slotType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!
+            .GetNestedType("SessionSlot", BindingFlags.NonPublic)!;
+        const BindingFlags methods = BindingFlags.Instance | BindingFlags.NonPublic;
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var unwind = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slot = Assert.Single(slotType.GetConstructors(methods)).Invoke([ObservationTimeout, (Func<CancellationToken, Task>)(_ => Task.CompletedTask),
+            (Func<ValueTask>)(() => ValueTask.CompletedTask), (Action)(() => { }), null, null]);
+        slotType.GetProperty("RequestedStealth", methods)!.SetValue(slot, true);
+        var handoff = slotType.GetMethod("HandoffStealthRestoreAsync", methods)!;
+        var close = slotType.GetMethod("CloseAndDrainAsync", methods)!;
+        var effective = slotType.GetProperty("LegacyStealthEffective", methods)!;
+        var current = false;
+        Func<bool> sameTarget = () => Volatile.Read(ref current);
+        Func<Func<CancellationToken, Task>?> createRestore = () => async stop =>
+        {
+            using var registration = stop.Register(() => cancelled.TrySetResult(true));
+            started.TrySetResult(true);
+            await unwind.Task;
+        };
+        Task<bool> Handoff() => (Task<bool>)handoff.Invoke(slot, [sameTarget, CancellationToken.None])!;
+        try
+        {
+            slotType.GetMethod("TryPublishLegacyLaunch", methods)!.Invoke(slot, [(Action)(() => { }), createRestore]);
+            await started.Task.WaitAsync(ObservationTimeout);
+            Assert.False(await Handoff().WaitAsync(ObservationTimeout));
+            Assert.False(cancelled.Task.IsCompleted);
+
+            Volatile.Write(ref current, true);
+            var preparedCapture = Handoff();
+            await cancelled.Task.WaitAsync(ObservationTimeout);
+            Assert.False(preparedCapture.IsCompleted);
+            Volatile.Write(ref current, !ownerChangesDuringJoin);
+            unwind.TrySetResult(true);
+
+            Assert.Equal(!ownerChangesDuringJoin, await preparedCapture.WaitAsync(ObservationTimeout));
+            Assert.True((bool)effective.GetValue(slot)!);
+        }
+        finally
+        {
+            unwind.TrySetResult(true);
+            await ((Task)close.Invoke(slot, [CancellationToken.None])!).WaitAsync(ObservationTimeout);
+        }
+    }
+
+    [Theory]
+    [InlineData("omitted")]
+    [InlineData("null")]
+    [InlineData("explicit")]
+    public async Task LegacyStartDebug_ResolvesRelativeExecutableAndWorkingDirectory(string cwdMode)
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
@@ -358,16 +641,18 @@ public sealed class RegistryShutdownContractTests
         var relative = Path.GetRelativePath(Environment.CurrentDirectory, executable);
         try
         {
-            var response = Content(await harness.CallLegacyAsync("start_debug", new JsonObject
-            {
-                ["program"] = relative,
-                ["pre_build"] = false,
-            }, "launch-resolved-target").WaitAsync(ObservationTimeout));
+            var request = new JsonObject { ["program"] = relative, ["pre_build"] = false };
+            if (cwdMode != "omitted") request["cwd"] = cwdMode == "explicit" ? Environment.CurrentDirectory : null;
+            var response = Content(await harness.CallLegacyAsync("start_debug", request,
+                "launch-resolved-target").WaitAsync(ObservationTimeout));
             Assert.True(response["data"]?["success"]?.GetValue<bool>());
             Assert.Equal(harness.ProgramPath, response["data"]?["program"]?.GetValue<string>());
             var launch = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Command == "launch");
             using var payload = JsonDocument.Parse(Assert.IsType<string>(launch.RawPayload));
-            Assert.Equal(harness.ProgramPath, payload.RootElement.GetProperty("arguments").GetProperty("program").GetString());
+            var arguments = payload.RootElement.GetProperty("arguments");
+            Assert.Equal(harness.ProgramPath, arguments.GetProperty("program").GetString());
+            var expectedCwd = cwdMode == "explicit" ? Environment.CurrentDirectory : Path.GetDirectoryName(harness.ProgramPath);
+            Assert.Equal(expectedCwd, arguments.GetProperty("cwd").GetString());
         }
         finally
         {
@@ -3204,9 +3489,18 @@ public sealed class RegistryShutdownContractTests
         {
             var attached = Content(await harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-shared-start"));
             Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            var hover = Content(await harness.CallLegacyAsync("ui_hover", new JsonObject(), "attach-has-no-stealth"));
+            Assert.Contains("not supported", (string?)hover["error"]);
+            var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "attach-cannot-restart"));
+            Assert.Contains("An attached session cannot be restarted", (string?)restart["error"]);
             using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));
             var startup = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "startup");
             Assert.Equal(startup.ProcessStartTimeUtcTicks, adapter.StartTime.ToUniversalTime().Ticks);
+            var termination = Content(await harness.CallLegacyAsync("terminate_debug", new JsonObject(), "attach-refuses-terminate"));
+            Assert.Contains("externally owned", termination["error"]?.GetValue<string>(), StringComparison.Ordinal);
+            Assert.False(target.HasExited);
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(),
+                static entry => entry.Kind == "request" && entry.Command == "terminate");
             var stop = harness.CallLegacyAsync("stop_debug", new JsonObject(), "attach-shared-stop");
             while (!(await harness.Fixture.ReadTranscriptAsync()).Any(static entry => entry.Kind == "request" && entry.Command == "disconnect"))
                 await Task.Delay(10, observation.Token);
@@ -3379,8 +3673,10 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
-    [Fact]
-    public async Task LegacyAttach_CancelledBeforeAdmissionNeverWritesAttachLater()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater(bool registryShutdown)
     {
         if (!OperatingSystem.IsWindows()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
@@ -3389,28 +3685,160 @@ public sealed class RegistryShutdownContractTests
         using var target = harness.Fixture.StartOwnedTarget();
         using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var caller = new CancellationTokenSource();
-        var attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-cancel-before-write", caller.Token);
+        var attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-close-before-write", caller.Token);
+        Task? shutdown = null;
         try
         {
             await harness.Fixture.WaitForTranscriptKindAsync("exception-filters-response-gated", observation.Token);
-            caller.Cancel();
-            var cancellation = await Record.ExceptionAsync(async () =>
-            {
-                var result = Content(await attach.WaitAsync(TimeSpan.FromSeconds(10)));
-                Assert.NotNull(result["error"]);
-            });
-            Assert.True(cancellation is null or OperationCanceledException);
+            if (registryShutdown) shutdown = harness.StopAsync(CancellationToken.None);
+            else caller.Cancel();
             harness.Fixture.ReleaseNextResponse();
-            await harness.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            var result = await Record.ExceptionAsync(async () =>
+                Assert.NotNull(Content(await attach.WaitAsync(observation.Token))["error"]));
+            Assert.True(result is null or OperationCanceledException, result?.ToString());
             Assert.False(target.HasExited);
             var transcript = await harness.Fixture.ReadTranscriptAsync();
-            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "attach");
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command is "attach" or "disconnect");
+            await (shutdown ??= harness.StopAsync(CancellationToken.None)).WaitAsync(observation.Token);
         }
         finally
         {
             harness.Fixture.ReleaseNextResponse();
             await FixtureProcess.StopOwnedTargetAsync(target);
             await Record.ExceptionAsync(async () => await attach.WaitAsync(TimeSpan.FromSeconds(10)));
+            if (shutdown is not null) await Record.ExceptionAsync(() => shutdown.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect(bool targetExitsBeforeReply)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        object? session = null;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            SupportsTerminate: true, SuppressLifecycleEvents: true), holdLaunchResponse: true,
+            beforeAttachInitializeForTest: value =>
+            {
+                session = value;
+                value.GetType().GetField("_requestTimeout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(value, TimeSpan.FromSeconds(2));
+                if (targetExitsBeforeReply)
+                    value.GetType().GetField("_stopTimeout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(value, TimeSpan.FromMilliseconds(750));
+            });
+        harness.EnableLegacyCompat();
+        using var target = harness.Fixture.StartOwnedTarget();
+        using var observation = new CancellationTokenSource(ObservationTimeout);
+        using var caller = new CancellationTokenSource();
+        var attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-late-reply", caller.Token);
+        try
+        {
+            await harness.Fixture.WaitForTranscriptKindAsync("launch-response-gated", observation.Token);
+            var handshake = Assert.IsAssignableFrom<Task>(session!.GetType().GetProperty("AttachOperation", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session));
+            caller.Cancel();
+            var result = await Record.ExceptionAsync(async () =>
+                Assert.NotNull(Content(await attach.WaitAsync(observation.Token))["error"]));
+            Assert.True(result is null or OperationCanceledException, result?.ToString());
+            Assert.NotSame(handshake, await Task.WhenAny(handshake, Task.Delay(TimeSpan.FromSeconds(3), observation.Token)));
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            if (targetExitsBeforeReply)
+            {
+                var token = harness.LegacySessionId;
+                Assert.NotNull(harness.OwnedSlot(token));
+                using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));
+                await FixtureProcess.StopOwnedTargetAsync(target);
+                var exchange = await Record.ExceptionAsync(() => handshake.WaitAsync(ObservationTimeout));
+                Assert.True(exchange is OperationCanceledException && handshake.IsCanceled,
+                    $"The target exited but the pending exchange was not abandoned: {exchange}");
+                await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
+                Assert.Null(harness.OwnedSlot(token));
+                await adapter.WaitForExitAsync().WaitAsync(ObservationTimeout);
+                Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command is "disconnect" or "terminate");
+                return;
+            }
+            harness.Fixture.ReleaseThreadsResponse();
+            await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
+            Assert.False(target.HasExited);
+            var transcript = await harness.Fixture.ReadTranscriptAsync();
+            var frame = Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            Assert.False(JsonNode.Parse(frame.RawPayload!)!["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
+        }
+        finally
+        {
+            harness.Fixture.ReleaseThreadsResponse();
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(() => attach.WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyAttach_JobDrainRetryDoesNotReplayDisconnect(bool targetExitedBeforeStop)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var observations = new List<object>();
+        void Observe(object job)
+        {
+            observations.Add(job);
+            if (observations.Count == 1) throw new IOException("Controlled attach job drain refusal.");
+        }
+        var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            SupportsTerminate: true, SuppressLifecycleEvents: true), jobObservationForTest: Observe);
+        Exception? assertionFailure = null;
+        try
+        {
+            harness.EnableLegacyCompat();
+            using var target = harness.Fixture.StartOwnedTarget();
+            var attached = Content(await harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id },
+                "attach-job-retry").WaitAsync(ObservationTimeout));
+            Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            var token = harness.LegacySessionId;
+            var slot = harness.OwnedSlot(token);
+            Assert.NotNull(slot);
+            if (targetExitedBeforeStop) await FixtureProcess.StopOwnedTargetAsync(target);
+            var shutdown = harness.StopAsync(CancellationToken.None);
+            if (!targetExitedBeforeStop)
+            {
+                using var observation = new CancellationTokenSource(ObservationTimeout);
+                try
+                {
+                    await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
+                    Assert.False(target.HasExited);
+                }
+                finally { await FixtureProcess.StopOwnedTargetAsync(target); }
+            }
+            var first = await Record.ExceptionAsync(() => shutdown.WaitAsync(ObservationTimeout));
+            Assert.NotNull(first);
+            harness.AcceptObservedShutdownFailure(first);
+            if (!first.ToString().Contains("Controlled attach job drain refusal.", StringComparison.Ordinal))
+                throw new InvalidOperationException($"Shutdown failed before the injected drain boundary; job observations: {observations.Count}.", first);
+            Assert.Same(slot, harness.OwnedSlot(token));
+            var job = Assert.Single(observations);
+            Assert.False(JobHandle(job).IsClosed);
+
+            await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
+            Assert.Null(harness.OwnedSlot(token));
+            Assert.Equal(2, observations.Count);
+            Assert.Same(job, observations[1]);
+            Assert.True(JobHandle(job).IsClosed);
+            var transcript = await harness.Fixture.ReadTranscriptAsync();
+            Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
+        }
+        catch (Exception error)
+        {
+            assertionFailure = error;
+            throw;
+        }
+        finally
+        {
+            var teardown = await Record.ExceptionAsync(() => harness.DisposeAsync().AsTask().WaitAsync(ObservationTimeout));
+            if (teardown is not null)
+                throw assertionFailure is null ? teardown : new AggregateException(assertionFailure, teardown);
         }
     }
 
@@ -3507,7 +3935,7 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
-    public async Task LegacyAttach_ConfigurationRefused_RetainsUnconfirmedOwner()
+    public async Task LegacyAttach_ConfigurationRefusedWithoutAttachReply_SendsOnePassiveDisconnect()
     {
         if (!OperatingSystem.IsWindows()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(
@@ -3515,23 +3943,64 @@ public sealed class RegistryShutdownContractTests
             outputScript: new JsonObject { ["configurationDoneRefused"] = true });
         harness.EnableLegacyCompat();
         using var target = harness.Fixture.StartOwnedTarget();
+        var targetStart = target.StartTime.ToUniversalTime();
+        const string releaseVariable = "CONTROLLED_DAP_CONFIGURATION_REFUSAL_RELEASE";
+        var previousRelease = Environment.GetEnvironmentVariable(releaseVariable);
+        var release = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "configuration-refusal.release");
+        using var readiness = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        Task<CallToolResult>? attach = null;
         try
         {
-            var result = Content(await harness.CallLegacyAsync("attach_debug",
-                new JsonObject { ["process_id"] = target.Id }, "attach-config-refused"));
-            Assert.False(string.IsNullOrWhiteSpace(result["error"]?.GetValue<string>()));
+            Environment.SetEnvironmentVariable(releaseVariable, release);
+            attach = harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id },
+                "attach-config-refused", caller.Token);
+            await harness.Fixture.WaitForTranscriptKindAsync("configuration-refusal-held", readiness.Token);
+            var ready = await harness.Fixture.ReadTranscriptAsync();
+            var attachRequest = Assert.Single(ready, static entry => entry.Kind == "request" && entry.Command == "attach");
+            var configurationRequest = Assert.Single(ready, static entry => entry.Kind == "request" && entry.Command == "configurationDone");
+            Assert.Equal(target.Id, JsonNode.Parse(attachRequest.RawPayload!)!["arguments"]?["processId"]?.GetValue<int>());
+            Assert.DoesNotContain(ready, static entry => entry.Kind == "response" && entry.Command is "attach" or "configurationDone");
+
+            await File.WriteAllTextAsync(release, string.Empty);
+            using var observation = new CancellationTokenSource(ObservationTimeout);
+            await harness.Fixture.WaitForDapResponseAsync("configurationDone", Assert.IsType<int>(configurationRequest.Sequence), observation.Token);
+            var response = Assert.Single(await harness.Fixture.ReadTranscriptAsync(),
+                static entry => entry.Kind == "response" && entry.Command == "configurationDone");
+            Assert.False(JsonNode.Parse(response.RawPayload!)!["success"]?.GetValue<bool>());
+
+            var result = Content(await attach.WaitAsync(observation.Token));
+            Assert.Equal("Attach outcome and cleanup are unconfirmed; do not retry automatically.", result["error"]?.GetValue<string>());
+            Assert.Equal("unknown", result["state"]?.GetValue<string>());
             Assert.Null(result["data"]);
+            await harness.Fixture.WaitForTranscriptKindAsync("disconnect-response", observation.Token);
+            var token = harness.LegacySessionId;
+            var slot = harness.OwnedSlot(token);
+            Assert.NotNull(slot);
+
+            var stop = Content(await harness.CallLegacyAsync("stop_debug", new JsonObject(), "attach-config-stop").WaitAsync(ObservationTimeout));
+            Assert.Equal("CLR detach is unconfirmed; the attach owner is retained until safe cleanup.", stop["error"]?.GetValue<string>());
+            Assert.Same(slot, harness.OwnedSlot(token));
             Assert.False(target.HasExited);
+            using var currentTarget = Process.GetProcessById(target.Id);
+            Assert.Equal(targetStart, currentTarget.StartTime.ToUniversalTime());
+
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await harness.StopAsync(CancellationToken.None).WaitAsync(ObservationTimeout);
+            Assert.Null(harness.OwnedSlot(token));
             var transcript = await harness.Fixture.ReadTranscriptAsync();
-            Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "attach");
             var detach = JsonNode.Parse(Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "disconnect").RawPayload!)!;
+            Assert.False(detach["arguments"]?["restart"]?.GetValue<bool>());
             Assert.False(detach["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
-            Assert.DoesNotContain(transcript, static entry => entry.Kind == "request" && entry.Command == "terminate");
+            Assert.DoesNotContain(transcript, static entry =>
+                (entry.Kind == "request" && entry.Command == "terminate") || (entry.Kind == "response" && entry.Command == "attach"));
         }
         finally
         {
+            Environment.SetEnvironmentVariable(releaseVariable, previousRelease);
+            caller.Cancel();
             await FixtureProcess.StopOwnedTargetAsync(target);
-            await Record.ExceptionAsync(async () => await harness.CallLegacyAsync("stop_debug", new JsonObject(), "attach-config-cleanup"));
+            if (attach is not null) await Record.ExceptionAsync(() => attach.WaitAsync(ObservationTimeout));
         }
     }
 
@@ -5734,7 +6203,8 @@ public sealed class RegistryShutdownContractTests
             bool noDebugger = false, Func<CancellationToken, Task<string?>>? provisioner = null, Action<string>? diagnostic = null,
             Action<object>? jobObservationForTest = null, Action<object>? beforeAttachInitializeForTest = null,
             Action<object>? beforePublishForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
-            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null)
+            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null,
+            Action? beforeLaunchMetadata = null, TimeProvider? launchMetadataClock = null)
         {
             var previousLaunchGate = Environment.GetEnvironmentVariable(LaunchGateVariable);
             var previousOutputScript = Environment.GetEnvironmentVariable(OutputScriptVariable);
@@ -5755,7 +6225,13 @@ public sealed class RegistryShutdownContractTests
                 var programType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!;
                 var registryType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
                 object registry;
-                if (launchPhaseForTest is not null || launchTerminateForTest is not null || launchWaitForTest is not null)
+                if (beforeLaunchMetadata is not null)
+                {
+                    registry = registryType.GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic,
+                        binder: null, types: [typeof(string), typeof(Action), typeof(TimeProvider)], modifiers: null)!
+                        .Invoke([debuggerPath, beforeLaunchMetadata, launchMetadataClock]);
+                }
+                else if (launchPhaseForTest is not null || launchTerminateForTest is not null || launchWaitForTest is not null)
                 {
                     Assert.NotNull(launchPhaseForTest);
                     Assert.NotNull(launchTerminateForTest);

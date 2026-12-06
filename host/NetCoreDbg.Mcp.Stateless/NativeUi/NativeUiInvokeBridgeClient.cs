@@ -87,7 +87,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
     private bool ConnectedTo(Process expected) => !expected.HasExited && IsExpectedPipeServer(_pipe.SafePipeHandle, expected.Id) && !expected.HasExited;
 
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
-        Func<JsonObject, bool> authorizeWindow, Process helper, CancellationToken token)
+        Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token)
     {
         var windowPreparationApproved = false;
         JsonObject Failed(string message) => new()
@@ -107,8 +107,10 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             var focus = (string?)request["tool"] == "ui_set_focus";
             if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
             {
+                // This permission can activate the pinned window before the control itself is ready.
                 if (ready.Count != 2 || ready["window"] is not JsonObject minimized || !NativeUiDiscoveryContract.IsWindowIdentity(minimized) ||
-                    !JsonNode.DeepEquals(request["selectedWindow"], minimized) || !authorizeWindow(minimized))
+                    !JsonNode.DeepEquals(request["selectedWindow"], minimized) ||
+                    !await authorizeWindow(minimized, token).ConfigureAwait(false))
                     return Failed("The selected window changed before restoration.");
                 token.ThrowIfCancellationRequested();
                 commitStarted = true;
@@ -121,7 +123,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
-                !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
+                !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
+                !await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
