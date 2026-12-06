@@ -131,16 +131,20 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
-    internal Task<JsonObject> FocusAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, JsonObject selector,
-        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
+    internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
+        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
-        request["tool"] = "ui_set_focus";
+        request["tool"] = tool;
         request["primary"] = primary;
         request["windowTitle"] = null;
         request["selectedWindow"] = window?.DeepClone();
-        request["focusSelector"] = selector;
-        if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject { ["message"] = "The control focus request exceeds the private frame limit." });
+        var scroll = tool == NativeProviderScroll.Tool;
+        request[scroll ? "scrollSelector" : "focusSelector"] = selector;
+        if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject
+        {
+            ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
+        });
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
