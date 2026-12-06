@@ -48,6 +48,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-phases' && 'Installed before and after smoke probes / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-cancel' && 'Installed owned smoke cancellation / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-tracepoint' && 'Installed smoke tracepoint / NCD-044' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -130,6 +131,7 @@ on:
             smoke-state-matrix,
             smoke-file-phases,
             smoke-cancel,
+            smoke-tracepoint,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -275,8 +277,8 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearQuarantinesDirectSourceMutations|FullyQualifiedName~LegacyCompat_InstrumentationGroups_IncompatibleOwnerAdmissionPreservesFirst|FullyQualifiedName~LegacyCompat_InstrumentationGroups_SharedConditionalBreakpointIsPreservedOrRefused|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_CancelledStartupRemainsCancelled'
 
   instrumentation-stock:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')
+    name: ${{ inputs.scope == 'smoke-tracepoint' && 'Installed smoke tracepoint' || inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && inputs.scope == 'smoke-tracepoint'))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 18
     strategy:
@@ -301,7 +303,7 @@ jobs:
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe only the selected real stock instrumentation profile
         if: inputs.scope != 'qualification'
-        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'smoke-tracepoint' && 'smoke-tracepoint' || inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
       - name: Observe stock traces and programmable breakpoints on one exact installed version
         if: inputs.scope == 'qualification'
         run: python -m tests.native_instrumentation_qualification exercise ${{ matrix.platform }}
@@ -347,7 +349,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && (inputs.scope != 'qualification' || steps.instrumentation-archive.outcome != 'success')
         with:
-          name: diagnostic-NCD-039-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 

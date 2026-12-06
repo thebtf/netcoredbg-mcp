@@ -287,6 +287,137 @@ class Journey:
         )
         await self.finish()
 
+    async def exercise_smoke_tracepoint(self):
+        src = self.source
+        trace_line, checkpoint = marker(src, "GROUP_POINT"), marker(src, "CHECKPOINT")
+        require(trace_line < checkpoint, "The tracepoint must precede a distinct user stop")
+        expression = "sum"
+        probe = {
+            "kind": "debug.tracepoint",
+            "name": "fixture-sum",
+            "file": str(src),
+            "line": trace_line,
+            "expression": expression,
+        }
+        before = {**probe, "expected_hit_count": 0}
+        after = {**probe, "expected_hit_count": 1, "expected_route": "before-group-point"}
+
+        async def sample(label, phase, requested, status):
+            started = await self.call("runtime_smoke_run_probe", label, probe=requested, phase=phase)
+            run_id = started.get("run_id")
+            require(
+                started.get("run_created") is True and isinstance(run_id, str) and run_id,
+                f"{label}: durable probe did not start: {started}",
+            )
+            waited = await self.call(
+                "runtime_smoke_wait_for_result", f"{label}-wait", run_id=run_id, timeout_ms=8000
+            )
+            require(
+                waited.get("run_id") == run_id and waited.get("final") is True,
+                f"{label}: the original probe did not settle: {waited}",
+            )
+            # The wait bundle can omit full cases; the durable result retains the actual sample.
+            result = await self.call("runtime_smoke_get_result", f"{label}-result", run_id=run_id)
+            require(
+                result.get("run_id") == run_id and result.get("final") is True
+                and result.get("status") == status and result["cleanup"]["status"] == "PASS",
+                f"{label}: unexpected durable probe outcome: {result}",
+            )
+            (case,) = result["cases"]
+            (transition,) = case["transitions"]
+            samples = transition["probes"]
+            (observed,) = samples[phase]
+            require(
+                samples["after" if phase == "before" else "before"] == []
+                and observed.get("kind") == probe["kind"] and observed.get("name") == probe["name"]
+                and observed.get("status") == status,
+                f"{label}: wrong phase or probe observation: {transition}",
+            )
+            return observed
+
+        for phase, requested in (("before", before), ("after", after)):
+            validation = await self.call(
+                "runtime_smoke_validate_probe", f"validate-{phase}", probe=requested, phase=phase
+            )
+            require(
+                validation.get("status") == "PASS" and validation.get("can_run") is True
+                and validation.get("run_created") is False and validation.get("run_id") is None
+                and validation["generated_plan"]["probe_phase"] == phase,
+                f"Validation did not admit {phase} without running it: {validation}",
+            )
+        point = await self.call("add_breakpoint", "add-user-checkpoint", file=str(src), line=checkpoint)
+        require(
+            point.get("line") == checkpoint and Path(point["file"]).resolve() == src.resolve(),
+            "The user checkpoint was not accepted at the requested source location",
+        )
+        await self.start()
+        armed = await sample("arm-before-release", "before", before, "PASS")
+        evidence_ref = armed.get("evidence_ref")
+        require(isinstance(evidence_ref, str), "Arming did not identify its tracepoint")
+        prefix, _, trace_id = evidence_ref.partition(":")
+        require(prefix == "tracepoint" and trace_id, f"Invalid arming evidence: {armed}")
+        require(
+            armed.get("value") == {"hit_count": 0, "logs": []}, f"Unexpected arming sample: {armed}"
+        )
+
+        cursor = (await self.call("mark_trace_cursor", tracepoint_id=trace_id))["cursor"]
+        require(
+            cursor.get("tracepoint_id") == trace_id and cursor.get("buffer_size") == 0,
+            "Pre-release cursor was not empty and bound to the armed ID",
+        )
+        no_hit = await sample("observe-unreleased-route", "after", after, "BLOCKED")
+        require(
+            no_hit.get("classification") == "NO_ROUTE_HIT"
+            and no_hit.get("evidence_ref") == evidence_ref
+            and no_hit.get("value") == armed["value"]
+            and self.rows()[-1]["phase"] == "ready",
+            f"The armed route reported a hit before release: {no_hit}",
+        )
+
+        self.release("first")
+        rows = await self.stop_at("first", "before-checkpoint", src, checkpoint, "RunPass")
+        (site,) = [
+            row for row in rows if (row["phase"], row["site"]) == ("first", "before-group-point")
+        ]
+        delta = await self.call("get_trace_delta", "released-route-delta", cursor=cursor)
+        require(
+            delta.get("stale") is False and delta.get("truncated") is False,
+            f"The pre-release cursor lost trace evidence: {delta}",
+        )
+        check_entries(delta["entries"], trace_id, src, trace_line, expression, [site["value"]])
+        observed = await sample("observe-one-hit", "after", after, "PASS")
+        value = observed["value"]
+        require(
+            observed.get("evidence_ref") == evidence_ref
+            and type(value.get("hit_count")) is int and value["hit_count"] == 1
+            and value.get("logs") == delta["entries"],
+            f"After probe did not observe exactly one hit for the armed ID: {observed}",
+        )
+        mismatch = await sample(
+            "observe-wrong-count", "after", {**after, "expected_hit_count": 2}, "FAIL"
+        )
+        require(
+            mismatch.get("evidence_ref") == evidence_ref and mismatch.get("value") == value
+            and mismatch.get("reason") == "tracepoint hit count did not match"
+            and mismatch.get("expected") == {"hit_count": 2, "route": after["expected_route"]},
+            f"The incorrect count did not preserve the actual observed hit: {mismatch}",
+        )
+        retained = await self.call("get_trace_delta", "unchanged-route-delta", cursor=cursor)
+        require(
+            retained == delta and self.rows() == rows,
+            "The after probes changed the stopped fixture or its retained trace evidence",
+        )
+        require(
+            (await self.call("remove_tracepoint", tracepoint_id=trace_id)).get("removed") == trace_id,
+            "Could not remove the tracepoint armed by the probe",
+        )
+        require(
+            (await self.call("remove_breakpoint", file=str(src), line=checkpoint)).get("removed") is True,
+            "Could not remove the user checkpoint",
+        )
+        self.release("second")
+        await self.finish()
+
     async def exercise(self, *, candidate_prefix=False):
         src = self.source
         other = src.with_name("ControlSites.cs")
@@ -462,6 +593,8 @@ async def observe(side, entry, adapter, environment, directory, output, program,
             family.sample()
             if profile == "programmable":
                 await journey.exercise_programmable()
+            elif profile == "smoke-tracepoint":
+                await journey.exercise_smoke_tracepoint()
             else:
                 await journey.exercise(candidate_prefix=profile == "candidate-prefix")
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
@@ -670,7 +803,11 @@ async def capture(platform, *, profile, prepared=None):
             failures.append(str(exc))
     save(
         evidence / "summary.json",
-        {"card": "NCD-039", "diagnostic": profile, "failures": failures},
+        {
+            "card": "NCD-044" if profile == "smoke-tracepoint" else "NCD-039",
+            "diagnostic": profile,
+            "failures": failures,
+        },
     )
     require(not failures, "; ".join(failures))
 
@@ -679,7 +816,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
     parser.add_argument(
-        "--profile", choices=("stock", "programmable", "candidate-prefix"), default="stock"
+        "--profile", choices=("stock", "programmable", "candidate-prefix", "smoke-tracepoint"),
+        default="stock",
     )
     args = parser.parse_args()
     asyncio.run(capture(args.platform, profile=args.profile))
