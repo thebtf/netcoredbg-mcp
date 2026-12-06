@@ -1,4 +1,5 @@
 import json
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -260,3 +261,150 @@ def test_phase_journey_rejects_false_evidence(phase_evidence, change):
     assert errors
     if change in {"early-publication", "late-publication"}:
         assert any("capture timing ambiguous" in error for error in errors)
+
+
+@pytest.fixture
+def cancel_evidence(tmp_path):
+    marker, recovery = tmp_path / "cancel.json", tmp_path / "recovery.json"
+    clock = 1_000_000_000
+    ns = 1_000_000
+    validation = {"status": "PASS", "can_run": True, "validation_errors": [], "case_count": 1}
+    running = {"run_id": "cancelled", "status": "RUNNING", "final": False}
+    stopped = {"run_id": "cancelled", "status": "IMPASSE", "lifecycle_status": "STOPPED", "final": True,
+               "stopped": True, "action_count": 0, "cases": [], "completed_steps": [], "cleanup": {"status": "PASS"}}
+    probe = {"kind": "file.json", "status": "PASS", "jsonpath": "$.run_id", "resolved_path": str(recovery),
+             "value": "fresh-value"}
+    recovered = {"run_id": "fresh", "status": "PASS", "final": True, "cleanup": {"status": "PASS"},
+                 "cases": [{"id": "recover", "transitions": [{"probes": {"before": [], "after": [probe]}}]}]}
+    steps = [
+        ("runtime_smoke_run_plan", {"plan": matrix.make_cancel_plan(marker)}, {**running, "validation": validation}, 10, 20),
+        ("runtime_smoke_get_result", {"run_id": "cancelled"}, running, 70, 80),
+        ("runtime_smoke_stop", {"run_id": "cancelled"}, stopped, 90, 100),
+        ("runtime_smoke_get_result", {"run_id": "cancelled"}, stopped, 8300, 8310),
+        ("runtime_smoke_run_plan", {"plan": matrix.make_recovery_plan(recovery)},
+         {**running, "run_id": "fresh", "validation": validation}, 8400, 8410),
+        ("runtime_smoke_get_result", {"run_id": "fresh"}, recovered, 8420, 8430),
+    ]
+    frames = []
+    for request_id, (tool, arguments, data, sent, received) in enumerate(steps, start=5):
+        for direction, offset, fields in (
+            ("sent", sent, {"method": "tools/call", "params": {"name": tool, "arguments": arguments}}),
+            ("received", received, {"result": {"structuredContent": {"data": data}}}),
+        ):
+            frames.append({"direction": direction, "monotonicNs": clock + offset * ns,
+                           "text": json.dumps({"jsonrpc": "2.0", "id": request_id, **fields}) + "\n"})
+    executable = str(tmp_path / "netcoredbg-mcp")
+    row = {
+        "files": {"before": {"run_id": "old-value"}, "recovery": {"run_id": "fresh-value"}},
+        "recoveryPublishedNs": clock + 8350 * ns,
+        "fileReceiver": {"path": str(marker), "watch": 1, "reads": [
+            {"atNs": clock, "bytes": ""},
+            {"atNs": clock + 52 * ns, "bytes": "0100000001000000000000000000000001000000100000000000000000000000"},
+            {"atNs": clock + 8200 * ns, "bytes": ""},
+            {"atNs": clock + 8500 * ns, "bytes": ""},
+        ]},
+        "server": {"pid": 310, "create_time": 100.0, "executable": executable},
+        "workerSamples": [
+            {"atNs": clock + 60 * ns, "pid": 311, "process": {
+                "create_time": 101.0, "ppid": 310, "parent_create_time": 100.0, "executable": executable,
+                "argv": [executable, "--linux-file-observation-worker"], "status": "sleeping",
+            }},
+            {"atNs": clock + 110 * ns, "pid": 311, "process": None},
+        ],
+    }
+    return frames, row, marker, recovery
+
+
+def test_cancel_journey_replays_both_peers_without_inventing_a_wheel_worker(cancel_evidence):
+    frames, row, marker, recovery = cancel_evidence
+    assert matrix.cancel_errors(frames, row, marker, recovery, candidate=True) == []
+    row["workerSamples"] = []
+    assert matrix.cancel_errors(frames, row, marker, recovery, candidate=False) == []
+    assert matrix.cancel_errors(frames, row, marker, recovery, candidate=True)
+
+
+@pytest.mark.parametrize("change, expected", [
+    ("wrong-stop-id", "arguments"), ("wrong-result-id", "stopped result"), ("late-stop", "before the wait deadline"),
+    ("wrong-parent-birth", "original native worker"), ("still-alive", "worker exit"),
+    ("wrong-exit-pid", "worker exit"), ("exit-after-recovery", "worker exit"),
+    ("missing-before", "file receiver"), ("late-file-read", "file receiver"),
+    ("completed-wait", "stopped result"), ("stale-recovery", "recovery"),
+])
+def test_cancel_journey_rejects_false_evidence(cancel_evidence, change, expected):
+    frames, row, marker, recovery = cancel_evidence
+    if change == "wrong-stop-id":
+        request = json.loads(frames[4]["text"])
+        request["params"]["arguments"]["run_id"] = "different"
+        frames[4]["text"] = json.dumps(request)
+    elif change in {"wrong-result-id", "completed-wait", "stale-recovery"}:
+        frame = frames[11 if change == "stale-recovery" else 7]
+        reply = json.loads(frame["text"])
+        result = reply["result"]["structuredContent"]["data"]
+        if change == "wrong-result-id":
+            result["run_id"] = "different"
+        elif change == "completed-wait":
+            result["action_count"] = 1
+        else:
+            result["cases"][0]["transitions"][0]["probes"]["after"][0]["value"] = "old-value"
+        frame["text"] = json.dumps(reply)
+    elif change == "late-stop":
+        frames[5]["monotonicNs"] = frames[6]["monotonicNs"] - 1
+    elif change == "wrong-parent-birth":
+        row["workerSamples"][0]["process"]["parent_create_time"] = 99
+    elif change == "still-alive":
+        row["workerSamples"][1]["process"] = row["workerSamples"][0]["process"]
+    elif change == "wrong-exit-pid":
+        row["workerSamples"][1]["pid"] += 1
+    elif change == "exit-after-recovery":
+        row["workerSamples"][1]["atNs"] = frames[8]["monotonicNs"] + 1
+    elif change == "missing-before":
+        row["fileReceiver"]["reads"][1]["bytes"] = ""
+    elif change == "late-file-read":
+        row["fileReceiver"]["reads"][-1]["bytes"] = row["fileReceiver"]["reads"][1]["bytes"]
+    assert any(expected in error for error in matrix.cancel_errors(frames, row, marker, recovery, candidate=True))
+
+
+@pytest.mark.parametrize("platform, journey, accepted", [
+    ("linux-x64", "cancel", True), ("windows-x64", "cancel", False),
+    ("windows-x64", "phases", True), ("windows-x64", None, True),
+])
+def test_cancel_cli_is_linux_only_without_changing_other_journeys(monkeypatch, capsys, platform, journey, accepted):
+    argv = ["state-matrix", "--platform", platform, "--source-sha", "exact-source", "--run-id", "12", "--attempt", "1"]
+    if journey:
+        argv += ["--journey", journey]
+    monkeypatch.setattr(sys, "argv", argv)
+    selected = []
+
+    def run(args):
+        selected.append((args.platform, args.journey))
+        return 0
+
+    monkeypatch.setattr(matrix, "run", run)
+    if accepted:
+        assert matrix.main() == 0
+        assert selected == [(platform, journey or "matrix")]
+    else:
+        with pytest.raises(SystemExit) as error:
+            matrix.main()
+        assert error.value.code == 2
+        assert "--journey cancel requires --platform linux-x64" in capsys.readouterr().err
+        assert not selected
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux file receiver")
+def test_cancel_file_receiver_distinguishes_initial_and_later_reads(tmp_path):
+    marker = tmp_path / "observed.json"
+    marker.write_text('{"run_id":"original"}', encoding="utf-8")
+    other = tmp_path / "other.json"
+    other.write_text('{"run_id":"other"}', encoding="utf-8")
+    receiver = {}
+    with matrix.watch_file(marker, receiver) as fd:
+        assert other.read_text(encoding="utf-8")
+        matrix.read_receiver(fd, receiver)
+        assert matrix.receiver_events(receiver) == []
+        assert json.loads(marker.read_bytes()) == {"run_id": "original"}
+        matrix.read_receiver(fd, receiver)
+        assert [mask for _, mask in matrix.receiver_events(receiver)] == [0x1, 0x10]
+        assert json.loads(marker.read_bytes()) == {"run_id": "original"}
+        matrix.read_receiver(fd, receiver)
+        assert [mask for _, mask in matrix.receiver_events(receiver)] == [0x1, 0x10, 0x1, 0x10]

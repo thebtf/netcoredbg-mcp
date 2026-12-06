@@ -1,15 +1,18 @@
-"""Compare headless v2 matrix or file-phase evidence on both installed MCP peers."""
+"""Compare headless v2 matrix, file phases, or cancellation on both installed MCP peers."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import json
 import os
 import shutil
+import struct
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -438,6 +441,299 @@ async def exercise_phases(peer: smoke.Peer, project: Path, evidence: Path, row: 
     row["errors"] = phase_errors(peer.frames or [], row, marker, plan_path)
 
 
+STOP = "runtime_smoke_stop"
+CANCEL_WAIT_MS = 8000
+NS_PER_MS = 1_000_000
+WORKER_ARGUMENT = "--linux-file-observation-worker"
+IN_ACCESS, IN_CLOSE_NOWRITE = 0x1, 0x10
+IN_MODIFY, IN_CLOSE_WRITE, IN_DELETE_SELF, IN_MOVE_SELF = 0x2, 0x8, 0x400, 0x800
+INOTIFY_MASK = IN_ACCESS | IN_CLOSE_NOWRITE | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF
+INOTIFY_EVENT = struct.Struct("=iIII")
+
+
+class CancelPeer(smoke.Peer):
+    async def send(self, **fields):
+        started = time.monotonic_ns()
+        await super().send(**fields)
+        assert self.frames is not None
+        self.frames[-1]["monotonicNs"] = started
+
+    async def receive(self):
+        message = await super().receive()
+        assert self.frames is not None
+        self.frames[-1]["monotonicNs"] = time.monotonic_ns()
+        return message
+
+
+def make_recovery_plan(marker: Path) -> dict:
+    plan = smoke.file_json_plan({"id": "recover", "expression": smoke.EXPRESSION}, marker)
+    plan["cases"][0]["transitions"][0]["settle"] = {"idle_ms": 0}
+    return plan
+
+
+def make_cancel_plan(marker: Path) -> dict:
+    plan = make_recovery_plan(marker)
+    case, = plan["cases"]
+    case["id"] = "cancel"
+    transition, = case["transitions"]
+    transition["action"] = {"kind": "wait", "idle_ms": CANCEL_WAIT_MS}
+    transition["probes"][0]["phase"] = "both"
+    return plan
+
+
+def cancel_wire(frames: list[dict]) -> list[tuple[str, dict, dict, int, int]]:
+    calls, replies = [], {}
+    for index, frame in enumerate(frames):
+        message = json.loads(frame["text"])
+        smoke.require(message.get("jsonrpc") == "2.0", "invalid cancellation JSON-RPC frame")
+        if frame["direction"] == "sent" and message.get("method") == "tools/call":
+            params = message["params"]
+            if params["name"] != smoke.STATE:
+                calls.append((index, message["id"], params["name"], params["arguments"]))
+        elif frame["direction"] == "received" and "method" not in message and "id" in message:
+            replies.setdefault(message["id"], []).append((index, message))
+    tools = [call[2] for call in calls]
+    smoke.require(tools[:5] == [smoke.RUN, smoke.RESULT, STOP, smoke.RESULT, smoke.RUN]
+                  and bool(tools[5:]) and set(tools[5:]) == {smoke.RESULT}, "wrong public cancellation sequence")
+    result = []
+    prior_reply = -1
+    for sent, request_id, tool, arguments in calls:
+        smoke.require(len(replies.get(request_id, ())) == 1, f"expected one incoming reply for {tool}")
+        [(received, reply)] = replies[request_id]
+        raw = reply.get("result")
+        smoke.require(prior_reply < sent < received and isinstance(raw, dict) and "error" not in reply
+                      and raw.get("isError") is not True, f"invalid public exchange for {tool}")
+        data, _ = smoke.tool_envelope(raw)
+        result.append((tool, arguments, data, frames[sent]["monotonicNs"], frames[received]["monotonicNs"]))
+        prior_reply = received
+    times = [stamp for exchange in result for stamp in exchange[-2:]]
+    smoke.require(all(type(stamp) is int and stamp > 0 for stamp in times)
+                  and times == sorted(times), "invalid cancellation wire timestamps")
+    return result
+
+
+def active_result(data: dict, run_id: str) -> bool:
+    return data.get("run_id") == run_id and data.get("status") == "RUNNING" and data.get("final") is False
+
+
+def stopped_result(data: dict, run_id: str) -> bool:
+    cleanup = data.get("cleanup", {})
+    return (data.get("run_id") == run_id and data.get("status") == "IMPASSE"
+            and data.get("lifecycle_status") == "STOPPED" and data.get("stopped") is True
+            and data.get("final") is True and type(data.get("action_count")) is int and data["action_count"] == 0
+            and data.get("cases") == [] and data.get("completed_steps") == []
+            and not data.get("evidence_refs") and isinstance(cleanup, dict) and cleanup.get("status") == "PASS"
+            and not cleanup.get("failures") and not cleanup.get("failed_case_cleanups")
+            and not cleanup.get("pending_file_worker"))
+
+
+def receiver_events(receiver: dict) -> list[tuple[int, int]]:
+    events = []
+    for read in receiver["reads"]:
+        raw = bytes.fromhex(read["bytes"])
+        smoke.require(len(raw) % INOTIFY_EVENT.size == 0, "incomplete file receiver event")
+        for watch, mask, cookie, length in INOTIFY_EVENT.iter_unpack(raw):
+            smoke.require(watch == receiver["watch"] and length == cookie == 0
+                          and mask in {IN_ACCESS, IN_CLOSE_NOWRITE}, "invalid file receiver event or lost watch")
+            events.append((read["atNs"], mask))
+    return events
+
+
+def worker_errors(row: dict, before: int, active_request: int, stop_reply: int, recovery: int) -> list[str]:
+    samples = row["workerSamples"]
+    if not samples:
+        return ["missing independently observed original native worker"]
+    first, *after = samples
+    worker, server = first["process"], row["server"]
+    if not (before <= first["atNs"] <= active_request and type(first["pid"]) is int
+            and first["pid"] > 0 and first["pid"] != server["pid"]
+            and worker["ppid"] == server["pid"] and worker["parent_create_time"] == server["create_time"]
+            and worker["create_time"] >= server["create_time"] and smoke.same_path(worker["executable"], server["executable"])
+            and isinstance(worker["argv"], list) and worker["argv"].count(WORKER_ARGUMENT) == 1
+            and isinstance(worker["status"], str) and worker["status"]
+            and worker["status"] not in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}):
+        return ["original native worker did not match the installed server's live direct child and birth"]
+    last_at = stop_reply
+    for index, sample in enumerate(after):
+        process = sample["process"]
+        if sample["pid"] != first["pid"] or not last_at <= sample["atNs"] < recovery:
+            return ["worker exit sample did not match the original PID and stop-to-recovery interval"]
+        if process is None or process["create_time"] > worker["create_time"]:
+            if index == len(after) - 1:
+                return []
+            return ["worker exit was followed by another sample"]
+        last_at = sample["atNs"]
+    return ["worker exit was not independently observed for the original PID and birth"]
+
+
+def cancel_errors(frames: list[dict], row: dict, marker: Path, recovery: Path, *, candidate: bool) -> list[str]:
+    errors = []
+    try:
+        start, active, stop, terminal, restart, *results = cancel_wire(frames)
+        run_id = smoke.run_id_of(start[2])
+        fresh_id = smoke.run_id_of(restart[2])
+        smoke.require(start[1] == {"plan": make_cancel_plan(marker)} and restart[1] == {"plan": make_recovery_plan(recovery)}
+                      and all(exchange[1] == {"run_id": run_id} for exchange in (active, stop, terminal))
+                      and all(exchange[1] == {"run_id": fresh_id} for exchange in results), "wrong cancellation arguments")
+        if run_id is None or fresh_id is None or run_id == fresh_id:
+            return ["missing admitted active run or fresh recovery ID"]
+        smoke.require(active_result(start[2], run_id) and active_result(active[2], run_id)
+                      and active_result(restart[2], fresh_id)
+                      and all(smoke.validation_error(exchange[2]["validation"], None) is None for exchange in (start, restart)),
+                      "missing admitted active run or fresh recovery ID")
+        if not stop[4] < start[3] + CANCEL_WAIT_MS * NS_PER_MS:
+            errors.append("stop did not finish before the wait deadline")
+        if not all(stopped_result(exchange[2], run_id) for exchange in (stop, terminal)):
+            errors.append("stop or later stopped result did not confirm the same final clean run without a completed wait")
+        receiver = row["fileReceiver"]
+        reads = receiver["reads"]
+        times = [read["atNs"] for read in reads]
+        events = receiver_events(receiver)
+        if not (receiver["path"] == str(marker) and type(receiver["watch"]) is int and receiver["watch"] > 0
+                and times == sorted(times) and reads[0]["atNs"] <= start[3] and reads[0]["bytes"] == ""
+                and len(events) >= 2 and all(mask == IN_ACCESS for _, mask in events[:-1])
+                and events[-1][1] == IN_CLOSE_NOWRITE and start[3] <= events[0][0] <= events[-1][0] <= active[3]
+                and any(events[-1][0] + CANCEL_WAIT_MS * NS_PER_MS <= at <= terminal[3] for at in times)
+                and reads[-1]["atNs"] >= results[-1][4]):
+            errors.append("file receiver did not show one before read and no later samples through recovery")
+        if candidate:
+            errors.extend(worker_errors(row, events[-1][0] if events else start[3], active[3], stop[4], restart[3]))
+        elif row["workerSamples"]:
+            errors.append("the frozen peer must not claim native worker evidence")
+        before, after = (row["files"][stage]["run_id"] for stage in ("before", "recovery"))
+        if not (all(isinstance(value, str) and value for value in (before, after)) and before != after
+                and terminal[4] <= row["recoveryPublishedNs"] <= restart[3]
+                and all(active_result(exchange[2], fresh_id) for exchange in results[:-1])
+                and smoke.result_error(results[-1][2], fresh_id, recovery, after) is None):
+            errors.append("recovery did not observe the independently written distinct file value")
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, struct.error) as error:
+        errors.append(f"missing or invalid cancellation evidence: {error}")
+    return errors
+
+
+@contextmanager
+def watch_file(marker: Path, receiver: dict):
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(getattr(os, "O_NONBLOCK") | getattr(os, "O_CLOEXEC"))
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "cannot open inotify file receiver")
+    try:
+        watch = libc.inotify_add_watch(fd, os.fsencode(marker), INOTIFY_MASK)
+        if watch < 0:
+            raise OSError(ctypes.get_errno(), "cannot watch cancellation marker")
+        receiver.update(path=str(marker), watch=watch, reads=[])
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_receiver(fd: int, receiver: dict) -> None:
+    try:
+        raw = os.read(fd, 4096)
+    except BlockingIOError:
+        raw = b""
+    receiver["reads"].append({"atNs": time.monotonic_ns(), "bytes": raw.hex()})
+
+
+def observe_worker(owned: smoke.Owned, server: dict, samples: list[dict]) -> None:
+    owned.capture()
+    parent = (server["pid"], server["create_time"])
+    smoke.require(owned.live(parent) is not None, "lost the original installed server")
+    matches = []
+    for identity, row in owned.rows.items():
+        if tuple(row["parent"]) != parent or not smoke.same_path(row["executable"], server["executable"]):
+            continue
+        process = owned.live(identity)
+        if process is None:
+            continue
+        argv = process.cmdline()
+        if WORKER_ARGUMENT in argv:
+            detail = {"create_time": process.create_time(), "ppid": process.ppid(), "argv": argv,
+                      "parent_create_time": server["create_time"], "executable": process.exe(), "status": process.status()}
+            smoke.require(detail["ppid"] == parent[0] and owned.live(identity) is not None,
+                          "file worker lost its original identity or parent")
+            matches.append({"atNs": time.monotonic_ns(), "pid": process.pid, "process": detail})
+    smoke.require(len(matches) == 1, "expected one live direct native Linux file worker")
+    samples.extend(matches)
+
+
+async def observe_worker_exit(samples: list[dict]) -> None:
+    pid = samples[0]["pid"]
+    birth = samples[0]["process"]["create_time"]
+    async with asyncio.timeout(2):
+        while True:
+            try:
+                observed = {"create_time": psutil.Process(pid).create_time()}
+            except psutil.ZombieProcess:
+                observed = {"create_time": birth}
+            except psutil.NoSuchProcess:
+                observed = None
+            samples.append({"atNs": time.monotonic_ns(), "pid": pid, "process": observed})
+            if observed is None or observed["create_time"] > birth:
+                return
+            await asyncio.sleep(0.02)
+
+
+async def exercise_cancel(peer: smoke.Peer, owned: smoke.Owned, project: Path, evidence: Path, row: dict,
+                          *, candidate: bool) -> None:
+    evidence.mkdir()
+    marker, recovery = project / "cancel.json", project / "recovery.json"
+    files = row["files"] = {}
+    receiver = row["fileReceiver"] = {}
+    workers = row["workerSamples"] = []
+    if candidate:
+        row["server"] = owned.rows[next(key for key in owned.rows if key[0] == peer.process.pid)]
+
+    def publish_marker(path: Path, stage: str) -> None:
+        pair.save(path, {"run_id": uuid.uuid4().hex})
+        original = evidence / path.name
+        shutil.copyfile(path, original)
+        files[stage] = json.loads(original.read_bytes())
+
+    publish_marker(marker, "before")
+    with watch_file(marker, receiver) as fd:
+        read_receiver(fd, receiver)
+        deadline = time.monotonic_ns() + CANCEL_WAIT_MS * NS_PER_MS
+        _, admitted, _ = await smoke.call(peer, smoke.RUN, {"plan": make_cancel_plan(marker)})
+        run_id = smoke.run_id_of(admitted)
+        if run_id is None or not active_result(admitted, run_id):
+            raise ValueError("cancellation run was not admitted active")
+        async with asyncio.timeout(4):
+            while True:
+                read_receiver(fd, receiver)
+                events = receiver_events(receiver)
+                if events and events[-1][1] == IN_CLOSE_NOWRITE:
+                    break
+                await asyncio.sleep(0.02)
+        await asyncio.sleep(0.15)
+        if candidate:
+            observe_worker(owned, row["server"], workers)
+        _, active, _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
+        smoke.require(active_result(active, run_id), "file read was not followed by an active result for the same run")
+        smoke.require(time.monotonic_ns() < deadline, "cannot send stop before the wait deadline")
+        _, stopped, _ = await smoke.call(peer, STOP, {"run_id": run_id})
+        smoke.require(stopped_result(stopped, run_id), "public stop did not finish with clean cancellation")
+        smoke.require(time.monotonic_ns() < deadline, "stop did not finish before the wait deadline")
+        if candidate:
+            await observe_worker_exit(workers)
+        # Keep the original inode under observation past the time an uncancelled wait would reach its after probe.
+        quiet_until = events[-1][0] + (CANCEL_WAIT_MS + 200) * NS_PER_MS
+        await asyncio.sleep(max(0, (quiet_until - time.monotonic_ns()) / 1_000_000_000))
+        read_receiver(fd, receiver)
+        smoke.require(receiver_events(receiver) == events, "file receiver observed a later read after stop")
+        _, terminal, _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
+        smoke.require(stopped_result(terminal, run_id), "later result did not retain clean cancellation")
+        publish_marker(recovery, "recovery")
+        row["recoveryPublishedNs"] = time.monotonic_ns()
+        _, restarted, _ = await smoke.call(peer, smoke.RUN, {"plan": make_recovery_plan(recovery)})
+        fresh_id = smoke.run_id_of(restarted)
+        if fresh_id is None or fresh_id == run_id or not active_result(restarted, fresh_id):
+            raise ValueError("recovery did not admit a fresh run")
+        await smoke.durable(peer, fresh_id, {})
+        read_receiver(fd, receiver)
+    row["errors"] = cancel_errors(peer.frames or [], row, marker, recovery, candidate=candidate)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix") -> dict:
     project = project_root / "project"
@@ -469,7 +765,7 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     (server,) = owned.rows.values()
                     smoke.require(smoke.same_path(server["executable"], executable), "wrong candidate PID")
                 sampler = asyncio.create_task(smoke.sample(owned))
-                peer = smoke.Peer(process, project)
+                peer = (CancelPeer if journey == "cancel" else smoke.Peer)(process, project)
                 frames = peer.frames
                 async with asyncio.timeout(60):
                     init = await peer.initialize()
@@ -478,11 +774,16 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     required = {smoke.VALIDATE, smoke.RUN, smoke.RESULT, smoke.STATE}
                     if journey == "matrix":
                         required.add(DIRECT)
+                    elif journey == "cancel":
+                        required = {smoke.RUN, smoke.RESULT, STOP, smoke.STATE}
                     smoke.require(required <= set(tools), "peer did not advertise the requested public tools")
                     record["before"] = await smoke.idle(peer)
                     if journey == "phases":
                         row = record["rows"][journey] = {}
                         await exercise_phases(peer, project, evidence / journey, row)
+                    elif journey == "cancel":
+                        row = record["rows"][journey] = {}
+                        await exercise_cancel(peer, owned, project, evidence / journey, row, candidate=side == "candidate")
                     else:
                         seen_run_ids: set[str] = set()
                         for scenario in SCENARIOS:
@@ -554,10 +855,13 @@ def run(args: argparse.Namespace) -> int:
                 observed = asyncio.run(observe_pair(candidate, reference, adapter, scratch, archive, args.journey))
                 summary["processFamily"] = family()
             summary["issues"] = {side: record["issues"] for side, record in observed.items()}
-            rows = ("phases",) if args.journey == "phases" else tuple(scenario.name for scenario in SCENARIOS)
+            rows = tuple(scenario.name for scenario in SCENARIOS) if args.journey == "matrix" else (args.journey,)
             if args.journey == "phases":
                 summary["phaseErrors"] = {side: record["rows"].get("phases", {}).get("errors")
                                           for side, record in observed.items()}
+            if args.journey == "cancel":
+                summary["cancelErrors"] = {side: record["rows"].get("cancel", {}).get("errors")
+                                           for side, record in observed.items()}
             summary["rows"] = {
                 name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))
                 for name in rows
@@ -581,8 +885,11 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases"), default="matrix")
-    return run(parser.parse_args())
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel"), default="matrix")
+    args = parser.parse_args()
+    if args.journey == "cancel" and args.platform != "linux-x64":
+        parser.error("--journey cancel requires --platform linux-x64")
+    return run(args)
 
 
 if __name__ == "__main__":
