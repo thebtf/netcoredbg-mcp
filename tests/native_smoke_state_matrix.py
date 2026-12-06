@@ -1095,6 +1095,7 @@ def relative_probe_errors(frames: list[dict], project: Path, markers: dict, read
             if generated:
                 original, = plan["generate"]["matrix"]
                 marker = project / RELATIVE_MARKER.format(group="enter_commit", route="enter")
+                resolved_marker = os.path.realpath(marker)
                 action, = transition["actions"]
                 smoke.require(case["id"] == "enter_commit.enter" and case["rendered_from"] == original
                               and result["generated_case_count"] == 1 and case["actions"] == [action]
@@ -1108,8 +1109,7 @@ def relative_probe_errors(frames: list[dict], project: Path, markers: dict, read
                     smoke.require(probe["kind"] == "file.json" and probe["status"] == "PASS"
                                   and probe["jsonpath"] == f"$.{key}"
                                   and probe["evidence_ref"] == f"file:{marker.name}:$.{key}"
-                                  and Path(probe["resolved_path"]).is_absolute()
-                                  and smoke.same_path(probe["resolved_path"], marker)
+                                  and probe["resolved_path"] == resolved_marker
                                   and type(value) is type(expected[key]) and value == expected[key],
                                   f"{key} did not match the independently seeded CWD marker")
                 smoke.require(expected["witness"] != markers["decoy"]["witness"], "project decoy is not distinct")

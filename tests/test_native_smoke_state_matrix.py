@@ -41,7 +41,7 @@ def fixture_result(scenario, cases, plan):
             "generated_case_count": 2, "cleanup": {"status": "PASS"}, "cases": rows}
 
 
-@pytest.mark.parametrize("change", ["absolute-wire-path", "wrong-marker", "skipped-run",
+@pytest.mark.parametrize("change", ["absolute-wire-path", "wrong-marker", "noncanonical-path", "skipped-run",
                                     "validation-read", "outside-read", "outside-action"])
 def test_relative_probe_requires_original_wire_and_independent_file_evidence(tmp_path, change):
     project = tmp_path / "project"
@@ -55,7 +55,7 @@ def test_relative_probe_requires_original_wire_and_independent_file_evidence(tmp
     valid = {"status": "PASS", "can_run": True, "case_count": 1, "generated_case_count": 1,
              "validation_errors": []}
     action = {"route": "wait", "status": "PASS", "idle_ms": matrix.WAIT_MS}
-    probes = [{"name": key, "kind": "file.json", "status": "PASS", "resolved_path": str(target),
+    probes = [{"name": key, "kind": "file.json", "status": "PASS", "resolved_path": str(target.resolve()),
                "jsonpath": f"$.{key}", "evidence_ref": f"file:{target.name}:$.{key}", "value": value}
             for key, value in markers["target"].items()]
     result = {"run_id": "one-run", "status": "PASS", "final": True, "action_count": 1,
@@ -96,6 +96,8 @@ def test_relative_probe_requires_original_wire_and_independent_file_evidence(tmp
         arguments["plan"]["generate"]["matrix"][0]["path"] = str(target.with_name("{group}-{route}.json"))
     elif change == "wrong-marker":
         probes[1]["value"] = markers["decoy"]["witness"]
+    elif change == "noncanonical-path":
+        probes[1]["resolved_path"] = f"{target.parent.resolve()}/./{target.name}"
     elif change == "skipped-run":
         del exchanges[4:]
     elif change == "validation-read":

@@ -2749,6 +2749,96 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_EvaluationPhasesAssertExpectedOnlyAfter(bool declarePhases)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-evaluation-phases";
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "evaluation-phases-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+            _ = await harness.CallLegacyWithMetaAsync("get_threads", new JsonObject(), "evaluation-phases-threads", owner);
+            var stack = Content(await harness.CallLegacyWithMetaAsync("get_call_stack", new JsonObject(), "evaluation-phases-stack", owner));
+            Assert.NotEmpty(Assert.IsType<JsonArray>(stack["data"]?["frames"]));
+            var probe = new JsonObject
+            {
+                ["kind"] = "debug.evaluate", ["name"] = "actual", ["expression"] = "6 * 7", ["expected"] = "wrong",
+            };
+            if (declarePhases) probe["phases"] = new JsonArray("before", "after");
+            var args = new JsonObject
+            {
+                ["plan"] = new JsonObject
+                {
+                    ["schema"] = "netcoredbg.runtime_smoke.v2",
+                    ["cases"] = new JsonArray(new JsonObject
+                    {
+                        ["id"] = "evaluation-phases",
+                        ["transitions"] = new JsonArray(new JsonObject
+                        {
+                            ["action"] = new JsonObject { ["kind"] = "noop" },
+                            ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                            ["probes"] = new JsonArray(probe),
+                        }),
+                    }),
+                },
+            };
+            var validated = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", args, "evaluation-phases-validate", owner));
+            Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "evaluate");
+
+            JsonObject response;
+            if (declarePhases)
+            {
+                var started = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan", args, "evaluation-phases-start", owner));
+                var id = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+                var waited = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                    new JsonObject { ["run_id"] = id, ["timeout_ms"] = 10_000 }, "evaluation-phases-wait", owner)
+                    .WaitAsync(TimeSpan.FromSeconds(15)));
+                Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+                response = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result",
+                    new JsonObject { ["run_id"] = id }, "evaluation-phases-result", owner));
+            }
+            else response = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", args, "evaluation-phases-run", owner)
+                .WaitAsync(TimeSpan.FromSeconds(15)));
+            var run = Assert.IsType<JsonObject>(response["data"]);
+            Assert.Equal("FAIL", (string?)run["status"]);
+            Assert.Equal(1, (int?)run["action_count"]);
+            Assert.Equal("PASS", (string?)run["cleanup"]?["status"]);
+            var result = run["cases"]?[0]?["transitions"]?[0];
+            var before = Assert.Single(Assert.IsType<JsonArray>(result?["probes"]?["before"]));
+            var after = Assert.Single(Assert.IsType<JsonArray>(result?["probes"]?["after"]));
+            Assert.Equal("PASS", (string?)before?["status"]);
+            Assert.Null(before?["reason"]);
+            Assert.Equal("FAIL", (string?)after?["status"]);
+            Assert.Equal("expected value did not match", (string?)after?["reason"]);
+            Assert.Equal("42", (string?)result?["before"]?["debug.evaluate.actual"]);
+            Assert.Equal("42", (string?)result?["after"]?["debug.evaluate.actual"]);
+            Assert.Empty(Assert.IsType<JsonObject>(result?["diff"]));
+            foreach (var observed in new[] { before, after })
+            {
+                Assert.Equal("actual", (string?)observed?["name"]);
+                Assert.Equal("debug.evaluate.actual", (string?)observed?["path"]);
+                Assert.Equal("42", (string?)observed?["value"]);
+                Assert.Equal("wrong", (string?)observed?["expected"]);
+            }
+            Assert.Equal(2, (await harness.Fixture.ReadTranscriptAsync()).Count(item => item.Kind == "request" && item.Command == "evaluate"));
+        }
+        finally
+        {
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "evaluation-phases-stop", owner)
+                .WaitAsync(TimeSpan.FromSeconds(15));
+        }
+    }
+
+    [Theory]
     [InlineData("ready", "PASS")]
     [InlineData("not-ready", "FAIL")]
     public async Task LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected(string expected, string status)

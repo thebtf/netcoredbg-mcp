@@ -46,6 +46,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-launch' && (inputs.mode == 'preflight' && 'Controlled legacy smoke launch / NCD-044' || inputs.mode == 'diagnostic' && 'Linux durable legacy smoke launch diagnostic / NCD-044' || 'Installed legacy smoke launch / NCD-044') ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-evaluation' && 'Controlled smoke evaluation / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-relative-probe' && 'Installed relative file.json probe / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-fixture-restore-v2' && 'Installed v2 baseline restore / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-fixture-restore' && 'Installed fixture restore / NCD-044' ||
@@ -147,6 +148,7 @@ on:
             smoke-fixture-restore-v2,
             smoke-state-matrix,
             smoke-relative-probe,
+            smoke-evaluation,
             smoke-transitions,
             smoke-file-oracle,
             smoke-output-oracle,
@@ -1011,8 +1013,8 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-plan-files:
-    name: ${{ inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-relative-probe' || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
+    name: ${{ inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-evaluation' || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1076,19 +1078,27 @@ jobs:
           --filter 'FullyQualifiedName~LegacyRuntimeSmoke_V1|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1|FullyQualifiedName~LegacyRuntimeSmoke_DurableV1|FullyQualifiedName~LegacyRuntimeSmoke_BaselineLaunch|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyCompat_Freshness_|FullyQualifiedName~LegacyCompat_Hygiene_|FullyQualifiedName~LegacyCompat_InstrumentationGroups_'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check phase-aware evaluation and unknown-outcome callers
+        if: inputs.scope == 'smoke-evaluation'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhases|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluation|FullyQualifiedName~LegacyRuntimeSmoke_Evaluate|FullyQualifiedName~LegacyRuntimeSmoke_CancelledEvaluation'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
-        if: always()
+        if: always() && inputs.scope != 'smoke-relative-probe'
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         with:
           python-version: "3.12"
       - name: Install isolated comparison dependencies
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Check the diagnostic failure controls
         if: inputs.scope == 'smoke-plan-files' || ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
