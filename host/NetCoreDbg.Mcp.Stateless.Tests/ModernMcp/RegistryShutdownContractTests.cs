@@ -984,7 +984,9 @@ public sealed class RegistryShutdownContractTests
         var armed = DapArguments(armRequest);
         var originalSource = Assert.IsType<string>((string?)armed["source"]?["path"]);
         Assert.Equal(breakpointLine, (int?)Assert.Single(Assert.IsType<JsonArray>(armed["breakpoints"]))?["line"]);
-        await harness.Fixture.WaitForDapResponseAsync("setBreakpoints", Assert.IsType<int>(armRequest.Sequence), deadline.Token);
+        var listedBefore = await Call("list_breakpoints", new JsonObject { ["file"] = source }, "v2-preflight-list-before");
+        var originalBreakpoint = Assert.Single(Assert.IsType<JsonArray>(listedBefore["data"]?[source]));
+        Assert.True((bool?)originalBreakpoint?["verified"], listedBefore.ToJsonString());
         var filterRequest = before.Last(static entry => entry.Kind == "request" && entry.Command == "setExceptionBreakpoints");
         Assert.Equal("all", (string?)Assert.Single(Assert.IsType<JsonArray>(DapArguments(filterRequest)["filters"])));
 
@@ -1050,7 +1052,7 @@ public sealed class RegistryShutdownContractTests
             Assert.Empty(Assert.IsType<JsonArray>(replacement["breakpoints"]));
             Assert.False(running.IsCompleted);
             harness.Fixture.ReleaseNextResponse();
-            await harness.Fixture.WaitForDapResponseAsync("setBreakpoints", Assert.IsType<int>(change.Sequence), deadline.Token);
+            await harness.Fixture.WaitForTranscriptKindAsync("runtime-breakpoints-response-releasing", deadline.Token);
         }
         finally { harness.Fixture.ReleaseNextResponse(); }
 
