@@ -48,7 +48,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         PreparedCleanup? Cleanup);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
         HeadlessAction? Action, int SettleMs);
-    private readonly record struct HeadlessAction(int? WaitMs);
+    private readonly record struct HeadlessAction(int? WaitMs, bool NoGlobalInput);
 
     private abstract record CleanupStep;
     private sealed record StopCleanupStep(string Mode) : CleanupStep;
@@ -117,7 +117,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (BoundedBytes(thresholds, budget) is null) reason = "metric thresholds exceed the native response budget";
             else
             {
-                var empty = CreateRunResult(result, thresholds);
+                var empty = CreateRunResult(result, thresholds, NoGlobalInput(plan!["input_policy"]));
                 UpdateRunSummary(empty, "PASS", "runtime smoke v2 scenario passed", int.MaxValue, long.MaxValue);
                 if (BoundedBytes(empty, budget) is null) reason = "metric thresholds exceed the native response budget";
             }
@@ -144,7 +144,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         planCleanup = null;
         baseline = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
-        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion", "metrics_thresholds")) return "unsupported plan field";
+        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion", "metrics_thresholds", "input_policy")) return "unsupported plan field";
+        bool noGlobalInput = NoGlobalInput(root["input_policy"]);
         if (root["metrics_thresholds"] is JsonObject metricsThresholds)
         {
             foreach (string metric in new[] { "working_set_delta_mb", "private_bytes_delta_mb", "partial" })
@@ -154,7 +155,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         var generatedDiagnostics = root["diagnostics"] is JsonObject diagnostics && diagnostics["app_diagnostics"] is JsonObject app
             ? app["diagnostic_launch"] as JsonObject : null;
-        if (PrepareBaseline(root["baseline"], generatedDiagnostics, out baseline) is { } baselineError) return baselineError;
+        if (PrepareBaseline(root["baseline"], generatedDiagnostics, noGlobalInput, out baseline) is { } baselineError) return baselineError;
         bool hasLaunchDiagnostics = baseline?.Exists(static step => step is BaselineLaunchStep { Diagnostics: not null }) == true;
         if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
             return "only plan cleanup with up to 16 debug.stop, process.registry.assert_empty, fixture.restore or debug.trace_log.clear steps is supported";
@@ -183,7 +184,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 HeadlessAction? action = null;
                 if (transition.TryGetPropertyValue("action", out var rawAction))
                 {
-                    if (PrepareHeadlessAction(rawAction, out var preparedAction) is { } actionError) return actionError;
+                    if (PrepareHeadlessAction(rawAction, noGlobalInput, out var preparedAction) is { } actionError) return actionError;
                     action = preparedAction;
                 }
                 int settleMs = 250;
@@ -253,7 +254,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         return null;
     }
 
-    private static string? PrepareBaseline(JsonNode? raw, JsonObject? fallbackDiagnostics, out List<BaselineStep>? baseline)
+    private static string? PrepareBaseline(JsonNode? raw, JsonObject? fallbackDiagnostics, bool noGlobalInput,
+        out List<BaselineStep>? baseline)
     {
         baseline = null;
         if (raw is null or JsonObject { Count: 0 }) return null;
@@ -291,7 +293,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     break;
                 case BaselineControlKind:
                     if (!Only(step, "id", "kind", "action")) return "unsupported baseline step field";
-                    if (PrepareHeadlessAction(step["action"], out var action) is { } actionError) return actionError;
+                    if (PrepareHeadlessAction(step["action"], noGlobalInput, out var action) is { } actionError) return actionError;
                     baseline.Add(new BaselineControlStep(id, action));
                     break;
                 case BaselineHygieneKind:
@@ -400,20 +402,32 @@ internal static class LegacyRuntimeSmokeFileRunner
         Only(step, "kind", "path", "baseline_file") && Text(step["path"]) is { Length: > 0 } path &&
         Text(step["baseline_file"]) is { Length: > 0 } file ? new(location, path, null, file) : null;
 
-    private static string? PrepareHeadlessAction(JsonNode? raw, out HeadlessAction prepared)
+    private static bool NoGlobalInput(JsonNode? policy) =>
+        policy is JsonObject input && input["no_global_input"]?.GetValueKind() == JsonValueKind.True;
+
+    private static string? PrepareHeadlessAction(JsonNode? raw, bool noGlobalInput, out HeadlessAction prepared)
     {
         prepared = default;
         if (raw is not JsonObject action) return "unsupported action";
+        if (action.TryGetPropertyValue("input_policy", out var policy))
+        {
+            if (policy is not JsonObject input || !Only(input, "no_global_input") ||
+                (input.TryGetPropertyValue("no_global_input", out var flag) &&
+                    flag?.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False)))
+                return "action input_policy requires an object with optional boolean no_global_input";
+            noGlobalInput |= NoGlobalInput(input);
+        }
         switch (Text(action["kind"]))
         {
-            case "noop" or "ui.noop" when Only(action, "kind"):
+            case "noop" or "ui.noop" when Only(action, "kind", "input_policy"):
+                prepared = new(null, noGlobalInput);
                 return null;
-            case "wait" when Only(action, "kind", "idle_ms"):
+            case "wait" when Only(action, "kind", "idle_ms", "input_policy"):
                 if (!TryDuration(action, 0, out int duration)) return "wait idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
-                prepared = new(duration);
+                prepared = new(duration, noGlobalInput);
                 return null;
             default:
-                return "only noop, ui.noop and wait without extra action fields are supported";
+                return "only noop, ui.noop and wait with headless action fields are supported";
         }
     }
 
@@ -641,7 +655,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
         double? maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsedLimit
             ? double.Parse(elapsedLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
-        var result = CreateRunResult(admission, metricsThresholds);
+        var result = CreateRunResult(admission, metricsThresholds, NoGlobalInput(plan!["input_policy"]));
         var cases = result["cases"]!.AsArray();
         var refs = result["evidence_refs"]!.AsArray();
         var cleanup = result["cleanup"]!.AsObject();
@@ -1044,7 +1058,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         void UpdateSummary() => UpdateRunSummary(result, status, reason, actionCount, started.ElapsedMilliseconds);
     }
 
-    private static JsonObject CreateRunResult(JsonObject admission, JsonObject? thresholds)
+    private static JsonObject CreateRunResult(JsonObject admission, JsonObject? thresholds, bool noGlobalInput)
     {
         var cleanup = Cleanup();
         cleanup["failed_case_cleanups"] = new JsonArray();
@@ -1059,6 +1073,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["baseline"] = null,
             ["metrics_thresholds"] = thresholds?.DeepClone(),
         };
+        if (noGlobalInput) RecordNoGlobalInput(result);
         foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
             if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
         return result;
@@ -1092,16 +1107,34 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (result["exception"] is { } error) compact["exception"] = Compact(error);
         if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
         if (result["baseline_evidence_omitted"] is { } baselineOmitted) compact["baseline_evidence_omitted"] = baselineOmitted.DeepClone();
+        if (result["input_policy"] is not null) RecordNoGlobalInput(compact);
         result["compact"] = compact;
+    }
+
+    private static void RecordNoGlobalInput(JsonObject result)
+    {
+        result["input_policy"] = new JsonObject { ["no_global_input"] = true };
+        result["operator_isolated"] = true;
     }
 
     private static async ValueTask<JsonObject> ExecuteHeadlessActionAsync(HeadlessAction action, CancellationToken token)
     {
-        if (action.WaitMs is not int waitMs)
-            return new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 };
-        var clock = Stopwatch.StartNew();
-        if (waitMs != 0) await Task.Delay(waitMs, token).ConfigureAwait(false);
-        return new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = clock.ElapsedMilliseconds };
+        JsonObject result;
+        if (action.WaitMs is int waitMs)
+        {
+            var started = Stopwatch.GetTimestamp();
+            if (waitMs != 0) await Task.Delay(waitMs, token).ConfigureAwait(false);
+            var elapsed = Stopwatch.GetElapsedTime(started).Ticks / TimeSpan.TicksPerMillisecond;
+            result = new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = elapsed };
+        }
+        else result = new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 };
+        if (action.NoGlobalInput)
+        {
+            RecordNoGlobalInput(result);
+            result["input_classification"] = "BACKGROUND_SAFE";
+            result["physical_fallback_attempted"] = false;
+        }
+        return result;
     }
 
     private static async Task<JsonObject> ExecuteBaselineAsync(List<BaselineStep> baseline, LegacyRuntimeSmokeEffect? effect,

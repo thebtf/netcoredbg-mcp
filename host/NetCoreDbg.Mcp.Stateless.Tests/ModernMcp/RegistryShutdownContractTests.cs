@@ -3042,6 +3042,8 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(1, (int?)result["action_count"]);
         Assert.Equal(planPolicy ? true : (bool?)null, (bool?)result["input_policy"]?["no_global_input"]);
         Assert.Equal(planPolicy ? true : (bool?)null, (bool?)result["operator_isolated"]);
+        Assert.Equal((bool?)result["input_policy"]?["no_global_input"], (bool?)result["compact"]?["input_policy"]?["no_global_input"]);
+        Assert.Equal((bool?)result["operator_isolated"], (bool?)result["compact"]?["operator_isolated"]);
         Assert.Null(result["run_confidence"]);
         var baseline = Assert.IsType<JsonObject>(result["baseline"]?["steps"]?[0]?["result"]);
         Assert.Equal("noop", (string?)baseline["route"]);
