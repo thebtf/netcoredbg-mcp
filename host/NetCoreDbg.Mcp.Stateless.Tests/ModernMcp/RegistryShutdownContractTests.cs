@@ -842,9 +842,10 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LegacyRuntimeSmoke_V1PreflightClearsOwnedBreakpointAndOnlyRequestedExceptionFilters(bool clearExceptionFilters)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task LegacyRuntimeSmoke_V1PreflightClearsOwnedBreakpointAndOnlyRequestedExceptionFilters(bool clearExceptionFilters, bool cleanupHygiene)
     {
         const string owner = "v1-preflight-owner";
         const int breakpointLine = 6;
@@ -878,12 +879,10 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(breakpointLine, (int?)Assert.Single(Assert.IsType<JsonArray>(armed["breakpoints"]))?["line"]);
         var filters = DapArguments(Assert.Single(setup, static entry => entry.Command == "setExceptionBreakpoints"));
         Assert.Equal("all", (string?)Assert.Single(Assert.IsType<JsonArray>(filters["filters"])));
-        var plan = new JsonObject
-        {
-            ["schema"] = "netcoredbg.runtime_smoke.v1",
-            ["preflight"] = clearExceptionFilters ? new JsonObject { ["clear_exception_filters"] = true } : JsonValue.Create(true),
-            ["cleanup"] = new JsonObject { ["reset_runtime_smoke"] = false },
-        };
+        var cleanup = new JsonObject { ["reset_runtime_smoke"] = false };
+        var plan = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v1", ["cleanup"] = cleanup };
+        if (cleanupHygiene) cleanup["debug_hygiene"] = true;
+        else plan["preflight"] = clearExceptionFilters ? new JsonObject { ["clear_exception_filters"] = true } : JsonValue.Create(true);
         JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
 
         var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-preflight-validate");
@@ -894,12 +893,26 @@ public sealed class RegistryShutdownContractTests
         var reply = await Call("run_runtime_smoke", Input(), "v1-preflight-run");
         var result = Assert.IsType<JsonObject>(reply["data"]);
         Assert.Equal("PASS", (string?)result["status"]);
-        Assert.Equal(1, (int?)result["action_count"]);
-        var step = Assert.Single(Assert.IsType<JsonArray>(result["completed_steps"]));
-        Assert.Equal("preflight", (string?)step?["phase"]);
-        Assert.Equal("debug_hygiene_preflight", (string?)step?["name"]);
-        Assert.Equal(1, (int?)step?["result"]?["cleared"]?["breakpoints"]);
-        Assert.Equal(clearExceptionFilters ? 1 : 0, (int?)step?["result"]?["cleared"]?["exception_filters"]);
+        Assert.Equal(cleanupHygiene ? 0 : 1, (int?)result["action_count"]);
+        var completed = Assert.IsType<JsonArray>(result["completed_steps"]);
+        if (cleanupHygiene)
+        {
+            Assert.Empty(completed);
+            var cleanupResult = Assert.IsType<JsonObject>(result["cleanup"]);
+            Assert.Equal("PASS", (string?)cleanupResult["status"]);
+            Assert.Equal(new[] { "debug_hygiene_preflight" }, cleanupResult["attempted"]?.Deserialize<string[]>());
+            Assert.Empty(Assert.IsType<JsonArray>(cleanupResult["failures"]));
+            Assert.True(cleanupResult.TryGetPropertyValue("debug_stop", out var debugStop));
+            Assert.Null(debugStop);
+        }
+        else
+        {
+            var step = Assert.Single(completed);
+            Assert.Equal("preflight", (string?)step?["phase"]);
+            Assert.Equal("debug_hygiene_preflight", (string?)step?["name"]);
+            Assert.Equal(1, (int?)step?["result"]?["cleared"]?["breakpoints"]);
+            Assert.Equal(clearExceptionFilters ? 1 : 0, (int?)step?["result"]?["cleared"]?["exception_filters"]);
+        }
         var listed = await Call("list_breakpoints", new JsonObject { ["file"] = source }, "v1-preflight-list");
         Assert.Empty(Assert.IsType<JsonArray>(listed["data"]?[source]));
         var foreign = await Call("stop_debug", new JsonObject(), "v1-preflight-foreign-stop", "v1-preflight-other");
