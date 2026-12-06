@@ -938,6 +938,151 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData("canonical-action", "FAIL", "teardown failed")]
+    [InlineData("legacy-action", "PASS", "runtime smoke scenario passed")]
+    [InlineData("merged-cleanup", "PASS", "runtime smoke scenario passed")]
+    [InlineData("missing-action", "FAIL", "instrumentation group not found")]
+    [InlineData("missing-cleanup", "FAIL", "teardown failed")]
+    public async Task LegacyRuntimeSmoke_V1ClearsOnlyNamedInstrumentationGroupsAndStops(string scenario, string status, string reason)
+    {
+        const string owner = "v1-group-owner";
+        const string operation = "instrumentation_group_clear";
+        const string target = "v1-target";
+        const string other = "v1-other";
+        const string missing = "v1-missing";
+        const int callerLine = 4;
+        const int targetLine = 6;
+        const int otherLine = 8;
+        bool cleanupGroups = scenario is "merged-cleanup" or "missing-cleanup";
+        bool hasOther = scenario == "canonical-action" || cleanupGroups;
+        bool missingAction = scenario == "missing-action";
+        bool missingCleanup = scenario == "missing-cleanup";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        var source = harness.ProgramPath;
+        harness.SetProjectRoot(Path.GetDirectoryName(source)!);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner, deadline.Token));
+        static JsonObject DapArguments(FixtureTranscriptEntry request) =>
+            Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(request.Arguments)));
+        static IEnumerable<int?> BreakpointLines(JsonObject request) =>
+            Assert.IsType<JsonArray>(request["breakpoints"]).Select(point => (int?)point?["line"]).Order();
+
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-group-start");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-group-publish");
+        using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(deadline.Token));
+        var caller = await Call("add_breakpoint", new JsonObject { ["file"] = source, ["line"] = callerLine }, "v1-group-add-caller-point");
+        Assert.True((bool?)caller["data"]?["verified"], caller.ToJsonString());
+        async Task CreateGroup(string name, int line)
+        {
+            var group = await Call("instrumentation_group_create", new JsonObject
+            {
+                ["name"] = name,
+                ["breakpoints"] = new JsonArray(new JsonObject { ["file"] = source, ["line"] = line }),
+            }, name);
+            Assert.Equal("PASS", (string?)group["data"]?["status"]);
+        }
+        await CreateGroup(target, targetLine);
+        if (hasOther) await CreateGroup(other, otherLine);
+        var before = await harness.Fixture.ReadTranscriptAsync();
+        var armed = DapArguments(before.Last(static entry => entry.Kind == "request" && entry.Command == "setBreakpoints"));
+        var originalSource = Assert.IsType<string>((string?)armed["source"]?["path"]);
+        Assert.Equal(hasOther ? new int?[] { callerLine, targetLine, otherLine } : new int?[] { callerLine, targetLine }, BreakpointLines(armed));
+
+        var cleanup = new JsonObject { ["stop_debug"] = true, ["reset_runtime_smoke"] = false };
+        var plan = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v1", ["cleanup"] = cleanup };
+        if (cleanupGroups)
+        {
+            plan["teardown"] = new JsonObject
+            {
+                ["instrumentation_groups"] = missingCleanup ? new JsonArray(missing, target) : new JsonArray(target),
+            };
+            cleanup["instrumentation_groups"] = new JsonArray(other);
+        }
+        else if (scenario == "legacy-action")
+            plan["actions"] = new JsonArray(new JsonObject { ["name"] = operation, ["args"] = new JsonObject { ["name"] = target } });
+        else
+        {
+            var actions = new JsonArray(new JsonObject { ["op"] = "instrumentation.group_clear", ["name"] = missingAction ? missing : target });
+            if (missingAction) actions.Add(new JsonObject { ["op"] = "instrumentation.group_clear", ["name"] = target });
+            plan["actions"] = actions;
+        }
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-group-validate");
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var reply = await Call("run_runtime_smoke", Input(), "v1-group-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal(reason, (string?)result["reason"]);
+        Assert.Equal(cleanupGroups ? 0 : 1, (int?)result["action_count"]);
+        var completed = Assert.IsType<JsonArray>(result["completed_steps"]);
+        if (cleanupGroups) Assert.Empty(completed);
+        else
+        {
+            var step = Assert.Single(completed);
+            Assert.Equal("action", (string?)step?["phase"]);
+            Assert.Equal(operation, (string?)step?["name"]);
+            Assert.Equal(missingAction ? "FAIL" : "PASS", (string?)step?["status"]);
+            Assert.Equal(missingAction ? missing : target, (string?)step?["result"]?["group"]);
+            if (!missingAction) Assert.Equal(1, (int?)step?["result"]?["removed"]?["breakpoints"]);
+        }
+        var cleanupResult = Assert.IsType<JsonObject>(result["cleanup"]);
+        var attempted = new List<string>();
+        if (missingCleanup) attempted.Add($"{operation}:{missing}");
+        if (cleanupGroups) attempted.AddRange([$"{operation}:{target}", $"{operation}:{other}"]);
+        attempted.Add("stop_debug:graceful");
+        Assert.Equal(attempted, cleanupResult["attempted"]?.Deserialize<string[]>());
+        Assert.Equal("PASS", (string?)cleanupResult["debug_stop"]?["status"]);
+        var failures = Assert.IsType<JsonArray>(cleanupResult["failures"]);
+        if (missingCleanup)
+        {
+            var failure = Assert.Single(failures);
+            Assert.Equal(operation, (string?)failure?["operation"]);
+            Assert.Equal(missing, (string?)failure?["name"]);
+            Assert.Equal("instrumentation group not found", (string?)failure?["reason"]);
+        }
+        else if (scenario == "canonical-action" || missingAction)
+        {
+            var residue = Assert.Single(failures);
+            Assert.Equal("runtime_smoke_residue", (string?)residue?["operation"]);
+            Assert.Equal(new[] { missingAction ? target : other }, residue?["remaining_runtime_smoke_state"]?["instrumentation_groups"]?.Deserialize<string[]>());
+        }
+        else Assert.Empty(failures);
+        Assert.Equal(failures.Count == 0 ? "PASS" : "FAIL", (string?)cleanupResult["status"]);
+
+        await adapter.WaitForExitAsync(deadline.Token);
+        var after = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Equal(adapter.Id, Assert.Single(after, static entry => entry.Kind == "startup").ProcessId);
+        var effects = after.Skip(before.Count).Where(static entry => entry.Kind == "request" &&
+            entry.Command is "setBreakpoints" or "disconnect" or "launch" or "terminate").ToArray();
+        int?[][] expectedReplacements = scenario switch
+        {
+            "canonical-action" => [[callerLine, otherLine]],
+            "legacy-action" => [[callerLine]],
+            "missing-action" => [],
+            _ => [[callerLine, otherLine], [callerLine]],
+        };
+        Assert.Equal(Enumerable.Repeat("setBreakpoints", expectedReplacements.Length).Append("disconnect"), effects.Select(entry => entry.Command));
+        for (int index = 0; index < expectedReplacements.Length; index++)
+        {
+            var replacement = DapArguments(effects[index]);
+            Assert.Equal(originalSource, (string?)replacement["source"]?["path"]);
+            Assert.Equal(expectedReplacements[index], BreakpointLines(replacement));
+        }
+        Assert.Equal("idle", (string?)(await Call("get_debug_state", new JsonObject(), "v1-group-idle"))["state"]);
+    }
+
+    [Theory]
     [InlineData("run_runtime_smoke")]
     [InlineData("runtime_smoke_run_plan")]
     [InlineData("runtime_smoke_run_probe")]
