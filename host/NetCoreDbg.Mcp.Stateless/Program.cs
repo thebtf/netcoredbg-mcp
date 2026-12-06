@@ -546,6 +546,7 @@ internal static partial class Program
         private bool _legacyStarting;
         private bool _legacySessionStopActive;
         private bool _legacyDrainingSmoke;
+        private (Func<Task> BeforeV1Cleanup, Action DrainPending)? _legacySmokeTestSynchronization = null;
         private bool _legacyStopping => _legacySessionStopActive || _legacyDrainingSmoke;
         private bool _legacyHasOwner;
         private int _legacyCompositeEvaluations;
@@ -4551,6 +4552,8 @@ internal static partial class Program
 
             async Task<LegacySmokeV1CleanupObservation> FinishV1(bool stop, bool reset)
             {
+                if (_legacySmokeTestSynchronization is { } synchronization)
+                    await synchronization.BeforeV1Cleanup().ConfigureAwait(false);
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
@@ -5662,7 +5665,13 @@ internal static partial class Program
         {
             _legacyDrainingSmoke = true;
             _legacyGate.Release();
-            try { return await _legacySmoke.StopActiveAsync(owner, CancellationToken.None).ConfigureAwait(false); }
+            try
+            {
+                var drain = _legacySmoke.StopActiveAsync(owner, CancellationToken.None);
+                if (!drain.IsCompleted && _legacySmokeTestSynchronization is { } synchronization)
+                    synchronization.DrainPending();
+                return await drain.ConfigureAwait(false);
+            }
             finally
             {
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
