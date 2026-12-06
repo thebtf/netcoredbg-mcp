@@ -381,6 +381,10 @@ internal static class LegacyRuntimeSmokeV1
                             : await scope.RunStep(step, effect!, execution.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (execution.IsCancellationRequested) { throw; }
+                catch (LegacyFixtureParentMissingException exception)
+                {
+                    observed = LegacyFixtureRestoreExecution.AdapterRefusal(exception.AdapterReason);
+                }
                 catch (Exception exception)
                 {
                     observed = new JsonObject

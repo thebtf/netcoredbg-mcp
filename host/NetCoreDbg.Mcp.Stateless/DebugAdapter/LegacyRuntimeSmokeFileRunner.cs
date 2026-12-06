@@ -1004,25 +1004,18 @@ internal static class LegacyRuntimeSmokeFileRunner
     private static async Task<JsonObject> RestoreFixtureAsync(FixtureEffects? fixtures, LegacyFixtureRestoreRequest request, bool admit,
         CancellationToken token)
     {
-        if (fixtures is null) return Blocked("Project root is required for fixture restore");
+        if (fixtures is null) return LegacyFixtureRestoreExecution.AdapterRefusal("Project root is required for fixture restore");
         try { return await fixtures.RestoreAsync(request, admit, token).ConfigureAwait(false); }
         catch (Exception exception) when (LegacyFixtureRestoreExecution.IsFileFailure(exception))
         {
-            return Blocked(exception switch
+            return LegacyFixtureRestoreExecution.AdapterRefusal(exception switch
             {
                 LegacyFixtureOutsideRootException => "Restore path outside project root",
+                LegacyFixtureParentMissingException missing => missing.AdapterReason,
                 LegacyFixtureBaselineReadException => exception.Message,
                 _ => $"fixture restore write failed: {exception.Message}",
             });
         }
-
-        static JsonObject Blocked(string reason) => new()
-        {
-            ["status"] = "BLOCKED", ["reason"] = reason,
-            ["requested"] = new JsonObject { ["adapter"] = BaselineRestoreKind },
-            ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray(BaselineRestoreKind) },
-            ["next_step"] = "Connect a service adapter for fixture.restore.",
-        };
     }
 
     private static async Task RestoreCleanupAsync(FixtureEffects? fixtures, LegacyFixtureRestoreRequest request, bool admit, JsonObject cleanup)

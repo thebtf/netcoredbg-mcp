@@ -159,6 +159,14 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
 
     internal bool HasUnconfirmedWrite => _unconfirmed is not null;
 
+    internal static JsonObject AdapterRefusal(string reason) => new()
+    {
+        ["status"] = "BLOCKED", ["reason"] = reason,
+        ["requested"] = new JsonObject { ["adapter"] = "fixture.restore" },
+        ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("fixture.restore") },
+        ["next_step"] = "Connect a service adapter for fixture.restore.",
+    };
+
     private void MarkUnconfirmed(string path) =>
         (_unconfirmed ??= new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)).Add(path);
 
