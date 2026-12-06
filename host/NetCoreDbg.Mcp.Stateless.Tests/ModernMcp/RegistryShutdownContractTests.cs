@@ -3871,6 +3871,100 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_V2FixtureRestoreCleanupRunsInOrderOnStopBeforeFirstCase()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "v2-stopped-restore-owner";
+        const string startId = "v2-stopped-restore-start";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var caseTarget = Path.Combine(root, "stopped-case-target.txt");
+        var planTarget = Path.Combine(root, "stopped-plan-target.txt");
+        var planBaseline = Path.Combine(root, "stopped-plan-baseline.txt");
+        var mutatedCaseBytes = "mutated case fixture"u8.ToArray();
+        var originalCaseBytes = "original case fixture"u8.ToArray();
+        var originalPlanBytes = "original plan fixture"u8.ToArray();
+        await File.WriteAllBytesAsync(caseTarget, mutatedCaseBytes);
+        await File.WriteAllBytesAsync(planTarget, originalCaseBytes);
+        await File.WriteAllBytesAsync(planBaseline, originalPlanBytes);
+
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"unstarted","transitions":[{
+              "action":{"kind":"noop"},"settle":{"idle_ms":0},"probes":[{"kind":"output.since","phase":"after"}]
+            }]}]}
+            """)!.AsObject();
+        // The case must read its original bytes from the plan target before plan cleanup overwrites them.
+        plan["cases"]![0]!["cleanup"] = new JsonArray(Restore(caseTarget, planTarget));
+        plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(Restore(planTarget, planBaseline)) };
+        var validation = await Call("runtime_smoke_validate_plan", new JsonObject { ["plan"] = plan.DeepClone() }, "v2-stopped-restore-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var effect = harness.CaptureSmokeEffect(plan, owner, startId, root);
+        var execute = effect.GetType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner", throwOnError: true)!
+            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Single(method => method.Name == "RunAsync" && method.GetParameters().Length == 4);
+        int probeCalls = 0;
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observe = (_, _) =>
+        {
+            probeCalls++;
+            return Task.FromResult(new JsonObject { ["status"] = "PASS" });
+        };
+        var (runs, type) = ControlledSmokeRuns(Run);
+        harness.ReplaceSmokeRuns(runs);
+        Task<JsonObject> stopping;
+        string runId;
+        try
+        {
+            var started = Assert.IsType<JsonObject>(type.GetMethod("StartWithRunner", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(runs, [plan, owner, (Func<JsonObject, CancellationToken, Task<JsonObject>>)Run, effect]));
+            Assert.Equal("RUNNING", (string?)started["status"]);
+            runId = Assert.IsType<string>((string?)started["run_id"]);
+            await entered.Task.WaitAsync(ObservationTimeout);
+            Assert.Equal(mutatedCaseBytes, await File.ReadAllBytesAsync(caseTarget));
+            Assert.Equal(originalCaseBytes, await File.ReadAllBytesAsync(planTarget));
+            stopping = Call("runtime_smoke_stop", new JsonObject { ["run_id"] = runId }, "v2-stopped-restore-stop");
+            await cancelled.Task.WaitAsync(ObservationTimeout);
+        }
+        finally { release.TrySetResult(); }
+
+        var stopped = await stopping;
+        Assert.Null(stopped["error"]);
+        var final = Assert.IsType<JsonObject>(stopped["data"]);
+        Assert.Equal(runId, (string?)final["run_id"]);
+        Assert.True((bool?)final["final"], stopped.ToJsonString());
+        Assert.Equal("STOPPED", (string?)final["lifecycle_status"]);
+        Assert.Equal("IMPASSE", (string?)final["status"]);
+        Assert.Equal(0, (int?)final["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(final["cases"]));
+        Assert.Equal(0, probeCalls);
+        Assert.Equal(originalCaseBytes, await File.ReadAllBytesAsync(caseTarget));
+        Assert.Equal(originalPlanBytes, await File.ReadAllBytesAsync(planTarget));
+        var cleanup = Assert.IsType<JsonObject>(final["cleanup"]);
+        Assert.Equal("PASS", (string?)cleanup["status"]);
+        Assert.Equal(new[] { $"case:unstarted:fixture.restore:{caseTarget}", $"fixture.restore:{planTarget}" },
+            cleanup["attempted"]?.Deserialize<string[]>());
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        async Task<JsonObject> Run(JsonObject admitted, CancellationToken token)
+        {
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task;
+            return await Assert.IsAssignableFrom<Task<JsonObject>>(execute.Invoke(null, [admitted, token, observe, effect]));
+        }
+
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+
+        static JsonObject Restore(string path, string baseline) =>
+            new() { ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baseline };
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_BaselineRestoresPreviousFilesInReverseOnLaterRefusal()
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
