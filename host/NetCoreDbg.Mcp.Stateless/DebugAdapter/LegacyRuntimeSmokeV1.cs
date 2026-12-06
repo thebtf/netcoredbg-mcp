@@ -470,7 +470,7 @@ internal static class LegacyRuntimeSmokeV1
             var operations = accepted.Steps.OfType<LegacySmokeV1RestoreStep>();
             if (restores is null && !operations.Any()) return true;
             var requests = (restores ?? []).Concat(operations.Select(static step => step.Restore));
-            var prepared = LegacyFixtureRestoreExecution.Prepare(scope?.ProjectRoot, requests, execution.Token);
+            var prepared = LegacyFixtureRestoreExecution.Prepare(scope?.ProjectRoot, requests);
             fixtures = prepared.Execution;
             if (prepared.Errors.Count == 0)
             {

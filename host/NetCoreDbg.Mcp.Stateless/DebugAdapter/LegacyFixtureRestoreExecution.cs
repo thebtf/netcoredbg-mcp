@@ -52,7 +52,7 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
     }
 
     internal static (LegacyFixtureRestoreExecution? Execution, JsonArray Errors) Prepare(string? projectRoot,
-        IEnumerable<LegacyFixtureRestoreRequest> requests, CancellationToken cancellationToken)
+        IEnumerable<LegacyFixtureRestoreRequest> requests)
     {
         var errors = new JsonArray();
         LegacyFixtureRestoreExecution? execution = null;
@@ -61,7 +61,6 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         {
             foreach (var request in requests)
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     execution ??= Open(projectRoot);
