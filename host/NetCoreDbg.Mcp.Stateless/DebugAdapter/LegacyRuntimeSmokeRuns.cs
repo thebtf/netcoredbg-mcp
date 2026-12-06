@@ -126,14 +126,14 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (_closed)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke registry is closed", ["run_created"] = false, ["final"] = false };
             if (_cleanupUnconfirmed is not null || _directCleanupUnconfirmed)
-                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed", ["run_created"] = false, ["final"] = false };
+                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed", ["run_created"] = false, ["contaminated"] = true };
             if (_fileOwnership.UnresolvedReason is string retained)
                 return new JsonObject
                 {
                     ["status"] = "BLOCKED",
                     ["reason"] = "runtime smoke cleanup is unconfirmed: " + retained,
                     ["run_created"] = false,
-                    ["final"] = false
+                    ["contaminated"] = true
                 };
             if (_active is not null || _direct is not null)
             {

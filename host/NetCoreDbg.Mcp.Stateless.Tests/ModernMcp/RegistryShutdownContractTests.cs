@@ -1151,9 +1151,14 @@ public sealed class RegistryShutdownContractTests
         };
         if (durable)
         {
-            var held = await Call("runtime_smoke_run_plan", Successor(), "fixture-recovery-held");
+            var guided = Successor();
+            guided["agent_mode"] = true;
+            var held = await Call("runtime_smoke_run_plan", guided, "fixture-recovery-held");
             Assert.Null(held["data"]?["run_id"]);
             Assert.Equal("BLOCKED", (string?)held["data"]?["status"]);
+            var nextRequest = Assert.IsType<JsonObject>(held["data"]?["agent_mode"]?["next_request"]);
+            Assert.Equal("runtime_smoke_cleanup_contract", (string?)nextRequest["tool"]);
+            Assert.Empty(Assert.IsType<JsonObject>(nextRequest["arguments"]));
             var reset = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "fixture-recovery-reset");
             Assert.True((string?)reset["data"]?["status"] == "PASS", reset.ToJsonString());
             Assert.Equal(new[] { "runtime_smoke_reset" }, reset["data"]?["cleanup_contract"]?["attempted"]?.Deserialize<string[]>());
@@ -3515,8 +3520,10 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
-    [Fact]
-    public async Task LegacyRuntimeSmoke_V1AgentModeValidatesProbeWithoutRunningIt()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyRuntimeSmoke_V1AgentModeValidatesProbeWithoutRunningIt(bool valid)
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
@@ -3524,15 +3531,16 @@ public sealed class RegistryShutdownContractTests
         harness.SetProjectRoot(root);
         var path = Path.Combine(root, "not-written.json");
         var probe = FileJsonSmokeProbe(path);
+        if (!valid) probe["kind"] = "unknown-probe";
 
         var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_probe",
             new JsonObject { ["probe"] = probe, ["agent_mode"] = true }, "agent-mode-probe-validate"));
         var data = Assert.IsType<JsonObject>(validated["data"]);
-        Assert.True((bool?)data["can_run"], validated.ToJsonString());
+        Assert.Equal(valid, (bool?)data["can_run"]);
         Assert.False((bool?)data["run_created"]);
         Assert.Null(data["run_id"]);
         var request = Assert.IsType<JsonObject>(data["agent_mode"]?["next_request"]);
-        Assert.Equal("runtime_smoke_run_probe", (string?)request["tool"]);
+        Assert.Equal(valid ? "runtime_smoke_run_probe" : "runtime_smoke_validate_probe", (string?)request["tool"]);
         Assert.True(JsonNode.DeepEquals(request["arguments"], new JsonObject
         {
             ["probe"] = probe.DeepClone(), ["agent_mode"] = true,

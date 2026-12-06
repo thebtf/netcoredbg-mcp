@@ -52,8 +52,6 @@ internal sealed class LegacyRuntimeSmokeFacade
     {
         if (arguments.TryGetValue("agent_mode", out var agentMode) && agentMode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return new(null, Invalid("agent_mode must be a boolean"));
-        if (agentMode.ValueKind == JsonValueKind.True)
-            return new(null, Blocked("Native agent_mode guidance is not yet supported."));
 
         if (name is "runtime_smoke_validate_probe" or "runtime_smoke_run_probe")
         {
