@@ -996,6 +996,54 @@ def action_threshold_errors(result: dict, run_id: str, plan: dict, row: dict) ->
     return []
 
 
+async def exercise_headless_input_policy(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
+    evidence.mkdir()
+    row["errors"] = []
+    row["scopes"] = {}
+    for plan_policy in (True, False):
+        name = "plan" if plan_policy else "action"
+        marker = project / f"{name}-input-policy.json"
+        nonce = uuid.uuid4().hex
+        plan = {
+            "schema": "netcoredbg.runtime_smoke.v2", "input_policy": {"no_global_input": plan_policy},
+            "baseline": {"steps": [{"id": "prepare", "kind": "control_set", "action": {"kind": "ui.noop"}}]},
+            "cases": [{"id": "policy", "transitions": [{"id": "sample", "settle": {"idle_ms": 0},
+                "action": {"kind": "wait", "idle_ms": 1, "input_policy": {"no_global_input": not plan_policy}},
+                "probes": [{"kind": "file.json", "phase": "after", "path": str(marker), "jsonpath": "$.nonce"}],
+            }]}],
+        }
+        pair.save(evidence / f"{name}-plan.json", plan)
+        validation_id, validation, _ = await smoke.call(peer, smoke.VALIDATE, {"plan": plan})
+        smoke.require(validation.get("can_run") is True and no_run(validation) and not marker.exists(),
+                      f"Policy validation refused or acted: {name}")
+        pair.save(marker, {"nonce": nonce})
+        shutil.copyfile(marker, evidence / marker.name)
+        run_id, result, envelope = await smoke.call(peer, DIRECT, {"plan": plan})
+        row["scopes"][name] = {"validateRequestId": validation_id, "runRequestId": run_id, "value": nonce}
+        try:
+            smoke.require(envelope["state"] == "idle" and result["status"] == "PASS" and result["action_count"] == 1
+                          and result["cleanup"]["status"] == "PASS" and "run_confidence" not in result,
+                          "Headless result was not successful or claimed unobserved operator confidence")
+            step, = result["baseline"]["steps"]
+            case, = result["cases"]
+            transition, = case["transitions"]
+            action, = transition["actions"]
+            probe, = transition["probes"]["after"]
+            smoke.require(case["id"] == "policy" and transition["id"] == "sample" and not transition["probes"]["before"]
+                          and probe["kind"] == "file.json" and probe["status"] == "PASS" and probe["value"] == nonce,
+                          "Wrong after observation from the independently written marker")
+            fields = {"input_policy": {"no_global_input": True}, "operator_isolated": True}
+            applied = {**fields, "input_classification": "BACKGROUND_SAFE", "physical_fallback_attempted": False}
+            smoke.require(all(result.get(k) == (v if plan_policy else None) for k, v in fields.items())
+                          and step["result"]["route"] == "noop"
+                          and all(step["result"].get(k) == (v if plan_policy else None) for k, v in applied.items())
+                          and action["route"] == "wait" and action["idle_ms"] == 1
+                          and all(action.get(k) == v for k, v in applied.items()),
+                          "Input policy was lost or applied outside its declared scope")
+        except (KeyError, TypeError, ValueError) as exc:
+            row["errors"].append(f"{name}: {exc}")
+
+
 async def exercise_action_threshold(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
     evidence.mkdir()
     paths, witnesses = {}, {}
@@ -1352,7 +1400,7 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     smoke.require(init.get("protocolVersion") == smoke.PROTOCOL, "protocol negotiation failed")
                     tools = await peer.load_tools()
                     required = {smoke.VALIDATE, smoke.RUN, smoke.RESULT, smoke.STATE}
-                    if journey == "matrix":
+                    if journey in ("matrix", "headless-input-policy"):
                         required.add(DIRECT)
                     elif journey == "cancel":
                         required = {smoke.RUN, smoke.RESULT, STOP, smoke.STATE}
@@ -1371,6 +1419,9 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                         for mode in ORDERED_SCENARIOS:
                             row = record["rows"][mode] = {}
                             await exercise_ordered(peer, project, evidence / mode, row, mode)
+                    elif journey == "headless-input-policy":
+                        row = record["rows"][journey] = {}
+                        await exercise_headless_input_policy(peer, project, evidence / journey, row)
                     elif journey == "action-threshold":
                         row = record["rows"][journey] = {}
                         await exercise_action_threshold(peer, project, evidence / journey, row)
@@ -1487,7 +1538,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold"),
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy"),
                         default="matrix")
     args = parser.parse_args()
     return run(args)

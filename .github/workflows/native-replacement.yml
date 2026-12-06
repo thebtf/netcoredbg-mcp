@@ -1139,7 +1139,7 @@ jobs:
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Check headless input policy and adjacent actions without a desktop
-        if: inputs.scope == 'smoke-headless-input-policy'
+        if: inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
@@ -1154,11 +1154,11 @@ jobs:
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && inputs.scope != 'smoke-headless-input-policy' && !(inputs.scope == 'smoke-action-threshold' && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && !(inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic') && !(inputs.scope == 'smoke-action-threshold' && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         with:
           python-version: "3.12"
       - name: Install isolated comparison dependencies
-        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && inputs.scope != 'smoke-headless-input-policy' && !(inputs.scope == 'smoke-action-threshold' && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && !(inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic') && !(inputs.scope == 'smoke-action-threshold' && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Check the diagnostic failure controls
         if: inputs.scope == 'smoke-plan-files' || ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
@@ -1194,8 +1194,13 @@ jobs:
           python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
           --journey ${{ inputs.scope == 'smoke-file-phases' && 'phases' || inputs.scope == 'smoke-cancel' && 'cancel' || inputs.scope == 'smoke-transitions' && 'transitions' || inputs.scope == 'smoke-file-oracle' && 'file-oracle' || inputs.scope == 'smoke-relative-probe' && 'relative-probe' || 'matrix' }}
+      - name: Compare headless input policy through the installed MCP peers
+        if: inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey headless-input-policy
       - name: Retain original matrix plans, public frames and file witness values
-        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || (inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight'))
+        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || (inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight') || (inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'))
         uses: actions/upload-artifact@v7
         with:
           name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
