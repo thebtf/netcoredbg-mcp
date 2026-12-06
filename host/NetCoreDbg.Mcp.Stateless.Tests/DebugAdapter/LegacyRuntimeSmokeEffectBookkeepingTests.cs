@@ -207,6 +207,40 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
             .Invoke(null, [Evaluate("6 * 7")]));
     }
 
+    [Theory]
+    [InlineData(70UL, true)]
+    [InlineData(71UL, false)]
+    public async Task ProcessMetricDeltaRequiresTheSameProcessBirth(ulong afterBirth, bool sameLifetime)
+    {
+        var plan = Plan(new JsonObject
+        {
+            ["kind"] = "process.metric", ["name"] = "owned", ["phases"] = "both", ["pid"] = 17,
+        });
+        var admission = (JsonObject)Runner.GetMethod("Validate", Any)!.Invoke(null, [plan])!;
+        Assert.Equal("PASS", (string?)admission["status"]);
+
+        var samples = new Queue<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)>(
+            [(17, 70, 4_194_304, 2_097_152), (17, afterBirth, 9_437_184, 4_194_304)]);
+        Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>> capture =
+            (pid, _) => ValueTask.FromResult<(int, ulong, ulong, ulong?)?>(pid == 17 ? samples.Dequeue() : null);
+        var effect = NewEffect();
+        Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, effect, CancellationToken.None])!;
+
+        Assert.Equal(sameLifetime ? "PASS" : "BLOCKED", (string?)result["status"]);
+        var probes = result["cases"]![0]!["transitions"]![0]!["probes"]!;
+        Assert.Equal(4, (double?)probes["before"]![0]!["value"]!["working_set_mb"]);
+        var observed = probes["after"]![0]!;
+        if (sameLifetime)
+        {
+            Assert.Equal(5, (double?)observed["value"]!["working_set_delta_mb"]);
+            Assert.Equal(2, (double?)observed["value"]!["private_bytes_delta_mb"]);
+        }
+        else Assert.Null(observed["value"]);
+    }
+
     private static object NewEffect() => Activator.CreateInstance(Effect, nonPublic: true)!;
 
     private static void Invoke(string method, object effect) => Effect.GetMethod(method, Any)!.Invoke(effect, null);
