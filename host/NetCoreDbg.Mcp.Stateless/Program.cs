@@ -2069,7 +2069,7 @@ internal static partial class Program
                         if (readOnly) data = prepared.Data;
                         else
                         {
-                            if (_legacySessionId is not null && LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(prepared.Plan))
+                            if (_legacySessionId is not null && LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(prepared.Plan))
                                 return LegacyError("Runtime smoke baseline launch requires an idle debugger.");
                             var (effect, observer) = CreateLegacySmokeBindings(prepared.Plan, generation, _legacySessionId, muxId, prepared.ProjectRoot);
                             Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = observer is null && effect is null ? null :
@@ -2133,7 +2133,7 @@ internal static partial class Program
                         var generation = _legacySessionGeneration;
                         var sessionIdAtAdmission = _legacySessionId;
                         string? projectRoot = null;
-                        var needsLaunch = LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan);
+                        var needsLaunch = LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(plan);
                         if ((needsLaunch || LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan)) &&
                             (bool?)LegacyRuntimeSmokeFileRunner.Validate(plan)["can_run"] == true)
                         {
@@ -4368,35 +4368,41 @@ internal static partial class Program
         private (LegacyRuntimeSmokeEffect? Effect, Func<JsonObject, CancellationToken, Task<JsonObject>>? Observer) CreateLegacySmokeBindings(
             JsonNode? plan, long generation, string? sessionId, string? owner, string? projectRoot)
         {
-            if (LegacyRuntimeSmokeV1.IsPlan(plan))
-            {
-                var v1Cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: true);
-                return (new LegacyRuntimeSmokeEffect
-                {
-                    V1 = new((step, token) => RunLegacySmokeV1OutputAsync(step, generation, sessionId, owner, token), v1Cleanup.FinishV1!),
-                    PlanCleanup = LegacyRuntimeSmokeV1.RequestsStop(plan) ? v1Cleanup : null,
-                }, null);
-            }
-            if (!LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan))
+            var v1 = LegacyRuntimeSmokeV1.IsPlan(plan);
+            if (!v1 && !LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan))
             {
                 var current = CreateLegacySmokeEffect(plan, generation, sessionId, owner);
                 return (current, CreateLegacySmokeObserver(plan, generation, sessionId, owner, current, projectRoot));
             }
 
-            var hasTracepoints = LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
-            var cleanup = LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) ? CreateLegacySmokeCleanupScope(generation, null, owner) : null;
+            var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
+            var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan)
+                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1) : null;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
             {
-                BaselineLaunch = Launch,
-                PlanCleanup = cleanup is null ? null : new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry()),
+                V1 = v1 ? new(RunV1Step, (stop, reset) => cleanup!.FinishV1!(stop, reset)) : null,
+                BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
+                PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
+                    ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
                     () => tracepoints!.Cleanup()) : null,
                 ProcessMetric = LegacyRuntimeSmokeFileRunner.UsesProcessMetric(plan)
                     ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
             };
-            return (effect, Observe);
+            return (effect, v1 ? null : Observe);
+
+            async Task<JsonObject> RunV1Step(LegacySmokeV1Step step, LegacyRuntimeSmokeEffect runEffect, CancellationToken token)
+            {
+                if (step is LegacySmokeV1OutputStep output)
+                    return await RunLegacySmokeV1OutputAsync(output, generation, sessionId, owner, token).ConfigureAwait(false);
+                var launch = (LegacySmokeV1LaunchStep)step;
+                var (data, error) = await Launch(launch.Arguments, runEffect, token).ConfigureAwait(false);
+                return error is null
+                    ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = data }
+                    : new JsonObject { ["status"] = "BLOCKED", ["reason"] = error, ["operation"] = "launch" };
+            }
 
             Task<JsonObject> Observe(JsonObject probe, CancellationToken token)
             {
@@ -4404,10 +4410,10 @@ internal static partial class Program
                 return observer(probe, token);
             }
 
-            async Task<(JsonObject? Data, string? Error)> Launch(JsonObject launch, LegacyRuntimeSmokeEffect runEffect, CancellationToken token)
+            async Task<(JsonObject? Data, string? Error)> Launch(Dictionary<string, JsonElement> arguments,
+                LegacyRuntimeSmokeEffect runEffect, CancellationToken token)
             {
                 if (projectRoot is null) return (null, "Resolved project root is required for runtime smoke launch.");
-                var arguments = launch.Deserialize<Dictionary<string, JsonElement>>()!;
                 arguments.TryAdd("pre_build", JsonSerializer.SerializeToElement(false));
                 if (arguments.TryGetValue("build_configuration", out var configuration) &&
                     configuration.ValueKind == JsonValueKind.String && configuration.GetString() == string.Empty)
@@ -4434,13 +4440,14 @@ internal static partial class Program
                             {
                                 runEffect.BaselineCleanupUnconfirmed = _legacySessionId is not null || !LegacyIdleCleanupConfirmed();
                                 if (cleanup is not null && !runEffect.BaselineCleanupUnconfirmed)
-                                    cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner);
+                                    cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner, sequential: v1);
                             }
                         }
                         if (started.StructuredContent is not { } body)
                             return (null, "Runtime smoke launch did not return an observed result.");
                         if (body.TryGetProperty("error", out var error)) return (null, error.GetString());
                         var data = body.GetProperty("data");
+                        if (v1) return (JsonNode.Parse(data.GetRawText())!.AsObject(), null);
                         var projection = new JsonObject { ["success"] = data.GetProperty("success").GetBoolean(), ["program"] = data.GetProperty("program").GetString() };
                         if (data.TryGetProperty("warning", out var warning)) projection["warning"] = warning.GetString();
                         return (projection, null);
@@ -4454,7 +4461,8 @@ internal static partial class Program
             {
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
-                if (cleanup is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner);
+                if (cleanup is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1);
+                if (v1) return;
                 if (hasTracepoints) tracepoints = CreateLegacySmokeTracepointScope(generation, sessionId, owner);
                 lock (_lifetimeGate)
                     if (_outputs.TryGetValue(publishedSessionId, out var output))

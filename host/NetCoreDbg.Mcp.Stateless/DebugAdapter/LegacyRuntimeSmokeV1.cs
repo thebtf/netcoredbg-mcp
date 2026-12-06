@@ -7,13 +7,19 @@ using static NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
+internal abstract record LegacySmokeV1Step(string Phase, string Name);
+
 internal sealed record LegacySmokeV1OutputStep(string Phase, string Name, string Checkpoint, string[] Required,
-    string[] Forbidden, bool Regex, long MaxMatches);
+    string[] Forbidden, bool Regex, long MaxMatches) : LegacySmokeV1Step(Phase, Name);
+
+internal sealed record LegacySmokeV1LaunchStep(string Phase, Dictionary<string, JsonElement> Arguments)
+    : LegacySmokeV1Step(Phase, "launch");
 
 internal sealed record LegacySmokeV1CleanupObservation(string? StopError, string? ResetError, string? ScopeError,
     string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints);
 
-internal sealed record LegacySmokeV1Scope(Func<LegacySmokeV1OutputStep, CancellationToken, Task<JsonObject>> RunOutput,
+internal sealed record LegacySmokeV1Scope(
+    Func<LegacySmokeV1Step, LegacyRuntimeSmokeEffect, CancellationToken, Task<JsonObject>> RunStep,
     Func<bool, bool, Task<LegacySmokeV1CleanupObservation>> Cleanup);
 
 internal static class LegacyRuntimeSmokeV1
@@ -21,15 +27,21 @@ internal static class LegacyRuntimeSmokeV1
     private const string Schema = "netcoredbg.runtime_smoke.v1";
     private const string Checkpoint = "output_checkpoint";
     private const string AssertSince = "output_assert_since";
+    private const string Launch = "launch";
+    private static readonly string[] LaunchFields = ["program", "cwd", "args", "env", "stop_at_entry", "pre_build", "build_project", "build_configuration"];
     private static readonly (string Collection, string Phase)[] Phases =
         [("steps", "step"), ("actions", "action"), ("assertions", "assertion"), ("evidence", "evidence")];
     private static readonly string[] V2Only = ["baseline", "generate", "cases", "diagnostics", "metrics_thresholds", "input_policy", "run_confidence"];
 
-    private sealed record Plan(List<LegacySmokeV1OutputStep> Steps, bool Stop, bool Reset, bool StopOnFailure,
+    private sealed record Plan(List<LegacySmokeV1Step> Steps, bool Stop, bool Reset, bool StopOnFailure,
         int MaxActions, double MaxSeconds);
 
     internal static bool IsPlan(JsonNode? plan) => plan is JsonObject root &&
         (Text(root["schema"]) == Schema || (root["schema"] is null && !V2Only.Any(root.ContainsKey)));
+
+    internal static bool UsesLaunch(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
+        (root[Launch] is JsonObject launch && OperationName(launch, Launch) == Launch ||
+         Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(item => item is JsonObject step && OperationName(step) == Launch)));
 
     internal static bool RequestsStop(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
         TryCleanup(root, out bool stop, out _) is null && stop;
@@ -51,7 +63,7 @@ internal static class LegacyRuntimeSmokeV1
         admission = LegacyRuntimeSmokeValidation.ValidateNative(root);
         if ((bool?)admission["can_run"] != true) return null;
 
-        var steps = new List<LegacySmokeV1OutputStep>();
+        var steps = new List<LegacySmokeV1Step>();
         string? reason = Parse(root, steps, out bool stop, out bool reset, out bool invalid);
         if (reason is not null)
         {
@@ -71,76 +83,97 @@ internal static class LegacyRuntimeSmokeV1
             maxActions, maxSeconds);
     }
 
-    private static string? Parse(JsonObject root, List<LegacySmokeV1OutputStep> steps, out bool stop, out bool reset, out bool invalid)
+    private static string? Parse(JsonObject root, List<LegacySmokeV1Step> steps, out bool stop, out bool reset, out bool invalid)
     {
         invalid = false;
         string? reason = TryCleanup(root, out stop, out reset);
         if (reason is not null) return reason;
-        if (Truth(root["preflight"]) || root["launch"] is not null || root["freshness"] is not null || root["preflight"] is JsonObject)
-            return "v1 preflight, launch and freshness are outside the native output subset";
+        if (Truth(root["preflight"]) || root["freshness"] is not null || root["preflight"] is JsonObject)
+            return "v1 preflight and freshness are not supported by the native runner";
         if (root["budgets"] is JsonObject budgets && budgets.Any(pair => pair.Key is not ("max_actions" or "max_elapsed_seconds")))
             return "unsupported v1 budget field";
+        if (root[Launch] is JsonObject launch && Add(launch, Launch, Launch, Launch, out invalid) is { } launchError)
+            return launchError;
         foreach (var (collection, phase) in Phases)
         {
             if (root[collection] is not JsonArray items) continue;
             for (int index = 0; index < items.Count; index++)
-            {
-                var raw = items[index]!.AsObject();
-                bool publicOp = raw.ContainsKey("op");
-                string? name = publicOp ? Text(raw["op"]) switch
-                {
-                    "debug.output_checkpoint" => Checkpoint,
-                    "debug.output_assert_since" => AssertSince,
-                    _ => null,
-                } : Text(raw["name"]);
-                if (name is not (Checkpoint or AssertSince))
-                    return $"{collection}[{index}] is outside the native v1 output subset";
-
-                var args = raw["args"] as JsonObject;
-                string checkpointKey = name == Checkpoint ? "name" : "checkpoint";
-                if (name == AssertSince && (args?.Any(pair => !Allowed(pair.Key)) == true ||
-                    publicOp && raw.Any(pair => pair.Key is not ("id" or "op" or "args") && !Allowed(pair.Key))))
-                {
-                    invalid = true;
-                    return $"{collection}[{index}] contains an unsupported output assertion argument";
-                }
-                var checkpointValue = Argument(checkpointKey, out bool hasCheckpoint);
-                string? checkpoint = hasCheckpoint ? Text(checkpointValue) : "default";
-                var required = Argument("required", out _);
-                var forbidden = Argument("forbidden", out _);
-                var regexValue = Argument("regex", out bool hasRegex);
-                var maxMatchesValue = Argument("max_matches", out bool hasMaxMatches);
-                bool regex = true;
-                long maxMatches = 20;
-                if (checkpoint is null or { Length: > 4096 } || name == AssertSince &&
-                    (!Patterns(required) || !Patterns(forbidden) || (hasRegex && !Boolean(regexValue, out regex)) ||
-                    (hasMaxMatches && !JsonIntegerInput.TryRead(maxMatchesValue, out maxMatches))))
-                {
-                    invalid = true;
-                    return $"{collection}[{index}] contains invalid or oversized output arguments";
-                }
-                var requiredPatterns = name == AssertSince ? Strings(required) : [];
-                var forbiddenPatterns = name == AssertSince ? Strings(forbidden) : [];
-                if (requiredPatterns.Length + forbiddenPatterns.Length > 256 ||
-                    requiredPatterns.Concat(forbiddenPatterns).Sum(pattern => pattern.Length) > 256 * 1024)
-                {
-                    invalid = true;
-                    return $"{collection}[{index}] exceeds the output pattern limit";
-                }
-                steps.Add(new(phase, name, checkpoint, requiredPatterns, forbiddenPatterns, regex, maxMatches));
-
-                JsonNode? Argument(string key, out bool present)
-                {
-                    if (publicOp && raw.TryGetPropertyValue(key, out var top)) { present = true; return top; }
-                    present = args?.ContainsKey(key) == true;
-                    return args?[key];
-                }
-            }
+                if (Add(items[index]!.AsObject(), phase, $"{collection}[{index}]", null, out invalid) is { } error)
+                    return error;
         }
         return null;
 
+        string? Add(JsonObject raw, string phase, string location, string? defaultName, out bool invalidArgument)
+        {
+            invalidArgument = false;
+            bool publicOp = raw.ContainsKey("op");
+            var name = OperationName(raw, defaultName);
+            bool implicitName = defaultName is not null && !publicOp && !raw.ContainsKey("name");
+            var args = implicitName ? raw : raw["args"] as JsonObject;
+            if (name == Launch)
+            {
+                var launchArgs = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                foreach (string key in LaunchFields)
+                {
+                    var value = Argument(key, out bool present);
+                    if (present) launchArgs.Add(key, JsonSerializer.SerializeToElement(value));
+                }
+                steps.Add(new LegacySmokeV1LaunchStep(phase, launchArgs));
+                return null;
+            }
+            if (name is not (Checkpoint or AssertSince)) return $"{location} is outside the native v1 operation subset";
+
+            string checkpointKey = name == Checkpoint ? "name" : "checkpoint";
+            if (name == AssertSince && (args?.Any(pair => !Allowed(pair.Key)) == true ||
+                publicOp && raw.Any(pair => pair.Key is not ("id" or "op" or "args") && !Allowed(pair.Key))))
+            {
+                invalidArgument = true;
+                return $"{location} contains an unsupported output assertion argument";
+            }
+            var checkpointValue = Argument(checkpointKey, out bool hasCheckpoint);
+            string? checkpoint = hasCheckpoint ? Text(checkpointValue) : "default";
+            var required = Argument("required", out _);
+            var forbidden = Argument("forbidden", out _);
+            var regexValue = Argument("regex", out bool hasRegex);
+            var maxMatchesValue = Argument("max_matches", out bool hasMaxMatches);
+            bool regex = true;
+            long maxMatches = 20;
+            if (checkpoint is null or { Length: > 4096 } || name == AssertSince &&
+                (!Patterns(required) || !Patterns(forbidden) || (hasRegex && !Boolean(regexValue, out regex)) ||
+                (hasMaxMatches && !JsonIntegerInput.TryRead(maxMatchesValue, out maxMatches))))
+            {
+                invalidArgument = true;
+                return $"{location} contains invalid or oversized output arguments";
+            }
+            var requiredPatterns = name == AssertSince ? Strings(required) : [];
+            var forbiddenPatterns = name == AssertSince ? Strings(forbidden) : [];
+            if (requiredPatterns.Length + forbiddenPatterns.Length > 256 ||
+                requiredPatterns.Concat(forbiddenPatterns).Sum(pattern => pattern.Length) > 256 * 1024)
+            {
+                invalidArgument = true;
+                return $"{location} exceeds the output pattern limit";
+            }
+            steps.Add(new LegacySmokeV1OutputStep(phase, name, checkpoint, requiredPatterns, forbiddenPatterns, regex, maxMatches));
+            return null;
+
+            JsonNode? Argument(string key, out bool present)
+            {
+                if (publicOp && key != "args" && raw.TryGetPropertyValue(key, out var top)) { present = true; return top; }
+                present = args?.ContainsKey(key) == true;
+                return args?[key];
+            }
+        }
+
         static bool Allowed(string key) => key is "checkpoint" or "required" or "forbidden" or "regex" or "max_matches";
     }
+
+    private static string? OperationName(JsonObject raw, string? defaultName = null) => raw.ContainsKey("op") ? Text(raw["op"]) switch
+    {
+        Launch => Launch,
+        "debug.output_checkpoint" => Checkpoint,
+        "debug.output_assert_since" => AssertSince,
+        _ => null,
+    } : raw.ContainsKey("name") ? Text(raw["name"]) : defaultName;
 
     private static string? TryCleanup(JsonObject root, out bool stop, out bool reset)
     {
@@ -209,8 +242,8 @@ internal static class LegacyRuntimeSmokeV1
                 try
                 {
                     observed = scope is null
-                        ? new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke output service unavailable" }
-                        : await scope.RunOutput(step, execution.Token).ConfigureAwait(false);
+                        ? new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke operation service unavailable" }
+                        : await scope.RunStep(step, effect!, execution.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (execution.IsCancellationRequested) { throw; }
                 catch (Exception exception)

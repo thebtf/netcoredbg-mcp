@@ -398,6 +398,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
     internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
+    internal static bool UsesOwnedLaunch(JsonNode? plan) => UsesBaselineLaunch(plan) || LegacyRuntimeSmokeV1.UsesLaunch(plan);
     internal static bool UsesBaselineLaunch(JsonNode? plan) => plan is JsonObject root &&
         Text(root["schema"]) == "netcoredbg.runtime_smoke.v2" &&
         root["baseline"] is JsonObject baseline && baseline["steps"] is JsonArray { Count: 1 } steps &&
