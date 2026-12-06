@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Case cleanup removes its own tracepoints; plan cleanup supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Baseline supports one isolated_profile.launch. Case cleanup removes its own tracepoints; plan cleanup supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
@@ -27,19 +27,25 @@ internal static class LegacyRuntimeSmokeFileRunner
         internal int Count => StopModes.Count + RegistryAssertions;
     }
 
-    internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _, out _);
+    private const string BaselineLaunchKind = "isolated_profile.launch";
 
-    private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PlanCleanup? planCleanup)
+    private sealed record BaselinePlan(string Id, JsonObject? Launch);
+
+    internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _, out _, out _);
+
+    private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PlanCleanup? planCleanup,
+        out BaselinePlan? baseline)
     {
         executable = [];
         planCleanup = null;
+        baseline = null;
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
         result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric", "oracle_pack", "app_diagnostics");
         result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
-        string? reason = Unsupported(plan, generated, executable, out planCleanup);
+        string? reason = Unsupported(plan, generated, executable, out planCleanup, out baseline);
         if (reason is not null)
         {
             result["status"] = "BLOCKED";
@@ -56,11 +62,16 @@ internal static class LegacyRuntimeSmokeFileRunner
         return result;
     }
 
-    private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable, out PlanCleanup? planCleanup)
+    private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable,
+        out PlanCleanup? planCleanup, out BaselinePlan? baseline)
     {
         planCleanup = null;
+        baseline = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
-        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup")) return "unsupported plan field";
+        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline")) return "unsupported plan field";
+        if (PrepareBaseline(root["baseline"], out baseline) is { } baselineError) return baselineError;
+        if (baseline?.Launch is not null && root.ContainsKey("diagnostics"))
+            return "baseline launch does not support diagnostic launch metadata";
         if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
             return "only plan cleanup with up to 16 debug.stop or process.registry.assert_empty steps is supported";
         if (root.TryGetPropertyValue("diagnostics", out var diagnosticMetadata) &&
@@ -153,6 +164,50 @@ internal static class LegacyRuntimeSmokeFileRunner
             }
             executable.Add(new SmokeCase(item, prepared, guardedTracepoints));
         }
+        return null;
+    }
+
+    private static string? PrepareBaseline(JsonNode? raw, out BaselinePlan? baseline)
+    {
+        baseline = null;
+        if (raw is null or JsonObject { Count: 0 }) return null;
+        if (raw is not JsonObject config || !Only(config, "steps")) return "unsupported baseline field";
+        if (config["steps"] is not JsonArray { Count: <= 1 } steps)
+            return "baseline.steps must be a list with at most one step";
+        if (steps.Count == 0)
+        {
+            baseline = new("baseline-1", null);
+            return null;
+        }
+        if (steps[0] is not JsonObject step || Text(step["kind"]) != BaselineLaunchKind)
+            return "only isolated_profile.launch is supported in baseline.steps";
+        if (!Only(step, "id", "kind", "launch")) return "unsupported baseline step field";
+        string? id = Text(step["id"]);
+        if (step["id"] is not null && id is null) return "baseline step id must be a string";
+        if (step["launch"] is not JsonObject launch) return "isolated_profile.launch requires a launch object";
+        foreach (var (key, value) in launch)
+        {
+            switch (key)
+            {
+                case "program" or "cwd" or "build_project" or "build_configuration":
+                    if (value is not null && Text(value) is null) return $"baseline launch {key} must be a string or null";
+                    break;
+                case "stop_at_entry" or "pre_build":
+                    if (value is not JsonValue boolean || !boolean.TryGetValue<bool>(out _)) return $"baseline launch {key} must be a boolean";
+                    break;
+                case "args":
+                    if (value is not null && (value is not JsonArray args || args.Any(arg => Text(arg) is null)))
+                        return "baseline launch args must be a list of strings or null";
+                    break;
+                case "env":
+                    if (value is not null && (value is not JsonObject env || env.Any(entry => entry.Value is not null && Text(entry.Value) is null)))
+                        return "baseline launch env must be an object with string or null values";
+                    break;
+                default:
+                    return "unsupported baseline launch field";
+            }
+        }
+        baseline = new(string.IsNullOrEmpty(id) ? "baseline-1" : id, launch);
         return null;
     }
 
@@ -342,6 +397,10 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
     internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
+    internal static bool UsesBaselineLaunch(JsonNode? plan) => plan is JsonObject root &&
+        Text(root["schema"]) == "netcoredbg.runtime_smoke.v2" &&
+        root["baseline"] is JsonObject baseline && baseline["steps"] is JsonArray { Count: 1 } steps &&
+        steps[0] is JsonObject step && Text(step["kind"]) == BaselineLaunchKind && step["launch"] is JsonObject;
     internal static bool UsesPlanCleanup(JsonNode? plan) => plan is JsonObject root &&
         root["cleanup"] is JsonObject cleanup && cleanup["steps"] is JsonArray { Count: > 0 };
     internal static bool UsesAppDiagnostics(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "app_diagnostics");
@@ -357,7 +416,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     {
         if (!UsesPlanCleanup(plan)) cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.StartNew();
-        JsonObject admission = Prepare(plan, out var executable, out var planCleanup);
+        JsonObject admission = Prepare(plan, out var executable, out var planCleanup, out var baseline);
         if (Text(admission["status"]) != "PASS")
         {
             admission["cleanup"] = Cleanup();
@@ -397,8 +456,38 @@ internal static class LegacyRuntimeSmokeFileRunner
         string reason = "runtime smoke v2 scenario passed";
         try
         {
+            if (baseline is not null)
+            {
+                try
+                {
+                    if (baseline.Launch is not null) CheckDeadline();
+                    var baselineResult = await ExecuteBaselineAsync(baseline, effect, executionToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    result["baseline"] = baselineResult;
+                    if (baselineResult["blocked"] is { } blocked)
+                    {
+                        (status, reason) = ("INVALID_SETUP", "baseline setup failed");
+                        result["blocked"] = blocked.DeepClone();
+                    }
+                    if (!FitsEvidence())
+                    {
+                        result["baseline"] = null;
+                        result.Remove("blocked");
+                        result["baseline_evidence_omitted"] = true;
+                        if (status == "PASS") (status, reason) = ("BLOCKED", "Baseline launch completed, but its evidence exceeds the native response budget.");
+                    }
+                    if (baseline.Launch is not null) CheckDeadline();
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
+                {
+                    result.Remove("blocked");
+                    (status, reason) = ("IMPASSE", TimeoutReason(effect));
+                }
+            }
+
             foreach (var item in executable)
             {
+                if (status != "PASS") break;
                 cancellationToken.ThrowIfCancellationRequested();
                 if (maxActions is BigInteger limit && actionCount >= limit)
                 {
@@ -676,7 +765,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             }
         }
         cancellationToken.ThrowIfCancellationRequested();
-        if (Text(cleanup["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE"))
+        if (Text(cleanup["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE" or "INVALID_SETUP"))
             (status, reason) = ("FAIL", "teardown failed");
         UpdateSummary();
         return result;
@@ -716,8 +805,59 @@ internal static class LegacyRuntimeSmokeFileRunner
             };
             if (result["exception"] is { } error) compact["exception"] = Compact(error);
             if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
+            if (result["baseline_evidence_omitted"] is { } baselineOmitted) compact["baseline_evidence_omitted"] = baselineOmitted.DeepClone();
             result["compact"] = compact;
         }
+    }
+
+    private static async Task<JsonObject> ExecuteBaselineAsync(BaselinePlan baseline, LegacyRuntimeSmokeEffect? effect,
+        CancellationToken cancellationToken)
+    {
+        var steps = new JsonArray();
+        var result = new JsonObject
+        {
+            ["status"] = "PASS",
+            ["steps"] = steps,
+            ["cleanup"] = new JsonObject { ["status"] = "PASS", ["attempted"] = new JsonArray(), ["failures"] = new JsonArray() }
+        };
+        if (baseline.Launch is not { } launch) return result;
+
+        (JsonObject? data, string? error) = effect?.BaselineLaunch is { } execute
+            ? await execute(launch, cancellationToken).ConfigureAwait(false)
+            : (null, "launch service unavailable");
+        string status = data is null ? "BLOCKED" : "PASS";
+        var outcome = new JsonObject
+        {
+            ["id"] = baseline.Id,
+            ["kind"] = BaselineLaunchKind,
+            ["status"] = status,
+            ["result"] = data is null
+                ? new JsonObject
+                {
+                    ["status"] = status,
+                    ["reason"] = error ?? "launch failed",
+                    ["requested"] = new JsonObject { ["adapter"] = "launch" },
+                    ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("launch") },
+                    ["next_step"] = "Connect a service adapter for launch."
+                }
+                : new JsonObject { ["status"] = status, ["reason"] = "launch completed", ["result"] = data }
+        };
+        steps.Add(outcome);
+        if (data is not null) return result;
+
+        result["status"] = "BLOCKED";
+        result["reason"] = "baseline setup failed";
+        result["failed_step_id"] = baseline.Id;
+        result["failed_step"] = outcome.DeepClone();
+        result["cleanup"] = Cleanup();
+        result["blocked"] = new JsonObject
+        {
+            ["reason"] = "baseline setup failed",
+            ["requested"] = new JsonObject { ["step_id"] = baseline.Id, ["kind"] = BaselineLaunchKind },
+            ["accepted"] = new JsonObject { ["baseline_step_kinds"] = new JsonArray("control_set", "debug_hygiene_preflight", "fixture.restore", BaselineLaunchKind) },
+            ["next_step"] = "Fix the failing baseline step before running cases."
+        };
+        return result;
     }
 
     private static async Task<JsonObject> ExecutePlanCleanupAsync(PlanCleanup plan, LegacyRuntimeSmokeCleanupScope? scope)

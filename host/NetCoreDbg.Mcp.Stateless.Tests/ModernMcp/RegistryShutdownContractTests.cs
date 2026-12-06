@@ -2800,9 +2800,13 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession(bool durable)
+    [InlineData(false, "owned")]
+    [InlineData(true, "owned")]
+    [InlineData(false, "missing")]
+    [InlineData(true, "missing")]
+    [InlineData(false, "busy")]
+    [InlineData(true, "busy")]
+    public async Task LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession(bool durable, string scenario)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
@@ -2810,15 +2814,23 @@ public sealed class RegistryShutdownContractTests
         const string owner = "smoke-baseline-launch-owner";
         async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
             Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
-        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "baseline-observation.json");
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "baseline-observation.json");
+        var program = scenario == "missing" ? Path.Combine(root, "missing-smoke-program.dll") : harness.ProgramPath;
         await File.WriteAllTextAsync(path, """{"run_id":"ready"}""");
         var plan = FileJsonSmokePlan(path, "ready");
+        plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray().Add(new JsonObject
+        {
+            ["kind"] = "output.since",
+            ["phase"] = "after",
+        });
         plan["baseline"] = new JsonObject
         {
             ["steps"] = new JsonArray(new JsonObject
             {
                 ["kind"] = "isolated_profile.launch",
-                ["launch"] = new JsonObject { ["program"] = harness.ProgramPath },
+                ["launch"] = new JsonObject { ["program"] = program },
             }),
         };
         plan["cleanup"] = new JsonObject
@@ -2832,7 +2844,23 @@ public sealed class RegistryShutdownContractTests
         Assert.Null(validated["data"]?["run_id"]);
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
 
+        if (scenario == "busy")
+        {
+            var originalLaunch = await Call("start_debug", new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false }, "original-launch");
+            Assert.True((bool?)originalLaunch["data"]?["success"], originalLaunch.ToJsonString());
+        }
         var reply = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", PlanArguments(), "baseline-run");
+        if (scenario == "busy")
+        {
+            Assert.Equal("Runtime smoke baseline launch requires an idle debugger.", (string?)reply["error"]);
+            Assert.Null(reply["data"]?["run_id"]);
+            var existing = (await harness.Fixture.ReadTranscriptAsync()).Where(static item => item.Kind == "request").ToArray();
+            Assert.Single(existing, static item => item.Command == "launch");
+            Assert.DoesNotContain(existing, static item => item.Command == "disconnect");
+            var stopped = await Call("stop_debug", new JsonObject(), "stop-original");
+            Assert.Equal("idle", (string?)stopped["state"]);
+            return;
+        }
         if (durable)
         {
             var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
@@ -2841,6 +2869,19 @@ public sealed class RegistryShutdownContractTests
             Assert.True((bool?)reply["data"]?["final"]);
         }
         var result = Assert.IsType<JsonObject>(reply["data"]);
+        if (scenario == "missing")
+        {
+            Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+            Assert.Equal("baseline setup failed", (string?)result["reason"]);
+            Assert.Equal("baseline-1", (string?)result["baseline"]?["failed_step_id"]);
+            Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+            Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+            var recovery = await Call("run_runtime_smoke", new JsonObject { ["plan"] = FileJsonSmokePlan(path, "ready") }, "empty-recovery");
+            Assert.Equal("PASS", (string?)recovery["data"]?["status"]);
+            return;
+        }
         Assert.Equal("PASS", (string?)result["status"]);
         Assert.Equal("PASS", (string?)result["baseline"]?["status"]);
         var step = Assert.Single(Assert.IsType<JsonArray>(result["baseline"]?["steps"]));
@@ -2852,6 +2893,9 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(harness.ProgramPath, (string?)launch["program"]);
         Assert.Null(launch["debugSessionId"]);
         Assert.Equal("ready", (string?)result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]);
+        var after = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"];
+        Assert.Equal("PASS", (string?)after?[1]?["status"]);
+        Assert.Equal("default", (string?)after?[1]?["checkpoint"]);
         Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
         Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
         var effects = (await harness.Fixture.ReadTranscriptAsync())
