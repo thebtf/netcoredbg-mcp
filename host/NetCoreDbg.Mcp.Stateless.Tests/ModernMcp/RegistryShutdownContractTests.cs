@@ -1595,6 +1595,52 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_LargeSelectionErrorKeepsEarlierDurableEvidence()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var path = Path.Combine(root, "selection-budget.json");
+        var marker = new string('a', 51_200);
+        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { run_id = marker }));
+        var plan = FileJsonSmokePlan(path, "unused");
+        var transitions = plan["cases"]![0]!["transitions"]!.AsArray();
+        var first = transitions[0]!.AsObject();
+        first["id"] = "completed";
+        first["action"] = new JsonObject { ["kind"] = "noop" };
+        first["probes"]![0]!.AsObject().Remove("expected");
+        var second = first.DeepClone().AsObject();
+        second["id"] = "error";
+        var index = "-" + new string('9', 4_000);
+        second["probes"]![0]!["jsonpath"] = "$[" + index + "]";
+        transitions.Add(second);
+
+        var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "selection-budget-start"));
+        var runId = Assert.IsType<string>(started["data"]?["run_id"]?.GetValue<string>());
+        await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "selection-budget-wait").WaitAsync(TimeSpan.FromSeconds(10));
+        var final = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+            new JsonObject { ["run_id"] = runId }, "selection-budget-result"));
+        var data = Assert.IsType<JsonObject>(final["data"]);
+        Assert.True((bool?)data["final"]);
+        Assert.Equal("FAIL", (string?)data["status"]);
+        Assert.Equal("PASS", (string?)data["cleanup"]?["status"]);
+        Assert.Equal("KeyError", (string?)data["exception"]?["type"]);
+        var result = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(data["cases"])));
+        var retained = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(result["transitions"])));
+        Assert.Equal("completed", (string?)retained["id"]);
+        Assert.Equal(marker, (string?)retained["after"]?["file.json.run_id"]);
+        Assert.Equal(1, (int?)data["action_count"]);
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(data.ToJsonString()), 1, 256 * 1024);
+
+        var direct = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "selection-budget-direct"));
+        Assert.Contains(index, (string?)direct["error"]);
+    }
+
     [Theory]
     [InlineData("ready", "PASS")]
     [InlineData("wrong", "FAIL")]
