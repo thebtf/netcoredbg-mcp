@@ -408,6 +408,16 @@ def wires(processes: dict) -> dict:
     return {client: NotificationWire(processes[client]) for client in CLIENTS}
 
 
+async def record_receiver_eof(wire) -> None:
+    async with asyncio.timeout(EOF_TIMEOUT):
+        while line := await wire.process.stdout.readline():
+            text = line.decode("utf-8")
+            wire.frames.append({"direction": "received", "text": text})
+            message = json.loads(text)
+            require(line.endswith(b"\n") and message.get("jsonrpc") == "2.0"
+                    and "method" in message and "id" not in message, "unexpected frame after the final ping")
+
+
 def evidence(out_dir, carried: dict, endpoint) -> None:
     """Store both original wires frame by frame, with the bytes each frame was.
 
@@ -455,6 +465,7 @@ async def drive(
     handle: Callable[[int], Any] = psutil.Process,
     timeout: float = DRAIN_TIMEOUT,
     residue_wait: float = RESIDUE_WAIT,
+    with_daemon: bool = False,
 ) -> dict:
     """Start the owned lifetime, hand two open wires to ``journey``, then drain it."""
     out_dir = Path(out_dir)
@@ -487,7 +498,10 @@ async def drive(
         # The owner handshake begins with the client's first frame, so the wires
         # are handed over before any shim log is expected to name an owner.
         live = wires(shims)
-        outcome = await journey(live, found)
+        if with_daemon:
+            outcome = await journey(live, found, handle(daemon.pid))
+        else:
+            outcome = await journey(live, found)
     except BaseException as error:
         failure = error
         raise
@@ -503,6 +517,9 @@ async def drive(
             )
             for row in admitted["clients"]
         }
+        receiver_eof = (asyncio.gather(*(record_receiver_eof(wire) for wire in live.values()),
+                                       return_exceptions=True)
+                        if with_daemon and outcome is not None else None)
         cleanup = await drain(
             daemon,
             shims,
@@ -511,6 +528,9 @@ async def drive(
             handle=handle,
             residue_wait=residue_wait,
         )
+        if receiver_eof is not None:
+            cleanup["receiverEof"] = {client: None if result is None else f"{type(result).__name__}: {result}"
+                                      for client, result in zip(live, await receiver_eof)}
         if live:
             evidence(out_dir, live, admitted["endpoint"])
         if failure is not None:
@@ -536,6 +556,6 @@ async def drive(
     }
 
 
-async def capture(side_plan: dict, executable, journey, out_dir) -> dict:
-    """The entry point the parent binds: admit this side, then drive its clients."""
-    return await drive(admission(side_plan, executable), journey, Path(out_dir))
+async def capture(side_plan: dict, executable, journey, out_dir, *, with_daemon: bool = False) -> dict:
+    """Admit this side; active journeys also receive the retained daemon process."""
+    return await drive(admission(side_plan, executable), journey, Path(out_dir), with_daemon=with_daemon)

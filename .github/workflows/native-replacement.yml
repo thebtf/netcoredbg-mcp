@@ -3,6 +3,7 @@ name: Native replacement
 run-name: >-
   ${{ inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-admission' && 'Windows mux namespace inspection / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-active' && 'MCP live receiver isolation / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'encoding' && 'MCP encoding without a target / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'breakpoints' && 'MCP live breakpoint resource / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
@@ -145,6 +146,7 @@ on:
           [
             full,
             mux,
+            mux-active,
             encoding,
             breakpoints,
             roots-fallback,
@@ -1994,7 +1996,7 @@ jobs:
   content:
     name: NCD-043 / ${{ matrix.platform }}
     env:
-      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console') && format('043-{0}', inputs.mcp_journey) || '043' }}
+      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'mux-active') && format('043-{0}', inputs.mcp_journey) || '043' }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
@@ -2030,7 +2032,7 @@ jobs:
           python -m pip install uv==0.13.5 psutil==7.2.2
 
       - name: Install the pinned Windows private-directory API for mux
-        if: runner.os == 'Windows' && (inputs.mcp_journey == 'full' || inputs.mcp_journey == 'mux')
+        if: runner.os == 'Windows' && (inputs.mcp_journey == 'full' || inputs.mcp_journey == 'mux' || inputs.mcp_journey == 'mux-active')
         run: python -m pip install pywin32==311
 
       - name: Verify the affected resource consumers on isolated Windows

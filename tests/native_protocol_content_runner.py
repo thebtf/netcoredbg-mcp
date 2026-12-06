@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import TypedDict
 
@@ -40,6 +41,7 @@ from . import native_protocol_active as active_stage
 from . import native_protocol_content as content
 from . import native_protocol_encoding as encoding
 from . import native_protocol_mux as mux
+from . import native_protocol_mux_active as mux_active
 from . import native_protocol_mux_journey as mux_journey
 from . import native_protocol_negotiation as negotiation
 from . import native_protocol_prompt_examples as prompt_examples
@@ -529,7 +531,7 @@ def summarize(
 def run(args: argparse.Namespace, checkout: Path) -> dict:
     scratch = scratch_root(args.platform, args.run_id, args.attempt)
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
-              if args.journey in (prompt_examples.JOURNEY, prompt_exception.JOURNEY)
+              if args.journey in (prompt_examples.JOURNEY, prompt_exception.JOURNEY, mux_active.JOURNEY)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
@@ -668,7 +670,10 @@ def run_owned(args, checkout, scratch, output):
             live_breakpoints = {"complete": mismatch is None, "error": mismatch, "observations": observations,
                                 "frames": breakpoint_frames,
                                 "peerProcesses": {side: row["peerProcesses"] for side, row in breakpoint_records.items()}}
-        mux_results = capture_mux(args.platform, sides, adapter, work, output)
+        if args.journey == mux_active.JOURNEY:
+            mux_results = capture_mux(args.platform, sides, adapter, work, output, active_checkout=checkout)
+        else:
+            mux_results = capture_mux(args.platform, sides, adapter, work, output)
         hashes["mux"] = mux_results["staged"]
         if full:
             assert live_breakpoints is not None
@@ -685,7 +690,9 @@ def run_owned(args, checkout, scratch, output):
         except ValueError:
             pass
         raise
-    summary = {**args.stamp, "slice": "mux-only", "hashes": hashes, "muxClients": mux_results["sides"],
+    live_mux = args.journey == mux_active.JOURNEY
+    summary = {**args.stamp, "slice": args.journey if live_mux else "mux-only", "hashes": hashes,
+               "muxActive" if live_mux else "muxClients": mux_results["sides"],
                "ownedChildren": sum(side["processCount"] for side in mux_results["sides"].values()),
                "productStatus": "NOT_QUALIFIED", "receipt": None}
     pair.save(output / "summary.json", summary)
@@ -750,13 +757,18 @@ def allocate_mux_root(platform, environ):
     return root
 
 
-def capture_mux(platform, sides, adapter, work, output):
+def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None):
     from .native_protocol_mux_transport import capture as capture_transport
 
     launch = {
         side: {"server": [str(peer), *arguments], "env": pair.environment(workspace, peer, adapter)}
         for side, (peer, arguments, workspace) in sides.items()
     }
+    if active_checkout is not None:
+        for label in SIDES:
+            workspace = sides[label][2]
+            workspace.mkdir(parents=True)
+            launch[label]["env"].update(owned_build_environment(workspace))
     # The job workspace can exceed sun_path or have shared Windows ancestors. Use
     # an exclusive directory under this disposable account; never change its parent ACLs.
     root = allocate_mux_root(platform, os.environ)
@@ -773,10 +785,37 @@ def capture_mux(platform, sides, adapter, work, output):
                 stream.write(f"public class {marker.stem} {{}}\n".encode("ascii"))
         raw = output / "raw" / f"mux-{side}"
         raw.mkdir()
-        report = asyncio.run(capture_transport(settings, Path(plan["executable"]), mux_journey.journey, raw))
+        if active_checkout is None:
+            report = asyncio.run(capture_transport(settings, Path(plan["executable"]), mux_journey.journey, raw))
+        else:
+            project = Path(settings["clients"][0]["project"])
+            prepared = active_stage.prepare(active_checkout, project / "active")
+            pair.save(raw / "fixture.json", prepared)
+            report = asyncio.run(capture_transport(
+                settings, Path(plan["executable"]), partial(mux_active.journey, prepared=prepared),
+                raw, with_daemon=True,
+            ))
+        if active_checkout is not None:
+            received = json.loads((raw / "wires.json").read_text(encoding="utf-8"))["clients"]
+            outcome = report["journey"]
+            try:
+                outcome["updates"] = mux_active.verify_receivers(received, outcome["calls"])
+                outcome["observedIsolation"] = True
+            except ValueError as error:
+                outcome.update(observedIsolation=False, receiverError=str(error))
         pair.save(raw / "result.json", report)
         require(report["cleanup"]["confirmed"] is True, f"{side} mux cleanup unconfirmed")
         results[side] = mux_result(report)
+        if active_checkout is not None:
+            clean_shims = set(report["cleanup"]["shims"]) == set(mux.CLIENTS) and all(
+                row["exit_code"] == 0 and row["eof"] is True and row["natural"] is True
+                for row in report["cleanup"]["shims"].values()
+            )
+            clean_receivers = report["cleanup"]["receiverEof"] == dict.fromkeys(mux.CLIENTS)
+            results[side]["observedIsolation"] &= clean_shims and clean_receivers
+            results[side]["targetIdentity"] = report["journey"]["identity"]
+            results[side]["updates"] = report["journey"].get("updates")
+            results[side]["receiverError"] = report["journey"].get("receiverError")
     shutil.rmtree(root)  # Both private lifetimes have confirmed cleanup.
     return {"staged": plan["staged"], "sides": results}
 
@@ -828,6 +867,16 @@ def require_matching_breakpoint_updates(observations: dict) -> None:
                 f"{key}: wheel delivered {reference[key]}, native delivered {candidate[key]}")
 
 
+def owned_build_environment(workspace):
+    env = dict(DOTNET_CLI_HOME=str(workspace), DOTNET_CLI_TELEMETRY_OPTOUT="1",
+               DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER="1", MSBUILDDISABLENODEREUSE="1",
+               UseSharedCompilation="false")
+    if os.name == "nt":
+        env.update({k: os.environ[k] for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+                    "ProgramData", "SystemDrive", "COMSPEC", "PATHEXT") if k in os.environ})
+    return env
+
+
 def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, *,
                   breakpoints_only=False, prompt_examples_only=False, prompt_exception_only=False,
                   evidence_group=None):
@@ -845,12 +894,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
             f"the {label} peer must run outside the checkout",
         )
         env = pair.environment(workspace, peer, adapter)
-        env.update(DOTNET_CLI_HOME=str(workspace), DOTNET_CLI_TELEMETRY_OPTOUT="1",
-                   DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER="1", MSBUILDDISABLENODEREUSE="1",
-                   UseSharedCompilation="false")
-        if os.name == "nt":
-            env.update({k: os.environ[k] for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
-                        "ProgramData", "SystemDrive", "COMSPEC", "PATHEXT") if k in os.environ})
+        env.update(owned_build_environment(workspace))
         if label == "candidate":
             path = pair.require_no_python(env)
         else:
@@ -967,7 +1011,7 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results, live_bre
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
-    parser.add_argument("--journey", choices=("full", "mux", "encoding", "breakpoints", "roots-fallback",
+    parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
                                               prompt_examples.JOURNEY, prompt_exception.JOURNEY), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
@@ -991,6 +1035,7 @@ def main() -> None:
         run_id=args.run_id,
         attempt=args.attempt,
         owned_children={"full": OWNED_CHILDREN, "mux": len(SIDES) * sum(mux.OWNED_PER_SIDE.values()),
+                        mux_active.JOURNEY: len(SIDES) * (sum(mux.OWNED_PER_SIDE.values()) + 2),
                         "encoding": len(SIDES) * NEGOTIATION_DIALECTS,
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
@@ -1023,6 +1068,12 @@ def main() -> None:
                 "the installed retained-state reads do not carry the released client hints")
         require(not summary["encoding"]["schemaDifferences"] and not summary["encoding"]["encodingDifferences"],
                 "the installed released wire shapes differ; see the retained original frames")
+        return
+    if args.journey == mux_active.JOURNEY:
+        print("NCD-043 ACTIVE MUX DIAGNOSTIC " + json.dumps(summary["muxActive"], separators=(",", ":")))
+        require(summary["muxActive"].keys() == set(SIDES)
+                and all(side["observedIsolation"] for side in summary["muxActive"].values()),
+                "the active mux receiving wires, bound target and owned teardown did not agree")
         return
     if args.journey == "mux":
         print("NCD-043 MUX DIAGNOSTIC " + json.dumps(summary["muxClients"], separators=(",", ":")))
