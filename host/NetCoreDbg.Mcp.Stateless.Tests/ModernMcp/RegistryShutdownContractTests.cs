@@ -1640,9 +1640,12 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(1, (int?)data["action_count"]);
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(data.ToJsonString()), 1, 256 * 1024);
 
-        var direct = Content(await harness.CallLegacyAsync("run_runtime_smoke",
-            new JsonObject { ["plan"] = plan }, "selection-budget-direct"));
-        Assert.Contains(index, (string?)direct["error"]);
+        var direct = await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "selection-budget-direct");
+        Assert.False(direct.IsError);
+        Assert.Null(direct.StructuredContent);
+        var error = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(direct.Content)).Text)!;
+        Assert.Equal(index, (string?)error["error"]);
     }
 
     [Theory]
