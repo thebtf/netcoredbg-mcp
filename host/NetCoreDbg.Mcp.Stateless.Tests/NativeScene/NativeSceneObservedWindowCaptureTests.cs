@@ -37,6 +37,122 @@ public sealed class NativeSceneObservedWindowCaptureTests
     }
 
     [Theory]
+    [InlineData(0, true)]
+    [InlineData(1_280, false)]
+    [InlineData(1_280, true)]
+    public async Task ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership(int maxWidth, bool sessionCurrent)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        await using var binding = (IAsyncDisposable)Activator.CreateInstance(BindingType, instance, null,
+            ["unbound", null, null, false], null)!;
+        var capture = BindingType.GetMethod("CaptureObservedWindowPngAsync", instance)!;
+        Func<bool> current = () => sessionCurrent;
+        Func<Func<bool>, CancellationToken, Task<bool>> handoff = (_, _) => throw new InvalidOperationException("Unadmitted capture took restore ownership.");
+        var callback = Delegate.CreateDelegate(capture.GetParameters()[4].ParameterType, handoff.Target, handoff.Method);
+
+        var result = (Task<JsonObject?>)capture.Invoke(binding,
+            [ValidExpectation(), maxWidth, true, current, callback, CancellationToken.None])!;
+
+        Assert.Null(await result);
+    }
+
+    [Theory]
+    [InlineData("bridge-refusal", 1)]
+    [InlineData("over-width", 1)]
+    [InlineData("other-root", 1280)]
+    [InlineData("retired-target", 1280)]
+    public async Task ObservedWindowPng_PreparationNotAdmitted_LeavesRestorationPending(string refusal, int maxWidth)
+    {
+        var current = true;
+        Task<JsonObject?> Exchange(JsonObject request, CancellationToken _)
+        {
+            Assert.Equal("prepare_observed_window_png", (string?)request["operation"]);
+            Assert.Equal(maxWidth, (int?)request["maxWidth"]);
+            if (refusal == "bridge-refusal") return Task.FromResult<JsonObject?>(null);
+            var prepared = PreparedWindow(request);
+            if (refusal == "other-root") prepared["rootRuntimeId"] = new JsonArray(JsonValue.Create(99));
+            if (refusal == "retired-target") current = false;
+            return Task.FromResult<JsonObject?>(prepared);
+        }
+
+        var result = await ExchangeObservedWindowPngAsync(CaptureRequest(maxWidth), Exchange, () => current,
+            (_, _) => throw new InvalidOperationException("A rejected preparation revoked pending restoration."));
+
+        Assert.Null(result);
+    }
+
+    [Theory]
+    [InlineData("unchanged", false)]
+    [InlineData("unchanged", true)]
+    [InlineData("refused-join", true)]
+    [InlineData("retired-during-join", true)]
+    [InlineData("different-raster", true)]
+    public async Task ObservedWindowPng_AdmittedRootAndBounds_WaitForRestorationBeforeCommit(string outcome, bool stealth)
+    {
+        var current = true;
+        var joined = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new List<string>();
+        var image = Provenance(outcome == "different-raster" ? 641 : 640, 480);
+        Task<JsonObject?> Exchange(JsonObject request, CancellationToken _)
+        {
+            var operation = request["operation"]!.GetValue<string>();
+            calls.Add(operation);
+            if (operation == "prepare_observed_window_png") return Task.FromResult<JsonObject?>(PreparedWindow(request));
+            Assert.Equal("capture_observed_window_png", operation);
+            Assert.True(joined.Task.IsCompletedSuccessfully);
+            Assert.Equal(640, (int?)request["width"]);
+            Assert.Equal(480, (int?)request["height"]);
+            Assert.True(JsonNode.DeepEquals(ValidExpectation()["rootRuntimeId"], request["rootRuntimeId"]));
+            Assert.Equal(stealth, request.ContainsKey("rejectProbablyBlack"));
+            return Task.FromResult<JsonObject?>(image);
+        }
+
+        var captureRequest = CaptureRequest(1280);
+        if (stealth) captureRequest["rejectProbablyBlack"] = true;
+        var capture = ExchangeObservedWindowPngAsync(captureRequest, Exchange, () => current, (targetCurrent, _) =>
+        {
+            Assert.True(targetCurrent());
+            calls.Add("join");
+            return joined.Task;
+        });
+        Assert.Equal(new[] { "prepare_observed_window_png", "join" }, calls);
+
+        current = outcome != "retired-during-join";
+        joined.SetResult(outcome != "refused-join");
+        Assert.Same(outcome == "unchanged" ? image : null, await capture);
+        Assert.Equal(outcome is "unchanged" or "different-raster" ? 3 : 2, calls.Count);
+    }
+
+    private static JsonObject CaptureRequest(int maxWidth) => new()
+    {
+        ["operation"] = "prepare_observed_window_png",
+        ["processId"] = 4242,
+        ["processIdentity"] = ValidExpectation()["processIdentity"]!.DeepClone(),
+        ["hwnd"] = 1234L,
+        ["rootRuntimeId"] = ValidExpectation()["rootRuntimeId"]!.DeepClone(),
+        ["maxWidth"] = maxWidth,
+    };
+
+    private static JsonObject PreparedWindow(JsonObject request) => new()
+    {
+        ["processId"] = request["processId"]!.DeepClone(),
+        ["processIdentity"] = request["processIdentity"]!.DeepClone(),
+        ["hwnd"] = request["hwnd"]!.DeepClone(),
+        ["rootRuntimeId"] = request["rootRuntimeId"]!.DeepClone(),
+        ["width"] = 640,
+        ["height"] = 480,
+    };
+
+    private static Task<JsonObject?> ExchangeObservedWindowPngAsync(
+        JsonObject request, Func<JsonObject, CancellationToken, Task<JsonObject?>> exchange,
+        Func<bool> current, Func<Func<bool>, CancellationToken, Task<bool>> handoff)
+    {
+        var capture = BindingType.GetMethod("ExchangeObservedWindowPngAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var callback = Delegate.CreateDelegate(capture.GetParameters()[3].ParameterType, handoff.Target, handoff.Method);
+        return (Task<JsonObject?>)capture.Invoke(null, [request, exchange, current, callback, CancellationToken.None])!;
+    }
+
+    [Theory]
     [InlineData("processIdentity")]
     [InlineData("hwnd")]
     [InlineData("rootRuntimeId")]

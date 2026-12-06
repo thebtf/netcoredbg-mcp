@@ -194,7 +194,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                     images.add(image)
                     if process not in inventory:
                         inventory[process] = {"pid": process.pid, "birth": process.create_time(),
-                                              "parent": process.ppid(), "image": Path(image).name}
+                                              "parent": process.ppid(), "image": Path(image).name, "imagePath": image}
                 except psutil.NoSuchProcess:
                     pass
 

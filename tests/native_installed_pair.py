@@ -103,9 +103,17 @@ PYTHON_NAMES = frozenset({"python", "python3", "python.exe", "python3.exe"})
 # ── small shared helpers ─────────────────────────────────────────────────
 
 
+def stream_sha256(stream) -> str:
+    digest = hashlib.sha256()
+    buffer = memoryview(bytearray(256 * 1024))
+    while size := stream.readinto(buffer):
+        digest.update(buffer[:size])
+    return digest.hexdigest()
+
+
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return stream_sha256(stream)
 
 
 def save(path: Path, value) -> None:
@@ -326,7 +334,7 @@ def unpack(package: Path, root: Path, host: str) -> Path:
 def packaged_host_sha(package: Path, host: str) -> str:
     with zipfile.ZipFile(package) as archive:
         with archive.open(host) as member:
-            return hashlib.file_digest(member, "sha256").hexdigest()
+            return stream_sha256(member)
 
 
 # ── peer environment ─────────────────────────────────────────────────────

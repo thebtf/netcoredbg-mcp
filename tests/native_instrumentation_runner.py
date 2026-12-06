@@ -21,6 +21,7 @@ from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
 from .native_instrumentation_oracle import check_entries, trace_values, witness
+from .stock_dap_client import StockDapClient
 
 FIXTURE = "NativeInstrumentApp"
 TAG = "ncd039-stock"
@@ -554,7 +555,6 @@ async def stock_capabilities(adapter, environment, cwd, evidence):
             "pathFormat": "path",
         },
     }
-    text = json.dumps(start).encode("utf-8")
     frames = []
     with (evidence / "stock-initialize.stderr").open("xb") as stderr:
         peer = await asyncio.create_subprocess_exec(
@@ -566,24 +566,12 @@ async def stock_capabilities(adapter, environment, cwd, evidence):
             stdout=asyncio.subprocess.PIPE,
             stderr=stderr,
         )
-        sink = cast(asyncio.StreamWriter, peer.stdin)
-        wire = cast(asyncio.StreamReader, peer.stdout)
+        client = StockDapClient(peer)
         try:
-            sink.write(f"Content-Length: {len(text)}\r\n\r\n".encode("ascii") + text)
-            await sink.drain()
+            await client.send(start)
             async with asyncio.timeout(8):
                 for _ in range(8):
-                    header = await wire.readuntil(b"\r\n\r\n")
-                    lengths = [
-                        line.partition(b":")[2].strip()
-                        for line in header.splitlines()
-                        if line.lower().startswith(b"content-length:")
-                    ]
-                    require(
-                        len(lengths) == 1 and 0 < int(lengths[0]) <= 64 * 1024,
-                        "Invalid bounded DAP initialize reply",
-                    )
-                    frame = json.loads(await wire.readexactly(int(lengths[0])))
+                    frame = await client.read_frame()
                     frames.append(frame)
                     if frame.get("type") == "response":
                         break
@@ -597,7 +585,7 @@ async def stock_capabilities(adapter, environment, cwd, evidence):
             )
             require_programmable_capabilities(frame["body"])
         finally:
-            sink.close()
+            client.sink.close()
             try:
                 await asyncio.wait_for(peer.wait(), 8)
             except TimeoutError:
