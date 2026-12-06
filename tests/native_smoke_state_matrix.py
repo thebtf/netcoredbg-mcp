@@ -932,6 +932,70 @@ async def exercise_ordered(peer: smoke.Peer, project: Path, evidence: Path, row:
     row["errors"] = ordered_errors(final, run_id, mode, files)
 
 
+def action_threshold_plan() -> dict:
+    return {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "metrics_thresholds": {"action_latency_ms": {"max": 0, "min": 1_000_000}},
+        "cases": [{"id": "threshold", "transitions": [
+            {"id": "wait", "action": {"kind": "wait", "idle_ms": 60}, "settle": {"idle_ms": 0}, "probes": []},
+            {"id": "settle", "action": {"kind": "noop"}, "settle": {"idle_ms": 80}, "probes": []},
+        ]}],
+    }
+
+
+def action_threshold_errors(result: dict, run_id: str, plan: dict, external_ms: float) -> list[str]:
+    try:
+        smoke.require(result["run_id"] == run_id and result["final"] is True
+                      and result["status"] == "FAIL" and result["reason"] == "metric threshold exceeded"
+                      and result["cleanup"]["status"] == "PASS", "wrong retained result, verdict or cleanup")
+        smoke.require(result["metrics_thresholds"] == plan["metrics_thresholds"], "declared limits were lost")
+        case, = result["cases"]
+        first, second = case["transitions"]
+        (wait,), (noop,) = first["actions"], second["actions"]
+        smoke.require(case["id"] == "threshold" and case["status"] == "FAIL" and case["reason"] == result["reason"]
+                      and result["action_count"] == 2 and case["actions"] == [wait, noop]
+                      and first["id"] == "wait" and first["status"] == "PASS"
+                      and second["id"] == "settle" and second["status"] == "PASS"
+                      and wait["route"] == "wait" and wait["idle_ms"] == 60 and noop["route"] == "noop"
+                      and second["settle"]["status"] == "PASS" and second["settle"]["idle_ms"] == 80,
+                      "wrong actions or incomplete transitions")
+        wait_ms, settle_ms = (row["metrics"]["action_latency_ms"] for row in (first, second))
+        latency = case["metrics"]["action_latency_ms"]
+        smoke.require(type(wait_ms) is int and type(settle_ms) is int and type(latency) is int
+                      and wait_ms >= 40 and settle_ms >= 60 and latency == wait_ms + settle_ms
+                      and latency <= external_ms + 10, "latency does not match both completed waits and the consumer clock")
+        bounds = plan["metrics_thresholds"]["action_latency_ms"]
+        smoke.require(case["failed_assertions"] == [
+            {"kind": "metric_threshold", "metric": "action_latency_ms", "value": latency, "threshold": {side: bounds[side]}}
+            for side in ("max", "min")
+        ], "wrong retained values or breached limits")
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        return [f"action threshold: {error}"]
+    return []
+
+
+async def exercise_action_threshold(peer: smoke.Peer, evidence: Path, row: dict) -> None:
+    evidence.mkdir()
+    plan = action_threshold_plan()
+    pair.save(evidence / "plan.json", plan)
+    args = {"plan": plan}
+    req, validation, _ = await smoke.call(peer, smoke.VALIDATE, args)
+    row["validateRequestId"] = req
+    if error := smoke.validation_error(validation, None):
+        row["errors"] = [error]
+        row["observedRefusal"] = validation.get("status") == "BLOCKED" and no_run(validation)
+        return
+    started = time.monotonic()
+    req, admission, _ = await smoke.call(peer, smoke.RUN, args)
+    row["runRequestId"] = req
+    if (run_id := smoke.run_id_of(admission)) is None:
+        row["errors"] = ["no durable threshold run was admitted"]
+        return
+    result = await smoke.durable(peer, run_id, row)
+    row["externalMs"] = (time.monotonic() - started) * 1000
+    row["errors"] = action_threshold_errors(result, run_id, plan, row["externalMs"])
+
+
 FILE_ORACLE_SCENARIOS = {
     "agree": ("PASS", "ORACLE_SOURCE_PASS", None),
     "disagree": ("BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES"),
@@ -1253,6 +1317,9 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                         for mode in ORDERED_SCENARIOS:
                             row = record["rows"][mode] = {}
                             await exercise_ordered(peer, project, evidence / mode, row, mode)
+                    elif journey == "action-threshold":
+                        row = record["rows"][journey] = {}
+                        await exercise_action_threshold(peer, evidence / journey, row)
                     elif journey == "relative-probe":
                         row = record["rows"][journey] = {}
                         await exercise_relative_probe(peer, project, evidence / journey, row)
@@ -1366,7 +1433,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe"),
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold"),
                         default="matrix")
     args = parser.parse_args()
     return run(args)

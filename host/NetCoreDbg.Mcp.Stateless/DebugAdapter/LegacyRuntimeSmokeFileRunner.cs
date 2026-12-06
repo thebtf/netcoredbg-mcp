@@ -16,7 +16,33 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output is after-only. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output is after-only. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Case metrics support action latency thresholds, including wait and settle. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
+
+    private const string ActionLatency = "action_latency_ms";
+
+    private readonly record struct LatencyBound(double Limit, JsonNode Declared)
+    {
+        internal static LatencyBound? Read(JsonNode? node)
+        {
+            if (node is null) return null;
+            return node.GetValueKind() switch
+            {
+                JsonValueKind.True => new LatencyBound(1, node),
+                JsonValueKind.False => new LatencyBound(0, node),
+                JsonValueKind.Number when double.TryParse(node.ToJsonString(), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out var limit) => new LatencyBound(limit, node),
+                _ => null,
+            };
+        }
+
+        internal JsonObject Failure(string side, long latency) => new()
+        {
+            ["kind"] = "metric_threshold",
+            ["metric"] = ActionLatency,
+            ["value"] = latency,
+            ["threshold"] = new JsonObject { [side] = Declared.DeepClone() },
+        };
+    }
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints,
         PreparedCleanup? Cleanup);
@@ -106,7 +132,16 @@ internal static class LegacyRuntimeSmokeFileRunner
         planCleanup = null;
         baseline = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
-        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion")) return "unsupported plan field";
+        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion", "metrics_thresholds")) return "unsupported plan field";
+        if (root["metrics_thresholds"] is JsonObject metricsThresholds)
+        {
+            foreach (string metric in new[] { "working_set_delta_mb", "private_bytes_delta_mb", "partial" })
+                if (metricsThresholds[metric] is JsonObject rule &&
+                    (LatencyBound.Read(rule["min"]) is not null || LatencyBound.Read(rule["max"]) is not null))
+                    return $"case metric threshold requires unsupported metric: {metric}";
+            if (BoundedBytes(metricsThresholds, MaxEvidenceBytes - 1024) is null)
+                return "metric thresholds exceed the native response budget";
+        }
         var generatedDiagnostics = root["diagnostics"] is JsonObject diagnostics && diagnostics["app_diagnostics"] is JsonObject app
             ? app["diagnostic_launch"] as JsonObject : null;
         if (PrepareBaseline(root["baseline"], generatedDiagnostics, out baseline) is { } baselineError) return baselineError;
@@ -590,16 +625,17 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool usesCaseCleanup = executable.Exists(static item => item.Cleanup is not null);
         using var fixtures = usesFixtureRestore ? new FixtureEffects(effect?.FixtureProjectRoot) : null;
         bool stopOnCaseCleanupFailure = LegacyRuntimeSmokeValidation.Truth(plan!["stop_on_first_failed_assertion"]);
+        var metricsThresholds = plan!["metrics_thresholds"] as JsonObject;
+        var latencyRule = metricsThresholds?[ActionLatency] as JsonObject;
+        var maxLatency = LatencyBound.Read(latencyRule?["max"]);
+        var minLatency = LatencyBound.Read(latencyRule?["min"]);
+        long thresholdEvidenceReserve = (maxLatency is { } maximum ? BoundBytes(maximum, "max") : 0) +
+            (minLatency is { } minimum ? BoundBytes(minimum, "min") : 0);
         var budgets = plan!["budgets"] as JsonObject;
         BigInteger? maxActions = budgets?["max_actions"] is { } actionsLimit
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
         double? maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsedLimit
             ? double.Parse(elapsedLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
-        using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        using var finished = new CancellationTokenSource();
-        var deadline = maxSeconds is double seconds
-            ? ExpireAsync(seconds, started, execution, finished.Token) : Task.CompletedTask;
-        var executionToken = execution.Token;
         var cases = new JsonArray();
         var refs = new JsonArray();
         var cleanup = Cleanup();
@@ -613,7 +649,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["generated_case_count"] = admission["generated_case_count"]?.DeepClone(),
             ["cases"] = cases,
             ["baseline"] = null,
-            ["metrics_thresholds"] = null
+            ["metrics_thresholds"] = metricsThresholds?.DeepClone()
         };
         foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
             if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
@@ -621,6 +657,19 @@ internal static class LegacyRuntimeSmokeFileRunner
         int actionCount = 0, nextCase = 0;
         string status = "PASS";
         string reason = "runtime smoke v2 scenario passed";
+        if (metricsThresholds is not null && !FitsEvidence())
+        {
+            (status, reason) = ("BLOCKED", "metric thresholds exceed the native response budget");
+            result["metrics_thresholds"] = null;
+            UpdateSummary();
+            return result;
+        }
+
+        using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var finished = new CancellationTokenSource();
+        var deadline = maxSeconds is double seconds
+            ? ExpireAsync(seconds, started, execution, finished.Token) : Task.CompletedTask;
+        var executionToken = execution.Token;
         try
         {
             if (baseline is not null)
@@ -929,6 +978,14 @@ internal static class LegacyRuntimeSmokeFileRunner
                 }
                 if (status == "PASS" && fixtures?.HasUnconfirmedWrite == true)
                     (status, reason) = ("FAIL", "fixture write is unconfirmed; do not retry automatically");
+                if (!evidenceOmitted && (maxLatency is not null || minLatency is not null))
+                {
+                    long latency = caseResult["metrics"]![ActionLatency]!.GetValue<long>();
+                    var violations = caseResult["failed_assertions"]!.AsArray();
+                    if (maxLatency is { } max && latency > max.Limit) violations.Add(max.Failure("max", latency));
+                    if (minLatency is { } min && latency < min.Limit) violations.Add(min.Failure("min", latency));
+                    if (status == "PASS" && violations.Count > 0) (status, reason) = ("FAIL", "metric threshold exceeded");
+                }
                 SetCaseStatus(caseResult, status, reason);
                 if (evidenceOmitted && returned.Count == 0) cases.RemoveAt(cases.Count - 1);
                 if (status == "PASS" && stopOnCaseCleanupFailure && Text(caseCleanup["status"]) == "FAIL")
@@ -990,8 +1047,11 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool FitsEvidence()
         {
             UpdateSummary();
-            return BoundedBytes(result, MaxEvidenceBytes - 1024 * (1 + (planCleanup?.Count ?? 0))) is not null;
+            return BoundedBytes(result, MaxEvidenceBytes - 1024 * (1 + (planCleanup?.Count ?? 0)) - thresholdEvidenceReserve) is not null;
         }
+
+        static long BoundBytes(LatencyBound bound, string side) =>
+            (BoundedBytes(bound.Failure(side, long.MaxValue), MaxEvidenceBytes) ?? MaxEvidenceBytes) + 1;
 
         void UpdateSummary()
         {

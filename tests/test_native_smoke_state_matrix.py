@@ -12,6 +12,35 @@ import pytest
 from tests import native_smoke_state_matrix as matrix
 
 
+@pytest.mark.parametrize("failure", [None, "wrong-run", "missing-wait", "invented-value", "wrong-limit"])
+def test_action_threshold_evidence_checks_completed_actions_and_retained_measurement(failure):
+    plan = matrix.action_threshold_plan()
+    wait = {"route": "wait", "idle_ms": 60}
+    noop = {"route": "noop"}
+    first = {"id": "wait", "status": "PASS", "actions": [wait], "metrics": {"action_latency_ms": 60}}
+    second = {"id": "settle", "status": "PASS", "actions": [noop], "metrics": {"action_latency_ms": 80},
+              "settle": {"status": "PASS", "idle_ms": 80}}
+    reason = "metric threshold exceeded"
+    case = {"id": "threshold", "status": "FAIL", "reason": reason, "transitions": [first, second],
+            "actions": [wait, noop], "metrics": {"action_latency_ms": 140}, "failed_assertions": [
+                {"kind": "metric_threshold", "metric": "action_latency_ms", "value": 140,
+                 "threshold": {side: bound}}
+                for side, bound in plan["metrics_thresholds"]["action_latency_ms"].items()
+            ]}
+    result = {"run_id": "original", "final": True, "status": "FAIL", "reason": reason,
+              "action_count": 2, "cleanup": {"status": "PASS"}, "cases": [case],
+              "metrics_thresholds": deepcopy(plan["metrics_thresholds"])}
+    if failure == "wrong-run":
+        result["run_id"] = "different"
+    elif failure == "missing-wait":
+        second["metrics"]["action_latency_ms"] = 0
+    elif failure == "invented-value":
+        case["failed_assertions"][0]["value"] = 141
+    elif failure == "wrong-limit":
+        case["failed_assertions"][1]["threshold"]["min"] = 1
+    assert bool(matrix.action_threshold_errors(result, "original", plan, 200)) == (failure is not None)
+
+
 def inputs(scenario):
     cases = matrix.make_cases(Path.cwd() / scenario.name, scenario)
     return cases, matrix.make_plan(scenario, cases)

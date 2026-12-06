@@ -3026,6 +3026,23 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_ActionLatencyThresholdRejectsUnsupportedMemoryRule()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var reply = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = JsonNode.Parse("""
+                {"schema": "netcoredbg.runtime_smoke.v2",
+                 "metrics_thresholds": {"working_set_delta_mb": {"max": 0}},
+                 "cases": [{"transitions": [{"action": {"kind": "noop"}, "probes": []}]}]}
+                """) }, "memory-limit"));
+        Assert.False((bool?)reply["data"]?["can_run"], reply.ToJsonString());
+        Assert.Equal("BLOCKED", (string?)reply["data"]?["status"]);
+        Assert.Equal("case metric threshold requires unsupported metric: working_set_delta_mb", (string?)reply["data"]?["reason"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [Theory]
     [InlineData("complete", "PASS", 3, 3, "third")]
     [InlineData("failed-probe", "FAIL", 2, 2, "second")]
