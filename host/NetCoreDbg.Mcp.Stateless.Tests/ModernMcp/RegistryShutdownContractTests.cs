@@ -1595,6 +1595,62 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Theory]
+    [InlineData("{\"ready\":true,\"rows\":3}", "PASS", "PASS", "ORACLE_SOURCE_PASS", null)]
+    [InlineData("{\"rows\":4,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES")]
+    [InlineData("{\"rows\":3.0,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES")]
+    [InlineData(null, "PASS", "FAIL", "ORACLE_SOURCE_FAILED", "oracle source failed")]
+    [InlineData("{\"rows\":4,\"ready\":true}", "FAIL", "FAIL", "ORACLE_SOURCE_PASS", "oracle pack reported FAIL")]
+    public async Task LegacyRuntimeSmoke_OraclePackComparesActualFileSources(
+        string? rightValue, string declared, string status, string rightClassification, string? reason)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var left = Path.Combine(root, "left.json");
+        var right = Path.Combine(root, "right.json");
+        await File.WriteAllTextAsync(left, """{"value":{"rows":3,"ready":true}}""");
+        if (rightValue is not null) await File.WriteAllTextAsync(right, "{\"value\":" + rightValue + "}");
+        static JsonObject Source(string id, string path) => new()
+        {
+            ["id"] = id,
+            ["probe"] = new JsonObject { ["kind"] = "file.json", ["path"] = path, ["jsonpath"] = "$.value" },
+        };
+        var plan = FileJsonSmokePlan(left, "unused");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "oracle_pack",
+            ["phase"] = "after",
+            ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1",
+            ["id"] = "sample",
+            ["status"] = declared,
+            ["checks"] = new JsonArray(),
+            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+            ["sources"] = new JsonArray(Source("left", left), Source("right", right)),
+        });
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "oracle-pack-files"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        var observed = Assert.IsType<JsonObject>(result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]);
+        Assert.Equal(status, (string?)observed["status"]);
+        Assert.Equal(reason, (string?)observed["reason"]);
+        var value = Assert.IsType<JsonObject>(observed["value"]);
+        Assert.Equal(new[] { "left", "right" }, value["sources"]!.AsArray().Select(item => (string?)item?["id"]));
+        Assert.Equal(3, (int?)value["sources"]?[0]?["value"]?["rows"]);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(rightValue ?? "null"), value["sources"]?[1]?["value"]));
+        Assert.Equal("file:left.json:$.value", (string?)value["manifest"]?["sources"]?[0]?["evidence_ref"]);
+        Assert.Equal(rightClassification, (string?)value["manifest"]?["sources"]?[1]?["classification"]);
+        if (status == "BLOCKED")
+        {
+            Assert.Equal("DISAGREEING_SOURCES", (string?)observed["classification"]);
+            Assert.True(JsonNode.DeepEquals(value["source_values"], observed["requested"]?["source_values"]));
+        }
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_LargeSelectionErrorKeepsEarlierDurableEvidence()
     {
