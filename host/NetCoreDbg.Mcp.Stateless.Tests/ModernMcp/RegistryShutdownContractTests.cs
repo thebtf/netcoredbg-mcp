@@ -1135,6 +1135,74 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-tracepoint-owner";
+        const int originalLine = 6;
+        const int probeLine = 8;
+        var source = harness.ProgramPath;
+        JsonObject TraceArguments(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        JsonObject GuardedProbe(int line)
+        {
+            var probe = TraceArguments(line);
+            probe["kind"] = "debug.tracepoint";
+            probe["expected_hit_count"] = 0;
+            return new JsonObject
+            {
+                ["probe"] = probe,
+                ["tracepoint_guard"] = new JsonObject
+                {
+                    ["cleanup"] = new JsonObject { ["operations"] = new JsonArray("debug.tracepoint.remove") },
+                },
+            };
+        }
+        async Task<JsonObject> RunAsync(int line, string request)
+        {
+            var started = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe", GuardedProbe(line), request, owner));
+            var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            _ = await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, request + "-wait", owner);
+            return Assert.IsType<JsonObject>(Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = runId }, request + "-result", owner))["data"]);
+        }
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug",
+            new JsonObject { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true }, "guard-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"]);
+        try
+        {
+            var user = Content(await harness.CallLegacyWithMetaAsync("add_tracepoint", TraceArguments(originalLine), "user-trace", owner));
+            Assert.True((bool?)user["data"]?["breakpoint_verified"]);
+            var userId = Assert.IsType<string>((string?)user["data"]?["id"]);
+            var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            var fresh = await RunAsync(probeLine, "guard-owned");
+            Assert.Equal("PASS", (string?)fresh["status"]);
+            Assert.Equal(1, (int?)fresh["cleanup"]?["tracepoints_removed"]);
+            var evidence = Assert.IsType<string>((string?)fresh["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["evidence_ref"]);
+            Assert.StartsWith("tracepoint:", evidence, StringComparison.Ordinal);
+            Assert.NotEqual($"tracepoint:{userId}", evidence);
+            var occupied = await RunAsync(originalLine, "guard-user");
+            Assert.Equal("BLOCKED", (string?)occupied["status"]);
+            Assert.Equal(0, (int?)occupied["cleanup"]?["tracepoints_removed"]);
+
+            var changes = (await harness.Fixture.ReadTranscriptAsync()).Skip(before)
+                .Where(static entry => entry.Kind == "request" && entry.Command == "setBreakpoints").ToArray();
+            Assert.Equal(2, changes.Length);
+            using var arm = JsonDocument.Parse(Assert.IsType<string>(changes[0].RawPayload));
+            using var retire = JsonDocument.Parse(Assert.IsType<string>(changes[1].RawPayload));
+            static int[] Lines(JsonDocument request) => request.RootElement.GetProperty("arguments").GetProperty("breakpoints")
+                .EnumerateArray().Select(static point => point.GetProperty("line").GetInt32()).Order().ToArray();
+            Assert.Equal(new[] { originalLine, probeLine }, Lines(arm));
+            Assert.Equal(new[] { originalLine }, Lines(retire));
+            var removed = Content(await harness.CallLegacyWithMetaAsync("remove_tracepoint",
+                new JsonObject { ["tracepoint_id"] = userId }, "remove-user-trace", owner));
+            Assert.Equal(userId, (string?)removed["data"]?["removed"]);
+        }
+        finally { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "guard-cleanup", owner); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
