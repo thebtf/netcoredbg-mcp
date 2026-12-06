@@ -124,16 +124,21 @@ def test_positive_window_cannot_exceed_the_client_round_trip():
         options.require_running_window(activity_window(1000), 42, 1000, client_elapsed_ms=1)
 
 
-def test_released_minimum_one_tick_overrun_stays_unproven_without_changing_its_readings():
+@pytest.mark.parametrize(("started", "ended", "elapsed", "client_elapsed"), [
+    (676.484, 676.5, 15.99999999996271, 10.6924),
+    (261.781, 261.796, 14.999999999986358, 7.8261),
+])
+def test_released_minimum_one_tick_overrun_stays_unproven_without_changing_its_readings(
+    started, ended, elapsed, client_elapsed,
+):
     record = activity_window(1)
-    elapsed = 15.99999999996271
-    record.update(startedAt=676.484, endedAt=676.5, elapsedMs=elapsed)
+    record.update(startedAt=started, endedAt=ended, elapsedMs=elapsed)
     with pytest.raises(ValueError, match="exceeds the client round trip"):
-        options.require_running_window(record, 42, 1, client_elapsed_ms=10.6924)
+        options.require_running_window(record, 42, 1, client_elapsed_ms=client_elapsed)
     assert options.require_running_window(
-        record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=10.6924,
+        record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=client_elapsed,
     ) == "coarse-released-clock-unproven"
-    assert (record["startedAt"], record["endedAt"], record["elapsedMs"]) == (676.484, 676.5, elapsed)
+    assert (record["startedAt"], record["endedAt"], record["elapsedMs"]) == (started, ended, elapsed)
     assert options.require_running_window(
         record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=17,
     ) == "monotonic-window"
@@ -150,7 +155,7 @@ def test_released_maximum_window_within_one_tick_of_round_trip_stays_unproven():
 
 
 @pytest.mark.parametrize(("window", "elapsed", "client_elapsed"), [
-    (1, 16, 0.7), (1, 15.624, 10.6924), (1, 16.001, 10.6924),
+    (1, 16, 0.7), (1, 14.999, 10.6924), (1, 16.001, 10.6924),
     (1000, 1016.001, 1000), (30000, 30000, 29983.999), (30000, 29994, 29983.999),
 ])
 def test_released_coarse_clock_cannot_excuse_unbounded_positive_overruns(window, elapsed, client_elapsed):

@@ -119,8 +119,10 @@ def require_running_window(
         if allow_coarse_clock:
             quantum = math.ceil(observations.TIMER_GRANULARITY_MS)
             if window_ms == 1:
+                rounding = observations.ELAPSED_CONSISTENCY_MS
                 coarse_overrun = (client_elapsed_ms >= window_ms
-                                  and observations.TIMER_GRANULARITY_MS <= elapsed <= quantum)
+                                  and math.floor(observations.TIMER_GRANULARITY_MS) - rounding
+                                  <= elapsed <= quantum + rounding)
             else:
                 coarse_overrun = (client_elapsed_ms >= window_ms - quantum
                                   and elapsed - client_elapsed_ms <= quantum)
