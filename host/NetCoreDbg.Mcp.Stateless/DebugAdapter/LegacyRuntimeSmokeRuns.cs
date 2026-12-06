@@ -416,21 +416,25 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {
-            // A stop after the evaluation's outcome arrived leaves nothing unknown, so it is an
-            // ordinary stop rather than a hold that blocks the next run.
+            // A confirmed evaluation does not hold the next run; a retained file worker may still do so.
             var unknownEffect = run.Effect?.EvaluationUnresolved == true;
+            var retainedWorker = _fileOwnership.UnresolvedReason;
+            var failures = new JsonArray();
+            if (unknownEffect) failures.Add("evaluation outcome is unconfirmed");
+            if (retainedWorker is not null) failures.Add(retainedWorker);
             var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
             var cleanup = new JsonObject
             {
-                ["status"] = unknownEffect ? "FAIL" : "PASS",
+                ["status"] = failures.Count == 0 ? "PASS" : "FAIL",
                 ["attempted"] = new JsonArray(),
-                ["failures"] = unknownEffect ? new JsonArray("evaluation outcome is unconfirmed") : new JsonArray(),
+                ["failures"] = failures,
                 ["failed_case_cleanups"] = new JsonArray(),
                 ["tracepoints_removed"] = 0,
                 ["isolated_profiles_torn_down"] = 0,
                 ["debug_stop"] = null,
                 ["process_registry_after"] = null,
             };
+            if (retainedWorker is not null) cleanup["pending_file_worker"] = retainedWorker;
             var elapsed = (long)Stopwatch.GetElapsedTime(run.Started).TotalMilliseconds;
             result = new JsonObject
             {
