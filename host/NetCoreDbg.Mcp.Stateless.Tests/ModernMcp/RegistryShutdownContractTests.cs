@@ -1781,6 +1781,7 @@ public sealed class RegistryShutdownContractTests
             ["app"] = new JsonObject { ["name"] = "Declared" },
             ["status"] = "PASS",
             ["observations"] = new JsonArray(),
+            ["redaction"] = new JsonObject { ["omit_fields"] = new JsonArray("raw_tree") },
             ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
             ["wait_json"] = new JsonObject
             {
@@ -1791,6 +1792,7 @@ public sealed class RegistryShutdownContractTests
         });
         JsonObject Args() => new() { ["plan"] = plan.DeepClone() };
         var admitted = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Args(), "validate-diagnostics"));
+        Assert.Equal("PASS", (string?)admitted["data"]?["status"]);
         Assert.True((bool?)admitted["data"]?["can_run"]);
         Assert.Null(admitted["data"]?["run_id"]);
 
