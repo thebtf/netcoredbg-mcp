@@ -12,6 +12,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
 {
     private const uint SnapshotHelperMemoryLimit = 128 * 1024 * 1024;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan GridScrollTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(2);
     private readonly object _gate = new();
     private readonly Func<Task, Task>? _drainCompletion;
@@ -150,6 +151,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
         bool packagedObserver = false, StealthRestoreHandoff? handoff = null)
     {
+        var operationTimeout = action && NativeUiActionContract.ReadText(request, "action") is
+            "grid_ensure_visible" or "grid_select_row" ? GridScrollTimeout : OperationTimeout;
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var windowState = foreground || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
@@ -190,7 +193,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             if (!TryFinishRetainedCleanup())
                 return Refused("CLEANUP_UNCONFIRMED");
             operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            operation.CancelAfter(OperationTimeout);
+            operation.CancelAfter(operationTimeout);
             completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _activeCancellation = operation;
             _activeCompletion = completion;
@@ -234,7 +237,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
-                await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
+                await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)

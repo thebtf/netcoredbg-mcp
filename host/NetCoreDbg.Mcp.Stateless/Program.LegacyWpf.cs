@@ -83,7 +83,7 @@ internal static partial class Program
 
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
-            IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
+            IsWindowStateTool(name) || name is FlaUIBridge.Commands.NativeUiGridContract.ToolGrid or "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
@@ -91,6 +91,7 @@ internal static partial class Program
             if (name == "ui_clipboard_read") return args.Count == 0;
             if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
             if (name == "ui_text") return args.ContainsKey("action") && ValidTextArguments(args);
+            if (name == FlaUIBridge.Commands.NativeUiGridContract.ToolGrid) return ValidLegacyGridArguments(args);
             if (name == "ui_bring_to_front") return args.Count == 0;
             if (name == "ui_hover") return args.All(pair => pair.Key switch
             {
@@ -794,7 +795,8 @@ internal static partial class Program
         }
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken,
+            JsonObject? gridRead)
         {
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
             using var cancellation = monitorRead
@@ -885,6 +887,9 @@ internal static partial class Program
                     return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }
+                if (gridRead is not null)
+                    return await CallLegacyGridAsync(gridRead, args["action"].GetString()!, state, scope, binding, Current, cancellation.Token)
+                        .ConfigureAwait(false);
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_invoke")

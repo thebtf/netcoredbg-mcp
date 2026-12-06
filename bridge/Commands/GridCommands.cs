@@ -25,13 +25,7 @@ public static partial class GridCommands
 
         var rows = GridRows(grid, automation);
         var columns = ReadColumns(@params);
-        return new JsonObject
-        {
-            ["status"] = "PASS",
-            ["row_count"] = gridPattern.RowCount.Value,
-            ["grid_bounds"] = SafeRect(grid),
-            ["visible_rows"] = BuildRows(grid, rows, columns)
-        };
+        return VisibleRowsResult(grid, gridPattern.RowCount.Value, rows, columns);
     }
 
     public static JsonNode SelectedRows(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
@@ -70,12 +64,12 @@ public static partial class GridCommands
     }
 
     /// <summary>
-    /// Effort and ownership accounting for one <c>grid_selected_rows</c> read over an
+    /// Effort and ownership accounting for one read over an
     /// already resolved grid. Every element the read hands out, and every element a
     /// provider pattern returns into the read, is checked against the bound process and
     /// the selected root before any property of it is read. One fixed node budget bounds
-    /// the whole read: a grid whose subtree does not fit refuses instead of publishing a
-    /// partial selection.
+    /// the whole read: a grid whose subtree does not fit refuses instead of publishing
+    /// partial evidence.
     /// </summary>
     internal sealed class GridReadScope
     {
@@ -528,7 +522,17 @@ public static partial class GridCommands
             return Unsupported("SelectionPattern");
 
         var (start, end) = ReadRange(@params);
-        var rows = GridRows(grid, automation);
+        return AssertRangeOf(grid, GridRows(grid, automation), start, end, @params);
+    }
+
+    private static JsonObject AssertRangeOf(
+        AutomationElement grid,
+        AutomationElement[] rows,
+        int start,
+        int end,
+        JsonNode? columnRequest,
+        GridReadScope? scope = null)
+    {
         if (start < 0 || end < start || end >= rows.Length)
             return new JsonObject
             {
@@ -547,7 +551,7 @@ public static partial class GridCommands
             ["asserted"] = passed,
             ["expected_range"] = new JsonObject { ["start"] = start, ["end"] = end },
             ["selected_indices"] = ToJsonArray(selectedRows),
-            ["selected_rows"] = BuildSelectedRows(grid, rows, ReadColumns(@params))
+            ["selected_rows"] = BuildSelectedRows(grid, rows, ReadColumns(columnRequest), scope)
         };
     }
 
@@ -726,14 +730,15 @@ public static partial class GridCommands
     private static JsonArray BuildRows(
         AutomationElement grid,
         AutomationElement[] gridRows,
-        List<string> columns)
+        List<string> columns,
+        GridReadScope? scope = null)
     {
-        var headers = ColumnHeaders(grid);
+        var headers = ColumnHeaders(grid, scope);
         var rows = new JsonArray();
         var index = 0;
         foreach (var row in gridRows)
         {
-            rows.Add(BuildRow(row, index, columns, headers));
+            rows.Add(BuildRow(row, index, columns, headers, scope));
             index++;
         }
         return rows;

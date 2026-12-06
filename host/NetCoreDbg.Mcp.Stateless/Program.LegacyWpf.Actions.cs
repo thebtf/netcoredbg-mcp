@@ -32,7 +32,7 @@ internal static partial class Program
         private static bool IsLegacyActionTool(string name) => name is
             NativeUiActionContract.ToolToggle or NativeUiActionContract.ToolExpand or
             NativeUiActionContract.ToolCollapse or NativeUiActionContract.ToolSetValue or
-            NativeUiActionContract.ToolSelectItems;
+            NativeUiActionContract.ToolSelectItems or NativeUiActionContract.ToolRealize or NativeUiActionContract.ToolFileDialog;
 
         /// <summary>
         /// The released argument admission of one action. <c>ui_toggle</c> publishes five
@@ -53,7 +53,7 @@ internal static partial class Program
             // enforces the key set, and this is the released "automation_id is required".
             // ui_select_items names its container the same way, which TryReadSelector also
             // enforces, so neither needs the extra id check here.
-            return kind is UiActionKind.Toggle or UiActionKind.SetValue or UiActionKind.SelectItems ||
+            return kind is UiActionKind.Toggle or UiActionKind.SetValue or UiActionKind.SelectItems or UiActionKind.Realize or UiActionKind.FileDialog ||
                 args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                 !string.IsNullOrWhiteSpace(id.GetString());
         }
@@ -64,6 +64,8 @@ internal static partial class Program
             NativeUiActionContract.ToolExpand => "expand",
             NativeUiActionContract.ToolSetValue => "set_value",
             NativeUiActionContract.ToolSelectItems => "select_items",
+            NativeUiActionContract.ToolRealize => "realize_virtualized_item",
+            NativeUiActionContract.ToolFileDialog => "file_dialog",
             _ => "collapse",
         };
 
@@ -83,6 +85,20 @@ internal static partial class Program
             if (!NativeUiActionContract.TryReadPublicSelector(kind,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out var request))
                 return LegacyError("The action selector is invalid.", state);
+
+            if (kind == UiActionKind.FileDialog)
+            {
+                if (NativeUiActionContract.FileDialogInputError(request) is { } error)
+                    return LegacyError(error, state);
+                return bridgeRoute ? null : LegacyError("The packaged provider is required for an owned file dialog.", state);
+            }
+
+            if (kind == UiActionKind.Realize)
+            {
+                if (NativeUiActionContract.RealizationInputError(request) is { } error)
+                    return LegacyError(error, state);
+                return bridgeRoute ? null : LegacyError(NativeUiActionContract.RealizationUnsupportedReason, state);
+            }
 
             if (kind == UiActionKind.SelectItems && bridgeRoute && NativeUiActionContract.CanonicalSelectionMode(request.Mode) is null)
                 return LegacyError(NativeUiActionContract.BridgeRaisedPrefix + "Unknown multi_select mode. Use 'replace' or 'add'.", state);
@@ -201,6 +217,17 @@ internal static partial class Program
             UiActionKind.SetValue =>
                 "RangeValuePattern.SetValue may have run. Its result was not confirmed; do not automatically " +
                 "retry. Inspect the application and debugger state.",
+            UiActionKind.GridVisibility =>
+                "The grid viewport may have moved. The requested row was not confirmed; inspect the original grid before retrying.",
+            UiActionKind.GridRange or UiActionKind.GridSingle =>
+                "The grid selection may have changed. Its exact result was not confirmed; do not automatically retry. " +
+                "Inspect the original grid.",
+            UiActionKind.FileDialog =>
+                "The file path may have been set or the dialog accepted. The result was not confirmed; " +
+                "do not automatically retry. Inspect the original dialog and application state.",
+            UiActionKind.Realize =>
+                "VirtualizedItemPattern.Realize may have run. Its result was not confirmed; do not automatically retry. " +
+                "Inspect the application and debugger state.",
             UiActionKind.SelectItems =>
                 "The list selection action may have run. Its result was not confirmed; do not automatically retry. " +
                 "Inspect the application and debugger state.",

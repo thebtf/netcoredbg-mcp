@@ -1,0 +1,43 @@
+import pytest
+
+from .native_grid_row_actions_consumer import require_conflicting_row_refusal, witnessed
+
+
+@pytest.mark.parametrize("after_rows", [
+    [],
+    [{"index": 4, "row_index": 120, "identity": "Replacement row 120"}],
+    [{"index": 4, "row_index": 120, "identity": "Virtual row 120"}] * 2,
+])
+def test_visibility_witness_rejects_wrong_or_nonunique_confirmed_membership(after_rows):
+    reply = {
+        "resolved_row": {"index": 4, "row_index": 120, "identity": "Virtual row 120"},
+        "viewport_delta": {"after": {"visible_rows": after_rows}},
+    }
+    with pytest.raises(ValueError, match="not unique in the confirmed viewport"):
+        witnessed(120, {"gridInstance": 1, "selectedRowNames": ["Virtual row 2"]}, reply, select=False)
+
+
+@pytest.mark.parametrize(("grid_change", "reply_change", "error"), [
+    ({}, {}, None),
+    ({"selectionChanges": 2}, {}, "moved the grid or changed selection"),
+    ({"selectedRowNames": ["Virtual row 120"]}, {}, "moved the grid or changed selection"),
+    ({"target": {"containerId": None}}, {}, "moved the grid or changed selection"),
+    ({}, {"action_skipped": False}, "structured ensure-visible refusal"),
+    ({}, {"ensure_visible_result": {"status": "PASS"}}, "structured ensure-visible refusal"),
+])
+def test_conflicting_row_request_requires_a_structured_skip_and_unchanged_receiver(grid_change, reply_change, error):
+    before = {"gridInstance": 1, "selectionChanges": 1, "selectedRowNames": ["Virtual row 2"],
+              "target": {"containerId": 3}}
+    requested = {"row_index": 0, "row_key": "Virtual row 120"}
+    reply = {
+        "requested": requested,
+        "action_skipped": True,
+        "ensure_visible_result": {"status": "BLOCKED", "reason": "grid row is not visible after ensure_visible"},
+    }
+    after = {**before, **grid_change}
+    result = {**reply, **reply_change}
+    if error is None:
+        require_conflicting_row_refusal(before, after, result, requested)
+    else:
+        with pytest.raises(ValueError, match=error):
+            require_conflicting_row_refusal(before, after, result, requested)

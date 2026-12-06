@@ -11,6 +11,7 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 internal sealed partial class NativeUiInvokeBridgeClient
 {
     private const int MaximumActionFrameBytes = 8_192;
+    private const int MaximumGridActionFrameBytes = 64 * 1024;
 
     /// <summary>
     /// Runs one authorized pattern action. The caller has already admitted the released
@@ -33,6 +34,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
         }
 
         var dispatchStarted = false;
+        var grid = NativeUiActionContract.ReadText(request, "action") is "grid_ensure_visible" or "grid_select_row" or "grid_select_range";
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_timeout);
         try
@@ -43,7 +45,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
             await WriteRequestAsync(authorizationNonce, correlationId, request, deadline.Token).ConfigureAwait(false);
             var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
                 .ConfigureAwait(false);
-            TraceSelectionRefusal(request, prepared);
+            TraceProviderRefusal(request, prepared);
             var status = NativeUiActionContract.ReadStatus(prepared);
             if (status is "refused" or "blocked" || (status == "failed" && NativeUiActionContract.ReadMessage(prepared) is { Length: > 0 }))
                 return prepared;
@@ -70,9 +72,9 @@ internal sealed partial class NativeUiInvokeBridgeClient
                 },
                 deadline.Token).ConfigureAwait(false);
 
-            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
-                .ConfigureAwait(false);
-            TraceSelectionRefusal(request, response);
+            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token,
+                    grid ? MaximumGridActionFrameBytes : MaximumActionFrameBytes).ConfigureAwait(false);
+            TraceProviderRefusal(request, response);
             return NativeUiActionContract.ReadStatus(response) switch
             {
                 "succeeded" when response["result"] is JsonObject => response,
@@ -81,8 +83,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
                 _ => Unknown(),
             };
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            if (grid && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                Console.Error.WriteLine($"native-ui-grid: {(dispatchStarted ? "commit" : "prepare")} {error.GetType().Name}");
             // A partial commit write, cancellation, lost reply or provider exception can hide
             // a completed action; only a failure before the commit write is a refusal.
             return dispatchStarted ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
@@ -94,12 +98,12 @@ internal sealed partial class NativeUiInvokeBridgeClient
     }
 
     private async Task<JsonObject> ReadActionResponseAsync(string nonce, string correlationId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, int maximumBytes = MaximumActionFrameBytes)
     {
         var header = new byte[sizeof(int)];
         await _pipe.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (length is < 1 or > MaximumActionFrameBytes)
+        if (length < 1 || length > maximumBytes)
             throw new InvalidDataException("The action helper response frame is invalid.");
         var payload = new byte[length];
         await _pipe.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
@@ -114,13 +118,18 @@ internal sealed partial class NativeUiInvokeBridgeClient
         return response;
     }
 
-    private static void TraceSelectionRefusal(JsonObject request, JsonObject reply)
+    private static void TraceProviderRefusal(JsonObject request, JsonObject reply)
     {
-        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1" ||
-            NativeUiActionContract.ReadText(request, "action") != "select_items" ||
-            NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
-            return;
+        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1") return;
+        var action = NativeUiActionContract.ReadText(request, "action");
         var stage = NativeUiActionContract.ReadText(reply, "stage");
+        if (action == "file_dialog" && stage is ("file-dialog-prepare-owner" or "file-dialog-prepare-controls" or
+            "file-dialog-commit-owner" or "file-dialog-other-window" or "file-dialog-commit-controls" or
+            "file-dialog-no-owned-modal" or "file-dialog-no-filename-combo" or "file-dialog-no-writable-filename" or
+            "file-dialog-no-requested-button"))
+            Console.Error.WriteLine($"native-ui-file-dialog: {stage}");
+        if (action != "select_items" || NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
+            return;
         if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "aggregate-read" or
             "row-container-pattern" or "row-container-provider-pid-unreadable" or
             "row-container-provider-other-process" or "row-container-provider-other-element" or

@@ -1,0 +1,297 @@
+using System.Text.Json.Nodes;
+using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
+using FlaUI.Core.Patterns;
+
+namespace FlaUIBridge.Commands;
+
+public static partial class GridCommands
+{
+    internal sealed record OwnedRange(int Start, int End, int[] GridId, int RowCount, OwnedRangeRow[] Rows);
+
+    internal sealed record OwnedRangeRow(int[] RuntimeId, int? LogicalIndex, ControlType ControlType,
+        string? AutomationId, string? Name, OwnedRangeCell[] Cells)
+    {
+        internal bool Matches(OwnedRangeRow current) => RuntimeId.AsSpan().SequenceEqual(current.RuntimeId) &&
+            LogicalIndex == current.LogicalIndex && ControlType == current.ControlType &&
+            AutomationId == current.AutomationId && Name == current.Name && Cells.AsSpan().SequenceEqual(current.Cells);
+    }
+
+    internal readonly record struct OwnedRangeCell(int? Column, string Text);
+
+    private sealed record OwnedRangeView(int[] GridId, int RowCount, ISelectionPattern Selection, AutomationElement[] Rows);
+
+    internal static JsonObject? PrepareOwnedRange(AutomationElement grid, GridReadScope scope,
+        int start, int end, out OwnedRange? range)
+    {
+        range = null;
+        try
+        {
+            if (ReadOwnedRangeView(grid, scope, start, end, out var view) is { } refusal)
+                return refusal;
+
+            var bindings = new OwnedRangeRow[end - start + 1];
+            var runtimeIds = new HashSet<string>(StringComparer.Ordinal);
+            var logicalIndices = new HashSet<int>();
+            for (var offset = 0; offset < bindings.Length; offset++)
+            {
+                if (ReadOwnedRangeRow(view!, scope, start + offset, out var row, out _) is { } missing)
+                    return missing;
+                if (!runtimeIds.Add(string.Join(',', row!.RuntimeId)) ||
+                    row.LogicalIndex is int logicalIndex && !logicalIndices.Add(logicalIndex))
+                    return OwnedRangeRefusal("AMBIGUOUS", "row range does not identify distinct grid rows");
+                bindings[offset] = row;
+            }
+            range = new OwnedRange(start, end, view!.GridId, view.RowCount, bindings);
+            return null;
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return OwnedRangeRefusal("BLOCKED", "current grid row evidence is unavailable");
+        }
+    }
+
+    internal static JsonObject? ApplyOwnedRange(AutomationElement grid, Func<GridReadScope> newScope,
+        OwnedRange range, Func<bool> gridCurrent, JsonObject request)
+    {
+        var attempted = false;
+        try
+        {
+            var columns = ReadColumns(request);
+            if (!gridCurrent() || !CurrentOwnedRange(grid, newScope(), range, out _) || !gridCurrent())
+                return Changed();
+            for (var offset = 0; offset < range.Rows.Length; offset++)
+            {
+                var scope = newScope();
+                if (!gridCurrent() || !CurrentOwnedRangeView(grid, scope, range, out var view) ||
+                    !MatchesOwnedRangeRow(view!, scope, range, offset, out var item) || !gridCurrent())
+                    return Changed();
+                attempted = true;
+                if (offset == 0)
+                    item!.Select();
+                else
+                    item!.AddToSelection();
+            }
+
+            return ConfirmOwnedRange(grid, newScope, range, gridCurrent, columns);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return Changed();
+        }
+
+        JsonObject? Changed() => attempted ? null :
+            OwnedRangeRefusal("BLOCKED", "grid or requested rows changed before selection");
+    }
+
+    private static JsonObject? ReadOwnedRangeView(AutomationElement grid, GridReadScope scope, int start, int end,
+        out OwnedRangeView? view)
+    {
+        view = null;
+        scope.Admit(grid);
+        if (!grid.Patterns.Grid.TryGetPattern(out var gridPattern))
+            return OwnedRangeUnsupported("GridPattern");
+        if (!grid.Patterns.Selection.TryGetPattern(out var selection))
+            return OwnedRangeUnsupported("SelectionPattern");
+
+        var rows = ScopedGridRows(grid, scope);
+        if (start < 0 || end < start || end >= rows.Length)
+            return OwnedRangeRefusal("AMBIGUOUS", "row range is outside visible rows");
+        if (end > start && (!selection.CanSelectMultiple.TryGetValue(out var multiple) || !multiple))
+            return OwnedRangeUnsupported("multiple selection");
+        if (!gridPattern.RowCount.TryGetValue(out var rowCount) || rowCount < 0)
+            return OwnedRangeRefusal("BLOCKED", "grid row count is unavailable");
+
+        view = new OwnedRangeView(NativeUiInvokeCommand.ReadRuntimeId(grid), rowCount, selection, rows);
+        return null;
+    }
+
+    private static JsonObject? ReadOwnedRangeRow(OwnedRangeView view, GridReadScope scope, int ordinal,
+        out OwnedRangeRow? binding, out ISelectionItemPattern? item)
+    {
+        var row = view.Rows[ordinal];
+        binding = null;
+        if (!row.Patterns.SelectionItem.TryGetPattern(out item))
+            return OwnedRangeUnsupported("SelectionItemPattern");
+        if (!item.SelectionContainer.TryGetValue(out var container) || !MatchesOwnedGrid(container, view.GridId, scope))
+            return OwnedRangeRefusal("BLOCKED", "row selection container is unavailable or outside the grid");
+        if (!row.Properties.BoundingRectangle.TryGetValue(out var bounds) || bounds.Width <= 0 || bounds.Height <= 0)
+            return OwnedRangeRefusal("BLOCKED", "current grid row is unavailable");
+
+        int? logicalIndex = null;
+        if (row.Patterns.GridItem.TryGetPattern(out var rowItem) && !ReadOwnedLogicalIndex(rowItem, view, scope, ref logicalIndex))
+            return OwnedRangeRefusal("BLOCKED", "row GridItem evidence does not match the grid");
+
+        var cells = new List<OwnedRangeCell>();
+        foreach (var cell in scope.Children(row))
+        {
+            if (cell.ControlType == ControlType.HeaderItem)
+                continue;
+            int? column = null;
+            if (cell.Patterns.GridItem.TryGetPattern(out var cellItem))
+            {
+                if (!ReadOwnedLogicalIndex(cellItem, view, scope, ref logicalIndex) ||
+                    !cellItem.Column.TryGetValue(out var index) || index < 0)
+                    return OwnedRangeRefusal("BLOCKED", "cell GridItem evidence does not match the row");
+                column = index;
+            }
+            var text = ReadCellText(cell, scope);
+            cells.Add(new OwnedRangeCell(column, IsLikelyCellPlaceholder(text) || IsLikelyClrTypeName(text) ? "" : text));
+        }
+
+        var automationId = row.Properties.AutomationId.ValueOrDefault;
+        var name = row.Properties.Name.ValueOrDefault;
+        // Virtualized providers may recycle the same peer or ordinal for different data.
+        // Capture visible identity separately from both the runtime ID and GridItem.Row.
+        if (string.IsNullOrWhiteSpace(automationId) &&
+            (string.IsNullOrWhiteSpace(name) || IsLikelyClrTypeName(name) || IsLikelyCellPlaceholder(name)) &&
+            cells.All(cell => string.IsNullOrWhiteSpace(cell.Text)))
+            return OwnedRangeRefusal("BLOCKED", "stable visible row identity is unavailable");
+
+        binding = new OwnedRangeRow(NativeUiInvokeCommand.ReadRuntimeId(row), logicalIndex, row.ControlType,
+            automationId, name, cells.ToArray());
+        return null;
+    }
+
+    private static bool ReadOwnedLogicalIndex(IGridItemPattern item, OwnedRangeView view, GridReadScope scope, ref int? index)
+    {
+        if (!item.ContainingGrid.TryGetValue(out var container) || !MatchesOwnedGrid(container, view.GridId, scope) ||
+            !item.Row.TryGetValue(out var current) || current < 0 || current >= view.RowCount ||
+            index is int captured && captured != current)
+            return false;
+        index = current;
+        return true;
+    }
+
+    private static bool MatchesOwnedGrid(AutomationElement? element, int[] gridId, GridReadScope scope)
+    {
+        if (element is null)
+            return false;
+        scope.Admit(element);
+        return NativeUiInvokeCommand.ReadRuntimeId(element).AsSpan().SequenceEqual(gridId);
+    }
+
+    private static bool CurrentOwnedRangeView(AutomationElement grid, GridReadScope scope, OwnedRange range,
+        out OwnedRangeView? view) => ReadOwnedRangeView(grid, scope, range.Start, range.End, out view) is null &&
+        view!.RowCount == range.RowCount && view.GridId.AsSpan().SequenceEqual(range.GridId);
+
+    private static bool CurrentOwnedRange(AutomationElement grid, GridReadScope scope, OwnedRange range, out OwnedRangeView? view)
+    {
+        if (!CurrentOwnedRangeView(grid, scope, range, out view)) return false;
+        for (var offset = 0; offset < range.Rows.Length; offset++)
+            if (!MatchesOwnedRangeRow(view!, scope, range, offset, out _)) return false;
+        return true;
+    }
+
+    private static bool MatchesOwnedRangeRow(OwnedRangeView view, GridReadScope scope, OwnedRange range,
+        int offset, out ISelectionItemPattern? item) =>
+        ReadOwnedRangeRow(view, scope, range.Start + offset, out var row, out item) is null &&
+        range.Rows[offset].Matches(row!);
+
+    private static JsonObject? ConfirmOwnedRange(AutomationElement grid, Func<GridReadScope> newScope,
+        OwnedRange range, Func<bool> gridCurrent, List<string> columns)
+    {
+        var scope = newScope();
+        if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out var view) ||
+            !ObserveOwnedSelectedRows(view!, scope, out var observed))
+            return null;
+
+        var headers = ColumnHeaders(grid, scope);
+        var rows = new JsonArray();
+        var indices = new JsonArray();
+        foreach (var (index, _) in observed)
+        {
+            var row = BuildRow(view!.Rows[index], index, columns, headers, scope);
+            if (row["selected"]?.GetValue<bool>() != true)
+                return null;
+            rows.Add(row);
+            indices.Add(index);
+        }
+
+        var finalScope = newScope();
+        if (!CurrentOwnedRange(grid, finalScope, range, out var finalView) ||
+            !ObserveOwnedSelectedRows(finalView!, finalScope, out var final) ||
+            observed.Count != final.Count || !gridCurrent())
+            return null;
+        for (var i = 0; i < observed.Count; i++)
+            if (observed[i].Index != final[i].Index || !observed[i].RuntimeId.AsSpan().SequenceEqual(final[i].RuntimeId))
+                return null;
+
+        var requested = new JsonObject { ["start"] = range.Start, ["end"] = range.End };
+        if (observed.Count != range.Rows.Length || observed.Where((row, offset) => row.Index != range.Start + offset).Any())
+        {
+            return new JsonObject
+            {
+                ["status"] = "FAIL",
+                ["reason"] = "selected row confirmation failed",
+                ["confirmed_selection"] = false,
+                ["requested_range"] = requested,
+                ["observed_selected_indices"] = indices,
+                ["selected_rows"] = rows,
+                ["selection_result"] = new JsonObject
+                {
+                    ["status"] = "PASS",
+                    ["selected_range"] = requested.DeepClone(),
+                    ["selected_rows"] = rows.DeepClone()
+                },
+                ["confirmation_result"] = new JsonObject { ["status"] = "PASS", ["selected_rows"] = rows.DeepClone() }
+            };
+        }
+        return new JsonObject
+        {
+            ["status"] = "PASS",
+            ["confirmed_selection"] = true,
+            ["selected_range"] = requested,
+            ["observed_selected_indices"] = indices,
+            ["selected_rows"] = rows
+        };
+    }
+
+    private static bool ObserveOwnedSelectedRows(OwnedRangeView view, GridReadScope scope,
+        out List<(int Index, int[] RuntimeId)> observed)
+    {
+        observed = [];
+        var runtimeIds = new HashSet<string>(StringComparer.Ordinal);
+        for (var index = 0; index < view.Rows.Length; index++)
+        {
+            var row = view.Rows[index];
+            if (!row.Patterns.SelectionItem.TryGetPattern(out var item))
+                continue;
+            if (!item.IsSelected.TryGetValue(out var selected))
+                return false;
+            if (!selected)
+                continue;
+            if (!item.SelectionContainer.TryGetValue(out var owner) || !MatchesOwnedGrid(owner, view.GridId, scope))
+                return false;
+            var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(row);
+            if (!runtimeIds.Add(string.Join(',', runtimeId)))
+                return false;
+            observed.Add((index, runtimeId));
+        }
+
+        // A visible row scan alone does not see extra selected virtualized items.
+        if (!view.Selection.Selection.TryGetValue(out var aggregate) || aggregate is null || aggregate.Length != observed.Count)
+            return false;
+        foreach (var row in aggregate)
+        {
+            scope.Admit(row);
+            if (!runtimeIds.Remove(string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(row))))
+                return false;
+        }
+        return true;
+    }
+
+    private static JsonObject OwnedRangeRefusal(string status, string reason) => new()
+    {
+        ["status"] = status,
+        ["reason"] = reason,
+        ["selection_mutated"] = false
+    };
+
+    private static JsonObject OwnedRangeUnsupported(string pattern)
+    {
+        var result = Unsupported(pattern);
+        result["selection_mutated"] = false;
+        return result;
+    }
+}

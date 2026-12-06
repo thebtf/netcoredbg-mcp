@@ -1111,6 +1111,9 @@ internal static partial class Program
                             !hoverSlot.IsClosing && hoverSlot.LegacyStealthEffective
                             ? LegacyError("ui_hover is unavailable in stealth mode because it moves the real pointer; call ui_bring_to_front to exit stealth mode first", state)
                             : LegacyError("Physical hover is not supported by the native host.", state);
+                    JsonObject? gridRead = null;
+                    if (name == FlaUIBridge.Commands.NativeUiGridContract.ToolGrid &&
+                        AdmitLegacyGrid(arguments, state, out gridRead) is { } invalidGrid) return invalidGrid;
                     if (name == "ui_text" && InvalidTextRead(arguments, state) is { } invalidText) return invalidText;
                     if (name == "ui_text" && _legacySessionId is null) return LegacyError("No debug session is active. Start debugging first.", state);
                     if (name == "ui_diff")
@@ -1127,7 +1130,8 @@ internal static partial class Program
                     if (state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                     {
                         const string noSession = "No debug session is active. Start debugging first.";
-                        if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem)
+                        if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem or
+                            FlaUIBridge.Commands.NativeUiGridContract.ToolGrid)
                             return LegacyError(noSession, state);
                         if (IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front")
                             return WindowStateReply(state, null, noSession);
@@ -1162,7 +1166,7 @@ internal static partial class Program
                     try
                     {
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug, wpfSlot,
-                            context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
+                            context.JsonRpcRequest.Id, cancellationToken, gridRead).ConfigureAwait(false);
                     }
                     finally { if (!monitorRead) scope.Exit(); }
                 }
@@ -10202,7 +10206,9 @@ internal static partial class Program
                 .Where(static tool => tool.OutputSchema.HasValue).Select(static tool => tool.Name).ToHashSet(StringComparer.Ordinal);
             internal static readonly Dictionary<string, string[]> RequiredInputs = Definitions.Tools
                 .Where(static tool => tool.OutputSchema.HasValue || tool.Name is "ui_collapse" or "ui_expand" or
-                    "ui_get_selected_item" or "ui_property" or "ui_select_items" or "ui_set_value")
+                    "ui_get_selected_item" or "ui_property" or "ui_select_items" or "ui_set_value" or
+                    FlaUIBridge.Commands.NativeUiActionContract.ToolRealize or FlaUIBridge.Commands.NativeUiActionContract.ToolFileDialog or
+                    FlaUIBridge.Commands.NativeUiGridContract.ToolGrid)
                 .Where(static tool => tool.InputSchema.TryGetProperty("required", out _))
                 .ToDictionary(static tool => tool.Name, static tool => tool.InputSchema.GetProperty("required")
                     .EnumerateArray().Select(static field => field.GetString()!).ToArray(), StringComparer.Ordinal);
@@ -10269,12 +10275,15 @@ internal static partial class Program
                 Tool("ui_get_focused_element", "Get information about the currently focused UI element.\n\n        Returns the focused element's automationId, name, controlType, and value.\n        Useful for verifying focus state after ui_set_focus or tab navigation.\n\n        Note: Returns focus within the app window, not always OS-level dialogs.\n        ", """{"properties":{},"title":"ui_get_focused_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool(FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty, FlaUIBridge.Commands.NativeUiPropertyContract.DescriptionProperty, FlaUIBridge.Commands.NativeUiPropertyContract.SchemaProperty, new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool(FlaUIBridge.Commands.NativeUiPropertyContract.ToolText, FlaUIBridge.Commands.NativeUiPropertyContract.DescriptionText, FlaUIBridge.Commands.NativeUiPropertyContract.SchemaText, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool(FlaUIBridge.Commands.NativeUiGridContract.ToolGrid, FlaUIBridge.Commands.NativeUiGridContract.DescriptionGrid, FlaUIBridge.Commands.NativeUiGridContract.SchemaGrid, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem, FlaUIBridge.Commands.NativeUiSelectionContract.DescriptionSelectedItem, FlaUIBridge.Commands.NativeUiSelectionContract.SchemaSelectedItem, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolToggle, FlaUIBridge.Commands.NativeUiActionContract.DescriptionToggle, FlaUIBridge.Commands.NativeUiActionContract.SchemaToggle, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolExpand, FlaUIBridge.Commands.NativeUiActionContract.DescriptionExpand, FlaUIBridge.Commands.NativeUiActionContract.SchemaExpand, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolCollapse, FlaUIBridge.Commands.NativeUiActionContract.DescriptionCollapse, FlaUIBridge.Commands.NativeUiActionContract.SchemaCollapse, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSetValue, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSetValue, FlaUIBridge.Commands.NativeUiActionContract.SchemaSetValue, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSelectItems, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSelectItems, FlaUIBridge.Commands.NativeUiActionContract.SchemaSelectItems, new ToolAnnotations { OpenWorldHint = false }),
+                Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolRealize, FlaUIBridge.Commands.NativeUiActionContract.DescriptionRealize, FlaUIBridge.Commands.NativeUiActionContract.SchemaRealize, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
+                Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolFileDialog, FlaUIBridge.Commands.NativeUiActionContract.DescriptionFileDialog, FlaUIBridge.Commands.NativeUiActionContract.SchemaFileDialog, new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_invoke", "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.", FlaUIBridge.Commands.NativeUiActionContract.SchemaInvoke, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),

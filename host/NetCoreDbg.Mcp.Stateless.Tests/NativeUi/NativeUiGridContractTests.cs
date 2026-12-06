@@ -1,0 +1,248 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+public sealed class NativeUiGridContractTests
+{
+    private const BindingFlags Static = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+    private const string HostName = "NetCoreDbg.Mcp.Stateless";
+    private static readonly Assembly Host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(
+        RepositoryLayout.Root, Path.Combine("host", HostName), HostName));
+    private static readonly Type Registry = Host.GetType(HostName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+
+    [Fact]
+    public void ReleasedCatalogMatchesGridDescriptionSchemaAndAnnotations()
+    {
+        var catalog = Host.GetType(HostName + ".Program+ToolCatalog", throwOnError: true)!;
+        var listed = (ListToolsResult)catalog.GetMethod("LegacyList", Static)!.Invoke(null, null)!;
+        var tool = Assert.Single(listed.Tools, entry => entry.Name == "ui_grid");
+        var released = JsonNode.Parse(File.ReadAllText(Path.Combine(RepositoryLayout.Root,
+            "tests", "fixtures", "installed_python_0.23.17", "catalog.json")))!["catalog"]!["tools"]!["ui_grid"]!;
+        Assert.Equal(released["description"]!.GetValue<string>(), tool.Description);
+        Assert.True(JsonNode.DeepEquals(released["inputSchema"], JsonNode.Parse(tool.InputSchema.GetRawText())));
+        Assert.Equal(released["annotations"]!["openWorldHint"]!.GetValue<bool>(), tool.Annotations!.OpenWorldHint);
+        Assert.Null(tool.Annotations.ReadOnlyHint);
+        Assert.Null(tool.Annotations.IdempotentHint);
+        Assert.False(tool.OutputSchema.HasValue);
+    }
+
+    [Theory]
+    [InlineData("visible_rows", "visible_rows")]
+    [InlineData("rows", "visible_rows")]
+    [InlineData("snapshot", "snapshot")]
+    [InlineData("cells", "snapshot")]
+    [InlineData("cell_values", "snapshot")]
+    [InlineData("selected_rows", "selected_rows")]
+    [InlineData("selected", "selected_rows")]
+    [InlineData("selection", "selected_rows")]
+    [InlineData("get_state", "get_state")]
+    [InlineData("state", "get_state")]
+    [InlineData("assert_range", "assert_range")]
+    public void PublicReadsNormalizeToAnAdmittedClaimedWindowRequest(string action, string canonical)
+    {
+        var args = Parse($$"""{"action":"{{action}}","automation_id":"Grid","name":"Grid Name","control_type":"DataGrid","root_id":"Window","xpath":"//*[@Name='unrelated']","start_index":0e0,"end_index":2.0,"columns":["Name"],"identity":{"column":"Name"},"ensure_visible":true}""");
+        Assert.True(Valid(args));
+        var (result, observation) = Admit(args);
+        Assert.Null(result);
+        var expected = new JsonObject
+        {
+            ["action"] = canonical,
+            ["automation_id"] = "Grid",
+            ["name"] = "Grid Name",
+            ["control_type"] = "DataGrid",
+            ["root_id"] = "Window",
+        };
+        if (canonical is "snapshot" or "selected_rows" or "get_state") expected["columns"] = new JsonArray("Name");
+        if (canonical == "get_state") expected["identity"] = new JsonObject { ["column"] = "Name" };
+        if (canonical == "assert_range")
+        {
+            expected["start_index"] = 0;
+            expected["end_index"] = 2;
+        }
+        Assert.True(JsonNode.DeepEquals(expected, observation));
+        Assert.True(BridgeAccepts(observation!));
+        Assert.False(BridgeAccepts(observation!, claimWindow: false));
+    }
+
+    [Fact]
+    public void XPathOnlyIsAPublicSelectorButDoesNotNarrowTheGridRead()
+    {
+        var (result, observation) = Admit(Parse("""{"action":"rows","xpath":"//*[@AutomationId='not-used']"}"""));
+        Assert.Null(result);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"action":"visible_rows"}"""), observation));
+        Assert.True(BridgeAccepts(observation!));
+    }
+
+    [Fact]
+    public void EmptySelectorTakesPrecedenceOverUnknownAction()
+    {
+        var (result, observation) = Admit(Parse("""{"action":"ROWS","name":"","automation_id":null}"""));
+        Assert.Null(observation);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"status":"FAIL","reason":"invalid selector"}"""), result));
+    }
+
+    [Fact]
+    public void UnknownActionReportsTheCompleteReleasedVocabulary()
+    {
+        var (result, observation) = Admit(Parse("""{"action":"ROWS","automation_id":"Grid"}"""));
+        Assert.Null(observation);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""
+            {"status":"FAIL","reason":"unknown grid action","action":"ROWS",
+            "accepted_actions":["visible_rows","rows","snapshot","cells","cell_values","selected_rows","selected","selection","ensure_visible","viewport","select_range","select_row","click_row","right_click_row","double_click_row","assert_range","get_state","state"],
+            "aliases":{"rows":"visible_rows","cells":"snapshot","cell_values":"snapshot","selected":"selected_rows","selection":"selected_rows","state":"get_state"},
+            "next_step":"Use one of the accepted ui_grid actions."}
+            """), result));
+    }
+
+    [Theory]
+    [InlineData("click_row")]
+    [InlineData("right_click_row")]
+    [InlineData("double_click_row")]
+    public void MutationNeverProducesAProviderRequest(string action)
+    {
+        var args = Parse($$"""{"action":"{{action}}","automation_id":"Grid","row_index":0,"start_index":0,"end_index":0}""");
+        var (result, observation) = Admit(args);
+        Assert.Null(observation);
+        Assert.Equal("BLOCKED", (string?)result!["status"]);
+        Assert.Equal(action, (string?)result["canonical_action"]);
+        Assert.False(BridgeAccepts(new JsonObject { ["action"] = action, ["automation_id"] = "Grid" }));
+    }
+
+    [Theory]
+    [InlineData("select_range")]
+    [InlineData("select_row")]
+    [InlineData("ensure_visible")]
+    public void AGridWriteNeverDropsXPathAndMutatesTheFirstGrid(string action)
+    {
+        var args = Parse($$"""{"action":"{{action}}","xpath":"//*[@AutomationId='OtherGrid']","row_index":0,"start_index":0,"end_index":0}""");
+        var (refused, request) = Admit(args);
+        Assert.Null(request);
+        Assert.Equal("BLOCKED", (string?)refused!["status"]);
+        args["automation_id"] = JsonSerializer.SerializeToElement("Orders");
+        var (mixed, mixedRequest) = Admit(args);
+        Assert.Null(mixedRequest);
+        Assert.Equal("BLOCKED", (string?)mixed!["status"]);
+    }
+
+    [Fact]
+    public void SelectionRangeCannotCrossTheObservationPipe()
+    {
+        var (result, request) = Admit(Parse("""
+            {"action":"select_range","automation_id":"Orders","start_index":0,"end_index":1,"columns":["Name"]}
+            """));
+        Assert.Null(result);
+        Assert.NotNull(request);
+        Assert.Equal(0, (int?)request["start_index"]);
+        Assert.Equal(1, (int?)request["end_index"]);
+        Assert.False(BridgeAccepts(request));
+        var (invalid, rejected) = Admit(Parse("""
+            {"action":"select_range","automation_id":"Orders","start_index":2,"end_index":1}
+            """));
+        Assert.Null(rejected);
+        Assert.Equal("invalid grid request", (string?)invalid!["reason"]);
+    }
+
+    [Fact]
+    public void ViewportCarriesOnlyItsReadOnlySelectionExpectationAndNormalizedIdentity()
+    {
+        var (result, observation) = Admit(Parse("""
+            {"action":"viewport","automation_id":"Grid","phase":"after","probe_name":"orders",
+             "expect":{"selected_payload_preserved":true},"identity":{"column":7,"columns":[false,"name",0]}}
+            """));
+        Assert.Null(result);
+        Assert.NotNull(observation);
+        Assert.True(BridgeAccepts(observation));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""
+            {"action":"viewport","automation_id":"Grid","identity":{"column":"7","columns":["name"]},
+             "phase":"after","probe_name":"orders","expect":{"selected_payload_preserved":true}}
+            """), observation));
+        observation["expect"]!["another_expectation"] = true;
+        Assert.False(BridgeAccepts(observation));
+    }
+
+    [Fact]
+    public void ViewportComparisonExpectationsAreRefusedWithoutDispatch()
+    {
+        var (result, observation) = Admit(Parse("""{"action":"viewport","automation_id":"Grid","expect":{"z_unknown":true,"selected_payload_preserved":true,"a_unknown":true}}"""));
+        Assert.Null(observation);
+        Assert.Equal("unsupported viewport expectations for direct ui_grid helper", (string?)result!["reason"]);
+        Assert.Equal("viewport", (string?)result["requested_action"]);
+        Assert.Equal("viewport", (string?)result["canonical_action"]);
+        Assert.True(JsonNode.DeepEquals(new JsonArray("a_unknown", "z_unknown"), result["requested"]!["unsupported_expectations"]));
+        Assert.True(JsonNode.DeepEquals(new JsonArray("selected_payload_preserved"), result["accepted"]!["direct_expectations"]));
+    }
+
+    [Theory]
+    [InlineData("null", "1", "start_index and end_index are required for range actions")]
+    [InlineData("-1", "1", "start_index and end_index must be non-negative")]
+    [InlineData("2", "1", "end_index must be greater than or equal to start_index")]
+    [InlineData("0", "2147483648", "start_index and end_index must fit the native grid index range")]
+    public void InvalidRangeIsRefusedBeforeWindowAdmission(string start, string end, string error)
+    {
+        var args = Parse($$"""{"action":"assert_range","name":"Grid","start_index":{{start}},"end_index":{{end}}}""");
+        var (result, observation) = Admit(args);
+        Assert.Null(observation);
+        Assert.True(JsonNode.DeepEquals(new JsonObject
+        {
+            ["status"] = "FAIL",
+            ["reason"] = "invalid grid request",
+            ["error"] = error,
+        }, result));
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"action\":null}")]
+    [InlineData("{\"action\":\"snapshot\",\"xpath\":false}")]
+    [InlineData("{\"action\":\"snapshot\",\"columns\":[\"Name\",12]}")]
+    [InlineData("{\"action\":\"snapshot\",\"rows\":[]}")]
+    [InlineData("{\"action\":\"get_state\",\"identity\":\"Name\"}")]
+    [InlineData("{\"action\":\"viewport\",\"ensure_visible\":null}")]
+    [InlineData("{\"action\":\"visible_rows\",\"row_index\":1.25}")]
+    [InlineData("{\"action\":\"visible_rows\",\"unpublished\":1}")]
+    public void PublicGridSchemaRejectsMismatchedTypes(string json) => Assert.False(Valid(Parse(json)));
+
+    [Theory]
+    [InlineData("""{"action":"rows"}""")]
+    [InlineData("""{"action":"snapshot","xpath":"ignored"}""")]
+    [InlineData("""{"action":"selected_rows","ensure_visible":true}""")]
+    [InlineData("""{"action":"assert_range","start_index":0,"end_index":-1}""")]
+    [InlineData("""{"action":"assert_range","start_index":0,"end_index":2147483648}""")]
+    public void PrivateGridReadTransportRefusesUnprojectedInputs(string json) =>
+        Assert.False(BridgeAccepts(JsonNode.Parse(json)!.AsObject()));
+
+    private static Dictionary<string, JsonElement> Parse(string json) =>
+        JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!;
+
+    private static bool Valid(Dictionary<string, JsonElement> args) =>
+        (bool)Registry.GetMethod("ValidLegacyGridArguments", Static)!.Invoke(null, [args])!;
+
+    private static (JsonObject? Result, JsonObject? Observation) Admit(Dictionary<string, JsonElement> args)
+    {
+        object?[] slots = [args, "running", null];
+        var result = (CallToolResult?)Registry.GetMethod("AdmitLegacyGrid", Static)!.Invoke(null, slots);
+        var payload = result is null ? null : JsonNode.Parse(result.StructuredContent!.Value.GetRawText())!["data"]!.AsObject();
+        return (payload, (JsonObject?)slots[2]);
+    }
+
+    private static bool BridgeAccepts(JsonObject observation, bool claimWindow = true)
+    {
+        var command = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.NativeUiLegacyDiscoveryCommand", throwOnError: true)!;
+        var request = new JsonObject
+        {
+            ["operation"] = "legacy_discovery",
+            ["processId"] = 42,
+            ["processIdentity"] = "fixture",
+            ["hwnd"] = 101L,
+            ["tool"] = "ui_grid",
+            ["arguments"] = observation.DeepClone(),
+            ["selectedWindow"] = claimWindow ? new JsonObject { ["hwnd"] = "101", ["runtimeId"] = new JsonArray(1, 2, 3) } : null,
+        };
+        return (bool)command.GetMethod("TryParseEnvelope", Static)!.Invoke(null, [request, 42, null])!;
+    }
+}

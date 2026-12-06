@@ -28,7 +28,7 @@ namespace FlaUIBridge.Commands;
 /// candidate is read only after its owning process and window are verified against the
 /// bound target, so no selector can reach another process's UI.
 /// </summary>
-internal sealed class NativeUiActionCommand : IDisposable
+internal sealed partial class NativeUiActionCommand : IDisposable
 {
     private const int MaximumNodes = 4_096;
     private readonly Process _process;
@@ -39,11 +39,14 @@ internal sealed class NativeUiActionCommand : IDisposable
     private readonly UIA3Automation _automation;
     private readonly int[] _rootRuntimeId;
     private readonly int[] _elementRuntimeId;
+    private readonly DialogTarget? _fileDialog;
+    private readonly GridMutation? _gridMutation;
     private int _commitStarted;
 
     private NativeUiActionCommand(
         Process process, string processIdentity, IntPtr hwnd, UiActionKind kind, UiActionRequest request,
-        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId)
+        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId, DialogTarget? fileDialog = null,
+        GridMutation? gridMutation = null)
     {
         _process = process;
         _processIdentity = processIdentity;
@@ -53,6 +56,8 @@ internal sealed class NativeUiActionCommand : IDisposable
         _automation = automation;
         _rootRuntimeId = rootRuntimeId;
         _elementRuntimeId = elementRuntimeId;
+        _fileDialog = fileDialog;
+        _gridMutation = gridMutation;
     }
 
     internal static JsonObject Prepare(
@@ -98,6 +103,31 @@ internal sealed class NativeUiActionCommand : IDisposable
             var rootId = NativeUiInvokeCommand.ReadRuntimeId(main);
             if (!RuntimeIdMatches(expected["rootRuntimeId"], rootId)) return Refused(NativeUiActionContract.RefusedTargetChanged);
 
+            if (kind == UiActionKind.FileDialog)
+            {
+                if (PrepareFileDialog(main, windows, pid, handle, action, out var dialog) is { } denied)
+                    return denied;
+                if (!NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
+                    return Refused(NativeUiActionContract.RefusedTargetChanged);
+                command = new NativeUiActionCommand(process, identity, handle, kind, action, automation,
+                    rootId, dialog!.RuntimeId, dialog);
+                process = null;
+                return Ready(dialog.RuntimeId);
+            }
+
+            if (NativeUiActionContract.IsGridAction(kind))
+            {
+                var denied = PrepareGridMutation(kind, action.GridRequest!, main, handle, rootId, pid, windows,
+                    out var mutation, out var current);
+                if (denied is not null) return denied;
+                if (!current!() || !NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
+                    return Refused(NativeUiActionContract.RefusedTargetChanged);
+                command = new NativeUiActionCommand(process, identity, handle, kind, action, automation,
+                    rootId, mutation!.GridId, gridMutation: mutation);
+                process = null;
+                return Ready(mutation.GridId);
+            }
+
             var resolution = Resolve(kind, main, action, pid, handle, windows, automation);
             switch (resolution.Status)
             {
@@ -125,11 +155,7 @@ internal sealed class NativeUiActionCommand : IDisposable
 
             command = new NativeUiActionCommand(process, identity, handle, kind, action, automation, rootId, elementId);
             process = null;
-            return new JsonObject
-            {
-                ["status"] = "ready",
-                ["elementRuntimeId"] = new JsonArray(elementId.Select(value => (JsonNode)JsonValue.Create(value)!).ToArray()),
-            };
+            return Ready(elementId);
         }
         catch (Exception)
         {
@@ -162,6 +188,9 @@ internal sealed class NativeUiActionCommand : IDisposable
                 !NativeUiInvokeCommand.ReadRuntimeId(main).SequenceEqual(_rootRuntimeId))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
 
+            if (_fileDialog is { } dialog) return AcceptFileDialog(dialog, main, windows);
+            if (_gridMutation is { } mutation) return ApplyGridMutation(mutation, main, windows);
+
             var resolution = Resolve(_kind, main, _request, _process.Id, _hwnd, windows, _automation);
             if (resolution.Status != ResolutionStatus.Resolved)
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
@@ -178,6 +207,7 @@ internal sealed class NativeUiActionCommand : IDisposable
                 UiActionKind.Toggle => Toggle(element),
                 UiActionKind.SetValue => SetValue(element),
                 UiActionKind.SelectItems => SelectItems(element, windows, main),
+                UiActionKind.Realize => Realize(element, windows, main),
                 _ => ExpandCollapse(element),
             };
         }
@@ -677,7 +707,9 @@ internal sealed class NativeUiActionCommand : IDisposable
         {
             if (kind == UiActionKind.Toggle)
                 return ResolveToggle(main, request, pid, hwnd, windows, automation);
-            return ResolveAutomationId(main, main, request.AutomationId!, pid, windows);
+            var resolved = ResolveAutomationId(main, main, request.AutomationId!, pid, windows);
+            return kind == UiActionKind.Realize && resolved.Status == ResolutionStatus.Missing
+                ? Resolution.Raised($"Container not found: {request.AutomationId}") : resolved;
         }
         catch (ExactAutomationIdMismatchException error)
         {
@@ -910,6 +942,12 @@ internal sealed class NativeUiActionCommand : IDisposable
     private static JsonObject Refused(string code) => new() { ["status"] = "refused", ["code"] = code };
 
     private static JsonObject Failed(string message) => new() { ["status"] = "failed", ["message"] = message };
+
+    private static JsonObject Ready(int[] runtimeId) => new()
+    {
+        ["status"] = "ready",
+        ["elementRuntimeId"] = new JsonArray(runtimeId.Select(value => (JsonNode)JsonValue.Create(value)!).ToArray()),
+    };
 
     private static JsonObject Unknown() => new() { ["status"] = "unknown" };
 

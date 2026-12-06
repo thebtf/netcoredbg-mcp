@@ -1,0 +1,257 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Data;
+using System.Windows.Media;
+
+namespace ProviderAttachFixture;
+
+internal sealed class VirtualGridScene
+{
+    private const string GridAutomationId = "DiscoveryVirtualGrid";
+    private const string ScopeAutomationId = "DiscoveryVirtualGridScope";
+    private const int RowCount = 160;
+    private const int TargetIndex = 120;
+
+    private readonly Panel _host;
+    private readonly ConditionalWeakTable<DataGridRow, ContainerIdentity> _containerIds = new();
+    private DataGrid _grid;
+    private ObservableCollection<GridRow> _rows;
+    private GridRow? _originalLaterRow;
+    private GroupBox? _scope;
+    private int _scopeInstance;
+    private int _gridInstance = 1;
+    private int _nextContainerId;
+    private DataGrid? _detachedGrid;
+    private int _selectionChanges;
+
+    internal VirtualGridScene(Panel host)
+    {
+        _host = host;
+        (_grid, _rows) = CreateGrid();
+        _host.Children.Add(_grid);
+    }
+
+    internal JsonObject? Replacement { get; private set; }
+    internal JsonObject? LaterRowReplacement { get; private set; }
+    internal JsonObject? ScopeReplacement { get; private set; }
+
+    internal JsonObject Observe() => new()
+    {
+        ["automationId"] = GridAutomationId,
+        ["gridInstance"] = _gridInstance,
+        ["scopeInstance"] = _scopeInstance,
+        ["scopeAutomationId"] = _scope is null ? null : AutomationProperties.GetAutomationId(_scope),
+        ["rowCount"] = _grid.Items.Count,
+        ["generatorStatus"] = _grid.ItemContainerGenerator.Status.ToString(),
+        ["target"] = ObserveRow(TargetIndex),
+        ["anchor"] = ObserveRow(0),
+        ["rangeRows"] = new JsonArray(ObserveRow(1), ObserveRow(2)),
+        ["selectionChanges"] = _selectionChanges,
+        ["selectedRowNames"] = SelectedNames(_grid),
+        ["detachedSelection"] = _detachedGrid is null ? null : SelectedNames(_detachedGrid),
+    };
+
+    internal void Replace(long sequence)
+    {
+        var before = Observe();
+        var oldGrid = _grid;
+        bool targetWasPresent = before["target"]?["containerMatchesItem"]?.GetValue<bool>() == true;
+        var slot = _host.Children.IndexOf(oldGrid);
+        if (_scope is null)
+            _host.Children.RemoveAt(slot);
+        else
+            _scope.Content = null;
+        _detachedGrid = oldGrid;
+        (_grid, _rows) = CreateGrid();
+        ++_gridInstance;
+        if (_scope is null)
+            _host.Children.Insert(slot, _grid);
+        else
+            _scope.Content = _grid;
+        _host.UpdateLayout();
+        if (targetWasPresent)
+        {
+            // Preserve the target's eligibility by name while replacing its actual visual row.
+            _grid.ScrollIntoView(_rows[TargetIndex]);
+            _grid.UpdateLayout();
+        }
+        Replacement = new JsonObject
+        {
+            ["seq"] = sequence,
+            ["before"] = before,
+            ["after"] = Observe(),
+            ["oldGridDetached"] = PresentationSource.FromVisual(oldGrid) is null,
+        };
+    }
+
+    internal bool ReplaceLaterRow(long sequence)
+    {
+        if (LaterRowReplacement is not null) return false;
+        var before = Observe();
+        var firstRow = _rows[1];
+        var oldRow = _originalLaterRow = _rows[2];
+        _rows[2] = new GridRow(2, replacement: true);
+        _grid.UpdateLayout();
+        LaterRowReplacement = new JsonObject
+        {
+            ["seq"] = sequence,
+            ["before"] = before,
+            ["after"] = Observe(),
+            ["firstItemUnchanged"] = ReferenceEquals(firstRow, _grid.Items[1]),
+            ["laterItemRemoved"] = !_grid.Items.Contains(oldRow),
+            ["replacementAtSameIndex"] = ReferenceEquals(_rows[2], _grid.Items[2]),
+        };
+        return true;
+    }
+
+    internal bool RestoreLaterRow()
+    {
+        if (_originalLaterRow is not { } row) return false;
+        _rows[2] = row;
+        _originalLaterRow = null;
+        _grid.UpdateLayout();
+        return true;
+    }
+
+    internal bool Wrap()
+    {
+        if (_scope is not null) return false;
+        var slot = _host.Children.IndexOf(_grid);
+        _host.Children.RemoveAt(slot);
+        _scope = CreateScope(slot);
+        _host.UpdateLayout();
+        return true;
+    }
+
+    internal bool ReplaceScope(long sequence)
+    {
+        if (_scope is null || ScopeReplacement is not null) return false;
+        var before = Observe();
+        var oldScope = _scope;
+        var oldGrid = _grid;
+        var slot = _host.Children.IndexOf(oldScope);
+        oldScope.Content = null;
+        _host.Children.RemoveAt(slot);
+        _scope = CreateScope(slot);
+        _host.UpdateLayout();
+        ScopeReplacement = new JsonObject
+        {
+            ["seq"] = sequence,
+            ["before"] = before,
+            ["after"] = Observe(),
+            ["oldScopeDetached"] = PresentationSource.FromVisual(oldScope) is null && oldScope.Content is null,
+            ["sameGridReparented"] = ReferenceEquals(oldGrid, _scope.Content),
+        };
+        return true;
+    }
+
+    private GroupBox CreateScope(int slot)
+    {
+        var scope = new GroupBox { Padding = new Thickness(0), BorderThickness = new Thickness(0), Content = _grid };
+        AutomationProperties.SetAutomationId(scope, ScopeAutomationId);
+        AutomationProperties.SetName(scope, ScopeAutomationId);
+        ++_scopeInstance;
+        _host.Children.Insert(slot, scope);
+        return scope;
+    }
+
+    private JsonObject ObserveRow(int index)
+    {
+        var item = _rows[index];
+        var generator = _grid.ItemContainerGenerator;
+        var container = generator.ContainerFromItem(item) as DataGridRow;
+        // A detached UIA name wrapper is never in the generator's map. The reverse
+        // reference checks distinguish this exact item from another row in a recycled visual.
+        bool matches = container is not null && ReferenceEquals(container.Item, item) &&
+            ReferenceEquals(generator.ItemFromContainer(container), item);
+        return new JsonObject
+        {
+            ["rowIndex"] = index,
+            ["name"] = item.Name,
+            ["automationId"] = matches ? AutomationProperties.GetAutomationId(container!) : null,
+            ["containerId"] = container is null ? null : JsonValue.Create(GetContainerId(container)),
+            ["containerMatchesItem"] = matches,
+            ["visibleInViewport"] = matches && VisibleInViewport(container!),
+        };
+    }
+
+    private static bool VisibleInViewport(DataGridRow row)
+    {
+        if (!row.IsVisible || PresentationSource.FromVisual(row) is null) return false;
+        for (var ancestor = VisualTreeHelper.GetParent(row); ancestor is not null; ancestor = VisualTreeHelper.GetParent(ancestor))
+        {
+            if (ancestor is not ScrollContentPresenter viewport) continue;
+            var bounds = row.TransformToAncestor(viewport).TransformBounds(new Rect(row.RenderSize));
+            bounds.Intersect(new Rect(viewport.RenderSize));
+            return bounds.Width > 0 && bounds.Height > 0;
+        }
+        return false;
+    }
+
+    private int GetContainerId(DataGridRow container)
+    {
+        if (!_containerIds.TryGetValue(container, out var identity))
+        {
+            identity = new ContainerIdentity(++_nextContainerId);
+            _containerIds.Add(container, identity);
+        }
+        return identity.Id;
+    }
+
+    private static JsonArray SelectedNames(DataGrid grid) => new(grid.SelectedItems.Cast<GridRow>()
+        .Select(row => (JsonNode?)JsonValue.Create(row.Name)).ToArray());
+
+    private (DataGrid Grid, ObservableCollection<GridRow> Rows) CreateGrid()
+    {
+        var rows = new ObservableCollection<GridRow>(Enumerable.Range(0, RowCount).Select(index => new GridRow(index)));
+        var grid = new DataGrid
+        {
+            AutoGenerateColumns = false,
+            CanUserAddRows = false,
+            CanUserSortColumns = false,
+            IsReadOnly = true,
+            EnableRowVirtualization = true,
+            SelectionMode = DataGridSelectionMode.Extended,
+            SelectionUnit = DataGridSelectionUnit.FullRow,
+            RowHeight = 24,
+            Height = 144,
+            Margin = new Thickness(0, 8, 0, 0),
+            Columns =
+            {
+                new DataGridTextColumn { Header = "Name", Binding = new Binding(nameof(GridRow.Name)) },
+                new DataGridTextColumn { Header = "Note", Binding = new Binding(nameof(GridRow.Note)) },
+            },
+        };
+        ScrollViewer.SetCanContentScroll(grid, true);
+        VirtualizingPanel.SetIsVirtualizing(grid, true);
+        VirtualizingPanel.SetVirtualizationMode(grid, VirtualizationMode.Recycling);
+        AutomationProperties.SetAutomationId(grid, GridAutomationId);
+        AutomationProperties.SetName(grid, GridAutomationId);
+        // WPF also prepares the detached wrapper it uses to read a virtual data peer's Name.
+        grid.LoadingRow += (_, e) =>
+        {
+            var item = (GridRow)e.Row.Item;
+            AutomationProperties.SetName(e.Row, item.Name);
+            AutomationProperties.SetAutomationId(e.Row, item.AutomationId);
+        };
+        grid.ItemsSource = rows;
+        grid.SelectionChanged += (_, _) => ++_selectionChanges;
+        return (grid, rows);
+    }
+
+    private sealed class GridRow(int index, bool replacement = false)
+    {
+        public string Name { get; } = "Virtual row " + index.ToString(CultureInfo.InvariantCulture) + (replacement ? " replacement" : string.Empty);
+        internal string AutomationId { get; } = "VirtualRow" + index.ToString(CultureInfo.InvariantCulture) + (replacement ? "Replacement" : string.Empty);
+        public string Note { get; } = index % 3 == 0 ? string.Empty : "Note " + index.ToString(CultureInfo.InvariantCulture);
+        public override string ToString() => Name;
+    }
+
+    private sealed record ContainerIdentity(int Id);
+}
