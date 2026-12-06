@@ -32,7 +32,8 @@ internal static class LegacyRuntimeSmokeConfidence
             return FromEventStream(window);
         }
         if (normalized is "DIRTY" or DirtyUnproven)
-            return Dirty(window, Text(window["basis"]) ?? "win32_raw_input", Text(window["source"]) ?? "global_input");
+            return Dirty(window, Text(window["basis"]) ?? "win32_raw_input", Text(window["source"]) ?? "unattributable",
+                observed: (window["monitor"]?["events"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault());
         if (normalized == "BLOCKED")
         {
             string? reason = Text(window["reason"]);

@@ -899,7 +899,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             {
                                 transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(
                                     await inputWindow(Text(item.Data["id"]) ?? "", Text(transition.Data["id"]) ?? "", false, executionToken).ConfigureAwait(false));
-                                if (confidenceBlocked is not null || transitionConfidence["product_verdict_allowed"]?.GetValue<bool>() != true)
+                                if (transitionConfidence["product_verdict_allowed"]?.GetValue<bool>() != true)
                                 {
                                     confidenceBlocked = LegacyRuntimeSmokeConfidence.BlockedDetails(transitionConfidence);
                                     beforeComplete = false;
@@ -953,16 +953,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                         int priorRefs = refs.Count;
                         if (confidenceBlocked is not null)
                         {
-                            // The final monitor check follows the work it covers, so a refused window
-                            // after work must not erase what was actually dispatched. Only the window
-                            // verdict and its observations are withheld; the carried block is recorded
-                            // both on the transition and on its case and run.
-                            var refused = ProjectTransition(item, transition, actions, before, after, refs,
+                            var refused = ProjectTransition(item, transition, actions, new JsonArray(), new JsonArray(), refs,
                                 latency, settled, null, unknownEffect, workerReason);
                             refused["status"] = "BLOCKED";
                             refused["reason"] = Text(confidenceBlocked["reason"]) ?? "operator-free scenario confidence is unproven";
                             refused["blocked"] = confidenceBlocked.DeepClone();
-                            refused["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = new JsonArray() };
                             refused["run_confidence"] = transitionConfidence?.DeepClone();
                             (status, reason) = ("BLOCKED", Text(refused["reason"])!);
                             SetCaseStatus(caseResult, status, reason);
@@ -1069,6 +1064,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (status == "PASS" && fixtures?.HasUnconfirmedWrite == true)
                     (status, reason) = ("FAIL", "fixture write is unconfirmed; do not retry automatically");
                 SetCaseStatus(caseResult, status, reason);
+                if (inputWindow is not null && caseResult["run_confidence"] is null)
+                    caseResult["run_confidence"] = LegacyRuntimeSmokeConfidence.Aggregate(returned
+                        .OfType<JsonObject>().Select(row => (JsonObject?)row["run_confidence"]));
                 if (evidenceOmitted && returned.Count == 0) cases.RemoveAt(cases.Count - 1);
                 if (status == "PASS" && stopOnCaseCleanupFailure && Text(caseCleanup["status"]) == "FAIL")
                     (status, reason) = ("FAIL", "case cleanup failed");
@@ -1080,7 +1078,19 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             finished.Cancel();
             await deadline.ConfigureAwait(false);
-            if (inputRelease is not null) await inputRelease().ConfigureAwait(false);
+            if (inputRelease is not null)
+            {
+                try { await inputRelease().ConfigureAwait(false); }
+                catch (TimeoutException exception)
+                {
+                    cleanup["status"] = "FAIL";
+                    cleanup["failures"]!.AsArray().Add(new JsonObject
+                    {
+                        ["kind"] = "runtime.input_monitor", ["reason"] = exception.Message,
+                    });
+                    if (effect is not null) effect.PlanCleanupEvidence = cleanup;
+                }
+            }
             if (cancellationToken.IsCancellationRequested && usesCaseCleanup)
                 while (nextCase < executable.Count)
                     await ApplyCaseCleanupAsync(executable[nextCase++], null).ConfigureAwait(false);

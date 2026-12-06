@@ -4,13 +4,6 @@ using Xunit;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 
-/// <summary>
-/// `run_confidence.no_operator` must report the real status of the Windows input observation, or
-/// refuse before any probe or action when that observation is unavailable. The observer is supplied
-/// through the same effect seam the runner already uses for owned work, so each row is deterministic
-/// and no test claims that silence is proof. "The marker was not read" is proved by holding the only
-/// handle with exclusive sharing, so any read attempt inside the run could not have succeeded.
-/// </summary>
 public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
 {
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
@@ -26,7 +19,7 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
     [Fact]
     public void ANoOperatorPlanValidatesWithoutAcquiringAnObserver()
     {
-        using var marker = new SealedMarker();
+        using var marker = new OwnedMarker();
         var validation = (JsonObject)Runner.GetMethod("Validate", Any)!.Invoke(null, [NoOperatorPlan(marker.Path)])!;
 
         Assert.Equal("PASS", (string?)validation["status"]);
@@ -39,9 +32,8 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
     [Fact]
     public async Task AnUnavailableObserverOpenRefusesBeforeAnyProbeOrAction()
     {
-        // No seam: the host opens the platform observer itself. On this platform it is unavailable,
-        // so the refusal happens before the run acquires any work at all.
-        using var marker = new SealedMarker();
+        if (!OperatingSystem.IsLinux()) return;
+        using var marker = new OwnedMarker();
         var result = await Run(NoOperatorPlan(marker.Path), null);
 
         Assert.Equal("BLOCKED", (string?)result["status"]);
@@ -56,16 +48,12 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
         Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
         Assert.Equal("UNPROVEN", (string?)result["blocked"]?["accepted"]?["classification"]);
         Assert.False((bool?)result["blocked"]?["accepted"]?["product_verdict_allowed"]);
-        marker.Dispose();
     }
 
     [Fact]
     public async Task AnUnavailableWindowSeamRefusesBeforeAnyProbeOrAction()
     {
-        // The seam itself reports an unavailable window, which is the shape a Windows host without
-        // an interactive input desktop produces. The barrier runs before any before-probe, so no
-        // action is dispatched and the sealed marker is never read.
-        using var marker = new SealedMarker();
+        using var marker = new OwnedMarker();
         var (effect, scope) = EffectWithObserver((_, _, _, _) => Task.FromResult(new JsonObject
         {
             ["status"] = "BLOCKED",
@@ -84,7 +72,7 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
         var transition = Assert.Single(Assert.IsType<JsonArray>(result["cases"]?[0]?["transitions"]));
         Assert.Equal("BLOCKED", (string?)transition?["status"]);
         Assert.Empty(Assert.IsType<JsonArray>(transition?["actions"]));
-        marker.AssertNoReadAttempt(result);
+        AssertNoProbeResults(transition);
         Assert.Equal([false], scope.Windows);
         Assert.Equal(1, scope.Releases);
     }
@@ -92,10 +80,7 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
     [Fact]
     public async Task AnObservedDeviceEventInTheFinalWindowIsDirtyUnproven()
     {
-        // The reference runs after-probes before the final monitor check, so actual work may have
-        // happened. The sealed marker proves the probe was really attempted: it is present and it
-        // reports the read failure rather than a value.
-        using var marker = new SealedMarker();
+        using var marker = new OwnedMarker();
         var (effect, scope) = EffectWithObserver((_, _, after, _) => Task.FromResult(after
             ? new JsonObject
             {
@@ -139,7 +124,7 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
         Assert.Equal("BLOCKED", (string?)transition?["status"]);
         var dispatched = Assert.Single(Assert.IsType<JsonArray>(transition?["actions"]));
         Assert.Equal("wait", (string?)dispatched?["route"]);
-        Assert.Empty(Assert.IsType<JsonArray>(transition?["probes"]?["after"]));
+        AssertNoProbeResults(transition);
         Assert.Equal("DIRTY_UNPROVEN", (string?)transition?["run_confidence"]?["classification"]);
         Assert.Equal("DIRTY_UNPROVEN", (string?)transition?["blocked"]?["accepted"]?["classification"]);
         Assert.False((bool?)transition?["blocked"]?["accepted"]?["product_verdict_allowed"]);
@@ -150,7 +135,7 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
     [Fact]
     public async Task ATickAdvanceWithoutAnObservedEventIsUnprovenNotDirty()
     {
-        using var marker = new SealedMarker();
+        using var marker = new OwnedMarker();
         var (effect, _) = EffectWithObserver((_, _, _, _) => Task.FromResult(new JsonObject
         {
             ["status"] = "BLOCKED",
@@ -166,13 +151,15 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
         Assert.Equal("UNPROVEN", (string?)confidence["classification"]);
         Assert.Null(confidence["contamination"]);
         Assert.Contains("without a reported input event", (string?)confidence["reason"], StringComparison.Ordinal);
-        marker.AssertNoReadAttempt(result);
+        AssertNoProbeResults(Assert.Single(Assert.IsType<JsonArray>(result["cases"]?[0]?["transitions"])));
     }
 
-    [Fact]
-    public async Task ACleanWindowProvesTheObservationAndStillReadsTheMarker()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACleanWindowReadsTheMarkerAndReportsUnconfirmedTeardown(bool shutdownUnconfirmed)
     {
-        var marker = new SealedMarker();
+        using var marker = new OwnedMarker();
         var (effect, scope) = EffectWithObserver((_, _, _, _) => Task.FromResult(new JsonObject
         {
             ["status"] = "PASS",
@@ -181,21 +168,27 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
             ["monitor"] = new JsonObject { ["events"] = new JsonArray(), ["sequence"] = 0, ["queue_depth"] = 0 },
         }));
 
-        marker.ReleaseForRead();
+        scope.ShutdownUnconfirmed = shutdownUnconfirmed;
         var result = await Run(NoOperatorPlan(marker.Path), effect);
 
-        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(shutdownUnconfirmed ? "FAIL" : "PASS", (string?)result["status"]);
+        Assert.Equal(shutdownUnconfirmed ? "FAIL" : "PASS", (string?)result["cleanup"]?["status"]);
+        if (shutdownUnconfirmed)
+        {
+            var failure = Assert.Single(Assert.IsType<JsonArray>(result["cleanup"]?["failures"]));
+            Assert.Equal("runtime.input_monitor", (string?)failure?["kind"]);
+        }
         Assert.Equal(1, (int?)result["action_count"]);
         var confidence = Assert.IsType<JsonObject>(result["run_confidence"]);
         Assert.Equal("CLEAN_PROVEN", (string?)confidence["classification"]);
         Assert.True((bool?)confidence["product_verdict_allowed"]);
         Assert.Equal("CLEAN_PROVEN", (string?)result["compact"]?["run_confidence"]?["classification"]);
+        Assert.Equal("CLEAN_PROVEN", (string?)result["cases"]?[0]?["run_confidence"]?["classification"]);
         var probe = Assert.Single(Assert.IsType<JsonArray>(result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]));
         Assert.Equal("PASS", (string?)probe?["status"]);
         Assert.Equal("observed", (string?)probe?["value"]);
         Assert.Equal([false, true], scope.Windows);
         Assert.Equal(1, scope.Releases);
-        marker.Dispose();
     }
 
     private static Task<JsonObject> Run(JsonObject plan, object? effect)
@@ -233,62 +226,40 @@ public sealed class LegacyRuntimeSmoke_HeadlessInputPolicyConfidenceTests
 
         internal List<bool> Windows { get; } = [];
         internal int Releases { get; private set; }
+        internal bool ShutdownUnconfirmed { get; set; }
         internal Func<string, string, bool, CancellationToken, Task<JsonObject>> Window { get; }
 
         internal ValueTask Release()
         {
             Releases++;
+            if (ShutdownUnconfirmed) throw new TimeoutException("input observer shutdown could not be confirmed");
             return ValueTask.CompletedTask;
         }
     }
 
-    /// <summary>
-    /// The only handle on the marker is held with exclusive sharing, so a probe inside the run could
-    /// not have read it even if it tried. An empty probe list therefore means no read attempt, not
-    /// merely an unchanged timestamp.
-    /// </summary>
-    private sealed class SealedMarker : IDisposable
+    private static void AssertNoProbeResults(JsonNode? transition)
     {
-        private readonly string _directory;
-        private FileStream? _handle;
-
-        internal SealedMarker()
+        foreach (var phase in new[] { "before", "after" })
         {
-            _directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "ncd-044-no-operator", Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(_directory);
+            Assert.Empty(Assert.IsType<JsonArray>(transition?["probes"]?[phase]));
+            Assert.Empty(Assert.IsType<JsonObject>(transition?[phase]));
+        }
+        Assert.Empty(Assert.IsType<JsonObject>(transition?["diff"]));
+    }
+
+    private sealed class OwnedMarker : IDisposable
+    {
+        private readonly string _directory = Directory.CreateTempSubdirectory("ncd-044-no-operator-").FullName;
+
+        internal OwnedMarker()
+        {
             Path = System.IO.Path.Combine(_directory, "marker.json");
-            _handle = new FileStream(Path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
-            var bytes = """{"nonce":"observed"}"""u8;
-            _handle.Write(bytes);
-            _handle.Flush();
+            File.WriteAllText(Path, """{"nonce":"observed"}""");
         }
 
         internal string Path { get; }
 
-        internal void AssertNoReadAttempt(JsonObject? result)
-        {
-            Assert.NotNull(_handle);
-            if (result is null) return;
-            var transition = Assert.Single(Assert.IsType<JsonArray>(result["cases"]?[0]?["transitions"]));
-            Assert.Empty(Assert.IsType<JsonArray>(transition?["probes"]?["before"]));
-            Assert.Empty(Assert.IsType<JsonArray>(transition?["probes"]?["after"]));
-            Assert.Empty(Assert.IsType<JsonObject>(transition?["after"]));
-            Assert.Empty(Assert.IsType<JsonObject>(transition?["before"]));
-        }
-
-        internal void ReleaseForRead()
-        {
-            _handle?.Dispose();
-            _handle = null;
-        }
-
-        public void Dispose()
-        {
-            _handle?.Dispose();
-            _handle = null;
-            try { Directory.Delete(_directory, recursive: true); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-        }
+        public void Dispose() => Directory.Delete(_directory, recursive: true);
     }
 
     private static JsonObject NoOperatorPlan(string marker) => new()

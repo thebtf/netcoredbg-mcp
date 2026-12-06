@@ -636,9 +636,108 @@ def test_file_oracle_witness_requires_typed_sources_and_classification(mutation,
     assert any(diagnostic in error for error in errors) if diagnostic else errors == []
 
 
+def no_operator_confidence_result(*, windows):
+    confidence = {"classification": "CLEAN_PROVEN" if windows else "UNPROVEN",
+                  "product_verdict_allowed": windows}
+    if not windows:
+        confidence["reason"] = "win32.raw_input requires a Windows desktop session"
+    terminal = {"status": "PASS" if windows else "BLOCKED", "action_count": 1 if windows else 0,
+                "cleanup": {"status": "PASS"}, "run_confidence": confidence}
+    return {**terminal, "run_id": "admitted", "final": True, "cases": [], "compact": deepcopy(terminal)}
+
+
+@pytest.mark.parametrize("change,diagnostic", [
+    (None, None), ("refused", "expected CLEAN_PROVEN/PASS"), ("missing-marker", "one after marker"),
+    ("wrong-nonce", "published nonce"), ("extra-wait", "wrong number of actions"),
+    ("wrong-run", "admitted terminal run"), ("missing-compact", "compact"), ("cleanup", "did not clean up"),
+])
+def test_no_operator_confidence_requires_windows_wait_and_marker(tmp_path, change, diagnostic):
+    marker = tmp_path / "marker.json"
+    result = no_operator_confidence_result(windows=True)
+    wait = {"route": "wait", "status": "PASS", "idle_ms": 1}
+    probe = {"name": "marker", "kind": "file.json", "status": "PASS", "jsonpath": "$.nonce",
+             "value": "published", "resolved_path": str(marker)}
+    transition = {"id": "window", "status": "PASS", "actions": [wait],
+                  "probes": {"before": [], "after": [probe]}}
+    result["cases"] = [{"id": "confidence", "status": "PASS", "actions": [wait], "transitions": [transition]}]
+    if change == "refused":
+        result = no_operator_confidence_result(windows=False)
+    elif change == "missing-marker":
+        transition["probes"]["after"].clear()
+    elif change == "wrong-nonce":
+        probe["value"] = "other-run"
+    elif change == "extra-wait":
+        result["action_count"] = 2
+    elif change == "wrong-run":
+        result["run_id"] = "foreign"
+    elif change == "missing-compact":
+        result.pop("compact")
+    elif change == "cleanup":
+        result["cleanup"]["status"] = "FAIL"
+
+    row = {"errors": matrix.no_operator_confidence_errors(result, "admitted", marker, "published", {}, windows=True)}
+    if diagnostic:
+        assert any(diagnostic in error for error in row["errors"])
+        assert matrix.grade(row, {"errors": []}) == "NATIVE_UNPROVEN"
+    else:
+        assert row["errors"] == []
+
+
+@pytest.mark.parametrize("change,diagnostic", [
+    (None, None), ("native-reason", None), ("allowed-verdict", "expected UNPROVEN/BLOCKED"),
+    ("wrong-reason", "unsupported input monitor"), ("action", "wrong number of actions"),
+    ("compact-mismatch", "compact confidence evidence"), ("no-watch", "independent file receiver"),
+    ("hidden-read", "independent file receiver"),
+])
+def test_no_operator_confidence_requires_linux_refusal_and_no_read(tmp_path, change, diagnostic):
+    result = no_operator_confidence_result(windows=False)
+    reads = {"validate": [], "result": []}
+    if change in {"native-reason", "wrong-reason"}:
+        reason = "runtime input monitor requires a Windows desktop session" if change == "native-reason" else "unknown"
+        result["run_confidence"]["reason"] = result["compact"]["run_confidence"]["reason"] = reason
+    elif change == "allowed-verdict":
+        result["run_confidence"]["product_verdict_allowed"] = True
+    elif change == "action":
+        result["action_count"] = 1
+    elif change == "compact-mismatch":
+        result["compact"]["run_confidence"]["classification"] = "CLEAN_PROVEN"
+    elif change == "no-watch":
+        reads.clear()
+    elif change == "hidden-read":
+        reads["result"] = ["marker"]
+
+    errors = matrix.no_operator_confidence_errors(result, "admitted", tmp_path / "marker.json", "published", reads,
+                                                  windows=False)
+    assert any(diagnostic in error for error in errors) if diagnostic else errors == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux file receiver")
+@pytest.mark.parametrize("touch_marker", [False, True])
+def test_no_operator_confidence_detects_an_unreported_linux_read(tmp_path, monkeypatch, touch_marker):
+    marker = tmp_path / "no-operator-marker.json"
+
+    async def call(_peer, tool, arguments):
+        if tool == matrix.smoke.VALIDATE:
+            return 1, {"can_run": True}, {}
+        if tool == matrix.smoke.RUN:
+            return 2, {"run_id": "admitted"}, {}
+        assert tool == matrix.smoke.RESULT and arguments == {"run_id": "admitted"}
+        if touch_marker:
+            marker.read_bytes()
+        return 3, no_operator_confidence_result(windows=False), {}
+
+    monkeypatch.setattr(matrix.smoke, "call", call)
+    row = {}
+    asyncio.run(matrix.exercise_no_operator_confidence(cast(matrix.smoke.Peer, None), tmp_path,
+                                                        tmp_path / "evidence", row))
+    assert row["readsByStage"] == {"validate": [], "result": ["marker"] if touch_marker else []}
+    assert bool(row["errors"]) is touch_marker
+
+
 @pytest.mark.parametrize("platform, journey", [
     ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"),
     ("linux-x64", "transitions"), ("windows-x64", "file-oracle"), ("windows-x64", None),
+    ("windows-x64", "no-operator-confidence"),
 ])
 def test_smoke_journey_accepts_either_host_without_changing_default(monkeypatch, platform, journey):
     argv = ["state-matrix", "--platform", platform, "--source-sha", "exact-source", "--run-id", "12", "--attempt", "1"]

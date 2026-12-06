@@ -1044,6 +1044,99 @@ async def exercise_headless_input_policy(peer: smoke.Peer, project: Path, eviden
             row["errors"].append(f"{name}: {exc}")
 
 
+CONFIDENCE_WAIT_MS = 1
+
+
+def no_operator_confidence_errors(result: dict, run_id: str, marker: Path, nonce: str,
+                                  reads: dict, *, windows: bool) -> list[str]:
+    try:
+        classification, status, count = ("CLEAN_PROVEN", "PASS", 1) if windows else ("UNPROVEN", "BLOCKED", 0)
+        smoke.require(result["run_id"] == run_id and result["final"] is True and result.get("stopped") is not True,
+                      "confidence evidence was not from the admitted terminal run")
+        confidence = result["run_confidence"]
+        smoke.require(result["status"] == status and confidence["classification"] == classification
+                      and confidence["product_verdict_allowed"] is windows,
+                      f"expected {classification}/{status}, got {confidence!r}/{result['status']}")
+        smoke.require(type(result["action_count"]) is int and result["action_count"] == count,
+                      "wrong number of actions in the confidence run")
+        compact = result["compact"]
+        smoke.require(compact["run_confidence"] == confidence and compact["status"] == status
+                      and compact["action_count"] == count, "compact confidence evidence disagrees with the detailed result")
+        cleanup = result["cleanup"]
+        smoke.require(cleanup["status"] == compact["cleanup"]["status"] == "PASS"
+                      and not any(cleanup.get(key) for key in ("failures", "failed_case_cleanups", "pending_file_worker")),
+                      "confidence run did not clean up")
+        if windows:
+            case, = result["cases"]
+            transition, = case["transitions"]
+            wait, = transition["actions"]
+            smoke.require(case["id"] == "confidence" and transition["id"] == "window"
+                          and case["status"] == transition["status"] == "PASS" and case["actions"] == [wait]
+                          and wait["route"] == "wait" and wait["status"] == "PASS"
+                          and type(wait["idle_ms"]) is int and wait["idle_ms"] == CONFIDENCE_WAIT_MS,
+                          "confidence run did not complete exactly the declared wait")
+            probes = transition["probes"]
+            smoke.require(probes["before"] == [] and len(probes["after"]) == 1,
+                          "confidence run did not observe exactly one after marker")
+            probe, = probes["after"]
+            smoke.require(probe["kind"] == "file.json" and probe["name"] == "marker" and probe["status"] == "PASS"
+                          and probe["jsonpath"] == "$.nonce" and probe["value"] == nonce
+                          and smoke.same_path(probe["resolved_path"], marker),
+                          "after marker did not contain the independently published nonce")
+        else:
+            smoke.require(confidence["reason"] in {"win32.raw_input requires a Windows desktop session",
+                                                   "runtime input monitor requires a Windows desktop session"},
+                          "Linux refusal did not identify the unsupported input monitor")
+            smoke.require(reads == {"validate": [], "result": []},
+                          "independent file receiver did not prove no Linux marker read")
+            for case in result["cases"]:
+                smoke.require(case["actions"] == [] and all(
+                    transition["actions"] == [] and transition["probes"] == {"before": [], "after": []}
+                    for transition in case["transitions"]), "Linux refusal reported action or probe execution")
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        return [f"no-operator confidence: {error}"]
+    return []
+
+
+async def exercise_no_operator_confidence(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
+    evidence.mkdir()
+    marker = project / "no-operator-marker.json"
+    nonce = uuid.uuid4().hex
+    plan = {
+        "schema": "netcoredbg.runtime_smoke.v2", "run_confidence": {"no_operator": True},
+        "cases": [{"id": "confidence", "transitions": [{"id": "window", "settle": {"idle_ms": 0},
+            "action": {"kind": "wait", "idle_ms": CONFIDENCE_WAIT_MS},
+            "probes": [{"kind": "file.json", "phase": "after", "name": "marker",
+                        "path": str(marker), "jsonpath": "$.nonce"}],
+        }]}],
+    }
+    pair.save(evidence / "no-operator-plan.json", plan)
+    pair.save(evidence / marker.name, {"nonce": nonce})
+    shutil.copyfile(evidence / marker.name, marker)
+    windows = os.name == "nt"
+    reads = row["readsByStage"] = {}
+    observations = row["fileObservations"] = {}
+    args = {"plan": plan}
+    with ExitStack() as stack:
+        poll = None if windows else stack.enter_context(watch_relative_payloads({"marker": marker}, observations))
+        row["validationRequestId"], validation, _ = await smoke.call(peer, smoke.VALIDATE, args)
+        if poll is not None:
+            reads["validate"] = poll()
+        if validation.get("can_run") is not True or not no_run(validation):
+            row["errors"] = ["confidence validation refused the plan or created a run"]
+            return
+        row["runRequestId"], admitted, _ = await smoke.call(peer, smoke.RUN, args)
+        run_id = smoke.run_id_of(admitted)
+        if run_id is None:
+            row["errors"] = ["no durable confidence run was admitted"]
+            return
+        row["runId"] = run_id
+        result = await smoke.durable(peer, run_id, row)
+        if poll is not None:
+            reads["result"] = poll()
+    row["errors"] = no_operator_confidence_errors(result, run_id, marker, nonce, reads, windows=windows)
+
+
 async def exercise_action_threshold(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
     evidence.mkdir()
     paths, witnesses = {}, {}
@@ -1419,9 +1512,12 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                         for mode in ORDERED_SCENARIOS:
                             row = record["rows"][mode] = {}
                             await exercise_ordered(peer, project, evidence / mode, row, mode)
-                    elif journey == "headless-input-policy":
+                    elif journey in ("headless-input-policy", "no-operator-confidence"):
                         row = record["rows"][journey] = {}
-                        await exercise_headless_input_policy(peer, project, evidence / journey, row)
+                        if journey == "headless-input-policy":
+                            await exercise_headless_input_policy(peer, project, evidence / journey, row)
+                        else:
+                            await exercise_no_operator_confidence(peer, project, evidence / journey, row)
                     elif journey == "action-threshold":
                         row = record["rows"][journey] = {}
                         await exercise_action_threshold(peer, project, evidence / journey, row)
@@ -1515,13 +1611,17 @@ def run(args: argparse.Namespace) -> int:
             if args.journey == "relative-probe":
                 summary["relativeProbeErrors"] = {side: record["rows"].get(args.journey, {}).get("errors")
                                                   for side, record in observed.items()}
+            if args.journey == "no-operator-confidence":
+                summary["confidenceErrors"] = {side: record["rows"].get(args.journey, {}).get("errors")
+                                               for side, record in observed.items()}
             summary["rows"] = {
                 name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))
                 for name in rows
             }
-            summary["passed"] = (all(status == "MATCH" for status in summary["rows"].values())
-                                 and not any(summary["issues"].values())
-                                 and smoke.family_empty(args.platform, summary["processFamily"]))
+            summary["passed"] = (
+                all(status == "MATCH" for status in summary["rows"].values())
+                and not any(summary["issues"].values())
+                and smoke.family_empty(args.platform, summary["processFamily"]))
         finally:
             shutil.rmtree(scratch)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -1538,7 +1638,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy"),
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy", "no-operator-confidence"),
                         default="matrix")
     args = parser.parse_args()
     return run(args)
