@@ -12,7 +12,7 @@ from . import native_lifecycle_startup_failure as startup
 from .native_lifecycle_driver import clean_eof, validate_mux_archive
 from .native_lifecycle_launch import (
     BIRTH_TOLERANCE_MS, FACTS_PREFIX, adapter_transcript, cleanup_process_scope, data_of,
-    managed_attachment_transition, only_entry, owner_termination_kind, payload, refusal_of,
+    managed_attachment_transition, only_entry, owner_termination_kind, tool_payload, refusal_of,
     require, require_installed_passive_stop, require_owned_cleanup, sha256, state_event,
     stop_overlap_reply,
 )
@@ -68,6 +68,7 @@ class _Capture:
         self.scope = scope
         self.side = side
         self.native = side == "candidate"
+        self.platform = identity["platform"]
         self.controlled_image = identity.get("controlledAdapter")
         self.path_type = PureWindowsPath if identity["platform"] == "windows-x64" else PurePosixPath
         scope_path = output / "scopes" / scope
@@ -81,11 +82,7 @@ class _Capture:
         self.cleanup = cleanup
         self.peer = cleanup["peerIdentity"]
         self.processes = cleanup["observedProcesses"]
-        self.by_pid = {row["pid"]: row for row in self.processes}
-        require(len(self.by_pid) == len(self.processes), "reused OS PID in observed process inventory")
-        for row in self.processes:
-            _lifetime(row)
-            _lifetime(row["parent"])
+        self.index_processes()
         self.anchor = _lifetime(self.peer)
         self.eof = cleanup["eof"]
         self.old_abort = (scope == "owner-tools" and not self.native and
@@ -178,7 +175,7 @@ class _Capture:
         if arguments is not None:
             require(json.dumps(frame["params"]["arguments"], sort_keys=True) == json.dumps(arguments, sort_keys=True),
                     f"wrong MCP operands for {tool}")
-        result = payload(reply["result"])
+        result = tool_payload(tool, reply["result"])
         if body is not None:
             require(result[1] == body, f"{tool} reply differs from the raw observation")
         return result
@@ -188,20 +185,44 @@ class _Capture:
         require(refusal_of(*result) is None, f"{call[1]['params']['name']} refused the operation")
         return result[1]
 
+    def index_processes(self):
+        self.by_identity = {_lifetime(row): row for row in self.processes}
+        require(len(self.by_identity) == len(self.processes), "duplicate lifetime in observed process inventory")
+        for row in self.processes:
+            _lifetime(row["parent"])
+
+    def process(self, sample):
+        identity = _lifetime(sample)
+        require(identity in self.by_identity, "OS process lifetime missing from retained inventory")
+        return self.by_identity[identity]
+
+    def remaining_identities(self, samples):
+        identities = set()
+        for item in samples:
+            if type(item) is int:
+                # Historical stop archives record only a PID. Reject ambiguity on reuse.
+                matches = [key for key in self.by_identity if key[0] == item]
+                require(len(matches) == 1, "historical stop inventory has ambiguous PID")
+                identity, = matches
+            else:
+                identity = _lifetime(item)
+                require(item["role"] == self.process(item)["role"], "wrong role in remaining owned inventory")
+            require(identity not in identities, "duplicate remaining owned lifetime")
+            identities.add(identity)
+        return identities
+
     def ancestry(self, sample):
-        # Linux psutil samples boot time afresh. At an independent sample boundary
-        # use the fixture's existing clock tolerance, never for repeated retained identities.
-        exact = _lifetime(sample)
-        row = self.by_pid[exact[0]]
-        require(_near_birth(exact, _lifetime(row)) and row["parent"][0] == sample["parent"][0],
+        current = _lifetime(sample)
+        row = self.process(current)
+        require(_lifetime(row["parent"]) == _lifetime(sample["parent"]),
                 "OS sample does not bind the retained process birth and parent")
         visited = set()
-        while row["pid"] != self.anchor[0]:
-            require(row["pid"] not in visited, "cycle in OS process ancestry")
-            visited.add(row["pid"])
+        while current != self.anchor:
+            require(current not in visited, "cycle in OS process ancestry")
+            visited.add(current)
             parent = _lifetime(row["parent"])
-            row = self.by_pid[parent[0]]
-            require(_near_birth(parent, _lifetime(row)), "OS parent lifetime changed")
+            require(parent in self.by_identity, "OS parent lifetime changed")
+            current, row = parent, self.by_identity[parent]
 
     def launched(self, start, running):
         launch, = self.stages["launches"]
@@ -270,13 +291,13 @@ def _attach(c):
         names.append("terminate_debug")
     calls = c.sequence(names + ["stop_debug", "get_debug_state"])
     target = _lifetime(stage["target"])
-    require(stage["route"] == "attached" and target[0] not in c.by_pid and
+    require(stage["route"] == "attached" and target not in c.by_identity and
             stage["target"]["parent"] == c.peer["parent"][0], "attested attach target is not a separate sibling")
     c.ancestry(stage["adapter"])
     adapter = c.path_type(stage["adapter"]["image"])
     require(adapter.name.casefold() in {"netcoredbg", "netcoredbg.exe"} and
-            (adapter.parent.name.startswith(".native-passive-stage-") if c.native else
-             c.path_type(c.by_pid[stage["adapter"]["pid"]]["image"]) == adapter) and
+            c.path_type(c.process(stage["adapter"])["image"]) == adapter and
+            (not c.native or adapter.parent.name.startswith(".native-passive-stage-")) and
             stage["stageVerified"] is c.native, "attach adapter is not the observed stock or staged stock image")
     if names[0] == "get_debug_state":
         startup.require_no_session(c.success(calls[0], {}, stage["stateBefore"]), cold=True)
@@ -340,7 +361,7 @@ _HYGIENE_GAP = "historical owner-tools capture omitted live hygieneExplicit evid
 
 def _explicit_hygiene(c, calls, source_file, launch, environment):
     from .native_lifecycle_hygiene import _heartbeat, _line
-    from .native_lifecycle_observations import HEARTBEAT_PREFIX, stopped_state
+    from .native_lifecycle_observations import HEARTBEAT_PREFIX, require_heartbeat, stopped_state
 
     source = c.path_type(source_file)
     stage = c.stage["hygieneExplicit"]
@@ -470,7 +491,8 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
     breakpoints("beforeBreakpoints", {barrier_line} if c.native else {barrier_line, trace_line})
     logged = iterations(agrees("beforeTraceLog", read("beforeTrace", "get_trace_log", {})))
     require(logged[:len(waited[-1])] == waited[-1], "live hygiene did not retain the real seeded trace before clearing")
-    before_heartbeat = _heartbeat(read("beforeOutput", "get_output", {}))
+    before_output = read("beforeOutput", "get_output", {})
+    before_heartbeat = _heartbeat(before_output)
 
     clear = agrees("clearReply", read("clearExplicit", "debug_hygiene_preflight", {
         **source_arg, "clear_breakpoints": True, "clear_trace_log": True, "clear_exception_filters": True,
@@ -490,7 +512,9 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
     agrees("resumeAfterClear", read("resumeAfterClear", "continue_execution", {}))
     agrees("finalState", state(read("finalState", "get_debug_state", {}), "running"))
     second = completion(2, "secondCompletion")
-    after_heartbeat = _heartbeat(read("afterOutput", "get_output", {}))
+    after_output = read_group("afterOutput", "get_output", {}, repeated=True)[-1]
+    require_heartbeat(before_output["output"], after_output["output"])
+    after_heartbeat = _heartbeat(after_output)
     agrees("heartbeat", {"before": before_heartbeat, "after": after_heartbeat})
     require(after_heartbeat > max(before_heartbeat, *logged), "live hygiene did not resume past the original trace site")
     require(not iterations(agrees("finalTraceLog", read("finalTrace", "get_trace_log", {}))),
@@ -541,7 +565,7 @@ def _owner_tools(c):
             scoped["cleared"]["breakpoints"] == 1, "hygiene disabled/scoped/reset outcomes disagree")
     target, facts_request = c.launched(calls[start_index], calls[running_index])
     launch, = c.stages["launches"]
-    adapter = c.by_pid[launch["osProcess"]["parent"][0]]
+    adapter = c.process(launch["osProcess"]["parent"])
     adapter_image = c.path_type(adapter["image"])
     argv = c.record["command"]
     require(argv.count("--debugger") == 1 and adapter["role"] == "adapter" and
@@ -592,14 +616,22 @@ def _startup_failure(c):
     rows = c.transcript(startup.TRANSCRIPT)
     gate = only_entry(rows, "configuration-refusal-held")
     held = rows[:rows.index(gate) + 1]
-    seq = startup.require_refused_wire(held, rows, Path(args["program"]), Path(args["cwd"]), marker)
+    release_code = stage.get("releaseCode")
+    identity = c.record["identity"]
+    historical = (identity["runId"], identity["attempt"], identity["sourceSha"]) in {
+        (47572948015, 1, "b3655eda9f22388ef65b4eca55e91fc92137c622"),
+        (47584377323, 1, "45fd0ce27fe8eca71b1ea6cc35a1caf9f5c9ba66"),
+    }
+    require(release_code is not None or historical, "missing post-admission startup refusal evidence")
+    seq = startup.require_refused_wire(held, rows, args["program"], args["cwd"], marker,
+                                       platform=c.platform, release_code=release_code)
     request_id = start[1]["id"]
     c.exchange(start)
     reply = c.replies[request_id][1]
     require(seq == stage["dapRefusalSequence"] and stage["heldRequest"] == gate and
             stage["startRequestId"] == request_id and
             stage["startReply"] == {key: value for key, value in reply.items() if key != "direction"} and
-            startup.require_mcp_refusal(reply, request_id) == stage["startupError"],
+            startup.require_mcp_refusal(reply, request_id, release_code=release_code) == stage["startupError"],
             "post-adapter refusal does not match the original MCP and DAP requests")
     state = startup.require_no_session(c.success(after, {}, stage["stateAfter"]))
     require(state == stage["publicStateAfter"] and stage["peer"] == c.peer and
@@ -613,13 +645,13 @@ def _startup_failure(c):
     require(all(_lifetime(row) in {_lifetime(sample) for sample in stage["newLifetimes"]}
                 for row in stage["remainingBeforeEof"]), "unaccounted lifetime after startup refusal")
     _controlled(c, only_entry(rows, "startup"), _lifetime(stage["adapter"]))
-    return c.trace(calls, dapSequence=seq, held=gate, ownerChain=chain,
+    return c.trace(calls, dapSequence=seq, held=gate, ownerChain=chain, releaseCode=release_code,
                    remainingBeforeEof=stage["remainingBeforeEof"], startupError=stage["startupError"])
 
 
 def _controlled(c, transcript_row, identity):
     pid, ticks = transcript_row["processId"], transcript_row["processStartTimeUtcTicks"]
-    row = c.by_pid[identity[0]]
+    row = c.process(identity)
     require(type(pid) is int and type(ticks) is int and pid == identity[0] and row["role"] == "adapter" and
             c.path_type(row["image"]).name == c.controlled_image and
             abs((ticks - 621355968000000000) / 10000 - identity[1] * 1000) <= BIRTH_TOLERANCE_MS and
@@ -680,8 +712,12 @@ def _overlap(c):
     samples = [stage["decoyBefore"], stage["decoyAfter"]]
     c.witness("overlap-decoy", samples)
     before, after = samples
+    decoy = stage.get("decoyIdentity")
+    external = (_lifetime(decoy) not in c.by_identity and decoy["pid"] == before["pid"] and
+                abs(decoy["birth"] * 1000 - before["startedUnixMs"]) <= BIRTH_TOLERANCE_MS
+                if decoy is not None else not any(key[0] == before["pid"] for key in c.by_identity))
     require(type(before["pid"]) is int and before["pid"] > 0 and before["pid"] == after["pid"] and
-            before["pid"] not in c.by_pid and type(before["startedUnixMs"]) is int and
+            external and type(before["startedUnixMs"]) is int and
             before["startedUnixMs"] > 0 and before["startedUnixMs"] == after["startedUnixMs"] and
             type(before["sequence"]) is type(after["sequence"]) is int and
             [before["sequence"], after["sequence"]] == [1, 2] and
@@ -741,6 +777,9 @@ def prove_ownership(output: Path, identity: dict) -> dict:
                 if scope == "owner-tools" and trace[scope]["hygieneExplicit"] is None:
                     gaps.append({"path": (capture.raw / _HYGIENE_ORACLE).relative_to(output).as_posix(),
                                  "error": _HYGIENE_GAP})
+                if scope == "startup-failure" and trace[scope]["releaseCode"] is None:
+                    gaps.append({"path": capture.files[startup.TRANSCRIPT],
+                                 "error": "historical startup capture has no post-admission refusal code"})
                 if capture.old_abort:
                     gaps.append({"path": capture.files["observation.json"], "error": OLD_ABORT})
             except (OSError, KeyError, TypeError, AttributeError, ValueError, IndexError) as error:

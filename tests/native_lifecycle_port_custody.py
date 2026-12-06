@@ -157,10 +157,14 @@ def _authorities(scope, stages, anchor, processes, at_shutdown):
                      "a stopped fixture or adapter remained live")
         else:
             _require(stage["attempts"][0]["remainingCleanupScope"] == [], "the cleanup scope remained live")
-    known = {_ident(row)[0]: row for row in processes}
+    known = {}
+    for row in processes:
+        ident = _ident(row)
+        _require(ident not in known, "duplicate owned process identity")
+        known[ident] = row
     attached = set().union(*expected.values())
     ready = {_ident(row) for row in at_shutdown}
-    _require(anchor["role"] == "peer" and known.get(anchor["pid"]) == anchor and expected["adapter"] and
+    _require(anchor["role"] == "peer" and known.get(_ident(anchor)) == anchor and expected["adapter"] and
              len(attached) == sum(map(len, expected.values())) and len(ready) == len(at_shutdown) and
              attached <= ready, "missing or overlapping owned lifetimes")
     root = _ident(anchor)
@@ -170,13 +174,13 @@ def _authorities(scope, stages, anchor, processes, at_shutdown):
         while current != root:
             _require(current not in visited, "cyclic owned process ancestry")
             visited.add(current)
-            row = known.get(current[0])
-            _require(row is not None and _ident(row) == current, "unobserved owned process identity")
+            row = known.get(current)
+            _require(row is not None, "unobserved owned process identity")
             current = _ident(row["parent"])
             _require(current in ready, "missing an admitted parent in the pre-stop socket census")
     expected["helper"] = ready - attached
     if external is not None:
-        _require(external["parent"] == _ident(anchor["parent"])[0] and _ident(external)[0] not in known,
+        _require(external["parent"] == _ident(anchor["parent"])[0] and _ident(external) not in known,
                  "the external fixture was not independent")
         expected["external"] = {_ident(external)}
     return {(role, ident) for role, identities in expected.items() for ident in identities}
@@ -227,8 +231,10 @@ def verify_record(record, scope, stages, anchor, processes, eof, remaining, fram
              shutdown["params"]["arguments"] == ({"force": True} if scope == "cleanup" else {}),
              "pre-stop census does not name the owner shutdown request")
     if scope != "stop-overlap":
-        _require(any(frame.get("direction") == "received" and frame.get("id") == stop_id and "result" in frame
-                     for frame in frames), "missing owner shutdown reply")
+        replies = [frame for frame in frames[frames.index(shutdown) + 1:]
+                   if frame.get("direction") == "received" and type(frame.get("id")) is int and
+                   frame["id"] == stop_id and "method" not in frame and "result" in frame and "error" not in frame]
+        _require(len(replies) == 1, "missing ordered owner shutdown reply")
     expected = _authorities(scope, stages, anchor, processes, record["ownedAtShutdown"])
     for phase in ("beforeStop", "afterStop", "afterEof"):
         _validate_phase(record[phase], phase, scope, expected)

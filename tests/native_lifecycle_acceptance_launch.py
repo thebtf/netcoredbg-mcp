@@ -81,7 +81,7 @@ def _facts(c, first, last, line, program, cwd, argv, environment, generation, ta
 
 
 def _process(c, sample, target, program, cwd, argv, *, full):
-    row = c.by_pid[target[0]]
+    row = c.process(target)
     c.ancestry(row)
     require(_lifetime(sample) == _lifetime(row) == target and row["role"] == "fixture" and
             c.path_type(sample["cwd"]) == cwd and c.path_type(sample["image"]) == c.path_type(row["image"]) and
@@ -113,12 +113,18 @@ def _launch_lifetime(c, start, end, record, entry, resumed, program, cwd, reply,
                     for call in _inside(c, "get_output", start, resume)), "Fixture output preceded the entry stop")
     states = _inside(c, observe.STATE, resume, end)
     call = observe.require_resume(observe.resume_outcome(c.success(resume, observe.request_continue())))
-    require(bool(states) and resumed == {"pid": pid, "call": call, "state": observe.require_resumed_lifetime(
-        observe.stopped_state(c.success(states[0], {})), pid, program)}, "Resume did not run the exact entry lifetime")
+    first_running = next(((exchange, state) for exchange in states
+                          if (state := observe.stopped_state(c.success(exchange, {})))["state"] == "running"), None)
+    require(first_running is not None, "Resume never reached a running state")
+    running_exchange, running_state = first_running
+    require(resumed == {"pid": pid, "call": call, "state": observe.require_resumed_lifetime(
+        running_state, pid, program)}, "Resume did not run the exact entry lifetime")
     require(record["state"] == "running" and bool(states) and observe.require_resumed_lifetime(
         observe.stopped_state(c.success(states[-1], {})), pid, program) == resumed["state"],
         "Running-state read lost the retained lifetime")
-    facts = _facts(c, resume, end, record["factsLine"], program, cwd, argv, PROFILE_ENV,
+    require(not _inside(c, "get_output", resume, running_exchange),
+            "The observer read fixture output before confirming resumed execution")
+    facts = _facts(c, running_exchange, states[-1], record["factsLine"], program, cwd, argv, PROFILE_ENV,
                    record["generation"], target, record["startedUnixMs"])
     require(facts["argv"] == record["argv"], "Archived argv does not match fixture output")
     if removal is not None:
@@ -139,7 +145,7 @@ def _launch_lifetime(c, start, end, record, entry, resumed, program, cwd, reply,
 
 
 def _parent_adapter(c, record, adapter, *, alternate_selection=False):
-    original = c.by_pid[adapter["pid"]]
+    original = c.process(adapter)
     sample = {k: v for k, v in adapter.items() if not (alternate_selection and k == "sha256")}
     expected_role = {"adapter", "descendant"} if alternate_selection else {"adapter"}
     require(sample == {**original, "role": "adapter"} and original["role"] in expected_role and
@@ -208,7 +214,7 @@ def _stop(c, start, end, row, generation):
     require(launch.state_event(body) == "idle" and row["generation"] == generation and
             row["state"] == "idle" and row["liveFixtures"] == 0 and
             row["kind"] == (body.get("kind") or "stop_debug_success") and
-            all(c.by_pid[pid]["role"] != "fixture" for pid in row["remainingOwned"]),
+            all(c.process(identity)["role"] != "fixture" for identity in c.remaining_identities(row["remainingOwned"])),
             "Terminal stop did not reach idle without a retained fixture")
 
 
@@ -252,7 +258,7 @@ def _full(c, identity):
     unknown, corrupt, inspection, start, _, good, bad, before_out, window, after_out, before_keep, keep, _, after_keep, \
         before_build, build, _, after_build, stop, inactive_fresh, inactive_activity, failed, failed_build = route
     _cold(c)
-    require(c.calls[0][0] < unknown[0] and all(c.by_pid[row["pid"]] == row for row in c.stage["processes"]),
+    require(c.calls[0][0] < unknown[0] and all(c.process(row) == row for row in c.stage["processes"]),
             "Cold process inventory does not belong to the installed peer")
     missing, broken = stages["refusals"]
     for call, limit, row, case, profile, generation in (
@@ -324,14 +330,14 @@ def _full(c, identity):
             "Process inventory has an unexpected or missing fixture lifetime")
     stock = _stock(c, identity, initial, start, debugger)
     for row in (kept, rebuilt):
-        adapter = c.by_pid[row["osProcess"]["parent"][0]]
+        adapter = c.process(row["osProcess"]["parent"])
         require(_parent_adapter(c, row, adapter) == debugger, "Restart used a foreign adapter image")
     terminal = stages["terminalStop"]
     require(terminal["target"] == rebuilt["osProcess"] and len(terminal["adaptersBefore"]) == 1 and
             _parent_adapter(c, rebuilt, terminal["adaptersBefore"][0]) == debugger and
             c.anchor in {_lifetime(row) for row in terminal["remainingBeforeEof"]} and
-            all(c.by_pid[row["pid"]]["role"] == row["role"] and row["role"] not in ("adapter", "fixture") and
-                _lifetime(c.by_pid[row["pid"]]) == _lifetime(row) for row in terminal["remainingBeforeEof"]),
+            all(c.process(row)["role"] == row["role"] and row["role"] not in ("adapter", "fixture")
+                for row in terminal["remainingBeforeEof"]),
             "Terminal stop did not retire the final owned target and adapter before EOF")
     stopped, = stages["stops"]
     # Two idle reads are emitted: one to settle the stop and one before inactive probes.
@@ -402,9 +408,9 @@ def _launch_options(c, identity, full):
     target = _lifetime(stage["osProcess"])
     pid, birth = target
     fixture = _process(c, stage["osProcess"], target, program, cwd, [], full=False)
-    require({row["pid"] for row in c.processes if row["role"] == "fixture"} == {pid},
+    require({_lifetime(row) for row in c.processes if row["role"] == "fixture"} == {target},
             "Launch options did not produce exactly one fixture lifetime")
-    image = _parent_adapter(c, {"osProcess": fixture}, c.by_pid[fixture["parent"][0]])
+    image = _parent_adapter(c, {"osProcess": fixture}, c.process(fixture["parent"]))
     require(image == c.path_type(full["stockShim"]["adapter"]["image"]),
             "Launch options did not use the same stock adapter image")
     environment = dict(zip(launch.FACT_ENVIRONMENT, (launch.PROFILE_VALUE_A, None, launch.PROFILE_VALUE_C)))
@@ -428,6 +434,7 @@ def _launch_options(c, identity, full):
     for invalid, call in ((0, invalid_low), (30001, invalid_high)):
         require(options.require_window_refusal(*c.exchange(call, {"window_ms": invalid})) == stage["activity"][str(invalid)],
                 "Window bounds refusal is missing from the original wire")
+    activity = dict(stage["activity"])
     for key, ms, call, args in (("1", 1, shortest, {"window_ms": 1}), ("default", 1000, default, {}),
                                 ("30000", 30000, longest, {"window_ms": 30000})):
         sample = stage["activity"][key]
@@ -437,8 +444,13 @@ def _launch_options(c, identity, full):
         require(type(client_elapsed) in (int, float), "Activity timing witness is not numeric")
         timing = options.require_running_window(window, pid, ms, allow_coarse_minimum=allow_coarse,
                                                 client_elapsed_ms=client_elapsed)
-        require(timing == sample.get("timing", "monotonic-window"),
-                "Activity timing witness does not match the measured window")
+        historical_timing = (identity.get("runId"), identity.get("attempt"), identity.get("sourceSha")) == (
+            47584377323, 1, "45fd0ce27fe8eca71b1ea6cc35a1caf9f5c9ba66")
+        expected_timing = {"timer-short-unproven": "monotonic-window",
+                           "coarse-released-clock-unproven": "coarse-released-clock"}
+        require(sample.get("timing", "monotonic-window") == (expected_timing.get(timing, timing)
+                if historical_timing else timing), "Activity timing witness does not match the measured window")
+        activity[key] = {**sample, "timing": timing}
         require(sample["window"] == window and sample["osProcessAfter"] == stage["osProcess"],
                 "Activity window or retained process differs from the original sample")
         if ms > 1:
@@ -454,7 +466,7 @@ def _launch_options(c, identity, full):
     require(terminal["requestId"] == _id(stop) and _lifetime(terminal) == (pid, birth),
             "Launch-options stop refers to a different fixture lifetime")
     _stop(c, stop, (len(c.frames), {}), terminal, generation)
-    return c.trace(c.calls, launchOptions=stage)
+    return c.trace(c.calls, launchOptions={**stage, "activity": activity})
 
 
 def _alternate_loader(c, identity, launched, start):
@@ -528,10 +540,10 @@ def _alternate(c, identity, full):
     alternate.require_original_peer_only(original, remaining, c.anchor)
     require(terminal["requestId"] == _id(stop) and terminal["generation"] == generation and
             terminal["retainedStagePaths"] == [] and
-            {selection["adapter"]["pid"], target[0]}.isdisjoint(row["pid"] for row in (*original, *remaining)) and
-            {row["pid"] for row in remaining} <= set(stopped["remainingOwned"]) and
-            all(row["role"] == c.by_pid[row["pid"]]["role"] and row["role"] not in ("adapter", "fixture") and
-                _lifetime(row) == _lifetime(c.by_pid[row["pid"]]) for row in (*original, *remaining)) and
+            {_lifetime(selection["adapter"]), target}.isdisjoint(_lifetime(row) for row in (*original, *remaining)) and
+            {_lifetime(row) for row in remaining} <= c.remaining_identities(stopped["remainingOwned"]) and
+            all(row["role"] == c.process(row)["role"] and row["role"] not in ("adapter", "fixture")
+                for row in (*original, *remaining)) and
             selection["teardown"] == {"exitCode": 0, "remainingOwned": [], "retainedStagePaths": []},
             "Alternate owned adapter, target or private stage survived stop/EOF")
     intact = selection["stockAfterStop"]

@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from tests.native_lifecycle_observations import HEARTBEAT_PREFIX, require, same_path, stopped_state
+from tests.native_lifecycle_observations import (
+    HEARTBEAT_PREFIX, heartbeat_iterations, require, same_path, stopped_state,
+)
 
 if TYPE_CHECKING:
     from tests.native_lifecycle_launch import Peer
@@ -84,18 +86,15 @@ def _completion(path: Path, sequence: int, generation: dict[str, Any]) -> dict[s
     return value
 
 
-def _heartbeat(output: dict[str, Any]) -> int:
+def _output_text(output: dict[str, Any]) -> str:
     text = output.get("output")
     if not isinstance(text, str):
         raise ValueError("The debugger returned no fixture output text")
-    return max(
-        (
-            int(line[len(HEARTBEAT_PREFIX) :])
-            for line in text.splitlines()
-            if line.startswith(HEARTBEAT_PREFIX)
-        ),
-        default=0,
-    )
+    return text
+
+
+def _heartbeat(output: dict[str, Any]) -> int:
+    return max(heartbeat_iterations(_output_text(output)), default=0)
 
 
 async def observe_explicit_hygiene(
@@ -285,13 +284,38 @@ async def observe_explicit_hygiene(
         running["state"] == "running",
         f"The second caught throw or a cleared breakpoint stopped the original fixture: {running}",
     )
-    report["secondCompletion"] = _completion(completions[1], 2, generation)
-    after_output = await read("afterOutput", "get_output", {})
-    report["heartbeat"] = {"before": _heartbeat(before_output), "after": _heartbeat(after_output)}
-    require(
-        report["heartbeat"]["after"] > max(report["heartbeat"]["before"], *iterations),
-        "The owned fixture did not pass a live heartbeat site after clearing its tracepoint",
-    )
+
+    async def wait_completion():
+        while not completions[1].is_file():
+            await asyncio.sleep(0.1)
+        return _completion(completions[1], 2, generation)
+
+    try:
+        report["secondCompletion"] = await asyncio.wait_for(wait_completion(), 12)
+    except asyncio.TimeoutError as error:
+        raise ValueError("The second caught throw published no fixture completion") from error
+
+    before_text = _output_text(before_output)
+    before_heartbeat = _heartbeat(before_output)
+    last_iteration = max(before_heartbeat, *iterations)
+
+    async def wait_heartbeat():
+        while True:
+            text = _output_text(await read("afterOutput", "get_output", {}))
+            require(text.startswith(before_text), "Hygiene fixture output lost the original prefix")
+            fresh = heartbeat_iterations(text, start=len(before_text))
+            require(not fresh or (fresh[0] > before_heartbeat and
+                    all(first < second for first, second in zip(fresh, fresh[1:]))),
+                    "Hygiene fixture heartbeat did not advance")
+            if fresh and fresh[-1] > last_iteration:
+                return fresh[-1]
+            await asyncio.sleep(0.15)
+
+    try:
+        after_heartbeat = await asyncio.wait_for(wait_heartbeat(), 12)
+    except asyncio.TimeoutError as error:
+        raise ValueError("The owned fixture did not pass a live heartbeat site after clearing its tracepoint") from error
+    report["heartbeat"] = {"before": before_heartbeat, "after": after_heartbeat}
     final_log = report["finalTraceLog"] = await read("finalTrace", "get_trace_log", {})
     require(
         not _trace_values(final_log, source, trace_line, trace_id),

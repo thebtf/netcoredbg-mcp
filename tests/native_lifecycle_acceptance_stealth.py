@@ -98,7 +98,8 @@ def wire_calls(path, expected):
             result = frame["result"]
             if "structuredContent" in result:
                 texts = [block for block in result.get("content", []) if block["type"] == "text"]
-                require(len(texts) == 1 and json.loads(texts[0]["text"]) == result["structuredContent"],
+                require(len(texts) == 1 and json.dumps(json.loads(texts[0]["text"]), sort_keys=True) ==
+                        json.dumps(result["structuredContent"], sort_keys=True),
                         f"Inconsistent raw {params['name']} reply encodings")
             calls.append((Call(params["name"], params["arguments"], sent, frame), started, stamp))
             pending = None

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ntpath
+import posixpath
+import re
 import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -15,6 +18,7 @@ if TYPE_CHECKING:
 STAGE = "startupFailure"
 TRANSCRIPT = "startup-failure-dap.jsonl"
 RELEASE = "startup-failure.release"
+RELEASE_STAGING = RELEASE + ".tmp"
 
 
 def prepare(inputs: Inputs, env: dict[str, str]) -> None:
@@ -22,13 +26,15 @@ def prepare(inputs: Inputs, env: dict[str, str]) -> None:
     from tests.native_lifecycle_launch import require
 
     transcript, release = inputs.output / TRANSCRIPT, inputs.root / RELEASE
-    require(not transcript.exists() and not release.exists(), "Startup refusal controls must be fresh")
+    require(not any(path.exists() for path in (transcript, release, release.with_name(RELEASE_STAGING))),
+            "Startup refusal controls must be fresh")
     env.update(
         CONTROLLED_DAP_OPTIONS="--supports-configuration-done;--suppress-lifecycle-events",
         CONTROLLED_DAP_TRANSCRIPT=str(transcript),
         CONTROLLED_DAP_CONFIGURATION_REFUSAL_RELEASE=str(release),
         CONTROLLED_DAP_OUTPUT_SCRIPT=json.dumps({
             "configurationDoneRefused": True,
+            "configurationRefusalReleaseCode": True,
             "acknowledgeLaunchBeforeConfiguration": True,
         }),
     )
@@ -45,8 +51,31 @@ def _wire(row: dict, kind: str, sequence: int) -> dict:
     return raw
 
 
-def require_refused_wire(held: list[dict], final: list[dict], program: Path, cwd: Path, marker: str) -> int:
-    from tests.native_lifecycle_launch import only_entry, require, same_path, same_program
+def _refusal_message(release_code: str) -> str:
+    if not isinstance(release_code, str) or re.fullmatch(r"[0-9a-f]{8}", release_code) is None:
+        raise ValueError("Invalid configuration-refusal release code")
+    return f"Failed command 'configurationDone' : 0x{release_code}"
+
+
+def require_refused_wire(
+    held: list[dict], final: list[dict], program: str | Path, cwd: str | Path, marker: str,
+    *, platform: str, release_code: str | None = None,
+) -> int:
+    from tests.native_lifecycle_launch import only_entry, require
+
+    require(platform in {"windows-x64", "linux-x64"}, f"Unknown startup capture platform: {platform}")
+    windows = platform == "windows-x64"
+    path = ntpath if windows else posixpath
+    dotnet_names = {"dotnet", "dotnet.exe"} if windows else {"dotnet"}
+
+    def normalize(value: str | Path) -> str:
+        return path.normcase(path.normpath(str(value)))
+
+    def same_program(value: str) -> bool:
+        target, expected = normalize(value), normalize(program)
+        stem, ext = path.splitext(target)
+        expected_stem, expected_ext = path.splitext(expected)
+        return target == expected or (stem == expected_stem and {ext.lower(), expected_ext.lower()} == {".dll", ".exe"})
 
     require(final[:len(held)] == held, "The adapter transcript changed after releasing the gate")
     startup = only_entry(final, "startup")
@@ -77,21 +106,27 @@ def require_refused_wire(held: list[dict], final: list[dict], program: Path, cwd
             args = raw_request.get("arguments") or {}
             target, actual_args = args.get("program"), args.get("args")
             binds_input = isinstance(target, str) and isinstance(actual_args, list) and (
-                (same_program(target, program) and actual_args == [marker]) or
-                (Path(target).stem.casefold() == "dotnet" and len(actual_args) == 2 and
-                 isinstance(actual_args[0], str) and same_program(actual_args[0], program) and
-                 actual_args[1] == marker))
+                (same_program(target) and actual_args == [marker]) or
+                (path.basename(normalize(target)) in dotnet_names and len(actual_args) == 2 and
+                 isinstance(actual_args[0], str) and same_program(actual_args[0]) and actual_args[1] == marker))
             require(raw_response.get("success") is True and binds_input and
-                    isinstance(args.get("cwd"), str) and same_path(args["cwd"], cwd),
+                    isinstance(args.get("cwd"), str) and normalize(args["cwd"]) == normalize(cwd),
                     "DAP launch did not acknowledge the staged console input and cwd")
         else:
             require(type(gate.get("sequence")) is int and gate["sequence"] == sequence and
                     request_index < final.index(gate) < len(held) <= response_index and
                     raw_response.get("success") is False,
                     "The held configurationDone request did not emit its explicit refusal after release")
+            expected_message = _refusal_message(release_code) if release_code is not None else None
+            require(raw_response.get("message") == expected_message, "The DAP refusal does not match the release code")
     for row in final:
         kind = row.get("kind")
-        event = json.loads(row["rawPayload"]).get("event") if kind == "wire-event" else row.get("event")
+        event = None
+        if kind == "wire-event":
+            raw_event = json.loads(row["rawPayload"])
+            require(isinstance(raw_event, dict) and raw_event.get("type") == "event" and
+                    isinstance(raw_event.get("event"), str), "Malformed DAP wire-event record")
+            event = raw_event["event"]
         require(kind not in {"descendant", "launch-released"} and event not in {"process", "continued", "stopped"},
                 "The failure transcript contains an actual debuggee or a completed launch")
     return gate["sequence"]
@@ -109,7 +144,7 @@ def require_no_session(body: dict, *, cold: bool = False) -> str:
     return str(state)
 
 
-def require_mcp_refusal(reply: dict, request_id: int) -> str:
+def require_mcp_refusal(reply: dict, request_id: int, *, release_code: str | None = None) -> str:
     from tests.native_lifecycle_launch import data_of, payload, require, state_event
 
     require(reply.get("jsonrpc") == "2.0" and type(reply.get("id")) is int and reply["id"] == request_id and
@@ -118,9 +153,13 @@ def require_mcp_refusal(reply: dict, request_id: int) -> str:
     _, body = payload(reply["result"])
     result = data_of(body)
     error = body.get("error")
-    if not isinstance(error, str) or not error.startswith("Configuration failed: "):
-        raise ValueError(f"The MCP result does not report the actual configuration refusal: {body}")
-    require(body.get("success") is not True and result.get("success") is not True and
+    expected = (
+        {f"Configuration failed: {_refusal_message(release_code)}"} if release_code is not None else
+        {"Configuration failed: None",
+         "Configuration failed: the debugger refused the configurationDone request during startup."}
+    )
+    require(isinstance(error, str) and error in expected and
+            body.get("success") is not True and result.get("success") is not True and
             state_event(body) in {"idle", "initializing", "configured", "terminated"},
             f"The MCP result does not report the actual configuration refusal: {body}")
     return error
@@ -137,22 +176,25 @@ async def observe(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: 
     report["stateBefore"] = await state_body(peer)
     require_no_session(report["stateBefore"], cold=True)
     owned.sample()
-    baseline = {(row["pid"], row["birth"]) for row in owned.known.values()}
+    baseline = set(owned.known)
     marker = f"startup-refusal-{secrets.token_hex(6)}"
     transcript, release = inputs.output / TRANSCRIPT, inputs.root / RELEASE
     request = {"program": str(program), "cwd": str(cwd), "pre_build": False, "args": [marker]}
     request_id = report["startRequestId"] = await peer.begin_tool("start_debug", request)
     reply_task = asyncio.create_task(peer.await_response(request_id))
+
+    async def wait_held():
+        while True:
+            held = adapter_transcript(transcript)
+            if any(row.get("kind") == "configuration-refusal-held" for row in held):
+                return held
+            if reply_task.done():
+                report["startReply"] = reply_task.result()
+                raise ValueError("MCP start_debug returned before the controlled configuration gate")
+            await asyncio.sleep(.025)
+
     try:
-        async with asyncio.timeout(20):
-            while True:
-                held = adapter_transcript(transcript)
-                if any(row.get("kind") == "configuration-refusal-held" for row in held):
-                    break
-                if reply_task.done():
-                    report["startReply"] = reply_task.result()
-                    raise ValueError("MCP start_debug returned before the controlled configuration gate")
-                await asyncio.sleep(.025)
+        held = await asyncio.wait_for(wait_held(), 20)
         gate = report["heldRequest"] = only_entry(held, "configuration-refusal-held")
         require(not reply_task.done() and not any(row.get("kind") == "response" and
                     row.get("command") == "configurationDone" for row in held),
@@ -161,16 +203,20 @@ async def observe(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: 
         adapter = controlled_identity(only_entry(held, "startup"), owned)
         require(adapter not in baseline and live(*adapter) is not None,
                 "The controlled adapter is not a new live owned lifetime")
-        chain = [owned.known[adapter[0]]]
+        chain = [owned.known[adapter]]
         parent = tuple(chain[0]["parent"])
         while parent not in baseline:
-            ancestor = need(owned.known.get(parent[0]), "An owned adapter ancestor was not recorded")
-            require(ancestor["birth"] == parent[1] and live(*parent) is not None,
-                    "The adapter's owned process ancestry changed before release")
+            ancestor = need(owned.known.get(parent), "An owned adapter ancestor was not recorded")
+            require(live(*parent) is not None, "The adapter's owned process ancestry changed before release")
             chain.append(ancestor)
             parent = tuple(ancestor["parent"])
-        report.update(adapter=chain[0], root=chain[-1], chain=chain, peer=owned.known[owned.anchor[0]])
-        release.touch(exist_ok=False)
+        report.update(adapter=chain[0], root=chain[-1], chain=chain, peer=owned.known[owned.anchor])
+        # The adapter learns the code from the released file, never from the launch request.
+        release_code = report["releaseCode"] = secrets.token_hex(4)
+        staging = release.with_name(RELEASE_STAGING)
+        with staging.open("x", encoding="ascii") as stream:
+            stream.write(release_code)
+        staging.replace(release)
         report["startReply"] = await reply_task
     finally:
         if not reply_task.done():
@@ -179,11 +225,14 @@ async def observe(inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: 
 
     report["stateAfter"] = await state_body(peer)
     owned.sample()
-    report["newLifetimes"] = [row for row in owned.known.values() if (row["pid"], row["birth"]) not in baseline]
+    report["newLifetimes"] = [row for identity, row in owned.known.items() if identity not in baseline]
     report["remainingBeforeEof"] = [row for row in owned.remaining() if (row["pid"], row["birth"]) not in baseline]
-    report["dapRefusalSequence"] = require_refused_wire(held, adapter_transcript(transcript), program, cwd, marker)
+    report["dapRefusalSequence"] = require_refused_wire(
+        held, adapter_transcript(transcript), program, cwd, marker,
+        platform=inputs.platform, release_code=release_code,
+    )
     require(report["dapRefusalSequence"] == gate["sequence"], "The refusal did not answer the released request")
-    report["startupError"] = require_mcp_refusal(report["startReply"], request_id)
+    report["startupError"] = require_mcp_refusal(report["startReply"], request_id, release_code=release_code)
     report["publicStateAfter"] = require_no_session(report["stateAfter"])
     require(not any(row["role"] == "fixture" for row in report["newLifetimes"]),
             "The staged console actually ran despite the startup refusal")

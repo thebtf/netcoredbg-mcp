@@ -989,6 +989,7 @@ internal sealed class ControlledDapAdapter
                 if (!_options.SupportsConfigurationDone) await CompleteLaunchAsync(cancellationToken);
                 return false;
             case "configurationDone":
+                string? refusalMessage = null;
                 var refuseConfiguration = _outputScript.ValueKind == JsonValueKind.Object
                     && _outputScript.TryGetProperty("configurationDoneRefused", out var configurationRefused) && configurationRefused.GetBoolean();
                 if (refuseConfiguration && _configurationRefusalReleasePath is { } configurationRelease)
@@ -998,10 +999,18 @@ internal sealed class ControlledDapAdapter
                     timeout.CancelAfter(TimeSpan.FromSeconds(10));
                     while (!File.Exists(configurationRelease))
                         await Task.Delay(TimeSpan.FromMilliseconds(25), timeout.Token);
+                    if (_outputScript.TryGetProperty("configurationRefusalReleaseCode", out var withCode) && withCode.GetBoolean())
+                    {
+                        var releaseCode = await File.ReadAllTextAsync(configurationRelease, timeout.Token);
+                        if (releaseCode.Length != 8 || releaseCode.Any(ch => ch is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+                            throw new InvalidDataException("The configuration refusal release code must be eight lowercase hex digits.");
+                        refusalMessage = $"Failed command 'configurationDone' : 0x{releaseCode}";
+                    }
                 }
                 if (refuseConfiguration && _outputScript.TryGetProperty("processBeforeRefusal", out var processBody))
                     await WriteEventAsync("process", processBody, cancellationToken);
-                await WriteResponseAsync(sequence, command, body: null, cancellationToken, success: !refuseConfiguration);
+                await WriteResponseAsync(sequence, command, body: null, cancellationToken, success: !refuseConfiguration,
+                    message: refusalMessage);
                 await RecordAsync(new { kind = "configuration-done", sequence }, cancellationToken);
                 if (!refuseConfiguration) await CompleteLaunchAsync(cancellationToken);
                 return false;
@@ -3351,8 +3360,24 @@ internal sealed class ControlledDapAdapter
         object? body,
         CancellationToken cancellationToken,
         bool omitBody = false,
-        bool success = true)
+        bool success = true,
+        string? message = null)
     {
+        if (message is not null)
+        {
+            await WriteMessageAsync(new
+            {
+                seq = Interlocked.Increment(ref _outgoingSequence) - 1,
+                type = "response",
+                request_seq = requestSequence,
+                success,
+                command,
+                message,
+                body,
+            }, cancellationToken);
+            return;
+        }
+
         if (omitBody)
         {
             await WriteMessageAsync(new

@@ -172,6 +172,8 @@ def _archive(output, identity, defect=None):
                       {"direction": "received", "jsonrpc": "2.0", "id": 5, "result": {}}]
             if defect == "truncated-wire" and side == "candidate" and scope == "attach":
                 frames.pop()
+            if defect == "early-reply" and side == "candidate" and scope == "attach":
+                frames.reverse()
             for name, value in {
                 "cleanup": {"eof": {"exit_code": 0, "escalated": False, "stdout_eof": True, "residual_stdout": ""},
                             "remaining": [], "failure": None, "peerIdentity": anchor,
@@ -191,6 +193,21 @@ def test_replay_requires_and_retains_both_peers_in_each_scope(tmp_path):
         side: {"full", "attach", "cleanup", "stop-overlap"} for side in ("candidate", "reference")}
 
 
+def test_socket_census_binds_active_lifetimes_after_pid_reuse(tmp_path):
+    _archive(tmp_path, {"platform": "linux-x64"})
+    raw = tmp_path / "scopes" / "attach" / "raw" / "candidate"
+    cleanup = json.loads((raw / "cleanup.json").read_bytes())
+    owned = cleanup["observedProcesses"]
+    helper = next(row for row in owned if row["pid"] == SERVER[0])
+    # A past helper epoch and an earlier holder of the external target's PID
+    # belong to history, not to the before/after census of active processes.
+    owned += [{**helper, "birth": 1.2}, {**helper, "pid": EXTERNAL[0], "birth": 1.3}]
+    stages = cleanup["stages"]
+    verify_record(stages["portCustody"], "attach", stages, cleanup["peerIdentity"],
+                  owned, cleanup["eof"], cleanup["remaining"],
+                  json.loads((raw / "frames.json").read_bytes()))
+
+
 def test_socket_claim_cannot_omit_the_actual_mcp_interpreter(tmp_path):
     identity = {"platform": "windows-x64"}
     _archive(tmp_path, identity, "missing-real-server")
@@ -205,7 +222,7 @@ def test_socket_claim_cannot_omit_the_actual_mcp_interpreter(tmp_path):
 
 @pytest.mark.parametrize("defect", ["altered-lifetime", "retained-endpoint", "truncated", "missing-field",
                                      "missing-scope", "unavailable", "not-eof", "wrong-boundary",
-                                     "residual-binding", "unchecked-residual", "truncated-wire"])
+                                     "residual-binding", "unchecked-residual", "truncated-wire", "early-reply"])
 def test_replay_rejects_incomplete_or_inconsistent_socket_proof(tmp_path, defect):
     identity = {"platform": "windows-x64"}
     _archive(tmp_path, identity, defect)

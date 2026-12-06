@@ -470,6 +470,9 @@ internal static partial class Program
         private readonly Action<object>? _jobObservationForTest;
         private readonly Action<object>? _beforeAttachInitializeForTest;
         private readonly Action<object>? _beforePublishForTest;
+        private readonly Action? _beforeLaunchMetadataForTest;
+        private readonly TimeProvider _launchMetadataClock = TimeProvider.System;
+        private int _legacyLaunchMetadataRunning;
         private readonly Action<string, IntPtr, IntPtr>? _launchPhaseForTest;
         private readonly Func<IntPtr, IntPtr, bool>? _launchTerminateForTest;
         private readonly Func<IntPtr, uint, uint>? _launchWaitForTest;
@@ -550,7 +553,7 @@ internal static partial class Program
         private bool _legacyAttachClosing;
         private Dictionary<string, JsonElement>? _legacyLaunchConfig;
         private LegacyResolvedLaunch? _legacyResolvedLaunch;
-        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile, string? Warning);
+        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile, string? AppType, string? Warning);
         private string? _legacyOwner;
         private long _legacyOwnerActivity;
         private string? _legacyInspectionSessionId;
@@ -2172,7 +2175,7 @@ internal static partial class Program
                         return LegacyError("The debug session closed before launch was published.");
                     }
                     ScheduleLegacyTrace(traceGeneration);
-                    var appType = LegacyLaunchSummary.DetectAppType(resolvedLaunch!.Program);
+                    var appType = resolvedLaunch!.AppType;
                     var launchState = LegacySnapshot().State;
                     if (restarting)
                         return LegacyResponseWithMessage(
@@ -5706,6 +5709,13 @@ internal static partial class Program
             _beforePublishForTest = beforePublishForTest;
         }
 
+        private DebugSessionRegistry(string? debuggerPath, Action beforeLaunchMetadataForTest, TimeProvider launchMetadataClock)
+            : this(debuggerPath)
+        {
+            _beforeLaunchMetadataForTest = beforeLaunchMetadataForTest;
+            _launchMetadataClock = launchMetadataClock;
+        }
+
         private DebugSessionRegistry(string? debuggerPath, Action<string, IntPtr, IntPtr> launchPhaseForTest,
             Func<IntPtr, IntPtr, bool> launchTerminateForTest, Func<IntPtr, uint, uint>? launchWaitForTest) : this(debuggerPath)
         {
@@ -5820,6 +5830,45 @@ internal static partial class Program
                     cancellationToken).ConfigureAwait(false),
                 _ => UnknownTool(request.Name),
             };
+        }
+
+        private async Task<(string? AppType, string? Warning)> CollectLegacyLaunchMetadataAsync(
+            string program, string debuggerPath, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.CompareExchange(ref _legacyLaunchMetadataRunning, 1, 0) != 0) return default;
+
+            var timeout = TimeSpan.FromMilliseconds(500);
+            var startedAt = _launchMetadataClock.GetTimestamp();
+            using var deadline = new CancellationTokenSource(timeout, _launchMetadataClock);
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            var workToken = wait.Token;
+            var work = Task.Run(() =>
+            {
+                try
+                {
+                    if (workToken.IsCancellationRequested) return default;
+                    _beforeLaunchMetadataForTest?.Invoke();
+                    return LegacyLaunchSummary.ReadMetadata(program, debuggerPath, workToken);
+                }
+                finally
+                {
+                    // A timeout only abandons the wait. The synchronous read still owns the slot.
+                    Volatile.Write(ref _legacyLaunchMetadataRunning, 0);
+                }
+            });
+            try
+            {
+                var result = await work.WaitAsync(workToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return deadline.IsCancellationRequested || _launchMetadataClock.GetElapsedTime(startedAt) >= timeout
+                    ? default : result;
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return default;
+            }
         }
 
         private async ValueTask<CallToolResult> StartAsync(
@@ -6133,11 +6182,11 @@ internal static partial class Program
                         return Error("debugger_package_invalid", "DEBUGGER_PACKAGE_INVALID");
                     }
                 }
-                var launchWarning = captureResolvedLaunch is null || !OperatingSystem.IsWindows() ? null : LegacyLaunchSummary.DescribeShimMismatch(
-                    LegacyLaunchCompatibility.TargetRuntimeMajor(program!),
-                    LegacyLaunchCompatibility.ShimMajorForDirectory(Path.GetDirectoryName(launchDebuggerPath)));
+                var launchMetadata = captureResolvedLaunch is null ? default :
+                    await CollectLegacyLaunchMetadataAsync(program!, launchDebuggerPath, startupCancellation.Token).ConfigureAwait(false);
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
+                if (captureResolvedLaunch is not null) startupCancellation.Token.ThrowIfCancellationRequested();
                 adapterStartAttempted?.Invoke();
                 session = await NetCoreDbgSession.StartAsync(
                     launchDebuggerPath,
@@ -6193,7 +6242,7 @@ internal static partial class Program
                 {
                     OnRetirementRequested(token, session);
                 }
-                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile, launchWarning));
+                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile, launchMetadata.AppType, launchMetadata.Warning));
 
                 var metadata = profile.Metadata;
                 return Result(new StartDebugSuccessContent(

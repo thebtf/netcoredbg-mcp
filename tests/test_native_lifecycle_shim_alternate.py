@@ -137,7 +137,7 @@ def test_prepare_refuses_untrusted_inputs_before_copy(
     with pytest.raises(ValueError, match=reason):
         alternate.prepare(inputs, env, **kwargs)
     assert env["NETCOREDBG_PATH"] == str(inputs.debugger)
-    assert not (managed / "dbgshim").exists()
+    assert sorted(managed.iterdir()) == [] if failure == "reused-home" else not managed.exists()
 
 
 def test_unhosted_download_refuses_before_network(tmp_path, monkeypatch):
@@ -165,7 +165,7 @@ def receiver(tmp_path, monkeypatch, prerequisites):
                    "image": str(image), "role": "descendant"}
         launch = {"pid": target_id[0], "birth": target_id[1], "generation": "issued",
                   "osProcess": {"parent": adapter_id}}
-        owned = SimpleNamespace(known={adapter_id[0]: adapter}, generations={"issued": target_id},
+        owned = SimpleNamespace(known={adapter_id: adapter}, generations={"issued": target_id},
                                 ancestry=lambda current: current == adapter_id)
         live = {adapter_id: SimpleNamespace(exe=lambda: str(image)),
                 target_id: SimpleNamespace(ppid=lambda: adapter_id[0])}

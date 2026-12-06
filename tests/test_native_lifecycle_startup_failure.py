@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 from typing import cast
 
@@ -11,6 +12,8 @@ import pytest
 
 from tests import native_lifecycle_launch as launch
 from tests import native_lifecycle_startup_failure as observer
+
+LOCAL_PLATFORM = "windows-x64" if os.name == "nt" else "linux-x64"
 
 
 def wire(kind, command, sequence, **fields):
@@ -39,7 +42,29 @@ def transcript(program, cwd, *, hosted=False):
 def test_refused_wire_binds_direct_or_dotnet_hosted_console_to_a_postgate_refusal(tmp_path, hosted):
     program = tmp_path / "Console.dll"
     held, final = transcript(program, tmp_path, hosted=hosted)
-    assert observer.require_refused_wire(held, final, program, tmp_path, "witness") == 5
+    assert observer.require_refused_wire(held, final, program, tmp_path, "witness", platform=LOCAL_PLATFORM) == 5
+
+
+def test_windows_archive_binds_dotnet_exe_and_normalized_windows_paths():
+    program = r"C:\Stage\Fixture.dll"
+    cwd = r"C:\Stage"
+    held, final = transcript(program, cwd)
+    held[4] = final[4] = wire("request", "launch", 4, arguments={
+        "program": r"C:\Program Files\dotnet\DOTNET.EXE",
+        "args": [r"c:/stage/FIXTURE.dll", "witness"],
+        "cwd": r"c:/stage/sub/..",
+    })
+    assert observer.require_refused_wire(held, final, program, cwd, "witness", platform="windows-x64") == 5
+
+
+def test_linux_archive_does_not_fold_case_when_replayed_on_windows():
+    program, cwd = "/srv/Stage/Fixture.dll", "/srv/Stage"
+    held, final = transcript(program, cwd)
+    held[4] = final[4] = wire("request", "launch", 4, arguments={
+        "program": "/srv/stage/Fixture.dll", "args": ["witness"], "cwd": cwd,
+    })
+    with pytest.raises(ValueError, match="did not acknowledge the staged console"):
+        observer.require_refused_wire(held, final, program, cwd, "witness", platform="linux-x64")
 
 
 @pytest.mark.parametrize("case", ["duplicate", "success", "wrong-request", "before-release", "different-target", "ran"])
@@ -57,9 +82,11 @@ def test_refused_wire_rejects_missing_or_contradictory_controlled_evidence(tmp_p
     elif case == "different-target":
         program = tmp_path / "Other.dll"
     else:
-        final.append({"kind": "event", "event": "process"})
+        final.append({"kind": "wire-event", "rawPayload": json.dumps({
+            "seq": 9, "type": "event", "event": "process", "body": {"systemProcessId": 12},
+        })})
     with pytest.raises(ValueError):
-        observer.require_refused_wire(held, final, program, tmp_path, "witness")
+        observer.require_refused_wire(held, final, program, tmp_path, "witness", platform=LOCAL_PLATFORM)
 
 
 def mcp_result(body, *, wheel=False):
@@ -141,20 +168,22 @@ def test_prepare_refuses_pre_released_gate(tmp_path):
         observer.prepare(inputs, {})
 
 
-@pytest.mark.parametrize("false_report", [False, True])
-def test_observer_releases_only_after_pinning_owned_adapter_and_retains_wheel_outcome(tmp_path, monkeypatch, false_report):
-    inputs = launch.Inputs("python", "linux-x64", tmp_path / "mcp", [], tmp_path / "dap",
+@pytest.mark.parametrize("defect", [None, "success", "buffered-generic-refusal", "wrong-dap-release-code"])
+def test_observer_releases_only_after_pinning_owned_adapter_and_retains_wheel_outcome(tmp_path, monkeypatch, defect):
+    inputs = launch.Inputs("python", LOCAL_PLATFORM, tmp_path / "mcp", [], tmp_path / "dap",
                           tmp_path / "Console.dll", tmp_path, tmp_path, "offline")
     release = tmp_path / observer.RELEASE
     transcript_path = tmp_path / observer.TRANSCRIPT
     stages = {}
     peer = {"pid": 8, "birth": 100.0, "role": "peer"}
     adapter = {"pid": 9, "birth": 101.0, "role": "adapter", "parent": (8, 100.0), "image": str(inputs.debugger)}
-    owned = SimpleNamespace(anchor=(8, 100.0), debugger=inputs.debugger, known={8: peer})
+    owned = SimpleNamespace(anchor=(8, 100.0), debugger=inputs.debugger, known={(8, 100.0): peer})
 
     def sample():
         if transcript_path.exists():
-            owned.known[9] = adapter
+            owned.known[9, 101.0] = adapter
+
+    owned.current = lambda pid: owned.known.get((pid, 101.0))
 
     def ancestry(identity):
         assert not release.exists()
@@ -169,8 +198,7 @@ def test_observer_releases_only_after_pinning_owned_adapter_and_retains_wheel_ou
         return {"state": "idle", "data": {"state": "idle", "debuggeeAlive": False}}
 
     monkeypatch.setattr(launch, "state_body", state_body)
-    reply = mcp_result({"state": "running", "data": {"success": True}} if false_report else
-                       {"state": "initializing", "error": "Configuration failed: None"}, wheel=True)
+    early_reply = mcp_result({"state": "initializing", "error": "Configuration failed: None"}, wheel=True)
 
     class ToolPeer:
         async def begin_tool(self, tool, request):
@@ -185,15 +213,28 @@ def test_observer_releases_only_after_pinning_owned_adapter_and_retains_wheel_ou
             while not release.exists():
                 await asyncio.sleep(.001)
             assert stages[observer.STAGE]["adapter"] == adapter
+            code = release.read_text(encoding="ascii")
+            message = f"Failed command 'configurationDone' : 0x{code}"
+            dap_message = message if defect != "wrong-dap-release-code" else "Different release code"
+            self.final[-1] = wire("response", "configurationDone", 5, success=False, message=dap_message)
             transcript_path.write_text("".join(json.dumps(row) + "\n" for row in self.final), encoding="utf-8")
-            return reply
+            if defect == "buffered-generic-refusal":
+                return early_reply
+            if defect == "success":
+                return mcp_result({"state": "running", "data": {"success": True}}, wheel=True)
+            return mcp_result({"state": "initializing", "error": f"Configuration failed: {message}"}, wheel=True)
 
     run = observer.observe(inputs, cast(launch.Peer, ToolPeer()), cast(launch.Owned, owned),
                            inputs.program, tmp_path, stages)
-    if false_report:
-        with pytest.raises(ValueError, match="actual configuration refusal"):
+    if defect is not None:
+        reason = (
+            "DAP refusal does not match the release code" if defect == "wrong-dap-release-code"
+            else "actual configuration refusal"
+        )
+        with pytest.raises(ValueError, match=reason):
             asyncio.run(run)
     else:
         asyncio.run(run)
-    assert stages[observer.STAGE]["startReply"] is reply
-    assert stages[observer.STAGE]["dapRefusalSequence"] == 5
+        report = stages[observer.STAGE]
+        assert report["startupError"] == f"Configuration failed: Failed command 'configurationDone' : 0x{report['releaseCode']}"
+        assert report["dapRefusalSequence"] == 5

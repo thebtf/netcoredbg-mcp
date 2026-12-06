@@ -26,6 +26,7 @@ def test_effect_evidence_uses_the_correlated_reply_without_inventing_an_eof_repl
         [
             {"direction": "sent", "text": json.dumps(first)},
             {"direction": "sent", "text": json.dumps(second)},
+            {"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": 6, "method": "ping"})},
             {"direction": "received", "text": json.dumps(reply)},
         ]
     )["debuggee_activity"]

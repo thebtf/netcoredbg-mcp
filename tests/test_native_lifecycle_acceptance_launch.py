@@ -94,9 +94,10 @@ def option_archive(tmp_path):
                   "reason": "The current NetCoreDbg/DAP capability surface exposes no executed-instruction counter."}}}
         item = stage["activity"][key] = {"window": observe.activity(window), "osProcessAfter": sample}
         if ms > 1:
-            heartbeat = f"{line}\n{observe.HEARTBEAT_PREFIX}{ms}"
-            item["heartbeat"] = observe.require_heartbeat(line, heartbeat)
-            exchanges.extend((("get_output", {"clear": False}, {"state": "running", "data": {"output": line}}),
+            before = line + "\n"
+            heartbeat = f"{before}{observe.HEARTBEAT_PREFIX}{ms}\n"
+            item["heartbeat"] = observe.require_heartbeat(before, heartbeat)
+            exchanges.extend((("get_output", {"clear": False}, {"state": "running", "data": {"output": before}}),
                               (observe.ACTIVITY, args, window),
                               ("get_output", {"clear": False}, {"state": "running", "data": {"output": heartbeat}})))
         else:
@@ -145,6 +146,40 @@ def _reply(frames, index, update):
 def test_launch_options_replays_release_build_and_three_activity_windows(option_archive):
     stage = _option_replay(option_archive)
     assert [stage["activity"][key]["window"]["windowMs"] for key in ("1", "default", "30000")] == [1, 1000, 30000]
+
+
+@pytest.mark.parametrize("defect", ["duplicate-identity", "wrong-parent-epoch"])
+def test_launch_options_rejects_an_unprovable_adapter_incarnation(option_archive, defect):
+    cleanup = option_archive[3]
+    process = cleanup["observedProcesses"]
+    adapter, fixture = process[1:]
+    if defect == "duplicate-identity":
+        process.append(dict(adapter))
+    else:
+        process.append({**adapter, "birth": 10.5})
+        fixture["parent"][1] = 10.75  # Neither of the two observed lifetimes.
+    with pytest.raises(ValueError, match="duplicate lifetime|OS parent lifetime changed"):
+        _option_replay(option_archive)
+
+
+def test_launch_options_accepts_an_earlier_adapter_incarnation(option_archive):
+    cleanup = option_archive[3]
+    adapter = cleanup["observedProcesses"][1]
+    cleanup["observedProcesses"].append({**adapter, "birth": 10.5})
+    assert _option_replay(option_archive)["osProcess"]["pid"] == 72
+
+
+@pytest.mark.parametrize("block", ["additional-field", "plain-text"])
+def test_launch_options_rejects_environment_values_outside_normalized_reply(option_archive, block):
+    reply = option_archive[4][1]["result"]
+    body = json.loads(reply["content"][0]["text"])
+    reply["structuredContent"] = body
+    if block == "additional-field":
+        reply["extra"] = {"value": launch.TOOL_VALUE_B}
+    else:
+        reply["content"].append({"type": "text", "text": "applied " + launch.TOOL_VALUE_B})
+    with pytest.raises(ValueError, match="launch reply exposed"):
+        _option_replay(option_archive)
 
 
 @pytest.mark.parametrize("case, message", [
@@ -292,6 +327,37 @@ def test_current_full_replays_peer_value_and_fixture_absence(tmp_path, originals
         assert replay._full(capture, identity)["inheritedEnvironmentRemoval"] == sample
 
 
+@pytest.mark.parametrize("before_running", ["stopped", "foreign-running"])
+def test_launch_replay_uses_first_running_poll_after_continue(tmp_path, originals, before_running):
+    original = originals / "47572948015-1" / "linux" / "original"
+    scope = tmp_path / "scopes" / "full"
+    shutil.copytree(original / "scopes" / "full", scope)
+    side_file = scope / "sides" / "candidate.json"
+    raw = scope / "raw" / "candidate" / "frames.json"
+    side = _load(side_file)
+    frames = _load(raw)
+    resumed = _request(frames, observe.CONTINUE)
+    position = next(index for index in range(resumed + 2, len(frames))
+                    if frames[index].get("params", {}).get("name") == observe.STATE)
+    sent, received = frames[position:position + 2]
+    request_id = max(frame.get("id", 0) for frame in frames) + 1
+    stopped = {"state": "stopped", "data": {"state": "stopped"}}
+    foreign = {"state": "running", "data": {"state": "running", "debuggeePid": 1, "debuggeeAlive": True}}
+    first = stopped if before_running == "stopped" else foreign
+    frames[position:position] = [{**sent, "id": request_id}, {**received, "id": request_id, "result": {
+        "content": [{"type": "text", "text": json.dumps(first)}], "isError": False,
+    }}]
+    side["evidence"]["frames.json"] = _write(raw, frames)
+    _write(side_file, side)
+    identity = side["identity"]
+    capture = _Capture(tmp_path, "full", "candidate", identity)
+    if before_running == "stopped":
+        assert len(replay._full(capture, identity)["launches"]) == 3
+    else:
+        with pytest.raises(ValueError, match="resumed session names debuggeePid 1, not"):
+            replay._full(capture, identity)
+
+
 @pytest.mark.parametrize("case, message", [
     ("stale-birth", "entry stop"), ("wrong-argv", "launch settings"), ("restart-build", "No-rebuild restart"),
     ("shim-parent", "parent adapter"), ("stale-heartbeat", "No new heartbeat"), ("surviving-adapter", "before EOF"),
@@ -347,7 +413,7 @@ def _standalone_capture(output, side, path_type, scope):
     capture.native = side == "candidate"
     capture.stages = capture.cleanup["stages"]
     capture.processes = capture.cleanup["observedProcesses"]
-    capture.by_pid = {row["pid"]: row for row in capture.processes}
+    capture.index_processes()
     capture.peer = capture.cleanup["peerIdentity"]
     capture.eof = capture.cleanup["eof"]
     capture.anchor = replay._lifetime(capture.peer)

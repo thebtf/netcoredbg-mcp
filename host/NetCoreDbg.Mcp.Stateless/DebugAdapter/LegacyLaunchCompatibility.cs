@@ -173,24 +173,23 @@ internal static class LegacyLaunchCompatibility
         return Path.GetFullPath(resolved);
     }
 
-    internal static int? TargetRuntimeMajor(string program)
-    {
-        try { return InspectTarget(program).Major; }
-        catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
-    }
+    internal static int? TargetRuntimeMajor(JsonElement options) => ReadTargetVersion(options).Version?.Major;
 
-    internal static int? ShimMajorForDirectory(string? shimDirectory)
+    internal static int? ShimMajorForDirectory(string? shimDirectory, int maximumBytes)
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(shimDirectory)) return null;
         try
         {
             var path = Path.Combine(shimDirectory, "dbgshim.dll");
-            if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) return null;
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length > maximumBytes) return null;
+            // This size check is best effort: the Windows version API reopens by path.
             var version = FileVersionInfo.GetVersionInfo(path);
             return string.IsNullOrEmpty(version.FileVersion) || version.FileMajorPart == 0 ? null : version.FileMajorPart;
         }
-        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return null; }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or ArgumentException or NotSupportedException) { return null; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception
+            or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        { return null; }
     }
 
     private static TargetEvidence InspectTarget(string program)
@@ -205,45 +204,50 @@ internal static class LegacyLaunchCompatibility
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("runtimeOptions", out var options) || options.ValueKind != JsonValueKind.Object)
                 return Result("malformed");
-            JsonElement versionElement = default;
-            string? source = null;
-            if (options.TryGetProperty("framework", out var framework))
-            {
-                if (framework.ValueKind != JsonValueKind.Object) return Result("malformed");
-                if (framework.TryGetProperty("version", out var candidateVersion) && candidateVersion.ValueKind is not (JsonValueKind.Null or JsonValueKind.False)
-                    && !(candidateVersion.ValueKind == JsonValueKind.String && candidateVersion.GetString() == ""))
-                {
-                    versionElement = candidateVersion;
-                    source = "runtimeconfig_framework";
-                }
-            }
-            if (source is null && options.TryGetProperty("frameworks", out var frameworks))
-            {
-                if (frameworks.ValueKind != JsonValueKind.Array) return Result("malformed");
-                JsonElement selected = default;
-                foreach (var item in frameworks.EnumerateArray())
-                {
-                    if (item.ValueKind != JsonValueKind.Object) return Result("malformed");
-                    if (selected.ValueKind == JsonValueKind.Undefined) selected = item;
-                    if (item.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String && name.GetString() == "Microsoft.NETCore.App")
-                    {
-                        selected = item;
-                        break;
-                    }
-                }
-                if (selected.ValueKind != JsonValueKind.Undefined)
-                {
-                    selected.TryGetProperty("version", out versionElement);
-                    source = "runtimeconfig_frameworks";
-                }
-            }
-            if (versionElement.ValueKind != JsonValueKind.String || ParseVersion(versionElement.GetString()) is not { } version)
-                return Result("malformed");
-            return Result("known", version, source);
+            var (version, source) = ReadTargetVersion(options);
+            return version is null ? Result("malformed") : Result("known", version, source);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return Result("missing"); }
         catch (JsonException) { return Result("malformed"); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return Result("unreadable"); }
+    }
+
+    private static (VersionValue? Version, string? Source) ReadTargetVersion(JsonElement options)
+    {
+        JsonElement versionElement = default;
+        string? source = null;
+        if (options.TryGetProperty("framework", out var framework))
+        {
+            if (framework.ValueKind != JsonValueKind.Object) return default;
+            if (framework.TryGetProperty("version", out var candidateVersion) && candidateVersion.ValueKind is not (JsonValueKind.Null or JsonValueKind.False)
+                && !(candidateVersion.ValueKind == JsonValueKind.String && candidateVersion.GetString() == ""))
+            {
+                versionElement = candidateVersion;
+                source = "runtimeconfig_framework";
+            }
+        }
+        if (source is null && options.TryGetProperty("frameworks", out var frameworks))
+        {
+            if (frameworks.ValueKind != JsonValueKind.Array) return default;
+            JsonElement selected = default;
+            foreach (var item in frameworks.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) return default;
+                if (selected.ValueKind == JsonValueKind.Undefined) selected = item;
+                if (item.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String && name.GetString() == "Microsoft.NETCore.App")
+                {
+                    selected = item;
+                    break;
+                }
+            }
+            if (selected.ValueKind != JsonValueKind.Undefined)
+            {
+                selected.TryGetProperty("version", out versionElement);
+                source = "runtimeconfig_frameworks";
+            }
+        }
+        return versionElement.ValueKind == JsonValueKind.String && ParseVersion(versionElement.GetString()) is { } version
+            ? (version, source) : default;
     }
 
     private static CandidateEvidence InspectIntelCandidate(string target, string? debuggerPath)

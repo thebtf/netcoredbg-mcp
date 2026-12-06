@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 
 from .installed_python_reference import DIGEST
-from .native_lifecycle_acceptance_stealth import prove_stealth
+from .native_lifecycle_acceptance_stealth import prove_stealth, wire_calls
 from .native_stealth_launch_consumer import FRAME, MARKER, TRACE
 
 EPOCH = 621355968000000000
@@ -22,6 +22,20 @@ def read(path):
 
 def save(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize(("plain", "structured"), [(True, 1), (False, 0), (1.0, 1)])
+def test_wire_mirrors_do_not_coerce_nested_json_types(tmp_path, plain, structured):
+    wire = tmp_path / "wire.json"
+    request = {"id": 3, "method": "tools/call", "params": {"name": "read", "arguments": {}}}
+    result = {"structuredContent": {"data": [structured]},
+              "content": [{"type": "text", "text": json.dumps({"data": [plain]})}]}
+    save(wire, [
+        {"direction": "sent", "text": json.dumps(request), "monotonicNs": 1},
+        {"direction": "received", "text": json.dumps({"id": 3, "result": result}), "monotonicNs": 2},
+    ])
+    with pytest.raises(ValueError, match="Inconsistent raw read reply encodings"):
+        wire_calls(wire, [("read", {})])
 
 
 def pixel_art(fmt, color=MARKER):

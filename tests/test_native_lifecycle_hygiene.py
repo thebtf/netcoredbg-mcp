@@ -34,6 +34,7 @@ class OfflinePeer:
         self.reason = None
         self.cleared = False
         self.continued = 0
+        self.output_after_resume = 0
         self.trace = {
             "tracepoint_id": "actual-trace",
             "file": str(self.source),
@@ -113,7 +114,10 @@ class OfflinePeer:
             elif self.defect == "filter-survived":
                 self.reason = "exception"
             else:
-                self.receipt(2)
+                if self.defect == "delayed-completion":
+                    asyncio.get_running_loop().call_later(0.01, self.receipt, 2)
+                else:
+                    self.receipt(2)
                 self.reason = None
             result = {"state": "stopped" if self.reason else "running", "reason": self.reason}
         elif tool == "list_breakpoints":
@@ -123,7 +127,11 @@ class OfflinePeer:
                 else {str(self.source): [{"line": 2}]}
             )
         elif tool == "get_output":
-            result = {"output": f"{HEARTBEAT_PREFIX}{40 if self.continued == 2 else 20}\n"}
+            result = {"output": f"{HEARTBEAT_PREFIX}20\n"}
+            if self.continued == 2:
+                self.output_after_resume += 1
+                suffix = "" if self.defect == "delayed-heartbeat" and self.output_after_resume == 1 else "\n"
+                result["output"] += f"{HEARTBEAT_PREFIX}40{suffix}"
         elif tool == "debug_hygiene_preflight":
             assert arguments == {
                 "file": str(self.source),
@@ -161,6 +169,15 @@ def run_witness(root: Path, profile: str, defect: str = "") -> dict[str, Any]:
     report: dict[str, Any] = {}
     asyncio.run(observe_explicit_hygiene(peer, program, root, generation, report, oracle=oracle))
     return report
+
+
+def test_running_does_not_imply_that_the_second_catch_has_published(tmp_path):
+    assert run_witness(tmp_path, "wheel", "delayed-completion")["secondCompletion"]["sequence"] == 2
+
+
+def test_post_clear_output_waits_for_a_complete_heartbeat_line(tmp_path):
+    report = run_witness(tmp_path, "wheel", "delayed-heartbeat")
+    assert len(report["requestIds"]["afterOutput"]) == 2
 
 
 @pytest.mark.parametrize("profile", ["native", "wheel"])

@@ -6,7 +6,8 @@ from . import native_lifecycle_managed_evidence as managed
 @pytest.mark.parametrize("platform", ("windows-x64", "linux-x64"))
 def test_old_or_substituted_managed_results_are_not_proof(tmp_path, platform):
     identity = {"sourceSha": "a" * 40, "platform": platform, "runId": 7, "attempt": 1, "jobId": 9}
-    names = managed.file_names(platform)
+    names = ("attach.trx", "cleanup.trx") if platform == "windows-x64" else ("attach.trx",)
+    assert set(managed.file_names(platform)) == set(names)
     for name in names:
         (tmp_path / name).write_bytes(b"original test run")
     managed.pair.save(tmp_path / managed.STAMP, managed.payload(tmp_path, identity))

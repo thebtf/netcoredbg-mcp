@@ -54,12 +54,18 @@ def require_nullable_freshness(body: dict[str, Any], pid: int) -> dict[str, Any]
 
 
 def require_window_refusal(is_error: bool, body: dict[str, Any]) -> dict[str, Any]:
-    # The ordinary tools represent argument failures in the payload on both peers.
+    data = launch.data_of(body)
     launch.require(
         launch.refusal_of(is_error, body) == WINDOW_ERROR
         and body.get("error") == WINDOW_ERROR
         and launch.state_event(body) == "running"
-        and "windowMs" not in launch.data_of(body),
+        and all(
+            "windowMs" not in level
+            and ("success" not in level or level["success"] is False)
+            and ("error" not in level or level["error"] == WINDOW_ERROR)
+            and ("state" not in level or launch.state_event(level) == "running")
+            for level in (body, data)
+        ),
         f"Expected a running-session window_ms bounds refusal, got {body!r}",
     )
     return {"kind": "window_ms_out_of_range", "error": body["error"], "state": "running"}
@@ -70,7 +76,7 @@ def require_running_window(
     allow_coarse_minimum: bool = False, client_elapsed_ms: float = 0,
 ) -> str:
     launch.require(
-        record["windowMs"] == window_ms,
+        type(record["windowMs"]) is int and record["windowMs"] == window_ms,
         f"Expected exactly {window_ms} ms, got {record['windowMs']!r}",
     )
     start, end = record["start"], record["end"]
@@ -90,9 +96,9 @@ def require_running_window(
         "Activity did not report finite timing readings",
     )
     if allow_coarse_minimum and window_ms == 1 and started == ended and elapsed == 0:
-        launch.require(math.isfinite(client_elapsed_ms) and client_elapsed_ms >= 1,
-                       "The coarse released clock provided no independent one-millisecond bracket")
-        return "coarse-released-clock"
+        launch.require(math.isfinite(client_elapsed_ms) and client_elapsed_ms > 0,
+                       "The coarse released observation lacks a valid client round trip")
+        return "coarse-released-clock-unproven"
     launch.require(
         ended > started
         and elapsed > 0
@@ -101,7 +107,7 @@ def require_running_window(
         f"Activity readings do not establish a {window_ms} ms window: "
         f"{started}, {ended}, {elapsed}",
     )
-    return "monotonic-window"
+    return "monotonic-window" if elapsed >= window_ms else "timer-short-unproven"
 
 
 def require_running_state(body: dict[str, Any], pid: int) -> dict[str, Any]:

@@ -301,6 +301,16 @@ _PROVEN_LINUX = _evidence(
 )
 
 
+@pytest.mark.parametrize("major", [None, True, "8"])
+def test_two_known_but_noninteger_majors_cannot_prove_compatibility(major):
+    evidence = _evidence(target=("known", major), active=("known", major))
+    if major is None:
+        del evidence["targetRuntime"]["major"]
+        del evidence["activeDbgshim"]["major"]
+    with pytest.raises(ValueError, match="known major must be an integer"):
+        observations.expected_inspection(evidence, mutates_shared=False)
+
+
 def test_the_proven_windows_evidence_blocks_for_both_peers() -> None:
     """Run 47115760563-1: target 8, active shim 9, no cache entry.
 
@@ -720,6 +730,18 @@ def test_an_unchanged_buffer_is_not_evidence_of_the_interval() -> None:
     text = "NATIVE_PAUSE_READY\nNATIVE_PAUSE_HEARTBEAT iteration=20\n"
     with pytest.raises(ValueError, match="No new heartbeat"):
         observations.require_heartbeat(text, text)
+
+
+@pytest.mark.parametrize("tail", [
+    "NATIVE_PAUSE_HEARTBEAT iteration=40",
+    "prefix NATIVE_PAUSE_HEARTBEAT iteration=40\n",
+    "NATIVE_PAUSE_HEARTBEAT iteration=20\n",
+    "NATIVE_PAUSE_HEARTBEAT iteration=10\n",
+])
+def test_only_a_complete_advancing_line_in_the_appended_tail_is_evidence(tail):
+    before = "NATIVE_PAUSE_HEARTBEAT iteration=20\n"
+    with pytest.raises(ValueError, match="No new heartbeat"):
+        observations.require_heartbeat(before, before + tail)
 
 
 def test_a_named_warning_is_not_accepted_as_a_heartbeat() -> None:

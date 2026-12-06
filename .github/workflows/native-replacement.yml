@@ -1918,6 +1918,13 @@ jobs:
           --filter 'FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LinuxClrAttachPipeLeaseTests|FullyQualifiedName~LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions|FullyQualifiedName~PassiveStockAdapterStageTests'
           --logger 'trx;LogFileName=attach.trx' --results-directory "${{ runner.temp }}/ncd-037-managed"
 
+      - name: Verify optional launch metadata never strands an owner
+        if: inputs.lifecycle_journey == 'attach-managed' || env.LIFECYCLE_JOURNEY == 'compound'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --no-build -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyStartDebug_OptionalMetadataTimeoutOrCancellationDoesNotStrandOwner|FullyQualifiedName~LegacyLaunchSummaryTests|FullyQualifiedName~LegacyLaunchCompatibilityTests|FullyQualifiedName~LegacyLaunchCompatibility_InspectsWithoutClaimingAShimSwap'
+
       - name: Check merged restart, timeout and stopped-location contracts without a desktop
         if: inputs.lifecycle_journey == 'restart'
         run: >-

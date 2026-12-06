@@ -54,11 +54,22 @@ def test_nullable_freshness_requires_null_evidence_instead_of_an_absent_key():
         {"error": "debuggee_activity requires state RUNNING", "state": "running"},
         {"error": "window_ms must be an integer from 1 to 30000", "state": "idle"},
         {"state": "running", "data": {"windowMs": 0}},
+        {"error": options.WINDOW_ERROR, "state": "running", "windowMs": 0, "data": {}},
+        {"error": options.WINDOW_ERROR, "state": "running", "success": True},
+        {"error": options.WINDOW_ERROR, "state": "running", "data": {"success": True}},
+        {"error": options.WINDOW_ERROR, "state": "running", "data": {"state": "idle"}},
+        {"error": options.WINDOW_ERROR, "state": "running", "data": {"error": "different"}},
     ],
 )
 def test_window_refusal_requires_argument_failure_without_a_window(body):
     with pytest.raises(ValueError, match="window_ms bounds refusal"):
         options.require_window_refusal(False, body)
+
+
+def test_window_refusal_accepts_agreeing_outer_and_inner_failure():
+    body = {"error": options.WINDOW_ERROR, "state": "running",
+            "data": {"success": False, "error": options.WINDOW_ERROR, "state": "running"}}
+    assert options.require_window_refusal(False, body)["kind"] == "window_ms_out_of_range"
 
 
 def activity_window(window_ms: int) -> dict:
@@ -90,19 +101,23 @@ def test_activity_refuses_a_nearby_window_even_if_its_timing_is_consistent(repor
         options.require_running_window(activity_window(reported), 42, requested)
 
 
-def test_only_released_minimum_may_report_zero_with_independent_client_timing():
+def test_only_released_minimum_may_report_zero_without_proving_a_duration():
     record = activity_window(1)
     record.update(endedAt=record["startedAt"], elapsedMs=0)
     with pytest.raises(ValueError, match="do not establish a 1 ms window"):
         options.require_running_window(record, 42, 1, client_elapsed_ms=1.5)
-    with pytest.raises(ValueError, match="independent one-millisecond bracket"):
-        options.require_running_window(
-            record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=0.7,
-        )
     assert options.require_running_window(
-        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=1.5,
-    ) == "coarse-released-clock"
+        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=0.7,
+    ) == "coarse-released-clock-unproven"
     assert record["elapsedMs"] == 0
+
+
+@pytest.mark.parametrize("window_ms", [1, 1000, 30000])
+def test_a_real_short_measurement_does_not_prove_the_requested_wait(window_ms):
+    record = activity_window(window_ms)
+    elapsed = window_ms - 0.2441
+    record.update(endedAt=record["startedAt"] + elapsed / 1000, elapsedMs=elapsed)
+    assert options.require_running_window(record, 42, window_ms) == "timer-short-unproven"
 
 
 def test_maximum_activity_window_rejects_fabricated_short_timing():

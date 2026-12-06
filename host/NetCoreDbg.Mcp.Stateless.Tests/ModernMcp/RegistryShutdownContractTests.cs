@@ -422,6 +422,78 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyStartDebug_OptionalMetadataTimeoutOrCancellationDoesNotStrandOwner(bool cancel)
+    {
+        using var caller = new CancellationTokenSource();
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        void BlockMetadata()
+        {
+            Interlocked.Increment(ref reads);
+            entered.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+        }
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(),
+            beforeLaunchMetadata: BlockMetadata, launchMetadataClock: clock);
+        harness.EnableLegacyCompat();
+        var args = new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false };
+        await File.WriteAllTextAsync(Path.ChangeExtension(harness.ProgramPath, ".runtimeconfig.json"),
+            """{"runtimeOptions":{"framework":{"name":"Microsoft.WindowsDesktop.App","version":"8.0.0"}}}""");
+        try
+        {
+            var start = harness.CallLegacyAsync("start_debug", args, "metadata-start", caller.Token);
+            await entered.Task.WaitAsync(ObservationTimeout);
+            var state = Content(await harness.CallLegacyAsync("get_debug_state", new JsonObject(), "metadata-state")
+                .WaitAsync(ObservationTimeout));
+            Assert.Equal("initializing", (string?)state["state"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+            if (cancel)
+            {
+                caller.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => start.WaitAsync(ObservationTimeout));
+                harness.AssertNoPublishedSessions();
+                Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+                var retry = Content(await harness.CallLegacyAsync("start_debug", (JsonObject)args.DeepClone(), "metadata-retry")
+                    .WaitAsync(ObservationTimeout));
+                AssertMetadataOmitted(retry);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromSeconds(10));
+                AssertMetadataOmitted(Content(await start.WaitAsync(ObservationTimeout)));
+            }
+
+            var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "metadata-restart")
+                .WaitAsync(ObservationTimeout));
+            AssertMetadataOmitted(restart);
+            Assert.Equal(1, Volatile.Read(ref reads));
+            Assert.Equal(2, (await harness.Fixture.ReadTranscriptAsync()).Count(entry => entry.Command == "launch"));
+            var stop = Content(await harness.CallLegacyAsync("stop_debug", new JsonObject(), "metadata-stop")
+                .WaitAsync(ObservationTimeout));
+            Assert.Null(stop["error"]);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        static void AssertMetadataOmitted(JsonObject response)
+        {
+            Assert.Null(response["error"]);
+            var data = Assert.IsType<JsonObject>(response["data"]);
+            Assert.True((bool?)data["success"]);
+            Assert.True(data.TryGetPropertyValue("app_type", out var appType));
+            Assert.Null(appType);
+            Assert.False(data.ContainsKey("warning"));
+        }
+    }
+
     [Fact]
     public async Task LegacyStartDebug_CancelledAfterAdapterStartup_LeavesNoEffectiveStealthSession()
     {
@@ -6131,7 +6203,8 @@ public sealed class RegistryShutdownContractTests
             bool noDebugger = false, Func<CancellationToken, Task<string?>>? provisioner = null, Action<string>? diagnostic = null,
             Action<object>? jobObservationForTest = null, Action<object>? beforeAttachInitializeForTest = null,
             Action<object>? beforePublishForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
-            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null)
+            Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null,
+            Action? beforeLaunchMetadata = null, TimeProvider? launchMetadataClock = null)
         {
             var previousLaunchGate = Environment.GetEnvironmentVariable(LaunchGateVariable);
             var previousOutputScript = Environment.GetEnvironmentVariable(OutputScriptVariable);
@@ -6152,7 +6225,13 @@ public sealed class RegistryShutdownContractTests
                 var programType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!;
                 var registryType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
                 object registry;
-                if (launchPhaseForTest is not null || launchTerminateForTest is not null || launchWaitForTest is not null)
+                if (beforeLaunchMetadata is not null)
+                {
+                    registry = registryType.GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic,
+                        binder: null, types: [typeof(string), typeof(Action), typeof(TimeProvider)], modifiers: null)!
+                        .Invoke([debuggerPath, beforeLaunchMetadata, launchMetadataClock]);
+                }
+                else if (launchPhaseForTest is not null || launchTerminateForTest is not null || launchWaitForTest is not null)
                 {
                     Assert.NotNull(launchPhaseForTest);
                     Assert.NotNull(launchTerminateForTest);

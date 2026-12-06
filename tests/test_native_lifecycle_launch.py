@@ -61,7 +61,7 @@ def test_shim_selection_requires_live_adapter_module_evidence(tmp_path, monkeypa
     target = {"pid": 42, "birth": 100.2, "role": "fixture", "parent": adapter_id}
     launch = {"pid": 42, "birth": 100.2, "osProcess": target}
     reads = []
-    owned = cast(observer.Owned, SimpleNamespace(known={41: adapter, 42: target},
+    owned = cast(observer.Owned, SimpleNamespace(known={adapter_id: adapter, target_id: target},
                                                 ancestry=lambda _: defect != "external-parent"))
 
     def live(pid, birth):
@@ -615,13 +615,14 @@ def test_payload_unwraps_a_legacy_reply() -> None:
     assert observer.data_of(parsed) == {"success": True, "program": "x"}
 
 
-def test_payload_envelopes_disagreeing_mirrors_are_rejected() -> None:
+@pytest.mark.parametrize("mirror", [{"state": "running"}, {"state": "idle", "data": {"success": 1}}])
+def test_payload_envelopes_disagreeing_mirrors_are_rejected(mirror) -> None:
     with pytest.raises(ValueError, match="disagree"):
         observer.payload(
             {
                 "isError": False,
-                "structuredContent": {"state": "idle"},
-                "content": [{"type": "text", "text": json.dumps({"state": "running"})}],
+                "structuredContent": {"state": "idle", "data": {"success": True}},
+                "content": [{"type": "text", "text": json.dumps(mirror)}],
             }
         )
 
@@ -1033,8 +1034,8 @@ def test_anchor_records_the_spawned_peer_role_and_parent(
 ) -> None:
     _, owned = build(tmp_path, monkeypatch)
     assert owned.anchor == (10, 10.0)
-    assert owned.known[10]["role"] == "peer"
-    assert owned.known[10]["parent"] == (1, 1.0)
+    assert owned.known[owned.anchor]["role"] == "peer"
+    assert owned.known[owned.anchor]["parent"] == (1, 1.0)
 
 
 def test_anchor_refuses_a_peer_that_is_not_this_observers_child(
@@ -1056,7 +1057,7 @@ def test_sample_admits_only_the_anchors_descendants(
     _, owned = build(tmp_path, monkeypatch)
     roles = {row["pid"]: row["role"] for row in owned.sample()}
     assert roles == {20: "adapter", 30: "fixture"}
-    assert 90 not in owned.known
+    assert (90, 90.0) not in owned.known
 
 
 def test_sample_rejects_a_descendant_whose_parent_link_changed(
@@ -1065,9 +1066,24 @@ def test_sample_rejects_a_descendant_whose_parent_link_changed(
     table, owned = build(tmp_path, monkeypatch)
     owned.sample()
     table.rows[30].parent = 90
-    owned.known.pop(30)
-    owned.sample()
-    assert 30 not in owned.known
+    assert not owned.ancestry((30, 30.0))
+    assert owned.sample() == []
+
+
+def test_recycled_pids_keep_the_old_adapter_and_fixture_witnesses(tmp_path, monkeypatch):
+    table, owned = build(tmp_path, monkeypatch)
+    assert len(owned.sample()) == 2
+    for pid in (20, 30):
+        old = table.rows[pid]
+        table.add(FakeProcess(table, pid, old.birth + 10, old.parent,
+                              exe=old.exe_name, arguments=old.argv))
+    assert len(owned.sample()) == 2
+    assert sorted((row["pid"], row["birth"]) for row in owned.known.values()) == [
+        (10, 10.0), (20, 20.0), (20, 30.0), (30, 30.0), (30, 40.0),
+    ]
+    assert owned.current(30)["parent"] == (20, 30.0)
+    assert not owned.ancestry((30, 30.0))
+    assert owned.ancestry((30, 40.0))
 
 
 def test_ancestry_stops_at_the_anchor_and_rejects_a_detached_fixture(
@@ -1093,7 +1109,7 @@ def test_retain_refuses_a_process_with_the_same_name_but_no_link(
         "argv": ["dotnet", "NativePauseApp.dll", *observer.ARGUMENTS],
         "env": {name: "v" for name in observer.FACT_ENVIRONMENT},
     }
-    with pytest.raises(ValueError, match="never admitted"):
+    with pytest.raises(ValueError, match="not an independently live descendant"):
         owned.retain(forged, "g")
 
 
@@ -1389,7 +1405,7 @@ def test_restart_facts_accept_a_recycled_pid_from_a_new_lifetime() -> None:
 
 
 def test_restart_facts_wait_for_a_second_lifetime_instead_of_reusing_the_first() -> None:
-    text = line(facts(pid=4242, startedUnixMs=1_700_000_000_000))
+    text = line(facts(pid=4242, startedUnixMs=1_700_000_000_000)) + "\n"
     with pytest.raises(ValueError, match="never reported its facts"):
         asyncio.run(
             observer.await_facts(
@@ -1647,6 +1663,54 @@ def test_mux_checks_each_effect_on_the_owned_lifetime(monkeypatch, tmp_path, cha
         assert stages["mux"]["ownerStop"]["exitedIdentity"] == target
 
 
+@pytest.mark.parametrize("journey_failed", [False, True])
+def test_observe_preserves_raw_evidence_when_escalated_wait_times_out(tmp_path, monkeypatch, journey_failed):
+    from types import SimpleNamespace
+
+    source = built(tmp_path)
+    root, output = tmp_path / "run", tmp_path / "evidence"
+    root.mkdir()
+    output.mkdir()
+    killed = []
+    frame = {"direction": "received", "id": 3, "result": {}}
+
+    async def wait():
+        raise asyncio.TimeoutError("original peer did not exit")
+
+    async def spawn(*args):
+        return SimpleNamespace(pid=7, wait=wait, kill=lambda: killed.append(7), stderr=None,
+                               stdin=SimpleNamespace(is_closing=lambda: True), stdout=object())
+
+    async def settled():
+        return [{"pid": 8, "birth": 20.0, "role": "adapter"}]
+
+    async def journey(inputs, peer, owned, profile, program, project, stages, shim):
+        peer.frames.append(frame)
+        stages["launches"].append({"pid": 8})
+        if journey_failed:
+            raise ValueError("original launch failure")
+        return {}
+
+    anchor = (7, 10.0)
+    owner = SimpleNamespace(anchor=anchor, known={anchor: {"pid": 7, "birth": 10.0}}, settled=settled)
+    monkeypatch.setattr(observer.Owned, "anchor_at", lambda *args: owner)
+    monkeypatch.setattr(observer, "spawn", spawn)
+    monkeypatch.setattr(observer, "journey", journey)
+    monkeypatch.setattr(observer, "child_environment", lambda *args: {})
+    inputs = observer.Inputs("native", "windows-x64", source, [], source, source, root, output, "sha", "restart")
+    exception = ValueError if journey_failed else asyncio.TimeoutError
+    primary = "original launch failure" if journey_failed else "original peer did not exit"
+    with pytest.raises(exception, match=primary):
+        asyncio.run(observer.observe(inputs))
+    cleanup = json.loads((output / "cleanup.json").read_bytes())
+    observation = json.loads((output / "observation.json").read_bytes())
+    assert killed == [7] and cleanup["eof"] is None and cleanup["remaining"] == [{"pid": 8, "birth": 20.0, "role": "adapter"}]
+    assert primary in observation["failure"] and not observation["complete"]
+    assert cleanup["teardownErrors"] == ["peer EOF: TimeoutError: original peer did not exit"]
+    assert observation["stages"]["launches"] == [{"pid": 8}]
+    assert json.loads((output / "frames.json").read_bytes()) == [frame]
+
+
 @pytest.mark.parametrize("read_failed", [False, True])
 def test_quiet_does_not_substitute_empty_output_for_missing_eof(read_failed):
     from types import SimpleNamespace
@@ -1656,7 +1720,7 @@ def test_quiet_does_not_substitute_empty_output_for_missing_eof(read_failed):
 
     async def read():
         if read_failed:
-            raise TimeoutError
+            raise asyncio.TimeoutError
         return b""
 
     peer = SimpleNamespace(stdin=SimpleNamespace(is_closing=lambda: True),

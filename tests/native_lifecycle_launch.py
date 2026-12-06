@@ -50,6 +50,8 @@ from typing import Any, TypeVar
 
 import psutil
 
+from .native_installed_pair import sha256
+
 from . import native_lifecycle_observations as observations
 from . import native_lifecycle_port_custody as ports
 from . import native_lifecycle_shim_alternate as alternate_shim
@@ -150,11 +152,6 @@ def need(value: T | None, message: str) -> T:
     if value is None:
         raise ValueError(message)
     return value
-
-
-def sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def same_path(left: str | Path, right: str | Path) -> bool:
@@ -381,6 +378,14 @@ def redaction_problems(
 # ------------------------------------------------------------- reply shapes
 
 
+def tool_payload(tool: str, reply: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    if tool in ("start_debug", "restart_debug"):
+        raw = json.dumps(reply, ensure_ascii=False)
+        require(not any(value in raw for value in (*SECRET_VALUES, INHERITED_ENV_VALUE)),
+                "The raw launch reply exposed a fixture environment value")
+    return payload(reply)
+
+
 def payload(reply: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     """Return ``(is_error, payload)`` for either peer's tool result envelope."""
     is_error = reply.get("isError") is True
@@ -393,7 +398,7 @@ def payload(reply: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         parsed = structured
         if isinstance(text, str) and text.strip().startswith("{"):
             require(
-                json.loads(text) == parsed,
+                json.dumps(json.loads(text), sort_keys=True) == json.dumps(parsed, sort_keys=True),
                 "The text mirror and the structured content disagree",
             )
     elif isinstance(text, str):
@@ -582,7 +587,7 @@ class Peer:
     ) -> tuple[bool, dict[str, Any]]:
         reply = await self.await_response(await self.begin_tool(name, arguments), timeout)
         require("result" in reply, f"{name} failed at protocol level: {reply.get('error')}")
-        return payload(reply["result"])
+        return tool_payload(name, reply["result"])
 
 
 # ------------------------------------------------------------ process owners
@@ -624,8 +629,8 @@ class Owned:
         self.host = host
         self.debugger = debugger
         self.program = program
-        self.known: dict[int, dict[str, Any]] = {
-            anchor[0]: {
+        self.known: dict[tuple[int, float], dict[str, Any]] = {
+            anchor: {
                 "pid": anchor[0],
                 "birth": anchor[1],
                 "role": "peer",
@@ -634,6 +639,7 @@ class Owned:
                 "arguments": [],
             }
         }
+        self.latest: dict[int, tuple[int, float]] = {anchor[0]: anchor}
         self.generations: dict[str, tuple[int, float]] = {}
 
     @classmethod
@@ -701,13 +707,15 @@ class Owned:
                     if child_id in seen:
                         continue
                     seen.add(child_id)
-                    next_queue.append(child_id)
-                    existing = self.known.get(child_id[0])
-                    if existing is not None and existing["birth"] == child_id[1]:
+                    existing = self.known.get(child_id)
+                    if existing is not None:
+                        if existing["parent"] == parent_id:
+                            next_queue.append(child_id)
                         continue
                     row = self.admit(child_id, parent_id)
                     if row is not None:
                         fresh.append(row)
+                        next_queue.append(child_id)
             queue = next_queue
         return fresh
 
@@ -733,7 +741,7 @@ class Owned:
         else:
             role = "descendant"
         # Re-read after the metadata calls: the identity must be unchanged.
-        if live(*candidate) is None:
+        if live(*candidate) is None or live(*parent) is None:
             return None
         row = {
             "pid": candidate[0],
@@ -743,28 +751,28 @@ class Owned:
             "image": executable,
             "arguments": arguments,
         }
-        self.known[candidate[0]] = row
+        self.known[candidate] = row
+        self.latest[candidate[0]] = candidate
         return row
+
+    def current(self, pid: int) -> dict[str, Any] | None:
+        """Resolve a PID-only public reply to a proven, independently live incarnation."""
+        candidate = self.latest.get(pid)
+        return self.known[candidate] if candidate is not None and live(*candidate) is not None else None
 
     def ancestry(self, candidate: tuple[int, float]) -> bool:
         """Walk the immediate-parent chain from ``candidate`` up to the anchor identity."""
         current = candidate
         for _ in range(self.MAX_DEPTH):
-            if current == self.anchor:
-                return True
             process = live(*current)
             if process is None:
                 return False
-            parent_pid = int(process.ppid())
-            if parent_pid == self.anchor[0]:
-                if live(*self.anchor) is None:
-                    return False
-                current = self.anchor
-                continue
-            row = self.known.get(parent_pid)
-            if row is None or live(parent_pid, row["birth"]) is None:
+            if current == self.anchor:
+                return True
+            row = self.known.get(current)
+            if row is None or process.ppid() != row["parent"][0]:
                 return False
-            current = (parent_pid, row["birth"])
+            current = row["parent"]
         return False
 
     def live_fixtures(self) -> list[dict[str, Any]]:
@@ -778,8 +786,8 @@ class Owned:
                arguments: tuple[str, ...] = ARGUMENTS) -> dict[str, Any]:
         """Bind one launched generation to exactly one retained, proven fixture identity."""
         row = need(
-            self.known.get(facts["pid"]),
-            f"Fixture PID {facts['pid']} was never admitted as a descendant of the peer",
+            self.current(facts["pid"]),
+            f"Fixture PID {facts['pid']} is not an independently live descendant of the peer",
         )
         require(
             row["role"] == "fixture",
@@ -815,13 +823,13 @@ class Owned:
         descendant of this run's peer, must still be alive at the same identity, must run
         the staged assembly, and must still be linked to the peer's ancestry.
         """
-        row = self.known.get(pid)
+        row = self.current(pid)
         if row is None or row["role"] != "fixture":
             return None
         candidate = (row["pid"], row["birth"])
-        if live(*candidate) is None:
+        process = live(*candidate)
+        if process is None:
             return None
-        process = need(live(*candidate), "The bound fixture died during verification")
         arguments = [str(item) for item in row["arguments"]]
         if not self.names_program(process, arguments):
             return None
@@ -1644,7 +1652,7 @@ async def stop_and_confirm(peer: Peer, owned: Owned, generation: str) -> dict[st
         "generation": generation,
         "state": state_event(idle),
         "idleState": idle,
-        "remainingOwned": [row["pid"] for row in owned.remaining()],
+        "remainingOwned": owned.remaining(),
         "liveFixtures": len(owned.live_fixtures()),
     }
 
@@ -1754,9 +1762,8 @@ def observe_stock_shim(inputs: Inputs, owned: Owned, launch: dict[str, Any],
                        stock: dict[str, str]) -> dict[str, Any]:
     target_id = (launch["pid"], launch["birth"])
     adapter_id = tuple(launch["osProcess"]["parent"])
-    adapter = owned.known.get(adapter_id[0])
-    require(adapter is not None and (adapter["pid"], adapter["birth"]) == adapter_id and
-            adapter["role"] == "adapter" and owned.ancestry(adapter_id),
+    adapter = owned.known.get(adapter_id)
+    require(adapter is not None and adapter["role"] == "adapter" and owned.ancestry(adapter_id),
             "The launched fixture is not a child of an owned stock adapter")
 
     def adapter_process() -> psutil.Process:
@@ -2068,7 +2075,10 @@ async def quiet(peer: Peer, timeout: float = EXIT_TIMEOUT) -> dict[str, Any]:
         code = await asyncio.wait_for(peer.process.wait(), timeout)
     except asyncio.TimeoutError:
         escalated = True
-        peer.process.kill()
+        try:
+            peer.process.kill()
+        except ProcessLookupError:
+            pass  # It exited between the timeout and escalation.
         code = await asyncio.wait_for(peer.process.wait(), timeout)
     try:
         residual = await asyncio.wait_for(peer.stdout.read(), 10)
@@ -2125,10 +2135,12 @@ def require_installed_passive_stop(attach: dict, stopped: tuple[bool, dict]) -> 
 async def sample_sibling(directory: Path, number: int, incarnation: tuple[int, float]) -> dict:
     (directory / f"sample-{number}.request").touch(exist_ok=False)
     path = directory / f"sample-{number}.json"
-    async with asyncio.timeout(12):
-        while not path.is_file():
-            require(live(*incarnation) is not None, "The independently owned fixture exited during observation")
-            await asyncio.sleep(.05)
+    deadline = time.monotonic() + 12
+    while not path.is_file():
+        require(live(*incarnation) is not None, "The independently owned fixture exited during observation")
+        if time.monotonic() >= deadline:
+            raise asyncio.TimeoutError(f"The fixture did not publish sample {number}")
+        await asyncio.sleep(.05)
     reading = json.loads(path.read_bytes())
     validate_attach_sample(reading, number, incarnation)
     require(live(*incarnation) is not None, "The fixture exited before sample verification")
@@ -2191,7 +2203,7 @@ async def attach_sibling(
         owned.sample()
         adapters = [row for row in owned.known.values() if live(row["pid"], row["birth"]) is not None and
                     attached_adapter_matches(Path(row["image"]), inputs.debugger, inputs.peer == "native")]
-        require(len(adapters) == 1 and target.pid not in owned.known,
+        require(len(adapters) == 1 and incarnation not in owned.known,
                 "The peer does not own exactly one verified stock adapter separate from the fixture")
         result["adapter"] = adapters[0]
         stage = Path(adapters[0]["image"]).parent if inputs.peer == "native" else None
@@ -2292,7 +2304,7 @@ def only_entry(rows: list[dict], kind: str, command: str | None = None) -> dict:
 def controlled_identity(row: dict, owned: Owned, parent: tuple[int, float] | None = None) -> tuple[int, float]:
     pid, ticks = row.get("processId"), row.get("processStartTimeUtcTicks")
     require(type(pid) is int and type(ticks) is int, "Controlled process transcript has no PID or birth")
-    known = need(owned.known.get(pid), "Controlled process was not observed in the spawned peer tree")
+    known = need(owned.current(pid), "Controlled process was not observed in the spawned peer tree")
     actual = (pid, known["birth"])
     birth_ms = (ticks - 621355968000000000) / 10_000
     require(abs(birth_ms - actual[1] * 1000) <= BIRTH_TOLERANCE_MS and owned.ancestry(actual),
@@ -2358,11 +2370,13 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
         stop_id = await peer.begin_tool("stop_debug", {})
         frame_start = len(peer.frames)
         reader = asyncio.create_task(drain_stop_frames(peer, stop_id, child, proof))
-        async with asyncio.timeout(12):
-            while not any(row.get("kind") == "request" and row.get("command") == "disconnect"
-                          for row in adapter_transcript(transcript)):
-                require(live(*adapter) is not None, "Adapter exited before receiving the stop request")
-                await asyncio.sleep(.01)
+        deadline = time.monotonic() + 12
+        while not any(row.get("kind") == "request" and row.get("command") == "disconnect"
+                      for row in adapter_transcript(transcript)):
+            require(live(*adapter) is not None, "Adapter exited before receiving the stop request")
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError("Adapter did not receive the stop request")
+            await asyncio.sleep(.01)
         disconnect = only_entry(adapter_transcript(transcript), "request", "disconnect")
         args = json.loads(disconnect["arguments"])
         require(args.get("restart", False) is False and args.get("terminateDebuggee") is True,
@@ -2378,9 +2392,12 @@ async def stop_overlap(inputs: Inputs, peer: Peer, owned: Owned, program: Path, 
                 "A held process exited or replied before its release")
         release.touch(exist_ok=False)
         proof["releaseFrameCount"] = len(peer.frames)
-        async with asyncio.timeout(EXIT_TIMEOUT):
+        async def wait_for_exit():
             await reader
-            require(await peer.process.wait() == 0, "Peer did not exit naturally with code zero after EOF")
+            return await peer.process.wait()
+
+        require(await asyncio.wait_for(wait_for_exit(), EXIT_TIMEOUT) == 0,
+                "Peer did not exit naturally with code zero after EOF")
         proof["stop"] = stop_overlap_reply(
             [row for row in peer.frames[frame_start:] if row["direction"] == "received"], stop_id
         )
@@ -2589,7 +2606,7 @@ def mux_reply(
     require(reply.get("jsonrpc") == "2.0" and "error" not in reply and
             isinstance(reply.get("result"), dict),
             f"{tool} request {request_id} did not return a tool result: {reply}")
-    return payload(reply["result"])
+    return tool_payload(tool, reply["result"])
 
 
 def require_mux_refusal(tool: str, body: dict, owner: str) -> str:
@@ -2907,9 +2924,16 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     peer = Peer(process, frames, mux_session=MUX_OWNER if inputs.journey == "mux" else None)
     outcome: dict[str, Any] | None = None
     failure: BaseException | None = None
-    spoken: dict[str, Any] = {}
+    spoken: dict[str, Any] | None = None
     diagnostics = ""
-    remaining: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] | None = None
+    teardown_errors = []
+
+    def record_teardown(step, error):
+        nonlocal failure
+        teardown_errors.append(f"{step}: {type(error).__name__}: {error}")
+        if failure is None:
+            failure = error
     # Every stage is recorded the moment it is proven, so an observation that fails later
     # still carries the starts that already passed instead of only the failure text.
     stages: dict[str, Any] = {
@@ -2931,24 +2955,43 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         failure = caught
     finally:
         # One shutdown path: ask the peer to close, let it clean up, then read what it left.
-        spoken = await quiet(peer)
-        diagnostics = await recover(process)
-        remaining = await owned.settled()
+        try:
+            spoken = await quiet(peer)
+        except (Exception, asyncio.CancelledError) as error:
+            record_teardown("peer EOF", error)
+        try:
+            diagnostics = await recover(process)
+        except (Exception, asyncio.CancelledError) as error:
+            record_teardown("peer stderr", error)
+        try:
+            remaining = await owned.settled()
+        except (Exception, asyncio.CancelledError) as error:
+            record_teardown("owned process census", error)
         custody = stages.get("portCustody")
-        if custody is not None:
-            ports.snapshot(custody, "afterEof", live)
-            custody["residual"] = ports.residual(custody, psutil.net_connections)
+        if custody is not None and spoken is not None and spoken["stdout_eof"] and spoken["exit_code"] is not None:
+            try:
+                ports.snapshot(custody, "afterEof", live)
+                custody["residual"] = ports.residual(custody, psutil.net_connections)
+            except Exception as error:
+                record_teardown("port census", error)
         if failure is None:
             try:
+                assert spoken is not None and remaining is not None
+                require(not spoken["escalated"] and spoken["exit_code"] == 0 and spoken["stdout_eof"],
+                        f"Unclean peer EOF: {spoken['exit_code']} {diagnostics}")
+                require(not spoken["residual_stdout"].strip() and
+                        (inputs.journey != "mux" or not spoken["residual_stdout"]),
+                        "Unexpected stdout after the last reply")
+                require(not remaining, f"Owned processes outlived the peer: {remaining}")
                 if shim is not None:
                     alternate_shim.require_teardown(shim, stages["shimSelection"], spoken, remaining)
                 elif inputs.journey == "startup-failure":
                     startup_failure.require_teardown(stages[startup_failure.STAGE], spoken, remaining)
                 if inputs.journey in ports.SCOPES:
-                    ports.verify_record(custody, inputs.journey, stages, owned.known[owned.anchor[0]],
+                    ports.verify_record(custody, inputs.journey, stages, owned.known[owned.anchor],
                                         owned.known.values(), spoken, remaining, frames)
             except Exception as error:
-                failure = error
+                record_teardown("verify teardown", error)
         write_evidence(inputs.output, "frames.json", frames)
         if diagnostics:
             (inputs.output / "peer.stderr").write_text(diagnostics, encoding="utf-8")
@@ -2958,10 +3001,11 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
             {
                 "eof": spoken,
                 "remaining": remaining,
-                "peerIdentity": owned.known[owned.anchor[0]],
+                "peerIdentity": owned.known[owned.anchor],
                 "observedProcesses": list(owned.known.values()),
                 "diagnostics": diagnostics,
                 "stages": stages,
+                "teardownErrors": teardown_errors,
                 "failure": None if failure is None else f"{type(failure).__name__}: {failure}",
             },
         )
@@ -2980,14 +3024,6 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         )
         raise failure
     assert outcome is not None
-    require(not spoken["escalated"] and spoken["exit_code"] == 0,
-            f"Unclean peer EOF: {spoken['exit_code']} {diagnostics}")
-    if inputs.journey == "mux":
-        require(spoken["stdout_eof"] and not spoken["residual_stdout"],
-                "The mux peer did not prove clean stdout EOF after the last reply")
-    else:
-        require(not spoken["residual_stdout"].strip(), "Unexpected stdout after the last reply")
-    require(not remaining, f"Owned processes outlived the peer: {remaining}")
     outcome["eof"] = {"exit_code": 0, "remaining": 0}
     if custody is not None:
         outcome["portCustody"] = custody

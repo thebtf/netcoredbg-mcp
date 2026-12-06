@@ -141,7 +141,7 @@ def _archive_files(path: Path) -> tuple[File, ...]:
     seen = set()
     total = 0
     with path.open("rb") as stream:
-        require(hashlib.file_digest(stream, "sha256").hexdigest() == trusted_hash,
+        require(pair.stream_sha256(stream) == trusted_hash,
                 "The Samsung stock ZIP does not match the pinned release")
         with zipfile.ZipFile(stream) as archive:
             for entry in archive.infolist():
@@ -310,9 +310,7 @@ def observe_selection(fixture: Fixture, owned: Owned, launch: dict, *,
     require(owned.generations.get(launch["generation"]) == target_id,
             "The target is not the retained launch generation")
     adapter_id = tuple(launch["osProcess"]["parent"])
-    adapter = witness.need(owned.known.get(adapter_id[0]), "The target parent was never observed")
-    require((adapter["pid"], adapter["birth"]) == adapter_id,
-            "The target parent is not an observed adapter incarnation")
+    adapter = witness.need(owned.known.get(adapter_id), "The target parent incarnation was never observed")
     image = Path(adapter["image"])
     require(image.is_absolute(), "The adapter image must have an absolute loader path")
     stage = None

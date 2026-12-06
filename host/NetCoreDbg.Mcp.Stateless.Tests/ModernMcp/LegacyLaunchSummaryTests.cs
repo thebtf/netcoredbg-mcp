@@ -18,8 +18,11 @@ public sealed class LegacyLaunchSummaryTests
         .GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.DapLaunchProfileMetadata", throwOnError: true)!;
     private const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
 
-    private static string? Detect(string program) =>
-        (string?)SummaryType.GetMethod("DetectAppType", Static)!.Invoke(null, [program]);
+    private static (string? AppType, string? Warning) ReadMetadata(string program, string? debugger = null) =>
+        ((string?, string?))SummaryType.GetMethod("ReadMetadata", Static)!
+            .Invoke(null, [program, debugger, CancellationToken.None])!;
+
+    private static string? Detect(string program) => ReadMetadata(program).AppType;
 
     private static string? StartMessage(string? appType) =>
         (string?)SummaryType.GetMethod("StartMessage", Static)!.Invoke(null, [appType]);
@@ -112,6 +115,97 @@ public sealed class LegacyLaunchSummaryTests
             Assert.Null(Detect(program));
 
             Assert.Null(Detect(Path.Combine(scratch, "absent", "MyApp.dll")));
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Fact]
+    public void ReadBounded_FileGrowthCannotRaiseTheReadBudget()
+    {
+        using var stream = new GrowingMetadataStream();
+        var read = SummaryType.GetMethod("ReadBounded", Static)!;
+        var failure = Assert.Throws<TargetInvocationException>(() => read.Invoke(null, [stream]));
+        Assert.IsType<IOException>(failure.InnerException);
+        Assert.Equal(2, stream.RequestedBytes);
+    }
+
+    private sealed class GrowingMetadataStream() : MemoryStream("{}"u8.ToArray())
+    {
+        private bool _lengthSampled;
+        public int RequestedBytes { get; private set; }
+
+        public override long Length
+        {
+            get
+            {
+                if (_lengthSampled) return 16 * 1024 * 1024 + 1;
+                _lengthSampled = true;
+                return base.Length;
+            }
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            RequestedBytes += buffer.Length;
+            return base.Read(buffer);
+        }
+    }
+
+    [Theory]
+    [InlineData(".runtimeconfig.json", """{"runtimeOptions":{"framework":{"name":"Microsoft.WindowsDesktop.App"}}}""")]
+    [InlineData(".deps.json", """{"targets":{"net8.0":{"Avalonia.Desktop/11.0.0":{}}}}""")]
+    public async Task ReadMetadata_RejectsUsableJsonPastTheFileBound(string suffix, string json)
+    {
+        const int maximumBytes = 16 * 1024 * 1024;
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var program = Path.Combine(scratch, "MyApp.dll");
+            var path = Path.Combine(scratch, "MyApp" + suffix);
+            var prefix = System.Text.Encoding.UTF8.GetBytes(json);
+            var padding = new byte[4096];
+            Array.Fill(padding, (byte)' ');
+            using (var file = File.Create(path))
+            {
+                file.Write(prefix);
+                for (var remaining = maximumBytes - prefix.Length; remaining > 0; remaining -= padding.Length)
+                    file.Write(padding, 0, Math.Min(remaining, padding.Length));
+            }
+            Assert.Equal("gui", Detect(program));
+            using (var file = File.Open(path, FileMode.Append)) file.WriteByte((byte)' ');
+            Assert.Null(Detect(program));
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadMetadata_ReportsOnlyABoundedSelectedWindowsShim(bool bom)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            var program = Path.Combine(scratch, "MyApp.dll");
+            var debugger = Path.Combine(scratch, "netcoredbg.exe");
+            var shim = Path.Combine(scratch, "dbgshim.dll");
+            File.Copy(typeof(System.Text.Json.JsonDocument).Assembly.Location, shim);
+            var shimMajor = System.Diagnostics.FileVersionInfo.GetVersionInfo(shim).FileMajorPart;
+            Assert.True(shimMajor > 0);
+            await File.WriteAllTextAsync(Path.ChangeExtension(program, ".runtimeconfig.json"),
+                $$$"""
+                {"runtimeOptions":{"frameworks":[{"name":"Microsoft.WindowsDesktop.App","version":"{{{shimMajor}}}.0.0"},
+                {"name":"Microsoft.NETCore.App","version":"{{{shimMajor + 1}}}.0.0"}]}}
+                """, new System.Text.UTF8Encoding(bom));
+
+            var metadata = ReadMetadata(program, debugger);
+            var expectedAppType = bom ? null : "gui";
+            Assert.Equal(expectedAppType, metadata.AppType);
+            Assert.Contains($"dbgshim is v{shimMajor}.x but target is .NET {shimMajor + 1}", metadata.Warning);
+            using (var file = File.OpenWrite(shim)) file.SetLength(16 * 1024 * 1024 + 1);
+            Assert.Equal((expectedAppType, (string?)null), ReadMetadata(program, debugger));
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }

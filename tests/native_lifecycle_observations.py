@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,7 @@ MISMATCH_LABEL = "ncd037-not-this-target"
 # at least one even when the reading starts just after one.
 ACTIVITY_WINDOW_MS = 2500
 HEARTBEAT_PREFIX = "NATIVE_PAUSE_HEARTBEAT iteration="
+HEARTBEAT_LINE = re.compile(rf"^{re.escape(HEARTBEAT_PREFIX)}([1-9][0-9]*)\r?\n", re.MULTILINE)
 
 # ``debuggee_activity`` promises a bounded window, not a minimum: the released tool sleeps
 # ``window_ms / 1000`` and reports the unrounded monotonic difference, and the native host
@@ -327,15 +329,14 @@ def expected_inspection(
     reports ``unknown`` with a warning that names the reason. The wheel replaces the shared
     copy, so the same evidence is ``compatible_after_swap`` for it.
     """
-    target_known = record["targetRuntime"].get("status") == "known"
-    active_known = record["activeDbgshim"].get("status") == "known"
+    target, active = record["targetRuntime"], record["activeDbgshim"]
+    target_known = target.get("status") == "known"
+    active_known = active.get("status") == "known"
+    require(not target_known or type(target.get("major")) is int, "The target runtime's known major must be an integer")
+    require(not active_known or type(active.get("major")) is int, "The active dbgshim's known major must be an integer")
     candidate_status = record["cachedCandidate"].get("status")
     selected = record["cachedCandidate"].get("path") is not None
-    same_major = (
-        target_known
-        and active_known
-        and record["targetRuntime"].get("major") == record["activeDbgshim"].get("major")
-    )
+    same_major = target_known and active_known and target["major"] == active["major"]
 
     if not target_known:
         return {"verdict": "unknown", "compatible": None, "willMutateSharedDebugger": False}
@@ -711,7 +712,7 @@ def require_mismatched_freshness(
 
 
 def require_activity(record: dict[str, Any], pid: int, window_ms: int) -> dict[str, Any]:
-    """A running window of the requested length on the owned PID that emitted output."""
+    """A plausible measurement for the requested window on the owned PID that emitted output."""
     require(
         record["windowMs"] == window_ms,
         f"The activity reply observed {record['windowMs']} ms, not {window_ms}",
@@ -786,25 +787,23 @@ def require_activity(record: dict[str, Any], pid: int, window_ms: int) -> dict[s
     }
 
 
+def heartbeat_iterations(text: str, *, start: int = 0) -> list[int]:
+    return [int(match[1]) for match in HEARTBEAT_LINE.finditer(text, start)]
+
+
 def require_heartbeat(before: str, after: str) -> dict[str, Any]:
-    """The interval really produced new fixture output, not merely a nonzero counter."""
-    observed_before = before.count(HEARTBEAT_PREFIX)
-    observed_after = after.count(HEARTBEAT_PREFIX)
-    require(
-        observed_after > observed_before,
-        f"No new heartbeat arrived during the window "
-        f"({observed_before} -> {observed_after})",
-    )
-    fresh = [
-        line.strip()
-        for line in after.splitlines()
-        if line.strip().startswith(HEARTBEAT_PREFIX)
-    ]
+    """Require a complete advancing heartbeat written after the first output snapshot."""
+    require(after.startswith(before), "No new heartbeat can be attributed to a replaced output buffer")
+    previous = heartbeat_iterations(before)
+    fresh = heartbeat_iterations(after, start=len(before))
+    require(bool(fresh) and fresh[0] > max(previous, default=0) and
+            all(first < second for first, second in zip(fresh, fresh[1:])),
+            "No new heartbeat advanced during the window")
     return {
-        "before": observed_before,
-        "after": observed_after,
-        "new": observed_after - observed_before,
-        "sample": fresh[-1] if fresh else None,
+        "before": len(previous),
+        "after": len(previous) + len(fresh),
+        "new": len(fresh),
+        "sample": f"{HEARTBEAT_PREFIX}{fresh[-1]}",
     }
 
 

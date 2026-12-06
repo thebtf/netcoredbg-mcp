@@ -83,7 +83,9 @@ def test_originals_replay_preserves_controlled_released_error_and_named_gaps(pla
     assert released["exchanges"][-1]["reply"]["id"] == released["exchanges"][-1]["request"]["id"]
     assert released["targetExitedBeforeEof"] and native["targetExitedBeforeEof"]
     assert released["hygieneExplicit"] is None and native["hygieneExplicit"] is None
-    expected_paths = {"scopes/owner-tools/raw/reference/observation.json", "managed/attach.trx"}
+    expected_paths = {"scopes/owner-tools/raw/reference/observation.json", "managed/attach.trx",
+                      *(f"scopes/startup-failure/raw/{side}/startup-failure-dap.jsonl"
+                        for side in ("reference", "candidate"))}
     assert {gap["path"] for gap in traces["gaps"] if "omitted live hygieneExplicit" in gap["error"]} == {
         "scopes/owner-tools/raw/reference/witnesses/hygiene-oracle",
         "scopes/owner-tools/raw/candidate/witnesses/hygiene-oracle",

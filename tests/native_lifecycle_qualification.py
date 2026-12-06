@@ -49,7 +49,9 @@ def tools_on_wire(frames: list[dict]) -> dict[str, list[dict]]:
             call = {"request": frame, "response": None}
             by_id[request_id] = call
             by_name.setdefault(frame["params"]["name"], []).append(call)
-        elif direction == "received" and (request_id := frame.get("id")) in by_id:
+        elif (direction == "received" and "method" not in frame
+              and type(request_id := frame.get("id")) is int and request_id in by_id
+              and (("result" in frame) != ("error" in frame))):
             call = by_id[request_id]
             require(call["response"] is None, "Duplicate tool response")
             call["response"] = frame
