@@ -1254,6 +1254,61 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_PublicStopRetiresAcknowledgedArmBeforeDisconnect()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", SetBreakpointsResponseMode: "hold-first-runtime"));
+        harness.EnableLegacyCompat();
+        const string owner = "acknowledged-arm-owner";
+        var source = harness.ProgramPath;
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner, observation.Token));
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "ack-arm-launch");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+        var program = new JsonObject
+        {
+            ["probe"] = new JsonObject { ["kind"] = "debug.tracepoint", ["file"] = source, ["line"] = 8, ["expression"] = "6 * 7" },
+            ["tracepoint_guard"] = new JsonObject { ["cleanup"] = new JsonObject { ["operations"] = new JsonArray("debug.tracepoint.remove") } },
+        };
+        int before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+        var run = await Call("runtime_smoke_run_probe", program, "ack-arm-run");
+        string runId = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+        await harness.Fixture.WaitForTranscriptKindAsync("runtime-breakpoints-response-gated", observation.Token);
+        var breakpointGate = harness.LegacyBreakpointUpdateGate;
+        Task<JsonObject> stop;
+        await harness.LegacyGate.WaitAsync(observation.Token);
+        try
+        {
+            stop = Call("stop_debug", new JsonObject(), "ack-arm-stop");
+            Assert.False(stop.IsCompleted);
+            harness.Fixture.ReleaseNextResponse();
+            await breakpointGate.WaitAsync(observation.Token);
+            breakpointGate.Release();
+        }
+        finally
+        {
+            harness.Fixture.ReleaseNextResponse();
+            harness.LegacyGate.Release();
+        }
+        var stopped = await stop.WaitAsync(observation.Token);
+        Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        var result = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "ack-arm-result");
+        Assert.Equal("STOPPED", (string?)result["data"]?["lifecycle_status"]);
+        Assert.Equal("PASS", (string?)result["data"]?["cleanup"]?["status"]);
+        Assert.Equal(1, (int?)result["data"]?["cleanup"]?["tracepoints_removed"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(before)
+            .Where(static item => item.Kind == "request" && item.Command is "setBreakpoints" or "disconnect").ToArray();
+        Assert.Equal(new[] { "setBreakpoints", "setBreakpoints", "disconnect" }, effects.Select(item => item.Command));
+        using var removal = JsonDocument.Parse(Assert.IsType<string>(effects[1].RawPayload));
+        Assert.Equal(0, removal.RootElement.GetProperty("arguments").GetProperty("breakpoints").GetArrayLength());
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_TracepointGuardRetainsUnacknowledgedArmOnStop()
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
@@ -3055,6 +3110,65 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("IMPASSE", finished["data"]?["status"]?.GetValue<string>());
         var retried = Content(await harness.CallLegacyAsync("stop_debug", new JsonObject(), "stop-debug-drained"));
         Assert.True(retried["data"]?["success"]?.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "pending-cleanup-owner";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        object? effect = null;
+        MethodInfo? execute = null;
+        async Task<JsonObject> Run(JsonObject plan, CancellationToken token)
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return await Assert.IsAssignableFrom<Task<JsonObject>>(execute!.Invoke(null, [plan, token, null, effect]));
+        }
+        var (runs, type) = ControlledSmokeRuns(Run);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        harness.ReplaceSmokeRuns(runs);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+        var launched = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "pending-cleanup-launch");
+        Assert.True((bool?)launched["data"]?["success"], launched.ToJsonString());
+        using (var observation = new CancellationTokenSource(ObservationTimeout))
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"held","transitions":[{"action":{"kind":"noop"}}]}],
+             "cleanup":{"steps":[{"kind":"debug.stop"},{"kind":"process.registry.assert_empty"}]}}
+            """)!.AsObject();
+        effect = harness.CaptureSmokeEffect(plan, owner);
+        execute = type.Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner", throwOnError: true)!
+            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Single(method => method.Name == "RunAsync" && method.GetParameters().Length == 4);
+        var start = Assert.IsType<JsonObject>(type.GetMethod("StartWithRunner", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(runs, [plan, owner, (Func<JsonObject, CancellationToken, Task<JsonObject>>)Run, effect]));
+        string runId = Assert.IsType<string>((string?)start["run_id"]);
+        try
+        {
+            await entered.Task.WaitAsync(ObservationTimeout);
+            var pending = await Call("stop_debug", new JsonObject(), "pending-cleanup-public-stop");
+            Assert.Contains("debugger stop was not attempted", (string?)pending["error"]);
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+            var live = await Call("cleanup_processes", new JsonObject(), "pending-cleanup-still-live");
+            Assert.True((int?)live["data"]?["alive"] > 0, live.ToJsonString());
+        }
+        finally { release.TrySetResult(); }
+        _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "pending-cleanup-wait");
+        var final = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "pending-cleanup-result");
+        Assert.Equal("STOPPED", (string?)final["data"]?["lifecycle_status"]);
+        Assert.Equal("PASS", (string?)final["data"]?["cleanup"]?["status"]);
+        Assert.Equal(0, (int?)final["data"]?["cleanup"]?["process_registry_after"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+        var again = await Call("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "pending-cleanup-next-run");
+        Assert.Equal("PASS", (string?)again["data"]?["status"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
     }
 
     [Fact]
@@ -6985,6 +7099,13 @@ public sealed class RegistryShutdownContractTests
                 .Invoke(registry, [resourceServer, uri, true, cancellationToken])!;
         public string LegacySessionId => Assert.IsType<string>(registry.GetType()
             .GetField("_legacySessionId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
+        public object CaptureSmokeEffect(JsonObject plan, string owner)
+        {
+            var type = registry.GetType();
+            var generation = Assert.IsType<long>(type.GetField("_legacySessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
+            return type.GetMethod("CreateLegacySmokeEffect", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(registry, [plan, generation, LegacySessionId, owner])!;
+        }
         public Func<JsonObject, CancellationToken, Task<JsonObject>> CaptureSmokeOutputObserver(JsonObject plan, string owner)
         {
             var type = registry.GetType();
@@ -6993,14 +7114,14 @@ public sealed class RegistryShutdownContractTests
             Assert.NotNull(method);
             return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner, null, null]));
         }
-        public SemaphoreSlim LegacySessionAdmissionGate
+        public SemaphoreSlim LegacySessionAdmissionGate => LegacySessionGate("_callStackAdmissionGate");
+        public SemaphoreSlim LegacyBreakpointUpdateGate => LegacySessionGate("_breakpointUpdateGate");
+
+        private SemaphoreSlim LegacySessionGate(string field)
         {
-            get
-            {
-                var sessions = registry.GetType().GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
-                var session = sessions.GetType().GetProperty("Item")!.GetValue(sessions, [LegacySessionId])!;
-                return Assert.IsType<SemaphoreSlim>(session.GetType().GetField("_callStackAdmissionGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session));
-            }
+            var sessions = registry.GetType().GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
+            var session = sessions.GetType().GetProperty("Item")!.GetValue(sessions, [LegacySessionId])!;
+            return Assert.IsType<SemaphoreSlim>(session.GetType().GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session));
         }
 
         public async Task WaitForLegacyCompositeEvaluationAsync(CancellationToken cancellationToken)
