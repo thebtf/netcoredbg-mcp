@@ -1762,6 +1762,61 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string schema = "netcoredbg.runtime_smoke.diagnostics.v1";
+        const string marker = "from-diagnostic-file-only";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "app-diagnostic.json");
+        var plan = FileJsonSmokePlan(path, "unused");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "app_diagnostics",
+            ["phase"] = "after",
+            ["schema"] = schema,
+            ["app"] = new JsonObject { ["name"] = "Declared" },
+            ["status"] = "PASS",
+            ["observations"] = new JsonArray(),
+            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+            ["wait_json"] = new JsonObject
+            {
+                ["path"] = path,
+                ["condition"] = new JsonObject { ["jsonpath"] = "$.observations[0].value.ready", ["expected"] = true },
+                ["timeout_ms"] = 0,
+            },
+        });
+        JsonObject Args() => new() { ["plan"] = plan.DeepClone() };
+        var admitted = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Args(), "validate-diagnostics"));
+        Assert.True((bool?)admitted["data"]?["can_run"]);
+        Assert.Null(admitted["data"]?["run_id"]);
+
+        async Task<JsonNode?> Observe(bool ready)
+        {
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
+            {
+                schema, app = new { name = "ReportingFixture" }, status = "PASS",
+                observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { ready, marker } } },
+            }));
+            var response = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), ready ? "diagnostics-ready" : "diagnostics-unready"));
+            return response["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        }
+        var blocked = await Observe(false);
+        Assert.Equal("BLOCKED", (string?)blocked?["status"]);
+        Assert.Equal("diagnostic JSON condition not satisfied", (string?)blocked?["reason"]);
+        Assert.False((bool?)blocked?["value"]?["wait_json"]?["condition"]?["value"]);
+        var observed = await Observe(true);
+        Assert.Equal("PASS", (string?)observed?["status"]);
+        Assert.Equal("diagnostic:app_diagnostics:ReportingFixture", (string?)observed?["evidence_ref"]);
+        Assert.True((bool?)observed?["value"]?["wait_json"]?["condition"]?["matched"]);
+        Assert.Equal(marker, (string?)observed?["value"]?["observations"]?[0]?["value"]?["marker"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_LargeSelectionErrorKeepsEarlierDurableEvidence()
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
