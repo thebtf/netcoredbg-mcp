@@ -47,6 +47,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-phases' && 'Installed before and after smoke probes / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions / NCD-044' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -128,6 +129,7 @@ on:
             smoke-plan-files,
             smoke-state-matrix,
             smoke-file-phases,
+            smoke-transitions,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -900,7 +902,7 @@ jobs:
 
   smoke-plan-files:
     name: ${{ inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases')
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-transitions')
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -933,6 +935,14 @@ jobs:
           -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise ordered smoke transitions and their response budget
+        if: inputs.scope == 'smoke-transitions'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitions|FullyQualifiedName~FileJsonResponseBudgetTests'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
         if: always()
         uses: actions/upload-artifact@v7
@@ -941,11 +951,11 @@ jobs:
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope != 'preflight'
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-transitions'
         with:
           python-version: "3.12"
       - name: Install isolated comparison dependencies
-        if: inputs.scope != 'preflight'
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-transitions'
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Check the diagnostic failure controls
         if: inputs.scope == 'smoke-plan-files'
