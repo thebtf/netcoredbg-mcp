@@ -3043,6 +3043,31 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_ActionLatencyThresholdRejectsAnUnreportablePlanBeforeAdmission()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var plan = JsonNode.Parse("""
+            {"schema": "netcoredbg.runtime_smoke.v2",
+             "metrics_thresholds": {"action_latency_ms": {"max": 0}},
+             "cases": [{"transitions": [{"action": {"kind": "noop"}, "probes": []}]}]}
+            """)!.AsObject();
+        plan["metrics_thresholds"]!["action_latency_ms"]!["large_ignored_field"] = new string('x', 250_000);
+        var steps = new JsonArray();
+        for (int index = 0; index < 16; index++)
+            steps.Add(new JsonObject { ["kind"] = "process.registry.assert_empty" });
+        plan["cleanup"] = new JsonObject { ["steps"] = steps };
+        var args = new JsonObject { ["plan"] = plan };
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", args, "oversized-limit-validate"));
+        Assert.False((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Equal("metric thresholds exceed the native response budget", (string?)validation["data"]?["reason"]);
+        var start = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan", args, "oversized-limit-start"));
+        Assert.Null(start["data"]?["run_id"]);
+        Assert.Equal("BLOCKED", (string?)start["data"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [Theory]
     [InlineData("complete", "PASS", 3, 3, "third")]
     [InlineData("failed-probe", "FAIL", 2, 2, "second")]
@@ -4456,10 +4481,11 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    [InlineData(null)]
-    public async Task LegacyRuntimeSmoke_V2FixtureRestoreCleanupRetainsRefusalAndHonorsCaseStopPolicy(bool? stopOnFailure)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(null, false)]
+    [InlineData(true, true)]
+    public async Task LegacyRuntimeSmoke_V2FixtureRestoreCleanupRetainsRefusalAndHonorsCaseStopPolicy(bool? stopOnFailure, bool threshold)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         const string owner = "v2-restore-policy-owner";
@@ -4482,6 +4508,7 @@ public sealed class RegistryShutdownContractTests
 
         var plan = FileJsonSmokePlan(fixture, "before-cleanup");
         if (stopOnFailure is bool flag) plan["stop_on_first_failed_assertion"] = flag;
+        if (threshold) plan["metrics_thresholds"] = JsonNode.Parse("""{"action_latency_ms":{"max":-1}}""");
         var cases = plan["cases"]!.AsArray();
         var first = cases[0]!.AsObject();
         first["id"] = firstId;
@@ -4512,15 +4539,22 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(runId, (string?)result["run_id"]);
         Assert.True((bool?)result["final"], reply.ToJsonString());
         Assert.Equal("FAIL", (string?)result["status"]);
-        bool stopped = stopOnFailure == true;
-        Assert.Equal(stopped ? "case cleanup failed" : "teardown failed", (string?)result["reason"]);
+        bool stopped = threshold || stopOnFailure == true;
+        Assert.Equal(threshold ? "metric threshold exceeded" : stopped ? "case cleanup failed" : "teardown failed", (string?)result["reason"]);
         Assert.Equal(stopped ? 1 : 2, (int?)result["action_count"]);
         Assert.False(Path.Exists(missingParent));
         Assert.Equal(restoredBytes, await File.ReadAllTextAsync(fixture));
 
         var executed = Assert.IsType<JsonArray>(result["cases"]);
         Assert.Equal(stopped ? new[] { firstId } : new[] { firstId, nextId }, executed.Select(item => (string?)item?["id"]));
-        Assert.Equal("PASS", (string?)executed[0]?["status"]);
+        Assert.Equal(threshold ? "FAIL" : "PASS", (string?)executed[0]?["status"]);
+        if (threshold)
+        {
+            var violation = Assert.Single(Assert.IsType<JsonArray>(executed[0]?["failed_assertions"]));
+            Assert.Equal("metric_threshold", (string?)violation?["kind"]);
+            var transition = Assert.Single(Assert.IsType<JsonArray>(executed[0]?["transitions"]));
+            Assert.Equal("PASS", (string?)transition?["status"]);
+        }
         Assert.Equal("before-cleanup", (string?)executed[0]?["after"]?["file.json.run_id"]);
         var caseCleanup = Assert.IsType<JsonObject>(executed[0]?["cleanup"]);
         Assert.Equal(firstId, (string?)caseCleanup["case_id"]);

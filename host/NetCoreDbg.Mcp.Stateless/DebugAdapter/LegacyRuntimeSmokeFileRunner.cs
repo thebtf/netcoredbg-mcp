@@ -110,6 +110,18 @@ internal static class LegacyRuntimeSmokeFileRunner
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
         string? reason = Unsupported(plan, generated, executable, out planCleanup, out baseline);
+        if (reason is null && plan?["metrics_thresholds"] is JsonObject thresholds)
+        {
+            var rule = thresholds[ActionLatency] as JsonObject;
+            long budget = CaseEvidenceBudget(planCleanup, LatencyBound.Read(rule?["max"]), LatencyBound.Read(rule?["min"]));
+            if (BoundedBytes(thresholds, budget) is null) reason = "metric thresholds exceed the native response budget";
+            else
+            {
+                var empty = CreateRunResult(result, thresholds);
+                UpdateRunSummary(empty, "PASS", "runtime smoke v2 scenario passed", int.MaxValue, long.MaxValue);
+                if (BoundedBytes(empty, budget) is null) reason = "metric thresholds exceed the native response budget";
+            }
+        }
         if (reason is not null)
         {
             result["status"] = "BLOCKED";
@@ -139,8 +151,6 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (metricsThresholds[metric] is JsonObject rule &&
                     (LatencyBound.Read(rule["min"]) is not null || LatencyBound.Read(rule["max"]) is not null))
                     return $"case metric threshold requires unsupported metric: {metric}";
-            if (BoundedBytes(metricsThresholds, MaxEvidenceBytes - 1024) is null)
-                return "metric thresholds exceed the native response budget";
         }
         var generatedDiagnostics = root["diagnostics"] is JsonObject diagnostics && diagnostics["app_diagnostics"] is JsonObject app
             ? app["diagnostic_launch"] as JsonObject : null;
@@ -629,41 +639,20 @@ internal static class LegacyRuntimeSmokeFileRunner
         var latencyRule = metricsThresholds?[ActionLatency] as JsonObject;
         var maxLatency = LatencyBound.Read(latencyRule?["max"]);
         var minLatency = LatencyBound.Read(latencyRule?["min"]);
-        long thresholdEvidenceReserve = (maxLatency is { } maximum ? BoundBytes(maximum, "max") : 0) +
-            (minLatency is { } minimum ? BoundBytes(minimum, "min") : 0);
+        long evidenceBudget = CaseEvidenceBudget(planCleanup, maxLatency, minLatency);
         var budgets = plan!["budgets"] as JsonObject;
         BigInteger? maxActions = budgets?["max_actions"] is { } actionsLimit
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
         double? maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsedLimit
             ? double.Parse(elapsedLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
-        var cases = new JsonArray();
-        var refs = new JsonArray();
-        var cleanup = Cleanup();
-        cleanup["failed_case_cleanups"] = new JsonArray();
-        var result = new JsonObject
-        {
-            ["completed_steps"] = new JsonArray(),
-            ["failed_assertions"] = new JsonArray(),
-            ["cleanup"] = cleanup,
-            ["evidence_refs"] = refs,
-            ["generated_case_count"] = admission["generated_case_count"]?.DeepClone(),
-            ["cases"] = cases,
-            ["baseline"] = null,
-            ["metrics_thresholds"] = metricsThresholds?.DeepClone()
-        };
-        foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
-            if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
+        var result = CreateRunResult(admission, metricsThresholds);
+        var cases = result["cases"]!.AsArray();
+        var refs = result["evidence_refs"]!.AsArray();
+        var cleanup = result["cleanup"]!.AsObject();
 
         int actionCount = 0, nextCase = 0;
         string status = "PASS";
         string reason = "runtime smoke v2 scenario passed";
-        if (metricsThresholds is not null && !FitsEvidence())
-        {
-            (status, reason) = ("BLOCKED", "metric thresholds exceed the native response budget");
-            result["metrics_thresholds"] = null;
-            UpdateSummary();
-            return result;
-        }
 
         using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var finished = new CancellationTokenSource();
@@ -967,7 +956,20 @@ internal static class LegacyRuntimeSmokeFileRunner
                     SetCaseStatus(caseResult, status, reason);
                     break;
                 }
-                if (!unknownCaseEffect && (workerReason ?? traceCleanup.Failure) is { } cleanupError)
+                bool failedThreshold = false;
+                if (!evidenceOmitted && (maxLatency is not null || minLatency is not null))
+                {
+                    long latency = caseResult["metrics"]![ActionLatency]!.GetValue<long>();
+                    var violations = caseResult["failed_assertions"]!.AsArray();
+                    if (maxLatency is { } max && latency > max.Limit) violations.Add(max.Failure("max", latency));
+                    if (minLatency is { } min && latency < min.Limit) violations.Add(min.Failure("min", latency));
+                    if (status == "PASS" && violations.Count > 0)
+                    {
+                        (status, reason) = ("FAIL", "metric threshold exceeded");
+                        failedThreshold = true;
+                    }
+                }
+                if (!failedThreshold && !unknownCaseEffect && (workerReason ?? traceCleanup.Failure) is { } cleanupError)
                 {
                     (status, reason) = ("FAIL", cleanupError);
                     if (returned.Count > 0 && item.Transitions.Count == 1)
@@ -978,14 +980,6 @@ internal static class LegacyRuntimeSmokeFileRunner
                 }
                 if (status == "PASS" && fixtures?.HasUnconfirmedWrite == true)
                     (status, reason) = ("FAIL", "fixture write is unconfirmed; do not retry automatically");
-                if (!evidenceOmitted && (maxLatency is not null || minLatency is not null))
-                {
-                    long latency = caseResult["metrics"]![ActionLatency]!.GetValue<long>();
-                    var violations = caseResult["failed_assertions"]!.AsArray();
-                    if (maxLatency is { } max && latency > max.Limit) violations.Add(max.Failure("max", latency));
-                    if (minLatency is { } min && latency < min.Limit) violations.Add(min.Failure("min", latency));
-                    if (status == "PASS" && violations.Count > 0) (status, reason) = ("FAIL", "metric threshold exceeded");
-                }
                 SetCaseStatus(caseResult, status, reason);
                 if (evidenceOmitted && returned.Count == 0) cases.RemoveAt(cases.Count - 1);
                 if (status == "PASS" && stopOnCaseCleanupFailure && Text(caseCleanup["status"]) == "FAIL")
@@ -1047,35 +1041,61 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool FitsEvidence()
         {
             UpdateSummary();
-            return BoundedBytes(result, MaxEvidenceBytes - 1024 * (1 + (planCleanup?.Count ?? 0)) - thresholdEvidenceReserve) is not null;
+            return BoundedBytes(result, evidenceBudget) is not null;
         }
 
-        static long BoundBytes(LatencyBound bound, string side) =>
-            (BoundedBytes(bound.Failure(side, long.MaxValue), MaxEvidenceBytes) ?? MaxEvidenceBytes) + 1;
+        void UpdateSummary() => UpdateRunSummary(result, status, reason, actionCount, started.ElapsedMilliseconds);
+    }
 
-        void UpdateSummary()
+    private static JsonObject CreateRunResult(JsonObject admission, JsonObject? thresholds)
+    {
+        var cleanup = Cleanup();
+        cleanup["failed_case_cleanups"] = new JsonArray();
+        var result = new JsonObject
         {
-            long elapsed = started.ElapsedMilliseconds;
-            result["status"] = status;
-            result["reason"] = reason;
-            result["elapsed_ms"] = elapsed;
-            result["action_count"] = actionCount;
-            var compact = new JsonObject
-            {
-                ["status"] = status,
-                ["reason"] = reason,
-                ["elapsed_ms"] = elapsed,
-                ["action_count"] = actionCount,
-                ["generated_case_count"] = result["generated_case_count"]?.DeepClone(),
-                ["case_count"] = cases.Count,
-                ["cleanup"] = Compact(cleanup),
-                ["evidence_refs"] = Compact(refs)
-            };
-            if (result["exception"] is { } error) compact["exception"] = Compact(error);
-            if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
-            if (result["baseline_evidence_omitted"] is { } baselineOmitted) compact["baseline_evidence_omitted"] = baselineOmitted.DeepClone();
-            result["compact"] = compact;
-        }
+            ["completed_steps"] = new JsonArray(),
+            ["failed_assertions"] = new JsonArray(),
+            ["cleanup"] = cleanup,
+            ["evidence_refs"] = new JsonArray(),
+            ["generated_case_count"] = admission["generated_case_count"]?.DeepClone(),
+            ["cases"] = new JsonArray(),
+            ["baseline"] = null,
+            ["metrics_thresholds"] = thresholds?.DeepClone(),
+        };
+        foreach (string field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds", "accepted_probe_phases", "native_execution_subset" })
+            if (admission.ContainsKey(field)) result[field] = admission[field]?.DeepClone();
+        return result;
+    }
+
+    private static long CaseEvidenceBudget(PreparedCleanup? cleanup, LatencyBound? max, LatencyBound? min)
+    {
+        return MaxEvidenceBytes - 1024 * (1 + (cleanup?.Count ?? 0)) - BoundBytes(max, "max") - BoundBytes(min, "min");
+
+        static long BoundBytes(LatencyBound? bound, string side) => bound is { } parsed
+            ? (BoundedBytes(parsed.Failure(side, long.MaxValue), MaxEvidenceBytes) ?? MaxEvidenceBytes) + 1 : 0;
+    }
+
+    private static void UpdateRunSummary(JsonObject result, string status, string reason, int actionCount, long elapsed)
+    {
+        result["status"] = status;
+        result["reason"] = reason;
+        result["elapsed_ms"] = elapsed;
+        result["action_count"] = actionCount;
+        var compact = new JsonObject
+        {
+            ["status"] = status,
+            ["reason"] = reason,
+            ["elapsed_ms"] = elapsed,
+            ["action_count"] = actionCount,
+            ["generated_case_count"] = result["generated_case_count"]?.DeepClone(),
+            ["case_count"] = result["cases"]!.AsArray().Count,
+            ["cleanup"] = Compact(result["cleanup"]!),
+            ["evidence_refs"] = Compact(result["evidence_refs"]!),
+        };
+        if (result["exception"] is { } error) compact["exception"] = Compact(error);
+        if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
+        if (result["baseline_evidence_omitted"] is { } baselineOmitted) compact["baseline_evidence_omitted"] = baselineOmitted.DeepClone();
+        result["compact"] = compact;
     }
 
     private static async ValueTask<JsonObject> ExecuteHeadlessActionAsync(HeadlessAction action, CancellationToken token)

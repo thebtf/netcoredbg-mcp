@@ -932,18 +932,28 @@ async def exercise_ordered(peer: smoke.Peer, project: Path, evidence: Path, row:
     row["errors"] = ordered_errors(final, run_id, mode, files)
 
 
-def action_threshold_plan() -> dict:
+THRESHOLD_WAITS = (160, 230)
+THRESHOLD_MARKERS = ("wait-before", "wait-after", "settle-before", "settle-after")
+
+
+def action_threshold_plan(paths: dict) -> dict:
+    def probes(prefix):
+        return [{"kind": "file.json", "phase": phase, "path": str(paths[f"{prefix}-{phase}"]), "jsonpath": "$.witness"}
+                for phase in ("before", "after")]
+
     return {
         "schema": "netcoredbg.runtime_smoke.v2",
         "metrics_thresholds": {"action_latency_ms": {"max": 0, "min": 1_000_000}},
         "cases": [{"id": "threshold", "transitions": [
-            {"id": "wait", "action": {"kind": "wait", "idle_ms": 60}, "settle": {"idle_ms": 0}, "probes": []},
-            {"id": "settle", "action": {"kind": "noop"}, "settle": {"idle_ms": 80}, "probes": []},
+            {"id": "wait", "action": {"kind": "wait", "idle_ms": THRESHOLD_WAITS[0]},
+             "settle": {"idle_ms": 0}, "probes": probes("wait")},
+            {"id": "settle", "action": {"kind": "noop"},
+             "settle": {"idle_ms": THRESHOLD_WAITS[1]}, "probes": probes("settle")},
         ]}],
     }
 
 
-def action_threshold_errors(result: dict, run_id: str, plan: dict, external_ms: float) -> list[str]:
+def action_threshold_errors(result: dict, run_id: str, plan: dict, row: dict) -> list[str]:
     try:
         smoke.require(result["run_id"] == run_id and result["final"] is True
                       and result["status"] == "FAIL" and result["reason"] == "metric threshold exceeded"
@@ -956,14 +966,26 @@ def action_threshold_errors(result: dict, run_id: str, plan: dict, external_ms: 
                       and result["action_count"] == 2 and case["actions"] == [wait, noop]
                       and first["id"] == "wait" and first["status"] == "PASS"
                       and second["id"] == "settle" and second["status"] == "PASS"
-                      and wait["route"] == "wait" and wait["idle_ms"] == 60 and noop["route"] == "noop"
-                      and second["settle"]["status"] == "PASS" and second["settle"]["idle_ms"] == 80,
+                      and wait["route"] == "wait" and wait["idle_ms"] == THRESHOLD_WAITS[0] and noop["route"] == "noop"
+                      and second["settle"]["status"] == "PASS" and second["settle"]["idle_ms"] == THRESHOLD_WAITS[1],
                       "wrong actions or incomplete transitions")
-        wait_ms, settle_ms = (row["metrics"]["action_latency_ms"] for row in (first, second))
+        latencies = tuple(t["metrics"]["action_latency_ms"] for t in (first, second))
         latency = case["metrics"]["action_latency_ms"]
-        smoke.require(type(wait_ms) is int and type(settle_ms) is int and type(latency) is int
-                      and wait_ms >= 40 and settle_ms >= 60 and latency == wait_ms + settle_ms
-                      and latency <= external_ms + 10, "latency does not match both completed waits and the consumer clock")
+        smoke.require(type(latency) is int and latency == sum(latencies) and latency <= row["externalMs"] + 10,
+                      "case latency does not match the transition sum and consumer clock")
+        observed = row["firstReadsNs"]
+        timestamps = [observed[name] for name in THRESHOLD_MARKERS]
+        smoke.require(not row["validationReads"] and row["dispatchNs"] <= timestamps[0]
+                      and timestamps == sorted(timestamps), "fixture reads were absent, premature or out of order")
+        for current, duration, measured in zip((first, second), THRESHOLD_WAITS, latencies, strict=True):
+            prefix = current["id"]
+            before, after = (observed[f"{prefix}-{phase}"] for phase in ("before", "after"))
+            smoke.require(type(measured) is int and measured >= duration - 25 and (after - before) / 1e6 >= duration - 25,
+                          f"independent fixture reads did not bound the {prefix} interval")
+            for phase in ("before", "after"):
+                (probe,) = current["probes"][phase]
+                smoke.require(probe["status"] == "PASS" and probe["value"] == row["witnesses"][f"{prefix}-{phase}"],
+                              f"wrong fixture nonce at {prefix}-{phase}")
         bounds = plan["metrics_thresholds"]["action_latency_ms"]
         smoke.require(case["failed_assertions"] == [
             {"kind": "metric_threshold", "metric": "action_latency_ms", "value": latency, "threshold": {side: bounds[side]}}
@@ -974,26 +996,56 @@ def action_threshold_errors(result: dict, run_id: str, plan: dict, external_ms: 
     return []
 
 
-async def exercise_action_threshold(peer: smoke.Peer, evidence: Path, row: dict) -> None:
+async def exercise_action_threshold(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
     evidence.mkdir()
-    plan = action_threshold_plan()
+    paths, witnesses = {}, {}
+    for name in THRESHOLD_MARKERS:
+        marker = paths[name] = project / f"{name}.json"
+        archive = evidence / marker.name
+        pair.save(archive, {"witness": uuid.uuid4().hex})
+        shutil.copyfile(archive, marker)
+        witnesses[name] = json.loads(archive.read_bytes())["witness"]
+    row["witnesses"] = witnesses
+    plan = action_threshold_plan(paths)
     pair.save(evidence / "plan.json", plan)
     args = {"plan": plan}
-    req, validation, _ = await smoke.call(peer, smoke.VALIDATE, args)
-    row["validateRequestId"] = req
-    if error := smoke.validation_error(validation, None):
-        row["errors"] = [error]
-        row["observedRefusal"] = validation.get("status") == "BLOCKED" and no_run(validation)
-        return
-    started = time.monotonic()
-    req, admission, _ = await smoke.call(peer, smoke.RUN, args)
-    row["runRequestId"] = req
-    if (run_id := smoke.run_id_of(admission)) is None:
-        row["errors"] = ["no durable threshold run was admitted"]
-        return
-    result = await smoke.durable(peer, run_id, row)
-    row["externalMs"] = (time.monotonic() - started) * 1000
-    row["errors"] = action_threshold_errors(result, run_id, plan, row["externalMs"])
+    observations = row["fileObservations"] = {}
+    first_reads = row["firstReadsNs"] = {}
+    with watch_relative_payloads(paths, observations) as poll:
+        def sample():
+            for name in poll():
+                first_reads.setdefault(name, time.monotonic_ns())
+
+        async def monitor():
+            while True:
+                sample()
+                await asyncio.sleep(0.005)
+
+        watcher = asyncio.create_task(monitor())
+        try:
+            req, validation, _ = await smoke.call(peer, smoke.VALIDATE, args)
+            row["validateRequestId"] = req
+            if error := smoke.validation_error(validation, None):
+                row["errors"] = [error]
+                row["observedRefusal"] = validation.get("status") == "BLOCKED" and no_run(validation)
+                return
+            sample()
+            row["validationReads"] = sorted(first_reads)
+            started = row["dispatchNs"] = time.monotonic_ns()
+            req, admission, _ = await smoke.call(peer, smoke.RUN, args)
+            row["runRequestId"] = req
+            if (run_id := smoke.run_id_of(admission)) is None:
+                row["errors"] = ["no durable threshold run was admitted"]
+                return
+            result = await smoke.durable(peer, run_id, row)
+            row["externalMs"] = (time.monotonic_ns() - started) / 1e6
+            sample()
+            row["errors"] = action_threshold_errors(result, run_id, plan, row)
+        finally:
+            watcher.cancel()
+            for outcome in await asyncio.gather(watcher, return_exceptions=True):
+                if isinstance(outcome, Exception):
+                    raise outcome
 
 
 FILE_ORACLE_SCENARIOS = {
@@ -1319,7 +1371,7 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                             await exercise_ordered(peer, project, evidence / mode, row, mode)
                     elif journey == "action-threshold":
                         row = record["rows"][journey] = {}
-                        await exercise_action_threshold(peer, evidence / journey, row)
+                        await exercise_action_threshold(peer, project, evidence / journey, row)
                     elif journey == "relative-probe":
                         row = record["rows"][journey] = {}
                         await exercise_relative_probe(peer, project, evidence / journey, row)

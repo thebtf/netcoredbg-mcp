@@ -12,33 +12,50 @@ import pytest
 from tests import native_smoke_state_matrix as matrix
 
 
-@pytest.mark.parametrize("failure", [None, "wrong-run", "missing-wait", "invented-value", "wrong-limit"])
+@pytest.mark.parametrize("failure", [None, "wrong-run", "no-reads", "skipped-action-wait", "skipped-settle",
+                                    "invented-value", "wrong-limit", "wrong-witness"])
 def test_action_threshold_evidence_checks_completed_actions_and_retained_measurement(failure):
-    plan = matrix.action_threshold_plan()
-    wait = {"route": "wait", "idle_ms": 60}
+    plan = matrix.action_threshold_plan({name: f"{name}.json" for name in matrix.THRESHOLD_MARKERS})
+    wait_ms, settle_ms = matrix.THRESHOLD_WAITS
+    wait = {"route": "wait", "idle_ms": wait_ms}
     noop = {"route": "noop"}
-    first = {"id": "wait", "status": "PASS", "actions": [wait], "metrics": {"action_latency_ms": 60}}
-    second = {"id": "settle", "status": "PASS", "actions": [noop], "metrics": {"action_latency_ms": 80},
-              "settle": {"status": "PASS", "idle_ms": 80}}
+    witnesses = {name: f"original-{name}" for name in matrix.THRESHOLD_MARKERS}
+
+    def probes(prefix):
+        return {phase: [{"status": "PASS", "value": witnesses[f"{prefix}-{phase}"]}] for phase in ("before", "after")}
+
+    first = {"id": "wait", "status": "PASS", "actions": [wait], "metrics": {"action_latency_ms": wait_ms},
+             "probes": probes("wait")}
+    second = {"id": "settle", "status": "PASS", "actions": [noop], "metrics": {"action_latency_ms": settle_ms},
+              "settle": {"status": "PASS", "idle_ms": settle_ms}, "probes": probes("settle")}
     reason = "metric threshold exceeded"
+    latency = wait_ms + settle_ms
     case = {"id": "threshold", "status": "FAIL", "reason": reason, "transitions": [first, second],
-            "actions": [wait, noop], "metrics": {"action_latency_ms": 140}, "failed_assertions": [
-                {"kind": "metric_threshold", "metric": "action_latency_ms", "value": 140,
+            "actions": [wait, noop], "metrics": {"action_latency_ms": latency}, "failed_assertions": [
+                {"kind": "metric_threshold", "metric": "action_latency_ms", "value": latency,
                  "threshold": {side: bound}}
                 for side, bound in plan["metrics_thresholds"]["action_latency_ms"].items()
             ]}
     result = {"run_id": "original", "final": True, "status": "FAIL", "reason": reason,
               "action_count": 2, "cleanup": {"status": "PASS"}, "cases": [case],
               "metrics_thresholds": deepcopy(plan["metrics_thresholds"])}
+    reads = dict(zip(matrix.THRESHOLD_MARKERS, (10_000_000, 185_000_000, 205_000_000, 445_000_000), strict=True))
+    timings = {"firstReadsNs": reads, "validationReads": [], "dispatchNs": 0, "externalMs": 600, "witnesses": witnesses}
     if failure == "wrong-run":
         result["run_id"] = "different"
-    elif failure == "missing-wait":
-        second["metrics"]["action_latency_ms"] = 0
+    elif failure == "no-reads":
+        reads.clear()
+    elif failure == "skipped-action-wait":
+        reads["wait-after"] = reads["wait-before"] + 5_000_000
+    elif failure == "skipped-settle":
+        reads["settle-after"] = reads["settle-before"] + 5_000_000
     elif failure == "invented-value":
-        case["failed_assertions"][0]["value"] = 141
+        case["failed_assertions"][0]["value"] = latency + 1
     elif failure == "wrong-limit":
         case["failed_assertions"][1]["threshold"]["min"] = 1
-    assert bool(matrix.action_threshold_errors(result, "original", plan, 200)) == (failure is not None)
+    elif failure == "wrong-witness":
+        second["probes"]["after"][0]["value"] = "other"
+    assert bool(matrix.action_threshold_errors(result, "original", plan, timings)) == (failure is not None)
 
 
 def inputs(scenario):

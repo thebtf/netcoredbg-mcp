@@ -1116,7 +1116,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase' || 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThreshold|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget' }}'
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase' || 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThreshold|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanupRetainsRefusalAndHonorsCaseStopPolicy' }}'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
