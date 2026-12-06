@@ -3430,6 +3430,117 @@ public sealed class RegistryShutdownContractTests
         }),
     };
 
+    [Theory]
+    [InlineData("runtime_smoke_run_plan")]
+    [InlineData("runtime_smoke_run_probe")]
+    public async Task LegacyRuntimeSmoke_V1AgentModeAdmitsDataOnlyRunAndReturnsEvidenceRequest(string tool)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var runIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (bool? agentMode in new bool?[] { null, false, true })
+        {
+            const string jsonPath = "$.sentinel";
+            var fileName = $"agent-mode-{agentMode?.ToString() ?? "omitted"}.json";
+            var path = Path.Combine(root, fileName);
+            var sentinel = Guid.NewGuid().ToString("N");
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { sentinel }));
+            var probe = new JsonObject
+            {
+                ["kind"] = "file.json", ["name"] = "sentinel", ["path"] = path, ["jsonpath"] = jsonPath,
+            };
+            JsonObject arguments;
+            if (tool == "runtime_smoke_run_probe")
+                arguments = new JsonObject { ["probe"] = probe };
+            else
+            {
+                var plan = FileJsonSmokePlan(path, "unused");
+                var transition = plan["cases"]![0]!["transitions"]![0]!;
+                transition["action"] = new JsonObject { ["kind"] = "ui.noop" };
+                probe["phase"] = "after";
+                transition["probes"] = new JsonArray(probe);
+                arguments = new JsonObject { ["plan"] = plan };
+            }
+            if (agentMode.HasValue) arguments["agent_mode"] = agentMode.Value;
+
+            var started = Content(await harness.CallLegacyAsync(tool, arguments, fileName + "-start"));
+            var data = Assert.IsType<JsonObject>(started["data"]);
+            Assert.True((string?)data["status"] == "RUNNING", started.ToJsonString());
+            Assert.False((bool?)data["final"]);
+            var runId = Assert.IsType<string>((string?)data["run_id"]);
+            Assert.False(string.IsNullOrWhiteSpace(runId));
+            Assert.True(runIds.Add(runId), $"The durable run ID was reused: {runId}");
+            Assert.True((bool?)data["validation"]?["can_run"]);
+            if (tool == "runtime_smoke_run_probe")
+            {
+                Assert.True((bool?)data["run_created"]);
+                Assert.Equal("file.json", (string?)data["probe"]?["kind"]);
+                Assert.Equal("sentinel", (string?)data["probe"]?["name"]);
+                Assert.Equal("run-probe-sentinel", (string?)data["generated_plan"]?["plan_name"]);
+                Assert.Equal("file.json", (string?)data["generated_plan"]?["probe_kind"]);
+                Assert.Equal("after", (string?)data["generated_plan"]?["probe_phase"]);
+            }
+            else
+            {
+                Assert.False(data.ContainsKey("run_created"));
+                Assert.False(data["validation"]!.AsObject().ContainsKey("plan_source"));
+            }
+
+            if (agentMode == true)
+            {
+                var request = Assert.IsType<JsonObject>(data["agent_mode"]?["next_request"]);
+                Assert.Equal("runtime_smoke_evidence_bundle", (string?)request["tool"]);
+                Assert.True(JsonNode.DeepEquals(request["arguments"], new JsonObject
+                {
+                    ["run_id"] = runId, ["agent_mode"] = true, ["event_limit"] = 20,
+                }), request.ToJsonString());
+            }
+            else
+                Assert.False(data.ContainsKey("agent_mode"));
+
+            await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, fileName + "-wait").WaitAsync(TimeSpan.FromSeconds(10));
+            var retained = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = runId }, fileName + "-result"));
+            var result = Assert.IsType<JsonObject>(retained["data"]);
+            Assert.True((bool?)result["final"], retained.ToJsonString());
+            Assert.Equal("PASS", (string?)result["status"]);
+            Assert.Equal(runId, (string?)result["run_id"]);
+            var observed = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal(sentinel, (string?)observed?["value"]);
+            Assert.Equal($"file:{fileName}:{jsonPath}", (string?)observed?["evidence_ref"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1AgentModeValidatesProbeWithoutRunningIt()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "not-written.json");
+        var probe = FileJsonSmokeProbe(path);
+
+        var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_probe",
+            new JsonObject { ["probe"] = probe, ["agent_mode"] = true }, "agent-mode-probe-validate"));
+        var data = Assert.IsType<JsonObject>(validated["data"]);
+        Assert.True((bool?)data["can_run"], validated.ToJsonString());
+        Assert.False((bool?)data["run_created"]);
+        Assert.Null(data["run_id"]);
+        var request = Assert.IsType<JsonObject>(data["agent_mode"]?["next_request"]);
+        Assert.Equal("runtime_smoke_run_probe", (string?)request["tool"]);
+        Assert.True(JsonNode.DeepEquals(request["arguments"], new JsonObject
+        {
+            ["probe"] = probe.DeepClone(), ["agent_mode"] = true,
+        }), request.ToJsonString());
+        Assert.False(File.Exists(path));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmokeProbe_ValidatesFileObservationWithoutCreatingRun()
     {
