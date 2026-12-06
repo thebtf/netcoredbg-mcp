@@ -121,8 +121,9 @@ PLATFORMS = {"windows-x64": ("Windows", "X64"), "linux-x64": ("Linux", "X64")}
 SHIM_ALTERNATE = "shim-alternate"
 LAUNCH_OPTIONS = "launch-options"
 ATTACH_METRIC = "attach-metric"
+ATTACH_CASE_MEMORY = "attach-case-memory"
 ATTACH_METRIC_WAIT_MS = 200
-JOURNEYS = ("full", "observations", "restart", "attach", ATTACH_METRIC, "owner-tools", "cleanup", "startup-failure",
+JOURNEYS = ("full", "observations", "restart", "attach", ATTACH_METRIC, ATTACH_CASE_MEMORY, "owner-tools", "cleanup", "startup-failure",
             "stop-overlap", "mux", SHIM_ALTERNATE, LAUNCH_OPTIONS)
 MACHINES = {"amd64": "X64", "x86_64": "X64", "arm64": "ARM64", "aarch64": "ARM64"}
 
@@ -2435,6 +2436,86 @@ async def observe_attached_memory(peer: Peer, target: tuple[int, float], adapter
         require_metric_refusal(refused)
 
 
+async def observe_case_memory(peer: Peer, target: tuple[int, float], cwd: Path, directory: Path, record: dict) -> None:
+    from .native_smoke_state_matrix import watch_relative_payloads
+
+    mib = 1024 * 1024
+    pid = target[0]
+    ticks = kernel_start_ticks(target) if os.name != "nt" else None
+    marker = cwd / "case-memory-baseline.json"
+    nonce = secrets.token_hex(16)
+    marker.write_text(json.dumps({"nonce": nonce}), encoding="utf-8")
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "metrics_thresholds": {"working_set_delta_mb": {"max": 16}},
+            "cases": [{"id": "memory-limits", "transitions": [{"id": "allocation", "settle": {"idle_ms": 0},
+                "action": {"kind": "wait", "idle_ms": 2400}, "probes": [{"kind": "file.json", "phase": "before",
+                    "name": "baseline", "path": str(marker), "jsonpath": "$.nonce"}]}]}]}
+    record.update(pid=pid, kernelBirth=ticks, nonce=nonce, plan=plan)
+
+    def sample() -> int:
+        process = need(live(*target), "Original attached fixture is no longer live")
+        memory = process.memory_info()
+        require(ticks is None or kernel_start_ticks(target) == ticks, "The sampled Linux process changed")
+        require(memory.rss > 0, "No original-process RSS observation")
+        return memory.rss
+
+    validation_id = peer.next_id
+    failed, validation = await peer.call("runtime_smoke_validate_plan", {"plan": plan})
+    record.update(validationRequestId=validation_id, validation=validation)
+    require(not failed and data_of(validation).get("can_run") is True, "The memory case did not validate")
+    observations = record["readWitness"] = {}
+    record["runRequestId"] = peer.next_id
+    task = None
+    try:
+        with watch_relative_payloads({"marker": marker}, observations) as poll:
+            task = asyncio.create_task(peer.call("run_runtime_smoke", {"plan": plan}))
+            deadline = time.monotonic() + 10
+            while not poll():
+                require(not task.done() and time.monotonic() < deadline, "The baseline marker was not opened before the wait")
+                await asyncio.sleep(0.025)
+            record["markerObservedAtNs"] = time.monotonic_ns()
+            record["rssLowBytes"] = sample()
+        # The probe completes after the watch releases it; allow the server to sample the low plateau.
+        await asyncio.sleep(0.25)
+        require(not task.done(), "The transition ended before the allocation was requested")
+        (directory / "allocate-memory.request").touch(exist_ok=False)
+        receipt = directory / "allocated-memory.json"
+        while not receipt.is_file():
+            require(not task.done(), "The allocation did not complete before the transition result")
+            await asyncio.sleep(0.025)
+        require(not task.done(), "The allocation receipt arrived too late to bracket the transition")
+        record["allocation"] = json.loads(receipt.read_text(encoding="utf-8"))
+        record["rssHighBytes"] = sample()
+        failed, reply = await task
+    finally:
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+    record["reply"] = reply
+    record["rssAfterBytes"] = sample()
+    require(not failed and record["allocation"]["pid"] == pid and record["allocation"]["allocatedBytes"] == 32 * mib,
+            "The original fixture did not publish the 32 MiB allocation")
+    require(abs(record["allocation"]["startedUnixMs"] - target[1] * 1000) <= BIRTH_TOLERANCE_MS,
+            "The allocation receipt belongs to a different process birth")
+    result = data_of(reply)
+    case, = result["cases"]
+    transition, = case["transitions"]
+    wait, = transition["actions"]
+    probe, = transition["probes"]["before"]
+    failure, = case["failed_assertions"]
+    delta = case["metrics"]["working_set_delta_mb"]
+    low, high, settled = (record[key] / mib for key in ("rssLowBytes", "rssHighBytes", "rssAfterBytes"))
+    require(min(high, settled) - low >= 24 and type(delta) in (int, float) and min(high, settled) - low - 2 <= delta <= max(high, settled) - low + 2,
+            "The case RSS delta does not match the independent observed change on the original target")
+    require(result["status"] == case["status"] == "FAIL" and result["reason"] == "metric threshold exceeded" and
+            result["action_count"] == 1 and result["cleanup"]["status"] == "PASS" and transition["status"] == "PASS" and
+            wait["route"] == "wait" and wait["idle_ms"] == 2400 and probe["status"] == "PASS" and probe["value"] == nonce and
+            transition["metrics"]["working_set_delta_mb"] == delta and
+            failure == {"kind": "metric_threshold", "metric": "working_set_delta_mb", "value": delta, "threshold": {"max": 16}},
+            "The result did not preserve the completed transition and the declared case threshold")
+    if os.name != "nt":
+        require(case["metrics"]["private_bytes_delta_mb"] is None and case["metrics"]["partial"] is True,
+                "The Linux case reported nonexistent private-byte samples")
+
+
 async def measure_attached_memory(peer: Peer, pid: int, record: dict, case: str) -> dict:
     plan = {"schema": "netcoredbg.runtime_smoke.v2", "name": case, "cases": [{"id": case, "transitions": [{
         "action": {"kind": "wait", "idle_ms": ATTACH_METRIC_WAIT_MS}, "settle": {"idle_ms": 0},
@@ -2554,7 +2635,8 @@ async def attach_sibling(
             require(refusal_of(*terminate) == "Cannot terminate an externally owned process. Use stop_debug for passive detach.",
                     "External target accepted terminate_debug or returned the wrong refusal")
         result["route"] = "attached"
-        retry_cleanup = before_children is not None and not measure_memory
+        case_memory = inputs.journey == ATTACH_CASE_MEMORY
+        retry_cleanup = before_children is not None and not (measure_memory or case_memory)
         if retry_cleanup:
             result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
             stopped = await linux_attach_retry(inputs, peer, owned, adapters[0], incarnation,
@@ -2562,6 +2644,10 @@ async def attach_sibling(
         else:
             try:
                 result["duringAttach"] = await sample_sibling(directory, 2, incarnation)
+                if case_memory:
+                    require(result["duringAttach"]["debuggerAttached"] is True,
+                            "The original target did not observe an active managed attach")
+                    await observe_case_memory(peer, incarnation, cwd, directory, result.setdefault("caseMemory", {}))
                 if measure_memory:
                     require(result["duringAttach"]["debuggerAttached"] is True,
                             "The original target did not observe an active managed attach")
@@ -3130,12 +3216,14 @@ async def journey(
                                   oracle=inputs.root / "hygiene-oracle")
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "ownerTools": stages["ownerTools"], "stops": []}
-    if inputs.journey in ("attach", ATTACH_METRIC):
+    if inputs.journey in ("attach", ATTACH_METRIC, ATTACH_CASE_MEMORY):
         measure_memory = inputs.journey == ATTACH_METRIC
         required = {"attach_debug", "stop_debug"}
         if measure_memory:
             require(inputs.platform == "linux-x64", "The attached memory witness runs only on Linux x64")
             required.add("run_runtime_smoke")
+        if inputs.journey == ATTACH_CASE_MEMORY:
+            required.update(("run_runtime_smoke", "runtime_smoke_validate_plan"))
         require(required <= set(tools), f"The installed peer lacks {sorted(required - set(tools))}")
         await attach_sibling(inputs, peer, owned, program, cwd, stages, measure_memory=measure_memory)
         require(stages["attach"]["route"] == "attached",
@@ -3410,7 +3498,7 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     inputs = prepare(arguments)
     outcome = asyncio.run(observe(inputs))
-    if inputs.journey in ("attach", ATTACH_METRIC):
+    if inputs.journey in ("attach", ATTACH_METRIC, ATTACH_CASE_MEMORY):
         print("NCD037_ATTACH_OBSERVED", outcome["peer"], outcome["attach"]["route"], flush=True)
     else:
         print("NCD037_LIFECYCLE_OBSERVED", json.dumps(outcome["stops"]), flush=True)

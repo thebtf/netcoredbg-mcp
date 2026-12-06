@@ -16,32 +16,56 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Case metrics support action latency thresholds, including wait and settle. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
 
     private const string ActionLatency = "action_latency_ms";
 
-    private readonly record struct LatencyBound(double Limit, JsonNode Declared)
-    {
-        internal static LatencyBound? Read(JsonNode? node)
-        {
-            if (node is null) return null;
-            return node.GetValueKind() switch
-            {
-                JsonValueKind.True => new LatencyBound(1, node),
-                JsonValueKind.False => new LatencyBound(0, node),
-                JsonValueKind.Number when double.TryParse(node.ToJsonString(), NumberStyles.Float,
-                    CultureInfo.InvariantCulture, out var limit) => new LatencyBound(limit, node),
-                _ => null,
-            };
-        }
+    private const string WorkingSetDelta = "working_set_delta_mb";
+    private const string PrivateBytesDelta = "private_bytes_delta_mb";
+    private const string PartialMetric = "partial";
 
-        internal JsonObject Failure(string side, long latency) => new()
+    private readonly record struct MemoryDelta(double? WorkingSet, double? PrivateBytes, string? Failure);
+
+    private readonly record struct MetricBound(string Metric, bool IsMaximum, double Limit, JsonNode Declared)
+    {
+        internal JsonObject Failure(JsonNode measured) => new()
         {
             ["kind"] = "metric_threshold",
-            ["metric"] = ActionLatency,
-            ["value"] = latency,
-            ["threshold"] = new JsonObject { [side] = Declared.DeepClone() },
+            ["metric"] = Metric,
+            ["value"] = measured.DeepClone(),
+            ["threshold"] = new JsonObject { [IsMaximum ? "max" : "min"] = Declared.DeepClone() },
         };
+    }
+
+    private static double? MetricNumber(JsonNode? node)
+    {
+        if (node is not JsonValue value) return null;
+        return node.GetValueKind() switch
+        {
+            JsonValueKind.True => 1,
+            JsonValueKind.False => 0,
+            JsonValueKind.Number when value.TryGetValue<double>(out var number) => number,
+            JsonValueKind.Number when value.TryGetValue<long>(out var integer) => integer,
+            JsonValueKind.Number when double.TryParse(value.ToJsonString(), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var limit) => limit,
+            _ => null,
+        };
+    }
+
+    private static IReadOnlyList<MetricBound> ReadMetricBounds(JsonObject? thresholds)
+    {
+        if (thresholds is null) return [];
+        List<MetricBound>? bounds = null;
+        foreach (var (metric, value) in thresholds)
+        {
+            if (metric is not (ActionLatency or WorkingSetDelta or PrivateBytesDelta or PartialMetric) || value is not JsonObject rule)
+                continue;
+            if (rule["max"] is { } max && MetricNumber(max) is double ceiling)
+                (bounds ??= []).Add(new(metric, true, ceiling, max));
+            if (rule["min"] is { } min && MetricNumber(min) is double floor)
+                (bounds ??= []).Add(new(metric, false, floor, min));
+        }
+        return bounds is null ? Array.Empty<MetricBound>() : bounds;
     }
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints,
@@ -112,8 +136,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         string? reason = Unsupported(plan, generated, executable, out planCleanup, out baseline);
         if (reason is null && plan?["metrics_thresholds"] is JsonObject thresholds)
         {
-            var rule = thresholds[ActionLatency] as JsonObject;
-            long budget = CaseEvidenceBudget(planCleanup, LatencyBound.Read(rule?["max"]), LatencyBound.Read(rule?["min"]));
+            long budget = CaseEvidenceBudget(planCleanup, ReadMetricBounds(thresholds));
             if (BoundedBytes(thresholds, budget) is null) reason = "metric thresholds exceed the native response budget";
             else
             {
@@ -146,13 +169,6 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
         if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion", "metrics_thresholds", "input_policy", "run_confidence")) return "unsupported plan field";
         bool noGlobalInput = NoGlobalInput(root["input_policy"]);
-        if (root["metrics_thresholds"] is JsonObject metricsThresholds)
-        {
-            foreach (string metric in new[] { "working_set_delta_mb", "private_bytes_delta_mb", "partial" })
-                if (metricsThresholds[metric] is JsonObject rule &&
-                    (LatencyBound.Read(rule["min"]) is not null || LatencyBound.Read(rule["max"]) is not null))
-                    return $"case metric threshold requires unsupported metric: {metric}";
-        }
         var generatedDiagnostics = root["diagnostics"] is JsonObject diagnostics && diagnostics["app_diagnostics"] is JsonObject app
             ? app["diagnostic_launch"] as JsonObject : null;
         if (PrepareBaseline(root["baseline"], generatedDiagnostics, noGlobalInput, out baseline) is { } baselineError) return baselineError;
@@ -590,7 +606,6 @@ internal static class LegacyRuntimeSmokeFileRunner
         OracleSources(probe).Any(entry => entry["probe"] is JsonObject input && IsOutputProbe(input)));
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
-    internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
     internal static bool UsesOwnedLaunch(JsonNode? plan) => UsesBaselineLaunch(plan) || LegacyRuntimeSmokeV1.UsesLaunch(plan);
     internal static bool UsesBaselineLaunch(JsonNode? plan) => BaselineSteps(plan, BaselineLaunchKind).Any();
     internal static bool UsesBaselineHygiene(JsonNode? plan) => BaselineSteps(plan, BaselineHygieneKind).Any();
@@ -646,10 +661,9 @@ internal static class LegacyRuntimeSmokeFileRunner
         using var fixtures = usesFixtureRestore ? new FixtureEffects(effect?.FixtureProjectRoot) : null;
         bool stopOnCaseCleanupFailure = LegacyRuntimeSmokeValidation.Truth(plan!["stop_on_first_failed_assertion"]);
         var metricsThresholds = plan!["metrics_thresholds"] as JsonObject;
-        var latencyRule = metricsThresholds?[ActionLatency] as JsonObject;
-        var maxLatency = LatencyBound.Read(latencyRule?["max"]);
-        var minLatency = LatencyBound.Read(latencyRule?["min"]);
-        long evidenceBudget = CaseEvidenceBudget(planCleanup, maxLatency, minLatency);
+        var metricBounds = ReadMetricBounds(metricsThresholds);
+        long evidenceBudget = CaseEvidenceBudget(planCleanup, metricBounds);
+        var captureMemory = effect?.ProcessMetric;
         var budgets = plan!["budgets"] as JsonObject;
         BigInteger? maxActions = budgets?["max_actions"] is { } actionsLimit
             ? BigInteger.Parse(actionsLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
@@ -784,6 +798,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         var before = new JsonArray();
                         var after = new JsonArray();
                         var metricClock = new Stopwatch();
+                        MemoryDelta memory = default;
                         bool beforeComplete = false;
                         bool settled = false;
                         bool timedOut = false;
@@ -909,6 +924,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 beforeComplete = await ObservePhaseAsync(transition.Before, before, afterPhase: false).ConfigureAwait(false);
                             if (beforeComplete && confidenceBlocked is null)
                             {
+                                var originalMemory = captureMemory is null ? null : await captureMemory(null, executionToken).ConfigureAwait(false);
                                 metricClock.Start();
                                 if (transition.Action is { } action)
                                 {
@@ -920,6 +936,18 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 CheckDeadline();
                                 settled = true;
                                 metricClock.Stop();
+                                if (originalMemory is { } first)
+                                {
+                                    var end = await captureMemory!(null, executionToken).ConfigureAwait(false);
+                                    if (end is { } last)
+                                    {
+                                        memory = first.Pid == last.Pid && first.Birth == last.Birth
+                                            ? new(MemoryDifference(first.WorkingSetBytes, last.WorkingSetBytes),
+                                                first.PrivateBytes is ulong initial && last.PrivateBytes is ulong final
+                                                    ? MemoryDifference(initial, final) : null, null)
+                                            : new(null, null, "target process changed during the transition");
+                                    }
+                                }
                                 await ObservePhaseAsync(transition.After, after, afterPhase: true).ConfigureAwait(false);
                                 if (inputWindow is not null && confidenceBlocked is null)
                                 {
@@ -969,7 +997,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         while (true)
                         {
                             var projected = ProjectTransition(item, transition, actions, before, after, refs,
-                                latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, workerReason);
+                                latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, workerReason, memory);
                             if (transitionConfidence is not null) projected["run_confidence"] = transitionConfidence.DeepClone();
                             (status, reason) = (Text(projected["status"])!, Text(projected["reason"])!);
                             SetCaseStatus(caseResult, status, reason);
@@ -1040,12 +1068,17 @@ internal static class LegacyRuntimeSmokeFileRunner
                     break;
                 }
                 bool failedThreshold = false;
-                if (!evidenceOmitted && (maxLatency is not null || minLatency is not null))
+                var caseMetrics = caseResult["metrics"]!.AsObject();
+                MergeCaseMemory(caseMetrics, returned);
+                if (!evidenceOmitted && metricBounds.Count != 0)
                 {
-                    long latency = caseResult["metrics"]![ActionLatency]!.GetValue<long>();
                     var violations = caseResult["failed_assertions"]!.AsArray();
-                    if (maxLatency is { } max && latency > max.Limit) violations.Add(max.Failure("max", latency));
-                    if (minLatency is { } min && latency < min.Limit) violations.Add(min.Failure("min", latency));
+                    foreach (var bound in metricBounds)
+                    {
+                        var measured = caseMetrics[bound.Metric];
+                        if (MetricNumber(measured) is double actual && (bound.IsMaximum ? actual > bound.Limit : actual < bound.Limit))
+                            violations.Add(bound.Failure(measured!));
+                    }
                     if (status == "PASS" && violations.Count > 0)
                     {
                         (status, reason) = ("FAIL", "metric threshold exceeded");
@@ -1180,12 +1213,12 @@ internal static class LegacyRuntimeSmokeFileRunner
         return result;
     }
 
-    private static long CaseEvidenceBudget(PreparedCleanup? cleanup, LatencyBound? max, LatencyBound? min)
+    private static long CaseEvidenceBudget(PreparedCleanup? cleanup, IReadOnlyList<MetricBound> bounds)
     {
-        return MaxEvidenceBytes - 1024 * (1 + (cleanup?.Count ?? 0)) - BoundBytes(max, "max") - BoundBytes(min, "min");
-
-        static long BoundBytes(LatencyBound? bound, string side) => bound is { } parsed
-            ? (BoundedBytes(parsed.Failure(side, long.MaxValue), MaxEvidenceBytes) ?? MaxEvidenceBytes) + 1 : 0;
+        long budget = MaxEvidenceBytes - 1024L * (1 + (cleanup?.Count ?? 0));
+        foreach (var bound in bounds)
+            budget -= (BoundedBytes(bound.Failure(JsonValue.Create(double.MinValue)!), MaxEvidenceBytes) ?? MaxEvidenceBytes) + 1;
+        return budget;
     }
 
     private static void UpdateRunSummary(JsonObject result, string status, string reason, int actionCount, long elapsed)
@@ -1489,7 +1522,7 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static JsonObject ProjectTransition(SmokeCase item, SmokeTransition transition, JsonArray actions,
         JsonArray before, JsonArray after, JsonArray refs, long latency, bool settled, string? timeout, bool unknownEffect,
-        string? workerReason)
+        string? workerReason, MemoryDelta memory = default)
     {
         JsonObject? selectedFailure = null;
         int failureRank = 0;
@@ -1533,7 +1566,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             }
             return values;
         }
-        var metrics = Metrics(latency);
+        var metrics = Metrics(latency, memory);
         var transitionResult = new JsonObject
         {
             ["id"] = transition.Data["id"]?.DeepClone(),
@@ -2094,19 +2127,55 @@ internal static class LegacyRuntimeSmokeFileRunner
         cleanup["failures"]!.AsArray().Add(failure);
     }
 
-    private static JsonObject Metrics(long latency) => new()
+    private static double MemoryDifference(ulong before, ulong after) =>
+        Math.Round(Math.Round(after / 1048576d, 3) - Math.Round(before / 1048576d, 3), 3);
+
+    private static JsonObject Metrics(long latency, MemoryDelta memory = default) => new()
     {
-        ["action_latency_ms"] = latency,
-        ["working_set_delta_mb"] = null,
-        ["private_bytes_delta_mb"] = null,
-        ["partial"] = true,
+        [ActionLatency] = latency,
+        [WorkingSetDelta] = memory.WorkingSet,
+        [PrivateBytesDelta] = memory.PrivateBytes,
+        [PartialMetric] = memory.WorkingSet is null || memory.PrivateBytes is null,
         ["field_status"] = new JsonObject
         {
-            ["action_latency_ms"] = new JsonObject { ["status"] = "PASS" },
-            ["working_set_delta_mb"] = new JsonObject { ["status"] = "BLOCKED", ["reason"] = "target process metrics not observed" },
-            ["private_bytes_delta_mb"] = new JsonObject { ["status"] = "BLOCKED", ["reason"] = "target process metrics not observed" }
+            [ActionLatency] = MemoryStatus(null),
+            [WorkingSetDelta] = MemoryStatus(memory.WorkingSet is null ? memory.Failure ?? "target process metrics not observed" : null),
+            [PrivateBytesDelta] = MemoryStatus(memory.PrivateBytes is null
+                ? memory.Failure ?? (memory.WorkingSet is null ? "target process metrics not observed" : "private bytes unavailable")
+                : null),
         }
     };
+
+    private static JsonObject MemoryStatus(string? reason) => reason is null
+        ? new JsonObject { ["status"] = "PASS" }
+        : new JsonObject { ["status"] = "BLOCKED", ["reason"] = reason };
+
+    private static void MergeCaseMemory(JsonObject metrics, JsonArray transitions)
+    {
+        var fields = metrics["field_status"]!.AsObject();
+        bool rss = Merge(WorkingSetDelta);
+        bool privateBytes = Merge(PrivateBytesDelta);
+        metrics[PartialMetric] = !rss || !privateBytes;
+
+        bool Merge(string field)
+        {
+            double sum = 0;
+            foreach (var transition in transitions)
+            {
+                var observed = transition!["metrics"]!;
+                if (observed[field] is not { } measured)
+                {
+                    fields[field] = observed["field_status"]![field]!.DeepClone();
+                    return false;
+                }
+                sum += measured.GetValue<double>();
+            }
+            if (transitions.Count == 0) return false;
+            metrics[field] = Math.Round(sum, 3);
+            fields[field] = MemoryStatus(null);
+            return true;
+        }
+    }
 
     private static JsonObject Cleanup() => new()
     {

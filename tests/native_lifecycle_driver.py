@@ -49,6 +49,7 @@ from .installed_python_reference import (
 )
 from .installed_reference_consumer import require
 from .native_lifecycle_launch import (
+    ATTACH_CASE_MEMORY,
     ATTACH_METRIC,
     ATTACH_RETRY_WITNESS,
     JOURNEYS,
@@ -88,7 +89,7 @@ COMPOUND_SCOPES = (
     (SHIM_ALTERNATE, "stock"),
     ("stop-overlap", "controlled"),
 )
-WITNESS_DIRS = {"attach": "attach-oracle", ATTACH_METRIC: "attach-oracle",
+WITNESS_DIRS = {"attach": "attach-oracle", ATTACH_METRIC: "attach-oracle", ATTACH_CASE_MEMORY: "attach-oracle",
                 "stop-overlap": "overlap-decoy", "owner-tools": "hygiene-oracle"}
 CONTROLLED_ADAPTER = "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/ControlledDapAdapter.csproj"
 PLATFORMS = ("windows-x64", "linux-x64")
@@ -719,11 +720,15 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
                     all(restart_coverage(record["restarts"]).values()) and
                     all(observation_coverage(record["observations"]).values()),
                     "owned launch, observations, both restarts and stop were not all captured")
-        elif scope in ("attach", ATTACH_METRIC):
+        elif scope in ("attach", ATTACH_METRIC, ATTACH_CASE_MEMORY):
             require(observed["attach"]["route"] == "attached" and
                     observed["attach"]["targetExit"] == {"code": 0, "forcedByObserver": False} and
                     all(f"witnesses/{witness}/sample-{number}.json" in record["evidence"]
                         for number in (1, 2, 3)), "the passive attach witnesses are incomplete")
+            if scope == ATTACH_CASE_MEMORY:
+                require(f"witnesses/{witness}/allocated-memory.json" in record["evidence"] and
+                        observed["attach"]["caseMemory"] == cleanup["stages"]["attach"]["caseMemory"],
+                        "The original allocation and threshold evidence were not retained")
             if scope == "attach" and record["label"] == "candidate" and record["identity"]["platform"] == "linux-x64":
                 require(all(f"witnesses/{witness}/{name}" in record["evidence"]
                             for name in ("sample-4.json", ATTACH_RETRY_WITNESS)),
@@ -866,6 +871,8 @@ def slice_description(hashes: dict) -> str:
         return "separately owned running console, public attach and passive stop"
     if hashes.get("journey") == ATTACH_METRIC:
         return "original Linux attach lifetime, before/after RSS, and refusal outside owned attach"
+    if hashes.get("journey") == ATTACH_CASE_MEMORY:
+        return "one case threshold on the independently observed RSS change of the original attached process"
     if hashes.get("journey") == "observations":
         return "one owned lifetime: compatibility, freshness, activity and stop"
     if hashes.get("journey") == "restart":
@@ -1129,8 +1136,9 @@ def run_compound(
 
 def run(args: argparse.Namespace, checkout: Path) -> dict:
     attach_metric = args.journey == ATTACH_METRIC
+    case_memory = args.journey == ATTACH_CASE_MEMORY
     stamp = pair.admission(
-        ATTACH_METRIC_CARD if attach_metric else CARD,
+        ATTACH_METRIC_CARD if attach_metric or case_memory else CARD,
         args.platform,
         checkout,
         args.source_sha,
@@ -1148,7 +1156,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
         stamp["jobId"] = args.job_id
     if args.journey == COMPOUND:
         stamp["ownedChildren"] = len(compound_scopes(args.platform)) * len(SIDES)
-    label = ATTACH_METRIC_LABEL if attach_metric else LABEL
+    label = "044-case-memory" if case_memory else ATTACH_METRIC_LABEL if attach_metric else LABEL
     scratch = pair.owned_scratch(label, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(label, args.platform, args.run_id, args.attempt)
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
@@ -1205,7 +1213,7 @@ def run_owned(
         )
         require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
         entries = {"candidate": executable, "reference": reference}
-        if args.journey in (COMPOUND, SHIM_ALTERNATE, STEALTH, "attach", ATTACH_METRIC):
+        if args.journey in (COMPOUND, SHIM_ALTERNATE, STEALTH, "attach", ATTACH_METRIC, ATTACH_CASE_MEMORY):
             hashes["referenceEntrySha256"] = pair.sha256(reference)
         if args.journey == STEALTH:
             adapter = load_adapter("stock", checkout, work, args.platform, hashes)
@@ -1232,7 +1240,7 @@ def run_owned(
         identity = {**stamp, **hashes}
         pair.save(archive / "identity.json", identity)
         planned = plans(entries, work, args.journey, shim_inputs=shim_inputs)
-        retain_capture = args.journey in (SHIM_ALTERNATE, "attach", ATTACH_METRIC)
+        retain_capture = args.journey in (SHIM_ALTERNATE, "attach", ATTACH_METRIC, ATTACH_CASE_MEMORY)
         records = run_sides(
             planned,
             platform_key=args.platform,
