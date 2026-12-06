@@ -888,6 +888,7 @@ public sealed class RegistryShutdownContractTests
             finally { harness.LegacyGate.Release(); }
             var retainedOutput = Content(await harness.CallLegacyWithMetaAsync("search_output",
                 new JsonObject { ["pattern"] = "fatal", ["context_lines"] = 0 }, "output-search-after-cancellation", owner));
+            Assert.Null(retainedOutput["error"]);
             Assert.Equal("fatal [x]", Assert.Single(Assert.IsType<JsonArray>(retainedOutput["data"]?["matches"]))?["match"]?.GetValue<string>());
             _ = await harness.CallLegacyWithMetaAsync("get_output", new JsonObject { ["clear"] = true }, "output-clear", owner);
             var trimmed = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
@@ -1196,6 +1197,44 @@ public sealed class RegistryShutdownContractTests
                 .EnumerateArray().Select(static point => point.GetProperty("line").GetInt32()).Order().ToArray();
             Assert.Equal(new[] { originalLine, probeLine }, Lines(arm));
             Assert.Equal(new[] { originalLine }, Lines(retire));
+            var beforeStop = await harness.Fixture.ReadTranscriptAsync();
+            var requested = TraceArguments(probeLine);
+            requested["kind"] = "debug.tracepoint";
+            requested["phase"] = "before";
+            var plan = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v2",
+                ["cases"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "held-tracepoint",
+                    ["transitions"] = new JsonArray(new JsonObject
+                    {
+                        ["action"] = new JsonObject { ["kind"] = "wait", ["idle_ms"] = 30_000 },
+                        ["probes"] = new JsonArray(requested),
+                    }),
+                    ["cleanup"] = new JsonArray(new JsonObject { ["kind"] = "debug.tracepoint.remove", ["file"] = source, ["line"] = probeLine }),
+                }),
+            };
+            var held = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan",
+                new JsonObject { ["plan"] = plan }, "hold-guard", owner));
+            var heldId = Assert.IsType<string>((string?)held["data"]?["run_id"]);
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await harness.Fixture.WaitForDapRequestCountAsync("setBreakpoints",
+                beforeStop.Count(item => item.Kind == "request" && item.Command == "setBreakpoints") + 1, budget.Token);
+            var armRequest = Assert.Single((await harness.Fixture.ReadTranscriptAsync()).Skip(beforeStop.Count),
+                item => item.Kind == "request" && item.Command == "setBreakpoints");
+            await harness.Fixture.WaitForDapResponseAsync("setBreakpoints", Assert.IsType<int>(armRequest.Sequence), budget.Token);
+            var stopped = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_stop",
+                new JsonObject { ["run_id"] = heldId }, "stop-guard", owner, budget.Token));
+            Assert.Equal("STOPPED", (string?)stopped["data"]?["lifecycle_status"]);
+            Assert.Equal("PASS", (string?)stopped["data"]?["cleanup"]?["status"]);
+            Assert.Equal(1, (int?)stopped["data"]?["cleanup"]?["tracepoints_removed"]);
+            var stopUpdates = (await harness.Fixture.ReadTranscriptAsync()).Skip(beforeStop.Count)
+                .Where(item => item.Kind == "request" && item.Command == "setBreakpoints").ToArray();
+            Assert.Equal(2, stopUpdates.Length);
+            using var stoppedReplacement = JsonDocument.Parse(Assert.IsType<string>(stopUpdates[1].RawPayload));
+            Assert.Equal(new[] { originalLine }, Lines(stoppedReplacement));
+
             var removed = Content(await harness.CallLegacyWithMetaAsync("remove_tracepoint",
                 new JsonObject { ["tracepoint_id"] = userId }, "remove-user-trace", owner));
             Assert.Equal(userId, (string?)removed["data"]?["removed"]);
