@@ -842,6 +842,89 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_V1PreflightClearsOwnedBreakpointAndOnlyRequestedExceptionFilters(bool clearExceptionFilters)
+    {
+        const string owner = "v1-preflight-owner";
+        const int breakpointLine = 6;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", ExceptionBreakpointFilters: "supported"));
+        harness.EnableLegacyCompat();
+        var source = harness.ProgramPath;
+        harness.SetProjectRoot(Path.GetDirectoryName(source)!);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller).WaitAsync(deadline.Token));
+        static JsonObject DapArguments(FixtureTranscriptEntry request) =>
+            Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(request.Arguments)));
+
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-preflight-start");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-preflight-publish");
+        var beforeSetup = (await harness.Fixture.ReadTranscriptAsync()).Count;
+        var added = await Call("add_breakpoint", new JsonObject { ["file"] = source, ["line"] = breakpointLine }, "v1-preflight-breakpoint");
+        Assert.True((bool?)added["data"]?["verified"], added.ToJsonString());
+        var configured = await Call("configure_exceptions", new JsonObject { ["filters"] = new JsonArray("all") }, "v1-preflight-filter");
+        Assert.True((bool?)configured["data"]?["configured"], configured.ToJsonString());
+        var before = await harness.Fixture.ReadTranscriptAsync();
+        var setup = before.Skip(beforeSetup).Where(static entry => entry.Kind == "request").ToArray();
+        var armed = DapArguments(Assert.Single(setup, static entry => entry.Command == "setBreakpoints"));
+        var originalSource = Assert.IsType<string>((string?)armed["source"]?["path"]);
+        Assert.Equal(breakpointLine, (int?)Assert.Single(Assert.IsType<JsonArray>(armed["breakpoints"]))?["line"]);
+        var filters = DapArguments(Assert.Single(setup, static entry => entry.Command == "setExceptionBreakpoints"));
+        Assert.Equal("all", (string?)Assert.Single(Assert.IsType<JsonArray>(filters["filters"])));
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["preflight"] = clearExceptionFilters ? new JsonObject { ["clear_exception_filters"] = true } : JsonValue.Create(true),
+            ["cleanup"] = new JsonObject { ["reset_runtime_smoke"] = false },
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-preflight-validate");
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+
+        var reply = await Call("run_runtime_smoke", Input(), "v1-preflight-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        var step = Assert.Single(Assert.IsType<JsonArray>(result["completed_steps"]));
+        Assert.Equal("preflight", (string?)step?["phase"]);
+        Assert.Equal("debug_hygiene_preflight", (string?)step?["name"]);
+        Assert.Equal(1, (int?)step?["result"]?["cleared"]?["breakpoints"]);
+        Assert.Equal(clearExceptionFilters ? 1 : 0, (int?)step?["result"]?["cleared"]?["exception_filters"]);
+        var listed = await Call("list_breakpoints", new JsonObject { ["file"] = source }, "v1-preflight-list");
+        Assert.Empty(Assert.IsType<JsonArray>(listed["data"]?[source]));
+        var foreign = await Call("stop_debug", new JsonObject(), "v1-preflight-foreign-stop", "v1-preflight-other");
+        Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count)
+            .Where(static entry => entry.Kind == "request").ToArray();
+        var replacement = DapArguments(Assert.Single(effects, static entry => entry.Command == "setBreakpoints"));
+        Assert.Equal(originalSource, (string?)replacement["source"]?["path"]);
+        Assert.Empty(Assert.IsType<JsonArray>(replacement["breakpoints"]));
+        if (clearExceptionFilters)
+        {
+            var cleared = DapArguments(Assert.Single(effects, static entry => entry.Command == "setExceptionBreakpoints"));
+            Assert.Empty(Assert.IsType<JsonArray>(cleared["filters"]));
+        }
+        else Assert.DoesNotContain(effects, static entry => entry.Command == "setExceptionBreakpoints");
+        Assert.DoesNotContain(effects, static entry => entry.Command is "launch" or "terminate" or "disconnect");
+
+        var stopped = await Call("stop_debug", new JsonObject(), "v1-preflight-owner-stop");
+        Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        var after = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Single(after, static entry => entry.Kind == "startup");
+        Assert.Single(after, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+    }
+
+    [Theory]
     [InlineData(true, "PASS", "runtime smoke scenario passed")]
     [InlineData(false, "FAIL", "debug freshness mismatch")]
     public async Task LegacyRuntimeSmoke_V1FreshnessChecksOriginalOwnedProcess(bool matchingPid, string status, string reason)
