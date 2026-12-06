@@ -228,7 +228,7 @@ public sealed class LinuxFileObservationWorkerTests
         var registry = type.GetConstructor(Instance, null, [typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>), Ownership], null)!
             .Invoke([run, ownership]);
         var start = type.GetMethod("Start")!;
-        var cleanupContract = type.GetMethod("CleanupContract")!;
+        var cleanupContract = type.GetMethod("CleanupContract", Instance)!;
         var admission = (JsonObject)start.Invoke(registry, [new JsonObject(), "owner"])!;
         var runId = (string)admission["run_id"]!;
         try
@@ -246,7 +246,7 @@ public sealed class LinuxFileObservationWorkerTests
         }
         finally { exit.TrySetResult(); }
         await WaitForReleased(() => released, 1);
-        var clean = (JsonObject)cleanupContract.Invoke(registry, ["owner"])!;
+        var clean = (JsonObject)cleanupContract.Invoke(registry, ["owner", null])!;
         Assert.Equal("PASS", (string?)clean["status"]);
     }
 

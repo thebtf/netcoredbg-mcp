@@ -96,7 +96,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => direct);
 
-        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test", null])!;
         Assert.Equal(!resolved, (bool?)cleanup["contaminated"]);
         Assert.Equal(resolved ? "PASS" : "FAIL", (string?)cleanup["status"]);
     }
@@ -135,7 +135,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal(confirmed ? "runtime smoke run stopped" : "runtime smoke stopped; evaluation may have executed. Do not retry automatically.",
             (string?)stopped["reason"]);
         Assert.Equal(!confirmed, ((JsonArray?)stopped["cleanup"]!["failures"])?.Any(node => Text(node) == "evaluation outcome is unconfirmed") == true);
-        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test", null])!;
         Assert.Equal(!confirmed, (bool?)cleanup["contaminated"]);
         // A confirmed evaluation leaves no effect behind: the next admission is not held.
         var next = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
@@ -182,7 +182,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal("elapsed time budget exhausted", (string?)result["reason"]);
         Assert.Equal("PASS", (string?)result["cleanup"]!["status"]);
         Assert.Equal("PASS", (string?)result["cases"]![0]!["cleanup"]!["status"]);
-        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test", null])!;
         Assert.False((bool?)cleanup["contaminated"]);
     }
 

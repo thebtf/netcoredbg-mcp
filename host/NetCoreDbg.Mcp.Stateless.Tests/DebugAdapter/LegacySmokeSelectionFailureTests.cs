@@ -83,7 +83,7 @@ public sealed class LegacySmokeSelectionFailureTests
                 }
             }
             Assert.Equal(1, observations);
-            var cleanup = (JsonObject)type.GetMethod("CleanupContract", Instance)!.Invoke(registry, ["test"])!;
+            var cleanup = (JsonObject)type.GetMethod("CleanupContract", Instance)!.Invoke(registry, ["test", null])!;
             Assert.Equal(unknown, (bool?)cleanup["contaminated"]);
             var next = await (Task<JsonObject>)direct.Invoke(registry, [Plan(FileProbe("$.items[0]")), null, null, CancellationToken.None])!;
             Assert.Equal(unknown ? "BLOCKED" : "PASS", (string?)next["status"]);
