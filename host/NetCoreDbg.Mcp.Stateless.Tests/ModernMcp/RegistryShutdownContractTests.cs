@@ -3813,6 +3813,52 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_BaselineRestoresPreviousFilesInReverseOnLaterRefusal()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var first = Path.Combine(root, "baseline-first.txt");
+        var second = Path.Combine(root, "baseline-second.txt");
+        var destination = Path.Combine(root, "restore-original.txt");
+        var outside = Path.GetFullPath(Path.Combine(root, "..", $"outside-{Guid.NewGuid():N}.txt"));
+        await File.WriteAllTextAsync(first, "first baseline");
+        await File.WriteAllTextAsync(second, "second baseline");
+        await File.WriteAllTextAsync(destination, "original fixture");
+        await File.WriteAllTextAsync(outside, "outside fixture");
+        try
+        {
+            var plan = FileJsonSmokePlan(destination, "the case must not run");
+            plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(
+                Restore("first", destination, first), Restore("second", destination, second), Restore("refused", outside, first)) };
+            JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+            var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "baseline-restore-validate"));
+            Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+            Assert.Null(validated["data"]?["run_id"]);
+            Assert.Equal("original fixture", await File.ReadAllTextAsync(destination));
+
+            var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "baseline-restore-refused"));
+            var result = Assert.IsType<JsonObject>(reply["data"]);
+            Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+            Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+            var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+            Assert.Equal("refused", (string?)baseline["failed_step_id"]);
+            Assert.Equal(new[] { "PASS", "PASS", "BLOCKED" }, baseline["steps"]!.AsArray().Select(step => (string?)step?["status"]));
+            Assert.Equal("PASS", (string?)baseline["cleanup"]?["status"]);
+            Assert.Equal(new[] { $"fixture.restore:{destination}", $"fixture.restore:{destination}" },
+                baseline["cleanup"]?["attempted"]?.Deserialize<string[]>());
+            Assert.Equal("first baseline", await File.ReadAllTextAsync(destination));
+            Assert.Equal("outside fixture", await File.ReadAllTextAsync(outside));
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+        finally { File.Delete(outside); }
+
+        static JsonObject Restore(string id, string target, string baseline) =>
+            new() { ["id"] = id, ["kind"] = "fixture.restore", ["path"] = target, ["baseline_file"] = baseline };
+    }
+
     [Theory]
     [InlineData(false, "owned")]
     [InlineData(true, "owned")]

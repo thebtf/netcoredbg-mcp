@@ -1041,6 +1041,14 @@ jobs:
           -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check baseline ordering and affected file restore callers
+        if: inputs.scope == 'smoke-fixture-restore-v2'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Exercise only the fixture file handle boundary
         if: inputs.scope == 'smoke-fixture-restore' && inputs.mode == 'preflight'
         run: >-

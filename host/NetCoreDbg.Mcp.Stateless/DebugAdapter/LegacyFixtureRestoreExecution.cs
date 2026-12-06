@@ -7,28 +7,55 @@ internal sealed record LegacyFixtureRestoreRequest(string Location, string Path,
 
 internal sealed record LegacyFixtureRestoreOutcome(string Path, JsonObject? Result, string? Error);
 
+internal sealed class LegacyFixtureOutsideRootException(string path) : IOException($"Restore path outside project root: {path}");
+internal sealed class LegacyFixtureBaselineReadException(Exception inner) : IOException($"fixture baseline read failed: {inner.Message}", inner);
+
 internal sealed class LegacyFixtureRestoreExecution : IDisposable
 {
     private sealed record Prepared(string Path, string? Text, string? BaselineFile);
 
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private readonly string _projectPrefix;
     private readonly LegacyFixtureWriteScope _scope;
-    private readonly Dictionary<LegacyFixtureRestoreRequest, Prepared> _requests;
+    private readonly Dictionary<LegacyFixtureRestoreRequest, Prepared> _requests = [];
     private HashSet<string>? _unconfirmed;
 
-    private LegacyFixtureRestoreExecution(LegacyFixtureWriteScope scope, Dictionary<LegacyFixtureRestoreRequest, Prepared> requests)
+    private LegacyFixtureRestoreExecution(string projectRoot, LegacyFixtureWriteScope scope)
     {
         _scope = scope;
-        _requests = requests;
+        _projectPrefix = Path.EndsInDirectorySeparator(projectRoot) ? projectRoot : projectRoot + Path.DirectorySeparatorChar;
+    }
+
+    internal static LegacyFixtureRestoreExecution Open(string? projectRoot)
+    {
+        if (projectRoot is null) throw new IOException("Project root is required for fixture restore");
+        return new(projectRoot, LegacyFixtureWriteScope.Open(projectRoot));
+    }
+
+    internal void Admit(LegacyFixtureRestoreRequest request, bool confirmBaseline)
+    {
+        var path = Path.GetFullPath(request.Path);
+        if (!path.StartsWith(_projectPrefix, PathComparison) || path.Length == _projectPrefix.Length)
+            throw new LegacyFixtureOutsideRootException(request.Path);
+        _scope.ValidateDestination(path);
+        string? baseline = null;
+        if (request.BaselineFile is { } file)
+        {
+            baseline = Path.GetFullPath(file);
+            if (confirmBaseline)
+            {
+                using var reader = OpenBaseline(baseline, out baseline);
+            }
+        }
+        _requests.Add(request, new(path, request.BaselineText, baseline));
     }
 
     internal static (LegacyFixtureRestoreExecution? Execution, JsonArray Errors) Prepare(string? projectRoot,
         IEnumerable<LegacyFixtureRestoreRequest> requests, CancellationToken cancellationToken)
     {
         var errors = new JsonArray();
-        var prepared = new Dictionary<LegacyFixtureRestoreRequest, Prepared>();
-        LegacyFixtureWriteScope? scope = null;
+        LegacyFixtureRestoreExecution? execution = null;
         bool transferred = false;
         try
         {
@@ -37,32 +64,19 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    if (projectRoot is null) throw new IOException("Project root is required for fixture restore");
-                    var full = Path.GetFullPath(request.Path);
-                    var prefix = Path.EndsInDirectorySeparator(projectRoot) ? projectRoot : projectRoot + Path.DirectorySeparatorChar;
-                    if (!full.StartsWith(prefix, PathComparison) || full.Length == prefix.Length)
-                        throw new IOException($"Restore path outside project root: {request.Path}");
-                    scope ??= LegacyFixtureWriteScope.Open(projectRoot);
-                    scope.ValidateDestination(full);
-                    string? baseline = null;
-                    if (request.BaselineFile is { } file)
-                    {
-                        baseline = Path.GetFullPath(file);
-                        using var reader = OpenBaseline(baseline, out baseline);
-                    }
-                    prepared.Add(request, new(full, request.BaselineText, baseline));
+                    execution ??= Open(projectRoot);
+                    execution.Admit(request, confirmBaseline: true);
                 }
                 catch (Exception exception) when (IsFileFailure(exception))
                 {
                     errors.Add($"{request.Location}.path validation failed: {exception.Message}");
                 }
             }
-            if (errors.Count != 0 || scope is null) return (null, errors);
-            var result = new LegacyFixtureRestoreExecution(scope, prepared);
+            if (errors.Count != 0 || execution is null) return (null, errors);
             transferred = true;
-            return (result, errors);
+            return (execution, errors);
         }
-        finally { if (!transferred) scope?.Dispose(); }
+        finally { if (!transferred) execution?.Dispose(); }
     }
 
     internal async Task<JsonObject> RestoreAsync(LegacyFixtureRestoreRequest request, CancellationToken cancellationToken)
@@ -74,14 +88,21 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         if (entry.Text is { } text) content = text;
         else
         {
-            await using var reader = OpenBaseline(baseline!, out baseline);
-            long length = reader.Length;
-            if (length > LegacyRuntimeSmokeFileRunner.MaxFileBytes)
-                throw new IOException($"Fixture baseline exceeds {LegacyRuntimeSmokeFileRunner.MaxFileBytes} bytes.");
-            var original = new byte[(int)length];
-            await reader.ReadExactlyAsync(original, cancellationToken).ConfigureAwait(false);
-            if (reader.ReadByte() != -1) throw new IOException("Fixture baseline changed while being read.");
-            content = StrictUtf8.GetString(original).Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+            try
+            {
+                await using var reader = OpenBaseline(baseline!, out baseline);
+                long length = reader.Length;
+                if (length > LegacyRuntimeSmokeFileRunner.MaxFileBytes)
+                    throw new IOException($"Fixture baseline exceeds {LegacyRuntimeSmokeFileRunner.MaxFileBytes} bytes.");
+                var original = new byte[(int)length];
+                await reader.ReadExactlyAsync(original, cancellationToken).ConfigureAwait(false);
+                if (reader.ReadByte() != -1) throw new IOException("Fixture baseline changed while being read.");
+                content = StrictUtf8.GetString(original).Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+            }
+            catch (Exception exception) when (IsFileFailure(exception))
+            {
+                throw new LegacyFixtureBaselineReadException(exception);
+            }
         }
         var output = OperatingSystem.IsWindows() ? content.Replace("\n", "\r\n", StringComparison.Ordinal) : content;
         var bytes = StrictUtf8.GetBytes(output);
@@ -149,7 +170,7 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         return NativeDbgshimCache.OpenRegularFile(path);
     }
 
-    private static bool IsFileFailure(Exception exception) =>
+    internal static bool IsFileFailure(Exception exception) =>
         exception is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException;
 
     public void Dispose() => _scope.Dispose();
