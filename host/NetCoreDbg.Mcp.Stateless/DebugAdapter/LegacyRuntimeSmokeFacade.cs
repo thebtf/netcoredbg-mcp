@@ -189,7 +189,8 @@ internal sealed class LegacyRuntimeSmokeFacade
     }
 
     internal Task<JsonObject> StopAsync(string runId, string? owner, CancellationToken cancellationToken) => _runs.StopAsync(runId, owner, cancellationToken);
-    internal Task<JsonObject?> StopActiveAsync(string? owner, CancellationToken cancellationToken) => _runs.StopActiveAsync(owner, cancellationToken);
+    internal Task<(JsonObject? Result, bool HasPlanCleanup)> StopActiveAsync(string? owner, CancellationToken cancellationToken) =>
+        _runs.StopActiveAsync(owner, cancellationToken);
     internal Task CloseAsync(CancellationToken cancellationToken) => _runs.CloseAsync(cancellationToken);
 
     private static bool Number(IReadOnlyDictionary<string, JsonElement> arguments, string name, int fallback, int maximum, out int value)

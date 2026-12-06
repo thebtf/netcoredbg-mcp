@@ -3132,29 +3132,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested)
         {
             bool requiresDrain;
+            DapBreakpointUpdateResult? confirmedResult;
             lock (_stateGate)
             {
-                var outcomeKnown = update is
-                {
-                    CommittedWrite: true,
-                    Result: not null,
-                    Failure: null,
-                    RequiresDrain: false,
-                };
-                requiresDrain = update is not null
-                    && (update.RequiresDrain || (update.WriteStarted && !outcomeKnown));
-                if (update is not null)
-                {
-                    update.Finalized = true;
-                }
-
-                if (requiresDrain)
-                {
-                    FenceBreakpointUpdates();
-                }
+                confirmedResult = update is { CommittedWrite: true, Failure: null, RequiresDrain: false } ? update.Result : null;
+                requiresDrain = update is not null && (update.RequiresDrain || (update.WriteStarted && confirmedResult is null));
+                if (update is not null) update.Finalized = true;
+                if (requiresDrain) FenceBreakpointUpdates();
             }
-
-            throw new DapBreakpointCanceledException(requiresDrain, exception, cancellationToken);
+            throw new DapBreakpointCanceledException(requiresDrain, exception, cancellationToken, confirmedResult);
         }
         catch
         {
@@ -7315,10 +7301,12 @@ internal sealed record DapBreakpointUpdateResult(
     internal static DapBreakpointUpdateResult Unavailable { get; } = new(DapBreakpointUpdateOutcome.Unavailable);
 }
 
-internal sealed class DapBreakpointCanceledException(bool requiresDrain, Exception innerException, CancellationToken cancellationToken)
+internal sealed class DapBreakpointCanceledException(bool requiresDrain, Exception innerException, CancellationToken cancellationToken,
+    DapBreakpointUpdateResult? confirmedResult = null)
     : OperationCanceledException("Breakpoint update was cancelled.", innerException, cancellationToken)
 {
     internal bool RequiresDrain { get; } = requiresDrain;
+    internal DapBreakpointUpdateResult? ConfirmedResult { get; } = confirmedResult;
 }
 
 internal enum DapStepKind

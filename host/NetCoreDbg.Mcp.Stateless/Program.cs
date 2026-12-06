@@ -1175,10 +1175,12 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } stoppingId && _slots.TryGetValue(stoppingId, out var stoppingSlot))
                         _ = stoppingSlot.RevokeStealthRestore();
-                    var smokeStop = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
+                    var (smokeStop, hasPlanCleanup) = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
                     if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
                         return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     smokeDrainPending = smokeStop?["final"]?.GetValue<bool>() == false;
+                    if (smokeDrainPending && hasPlanCleanup)
+                        return LegacyError("The runtime smoke is still draining; debugger stop was not attempted.");
                 }
                 if (cleanupRequested)
                 {
@@ -1777,7 +1779,7 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } restartingId && _slots.TryGetValue(restartingId, out var restartingSlot))
                         _ = restartingSlot.RevokeStealthRestore();
-                    var smokeStop = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
+                    var (smokeStop, _) = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
                     if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
                         return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     if (smokeStop?["final"]?.GetValue<bool>() == false)
@@ -5489,7 +5491,7 @@ internal static partial class Program
                 ? result : LegacyError("Output evidence result exceeds 256 KiB.", state);
         }
 
-        private async Task<JsonObject?> DrainLegacySmokeUnderGateAsync(string? owner)
+        private async Task<(JsonObject? Result, bool HasPlanCleanup)> DrainLegacySmokeUnderGateAsync(string? owner)
         {
             _legacyDrainingSmoke = true;
             _legacyGate.Release();

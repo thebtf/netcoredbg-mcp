@@ -336,11 +336,12 @@ internal sealed class LegacyRuntimeSmokeRuns
         return run is null ? Task.FromResult(NotFound(runId)) : StopRunAsync(run, cancellationToken);
     }
 
-    public async Task<JsonObject?> StopActiveAsync(string? owner, CancellationToken cancellationToken)
+    internal async Task<(JsonObject? Result, bool HasPlanCleanup)> StopActiveAsync(string? owner, CancellationToken cancellationToken)
     {
         Run? run;
         lock (_gate) run = _active is Run active && SameOwner(active, owner) ? active : null;
-        return run is null ? null : await StopRunAsync(run, cancellationToken).ConfigureAwait(false);
+        return run is null ? (null, false)
+            : (await StopRunAsync(run, cancellationToken).ConfigureAwait(false), run.Effect?.PlanCleanup is not null);
     }
 
     private async Task<JsonObject> StopRunAsync(Run run, CancellationToken cancellationToken)
