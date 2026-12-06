@@ -15,6 +15,7 @@ internal static partial class Program
         private LegacyRuntimeSmokeTracepointScope CreateLegacySmokeTracepointScope(long generation, string? sessionId, string? owner)
         {
             var guardedGroups = new List<LegacyInstrumentationGroup>();
+            var guardedBindings = new Dictionary<JsonObject, LegacyInstrumentationGroup>(ReferenceEqualityComparer.Instance);
             var guardedSources = new Dictionary<string, string>(_legacyBreakpointPathComparer);
             string? unresolvedWrite = null;
 
@@ -118,6 +119,8 @@ internal static partial class Program
                         if (guarded) guardedGroups.Add(group);
                         else _legacyGroups.Remove(group.Name);
                     }
+                    if (guarded && guardedGroups.Find(group => group.Tracepoints.Contains(point)) is { } binding)
+                        guardedBindings.TryAdd(probe, binding);
                     if (!WithLegacyBreakpointState(() => LegacyTraceObservationCurrent(point)))
                         return Block("The debugger did not verify this tracepoint.");
                     if (guarded && point.DapLine is int boundLine && _legacyTracepoints.Any(other => !ReferenceEquals(other, point)
@@ -138,28 +141,12 @@ internal static partial class Program
                 {
                     foreach (var group in guardedGroups)
                     {
-                        var point = group.Tracepoints[0];
-                        if (!TryGetSession(out var session, out var slot, allowDraining: true)
-                            || !_legacyGroups.TryGetValue(group.Name, out var current) || !ReferenceEquals(group, current)
-                            || !_legacyTracepoints.Contains(point))
-                        {
-                            failure ??= $"Tracepoint {point.Id} removal was not confirmed in its original debug session.";
-                            continue;
-                        }
-                        if (!IsLegacyTraceSourceConfirmed(point.File))
-                        {
-                            failure ??= $"Tracepoint {point.Id} cannot be removed while its source has an unconfirmed breakpoint update.";
-                            continue;
-                        }
-                        var (error, unknown) = await UpdateLegacySmokeTracepointAsync(session, slot, sessionId!, group, point,
-                            remove: true, CancellationToken.None).ConfigureAwait(false);
-                        if (unknown || !TryGetSession(out _, out _, allowDraining: true))
-                            failure ??= $"Tracepoint {point.Id} removal outcome is unknown. Do not retry automatically.";
-                        else if (error is not null)
-                            failure ??= $"Tracepoint {point.Id} cleanup failed. {error}";
-                        else removed++;
+                        var observed = await RemoveUnderGateAsync(group).ConfigureAwait(false);
+                        removed += observed.Removed;
+                        failure ??= observed.Failure;
                     }
                     guardedGroups.Clear();
+                    guardedBindings.Clear();
                     guardedSources.Clear();
                     unresolvedWrite = null;
                     return new LegacyRuntimeSmokeTracepointCleanup(removed, failure);
@@ -167,7 +154,36 @@ internal static partial class Program
                 finally { _legacyGate.Release(); }
             }
 
-            return new LegacyRuntimeSmokeTracepointScope(ObserveAsync, CleanupAsync);
+            async Task<LegacyRuntimeSmokeTracepointCleanup> RemoveAsync(IReadOnlyList<JsonObject> probes)
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    foreach (var probe in probes)
+                        if (guardedBindings.TryGetValue(probe, out var group) && guardedGroups.Remove(group))
+                            return await RemoveUnderGateAsync(group).ConfigureAwait(false);
+                    return default;
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            async Task<LegacyRuntimeSmokeTracepointCleanup> RemoveUnderGateAsync(LegacyInstrumentationGroup group)
+            {
+                var point = group.Tracepoints[0];
+                if (!TryGetSession(out var session, out var slot, allowDraining: true)
+                    || !_legacyGroups.TryGetValue(group.Name, out var current) || !ReferenceEquals(group, current)
+                    || !_legacyTracepoints.Contains(point))
+                    return new(0, $"Tracepoint {point.Id} removal was not confirmed in its original debug session.");
+                if (!IsLegacyTraceSourceConfirmed(point.File))
+                    return new(0, $"Tracepoint {point.Id} cannot be removed while its source has an unconfirmed breakpoint update.");
+                var (error, unknown) = await UpdateLegacySmokeTracepointAsync(session, slot, sessionId!, group, point,
+                    remove: true, CancellationToken.None).ConfigureAwait(false);
+                if (unknown || !TryGetSession(out _, out _, allowDraining: true))
+                    return new(0, $"Tracepoint {point.Id} removal outcome is unknown. Do not retry automatically.");
+                return error is null ? new(1, null) : new(0, $"Tracepoint {point.Id} cleanup failed. {error}");
+            }
+
+            return new LegacyRuntimeSmokeTracepointScope(ObserveAsync, RemoveAsync, CleanupAsync);
         }
 
         private async Task<(string? Failure, bool Unknown)> UpdateLegacySmokeTracepointAsync(NetCoreDbgSession session,

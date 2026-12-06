@@ -4223,7 +4223,7 @@ internal static partial class Program
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
                     ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry(), () => cleanup!.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
-                    () => tracepoints!.Cleanup()) : null,
+                    probes => tracepoints!.Remove(probes), () => tracepoints!.Cleanup()) : null,
                 ProcessMetric = LegacyRuntimeSmokeFileRunner.UsesProcessMetric(plan)
                     ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
             };
