@@ -50,3 +50,65 @@ def test_negative_row_with_only_one_refusal_is_a_compatibility_gap():
     assert smoke.compare_row(native, native) == "MATCH"
     assert smoke.compare_row(reference, reference) == "UNPROVEN"
     assert smoke.compare_row(native, None) == "UNPROVEN"
+
+def test_restore_validation_requires_zero_cases_and_no_run(tmp_path: Path):
+    source = smoke.plan_source(tmp_path / "restore.json", "json")
+    admitted = {"status": "PASS", "can_run": True, "case_count": 0, "validation_errors": [], "plan_source": source}
+    assert smoke.validation_error(admitted, source, case_count=0) is None
+    assert smoke.validation_error({**admitted, "case_count": 1}, source, case_count=0)
+    assert smoke.validation_error({**admitted, "run_created": True}, source, case_count=0)
+
+
+def test_restore_receipt_requires_code_point_counts_and_cleanup_order(tmp_path: Path):
+    files = {name: tmp_path / name for name in ("created", "restored", "baseline")}
+    restored_path = str(files["restored"])
+    step = {"phase": "step", "name": "fixture.restore", "status": "PASS", "result": {
+        "status": "PASS", "path": str(files["created"]), "source": "baseline_text", "char_count": 2, "byte_count": 6,
+    }}
+    restored = [
+        {"status": "PASS", "path": restored_path, "source": "baseline_text", "char_count": 10, "byte_count": 11},
+        {"status": "PASS", "path": restored_path, "source": "baseline_file", "char_count": 16, "byte_count": 19,
+         "baseline_file": str(files["baseline"])},
+    ]
+    cleanup = {"status": "PASS", "failures": [], "restored_files": restored,
+               "attempted": [f"restore_file:{restored_path}"] * 2}
+    result = {"status": "PASS", "lifecycle_status": "PASS", "run_id": "original", "final": True,
+              "action_count": 1, "failed_assertions": [], "completed_steps": [step], "cleanup": cleanup}
+    assert smoke.restore_result_error(result, "original", files, outside=False) is None
+    assert smoke.restore_result_error(result, "other", files, outside=False)
+    assert smoke.restore_result_error({**result, "cleanup": {**cleanup, "restored_files": restored[::-1]}},
+                                      "original", files, outside=False)
+    assert smoke.restore_result_error({**result, "cleanup": {**cleanup, "attempted": cleanup["attempted"][:1]}},
+                                      "original", files, outside=False)
+    step["result"]["char_count"] = 3
+    assert smoke.restore_result_error(result, "original", files, outside=False)
+
+
+def test_outside_restore_requires_a_final_path_refusal_before_any_action(tmp_path: Path):
+    outside = tmp_path / "outside.txt"
+    files = {"outside": outside}
+    cleanup = {"status": "PASS", "failures": [], "attempted": ["runtime_smoke_reset"], "restored_files": []}
+    result = {"status": "FAIL", "lifecycle_status": "FAIL", "final": True, "run_id": "original", "action_count": 0,
+              "failed_assertions": [], "completed_steps": [], "cleanup": cleanup,
+              "validation_errors": [f"steps[1].path validation failed: Restore path outside project root: {outside}"]}
+    assert smoke.restore_result_error(result, "original", files, outside=True) is None
+    for wrong in ({"action_count": 1}, {"final": False}, {"validation_errors": ["unsupported operation"]}):
+        assert smoke.restore_result_error({**result, **wrong}, "original", files, outside=True)
+
+
+def test_restore_snapshot_detects_early_and_outside_writes(tmp_path: Path):
+    project = tmp_path / "project"
+    project.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    _, files = smoke.make_restore_inputs(project, evidence)
+    before = smoke.restore_snapshot(files, evidence, "before")
+    assert before["earlier"] is None
+    assert before["outside"] is not None
+    files["earlier"].write_bytes(b"unexpected action")
+    files["outside"].write_bytes(b"unexpected overwrite")
+    after = smoke.restore_snapshot(files, evidence, "after")
+    assert smoke.restore_bytes_error(after, before, "after") == "after: unexpected file bytes or presence for earlier, outside"
+    assert (evidence / "before-outside.bin").read_bytes() == b"harness-owned outside sentinel"
+    assert (evidence / "after-outside.bin").read_bytes() == b"unexpected overwrite"
+
