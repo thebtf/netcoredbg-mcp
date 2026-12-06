@@ -8,6 +8,8 @@ from .native_output_parity import (
     require_mixed_oracle,
     require_owned_cleanup,
     require_retired_checkpoint,
+    require_v1_launch,
+    require_v1_launch_lifetimes,
 )
 from .native_smoke_app_diagnostics import CONDITION, require_acquired
 
@@ -123,3 +125,65 @@ def test_owned_cleanup_rejects_false_durable_receipts(defect):
         result["run_id"] = "other"
     with pytest.raises(ValueError, match="cleanup"):
         require_owned_cleanup(result, "owned")
+
+
+@pytest.mark.parametrize(("phase", "run_id"), [("launch", None), ("step", "durable-launch")])
+@pytest.mark.parametrize("defect", [None, "phase", "program", "checkpoint", "stop", "run"])
+def test_v1_launch_requires_original_plan_and_confirmed_stop(tmp_path, phase, run_id, defect):
+    program = tmp_path / "fixture.dll"
+    launch = {"phase": phase, "name": "launch", "status": "PASS",
+              "result": {"status": "PASS", "result": {"success": True, "program": str(program)}}}
+    assertion = {"phase": "assertion", "name": "output_assert_since", "status": "PASS",
+                 "result": {"checkpoint": "before", "status": "PASS", "forbidden_matches": [],
+                            "missing_required": []}}
+    stop = {"status": "PASS", "mode": "graceful", "result": {"success": True}}
+    cleanup = {"status": "PASS", "attempted": ["stop_debug:graceful", "runtime_smoke_reset"],
+               "failures": [], "reset_failures": [], "debug_stop": stop,
+               "remaining_runtime_smoke_state": {"output_checkpoints": []}}
+    result = {"status": "PASS", "action_count": 2, "completed_steps": [launch, assertion],
+              "failed_assertions": [], "cleanup": cleanup}
+    if run_id:
+        result.update(run_id=run_id, final=True, lifecycle_status="PASS")
+    if defect is None:
+        require_v1_launch(result, program, phase=phase, run_id=run_id)
+        return
+    if defect == "phase":
+        launch["phase"] = "action"
+    elif defect == "program":
+        launch["result"]["result"]["program"] = str(tmp_path / "impostor.dll")
+    elif defect == "checkpoint":
+        assertion["result"]["checkpoint"] = "default"
+    elif defect == "stop":
+        stop["result"]["success"] = False
+    else:
+        result["run_id"] = "other-run"
+    with pytest.raises(ValueError, match="v1 launch"):
+        require_v1_launch(result, program, phase=phase, run_id=run_id)
+
+
+@pytest.mark.parametrize("defect", [None, "wrong-parent", "replacement", "old-adapter-live", "released", "neighbor-died"])
+def test_v1_launch_rejects_unbound_lifetimes(defect):
+    target = {"pid": 41, "birth": 100.0, "live": True}
+    adapter = {"pid": 42, "birth": 99.0, "live": True}
+    neighbor = {"pid": 43, "birth": 98.0, "parent": 10, "live": True}
+    proof = {"driverPid": 10, "owned": {"target": (41, 100.0), "adapter": (42, 99.0)},
+             "live": {"target": target, "adapter": adapter}, "livePeerDescendants": [41, 42],
+             "afterCleanup": {"target": {"pid": 41, "birth": 101.0, "live": True},
+                              "adapter": {"pid": 42, "birth": None, "live": False}},
+             "afterCleanupPeerDescendants": [], "exitBarrierReleased": False,
+             "neighbor": {"before": neighbor, "after": dict(neighbor), "exitBarrierReleased": False}}
+    if defect is None:
+        require_v1_launch_lifetimes(proof)
+        return
+    if defect == "wrong-parent":
+        proof["livePeerDescendants"] = [42]
+    elif defect == "replacement":
+        target["birth"] = 101.0
+    elif defect == "old-adapter-live":
+        proof["afterCleanup"]["adapter"] = adapter
+    elif defect == "released":
+        proof["exitBarrierReleased"] = True
+    else:
+        proof["neighbor"]["after"]["live"] = False
+    with pytest.raises(ValueError, match="v1 launch"):
+        require_v1_launch_lifetimes(proof)

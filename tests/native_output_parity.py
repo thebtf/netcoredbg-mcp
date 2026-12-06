@@ -27,6 +27,9 @@ PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "NativeOutputApp"
 BASELINE_LAUNCH = "smoke-baseline-launch"
 V1_OUTPUT = "smoke-v1-output"
+V1_LAUNCH = "smoke-v1-launch"
+PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
+PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -404,10 +407,7 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
         return result
 
     def peer_children():
-        process = family.process(peer.pid)
-        require(peer.returncode is None and process.is_running() and not peer.stdin.is_closing(),
-                "The original MCP peer was not live with its input open")
-        return [child.pid for child in process.children(recursive=True)]
+        return peer_descendants(family, peer)
 
     try:
         family.begin()
@@ -729,15 +729,232 @@ async def exercise_v1_output(call, family, peer, workspace, program, evidence, a
         save(evidence / "v1-observations.json", proof)
 
 
+def require_v1_launch(result, program, *, phase, run_id):
+    steps = result["completed_steps"]
+    require(result["status"] == "PASS" and result["action_count"] == 2 and result["failed_assertions"] == []
+            and [(row["phase"], row["name"], row["status"]) for row in steps]
+            == [(phase, "launch", "PASS"), ("assertion", "output_assert_since", "PASS")],
+            f"Wrong v1 launch phase or operation result: {result}")
+    launch, output = (row["result"] for row in steps)
+    require(launch["status"] == "PASS" and launch["result"]["success"] is True
+            and Path(launch["result"]["program"]).resolve() == program,
+            "The v1 launch did not report the original program")
+    require(output["status"] == "PASS" and output["checkpoint"] == "before"
+            and output["forbidden_matches"] == [] and output["missing_required"] == [],
+            "The v1 launch did not use the original output checkpoint or kept foreign output")
+    if run_id is None:
+        require(not result.get("run_id"), "The direct v1 launch returned a different run receipt")
+    else:
+        require(result.get("run_id") == run_id and result.get("final") is True
+                and result.get("lifecycle_status") == "PASS" and not result.get("stopped"),
+                "The durable v1 launch did not return the admitted run's successful final result")
+    cleanup = result["cleanup"]
+    stop = cleanup["debug_stop"]
+    require(cleanup["status"] == "PASS" and cleanup["attempted"] == ["stop_debug:graceful", "runtime_smoke_reset"]
+            and cleanup["failures"] == cleanup["reset_failures"] == []
+            and cleanup["remaining_runtime_smoke_state"]["output_checkpoints"] == []
+            and stop["status"] == "PASS" and stop["mode"] == "graceful" and stop["result"]["success"] is True,
+            "The v1 launch did not confirm graceful stop of its debugger followed by reset")
+
+
+def require_v1_launch_lifetimes(proof):
+    owned = proof["owned"]
+    descendants = proof["livePeerDescendants"]
+    before, after = proof["live"], proof["afterCleanup"]
+    require(owned["target"][0] != owned["adapter"][0]
+            and all(pid in descendants and before[role]["pid"] == after[role]["pid"] == pid
+                    and before[role]["live"] and before[role]["birth"] == birth
+                    and not (after[role]["live"] and after[role]["birth"] == birth)
+                    for role, (pid, birth) in owned.items())
+            and proof["exitBarrierReleased"] is False,
+            "The v1 launch did not prove both original peer descendants alive and then gone with exit held")
+    neighbor = proof["neighbor"]
+    prior, following = neighbor["before"], neighbor["after"]
+    require(prior["live"] and following["live"] and prior["pid"] == following["pid"]
+            and prior["birth"] == following["birth"] and prior["parent"] == following["parent"] == proof["driverPid"]
+            and prior["pid"] not in descendants and prior["pid"] not in proof["afterCleanupPeerDescendants"]
+            and neighbor["exitBarrierReleased"] is False,
+            "The v1 launch did not preserve the independently owned neighbor")
+
+
+def peer_descendants(family, peer):
+    process = family.process(peer.pid)
+    require(peer.returncode is None and process.is_running() and not peer.stdin.is_closing(),
+            "The original MCP peer did not stay live with input open")
+    return [child.pid for child in process.children(recursive=True)]
+
+
+async def exercise_v1_launch(call, family, peer, workspace, program, evidence, adapter, environment, mode):
+    durable = mode == "durable"
+    nonce, neighbor_nonce = uuid4().hex, uuid4().hex
+    identity = workspace / f"{nonce}.identity"
+    neighbor_paths = {stage: workspace / f"{neighbor_nonce}.{stage}" for stage in ("identity", "after", "exit")}
+    marker = f"source=oracle reason=ready marker={neighbor_nonce}"
+    launch = {"program": str(program), "cwd": str(program.parent),
+              "env": {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce}}
+    plan = {"schema": "netcoredbg.runtime_smoke.v1",
+            "assertions": [{"op": "debug.output_assert_since", "checkpoint": "before", "regex": False,
+                            "forbidden": [marker]}],
+            "teardown": {"stop_debug": "graceful", "reset_runtime_smoke": True}}
+    plan_record = evidence / "v1-launch-plan.json"
+    if durable:
+        plan["steps"] = [{"op": "launch", "program": str(program),
+                          "args": {**launch, "program": str(program.with_name("must-not-launch.dll")), "args": []}}]
+        path = program.parents[3] / f"{nonce}-v1-launch.json"
+        save(path, plan)
+        plan_record.write_bytes(path.read_bytes())
+        arguments = {"plan_path": str(path)}
+        source = {"kind": "file", "path": str(path.resolve()), "format": "json"}
+    else:
+        plan["launch"] = launch
+        save(plan_record, plan)
+        arguments = {"plan": plan}
+        source = None
+
+    stdout = evidence / "neighbor-stdout.log"
+    stderr = evidence / "neighbor-stderr.log"
+    command = [environment["DOTNET_HOST_PATH"], str(program)]
+    sibling = {"nonce": neighbor_nonce, "command": command, "forced": False}
+    proof = {"mode": mode, "nonce": nonce, "peerPid": peer.pid, "driverPid": family.owner, "neighbor": sibling}
+    execution = neighbor = None
+
+    async def execute():
+        if not durable:
+            return data(await call("run_runtime_smoke", "v1-launch-inline", **arguments))
+        admission = data(await call("runtime_smoke_run_plan", "v1-launch-admit", **arguments))
+        run_id = proof["runId"] = admission.get("run_id")
+        require(isinstance(run_id, str) and bool(run_id) and admission["validation"]["plan_source"] == source,
+                f"The durable v1 launch did not admit the validated JSON file: {admission}")
+        await call("runtime_smoke_wait_for_result", "v1-launch-wait", run_id=run_id, timeout_ms=12000)
+        return data(await call("runtime_smoke_get_result", "v1-launch-result", run_id=run_id))
+
+    try:
+        data(await call("get_debug_state", "v1-launch-initial-idle"), state="idle")
+        require_bound_status(await call("output_checkpoint", "v1-launch-checkpoint", name="before"), "PASS")
+        empty = data(await call("output_assert_since", "v1-launch-empty-checkpoint", checkpoint="before"))
+        require(empty["status"] == "PASS" and empty["searched_range"]["line_count"] == 0,
+                "The v1 launch checkpoint was not empty while idle")
+        initial_children = set(peer_descendants(family, peer))
+        family.begin()
+        async with family.monitor_shutdown():
+            validation = data(await call("runtime_smoke_validate_plan", "v1-launch-validate", **arguments))
+        complete = family.sample(program)
+        proof["afterValidation"] = {"identityCreated": identity.exists(), "targets": family.current_targets(),
+                                    "adapters": family.current_adapters(str(adapter)),
+                                    "newPeerDescendants": sorted(set(peer_descendants(family, peer)) - initial_children)}
+        require(validation["can_run"] is True and validation["status"] == "PASS"
+                and validation["validation_errors"] == [] and not validation.get("run_id") and complete
+                and not any(proof["afterValidation"].values()),
+                f"Validation did not admit the v1 plan without launching it: {validation}")
+        if durable:
+            require(validation["plan_source"] == source, "Validation did not read the original JSON plan")
+
+        with stdout.open("xb") as out, stderr.open("xb") as err:
+            neighbor = await asyncio.create_subprocess_exec(
+                *command, cwd=program.parent, stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=err,
+                env={**environment, "NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": neighbor_nonce,
+                     "NCD042_SMOKE_ORACLE": "1"},
+            )
+        async with asyncio.timeout(8):
+            while stdout.read_bytes().splitlines()[-1:] != [b"NCD042 before barrier"]:
+                require(neighbor.returncode is None, "The independent fixture exited before its barrier")
+                await asyncio.sleep(.035)
+        pid, ticks = map(int, neighbor_paths["identity"].read_text(encoding="utf-8").split())
+        sibling["fixtureTicks"] = ticks
+        sibling["before"] = process_observation(family, neighbor.pid)
+        require(pid == neighbor.pid and sibling["before"]["live"]
+                and abs(sibling["before"]["birth"] - ticks / 10_000_000) < 1,
+                "The independent fixture did not report its own lifetime")
+        neighbor_paths["after"].touch(exist_ok=False)
+        async with asyncio.timeout(8):
+            while not (stdout.read_bytes().splitlines()[-2:] == [marker.encode(), b"NCD042 after barrier"]
+                       and stderr.read_bytes().splitlines()[-1:] == [b"NCD042 final stderr"]):
+                require(neighbor.returncode is None, "The independent fixture exited before publishing its marker")
+                await asyncio.sleep(.035)
+        sibling["markerObservedAt"] = monotonic()
+
+        require(family.sample(program), "Could not enumerate the baseline tree before v1 launch")
+        family.begin()
+        proof["launchRequestedAt"] = monotonic()
+        execution = asyncio.create_task(execute())
+        while not execution.done():
+            if family.sample(program):
+                targets = family.current_targets()
+                adapters = family.current_adapters(str(adapter))
+                require(len(targets) <= 1 and len(adapters) <= 1, "The v1 plan launched a second debugger family")
+                if targets and adapters and "owned" not in proof:
+                    owned = {"target": targets[0], "adapter": adapters[0]}
+                    live = {name: process_observation(family, key[0]) for name, key in owned.items()}
+                    descendants = peer_descendants(family, peer)
+                    if all(live[name]["live"] and live[name]["birth"] == birth and pid in descendants
+                           for name, (pid, birth) in owned.items()):
+                        proof.update(owned=owned, live=live, livePeerDescendants=descendants, aliveObservedAt=monotonic())
+            # The v1 plan does not wait for console output. Observe the family while the call is in flight.
+            await asyncio.wait({execution}, timeout=.01)
+        result = await execution
+        require_v1_launch(result, program, phase="step" if durable else "launch", run_id=proof.get("runId"))
+        require("owned" in proof, "The v1 launch returned without an independently observed target and stock adapter")
+        require(family.current_targets() == [proof["owned"]["target"]]
+                and family.current_adapters(str(adapter)) == [proof["owned"]["adapter"]],
+                "The v1 launch did not use one original debugger family")
+        receipt = identity.read_text(encoding="utf-8") if identity.exists() else ""
+        if receipt.endswith("\n"):
+            pid, ticks = map(int, receipt.split())
+            observed_pid, birth = proof["owned"]["target"]
+            require(pid == observed_pid and abs(birth - ticks / 10_000_000) < 1,
+                    "The application identity did not match the observed v1 target")
+            proof["fixtureTicks"] = ticks
+        async with asyncio.timeout(5):
+            while True:
+                after = proof["afterCleanup"] = {name: process_observation(family, key[0])
+                                                 for name, key in proof["owned"].items()}
+                if not any(after[name]["live"] and after[name]["birth"] == birth
+                           for name, (_, birth) in proof["owned"].items()):
+                    break
+                await asyncio.sleep(.035)
+        proof["goneBeforeEofAt"] = monotonic()
+        proof["afterCleanupPeerDescendants"] = peer_descendants(family, peer)
+        proof["exitBarrierReleased"] = (workspace / f"{nonce}.exit").exists()
+        require(proof["goneBeforeEofAt"] - proof["launchRequestedAt"] < 35,
+                "The v1 fixture could have self-exited rather than being stopped by the plan")
+        data(await call("get_debug_state", "v1-launch-idle-before-eof"), state="idle")
+        reset = data(await call("output_assert_since", "v1-launch-reset-checkpoint", checkpoint="before"))
+        require(reset["status"] == "FAIL" and reset["reason"] == "output checkpoint not found",
+                "Declared v1 cleanup did not reset the idle output checkpoint")
+
+        sibling["after"] = process_observation(family, neighbor.pid)
+        sibling["exitBarrierReleased"] = neighbor_paths["exit"].exists()
+        require_v1_launch_lifetimes(proof)
+        neighbor_paths["exit"].touch(exist_ok=False)
+        sibling["exitReleasedAt"] = monotonic()
+        sibling["exit"] = await neighbor.wait()
+        require(sibling["exit"] == 0, "The independent fixture did not exit after its own release")
+        return proof
+    finally:
+        if execution is not None:
+            if not execution.done():
+                execution.cancel()
+            await asyncio.gather(execution, return_exceptions=True)
+        if neighbor is not None and neighbor.returncode is None:
+            try:
+                neighbor.kill()
+            except ProcessLookupError:
+                pass
+            else:
+                sibling["forced"] = True
+            sibling["exit"] = await neighbor.wait()
+        save(evidence / "v1-launch-observations.json", proof)
+
+
 async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment, mode=None):
     ids = count(1)
 
     async def call(name, label=None, /, **args):
         return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
 
-    if journey == BASELINE_LAUNCH:
-        return await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence,
-                                              adapter, environment, mode)
+    if journey in (BASELINE_LAUNCH, V1_LAUNCH):
+        launch_journey = exercise_baseline_launch if journey == BASELINE_LAUNCH else exercise_v1_launch
+        return await launch_journey(call, family, wire.process, workspace, program, evidence, adapter, environment, mode)
 
     nonce = uuid4().hex
     identity = workspace / f"{nonce}.identity"
@@ -975,7 +1192,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             family.sample()
             # NativeOutputApp exits on its own after 45 seconds without the first release.
             # Bound this journey from before launch so such an exit cannot pass as cleanup.
-            owned_cleanup = journey in ("smoke-owned-cleanup", BASELINE_LAUNCH, V1_OUTPUT)
+            owned_cleanup = journey in PRE_EOF_JOURNEYS
             async with asyncio.timeout(35 if owned_cleanup else None):
                 fixture = await exercise(wire, family, cwd, program, side, out, journey,
                                          adapter=adapter, environment=environment, mode=mode)
@@ -983,7 +1200,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             failure = f"{type(exc).__name__}: {exc}"
         finally:
             async with family.monitor_shutdown():
-                if journey in ("smoke-owned-cleanup", BASELINE_LAUNCH, V1_OUTPUT):
+                if journey in PRE_EOF_JOURNEYS:
                     eof_requested_at = monotonic()
                 cast(asyncio.StreamWriter, peer.stdin).close()
                 try:
@@ -1071,7 +1288,7 @@ async def capture(platform, journey="stock-output-boundary"):
     )
     failures = []
     for side, entry in (("candidate", native), ("reference", wheel)):
-        modes = ("direct", "durable") if journey in (BASELINE_LAUNCH, V1_OUTPUT) else (None,)
+        modes = ("direct", "durable") if journey in PAIRED_MODES else (None,)
         for mode in modes:
             path = Path(side, mode) if mode else Path(side)
             cwd = root / path
@@ -1098,7 +1315,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
     parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics",
-                                              "smoke-owned-cleanup", BASELINE_LAUNCH, V1_OUTPUT),
+                                              *PRE_EOF_JOURNEYS),
                         default="stock-output-boundary")
     args = parser.parse_args()
     asyncio.run(capture(args.platform, args.journey))
