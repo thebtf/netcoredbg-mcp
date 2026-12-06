@@ -291,6 +291,69 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_OraclePackStopsBeforeDispatchingAfterAnUnknownEvaluation()
+    {
+        var pack = OraclePack("after", ("first", Evaluate("first effect")), ("second", Evaluate("second effect")));
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var effect = NewEffect();
+        var dispatched = new List<string>();
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observer = (probe, _) =>
+        {
+            dispatched.Add((string)probe["expression"]!);
+            Invoke("MarkEvaluationDispatched", effect);
+            return Task.FromResult(new JsonObject
+            {
+                ["kind"] = "debug.evaluate", ["status"] = "IMPASSE", ["outcome_unknown"] = true,
+                ["reason"] = "Evaluation may have executed. Do not retry automatically.",
+            });
+        };
+        var response = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [Plan(pack), observer, "owner", effect, CancellationToken.None])!;
+        Assert.Equal(["first effect"], dispatched);
+        Assert.Equal("IMPASSE", (string?)response["status"]);
+        Assert.Contains("Do not retry automatically", (string?)response["reason"], StringComparison.Ordinal);
+        Assert.Equal("FAIL", (string?)response["cleanup"]?["status"]);
+        var observation = response["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.True((bool?)observation?["outcome_unknown"]);
+        var retained = Assert.Single(Assert.IsType<JsonArray>(observation?["value"]?["sources"]));
+        Assert.Equal("first", (string?)retained?["id"]);
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_OraclePackDoesNotShareBaselinesBetweenSameNamedSources()
+    {
+        JsonObject Probe() => new() { ["kind"] = "process.metric", ["pid"] = 17, ["name"] = "same", ["phase"] = "after" };
+        var plan = Plan(OraclePack("both", ("first", Probe()), ("second", Probe())));
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var effect = NewEffect();
+        const ulong mb = 1024 * 1024;
+        var samples = new Queue<ulong>([4 * mb, 8 * mb, 9 * mb, 11 * mb]);
+        Func<int?, CancellationToken, ValueTask<(int, ulong, ulong, ulong?)?>> capture =
+            (pid, _) => ValueTask.FromResult<(int, ulong, ulong, ulong?)?>(pid == 17 ? (17, 70, samples.Dequeue(), null) : null);
+        Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
+        var response = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, "owner", effect, CancellationToken.None])!;
+        var phases = response["cases"]?[0]?["transitions"]?[0]?["probes"];
+        var before = phases?["before"]?[0]?["value"]?["sources"];
+        var after = phases?["after"]?[0]?["value"]?["sources"];
+        Assert.Equal(4d, (double?)before?[0]?["value"]?["working_set_mb"]);
+        Assert.Equal(8d, (double?)before?[1]?["value"]?["working_set_mb"]);
+        Assert.Equal(5d, (double?)after?[0]?["value"]?["working_set_delta_mb"]);
+        Assert.Equal(3d, (double?)after?[1]?["value"]?["working_set_delta_mb"]);
+    }
+
+    private static JsonObject OraclePack(string phase, params (string Id, JsonObject Probe)[] sources) => new()
+    {
+        ["kind"] = "oracle_pack", ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["id"] = "pack",
+        ["phase"] = phase, ["status"] = "PASS", ["checks"] = new JsonArray(),
+        ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 },
+        ["sources"] = new JsonArray(sources.Select(source => (JsonNode)new JsonObject
+        {
+            ["id"] = source.Id, ["probe"] = source.Probe,
+        }).ToArray()),
+    };
+
     private static object NewEffect() => Activator.CreateInstance(Effect, nonPublic: true)!;
 
     private static void Invoke(string method, object effect) => Effect.GetMethod(method, Any)!.Invoke(effect, null);

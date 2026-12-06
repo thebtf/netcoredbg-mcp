@@ -492,10 +492,10 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (sources.Count > 16) return "oracle_pack has too many sources";
                 foreach (var source in sources)
                 {
-                    if (source is not JsonObject entry || entry["probe"] is not JsonObject input
-                        || Text(input["kind"]) != "file.json" && !IsOutputProbe(input))
-                        return "native oracle_pack requires file.json, output.since or output.field sources";
-                    if (UnsupportedProbe(input) is { } reason) return reason;
+                    if (source is not JsonObject entry || entry["probe"] is not JsonObject input ||
+                        Text(input["kind"]) is not ("file.json" or "output.since" or "output.field" or "debug.evaluate" or "app_diagnostics" or "process.metric"))
+                        return "native oracle_pack source kind is unsupported";
+                    if (UnsupportedProbe(input, allowLaunchDiagnostics) is { } reason) return reason;
                 }
             }
             return null;
@@ -593,17 +593,16 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (item["transitions"] is JsonArray transitions)
                 foreach (var transition in transitions.OfType<JsonObject>())
                     if (transition["probes"] is JsonArray probes)
-                        foreach (var probe in probes.OfType<JsonObject>()) yield return probe;
+                        foreach (var probe in probes.OfType<JsonObject>())
+                        {
+                            if (Text(probe["kind"]) != "oracle_pack") yield return probe;
+                            else if (probe["sources"] is JsonArray sources)
+                                foreach (var source in sources.OfType<JsonObject>())
+                                    if (source["probe"] is JsonObject leaf) yield return leaf;
+                        }
     }
 
-    private static bool IsOutputProbe(JsonObject probe) => Text(probe["kind"]) is "output.since" or "output.field";
-
-    private static IEnumerable<JsonObject> OracleSources(JsonObject probe) =>
-        probe["sources"] is JsonArray sources ? sources.OfType<JsonObject>() : [];
-
-    internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe =>
-        IsOutputProbe(probe) || Text(probe["kind"]) == "oracle_pack" &&
-        OracleSources(probe).Any(entry => entry["probe"] is JsonObject input && IsOutputProbe(input)));
+    internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
     internal static bool UsesOwnedLaunch(JsonNode? plan) => UsesBaselineLaunch(plan) || LegacyRuntimeSmokeV1.UsesLaunch(plan);
@@ -804,8 +803,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                         bool timedOut = false;
                         bool unknownEffect = false;
                         string? unknownReason = null;
-                        Dictionary<string, (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp)>? metricBaselines = null;
-                        async Task<JsonObject> ObserveMetricAsync(JsonObject probe, bool afterPhase)
+                        Dictionary<(string Probe, string? Pack, string? Source), (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp)>? metricBaselines = null;
+                        async Task<JsonObject> ObserveMetricAsync(JsonObject probe, bool afterPhase, string? pack, string? source)
                         {
                             var observed = new JsonObject
                             {
@@ -814,7 +813,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 ["status"] = "BLOCKED",
                                 ["value"] = null,
                             };
-                            string key = ProbeKey(probe);
+                            var key = (ProbeKey(probe), pack, source);
                             (int Pid, ulong Birth, double WorkingSetMb, double? PrivateMb, long Timestamp) baseline = default;
                             if (afterPhase && (metricBaselines is null || !metricBaselines.TryGetValue(key, out baseline)))
                             {
@@ -848,60 +847,69 @@ internal static class LegacyRuntimeSmokeFileRunner
                             }
                             else
                             {
-                                (metricBaselines ??= new(StringComparer.Ordinal))[key] = (sample.Pid, sample.Birth, workingSet, privateBytes, Stopwatch.GetTimestamp());
+                                (metricBaselines ??= new())[key] = (sample.Pid, sample.Birth, workingSet, privateBytes, Stopwatch.GetTimestamp());
                                 observed["value"] = new JsonObject { ["working_set_mb"] = workingSet, ["private_bytes_mb"] = privateBytes };
                             }
                             return observed;
                         }
+                        bool FileObservationRetained() => fileObservation?.CleanupFailure is not null ||
+                            LinuxFileObservationOwnership.Shared.UnresolvedReason is not null;
+
+                        async Task<JsonObject> ObserveLeafAsync(JsonObject probe, bool afterPhase, string? pack = null, string? source = null)
+                        {
+                            CheckDeadline();
+                            string kind = Text(probe["kind"])!;
+                            JsonObject observation;
+                            if (kind == "file.json")
+                            {
+                                if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
+                                observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                            }
+                            else if (kind == "debug.tracepoint" && tracepoints is not null)
+                                observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
+                                    afterPhase, executionToken).ConfigureAwait(false);
+                            else if (kind == "process.metric")
+                                observation = await ObserveMetricAsync(probe, afterPhase, pack, source).ConfigureAwait(false);
+                            else
+                                observation = probeObserver is null || kind == "debug.tracepoint"
+                                    ? MissingObserver(probe, kind)
+                                    : await probeObserver(probe, executionToken).ConfigureAwait(false);
+                            if (kind == "output.field") ApplyOutputFieldExpectation(probe, observation, afterPhase);
+                            if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
+                            {
+                                effect?.MarkEvaluationResolved();
+                                if (Text(observation["status"]) == "PASS" && probe.TryGetPropertyValue("expected", out var expected))
+                                {
+                                    observation["expected"] = expected?.DeepClone();
+                                    if (afterPhase && !JsonNode.DeepEquals(observation["value"], expected))
+                                    {
+                                        observation["status"] = "FAIL";
+                                        observation["reason"] = "expected value did not match";
+                                    }
+                                }
+                            }
+                            return observation;
+                        }
+
                         async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results, bool afterPhase)
                         {
                             foreach (var probe in probes)
                             {
-                                CheckDeadline();
-                                string kind = Text(probe["kind"])!;
+                                string path = ProbeKey(probe);
                                 JsonObject observation;
-                                if (kind == "file.json")
+                                if (Text(probe["kind"]) == "oracle_pack")
                                 {
-                                    if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
-                                    observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                                    CheckDeadline();
+                                    observation = await ObserveOraclePackAsync(probe,
+                                        (source, leaf) => ObserveLeafAsync(leaf, afterPhase, path, source), FileObservationRetained).ConfigureAwait(false);
                                 }
-                                else if (kind == "oracle_pack")
-                                {
-                                    if (OperatingSystem.IsLinux() && OracleSources(probe).Any(entry => Text(entry["probe"]?["kind"]) == "file.json"))
-                                        fileObservation ??= new LinuxFileObservationSession();
-                                    observation = await ObserveOraclePackAsync(probe, fileObservation, probeObserver, afterPhase, executionToken).ConfigureAwait(false);
-                                }
-                                else if (kind == "debug.tracepoint" && tracepoints is not null)
-                                    observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
-                                        afterPhase, executionToken).ConfigureAwait(false);
-                                else if (kind == "process.metric")
-                                    observation = await ObserveMetricAsync(probe, afterPhase).ConfigureAwait(false);
-                                else
-                                {
-                                    observation = probeObserver is null || kind == "debug.tracepoint"
-                                        ? MissingObserver(probe, kind)
-                                        : await probeObserver(probe, executionToken).ConfigureAwait(false);
-                                }
-                                if (kind == "output.field") ApplyOutputFieldExpectation(probe, observation, afterPhase);
-                                if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
-                                {
-                                    effect?.MarkEvaluationResolved();
-                                    if (Text(observation["status"]) == "PASS" && probe.TryGetPropertyValue("expected", out var expected))
-                                    {
-                                        observation["expected"] = expected?.DeepClone();
-                                        if (afterPhase && !JsonNode.DeepEquals(observation["value"], expected))
-                                        {
-                                            observation["status"] = "FAIL";
-                                            observation["reason"] = "expected value did not match";
-                                        }
-                                    }
-                                }
-                                observation["path"] = ProbeKey(probe);
+                                else observation = await ObserveLeafAsync(probe, afterPhase).ConfigureAwait(false);
+                                observation["path"] = path;
                                 results.Add(observation);
                                 unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
                                 if (unknownEffect) unknownReason = Text(observation["reason"]);
                                 cancellationToken.ThrowIfCancellationRequested();
-                                if (unknownEffect || fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null) return false;
+                                if (unknownEffect || FileObservationRetained()) return false;
                                 CheckDeadline();
                             }
                             return true;
@@ -1765,8 +1773,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         observed["reason"] = "expected value did not match";
     }
 
-    private static async Task<JsonObject> ObserveOraclePackAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
-        Func<JsonObject, CancellationToken, Task<JsonObject>>? probeObserver, bool afterPhase, CancellationToken cancellationToken)
+    private static async Task<JsonObject> ObserveOraclePackAsync(JsonObject probe,
+        Func<string, JsonObject, Task<JsonObject>> observe, Func<bool> fileObservationRetained)
     {
         const string kind = "oracle_pack";
         const string disagreement = "DISAGREEING_SOURCES";
@@ -1774,23 +1782,16 @@ internal static class LegacyRuntimeSmokeFileRunner
         var manifest = new JsonArray();
         var comparable = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
         string sourceStatus = "PASS";
+        string? unknownOutcome = null;
         if (probe["sources"] is JsonArray entries)
         {
             foreach (var entry in entries.OfType<JsonObject>())
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 var input = entry["probe"]!.AsObject();
                 string sourceKind = Text(input["kind"])!;
-                JsonObject observation;
-                if (sourceKind == "file.json")
-                    observation = await ObserveAsync(input, fileObservation, cancellationToken).ConfigureAwait(false);
-                else if (probeObserver is not null)
-                    observation = await probeObserver(input, cancellationToken).ConfigureAwait(false);
-                else
-                    observation = MissingObserver(input, sourceKind);
-                if (sourceKind == "output.field") ApplyOutputFieldExpectation(input, observation, afterPhase);
-                string current = Text(observation["status"])!;
                 string id = Text(entry["id"])!;
+                var observation = await observe(id, input).ConfigureAwait(false);
+                string current = Text(observation["status"])!;
                 var source = new JsonObject { ["id"] = id, ["kind"] = sourceKind, ["status"] = current };
                 if (observation.TryGetPropertyValue("value", out var selected))
                 {
@@ -1819,10 +1820,15 @@ internal static class LegacyRuntimeSmokeFileRunner
                 manifest.Add(provenance);
                 if (current == "FAIL" || current == "BLOCKED" && sourceStatus != "FAIL"
                     || current == "IMPASSE" && sourceStatus == "PASS") sourceStatus = current;
-                if (fileObservation?.CleanupFailure is not null) break;
+                if (observation["outcome_unknown"]?.GetValue<bool>() == true)
+                {
+                    unknownOutcome = Text(observation["reason"]) ?? "Probe outcome is unknown. Do not retry automatically.";
+                    break;
+                }
+                if (fileObservationRetained()) break;
             }
         }
-        string status = Text(probe["status"]) ?? "PASS";
+        string status = unknownOutcome is null ? Text(probe["status"]) ?? "PASS" : "IMPASSE";
         bool disagree = false;
         if (status == "PASS")
         {
@@ -1853,7 +1859,12 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["name"] = Text(probe["name"]) is { Length: > 0 } name ? name : kind,
             ["kind"] = kind, ["status"] = status, ["evidence_ref"] = $"diagnostic:oracle_pack:{packId}"
         };
-        if (disagree)
+        if (unknownOutcome is not null)
+        {
+            result["outcome_unknown"] = true;
+            result["reason"] = unknownOutcome;
+        }
+        else if (disagree)
         {
             value["source_values"] = new JsonObject(comparable.Select(pair => KeyValuePair.Create(pair.Key, pair.Value?.DeepClone())));
             result["reason"] = disagreement;
