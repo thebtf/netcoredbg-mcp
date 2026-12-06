@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output is after-only. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints,
         PreparedCleanup? Cleanup);
@@ -410,8 +410,8 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (!Only(probe, "kind", "phase", "phases", "name", "pid", "process_id")) return "unsupported process.metric field";
             return TryMetricPid(probe, out _) ? null : "process.metric requires a positive PID if one is supplied";
         }
-        if (!oracleSource && Text(probe["kind"]) != "file.json" && Text(probe["phase"]) != "after")
-            return "only file.json, debug.tracepoint and process.metric support before-phase observation";
+        if (!oracleSource && IsOutputProbe(probe) && Text(probe["phase"]) != "after")
+            return "output probes require phase: after";
         if (Text(probe["kind"]) == "output.since")
         {
             if (!Only(probe, "kind", "phase", "name", "checkpoint", "required", "forbidden", "regex", "max_matches")) return "unsupported output.since field";
@@ -430,7 +430,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         if (Text(probe["kind"]) == "debug.evaluate")
         {
-            if (!Only(probe, "kind", "phase", "name", "expression", "expected")) return "unsupported debug.evaluate field";
+            if (!Only(probe, "kind", "phase", "phases", "name", "expression", "expected")) return "unsupported debug.evaluate field";
             if (Text(probe["expression"]) is not string evaluationExpression || evaluationExpression.Length > 4096) return "expression must be a bounded string";
             return null;
         }
@@ -759,7 +759,18 @@ internal static class LegacyRuntimeSmokeFileRunner
                                         : await probeObserver(probe, executionToken).ConfigureAwait(false);
                                 }
                                 if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
+                                {
                                     effect?.MarkEvaluationResolved();
+                                    if (Text(observation["status"]) == "PASS" && probe.TryGetPropertyValue("expected", out var expected))
+                                    {
+                                        observation["expected"] = expected?.DeepClone();
+                                        if (afterPhase && !JsonNode.DeepEquals(observation["value"], expected))
+                                        {
+                                            observation["status"] = "FAIL";
+                                            observation["reason"] = "expected value did not match";
+                                        }
+                                    }
+                                }
                                 observation["path"] = ProbeKey(probe);
                                 results.Add(observation);
                                 unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
@@ -1581,7 +1592,10 @@ internal static class LegacyRuntimeSmokeFileRunner
     private static async Task<JsonObject> ObserveAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
         CancellationToken cancellationToken)
     {
-        string path = ResolveFileProbePath(Text(probe["path"])!)!;
+        string requested = Text(probe["path"])!;
+        string path = ResolveFileProbePath(requested)!;
+        // Prepare has already checked the original components. Only normalize admitted relative paths.
+        if (OperatingSystem.IsWindows() && !Path.IsPathFullyQualified(requested)) path = Path.GetFullPath(path);
         string expression = Text(probe["jsonpath"])!;
         string name = Text(probe["name"]) is string n && n.Length > 0 ? n : "file.json";
         var result = new JsonObject { ["name"] = name, ["kind"] = "file.json", ["status"] = "FAIL", ["value"] = null, ["resolved_path"] = path };
