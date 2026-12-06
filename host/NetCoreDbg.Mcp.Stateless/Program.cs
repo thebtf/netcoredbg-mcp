@@ -1000,24 +1000,8 @@ internal static partial class Program
             {
                 var root = await ProjectRootResolver.ResolveAsync(context.Server, cancellationToken,
                     requestProtocolVersion: context.JsonRpcRequest.Context?.ProtocolVersion).ConfigureAwait(false);
-                if (root is null || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(root, out var normalizedRoot, requireExistingFile: false))
-                    hygieneValidationError = "Project root unavailable.";
-                else
-                {
-                    string candidate;
-                    try { candidate = Path.GetFullPath(hygieneFile.GetString()!, normalizedRoot); }
-                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
-                    { candidate = string.Empty; }
-                    if (candidate.Length == 0 || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(candidate, out var normalizedFile, requireExistingFile: false))
-                        hygieneValidationError = "Invalid file scope.";
-                    else
-                    {
-                        var prefix = Path.EndsInDirectorySeparator(normalizedRoot) ? normalizedRoot : normalizedRoot + Path.DirectorySeparatorChar;
-                        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-                        if (!normalizedFile.StartsWith(prefix, comparison)) hygieneValidationError = "Path outside project root.";
-                        else { breakpointFile = normalizedFile; breakpointSourceValid = true; }
-                    }
-                }
+                (breakpointFile, hygieneValidationError) = LegacyHygieneFile(hygieneFile.GetString()!, root);
+                breakpointSourceValid = hygieneValidationError is null;
             }
             var lifecycleHeld = false;
             var gateHeld = false;
@@ -1199,167 +1183,17 @@ internal static partial class Program
                     var clearPoints = !arguments.TryGetValue("clear_breakpoints", out var clearPointsValue) || clearPointsValue.ValueKind == JsonValueKind.True;
                     var clearLog = !arguments.TryGetValue("clear_trace_log", out var clearLogValue) || clearLogValue.ValueKind == JsonValueKind.True;
                     var clearFilters = arguments.TryGetValue("clear_exception_filters", out var clearFiltersValue) && clearFiltersValue.ValueKind == JsonValueKind.True;
-                    var errors = new List<object>();
-                    var remaining = new List<object>();
-                    var clearedPoints = 0;
-                    var clearedLog = 0;
-                    var clearedFilters = 0;
-                    var clearedTraces = 0;
-                    CallToolResult HygieneResult(string status, string reason, string? validationError = null)
+                    var validationError = hygieneValidationError ?? (breakpointSourceValid ? null : "Invalid file scope.");
+                    var data = await RunLegacyHygieneUnderGateAsync(breakpointFile, validationError, clearPoints, clearLog, clearFilters,
+                        context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
+                    var state = LegacySnapshot().State;
+                    return Result(new
                     {
-                        var data = new Dictionary<string, object?>
-                        {
-                            ["status"] = status,
-                            ["reason"] = reason,
-                            ["cleared"] = new { breakpoints = clearedPoints, trace_log_entries = clearedLog, exception_filters = clearedFilters },
-                            ["remaining_breakpoints"] = remaining,
-                            ["cleanup_errors"] = errors,
-                        };
-                        if (validationError is not null) data["validation_error"] = validationError;
-                        if (clearedTraces != 0) data["tracepoints_removed"] = clearedTraces;
-                        var state = LegacySnapshot().State;
-                        return Result(new
-                        {
-                            state,
-                            next_actions = LegacyActions(state).Append(HygienePreflight).Distinct(StringComparer.Ordinal).ToArray(),
-                            message = status == "PASS" ? "Hygiene preflight passed." : "Hygiene preflight failed.",
-                            data
-                        }, false);
-                    }
-                    if (!breakpointSourceValid || hygieneValidationError is not null)
-                        return HygieneResult("FAIL", "invalid file scope", hygieneValidationError ?? "Invalid file scope.");
-                    if (clearLog)
-                    {
-                        clearedLog = _legacyTraceLog.Count;
-                        _legacyTraceDropCount += clearedLog;
-                        _legacyTraceLog.Clear();
-                    }
-                    bool InScope(string file) => breakpointFile is null || _legacyBreakpointPathComparer.Equals(file, breakpointFile);
-                    var stoppedOnFailure = false;
-                    if (clearPoints)
-                    {
-                        if (_legacySessionId is not null)
-                        {
-                            if (!_legacyBreakpointGate.Wait(0))
-                                errors.Add(new { operation = "clear_breakpoints", error = "A breakpoint update is already in progress." });
-                            else { breakpointHeld = true; _legacyBreakpointSessionId = _legacySessionId; }
-                            stoppedOnFailure = !breakpointHeld;
-                        }
-                        var session = _legacySessionId;
-                        async Task<bool> ApplyFileAsync(string file, string operation)
-                        {
-                            if (session is null) return true;
-                            var lines = SnapshotLegacyBreakpointLines(file);
-                            MarkLegacyBreakpointUnconfirmed(file);
-                            var replacementRequest = LegacyRequest(RemoveBreakpoint, session, new Dictionary<string, JsonElement>
-                            {
-                                ["file"] = JsonSerializer.SerializeToElement(file),
-                                ["line"] = JsonSerializer.SerializeToElement(1),
-                            });
-                            _legacyGate.Release();
-                            gateHeld = false;
-                            var update = await UpdateBreakpointAsync(replacementRequest, context.JsonRpcRequest.Id, cancellationToken, remove: true, lines).ConfigureAwait(false);
-                            await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                            gateHeld = true;
-                            if (_legacySessionId != session || update.IsError == true)
-                            {
-                                errors.Add(new { operation, error = "Breakpoint application was refused or is unconfirmed; do not retry automatically." });
-                                return false;
-                            }
-                            _legacyUnconfirmedBreakpointFiles.Remove(file);
-                            return true;
-                        }
-                        var directTraces = _legacyTracepoints.Where(point => InScope(point.File)
-                            && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point))).ToArray();
-                        foreach (var point in directTraces)
-                        {
-                            if (stoppedOnFailure) break;
-                            if (!IsLegacyTraceSourceConfirmed(point.File))
-                            {
-                                errors.Add(new { operation = "clear_tracepoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
-                                stoppedOnFailure = true;
-                                break;
-                            }
-                            _legacyTraceRevision++;
-                            _legacyTracepoints.Remove(point);
-                            _legacyResources.SignalBreakpoints();
-                            if (!await ApplyFileAsync(point.File, "clear_tracepoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
-                            clearedTraces++;
-                        }
-                        var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer).ToArray();
-                        foreach (var file in files)
-                        {
-                            if (stoppedOnFailure) break;
-                            if (!IsLegacyTraceSourceConfirmed(file))
-                            {
-                                errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
-                                stoppedOnFailure = true;
-                                break;
-                            }
-                            var removed = WithLegacyBreakpointState(() =>
-                            {
-                                var matches = _legacyBreakpoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
-                                foreach (var point in matches) { _legacyBreakpointObservations.Remove(point.Incarnation); _legacyBreakpoints.Remove(point); }
-                                if (matches.Length != 0) { _legacyTraceRevision++; _legacyResources.SignalBreakpoints(); }
-                                return matches.Length;
-                            });
-                            if (!await ApplyFileAsync(file, "clear_breakpoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
-                            clearedPoints += removed;
-                        }
-                        if (!stoppedOnFailure && breakpointFile is null && _legacyFunctionBreakpoints.Count != 0)
-                        {
-                            ReconcileLegacyFunctionBreakpoints();
-                            var functions = _legacyFunctionBreakpoints.ToArray();
-                            _legacyFunctionBreakpoints.Clear();
-                            if (session is not null && _legacyBreakpointObserverSession is { SupportsFunctionBreakpoints: true })
-                            {
-                                _legacyGate.Release(); gateHeld = false;
-                                var update = await UpdateFunctionBreakpointsAsync(session, [], context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
-                                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
-                                if (_legacySessionId != session || update is not { Outcome: DapBreakpointUpdateOutcome.Added or DapBreakpointUpdateOutcome.Unsupported })
-                                {
-                                    _legacyFunctionBreakpoints.AddRange(functions);
-                                    errors.Add(new { operation = "clear_breakpoints", error = "Function breakpoint application was refused or is unconfirmed; do not retry automatically." });
-                                    stoppedOnFailure = true;
-                                }
-                            }
-                            if (!stoppedOnFailure) clearedPoints += functions.Length;
-                        }
-                    }
-                    if (clearFilters && _legacySessionId is { } filterSession)
-                    {
-                        var filterRequest = LegacyRequest(ConfigureExceptions, filterSession, new Dictionary<string, JsonElement> { ["filters"] = JsonSerializer.SerializeToElement(Array.Empty<string>()) });
-                        _legacyGate.Release(); gateHeld = false;
-                        var update = await ConfigureExceptionsAsync(filterRequest, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
-                        if (_legacySessionId != filterSession || update.IsError == true)
-                            errors.Add(new { operation = "clear_exception_filters", error = "Exception filter clear failed or is unconfirmed; do not retry automatically." });
-                        else clearedFilters = 1;
-                    }
-                    if (_legacyUnconfirmedBreakpointOverflow || _legacyUnconfirmedBreakpointFiles.Any(InScope) || _legacyGroupUnconfirmedFiles.Any(InScope))
-                        errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
-                    WithLegacyBreakpointState(() =>
-                    {
-                        foreach (var point in _legacyBreakpoints.Where(point => InScope(point.File)))
-                        {
-                            _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
-                            remaining.Add(new { file = point.File, line = point.Line, dap_line = observed?.DapLine, condition = point.Condition, verified = observed?.Verified ?? false });
-                        }
-                        foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints).Where(point => InScope(point.File)))
-                            remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });
-                        foreach (var point in _legacyTracepoints.Where(point => InScope(point.File)))
-                            remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = (string?)null, verified = point.Verified });
-                        if (breakpointFile is null)
-                        {
-                            ReconcileLegacyFunctionBreakpoints();
-                            foreach (var point in _legacyFunctionBreakpoints)
-                                remaining.Add(new { function = point.Name, condition = point.Condition, hit_condition = point.HitCondition, verified = point.Verified });
-                        }
-                        return true;
-                    });
-                    if (remaining.Count != 0) return HygieneResult("FAIL", "targeted breakpoints remain after hygiene preflight");
-                    if (errors.Count != 0) return HygieneResult("FAIL", "hygiene cleanup failed");
-                    return HygieneResult("PASS", "no targeted breakpoints remain after hygiene preflight");
+                        state,
+                        next_actions = LegacyActions(state).Append(HygienePreflight).Distinct(StringComparer.Ordinal).ToArray(),
+                        message = (string?)data["status"] == "PASS" ? "Hygiene preflight passed." : "Hygiene preflight failed.",
+                        data
+                    }, false);
                 }
                 if (name is MarkTraceCursor or GetTraceDelta)
                     return LegacyTraceCursorOperation(name, arguments);
@@ -2071,7 +1905,7 @@ internal static partial class Program
                         {
                             if (_legacySessionId is not null && LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(prepared.Plan))
                                 return LegacyError("Runtime smoke baseline launch requires an idle debugger.");
-                            var (effect, observer) = CreateLegacySmokeBindings(prepared.Plan, generation, _legacySessionId, muxId, prepared.ProjectRoot);
+                            var (effect, observer) = CreateLegacySmokeBindings(prepared.Plan, generation, _legacySessionId, muxId, prepared.ProjectRoot, context.JsonRpcRequest.Id);
                             Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = observer is null && effect is null ? null :
                                 (plan, token) => LegacyRuntimeSmokeFileRunner.RunAsync(plan, token, observer, effect);
                             data = _legacySmoke.Start(name, prepared, muxId, runner, effect);
@@ -2134,7 +1968,8 @@ internal static partial class Program
                         var sessionIdAtAdmission = _legacySessionId;
                         string? projectRoot = null;
                         var needsLaunch = LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(plan);
-                        if ((needsLaunch || LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan) || LegacyRuntimeSmokeV1.UsesFreshness(plan)) &&
+                        if ((needsLaunch || LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan) || LegacyRuntimeSmokeV1.UsesFreshness(plan)
+                             || LegacyRuntimeSmokeV1.UsesHygiene(plan)) &&
                             (bool?)LegacyRuntimeSmokeFileRunner.Validate(plan)["can_run"] == true)
                         {
                             if (needsLaunch && sessionIdAtAdmission is not null)
@@ -2149,7 +1984,7 @@ internal static partial class Program
                                 _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != muxId))
                                 return LegacyError("Debug session changed before runtime smoke admission.");
                         }
-                        var (effect, observer) = CreateLegacySmokeBindings(plan, generation, sessionIdAtAdmission, muxId, projectRoot);
+                        var (effect, observer) = CreateLegacySmokeBindings(plan, generation, sessionIdAtAdmission, muxId, projectRoot, context.JsonRpcRequest.Id);
                         var run = _legacySmoke.RunDirectAsync(plan, observer, muxId, effect, cancellationToken);
                         _legacyGate.Release();
                         gateHeld = false;
@@ -4330,7 +4165,7 @@ internal static partial class Program
         }
 
         private (LegacyRuntimeSmokeEffect? Effect, Func<JsonObject, CancellationToken, Task<JsonObject>>? Observer) CreateLegacySmokeBindings(
-            JsonNode? plan, long generation, string? sessionId, string? owner, string? projectRoot)
+            JsonNode? plan, long generation, string? sessionId, string? owner, string? projectRoot, RequestId requestId)
         {
             var v1 = LegacyRuntimeSmokeV1.IsPlan(plan);
             if (!v1 && !LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan))
@@ -4361,6 +4196,21 @@ internal static partial class Program
             {
                 if (step is LegacySmokeV1OutputStep output)
                     return await RunLegacySmokeV1OutputAsync(output, generation, sessionId, owner, token).ConfigureAwait(false);
+                if (step is LegacySmokeV1HygieneStep hygiene)
+                {
+                    (string? file, string? scopeError) = hygiene.File is { } requested ? LegacyHygieneFile(requested, projectRoot) : (null, null);
+                    await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing
+                            || sessionId is not null && (!_legacyHasOwner || _legacyOwner != owner))
+                            return new JsonObject { ["status"] = "FAIL", ["reason"] = "Debug session changed before runtime smoke hygiene." };
+                        var result = await RunLegacyHygieneUnderGateAsync(file, scopeError, hygiene.ClearBreakpoints, hygiene.ClearTraceLog,
+                            hygiene.ClearExceptionFilters, requestId, token).ConfigureAwait(false);
+                        return JsonSerializer.SerializeToNode(result)!.AsObject();
+                    }
+                    finally { _legacyGate.Release(); }
+                }
                 if (step is LegacySmokeV1FreshnessStep freshness)
                 {
                     await _legacyGate.WaitAsync(token).ConfigureAwait(false);
@@ -4459,6 +4309,192 @@ internal static partial class Program
                 Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner) : null,
                 ProcessMetric = processMetrics ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
             };
+        }
+
+        private static (string? File, string? Error) LegacyHygieneFile(string requested, string? root)
+        {
+            if (root is null || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(root, out var normalizedRoot, requireExistingFile: false))
+                return (null, "Project root unavailable.");
+            string candidate;
+            try { candidate = Path.GetFullPath(requested, normalizedRoot); }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+            { return (null, "Invalid file scope."); }
+            if (!NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(candidate, out var file, requireExistingFile: false))
+                return (null, "Invalid file scope.");
+            var prefix = Path.EndsInDirectorySeparator(normalizedRoot) ? normalizedRoot : normalizedRoot + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return file.StartsWith(prefix, comparison) ? (file, null) : (null, "Path outside project root.");
+        }
+
+        private async Task<Dictionary<string, object?>> RunLegacyHygieneUnderGateAsync(string? breakpointFile, string? validationError,
+            bool clearPoints, bool clearLog, bool clearFilters, RequestId requestId, CancellationToken cancellationToken)
+        {
+            var session = _legacySessionId;
+            bool gateHeld = true, breakpointHeld = false;
+            try
+            {
+                var errors = new List<object>();
+                var remaining = new List<object>();
+                var clearedPoints = 0;
+                var clearedLog = 0;
+                var clearedFilters = 0;
+                var clearedTraces = 0;
+                Dictionary<string, object?> HygieneResult(string status, string reason, string? validationError = null)
+                {
+                    var data = new Dictionary<string, object?>
+                    {
+                        ["status"] = status,
+                        ["reason"] = reason,
+                        ["cleared"] = new { breakpoints = clearedPoints, trace_log_entries = clearedLog, exception_filters = clearedFilters },
+                        ["remaining_breakpoints"] = remaining,
+                        ["cleanup_errors"] = errors,
+                    };
+                    if (validationError is not null) data["validation_error"] = validationError;
+                    if (clearedTraces != 0) data["tracepoints_removed"] = clearedTraces;
+                    return data;
+                }
+                if (validationError is not null) return HygieneResult("FAIL", "invalid file scope", validationError);
+                if (clearLog)
+                {
+                    clearedLog = _legacyTraceLog.Count;
+                    _legacyTraceDropCount += clearedLog;
+                    _legacyTraceLog.Clear();
+                }
+                bool InScope(string file) => breakpointFile is null || _legacyBreakpointPathComparer.Equals(file, breakpointFile);
+                var stoppedOnFailure = false;
+                if (clearPoints)
+                {
+                    if (session is not null)
+                    {
+                        if (!_legacyBreakpointGate.Wait(0))
+                            errors.Add(new { operation = "clear_breakpoints", error = "A breakpoint update is already in progress." });
+                        else { breakpointHeld = true; _legacyBreakpointSessionId = session; }
+                        stoppedOnFailure = !breakpointHeld;
+                    }
+                    async Task<bool> ApplyFileAsync(string file, string operation)
+                    {
+                        if (session is null) return true;
+                        var lines = SnapshotLegacyBreakpointLines(file);
+                        MarkLegacyBreakpointUnconfirmed(file);
+                        var replacementRequest = LegacyRequest(RemoveBreakpoint, session, new Dictionary<string, JsonElement>
+                        {
+                            ["file"] = JsonSerializer.SerializeToElement(file),
+                            ["line"] = JsonSerializer.SerializeToElement(1),
+                        });
+                        _legacyGate.Release();
+                        gateHeld = false;
+                        var update = await UpdateBreakpointAsync(replacementRequest, requestId, cancellationToken, remove: true, lines).ConfigureAwait(false);
+                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                        gateHeld = true;
+                        if (_legacySessionId != session || update.IsError == true)
+                        {
+                            errors.Add(new { operation, error = "Breakpoint application was refused or is unconfirmed; do not retry automatically." });
+                            return false;
+                        }
+                        _legacyUnconfirmedBreakpointFiles.Remove(file);
+                        return true;
+                    }
+                    var directTraces = _legacyTracepoints.Where(point => InScope(point.File)
+                        && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point))).ToArray();
+                    foreach (var point in directTraces)
+                    {
+                        if (stoppedOnFailure) break;
+                        if (!IsLegacyTraceSourceConfirmed(point.File))
+                        {
+                            errors.Add(new { operation = "clear_tracepoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
+                            stoppedOnFailure = true;
+                            break;
+                        }
+                        _legacyTraceRevision++;
+                        _legacyTracepoints.Remove(point);
+                        _legacyResources.SignalBreakpoints();
+                        if (!await ApplyFileAsync(point.File, "clear_tracepoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
+                        clearedTraces++;
+                    }
+                    var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer).ToArray();
+                    foreach (var file in files)
+                    {
+                        if (stoppedOnFailure) break;
+                        if (!IsLegacyTraceSourceConfirmed(file))
+                        {
+                            errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
+                            stoppedOnFailure = true;
+                            break;
+                        }
+                        var removed = WithLegacyBreakpointState(() =>
+                        {
+                            var matches = _legacyBreakpoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
+                            foreach (var point in matches) { _legacyBreakpointObservations.Remove(point.Incarnation); _legacyBreakpoints.Remove(point); }
+                            if (matches.Length != 0) { _legacyTraceRevision++; _legacyResources.SignalBreakpoints(); }
+                            return matches.Length;
+                        });
+                        if (!await ApplyFileAsync(file, "clear_breakpoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
+                        clearedPoints += removed;
+                    }
+                    if (!stoppedOnFailure && breakpointFile is null && _legacyFunctionBreakpoints.Count != 0)
+                    {
+                        ReconcileLegacyFunctionBreakpoints();
+                        var functions = _legacyFunctionBreakpoints.ToArray();
+                        _legacyFunctionBreakpoints.Clear();
+                        if (session is not null && _legacyBreakpointObserverSession is { SupportsFunctionBreakpoints: true })
+                        {
+                            _legacyGate.Release(); gateHeld = false;
+                            var update = await UpdateFunctionBreakpointsAsync(session, [], requestId, cancellationToken).ConfigureAwait(false);
+                            await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
+                            if (_legacySessionId != session || update is not { Outcome: DapBreakpointUpdateOutcome.Added or DapBreakpointUpdateOutcome.Unsupported })
+                            {
+                                _legacyFunctionBreakpoints.AddRange(functions);
+                                errors.Add(new { operation = "clear_breakpoints", error = "Function breakpoint application was refused or is unconfirmed; do not retry automatically." });
+                                stoppedOnFailure = true;
+                            }
+                        }
+                        if (!stoppedOnFailure) clearedPoints += functions.Length;
+                    }
+                }
+                if (clearFilters && session is not null && _legacySessionId == session)
+                {
+                    var filterRequest = LegacyRequest(ConfigureExceptions, session, new Dictionary<string, JsonElement> { ["filters"] = JsonSerializer.SerializeToElement(Array.Empty<string>()) });
+                    _legacyGate.Release(); gateHeld = false;
+                    var update = await ConfigureExceptionsAsync(filterRequest, requestId, cancellationToken).ConfigureAwait(false);
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
+                    if (_legacySessionId != session || update.IsError == true)
+                        errors.Add(new { operation = "clear_exception_filters", error = "Exception filter clear failed or is unconfirmed; do not retry automatically." });
+                    else clearedFilters = 1;
+                }
+                if (_legacyUnconfirmedBreakpointOverflow || _legacyUnconfirmedBreakpointFiles.Any(InScope) || _legacyGroupUnconfirmedFiles.Any(InScope))
+                    errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
+                WithLegacyBreakpointState(() =>
+                {
+                    foreach (var point in _legacyBreakpoints.Where(point => InScope(point.File)))
+                    {
+                        _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
+                        remaining.Add(new { file = point.File, line = point.Line, dap_line = observed?.DapLine, condition = point.Condition, verified = observed?.Verified ?? false });
+                    }
+                    foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints).Where(point => InScope(point.File)))
+                        remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });
+                    foreach (var point in _legacyTracepoints.Where(point => InScope(point.File)))
+                        remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = (string?)null, verified = point.Verified });
+                    if (breakpointFile is null)
+                    {
+                        ReconcileLegacyFunctionBreakpoints();
+                        foreach (var point in _legacyFunctionBreakpoints)
+                            remaining.Add(new { function = point.Name, condition = point.Condition, hit_condition = point.HitCondition, verified = point.Verified });
+                    }
+                    return true;
+                });
+                if (remaining.Count != 0) return HygieneResult("FAIL", "targeted breakpoints remain after hygiene preflight");
+                if (errors.Count != 0) return HygieneResult("FAIL", "hygiene cleanup failed");
+                return HygieneResult("PASS", "no targeted breakpoints remain after hygiene preflight");
+            }
+            finally
+            {
+                if (!gateHeld) await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                if (breakpointHeld)
+                {
+                    _legacyBreakpointSessionId = null;
+                    _legacyBreakpointGate.Release();
+                }
+            }
         }
 
         private async Task<(object? Data, string? Error)> VerifyLegacyFreshnessUnderGateAsync(LegacyDebugFreshness.Arguments arguments,

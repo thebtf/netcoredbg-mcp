@@ -15,6 +15,9 @@ internal sealed record LegacySmokeV1OutputStep(string Phase, string Name, string
 internal sealed record LegacySmokeV1LaunchStep(string Phase, Dictionary<string, JsonElement> Arguments)
     : LegacySmokeV1Step(Phase, "launch");
 
+internal sealed record LegacySmokeV1HygieneStep(string Phase, string? File, bool ClearBreakpoints, bool ClearTraceLog, bool ClearExceptionFilters)
+    : LegacySmokeV1Step(Phase, "debug_hygiene_preflight");
+
 internal sealed record LegacySmokeV1FreshnessStep(string Phase, LegacyDebugFreshness.Arguments Arguments)
     : LegacySmokeV1Step(Phase, "verify_debug_freshness");
 
@@ -32,6 +35,8 @@ internal static class LegacyRuntimeSmokeV1
     private const string AssertSince = "output_assert_since";
     private const string Launch = "launch";
     private const string Freshness = "freshness";
+    private const string Preflight = "preflight";
+    private const string Hygiene = "debug_hygiene_preflight";
     private const string VerifyFreshness = "verify_debug_freshness";
     private static readonly string[] FreshnessFields = ["expected_process_id", "expected_process_name", "expected_workspace", "expected_sources", "expected_modules", "expected_artifacts", "require_active_process"];
     private static readonly string[] LaunchFields = ["program", "cwd", "args", "env", "stop_at_entry", "pre_build", "build_project", "build_configuration"];
@@ -47,6 +52,8 @@ internal static class LegacyRuntimeSmokeV1
 
     internal static bool UsesLaunch(JsonNode? plan) => UsesOperation(plan, Launch, Launch);
     internal static bool UsesFreshness(JsonNode? plan) => UsesOperation(plan, Freshness, VerifyFreshness);
+    internal static bool UsesHygiene(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
+        (Truth(root[Preflight]) || UsesOperation(plan, Preflight, Hygiene));
 
     private static bool UsesOperation(JsonNode? plan, string section, string operation) => plan is JsonObject root && IsPlan(root) &&
         (root[section] is JsonObject configured && OperationName(configured, operation) == operation ||
@@ -97,8 +104,16 @@ internal static class LegacyRuntimeSmokeV1
         invalid = false;
         string? reason = TryCleanup(root, out stop, out reset);
         if (reason is not null) return reason;
-        if (Truth(root["preflight"]) || root["preflight"] is JsonObject)
-            return "v1 preflight is not supported by the native runner";
+        if (Boolean(root[Preflight], out bool preflight) && preflight)
+            steps.Add(new LegacySmokeV1HygieneStep(Preflight, null, true, true, false));
+        else if (root[Preflight] is JsonObject setup && Add(setup, Preflight, Preflight, Hygiene, out invalid) is { } setupError)
+            return setupError;
+        else if (root[Preflight] is JsonArray setups)
+            for (int index = 0; index < setups.Count; index++)
+            {
+                if (setups[index] is not JsonObject item) { invalid = true; return $"preflight[{index}] must be an object"; }
+                if (Add(item, Preflight, $"preflight[{index}]", Hygiene, out invalid) is { } error) return error;
+            }
         if (root["budgets"] is JsonObject budgets && budgets.Any(pair => pair.Key is not ("max_actions" or "max_elapsed_seconds")))
             return "unsupported v1 budget field";
         if (root[Launch] is JsonObject launch && Add(launch, Launch, Launch, Launch, out invalid) is { } launchError)
@@ -132,6 +147,19 @@ internal static class LegacyRuntimeSmokeV1
                         ? JsonSerializer.SerializeToElement(Truth(value)) : JsonSerializer.SerializeToElement(value));
                 }
                 steps.Add(new LegacySmokeV1LaunchStep(phase, launchArgs));
+                return null;
+            }
+            if (name == Hygiene)
+            {
+                var rawFile = Argument("file", out _);
+                string? file = Truth(rawFile) ? Text(rawFile) : null;
+                if (Truth(rawFile) && file is null)
+                {
+                    invalidArgument = true;
+                    return $"{location} contains an invalid hygiene file";
+                }
+                steps.Add(new LegacySmokeV1HygieneStep(phase, file, Flag("clear_breakpoints", true),
+                    Flag("clear_trace_log", true), Flag("clear_exception_filters", false)));
                 return null;
             }
             if (name == VerifyFreshness)
@@ -185,6 +213,12 @@ internal static class LegacyRuntimeSmokeV1
             steps.Add(new LegacySmokeV1OutputStep(phase, name, checkpoint, requiredPatterns, forbiddenPatterns, regex, maxMatches));
             return null;
 
+            bool Flag(string key, bool fallback)
+            {
+                var value = Argument(key, out bool present);
+                return present ? Truth(value) : fallback;
+            }
+
             JsonNode? Argument(string key, out bool present)
             {
                 if (publicOp && key != "args" && raw.TryGetPropertyValue(key, out var top)) { present = true; return top; }
@@ -200,6 +234,7 @@ internal static class LegacyRuntimeSmokeV1
     {
         Launch => Launch,
         "debug.freshness.verify" => VerifyFreshness,
+        "debug.hygiene_preflight" => Hygiene,
         "debug.output_checkpoint" => Checkpoint,
         "debug.output_assert_since" => AssertSince,
         _ => null,
