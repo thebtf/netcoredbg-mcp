@@ -2557,6 +2557,117 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Theory]
+    [InlineData("direct")]
+    [InlineData("durable")]
+    [InlineData("stop")]
+    [InlineData("budget")]
+    [InlineData("registry")]
+    public async Task LegacyRuntimeSmoke_RootCleanupStopsOwnerBeforeAssertingEmptyRegistry(string mode)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        const string owner = "root-cleanup-owner";
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string step, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, "root-cleanup-" + step, caller).WaitAsync(TimeSpan.FromSeconds(15)));
+
+        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "root-cleanup-state.json");
+        await File.WriteAllTextAsync(path, """{"run_id":"ready"}""");
+        var plan = FileJsonSmokePlan(path, "ready");
+        var transition = plan["cases"]![0]!["transitions"]![0]!.AsObject();
+        transition["action"] = mode == "stop"
+            ? new JsonObject { ["kind"] = "wait", ["idle_ms"] = 60_000 }
+            : new JsonObject { ["kind"] = "noop" };
+        if (mode == "budget")
+        {
+            plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
+            transition.Remove("probes");
+            var later = (JsonObject)transition.DeepClone();
+            later["id"] = "later";
+            plan["cases"]![0]!["transitions"]!.AsArray().Add(later);
+        }
+        var steps = new JsonArray(new JsonObject { ["kind"] = "process.registry.assert_empty" });
+        if (mode != "registry") steps.Add(new JsonObject { ["kind"] = "debug.stop" });
+        plan["cleanup"] = new JsonObject { ["steps"] = steps };
+        JsonObject PlanArguments() => new() { ["plan"] = plan.DeepClone() };
+
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, "launch");
+        Assert.True(launch["data"]?["success"]?.GetValue<bool>(), launch.ToJsonString());
+        using (var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+        var inventory = await Call("cleanup_processes", new JsonObject(), "before");
+        Assert.True((int?)inventory["data"]?["alive"] > 0, inventory.ToJsonString());
+
+        var tool = mode == "direct" ? "run_runtime_smoke" : "runtime_smoke_run_plan";
+        var denied = await Call(tool, PlanArguments(), "foreign", "root-cleanup-other");
+        Assert.True(denied["error"] is not null || (string?)denied["data"]?["status"] == "BLOCKED", denied.ToJsonString());
+        Assert.Null(denied["data"]?["run_id"]);
+        Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+
+        var result = await Call(tool, PlanArguments(), "start");
+        if (mode != "direct")
+        {
+            Assert.True((string?)result["data"]?["status"] == "RUNNING", result.ToJsonString());
+            var runId = Assert.IsType<string>((string?)result["data"]?["run_id"]);
+            JsonObject RunArguments() => new() { ["run_id"] = runId };
+            if (mode == "stop")
+            {
+                var pending = await Call("runtime_smoke_get_result", RunArguments(), "pending");
+                Assert.Equal("RUNNING", (string?)pending["data"]?["status"]);
+                Assert.False((bool?)pending["data"]?["final"]);
+                var stopped = await Call("runtime_smoke_stop", RunArguments(), "stop");
+                Assert.True((bool?)stopped["data"]?["final"], stopped.ToJsonString());
+                Assert.Equal("STOPPED", (string?)stopped["data"]?["lifecycle_status"]);
+                Assert.Equal("IMPASSE", (string?)stopped["data"]?["status"]);
+                result = await Call("runtime_smoke_get_result", RunArguments(), "result");
+                Assert.Equal("STOPPED", (string?)result["data"]?["lifecycle_status"]);
+                Assert.True(JsonNode.DeepEquals(stopped["data"]?["cleanup"], result["data"]?["cleanup"]));
+            }
+            else
+            {
+                var wait = RunArguments();
+                wait["timeout_ms"] = 10_000;
+                var waited = await Call("runtime_smoke_wait_for_result", wait, "wait");
+                Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+                result = await Call("runtime_smoke_get_result", RunArguments(), "result");
+            }
+            Assert.True((bool?)result["data"]?["final"]);
+        }
+
+        Assert.Null(result["error"]);
+        var data = Assert.IsType<JsonObject>(result["data"]);
+        var cleanup = Assert.IsType<JsonObject>(data["cleanup"]);
+        if (mode == "registry")
+        {
+            Assert.Equal("FAIL", (string?)data["status"]);
+            Assert.Equal("teardown failed", (string?)data["reason"]);
+            Assert.Equal("FAIL", (string?)cleanup["status"]);
+            Assert.Equal("process registry not empty", (string?)cleanup["failures"]?[0]?["reason"]);
+            Assert.True((int?)cleanup["process_registry_after"] > 0, cleanup.ToJsonString());
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+            return;
+        }
+        Assert.Equal(mode is "stop" or "budget" ? "IMPASSE" : "PASS", (string?)data["status"]);
+        if (mode == "budget") Assert.Equal("action budget exhausted", (string?)data["reason"]);
+        if (mode is "direct" or "durable")
+            Assert.Equal("ready", (string?)data["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]);
+        Assert.Equal("PASS", (string?)cleanup["status"]);
+        Assert.Equal(new[] { "debug.stop:graceful", "process.registry.assert_empty" },
+            Assert.IsType<JsonArray>(cleanup["attempted"]).Select(item => (string?)item));
+        Assert.Equal("PASS", (string?)cleanup["debug_stop"]?["status"]);
+        Assert.Equal(0, (int?)cleanup["process_registry_after"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+        var idle = await Call("get_debug_state", new JsonObject(), "idle");
+        Assert.Equal("idle", (string?)idle["state"]);
+        Assert.Equal("idle", (string?)idle["data"]?["state"]);
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_DurablePlanBlocksUiActionBeforeRun()
     {
