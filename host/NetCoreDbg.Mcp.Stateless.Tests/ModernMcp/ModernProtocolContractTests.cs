@@ -2385,7 +2385,7 @@ public sealed class ModernProtocolContractTests
         var dispatch = target.GetType().GetMethod("DispatchMessage", flags)!;
         dispatch.Invoke(target, [JsonSerializer.SerializeToElement(new { seq = 10000, type = "event", @event = "continued", body = new { threadId = 1, allThreadsContinued = true } })]);
         var quick = target.GetType().GetMethod("QuickEvaluateAsync", flags)!;
-        var operation = Assert.IsAssignableFrom<Task>(quick.Invoke(target, ["fixture:hold", null, deadline.Token]));
+        var operation = Assert.IsAssignableFrom<Task>(quick.Invoke(target, ["fixture:hold", null, deadline.Token, null]));
         try
         {
             await session.Fixture.WaitForTranscriptKindAsync("pause-stop-gated", deadline.Token);
