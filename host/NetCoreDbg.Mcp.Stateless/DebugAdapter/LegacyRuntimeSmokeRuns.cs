@@ -178,10 +178,10 @@ internal sealed class LegacyRuntimeSmokeRuns
             {
                 // Only an evaluation present in code with no observed outcome is genuinely unknown.
                 // A PASS confirmed before the cancellation arrived is not an unknown effect.
+                var cleanup = result?["cleanup"] as JsonObject ?? effect?.PlanCleanupEvidence;
                 if (effect?.TracepointCleanupFailure is not null ||
                     (result is null && effect?.EvaluationUnresolved == true) ||
-                    (result is not null && NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) ||
-                    (result is null && effect?.PlanCleanupEvidence is JsonObject planCleanup && NeedsPermanentCleanupHold(planCleanup)) ||
+                    ((result is not null || cleanup is not null) && NeedsPermanentCleanupHold(cleanup) && !IsConfirmedRegistryRefusal(cleanup)) ||
                     (cancellationToken.IsCancellationRequested && effect?.EvaluationUnresolved == true))
                     _directCleanupUnconfirmed = true;
                 _directCompletion = null;
@@ -266,12 +266,38 @@ internal sealed class LegacyRuntimeSmokeRuns
                cleanup?["failures"] is not JsonArray { Count: 1 } failures || Text(failures[0]) != worker;
     }
 
-    public JsonObject CleanupContract(string? owner)
+    private static bool IsConfirmedRegistryRefusal(JsonObject? cleanup) =>
+        cleanup?["debug_stop"] is null && cleanup?["failures"] is JsonArray { Count: > 0 } failures &&
+        failures.All(static failure => failure is JsonObject row && Text(row["kind"]) == "process.registry.assert_empty" &&
+            row["result"] is JsonObject result && result["count"] is JsonValue count && count.TryGetValue<int>(out int live) && live > 0);
+
+    internal JsonObject CleanupContract(string? owner, Action? resetEvidence)
     {
         lock (_gate)
         {
             bool active = _active is not null || _directCompletion is not null;
             string? workerRetained = _fileOwnership.UnresolvedReason;
+            if (!active && workerRetained is null && !_directCleanupUnconfirmed && resetEvidence is not null &&
+                _cleanupUnconfirmed is Run recoverable && SameOwner(recoverable, owner) &&
+                recoverable.Effect?.EvaluationUnresolved != true && recoverable.Effect?.TracepointCleanupFailure is null &&
+                IsConfirmedRegistryRefusal(recoverable.Result?["cleanup"] as JsonObject))
+            {
+                resetEvidence();
+                _cleanupUnconfirmed = null;
+                return new JsonObject
+                {
+                    ["status"] = "PASS",
+                    ["reason"] = "runtime smoke cleanup contract satisfied",
+                    ["contaminated"] = false,
+                    ["cleanup_contract"] = new JsonObject
+                    {
+                        ["status"] = "PASS",
+                        ["required_before"] = true,
+                        ["attempted"] = new JsonArray("runtime_smoke_reset"),
+                        ["failures"] = new JsonArray()
+                    }
+                };
+            }
             bool unconfirmed = _cleanupUnconfirmed is not null || _directCleanupUnconfirmed || workerRetained is not null;
             string status = active ? "BLOCKED" : unconfirmed ? "FAIL" : "PASS";
             string reason = active ? "runtime smoke run is still active" :

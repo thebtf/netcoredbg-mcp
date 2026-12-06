@@ -2242,7 +2242,9 @@ internal static partial class Program
                             data = _legacySmoke.Start(name, prepared, muxId, runner, effect);
                         }
                     }
-                    else if (name is "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events" or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta" or "runtime_smoke_cleanup_contract")
+                    else if (name == "runtime_smoke_cleanup_contract")
+                        data = _legacySmoke.CleanupContract(muxId, _legacyGroups.Count == 0 && _legacyBreakpointSessionId is null ? _legacyOutputEvidence.Clear : null);
+                    else if (name is "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events" or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta")
                         data = _legacySmoke.Observe(name, arguments, muxId);
                     else
                     {

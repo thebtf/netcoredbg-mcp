@@ -242,6 +242,38 @@ async def exercise_owned_cleanup(
             and stderr.read_bytes().splitlines() == [b"NCD042 before stderr"],
             "The neighbor did not independently reach its before barrier outside the MCP family",
         )
+        normal = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "after-reset", "transitions": [
+            {"action": {"kind": "noop"}, "settle": {"idle_ms": 0}, "probes": []},
+        ]}]}
+        refusal = {**normal, "cleanup": {"steps": [{"kind": "process.registry.assert_empty"}]}}
+        save(evidence / "registry-refusal-plan.json", refusal)
+        checkpoint = data(await call("output_checkpoint", "reset-checkpoint-before", name="reset-witness"))
+        require(checkpoint["status"] == "PASS", "The original checkpoint was not created")
+        direct = data(await call("run_runtime_smoke", "registry-direct", plan=refusal))
+        require(direct["status"] == "FAIL" and direct["reason"] == "teardown failed" and direct["cleanup"]["process_registry_after"] > 0,
+                "The direct assertion did not observe the live registry")
+        require(data(await call("run_runtime_smoke", "direct-recovery", plan=normal))["status"] == "PASS",
+                "A direct negative observation blocked the next diagnostic")
+        failure_id = data(await call("runtime_smoke_run_plan", "registry-admit", plan=refusal))["run_id"]
+        proof["recoveryRunId"] = failure_id
+        await call("runtime_smoke_wait_for_result", "registry-wait", run_id=failure_id, timeout_ms=5000)
+        failed = data(await call("runtime_smoke_get_result", "registry-failed", run_id=failure_id))
+        require(failed["run_id"] == failure_id and failed["final"] is True and failed["status"] == "FAIL"
+                and failed["cleanup"]["process_registry_after"] > 0
+                and failed["cleanup"]["attempted"] == ["process.registry.assert_empty"],
+                "The durable assertion did not retain its confirmed negative observation")
+        blocked = data(await call("runtime_smoke_run_plan", "registry-reset-required", plan=normal))
+        require(blocked["status"] == "BLOCKED" and not blocked.get("run_id"), "A new run bypassed the explicit reset")
+        reset = data(await call("runtime_smoke_cleanup_contract", "registry-reset"))
+        require(reset["status"] == "PASS" and reset["contaminated"] is False
+                and reset["cleanup_contract"] == {"status": "PASS", "required_before": True,
+                                                   "attempted": ["runtime_smoke_reset"], "failures": []},
+                "The owner did not recover from the confirmed registry observation")
+        replacement = data(await call("output_checkpoint", "reset-checkpoint-after", name="reset-witness"))
+        require(replacement["status"] == "PASS"
+                and data(await call("run_runtime_smoke", "registry-recovered", plan=normal))["status"] == "PASS",
+                "Reset did not clear the old checkpoint and admit a new plan")
+
         wait_ms = 8000
         plan = {
             "schema": "netcoredbg.runtime_smoke.v2",

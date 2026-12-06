@@ -128,9 +128,10 @@ internal sealed class LegacyRuntimeSmokeFacade
 
     internal JsonObject GetResult(string runId, string? owner) => _runs.GetResult(runId, owner);
 
+    internal JsonObject CleanupContract(string? owner, Action? resetEvidence) => _runs.CleanupContract(owner, resetEvidence);
+
     internal JsonObject Observe(string name, IReadOnlyDictionary<string, JsonElement> arguments, string? owner)
     {
-        if (name == "runtime_smoke_cleanup_contract") return _runs.CleanupContract(owner);
         if (arguments.TryGetValue("agent_mode", out var mode) && mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return Invalid("agent_mode must be a boolean");
         if (mode.ValueKind == JsonValueKind.True) return Blocked("Native agent_mode guidance is not yet supported.");

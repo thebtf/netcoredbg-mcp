@@ -1344,6 +1344,8 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal("FAIL", (string?)final["data"]?["cleanup"]?["status"]);
             Assert.Equal(0, (int?)final["data"]?["cleanup"]?["tracepoints_removed"]);
             Assert.Contains("outcome is unknown", (string?)final["data"]?["cleanup"]?["failures"]?[0]);
+            var reset = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_cleanup_contract", new JsonObject(), "trace-held-reset", owner, budget.Token));
+            Assert.Equal("FAIL", (string?)reset["data"]?["status"]);
 
             var refused = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe", request, "trace-held-retry", owner, budget.Token));
             Assert.Equal("BLOCKED", (string?)refused["data"]?["status"]);
