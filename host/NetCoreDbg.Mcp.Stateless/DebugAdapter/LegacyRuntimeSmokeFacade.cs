@@ -100,7 +100,8 @@ internal sealed class LegacyRuntimeSmokeFacade
         {
             var prepared = PreparePlan(JsonNode.Parse(rawPlan.GetRawText())!.AsObject(), null);
             return name != "runtime_smoke_validate_plan" &&
-                (LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(prepared.Plan) || LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(prepared.Plan))
+                (LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(prepared.Plan) || LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(prepared.Plan)
+                    || LegacyRuntimeSmokeV1.UsesFreshness(prepared.Plan))
                 ? prepared with { ProjectRoot = await resolveRoot(token).ConfigureAwait(false) } : prepared;
         }
 

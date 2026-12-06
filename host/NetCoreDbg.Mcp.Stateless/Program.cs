@@ -2134,7 +2134,7 @@ internal static partial class Program
                         var sessionIdAtAdmission = _legacySessionId;
                         string? projectRoot = null;
                         var needsLaunch = LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(plan);
-                        if ((needsLaunch || LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan)) &&
+                        if ((needsLaunch || LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan) || LegacyRuntimeSmokeV1.UsesFreshness(plan)) &&
                             (bool?)LegacyRuntimeSmokeFileRunner.Validate(plan)["can_run"] == true)
                         {
                             if (needsLaunch && sessionIdAtAdmission is not null)
@@ -2209,44 +2209,8 @@ internal static partial class Program
                             context.Params.InputResponses, context.JsonRpcRequest.Context?.ProtocolVersion).ConfigureAwait(false);
                     await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     gateHeld = true;
-                    if (freshnessGeneration != _legacySessionGeneration || freshnessSessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing)
-                        return LegacyError("Debug session changed before freshness observation.");
-                    if (muxId is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != muxId)
-                        return LegacyError("Debug session is owned by another agent.");
-                    NetCoreDbgSession? freshnessSession = null;
-                    if (freshnessSessionId is not null && (!_sessions.TryGetValue(freshnessSessionId, out freshnessSession) || !_isUsable(freshnessSession)))
-                        return LegacyError("Debug session state is unavailable.");
-                    var snapshot = freshnessSession?.GetLegacyResourceState();
-                    if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
-                        return LegacyError("Debug session evidence is incomplete.");
-                    var inventory = freshnessSession?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
-                    if (inventory is { } observedInventory && observedInventory.Status != DapRuntimeInventoryStatus.Success)
-                        return LegacyError("Runtime inventory state is unavailable or too large.");
-                    var moduleContent = inventory?.SerializedContent ?? "{\"modules\":[]}";
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    object? data = null;
-                    string? error = null;
-                    try
-                    {
-                        data = await Task.Run(() =>
-                        {
-                            using var moduleDocument = JsonDocument.Parse(moduleContent);
-                            return LegacyDebugFreshness.Verify(freshnessArguments!, projectPath, snapshot?.ProcessId, snapshot?.ProcessName,
-                                snapshot?.Sources, moduleDocument.RootElement.GetProperty("modules"));
-                        }, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
-                    {
-                        error = "Invalid or unavailable freshness path.";
-                    }
-                    await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    gateHeld = true;
-                    if (freshnessGeneration != _legacySessionGeneration || freshnessSessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing
-                        || (freshnessSessionId is not null && (!_sessions.TryGetValue(freshnessSessionId, out var currentFreshnessSession) || !ReferenceEquals(currentFreshnessSession, freshnessSession))))
-                        return LegacyError("Debug session changed before freshness observation.");
-                    if (muxId is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != muxId)
-                        return LegacyError("Debug session is owned by another agent.");
+                    var (data, error) = await VerifyLegacyFreshnessUnderGateAsync(freshnessArguments!, projectPath, freshnessGeneration,
+                        freshnessSessionId, muxId, planOwned: false, cancellationToken).ConfigureAwait(false);
                     if (error is not null) return LegacyError(error);
                     cancellationToken.ThrowIfCancellationRequested();
                     return LegacyBoundedUtilityResponse(data!, LegacySnapshot().State);
@@ -4397,6 +4361,19 @@ internal static partial class Program
             {
                 if (step is LegacySmokeV1OutputStep output)
                     return await RunLegacySmokeV1OutputAsync(output, generation, sessionId, owner, token).ConfigureAwait(false);
+                if (step is LegacySmokeV1FreshnessStep freshness)
+                {
+                    await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        var root = sessionId is not null && _legacyAttachSession is null ? _legacyResolvedLaunch?.ProjectRoot ?? projectRoot : projectRoot;
+                        var (verified, failure) = await VerifyLegacyFreshnessUnderGateAsync(freshness.Arguments, root, generation, sessionId,
+                            owner, planOwned: true, token).ConfigureAwait(false);
+                        return failure is null ? JsonSerializer.SerializeToNode(verified)!.AsObject()
+                            : new JsonObject { ["status"] = "FAIL", ["reason"] = failure };
+                    }
+                    finally { _legacyGate.Release(); }
+                }
                 var launch = (LegacySmokeV1LaunchStep)step;
                 var (data, error) = await Launch(launch.Arguments, runEffect, token).ConfigureAwait(false);
                 return error is null
@@ -4482,6 +4459,53 @@ internal static partial class Program
                 Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner) : null,
                 ProcessMetric = processMetrics ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
             };
+        }
+
+        private async Task<(object? Data, string? Error)> VerifyLegacyFreshnessUnderGateAsync(LegacyDebugFreshness.Arguments arguments,
+            string? projectPath, long generation, string? sessionId, string? owner, bool planOwned, CancellationToken token)
+        {
+            var scopeError = ScopeError();
+            if (scopeError is not null) return (null, scopeError);
+            NetCoreDbgSession? session = null;
+            if (sessionId is not null && (!_sessions.TryGetValue(sessionId, out session) || !_isUsable(session)))
+                return (null, "Debug session state is unavailable.");
+            var snapshot = session?.GetLegacyResourceState();
+            if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
+                return (null, "Debug session evidence is incomplete.");
+            var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
+            if (inventory is { } observed && observed.Status != DapRuntimeInventoryStatus.Success)
+                return (null, "Runtime inventory state is unavailable or too large.");
+            var moduleContent = inventory?.SerializedContent ?? "{\"modules\":[]}";
+            _legacyGate.Release();
+            object? data = null;
+            string? error = null;
+            try
+            {
+                data = await Task.Run(() =>
+                {
+                    using var moduleDocument = JsonDocument.Parse(moduleContent);
+                    return LegacyDebugFreshness.Verify(arguments, projectPath, snapshot?.ProcessId, snapshot?.ProcessName,
+                        snapshot?.Sources, moduleDocument.RootElement.GetProperty("modules"));
+                }, token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
+            {
+                error = "Invalid or unavailable freshness path.";
+            }
+            finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
+            token.ThrowIfCancellationRequested();
+            if (sessionId is not null && (!_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session)))
+                return (null, "Debug session changed before freshness observation.");
+            return (data, ScopeError() ?? error);
+
+            string? ScopeError()
+            {
+                if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing)
+                    return "Debug session changed before freshness observation.";
+                bool ownerMismatch = planOwned && sessionId is not null ? !_legacyHasOwner || _legacyOwner != owner
+                    : owner is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != owner;
+                return ownerMismatch ? "Debug session is owned by another agent." : null;
+            }
         }
 
         private async Task<JsonObject> RunLegacySmokeV1OutputAsync(LegacySmokeV1OutputStep step, long generation, string? sessionId,

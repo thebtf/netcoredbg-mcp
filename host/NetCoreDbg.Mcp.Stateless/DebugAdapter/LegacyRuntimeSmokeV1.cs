@@ -15,6 +15,9 @@ internal sealed record LegacySmokeV1OutputStep(string Phase, string Name, string
 internal sealed record LegacySmokeV1LaunchStep(string Phase, Dictionary<string, JsonElement> Arguments)
     : LegacySmokeV1Step(Phase, "launch");
 
+internal sealed record LegacySmokeV1FreshnessStep(string Phase, LegacyDebugFreshness.Arguments Arguments)
+    : LegacySmokeV1Step(Phase, "verify_debug_freshness");
+
 internal sealed record LegacySmokeV1CleanupObservation(string? StopError, string? ResetError, string? ScopeError,
     string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints);
 
@@ -28,6 +31,9 @@ internal static class LegacyRuntimeSmokeV1
     private const string Checkpoint = "output_checkpoint";
     private const string AssertSince = "output_assert_since";
     private const string Launch = "launch";
+    private const string Freshness = "freshness";
+    private const string VerifyFreshness = "verify_debug_freshness";
+    private static readonly string[] FreshnessFields = ["expected_process_id", "expected_process_name", "expected_workspace", "expected_sources", "expected_modules", "expected_artifacts", "require_active_process"];
     private static readonly string[] LaunchFields = ["program", "cwd", "args", "env", "stop_at_entry", "pre_build", "build_project", "build_configuration"];
     private static readonly (string Collection, string Phase)[] Phases =
         [("steps", "step"), ("actions", "action"), ("assertions", "assertion"), ("evidence", "evidence")];
@@ -39,9 +45,12 @@ internal static class LegacyRuntimeSmokeV1
     internal static bool IsPlan(JsonNode? plan) => plan is JsonObject root &&
         (Text(root["schema"]) == Schema || (root["schema"] is null && !V2Only.Any(root.ContainsKey)));
 
-    internal static bool UsesLaunch(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
-        (root[Launch] is JsonObject launch && OperationName(launch, Launch) == Launch ||
-         Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(item => item is JsonObject step && OperationName(step) == Launch)));
+    internal static bool UsesLaunch(JsonNode? plan) => UsesOperation(plan, Launch, Launch);
+    internal static bool UsesFreshness(JsonNode? plan) => UsesOperation(plan, Freshness, VerifyFreshness);
+
+    private static bool UsesOperation(JsonNode? plan, string section, string operation) => plan is JsonObject root && IsPlan(root) &&
+        (root[section] is JsonObject configured && OperationName(configured, operation) == operation ||
+         Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(item => item is JsonObject step && OperationName(step) == operation)));
 
     internal static bool RequestsStop(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
         TryCleanup(root, out bool stop, out _) is null && stop;
@@ -88,12 +97,14 @@ internal static class LegacyRuntimeSmokeV1
         invalid = false;
         string? reason = TryCleanup(root, out stop, out reset);
         if (reason is not null) return reason;
-        if (Truth(root["preflight"]) || root["freshness"] is not null || root["preflight"] is JsonObject)
-            return "v1 preflight and freshness are not supported by the native runner";
+        if (Truth(root["preflight"]) || root["preflight"] is JsonObject)
+            return "v1 preflight is not supported by the native runner";
         if (root["budgets"] is JsonObject budgets && budgets.Any(pair => pair.Key is not ("max_actions" or "max_elapsed_seconds")))
             return "unsupported v1 budget field";
         if (root[Launch] is JsonObject launch && Add(launch, Launch, Launch, Launch, out invalid) is { } launchError)
             return launchError;
+        if (root[Freshness] is JsonObject freshness && Add(freshness, Freshness, Freshness, VerifyFreshness, out invalid) is { } freshnessError)
+            return freshnessError;
         foreach (var (collection, phase) in Phases)
         {
             if (root[collection] is not JsonArray items) continue;
@@ -121,6 +132,22 @@ internal static class LegacyRuntimeSmokeV1
                         ? JsonSerializer.SerializeToElement(Truth(value)) : JsonSerializer.SerializeToElement(value));
                 }
                 steps.Add(new LegacySmokeV1LaunchStep(phase, launchArgs));
+                return null;
+            }
+            if (name == VerifyFreshness)
+            {
+                var values = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                foreach (string key in FreshnessFields)
+                {
+                    var value = Argument(key, out bool present);
+                    if (present) values.Add(key, JsonSerializer.SerializeToElement(value));
+                }
+                if (!LegacyDebugFreshness.TryParse(values, out var freshnessArgs))
+                {
+                    invalidArgument = true;
+                    return $"{location} contains invalid freshness arguments";
+                }
+                steps.Add(new LegacySmokeV1FreshnessStep(phase, freshnessArgs));
                 return null;
             }
             if (name is not (Checkpoint or AssertSince)) return $"{location} is outside the native v1 operation subset";
@@ -172,6 +199,7 @@ internal static class LegacyRuntimeSmokeV1
     private static string? OperationName(JsonObject raw, string? defaultName = null) => raw.ContainsKey("op") ? Text(raw["op"]) switch
     {
         Launch => Launch,
+        "debug.freshness.verify" => VerifyFreshness,
         "debug.output_checkpoint" => Checkpoint,
         "debug.output_assert_since" => AssertSince,
         _ => null,
