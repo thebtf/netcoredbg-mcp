@@ -6,7 +6,10 @@ import json
 import pytest
 
 from .native_inspection_runner import InspectionWire
-from .native_value_runner import NUMBERS, fixture_rows, require_collection, require_object_depth, require_snapshot_effect, running_evaluation_outcome
+from .native_value_runner import (
+    NUMBERS, SMOKE_EVALUATION_PATH, fixture_rows, require_collection, require_object_depth,
+    require_smoke_evaluation, require_snapshot_effect, running_evaluation_outcome,
+)
 
 
 def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection():
@@ -69,6 +72,29 @@ def test_mutated_value_cannot_retroactively_change_the_before_snapshot():
     require_snapshot_effect(diff, snapshots)
     with pytest.raises(ValueError, match="old and new selected values"):
         require_snapshot_effect({**diff, "changed": [{**row, "old_value": "73"}]}, snapshots)
+
+
+@pytest.mark.parametrize("mutation", ["asserted-before", "echoed-expected", "unbound-value", "missing-before"])
+def test_smoke_evaluation_requires_both_actual_phase_results(mutation):
+    path = SMOKE_EVALUATION_PATH
+    sample = {"kind": "debug.evaluate", "path": path, "name": "answer", "value": "42", "expected": "43"}
+    probes = {"before": [{**sample, "status": "PASS"}],
+              "after": [{**sample, "status": "FAIL", "reason": "expected value did not match"}]}
+    transition = {"id": "sample", "status": "FAIL", "probes": probes, "before": {path: "42"},
+                  "after": {path: "42"}, "diff": {}}
+    result = {"status": "FAIL", "action_count": 0, "cleanup": {"status": "PASS"},
+              "cases": [{"id": "stopped", "status": "FAIL", "transitions": [transition]}]}
+    require_smoke_evaluation(result, 41)
+    if mutation == "asserted-before":
+        probes["before"][0]["status"] = "FAIL"
+    elif mutation == "echoed-expected":
+        probes["after"][0]["value"] = "43"
+    elif mutation == "unbound-value":
+        transition["before"][path] = "43"
+    else:
+        probes["before"].clear()
+    with pytest.raises(ValueError):
+        require_smoke_evaluation(result, 41)
 
 
 def test_ignoring_nondefault_collection_sample_cannot_pass_even_with_correct_statistics():

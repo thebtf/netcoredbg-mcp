@@ -122,7 +122,7 @@ class ValueWitness:
             raise TimeoutError(diagnostic) from exc
 
 
-async def inspect_values(wire, witness, source, marker, *, side):
+async def select_value_frame(wire, witness, source, marker):
     point = data(await wire.tool("set-inspection-breakpoint", "add_breakpoint", file=str(source), line=marker))
     require(point["line"] == marker, "Fixture breakpoint was registered on a different line")
     launch = asyncio.create_task(wire.tool("launch", "start_debug", program=str(witness.program), cwd=str(source.parent), pre_build=False,
@@ -156,6 +156,11 @@ async def inspect_values(wire, witness, source, marker, *, side):
         selected_source = selected_source["path"]
     require("Inspect" in selected["name"] and "Main" in caller["name"] and selected["line"] == marker
             and isinstance(selected_source, str) and same_file(selected_source, source), "Wrong selected and caller frames")
+    return selected, caller
+
+
+async def inspect_values(wire, witness, source, marker, *, side):
+    _, caller = await select_value_frame(wire, witness, source, marker)
     locs = data(await wire.tool("default-frame-scopes", "get_scopes"), state="stopped")
     reference = only(locs, "name", "Locals")["variablesReference"]
     parent = only(data(await wire.tool("caller-scopes", "get_scopes", frame_id=caller["id"]), state="stopped"), "name", "Locals")
@@ -208,7 +213,54 @@ async def inspect_values(wire, witness, source, marker, *, side):
     return evaluation
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, source, marker):
+SMOKE_EVALUATION_PATH = "debug.evaluate.answer"
+
+
+def require_smoke_evaluation(result, target_value):
+    actual = str(target_value + 1)
+    require(result["status"] == "FAIL" and result["action_count"] == 0 and result["cleanup"]["status"] == "PASS",
+            "Smoke evaluation did not stop on the after assertion")
+    case, = result["cases"]
+    transition, = case["transitions"]
+    require(case["id"] == "stopped" and transition["id"] == "sample"
+            and case["status"] == transition["status"] == "FAIL", "Wrong retained case or transition")
+    for phase, status in (("before", "PASS"), ("after", "FAIL")):
+        row, = transition["probes"][phase]
+        require(row["kind"] == "debug.evaluate" and row["path"] == SMOKE_EVALUATION_PATH and row["name"] == "answer"
+                and row["value"] == actual and row["expected"] == "43" and row["status"] == status
+                and row.get("reason") == (None if phase == "before" else "expected value did not match")
+                and transition[phase] == {SMOKE_EVALUATION_PATH: actual},
+                f"The {phase} evaluation does not match the original fixture or phase semantics")
+    require(transition["diff"] == {}, "Identical observed values produced a diff")
+
+
+async def inspect_smoke_evaluation(wire, witness, source, marker):
+    await select_value_frame(wire, witness, source, marker)
+    before = witness.rows()
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "stopped", "transitions": [{
+        "id": "sample", "settle": {"idle_ms": 0}, "probes": [{
+            "kind": "debug.evaluate", "name": "answer", "expression": "selectedValue + 1", "expected": "43",
+        }],
+    }]}]}
+    validated = data(await wire.tool("smoke-validate", "runtime_smoke_validate_plan", plan=plan))
+    require(validated["status"] == "PASS" and validated["can_run"] is True, f"Smoke plan refused at validation: {validated}")
+    result = data(await wire.tool("smoke-evaluate", "run_runtime_smoke", plan=plan))
+    require_smoke_evaluation(result, only(before, "phase", "before")["value"])
+    require(witness.live() and witness.rows() == before, "Smoke evaluation resumed or replaced the actual stopped target")
+    witness.path.with_suffix(".finish").touch(exist_ok=False)
+    pending = await wire.request_tool("continue-after-smoke", "continue_execution")
+    final = await witness.until(lambda rows: not witness.live() and any(r["phase"] == "caller-after" for r in rows),
+                                "Original fixture did not exit after the separate continue")
+    await wire.take(pending)
+    require(only(final, "phase", "after")["value"] == 41 and only(final, "phase", "final")["value"] == 54,
+            "Smoke evaluation changed the independently observed selected value")
+    async with witness.family.monitor_shutdown():
+        closed = await wire.tool("close-session", "stop_debug")
+    require(data(closed, state="idle")["success"] is True, "Session was not retired after target exit")
+    return result
+
+
+async def observe(side, entry, adapter, environment, cwd, out, program, source, marker, *, smoke_evaluation=False):
     family = Family()
     nonce = uuid4().hex
     witness = ValueWitness(cwd / f"{nonce}.jsonl", nonce, family, program)
@@ -228,7 +280,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             await wire.send(method="notifications/initialized", params={})
             family.sample()
             family.begin()
-            evaluation = await inspect_values(wire, witness, source, marker, side=side)
+            evaluation = (await inspect_smoke_evaluation(wire, witness, source, marker) if smoke_evaluation
+                          else await inspect_values(wire, witness, source, marker, side=side))
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -255,7 +308,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
                 shutil.copyfile(witness.path, out / "fixture.jsonl")
             save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
                  "calls": wire.calls, "target": witness.target, "nonce": nonce, "eof": eof, "forced": forced,
-                 "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure, "runningEvaluation": evaluation})
+                 "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure,
+                 ("smokeEvaluation" if smoke_evaluation else "runningEvaluation"): evaluation})
     require(failure is None, f"{side} stock values: {failure}")
     require(eof and not forced and proc.returncode == 0 and cleanup["complete"] and not cleanup["remaining"]
             and witness.target is not None and family.current_adapters(str(adapter)), "Original value family did not drain")
@@ -267,7 +321,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
     return evaluation
 
 
-async def capture_stock(root, inputs, evidence):
+async def capture_stock(root, inputs, evidence, *, smoke_evaluation=False):
     platform = inputs["platform"]
     native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
     source = project.with_name("Program.cs")
@@ -293,19 +347,21 @@ async def capture_stock(root, inputs, evidence):
         adapter = directory / "stock" / stock.name
         require(sha256(adapter) == digest, "Stock peers use different binaries")
         try:
-            evaluations[side] = await observe(side, entry, adapter, private, directory, evidence / side, program, source, marker)
+            evaluations[side] = await observe(side, entry, adapter, private, directory, evidence / side, program, source,
+                                              marker, smoke_evaluation=smoke_evaluation)
         except ValueError as exc:
             failures.append(str(exc))
-    save(evidence / "summary.json", {"card": "NCD-040", "diagnostic": "stock-values", "failures": failures,
-         "runningEvaluations": evaluations, "receipt": None})
+    save(evidence / "summary.json", {"card": "NCD-044" if smoke_evaluation else "NCD-040",
+         "diagnostic": "smoke-evaluation" if smoke_evaluation else "stock-values", "failures": failures,
+         ("smokeEvaluations" if smoke_evaluation else "runningEvaluations"): evaluations, "receipt": None})
     require(not failures, "; ".join(failures))
 
 
-async def capture(platform, *, include_buffer):
+async def capture(platform, *, include_buffer, smoke_evaluation=False):
     root, inputs = prepare(platform, FIXTURE)
     evidence = root / "evidence"
     if not include_buffer:
-        await capture_stock(root, inputs, evidence)
+        await capture_stock(root, inputs, evidence, smoke_evaluation=smoke_evaluation)
         return
 
     from .native_value_memory import capture_buffer
@@ -320,6 +376,8 @@ async def capture(platform, *, include_buffer):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
-    parser.add_argument("--include-buffer", action="store_true", help="Use the same installed bytes for the stock and artificial trials")
+    journey = parser.add_mutually_exclusive_group()
+    journey.add_argument("--include-buffer", action="store_true", help="Use the same installed bytes for the stock and artificial trials")
+    journey.add_argument("--smoke-evaluation", action="store_true", help="Compare only the two-phase stopped smoke probe")
     args = parser.parse_args()
-    asyncio.run(capture(args.platform, include_buffer=args.include_buffer))
+    asyncio.run(capture(args.platform, include_buffer=args.include_buffer, smoke_evaluation=args.smoke_evaluation))

@@ -46,6 +46,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-launch' && (inputs.mode == 'preflight' && 'Controlled legacy smoke launch / NCD-044' || inputs.mode == 'diagnostic' && 'Linux durable legacy smoke launch diagnostic / NCD-044' || 'Installed legacy smoke launch / NCD-044') ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-evaluation-stock' && 'Installed smoke evaluation / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-evaluation' && 'Controlled smoke evaluation / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-relative-probe' && 'Installed relative file.json probe / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-fixture-restore-v2' && 'Installed v2 baseline restore / NCD-044' ||
@@ -149,6 +150,7 @@ on:
             smoke-state-matrix,
             smoke-relative-probe,
             smoke-evaluation,
+            smoke-evaluation-stock,
             smoke-transitions,
             smoke-file-oracle,
             smoke-output-oracle,
@@ -691,8 +693,8 @@ jobs:
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyCompat_MemoryInspection_UnsupportedCapabilitiesDoNotWrite|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~LegacyCompat_WriteMemory_UnsupportedCapabilityDoesNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_InvalidInputAndForeignOwnerDoNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_ChangedStoppedEpochIsNotReportedOrReplayed|FullyQualifiedName~LegacyCompat_InspectionUtilities_InvalidatedSnapshotIsNotStored'
 
   value-installed:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-040' || inputs.scope == 'values-buffer' && 'Installed synthetic buffer' || 'Installed stock values' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && (inputs.scope == 'qualification' || inputs.scope == 'values-stock' || inputs.scope == 'values-buffer')
+    name: ${{ inputs.scope == 'qualification' && 'NCD-040' || inputs.scope == 'values-buffer' && 'Installed synthetic buffer' || inputs.scope == 'smoke-evaluation-stock' && 'Installed smoke evaluation' || 'Installed stock values' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-040' && (inputs.scope == 'qualification' || inputs.scope == 'values-stock' || inputs.scope == 'values-buffer')) || (inputs.card == 'NCD-044' && inputs.scope == 'smoke-evaluation-stock'))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 18
     strategy:
@@ -718,6 +720,9 @@ jobs:
       - name: Observe stock values and target effects through the installed peers
         if: inputs.scope == 'values-stock'
         run: python -m tests.native_value_runner ${{ matrix.platform }}
+      - name: Compare stopped smoke probes through both installed peers
+        if: inputs.scope == 'smoke-evaluation-stock'
+        run: python -m tests.native_value_runner ${{ matrix.platform }} --smoke-evaluation
       - name: Observe guarded bytes on both installed peers using a synthetic console adapter
         if: inputs.scope == 'values-buffer'
         run: python -m tests.native_value_memory ${{ matrix.platform }}
@@ -758,7 +763,7 @@ jobs:
         if: always() && (inputs.scope != 'qualification' || steps.value-archive.outcome != 'success')
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-040-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
