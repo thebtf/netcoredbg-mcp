@@ -2228,15 +2228,26 @@ def require_retry_snapshot(resources: dict, phase: str) -> None:
     if initial:
         require({name: leased.get(name) for name in names} == before["originals"],
                 "Private CLR lease did not alias the target originals")
-        adapter_prefix = f"clr-debug-pipe-{resources['adapter']['pid']}-{adapter_ticks}"
-        extras = set(leased) - names
-        require(not extras or extras == {adapter_prefix + "-in", adapter_prefix + "-out"},
-                "Private CLR lease contains entries outside the target and stock adapter FIFO pairs")
-        require(all(real_inode(leased[name]) and leased[name]["device"] == before["lease"]["device"]
-                    and leased[name]["uid"] == uid and leased[name]["links"] == 1
-                    and leased[name]["mode"] in (stat.S_IFIFO | 0o600, stat.S_IFIFO | 0o700) for name in extras)
-                and len({(item["device"], item["inode"]) for item in leased.values()}) == len(leased),
-                "The stock adapter FIFO pair does not have independent owned identities")
+        adapter_lifetime = f"{resources['adapter']['pid']}-{adapter_ticks}"
+        socket_name = f"dotnet-diagnostic-{adapter_lifetime}-socket"
+        adapter_fifos = set(leased) - names - {socket_name}
+        adapter_prefix = f"clr-debug-pipe-{adapter_lifetime}"
+        require(not adapter_fifos or adapter_fifos == {adapter_prefix + "-in", adapter_prefix + "-out"},
+                "Private CLR lease contains entries outside the target and stock adapter lifetimes")
+
+        def private_endpoint(row):
+            return (real_inode(row) and row["device"] == before["lease"]["device"] and
+                    row["uid"] == uid and row["links"] == 1)
+
+        require(all(private_endpoint(leased[name]) and
+                    leased[name]["mode"] in (stat.S_IFIFO | 0o600, stat.S_IFIFO | 0o700) for name in adapter_fifos),
+                "The stock adapter FIFO identities are invalid")
+        if socket_name in leased:
+            socket = leased[socket_name]
+            require(private_endpoint(socket) and socket["mode"] == stat.S_IFSOCK | 0o600,
+                    "The stock adapter diagnostic socket identity is invalid")
+        require(len({(item["device"], item["inode"]) for item in leased.values()}) == len(leased),
+                "The leased endpoints do not have independent owned identities")
     else:
         require(leased == {}, "Private CLR lease was not removed")
     require(current["adapterLive"] is initial, "Exact stock adapter did not exit before the retry")
