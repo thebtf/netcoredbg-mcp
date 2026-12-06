@@ -841,8 +841,10 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("idle", (string?)(await Call("get_debug_state", new JsonObject(), "v1-idle"))["state"]);
     }
 
-    [Fact]
-    public async Task LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke(bool expireOwner)
     {
         const string firstOwner = "v1-direct-stop-owner";
         const string nextOwner = "v1-direct-next-owner";
@@ -880,8 +882,9 @@ public sealed class RegistryShutdownContractTests
             await beforeCleanup.Task.WaitAsync(deadline.Token);
             var checkpoint = await Call("output_assert_since", new JsonObject { ["checkpoint"] = "original-session-output" }, "v1-direct-checkpoint");
             Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+            if (expireOwner) harness.ExpireLegacyDebuggerLease();
             var foreign = await Call("stop_debug", new JsonObject(), "v1-direct-foreign-stop", nextOwner);
-            Assert.NotNull(foreign["error"]);
+            Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
             Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
             stop = Call("stop_debug", new JsonObject(), "v1-direct-public-stop");
             await Task.WhenAny(drainPending.Task, stop).WaitAsync(deadline.Token);
@@ -889,7 +892,10 @@ public sealed class RegistryShutdownContractTests
 
             var stopped = await stop;
             Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
-            _ = await run;
+            var cancelled = await run;
+            Assert.Equal("IMPASSE", (string?)cancelled["data"]?["status"]);
+            Assert.True((bool?)cancelled["data"]?["stopped"]);
+            Assert.Equal("PASS", (string?)cancelled["data"]?["cleanup"]?["debug_stop"]?["status"]);
             Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
             var nextCheckpoint = await Call("output_checkpoint", new JsonObject { ["name"] = nextMarker }, "v1-direct-next-marker", nextOwner);
             Assert.Equal("PASS", (string?)nextCheckpoint["data"]?["status"]);
@@ -907,6 +913,13 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal("output:" + nextMarker, (string?)probe?["evidence_ref"]);
             Assert.Equal(1, (int?)probe?["value"]?["matched_line_count"]);
             Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            if (expireOwner)
+            {
+                harness.ExpireLegacyDebuggerLease();
+                var acquired = await Call("stop_debug", new JsonObject(), "v1-direct-next-expired-stop");
+                Assert.True((bool?)acquired["data"]?["success"], acquired.ToJsonString());
+                Assert.Equal(2, (await harness.Fixture.ReadTranscriptAsync()).Count(static entry => entry.Kind == "request" && entry.Command == "disconnect"));
+            }
         }
         finally
         {
@@ -7564,6 +7577,8 @@ public sealed class RegistryShutdownContractTests
             return name => observe.Invoke(generation, [name]);
         }
         public void EnableLegacyCompat() => registry.GetType().GetProperty("LegacyCompat", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(registry, true);
+        public void ExpireLegacyDebuggerLease() => registry.GetType().GetField("_legacyOwnerActivity", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(registry, Stopwatch.GetTimestamp() - 120 * Stopwatch.Frequency);
         public void SetLegacySmokeTestSynchronization(Func<Task> beforeV1Cleanup, Action drainPending) => registry.GetType()
             .GetField("_legacySmokeTestSynchronization", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(registry, (beforeV1Cleanup, drainPending));
