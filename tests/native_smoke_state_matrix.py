@@ -824,6 +824,114 @@ async def exercise_windows_cancel(peer: smoke.Peer, project: Path, evidence: Pat
     row["errors"] = cancel_errors(peer.frames or [], row, marker, recovery, after_marker=after_marker)
 
 
+ORDERED_STEPS = ("first", "second", "third")
+ORDERED_SCENARIOS = {
+    "complete": ("PASS", 3, 3, "third", None),
+    "failed-probe": ("FAIL", 2, 2, "second", None),
+    "action-limit": ("IMPASSE", 1, 1, "first", "action budget exhausted"),
+    "elapsed-limit": ("IMPASSE", 2, 1, "first", "elapsed time budget exhausted"),
+}
+
+
+def ordered_errors(result: dict, run_id: str, mode: str, files: dict) -> list[str]:
+    status, transition_count, action_count, last_complete, reason = ORDERED_SCENARIOS[mode]
+    try:
+        smoke.require(result["run_id"] == run_id and result["final"] is True and result["status"] == status
+                      and type(result["action_count"]) is int and result["action_count"] == action_count
+                      and result["cleanup"]["status"] == "PASS", "wrong retained run, status, action count or cleanup")
+        case, = result["cases"]
+        rows = case["transitions"]
+        smoke.require(case["id"] == "ordered" and case["status"] == status
+                      and [row["id"] for row in rows] == list(ORDERED_STEPS[:transition_count])
+                      and len(case["actions"]) == action_count, "wrong case grouping, order or action count")
+        if reason is not None:
+            smoke.require(result["reason"] == case["reason"] == reason, "wrong budget cutoff")
+        key = "file.json.run_id"
+        for row in rows:
+            name = row["id"]
+            held = mode == "elapsed-limit" and name == "second"
+            failed = mode == "failed-probe" and name == "second"
+            expected = "IMPASSE" if held else "FAIL" if failed else "PASS"
+            smoke.require(row["status"] == expected and len(row["actions"]) == int(not held), "wrong transition outcome")
+            before, = row["probes"]["before"]
+            before_witness = files[name]["before.json"]["run_id"]
+            smoke.require(before["status"] == "PASS" and before["value"] == before_witness
+                          and row["before"][key] == before_witness, "wrong before-file observation")
+            if held:
+                smoke.require(not row["probes"]["after"] and not row["after"] and not row["diff"],
+                              "held wait ran an after probe")
+                continue
+            after, = row["probes"]["after"]
+            after_witness = files[name]["after.json"]["run_id"]
+            smoke.require(after["status"] == expected and after["value"] == after_witness
+                          and row["after"][key] == after_witness
+                          and row["diff"][key] == {"from": before_witness, "to": after_witness},
+                          "wrong after-file observation or transition diff")
+            if failed:
+                smoke.require(after.get("expected") == "wrong", "failed observation lost its expected value")
+        smoke.require(case["before"][key] == files[rows[-1]["id"]]["before.json"]["run_id"]
+                      and case["after"][key] == files[last_complete]["after.json"]["run_id"]
+                      and case["diff"][key] == {"from": files[last_complete]["before.json"]["run_id"],
+                                               "to": files[last_complete]["after.json"]["run_id"]},
+                      "case maps did not retain completed transitions")
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError) as error:
+        return [f"{mode}: {error}"]
+    return []
+
+
+async def exercise_ordered(peer: smoke.Peer, project: Path, evidence: Path, row: dict, mode: str) -> None:
+    evidence.mkdir()
+    files = row["files"] = {}
+    transitions = []
+    for name in ORDERED_STEPS:
+        stage = project / mode / name
+        path = evidence / name
+        stage.mkdir(parents=True)
+        path.mkdir()
+        recorded = files[name] = {}
+        transition = {"id": name, "settle": {"idle_ms": 0}, "probes": []}
+        if mode == "elapsed-limit" and name == "second":
+            transition["action"] = {"kind": "wait", "idle_ms": HELD_MS}
+        elif mode != "action-limit" or name != "second":
+            transition["action"] = {"kind": "noop"}
+        for phase in ("before", "after"):
+            marker = stage / f"{phase}.json"
+            pair.save(path / marker.name, {"run_id": uuid.uuid4().hex})
+            shutil.copyfile(path / marker.name, marker)
+            recorded[marker.name] = json.loads((path / marker.name).read_bytes())
+            probe = {"kind": "file.json", "name": "run_id", "phase": phase,
+                     "path": str(marker), "jsonpath": "$.run_id"}
+            if mode == "failed-probe" and name == "second" and phase == "after":
+                probe["expected"] = "wrong"
+            transition["probes"].append(probe)
+        transitions.append(transition)
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "ordered", "transitions": transitions}]}
+    if mode == "action-limit":
+        plan["budgets"] = {"max_actions": 1}
+    if mode == "elapsed-limit":
+        plan["budgets"] = {"max_elapsed_seconds": 2}
+    plan_path = project / mode / "plan.json"
+    pair.save(evidence / "plan.json", plan)
+    shutil.copyfile(evidence / "plan.json", plan_path)
+    arguments = {"plan_path": str(plan_path)} if mode == "complete" else {"plan": plan}
+    source = smoke.plan_source(plan_path, "json") if mode == "complete" else None
+    req, validation, _ = await smoke.call(peer, smoke.VALIDATE, arguments)
+    row["validateRequestId"] = req
+    error = smoke.validation_error(validation, source)
+    if error:
+        row["errors"] = [error]
+        row["observedRefusal"] = validation.get("status") == "BLOCKED" and no_run(validation)
+        return
+    req, started, _ = await smoke.call(peer, smoke.RUN, arguments)
+    row["runRequestId"] = req
+    run_id = smoke.run_id_of(started)
+    if run_id is None:
+        row["errors"] = ["no durable run was admitted"]
+        return
+    final = await smoke.durable(peer, run_id, row)
+    row["errors"] = ordered_errors(final, run_id, mode, files)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix") -> dict:
     project = project_root / "project"
@@ -877,6 +985,10 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                             await exercise_windows_cancel(peer, project, evidence / journey, row)
                         else:
                             await exercise_cancel(peer, owned, project, evidence / journey, row, candidate=side == "candidate")
+                    elif journey == "transitions":
+                        for mode in ORDERED_SCENARIOS:
+                            row = record["rows"][mode] = {}
+                            await exercise_ordered(peer, project, evidence / mode, row, mode)
                     else:
                         seen_run_ids: set[str] = set()
                         for scenario in SCENARIOS:
@@ -948,7 +1060,8 @@ def run(args: argparse.Namespace) -> int:
                 observed = asyncio.run(observe_pair(candidate, reference, adapter, scratch, archive, args.journey))
                 summary["processFamily"] = family()
             summary["issues"] = {side: record["issues"] for side, record in observed.items()}
-            rows = tuple(scenario.name for scenario in SCENARIOS) if args.journey == "matrix" else (args.journey,)
+            rows = (tuple(scenario.name for scenario in SCENARIOS) if args.journey == "matrix"
+                    else tuple(ORDERED_SCENARIOS) if args.journey == "transitions" else (args.journey,))
             if args.journey == "phases":
                 summary["phaseErrors"] = {side: record["rows"].get("phases", {}).get("errors")
                                           for side, record in observed.items()}
@@ -978,7 +1091,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel"), default="matrix")
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions"), default="matrix")
     args = parser.parse_args()
     return run(args)
 

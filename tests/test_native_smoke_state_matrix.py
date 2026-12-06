@@ -5,6 +5,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -403,7 +404,7 @@ def test_windows_cancel_can_stop_a_run_whose_admission_waits_for_file_open(cance
 
     exchanges = iter(matrix.cancel_wire(cancel_evidence[0]))
     frames = []
-    peer = SimpleNamespace(frames=frames)
+    peer = cast(matrix.smoke.Peer, SimpleNamespace(frames=frames))
     row = {}
     opening = asyncio.Event()
     released = asyncio.Event()
@@ -458,8 +459,43 @@ def test_windows_cancel_can_stop_a_run_whose_admission_waits_for_file_open(cance
     assert row["errors"] == []
 
 
+@pytest.mark.parametrize("changed, diagnostic", [
+    (None, None), ("lost-first", "grouping"), ("forged-after", "held wait"), ("wrong-merge", "case maps"),
+])
+def test_ordered_witness_retains_the_prefix_after_a_held_wait(changed, diagnostic):
+    key = "file.json.run_id"
+    files = {
+        "first": {"before.json": {"run_id": "first-before"}, "after.json": {"run_id": "first-after"}},
+        "second": {"before.json": {"run_id": "second-before"}, "after.json": {"run_id": "unreached"}},
+    }
+    action = {"route": "noop", "status": "PASS"}
+    first = {
+        "id": "first", "status": "PASS", "actions": [action], "before": {key: "first-before"},
+        "after": {key: "first-after"}, "diff": {key: {"from": "first-before", "to": "first-after"}},
+        "probes": {"before": [{"value": "first-before", "status": "PASS"}],
+                   "after": [{"value": "first-after", "status": "PASS"}]},
+    }
+    second = {"id": "second", "status": "IMPASSE", "actions": [], "before": {key: "second-before"},
+              "after": {}, "diff": {}, "probes": {"before": [{"value": "second-before", "status": "PASS"}],
+                                                   "after": []}}
+    case = {"id": "ordered", "status": "IMPASSE", "reason": "elapsed time budget exhausted",
+            "actions": [action], "transitions": [first, second], "before": second["before"],
+            "after": first["after"], "diff": first["diff"]}
+    result = {"run_id": "retained", "status": "IMPASSE", "reason": "elapsed time budget exhausted",
+              "final": True, "action_count": 1, "cases": [case], "cleanup": {"status": "PASS"}}
+    if changed == "lost-first":
+        case["transitions"].pop(0)
+    elif changed == "forged-after":
+        second["probes"]["after"] = [{"value": "unreached", "status": "PASS"}]
+    elif changed == "wrong-merge":
+        case["before"] = first["before"]
+    errors = matrix.ordered_errors(result, "retained", "elapsed-limit", files)
+    assert any(diagnostic in error for error in errors) if diagnostic else errors == []
+
+
 @pytest.mark.parametrize("platform, journey", [
-    ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"), ("windows-x64", None),
+    ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"),
+    ("linux-x64", "transitions"), ("windows-x64", None),
 ])
 def test_smoke_journey_accepts_either_host_without_changing_default(monkeypatch, platform, journey):
     argv = ["state-matrix", "--platform", platform, "--source-sha", "exact-source", "--run-id", "12", "--attempt", "1"]
