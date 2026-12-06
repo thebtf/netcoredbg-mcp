@@ -195,6 +195,15 @@ def test_phase_journey_plan_and_matching_public_evidence(phase_evidence):
     assert matrix.phase_errors(*phase_evidence) == []
 
 
+def test_phase_journey_allows_wire_order_with_same_tick_receipts(phase_evidence):
+    frames, row, marker, plan_path = phase_evidence
+    row.update(admittedAt=row["dispatchAt"], terminalAt=row["resultDispatchAt"])
+    assert matrix.phase_errors(frames, row, marker, plan_path) == []
+
+    frames[-2], frames[-1] = frames[-1], frames[-2]
+    assert matrix.phase_errors(frames, row, marker, plan_path)
+
+
 @pytest.mark.parametrize("change", ["same-sample", "reversed", "phase-label", "foreign-path", "missing-diff",
                                     "case-diff-elided", "foreign-run", "validator-action", "validator-run",
                                     "reordered-replies", "duplicate-reply", "missing-inbound", "extra-result",

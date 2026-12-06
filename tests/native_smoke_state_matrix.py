@@ -377,8 +377,9 @@ def phase_errors(frames: list[dict], row: dict, marker: Path, plan_path: Path) -
             # Use the intersection of all possible wait intervals, allowing for timer rounding.
             lower = min(duration, PHASE_WAIT_MS) / 1000 - 0.01
             start, end = row["replaceStartedAt"], row["replaceEndedAt"]
-            if not (row["dispatchAt"] < row["admittedAt"] < start <= end
-                    < row["resultDispatchAt"] < row["terminalAt"]
+            # phase_wire proves send/receipt order even when the clock records the same tick.
+            if not (row["dispatchAt"] <= row["admittedAt"] < start <= end
+                    < row["resultDispatchAt"] <= row["terminalAt"]
                     and row["terminalAt"] - lower < start <= end < row["dispatchAt"] + lower):
                 errors.append("capture timing ambiguous: atomic publication is not proven inside the wait")
         maps = {}
