@@ -2436,7 +2436,8 @@ async def observe_attached_memory(peer: Peer, target: tuple[int, float], adapter
         require_metric_refusal(refused)
 
 
-async def observe_case_memory(peer: Peer, target: tuple[int, float], cwd: Path, directory: Path, record: dict) -> None:
+async def observe_case_memory(peer: Peer, target: tuple[int, float], cwd: Path, directory: Path, record: dict,
+                              *, released: bool) -> None:
     from .native_smoke_state_matrix import watch_relative_payloads
 
     mib = 1024 * 1024
@@ -2495,25 +2496,46 @@ async def observe_case_memory(peer: Peer, target: tuple[int, float], cwd: Path, 
             "The original fixture did not publish the 32 MiB allocation")
     require(abs(record["allocation"]["startedUnixMs"] - target[1] * 1000) <= BIRTH_TOLERANCE_MS,
             "The allocation receipt belongs to a different process birth")
-    result = data_of(reply)
+    record["metricDisposition"] = classify_case_memory(record, released=released, linux=os.name != "nt")
+
+
+def classify_case_memory(record: dict, *, released: bool, linux: bool) -> str:
+    result = data_of(record["reply"])
     case, = result["cases"]
     transition, = case["transitions"]
     wait, = transition["actions"]
     probe, = transition["probes"]["before"]
-    failure, = case["failed_assertions"]
-    delta = case["metrics"]["working_set_delta_mb"]
+    metrics = case["metrics"]
+    mib = 1024 * 1024
     low, high, settled = (record[key] / mib for key in ("rssLowBytes", "rssHighBytes", "rssAfterBytes"))
-    require(min(high, settled) - low >= 24 and type(delta) in (int, float) and min(high, settled) - low - 2 <= delta <= max(high, settled) - low + 2,
+    require(min(high, settled) - low >= 24, "No independently observed RSS increase on the original target")
+    require(result["action_count"] == 1 and result["cleanup"]["status"] == "PASS" and transition["status"] == "PASS" and
+            wait["route"] == "wait" and wait["idle_ms"] == 2400 and probe["status"] == "PASS" and
+            probe["value"] == record["nonce"] and transition["metrics"] == metrics,
+            "The result did not preserve the original transition, marker and measured case")
+    require(result["metrics_thresholds"] == record["plan"]["metrics_thresholds"] == {"working_set_delta_mb": {"max": 16}},
+            "The reply did not retain the declared threshold")
+    rss, private = metrics["working_set_delta_mb"], metrics["private_bytes_delta_mb"]
+    if released:
+        absent = {"status": "BLOCKED", "reason": "target process id unavailable"}
+        require(result["status"] == case["status"] == "PASS" and case["failed_assertions"] == [] and
+                rss is None and private is None and metrics["partial"] is True and
+                all(metrics["field_status"][field] == absent for field in ("working_set_delta_mb", "private_bytes_delta_mb")),
+                "The released attach case did not report the observed target PID limitation")
+        return "REFERENCE_TARGET_UNOBSERVED"
+
+    require(type(rss) in (int, float) and min(high, settled) - low - 2 <= rss <= max(high, settled) - low + 2,
             "The case RSS delta does not match the independent observed change on the original target")
     require(result["status"] == case["status"] == "FAIL" and result["reason"] == "metric threshold exceeded" and
-            result["action_count"] == 1 and result["cleanup"]["status"] == "PASS" and transition["status"] == "PASS" and
-            wait["route"] == "wait" and wait["idle_ms"] == 2400 and probe["status"] == "PASS" and probe["value"] == nonce and
-            transition["metrics"]["working_set_delta_mb"] == delta and
-            failure == {"kind": "metric_threshold", "metric": "working_set_delta_mb", "value": delta, "threshold": {"max": 16}},
-            "The result did not preserve the completed transition and the declared case threshold")
-    if os.name != "nt":
-        require(case["metrics"]["private_bytes_delta_mb"] is None and case["metrics"]["partial"] is True,
-                "The Linux case reported nonexistent private-byte samples")
+            case["failed_assertions"] == [{"kind": "metric_threshold", "metric": "working_set_delta_mb",
+                                           "value": rss, "threshold": {"max": 16}}],
+            "The native case did not enforce the declared threshold on measured RSS")
+    if linux:
+        require(private is None and metrics["partial"] is True, "Linux reported nonexistent private-byte samples")
+    else:
+        require(type(private) in (int, float) and private >= 24 and metrics["partial"] is False,
+                "Windows did not observe private-byte growth on the original target")
+    return "NATIVE_THRESHOLD_ENFORCED"
 
 
 async def measure_attached_memory(peer: Peer, pid: int, record: dict, case: str) -> dict:
@@ -2647,7 +2669,8 @@ async def attach_sibling(
                 if case_memory:
                     require(result["duringAttach"]["debuggerAttached"] is True,
                             "The original target did not observe an active managed attach")
-                    await observe_case_memory(peer, incarnation, cwd, directory, result.setdefault("caseMemory", {}))
+                    await observe_case_memory(peer, incarnation, cwd, directory, result.setdefault("caseMemory", {}),
+                                              released=inputs.peer == "python")
                 if measure_memory:
                     require(result["duringAttach"]["debuggerAttached"] is True,
                             "The original target did not observe an active managed attach")
