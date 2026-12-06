@@ -503,6 +503,20 @@ internal sealed class NativeShimStage
     internal static SafeFileHandle CreateReceiptTemporary(SafeFileHandle parent, string name) =>
         OpenRelative(parent, name, directory: false, create: true, deleteAccess: true);
 
+    internal static FileStream CreateFixtureSpool()
+    {
+        var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        using var parent = OpenScopedSourceDirectory(root);
+        const uint access = 0xc0000000u | 0x00100000u | 0x00010000u | 0x80u;
+        var handle = OpenRelativeName(parent, $".ncd-fixture-{Guid.NewGuid():N}.tmp", access, 0, 2, directory: false, deleteOnClose: true);
+        try
+        {
+            RequireFixtureRegularFile(handle);
+            return new FileStream(handle, FileAccess.ReadWrite, 8192, isAsync: false);
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
     internal static void EnsureStableIdentity(SafeFileHandle handle) => _ = GetStableIdentity(handle);
 
     private static SafeFileHandle OpenRelative(SafeFileHandle parent, string component, bool directory, bool create, bool deleteAccess = false)
@@ -624,7 +638,7 @@ internal sealed class NativeShimStage
     private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, System.Text.StringBuilder path, uint capacity, uint flags);
 
     private static SafeFileHandle OpenRelativeName(SafeFileHandle parent, string relative, uint access, uint share,
-        uint disposition, bool directory)
+        uint disposition, bool directory, bool deleteOnClose = false)
     {
         if (relative.Length is 0 or > 32766) throw new IOException("Invalid relative file name.");
         var text = Marshal.StringToHGlobalUni(relative);
@@ -640,7 +654,7 @@ internal sealed class NativeShimStage
                 ObjectName = namePointer,
                 Attributes = 0x40 | 0x1000,
             };
-            var options = 0x00200000u | 0x20u | (directory ? 0x01u : 0x40u);
+            var options = 0x00200000u | 0x20u | (directory ? 0x01u : 0x40u) | (deleteOnClose ? 0x1000u : 0u);
             var status = NtCreateFile(out var handle, access, ref attributes, out _, IntPtr.Zero, 0, share, disposition, options, IntPtr.Zero, 0);
             if (status < 0)
             {

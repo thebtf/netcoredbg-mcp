@@ -82,32 +82,24 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
     {
         var entry = _requests[request];
         if (_unconfirmed?.Contains(entry.Path) == true) throw new IOException("A previous write to this fixture is unconfirmed; do not retry automatically.");
-        string? baseline = entry.BaselineFile;
-        string content;
-        if (entry.Text is { } text) content = text;
+        (LegacyFixtureBaselineSpool? Payload, string? Path) baseline = entry.Text is null
+            ? await StageBaselineAsync(entry.BaselineFile!, cancellationToken).ConfigureAwait(false) : default;
+        using var staged = baseline.Payload;
+        byte[]? bytes = null;
+        long charCount, byteCount;
+        if (entry.Text is { } text)
+        {
+            var output = OperatingSystem.IsWindows() ? text.Replace("\n", "\r\n", StringComparison.Ordinal) : text;
+            bytes = StrictUtf8.GetBytes(output);
+            charCount = 0;
+            foreach (var _ in text.EnumerateRunes()) charCount++;
+            byteCount = ReferenceEquals(text, output) ? bytes.Length : StrictUtf8.GetByteCount(text);
+        }
         else
         {
-            try
-            {
-                await using var reader = OpenBaseline(baseline!, out baseline);
-                long length = reader.Length;
-                if (length > LegacyRuntimeSmokeFileRunner.MaxFileBytes)
-                    throw new IOException($"Fixture baseline exceeds {LegacyRuntimeSmokeFileRunner.MaxFileBytes} bytes.");
-                var original = new byte[(int)length];
-                await reader.ReadExactlyAsync(original, cancellationToken).ConfigureAwait(false);
-                if (reader.ReadByte() != -1) throw new IOException("Fixture baseline changed while being read.");
-                content = StrictUtf8.GetString(original).Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-            }
-            catch (Exception exception) when (IsFileFailure(exception))
-            {
-                throw new LegacyFixtureBaselineReadException(exception);
-            }
+            charCount = staged!.CharacterCount;
+            byteCount = staged.ByteCount;
         }
-        var output = OperatingSystem.IsWindows() ? content.Replace("\n", "\r\n", StringComparison.Ordinal) : content;
-        var bytes = StrictUtf8.GetBytes(output);
-        int charCount = 0;
-        foreach (var _ in content.EnumerateRunes()) charCount++;
-        var byteCount = ReferenceEquals(content, output) ? bytes.Length : StrictUtf8.GetByteCount(content);
 
         cancellationToken.ThrowIfCancellationRequested();
         FileStream writer;
@@ -121,8 +113,9 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
         {
             await using (writer.ConfigureAwait(false))
             {
-                await writer.WriteAsync(bytes, CancellationToken.None).ConfigureAwait(false);
-                writer.SetLength(bytes.Length);
+                if (staged is not null) await staged.Content.CopyToAsync(writer, CancellationToken.None).ConfigureAwait(false);
+                else await writer.WriteAsync(bytes!, CancellationToken.None).ConfigureAwait(false);
+                writer.SetLength(writer.Position);
                 await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
             }
         }
@@ -134,10 +127,10 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
 
         var result = new JsonObject
         {
-            ["status"] = "PASS", ["path"] = entry.Path, ["source"] = baseline is null ? "baseline_text" : "baseline_file",
+            ["status"] = "PASS", ["path"] = entry.Path, ["source"] = baseline.Path is null ? "baseline_text" : "baseline_file",
             ["char_count"] = charCount, ["byte_count"] = byteCount,
         };
-        if (baseline is not null) result["baseline_file"] = baseline;
+        if (baseline.Path is not null) result["baseline_file"] = baseline.Path;
         return result;
     }
 
@@ -170,9 +163,25 @@ internal sealed class LegacyFixtureRestoreExecution : IDisposable
     private void MarkUnconfirmed(string path) =>
         (_unconfirmed ??= new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)).Add(path);
 
+    private static async Task<(LegacyFixtureBaselineSpool Payload, string Path)> StageBaselineAsync(string path, CancellationToken token)
+    {
+        LegacyFixtureBaselineSpool? payload = null;
+        try
+        {
+            using (var reader = OpenBaseline(path, out path))
+                payload = await LegacyFixtureBaselineSpool.StageAsync(reader, token).ConfigureAwait(false);
+            return (payload, path);
+        }
+        catch (Exception exception) when (IsFileFailure(exception))
+        {
+            payload?.Dispose();
+            throw new LegacyFixtureBaselineReadException(exception);
+        }
+    }
+
     private static FileStream OpenBaseline(string path, out string resolved)
     {
-        if (LinuxRegularJsonFile.Supported) return LinuxRegularJsonFile.Open(path, LegacyRuntimeSmokeFileRunner.MaxFileBytes, out resolved);
+        if (LinuxRegularJsonFile.Supported) return LinuxRegularJsonFile.OpenFixtureBaseline(path, out resolved);
         resolved = path;
         return NativeDbgshimCache.OpenRegularFile(path);
     }

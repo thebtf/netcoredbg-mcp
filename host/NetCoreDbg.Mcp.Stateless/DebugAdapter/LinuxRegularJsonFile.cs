@@ -23,7 +23,13 @@ internal static class LinuxRegularJsonFile
     private const uint StatType = 0x1;
     private const uint StatSize = 0x200;
 
-    internal static FileStream Open(string path, int maximumBytes, out string resolvedPath)
+    internal static FileStream Open(string path, int maximumBytes, out string resolvedPath) =>
+        OpenRegular(path, maximumBytes, out resolvedPath);
+
+    internal static FileStream OpenFixtureBaseline(string path, out string resolvedPath) =>
+        OpenRegular(path, long.MaxValue, out resolvedPath);
+
+    private static FileStream OpenRegular(string path, long maximumBytes, out string resolvedPath)
     {
         using var identity = OpenDescriptor(path, PathOnly | CloseOnExec);
         RequireRegular(identity, path, maximumBytes, singleLink: false);
@@ -124,7 +130,7 @@ internal static class LinuxRegularJsonFile
         finally { if (retain) parent.DangerousRelease(); }
     }
 
-    private static FileStream OpenReader(string descriptor, StatInfo? admitted, int maximumBytes)
+    private static FileStream OpenReader(string descriptor, StatInfo? admitted, long maximumBytes)
     {
         var reader = OpenDescriptor(descriptor, CloseOnExec);
         try
