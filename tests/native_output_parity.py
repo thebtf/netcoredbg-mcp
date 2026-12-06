@@ -26,12 +26,13 @@ from .native_smoke_app_diagnostics import CONDITION, SCHEMA, exercise_diagnostic
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "NativeOutputApp"
 BASELINE_LAUNCH = "smoke-baseline-launch"
+BASELINE_BUILD = "smoke-baseline-build"
 V1_OUTPUT = "smoke-v1-output"
 V1_LAUNCH = "smoke-v1-launch"
 V1_SCOPE = "smoke-v1-scope"
 V2_PREFLIGHT = "smoke-v2-preflight"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
-PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, *PAIRED_MODES)
+PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -365,9 +366,59 @@ async def exercise_owned_cleanup(
         save(evidence / "owned-cleanup-observations.json", proof)
 
 
-async def exercise_baseline_launch(call, family, peer, workspace, program, evidence, adapter, environment, mode):
+def baseline_build_outputs(project_root):
+    return {name: (project_root / name).exists() for name in ("bin", "obj")}
+
+
+def require_unbuilt_baseline(outputs):
+    require(not any(outputs.values()), f"The fresh baseline project already has build output: {outputs}")
+
+
+def require_baseline_build_requests(frames, project, program):
+    requests = []
+    for frame in frames:
+        if frame["direction"] == "sent":
+            request = json.loads(frame["text"])
+            if request.get("method") == "tools/call":
+                requests.append(request["params"])
+    require([request["name"] for request in requests] == ["runtime_smoke_validate_plan", "run_runtime_smoke",
+                                                          "get_debug_state"],
+            "The declared build request was not the sole plan execution")
+    validation, execution, _ = requests
+    plan = execution["arguments"]["plan"]
+    step, = plan["baseline"]["steps"]
+    launch = step["launch"]
+    require(validation["arguments"]["plan"] == plan and step["kind"] == "isolated_profile.launch"
+            and launch.get("pre_build") is True and launch.get("build_project") == str(project)
+            and launch.get("program") == str(program), "The declared build request did not match validation or fixture")
+
+
+def require_baseline_build_output(probe, nonce):
+    require(probe.get("kind") == "output.field" and probe.get("status") == "PASS" and probe.get("value") == nonce,
+            "The ordinary MCP plan output did not contain the fresh application nonce")
+
+
+def prepare_baseline_build(program, workspace, evidence):
+    project = program.parents[3] / f"{FIXTURE}.csproj"
+    fresh = workspace / "build-project"
+    fresh.mkdir()
+    project_bytes = project.read_bytes()
+    source = project.with_name("Program.cs").read_text(encoding="utf-8")
+    marker = "source=oracle reason=ready marker={nonce:N}"
+    require(source.count(marker) == 1, "The pinned console source marker changed")
+    source_bytes = source.replace(marker, "source=smoke-build reason=fresh marker={nonce:N}").encode("utf-8")
+    (fresh / project.name).write_bytes(project_bytes)
+    (fresh / "Program.cs").write_bytes(source_bytes)
+    (evidence / project.name).write_bytes(project_bytes)
+    (evidence / "Program.cs").write_bytes(source_bytes)
+    return fresh / program.relative_to(project.parent)
+
+
+async def exercise_baseline_launch(call, family, peer, workspace, program, evidence, adapter, environment, mode,
+                                   *, neighbor_program=None):
     nonce = uuid4().hex
     project = program.parents[3]
+    build = neighbor_program is not None
     diagnostic = project / f"{nonce}.diagnostic.json"
     identity = workspace / f"{nonce}.identity"
     barriers = {stage: workspace / f"{nonce}.{stage}" for stage in
@@ -391,6 +442,13 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
         }]}],
         "cleanup": {"steps": [{"kind": "debug.stop"}, {"kind": "process.registry.assert_empty"}]},
     }
+    if build:
+        launch = plan["baseline"]["steps"][0]["launch"]
+        launch.update(pre_build=True, cwd=str(project), build_project=str(project / f"{FIXTURE}.csproj"))
+        launch["env"]["NCD042_SMOKE_ORACLE"] = "1"
+        plan["cases"][0]["transitions"][0]["probes"][1] = {
+            "kind": "output.field", "phase": "after", "source": "smoke-build", "reason": "fresh", "field": "marker",
+        }
     save(evidence / "baseline-plan.json", plan)
     proof = {"mode": mode, "nonce": nonce, "peerPid": peer.pid, "driverPid": family.owner}
     neighbor = execution = None
@@ -412,9 +470,15 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
         return peer_descendants(family, peer)
 
     try:
+        if build:
+            proof["beforeValidationBuildOutputs"] = baseline_build_outputs(project)
+            require_unbuilt_baseline(proof["beforeValidationBuildOutputs"])
         family.begin()
         async with family.monitor_shutdown():
             validation = data(await call("runtime_smoke_validate_plan", "baseline-validate", plan=plan))
+        if build:
+            proof["afterValidationBuildOutputs"] = baseline_build_outputs(project)
+            require_unbuilt_baseline(proof["afterValidationBuildOutputs"])
         complete = family.sample(program)
         proof["afterValidation"] = {"identityCreated": identity.exists(), "diagnosticCreated": diagnostic.exists(),
                                     "targets": family.current_targets(), "adapters": family.current_adapters(str(adapter))}
@@ -423,13 +487,18 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
 
         neighbor_nonce = uuid4().hex
         neighbor_paths = {stage: workspace / f"{neighbor_nonce}.{stage}" for stage in ("identity", "after", "exit")}
-        command = [environment["DOTNET_HOST_PATH"], str(program)]
+        neighbor_binary = neighbor_program or program
+        command = [environment["DOTNET_HOST_PATH"], str(neighbor_binary)]
         proof["neighbor"] = neighbor_proof
         neighbor_proof.update(nonce=neighbor_nonce, command=command, forced=False)
+        neighbor_env = {**environment, "NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": neighbor_nonce}
+        if build:
+            neighbor_env["NCD042_SMOKE_ORACLE"] = "1"
+            neighbor_proof["beforeSha256"] = sha256(neighbor_binary)
         with (evidence / "neighbor-stdout.log").open("xb") as stdout, (evidence / "neighbor-stderr.log").open("xb") as stderr:
             neighbor = await asyncio.create_subprocess_exec(
-                *command, cwd=program.parent, stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                env={**environment, "NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": neighbor_nonce},
+                *command, cwd=neighbor_binary.parent, stdin=asyncio.subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                env=neighbor_env,
             )
         async with asyncio.timeout(8):
             while (evidence / "neighbor-stdout.log").read_bytes().splitlines()[-1:] != [b"NCD042 before barrier"]:
@@ -467,6 +536,14 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
                             for name, (_, birth) in owned.items())
                     and not execution.done() and not any(path.exists() for path in barriers.values()),
                     "The held fixture and stock adapter are not the original live descendants of this plan")
+            if build:
+                sealed_dll = evidence / program.name
+                dll = program.read_bytes()
+                require(bool(dll), "The requested fresh fixture DLL is empty")
+                sealed_dll.write_bytes(dll)
+                digest = sha256(sealed_dll)
+                proof["builtDll"] = {"program": str(program), "sha256": digest, "size": len(dll)}
+                require(digest != neighbor_proof["beforeSha256"], "The built DLL is the prebuilt neighbor binary")
             barriers["after"].touch(exist_ok=False)
             barriers["diagnostic-ready"].touch(exist_ok=False)
             proof["probeReleasedAt"] = monotonic()
@@ -494,8 +571,11 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
                     and probe["value"]["wait_json"]["condition"] == {"jsonpath": CONDITION, "expected": True,
                                                                         "matched": True, "value": True},
                     "The following probe did not return the fixture's independently published nonce")
-            require(checkpoint["kind"] == "output.since" and checkpoint["status"] == "PASS",
-                    "The baseline did not anchor the implicit default output checkpoint")
+            if build:
+                require_baseline_build_output(checkpoint, nonce)
+            else:
+                require(checkpoint["kind"] == "output.since" and checkpoint["status"] == "PASS",
+                        "The baseline did not anchor the implicit default output checkpoint")
             require_graceful_cleanup(result)
             async with asyncio.timeout(5):
                 while True:
@@ -505,7 +585,8 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
                         break
                     await asyncio.sleep(.035)
             proof["goneBeforeEofAt"] = monotonic()
-            require(proof["goneBeforeEofAt"] - proof["launchRequestedAt"] < 35
+            live_start = proof["aliveObservedAt"] if build else proof["launchRequestedAt"]
+            require(proof["goneBeforeEofAt"] - live_start < 35
                     and not any(barriers[stage].exists() for stage in ("diagnostic-mismatch", "exit")),
                     "A target self-exit could have been mistaken for plan cleanup")
             proof["peerDescendantsAfterCleanup"] = peer_children()
@@ -521,6 +602,12 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
         neighbor_paths["exit"].touch(exist_ok=False)
         neighbor_proof["exit"] = await neighbor.wait()
         require(neighbor_proof["exit"] == 0, "The independent console did not exit naturally after its own release")
+        if build:
+            neighbor_proof["afterSha256"] = sha256(neighbor_binary)
+            require(neighbor_proof["beforeSha256"] == neighbor_proof["afterSha256"]
+                    and f"source=oracle reason=ready marker={neighbor_nonce}".encode()
+                    in (evidence / "neighbor-stdout.log").read_bytes().splitlines(),
+                    "The independent console did not preserve its binary and original nonce")
         return proof
     finally:
         if execution is not None:
@@ -1381,14 +1468,18 @@ async def exercise_v2_preflight(call, wire, family, workspace, program, evidence
 
 
 async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment,
-                   mode=None, diagnostic=False):
+                   mode=None, diagnostic=False, neighbor_program=None):
     ids = count(1)
 
     async def call(name, label=None, /, **args):
         return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
 
-    if journey == BASELINE_LAUNCH:
-        return await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence, adapter, environment, mode)
+    if journey in (BASELINE_LAUNCH, BASELINE_BUILD):
+        proof = await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence, adapter,
+                                               environment, mode, neighbor_program=neighbor_program)
+        if journey == BASELINE_BUILD:
+            require_baseline_build_requests(wire.frames, program.parents[3] / f"{FIXTURE}.csproj", program)
+        return proof
     if journey == V1_LAUNCH:
         return await exercise_v1_launch(call, family, wire.process, workspace, program, evidence, adapter, environment,
                                         mode, diagnostic=diagnostic)
@@ -1612,6 +1703,9 @@ async def stop_output_fixture(call, family, target, ticks, nonce):
 async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None, *, diagnostic=False):
     family = Family()
     out.mkdir()
+    neighbor_program = None
+    if journey == BASELINE_BUILD:
+        neighbor_program, program = program, prepare_baseline_build(program, cwd, out)
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
     command += ["--project", str(program.parents[3])]
     eof, forced, failure, fixture = False, False, None, None
@@ -1640,7 +1734,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             owned_cleanup = journey in PRE_EOF_JOURNEYS
             async with asyncio.timeout(60 if diagnostic else 35 if owned_cleanup else None):
                 fixture = await exercise(wire, family, cwd, program, side, out, journey,
-                                         adapter=adapter, environment=environment, mode=mode, diagnostic=diagnostic)
+                                         adapter=adapter, environment=environment, mode=mode, diagnostic=diagnostic,
+                                         neighbor_program=neighbor_program)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -1704,7 +1799,7 @@ def capture_cells(platform, journey, *, diagnostic):
         require(platform == "linux-x64" and journey == V1_LAUNCH,
                 "Diagnostic mode is only for the installed Linux durable v1 launch")
         return [("candidate", "durable")]
-    modes = ("direct", "durable") if journey in PAIRED_MODES else (None,)
+    modes = ("direct",) if journey == BASELINE_BUILD else ("direct", "durable") if journey in PAIRED_MODES else (None,)
     return [(side, mode) for side in ("candidate", "reference") for mode in modes]
 
 
@@ -1760,7 +1855,7 @@ async def capture(platform, journey="stock-output-boundary", *, diagnostic=False
     save(
         evidence / "summary.json",
         {"card": "NCD-042" if journey == "stock-output-boundary" else "NCD-044",
-         "diagnostic": journey, **({"cells": cells} if diagnostic else {}), "failures": failures},
+         "diagnostic": journey, **({"cells": cells} if diagnostic or journey == BASELINE_BUILD else {}), "failures": failures},
     )
     require(not failures, "; ".join(failures))
 

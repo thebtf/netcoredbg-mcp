@@ -1,10 +1,17 @@
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 
 from .native_output_parity import (
     BEFORE,
+    baseline_build_outputs,
     capture_cells,
+    prepare_baseline_build,
+    require_baseline_build_output,
+    require_baseline_build_requests,
+    require_unbuilt_baseline,
     read_v1_launch_result,
     read_v1_target_inputs,
     require_bound_status,
@@ -413,6 +420,73 @@ def test_v2_preflight_requires_new_output_past_the_cleared_line(defect):
     else:
         with pytest.raises(ValueError, match="v2 preflight"):
             require_v2_preflight_output(paused, continued, marker)
+
+
+@pytest.mark.parametrize("platform", ["windows-x64", "linux-x64"])
+def test_baseline_build_selects_only_one_direct_run_per_installed_peer(platform):
+    assert capture_cells(platform, "smoke-baseline-build", diagnostic=False) == [
+        ("candidate", "direct"), ("reference", "direct"),
+    ]
+
+
+def test_baseline_build_stages_console_source_without_the_prebuilt_binary(tmp_path):
+    fixture = Path(__file__).parent / "fixtures" / "NativeOutputApp"
+    project = tmp_path / "neighbor"
+    prebuilt = project / "bin/Debug/net8.0/NativeOutputApp.dll"
+    prebuilt.parent.mkdir(parents=True)
+    prebuilt.write_bytes(b"neighbor's prebuilt output")
+    for name in ("NativeOutputApp.csproj", "Program.cs"):
+        (project / name).write_bytes((fixture / name).read_bytes())
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    program = prepare_baseline_build(prebuilt, tmp_path, evidence)
+    assert program == tmp_path / "build-project/bin/Debug/net8.0/NativeOutputApp.dll"
+    assert not program.exists()
+    assert prebuilt.read_bytes() == b"neighbor's prebuilt output"
+    source = (program.parents[3] / "Program.cs").read_bytes()
+    assert source == (evidence / "Program.cs").read_bytes()
+    assert b"source=smoke-build reason=fresh marker={nonce:N}" in source
+    assert b"source=oracle reason=ready" not in source
+
+
+@pytest.mark.parametrize("relative", ["obj/project.assets.json", "bin/Debug/net8.0/NativeOutputApp.dll"])
+def test_baseline_build_refuses_stale_or_validation_created_output(tmp_path, relative):
+    require_unbuilt_baseline(baseline_build_outputs(tmp_path))
+    found = tmp_path / relative
+    found.parent.mkdir(parents=True)
+    found.write_bytes(b"artifact existed before execution")
+    with pytest.raises(ValueError, match="already has build output"):
+        require_unbuilt_baseline(baseline_build_outputs(tmp_path))
+
+
+@pytest.mark.parametrize("wrong_request", [False, True])
+def test_baseline_build_binds_the_actual_execution_request_to_validation(tmp_path, wrong_request):
+    project = tmp_path / "NativeOutputApp.csproj"
+    program = tmp_path / "bin/Debug/net8.0/NativeOutputApp.dll"
+    launch = {"pre_build": True, "build_project": str(project), "program": str(program)}
+    requests = []
+    for number, tool in enumerate(("runtime_smoke_validate_plan", "run_runtime_smoke"), 2):
+        plan = {"baseline": {"steps": [{"kind": "isolated_profile.launch", "launch": dict(launch)}]}}
+        if wrong_request and number == 3:
+            plan["baseline"]["steps"][0]["launch"]["pre_build"] = False
+        request = {"id": number, "method": "tools/call", "params": {"name": tool, "arguments": {"plan": plan}}}
+        requests.append({"direction": "sent", "text": json.dumps(request)})
+    requests.append({"direction": "sent", "text": json.dumps({
+        "id": 4, "method": "tools/call", "params": {"name": "get_debug_state", "arguments": {}},
+    })})
+    if wrong_request:
+        with pytest.raises(ValueError, match="declared build request"):
+            require_baseline_build_requests(requests, project, program)
+    else:
+        require_baseline_build_requests(requests, project, program)
+
+
+def test_baseline_build_needs_the_observed_application_nonce():
+    probe = {"kind": "output.field", "status": "PASS", "value": "fresh-fixture", "expected": "fresh-fixture"}
+    require_baseline_build_output(probe, "fresh-fixture")
+    probe["value"] = "prebuilt-fixture"
+    with pytest.raises(ValueError, match="application nonce"):
+        require_baseline_build_output(probe, "fresh-fixture")
 
 
 def test_v1_diagnostic_selects_only_native_linux_durable():
