@@ -1243,6 +1243,57 @@ public sealed class RegistryShutdownContractTests
         finally { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "guard-cleanup", owner); }
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_TracepointGuardRetainsUnacknowledgedArmOnStop()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", SetBreakpointsResponseMode: "hold-first-runtime"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-tracepoint-unacknowledged-owner";
+        var source = harness.ProgramPath;
+        var request = new JsonObject
+        {
+            ["probe"] = new JsonObject { ["kind"] = "debug.tracepoint", ["file"] = source, ["line"] = 8, ["expression"] = "6 * 7" },
+            ["tracepoint_guard"] = new JsonObject
+            {
+                ["cleanup"] = new JsonObject { ["operations"] = new JsonArray("debug.tracepoint.remove") },
+            },
+            ["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 30 },
+        };
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug",
+            new JsonObject { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true }, "trace-held-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"]);
+        try
+        {
+            var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            var admitted = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe", request, "trace-held-run", owner));
+            var runId = Assert.IsType<string>((string?)admitted["data"]?["run_id"]);
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await harness.Fixture.WaitForTranscriptKindAsync("runtime-breakpoints-response-gated", budget.Token);
+            var byId = new JsonObject { ["run_id"] = runId };
+            _ = await harness.CallLegacyWithMetaAsync("runtime_smoke_stop", byId, "trace-held-stop", owner, budget.Token);
+            _ = await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "trace-held-wait", owner, budget.Token);
+            var final = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result", byId, "trace-held-result", owner, budget.Token));
+            Assert.Equal("STOPPED", (string?)final["data"]?["lifecycle_status"]);
+            Assert.Equal("FAIL", (string?)final["data"]?["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)final["data"]?["cleanup"]?["tracepoints_removed"]);
+            Assert.Contains("outcome is unknown", (string?)final["data"]?["cleanup"]?["failures"]?[0]);
+
+            var refused = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe", request, "trace-held-retry", owner, budget.Token));
+            Assert.Equal("BLOCKED", (string?)refused["data"]?["status"]);
+            Assert.Null(refused["data"]?["run_id"]);
+            var traffic = (await harness.Fixture.ReadTranscriptAsync()).Skip(before).ToArray();
+            Assert.Single(traffic, entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+            Assert.DoesNotContain(traffic, entry => entry.Kind == "runtime-breakpoints-response-releasing");
+        }
+        finally
+        {
+            harness.Fixture.ReleaseNextResponse();
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "trace-held-debug-cleanup", owner);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
