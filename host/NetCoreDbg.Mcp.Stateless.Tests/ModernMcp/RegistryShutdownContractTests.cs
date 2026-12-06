@@ -1210,14 +1210,14 @@ public sealed class RegistryShutdownContractTests
         Assert.Collection(Assert.IsType<JsonArray>(result["completed_steps"]),
             step =>
             {
-                Assert.Equal("action", (string?)step?["phase"]);
+                Assert.Equal("step", (string?)step?["phase"]);
                 Assert.Equal("fixture.restore", (string?)step?["name"]);
                 Assert.Equal("PASS", (string?)step?["status"]);
                 Assert.Equal(marker, (string?)step?["result"]?["path"]);
             },
             step =>
             {
-                Assert.Equal("action", (string?)step?["phase"]);
+                Assert.Equal("step", (string?)step?["phase"]);
                 Assert.Equal("fixture.restore", (string?)step?["name"]);
                 Assert.Equal("BLOCKED", (string?)step?["status"]);
                 Assert.Equal("BLOCKED", (string?)step?["result"]?["status"]);
