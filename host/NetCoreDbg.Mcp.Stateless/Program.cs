@@ -2789,7 +2789,7 @@ internal static partial class Program
                     {
                         _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(context.JsonRpcRequest.Id, quickCancellation));
                         quickLease.Dispose();
-                        if (close) { try { await quickSlot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                        if (close) await DrainAfterUncertainOperationAsync(quickSlot).ConfigureAwait(false);
                     }
                     await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                     gateHeld = true;
@@ -3709,7 +3709,7 @@ internal static partial class Program
                     finally { _legacyGate.Release(); }
                 }
                 lease?.Dispose();
-                if (!callerClassifies && close && slot is not null) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (!callerClassifies && close && slot is not null) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -4969,7 +4969,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -5203,7 +5203,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (close) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -6377,15 +6377,7 @@ internal static partial class Program
             if (!isUsable)
             {
                 if (_slots.TryGetValue(sessionId!, out var slot))
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                    await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
                 else if (TryRemoveUnownedSession(sessionId!, session))
                 {
                     await RemoveNativeSceneBindingAsync(sessionId!).ConfigureAwait(false);
@@ -6534,16 +6526,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -6599,11 +6582,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try { await slot.CloseAndDrainAsync().ConfigureAwait(false); }
-                    catch (Exception) { }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -6666,16 +6645,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
         private async ValueTask<CallToolResult> GetCallStackAsync(
@@ -6756,16 +6726,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -6974,7 +6935,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7197,16 +7158,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7238,7 +7190,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (close) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7327,16 +7279,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7411,16 +7354,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7479,11 +7413,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try { await slot.CloseAndDrainAsync().ConfigureAwait(false); }
-                    catch (Exception) { }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7628,16 +7558,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7895,16 +7816,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7966,16 +7878,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -8006,11 +7909,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, caller));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try { await slot.CloseAndDrainAsync().ConfigureAwait(false); }
-                    catch (Exception) { }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -8105,16 +8004,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 

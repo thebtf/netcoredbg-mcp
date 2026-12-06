@@ -43,6 +43,40 @@ public sealed class LinuxClrAttachPipeLeaseTests
     }
 
     [Fact]
+    public void ReleaseExitedAttachResources_StageRemovalFails_OriginalPipePairCanBeLeasedAgain()
+    {
+        if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;
+        using var fixture = new TempFixture();
+        fixture.CreatePair();
+        using var package = new ModernMcp.PassiveStockAdapterStageTests.Package();
+        using var stage = Assert.IsAssignableFrom<IDisposable>(package.TryCreate());
+        var executable = Assert.IsType<string>(stage.GetType().GetProperty("ExecutablePath", NonPublicInstance)!.GetValue(stage));
+        var stageDirectory = Path.GetDirectoryName(executable)!;
+        var marker = Path.Combine(stageDirectory, "test-unowned.txt");
+        using var lease = Open(fixture.Source);
+        var destination = Destination(lease);
+        File.WriteAllText(marker, "keep");
+        var cleanup = LeaseType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession", true)!
+            .GetMethod("ReleaseExitedAttachResources", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object?[] retained = [stage, lease];
+        try
+        {
+            Assert.IsAssignableFrom<IOException>(cleanup.Invoke(null, retained));
+            Assert.Same(stage, retained[0]);
+            Assert.Null(retained[1]);
+            Assert.Equal("keep", File.ReadAllText(marker));
+            Assert.False(Directory.Exists(destination));
+            using var freshLease = Open(fixture.Source);
+            Assert.True(Matches(freshLease));
+        }
+        finally { File.Delete(marker); }
+
+        Assert.Null(cleanup.Invoke(null, retained));
+        Assert.All(retained, item => Assert.Null(item));
+        Assert.False(Directory.Exists(stageDirectory));
+    }
+
+    [Fact]
     public void Recheck_LinkModeChanged_ObservesSameInodeAndDisqualifiesTheLease()
     {
         if (!OperatingSystem.IsLinux() || !SupportedArchitecture) return;

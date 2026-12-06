@@ -115,7 +115,7 @@ public sealed class PassiveStockAdapterStageTests
         Assert.False(Directory.Exists(root));
     }
 
-    private sealed class Package : IDisposable
+    internal sealed class Package : IDisposable
     {
         internal readonly (string Name, byte[] Bytes)[] Components =
         [

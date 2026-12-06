@@ -161,6 +161,48 @@ public sealed class ModernProtocolContractTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task LegacyCompat_Attach_ThreadsEofReturnsBeforeTargetExits(bool resource)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(SuppressLifecycleEvents: true, ThreadsResponseMode: "eof")));
+        using var target = driver.StartOwnedTarget();
+        var owner = new JsonObject { ["muxSessionId"] = "attached-threads-owner" };
+        var other = new JsonObject { ["muxSessionId"] = "attached-threads-other" };
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            var attached = await LegacyConsoleCallAsync(driver, "attach_debug", new JsonObject { ["process_id"] = target.Id }, owner);
+            Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            if (resource)
+            {
+                var failure = await Assert.ThrowsAsync<McpProtocolException>(async () =>
+                    ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/read",
+                        new JsonObject { ["uri"] = "debug://threads" }, new RequestId("attached-thread-reader"))
+                        .WaitAsync(timeout)));
+                Assert.Equal(McpErrorCode.InvalidRequest, failure.ErrorCode);
+            }
+            else
+            {
+                var threads = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner, timeout);
+                Assert.Equal("DAP_THREADS_PROTOCOL_ERROR", threads["error"]?.GetValue<string>());
+            }
+            Assert.False(target.HasExited);
+            var denied = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), other, timeout);
+            Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            Assert.False(target.HasExited);
+        }
+        finally
+        {
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task LegacyCompat_Attach_WithoutConfigurationDoneCapabilitySkipsRequest(bool omitInitializeBody)
     {
         if (!OperatingSystem.IsWindows()) return;

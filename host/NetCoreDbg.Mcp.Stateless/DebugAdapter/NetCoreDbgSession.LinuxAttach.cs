@@ -137,18 +137,23 @@ internal sealed partial class NetCoreDbgSession
                 adapter.Dispose();
                 adapter = null;
             }
-            Exception? pipeFailure = null;
-            try { pipes?.Dispose(); pipes = null; }
-            catch (Exception error) { pipeFailure = error; }
-            try { stage?.Dispose(); stage = null; }
-            catch (Exception stageFailure) when (pipeFailure is not null)
-            { throw new AggregateException(pipeFailure, stageFailure); }
-            if (pipeFailure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pipeFailure).Throw();
+            if (ReleaseExitedAttachResources(ref stage, ref pipes) is { } failure)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
         }
     }
 
+    private static Exception? ReleaseExitedAttachResources(ref PassiveStockAdapterStage? stage, ref LinuxClrAttachPipeLease? pipes)
+    {
+        Exception? stageError = null;
+        try { stage?.Dispose(); stage = null; }
+        catch (Exception failure) { stageError = failure; }
+        try { pipes?.Dispose(); pipes = null; }
+        catch (Exception failure) { return stageError is null ? failure : new AggregateException(stageError, failure); }
+        return stageError;
+    }
+
     private bool LivePassiveTargetRemainsUnowned() => _linuxAttachTarget is { } linux
-        ? linux.IsCurrent()
+        ? !linux.IsExited
         : _attachTarget is { } windows && WindowsNativeSceneProcess.IsAlive(windows) &&
             _processTreeOwnership is WindowsProcessTreeOwnership job && job.ConfirmsOutside(windows);
 

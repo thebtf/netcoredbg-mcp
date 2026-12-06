@@ -5211,32 +5211,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     _processTreeOwnership?.Terminate();
                 }
             }
-            if (_passiveAdapterStage is { } passiveStage)
+            if (_passiveAdapterStage is not null || _linuxAttachPipes is not null)
             {
-                try
-                {
-                    if (!HasExited()) throw new InvalidOperationException("The passive adapter exit is unconfirmed.");
-                    passiveStage.Dispose();
-                    _passiveAdapterStage = null;
-                }
-                catch (Exception exception)
+                var failure = HasExited()
+                    ? ReleaseExitedAttachResources(ref _passiveAdapterStage, ref _linuxAttachPipes)
+                    : new InvalidOperationException("The passive adapter exit is unconfirmed.");
+                if (failure is not null)
                 {
                     retainOwnership = true;
-                    throw new AttachResourceCleanupUnconfirmedException(exception);
-                }
-            }
-            if (_linuxAttachPipes is { } pipes)
-            {
-                try
-                {
-                    if (!HasExited()) throw new InvalidOperationException("The Linux adapter exit is unconfirmed.");
-                    pipes.Dispose();
-                    _linuxAttachPipes = null;
-                }
-                catch (Exception exception)
-                {
-                    retainOwnership = true;
-                    throw new AttachResourceCleanupUnconfirmedException(exception);
+                    throw new AttachResourceCleanupUnconfirmedException(failure);
                 }
             }
             if (_shimStage is { } stage)
