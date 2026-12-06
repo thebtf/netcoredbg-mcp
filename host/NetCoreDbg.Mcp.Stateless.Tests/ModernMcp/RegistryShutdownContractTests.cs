@@ -2628,6 +2628,7 @@ public sealed class RegistryShutdownContractTests
     [InlineData("stop")]
     [InlineData("budget")]
     [InlineData("registry")]
+    [InlineData("registry-direct")]
     [InlineData("public-stop")]
     [InlineData("restart")]
     public async Task LegacyRuntimeSmoke_RootCleanupStopsOwnerBeforeAssertingEmptyRegistry(string mode)
@@ -2655,8 +2656,9 @@ public sealed class RegistryShutdownContractTests
             later["id"] = "later";
             plan["cases"]![0]!["transitions"]!.AsArray().Add(later);
         }
+        bool assertionOnly = mode is "registry" or "registry-direct";
         var steps = new JsonArray(new JsonObject { ["kind"] = "process.registry.assert_empty" });
-        if (mode != "registry") steps.Add(new JsonObject { ["kind"] = "debug.stop" });
+        if (!assertionOnly) steps.Add(new JsonObject { ["kind"] = "debug.stop" });
         plan["cleanup"] = new JsonObject { ["steps"] = steps };
         JsonObject PlanArguments() => new() { ["plan"] = plan.DeepClone() };
 
@@ -2673,14 +2675,21 @@ public sealed class RegistryShutdownContractTests
         Assert.True((int?)inventory["data"]?["alive"] > 0, inventory.ToJsonString());
 
         var originalSession = harness.LegacySessionId;
-        var tool = mode == "direct" ? "run_runtime_smoke" : "runtime_smoke_run_plan";
+        const string checkpointName = "pre-recovery";
+        if (assertionOnly)
+        {
+            var checkpoint = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "checkpoint");
+            Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+        }
+        bool direct = mode is "direct" or "registry-direct";
+        var tool = direct ? "run_runtime_smoke" : "runtime_smoke_run_plan";
         var denied = await Call(tool, PlanArguments(), "foreign", "root-cleanup-other");
         Assert.True(denied["error"] is not null || (string?)denied["data"]?["status"] == "BLOCKED", denied.ToJsonString());
         Assert.Null(denied["data"]?["run_id"]);
         Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
 
         var result = await Call(tool, PlanArguments(), "start");
-        if (mode != "direct")
+        if (!direct)
         {
             Assert.True((string?)result["data"]?["status"] == "RUNNING", result.ToJsonString());
             var runId = Assert.IsType<string>((string?)result["data"]?["run_id"]);
@@ -2723,13 +2732,38 @@ public sealed class RegistryShutdownContractTests
         Assert.Null(result["error"]);
         var data = Assert.IsType<JsonObject>(result["data"]);
         var cleanup = Assert.IsType<JsonObject>(data["cleanup"]);
-        if (mode == "registry")
+        if (assertionOnly)
         {
             Assert.Equal("FAIL", (string?)data["status"]);
             Assert.Equal("teardown failed", (string?)data["reason"]);
             Assert.Equal("FAIL", (string?)cleanup["status"]);
             Assert.Equal("process registry not empty", (string?)cleanup["failures"]?[0]?["reason"]);
             Assert.True((int?)cleanup["process_registry_after"] > 0, cleanup.ToJsonString());
+            JsonObject NextPlan() => new() { ["plan"] = FileJsonSmokePlan(path, "ready") };
+            if (!direct)
+            {
+                var blocked = await Call("runtime_smoke_run_plan", NextPlan(), "before-reset");
+                Assert.Equal("BLOCKED", (string?)blocked["data"]?["status"]);
+                var foreign = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "foreign-reset", "root-cleanup-other");
+                Assert.NotNull(foreign["error"]);
+                var reset = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "reset");
+                Assert.Equal("PASS", (string?)reset["data"]?["status"]);
+                Assert.True((bool?)reset["data"]?["cleanup_contract"]?["required_before"]);
+                Assert.Equal("runtime_smoke_reset", (string?)reset["data"]?["cleanup_contract"]?["attempted"]?[0]);
+                var again = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "reset-again");
+                Assert.Equal("PASS", (string?)again["data"]?["status"]);
+                Assert.False((bool?)again["data"]?["cleanup_contract"]?["required_before"]);
+                var renewed = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "checkpoint-after-reset");
+                Assert.Equal("PASS", (string?)renewed["data"]?["status"]);
+            }
+            else
+            {
+                var retained = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "checkpoint-retained");
+                Assert.Equal("output checkpoint already exists", (string?)retained["data"]?["reason"]);
+            }
+            var resumed = await Call("run_runtime_smoke", NextPlan(), "after-reset");
+            Assert.Equal("PASS", (string?)resumed["data"]?["status"]);
+            Assert.Equal(originalSession, harness.LegacySessionId);
             Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
             return;
         }
