@@ -2328,18 +2328,10 @@ internal static partial class Program
                     if (quickLease is null) return LegacyError("No active debug session.");
                     using var quickCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     _stepOverRequests.TryAdd(context.JsonRpcRequest.Id, quickCancellation);
-                    _legacyInspectionSessionId = null;
-                    _legacyInspectionContextId = null;
-                    _legacyInspectionMuxId = null;
-                    _legacyCurrentFrameId = null;
-                    _legacyInspectionRevision++;
-                    _legacyTracePauseVeto = true;
-                    _legacyTraceRevision++;
-                    var quickPauseRevision = ++_legacyTracePauseRevision;
-                    _legacyCompositeEvaluations++;
+                    var quickPauseRevision = BeginLegacyQuickEvaluation();
                     compositeEvaluationHeld = true;
                     var close = false;
-                    (DapEvaluateResult? Value, string? Error, bool Drain) evaluated;
+                    (DapEvaluateResult? Value, string? Error, bool Drain, bool Uncertain) evaluated;
                     try
                     {
                         using var operation = CancellationTokenSource.CreateLinkedTokenSource(quickCancellation.Token, quickLease.AbortToken);
@@ -2354,7 +2346,7 @@ internal static partial class Program
                         close = quickSession.RequiresInspectionDrain() || exception is DapPauseCanceledException { RequiresDrain: true }
                             or DapContinueCanceledException { RequiresDrain: true } || exception is not OperationCanceledException;
                         if (exception is OperationCanceledException && quickCancellation.IsCancellationRequested) throw;
-                        evaluated = (null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close);
+                        evaluated = (null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close, true);
                     }
                     finally
                     {
@@ -4957,6 +4949,64 @@ internal static partial class Program
                     observed["reason"] = "No current owned debug session.";
                     return observed;
                 }
+                if (LegacySnapshot(sessionId).State == "running")
+                {
+                    if (_legacyTracePauseVeto || !_sessions.TryGetValue(sessionId, out var runningSession) ||
+                        !_slots.TryGetValue(sessionId, out var slot) || slot.TryAcquire() is not { } lease)
+                    {
+                        observed["reason"] = "No running debug session is available for evaluation.";
+                        return observed;
+                    }
+
+                    var pauseRevision = BeginLegacyQuickEvaluation();
+                    compositeHeld = true;
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    var close = false;
+                    (DapEvaluateResult? Value, string? Error, bool Drain, bool Uncertain) evaluated;
+                    try
+                    {
+                        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
+                        evaluated = await runningSession.QuickEvaluateAsync(expression, null, operation.Token,
+                            effect.MarkEvaluationDispatched).ConfigureAwait(false);
+                        close = evaluated.Drain;
+                    }
+                    catch (Exception exception)
+                    {
+                        close = runningSession.RequiresInspectionDrain() || exception is DapPauseCanceledException { RequiresDrain: true }
+                            or DapContinueCanceledException { RequiresDrain: true } || exception is not OperationCanceledException;
+                        if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested) throw;
+                        evaluated = (null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close, true);
+                    }
+                    finally
+                    {
+                        lease.Dispose();
+                        if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+                    }
+
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    gateHeld = true;
+                    if (evaluated.Uncertain || _legacySessionGeneration != generation || _legacySessionId != sessionId ||
+                        _legacyStarting || _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != owner) ||
+                        !_sessions.TryGetValue(sessionId, out var currentRunning) || !ReferenceEquals(currentRunning, runningSession))
+                    {
+                        observed["status"] = "IMPASSE";
+                        observed["reason"] = "Evaluation outcome is unknown; it may have executed. Do not retry automatically.";
+                        observed["outcome_unknown"] = true;
+                        return observed;
+                    }
+                    if (pauseRevision == _legacyTracePauseRevision &&
+                        (evaluated.Error is null || evaluated.Error == NetCoreDbgSession.QuickEvaluationFailedAfterResume))
+                        _legacyTracePauseVeto = false;
+                    if (evaluated.Error is { } error)
+                    {
+                        observed["reason"] = error;
+                        return observed;
+                    }
+                    observed["status"] = "PASS";
+                    observed["value"] = evaluated.Value!.Result;
+                    return observed;
+                }
                 if (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId is null || _legacyCurrentFrameId is null ||
                     !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner) || !_sessions.TryGetValue(sessionId, out var session))
                 {
@@ -5043,6 +5093,19 @@ internal static partial class Program
                 }
                 _legacyGate.Release();
             }
+        }
+
+        private long BeginLegacyQuickEvaluation()
+        {
+            _legacyInspectionSessionId = null;
+            _legacyInspectionContextId = null;
+            _legacyInspectionMuxId = null;
+            _legacyCurrentFrameId = null;
+            _legacyInspectionRevision++;
+            _legacyTracePauseVeto = true;
+            _legacyTraceRevision++;
+            _legacyCompositeEvaluations++;
+            return ++_legacyTracePauseRevision;
         }
 
         private static bool TryReadLegacyEncArguments(Dictionary<string, JsonElement> arguments,

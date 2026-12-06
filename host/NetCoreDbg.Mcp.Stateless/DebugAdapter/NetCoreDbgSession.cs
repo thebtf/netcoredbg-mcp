@@ -1665,45 +1665,47 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal const string QuickEvaluationFailedAfterResume = "Evaluation failed; the pause was resumed.";
 
-    internal async Task<(DapEvaluateResult? Value, string? Error, bool Drain)> QuickEvaluateAsync(
-        string expression, int? frameId, CancellationToken cancellationToken)
+    internal async Task<(DapEvaluateResult? Value, string? Error, bool Drain, bool Uncertain)> QuickEvaluateAsync(
+        string expression, int? frameId, CancellationToken cancellationToken, Action? onEvaluationWriteStarted = null)
     {
         var observed = new TaskCompletionSource<(int ThreadId, string Context)?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_stateGate)
         {
             if (_quickPauseStop is not null || _inspectionClosed || IsRetirementRequested || LegacyStateUnderLock().Event != "continued")
-                return (null, "Program is not running or another quick evaluation is active.", false);
+                return (null, "Program is not running or another quick evaluation is active.", false, false);
             _quickPauseStop = observed;
         }
         try
         {
             var pause = await PauseCoreAsync(null, cancellationToken, requireRunning: true).ConfigureAwait(false);
             if (pause.Outcome != DapPauseOutcome.Acknowledged)
-                return (null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain);
+                return (null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain,
+                    pause.Outcome is DapPauseOutcome.TimedOut or DapPauseOutcome.ProtocolError);
             (int ThreadId, string Context)? stopped;
             try { stopped = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false); }
-            catch (TimeoutException) { return (null, "No pause stop was observed; do not retry automatically.", false); }
+            catch (TimeoutException) { return (null, "No pause stop was observed; do not retry automatically.", false, true); }
             if (stopped is not { } target || target.ThreadId != pause.ThreadId || !IsStoppedContextCurrent(target.ThreadId, target.Context))
-                return (null, "The stop was not owned by this pause or has changed.", false);
+                return (null, "The stop was not owned by this pause or has changed.", false, false);
             var selectedFrame = frameId;
             if (selectedFrame is null)
             {
                 var stack = await GetCallStackAsync(target.ThreadId, 0, 1, true, cancellationToken).ConfigureAwait(false);
                 if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != target.Context)
-                    return (null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
+                    return (null, "Stopped context changed or no frame is available.", RequiresInspectionDrain(), false);
                 selectedFrame = stack.Frames[0].Id;
             }
-            var value = await EvaluateExpressionAsync(target.Context, selectedFrame.Value, expression, cancellationToken).ConfigureAwait(false);
+            var value = await EvaluateExpressionCoreAsync(target.Context, selectedFrame.Value, expression, null, null,
+                cancellationToken, onEvaluationWriteStarted).ConfigureAwait(false);
             if (value.Outcome is not (DapEvaluateOutcome.Success or DapEvaluateOutcome.Failed)
                 || !IsStoppedContextCurrent(target.ThreadId, target.Context))
-                return (null, "Evaluation outcome is unknown; do not retry automatically.", RequiresInspectionDrain());
+                return (null, "Evaluation outcome is unknown; do not retry automatically.", RequiresInspectionDrain(), true);
             cancellationToken.ThrowIfCancellationRequested();
             var continued = await ContinueCoreAsync(target.ThreadId, cancellationToken, target.Context, null, null, acknowledgementOnly: true).ConfigureAwait(false);
             if (!continued.Acknowledged || continued.Outcome != DapContinueOutcome.TimedOut)
-                return (null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain);
+                return (null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain, true);
             return value.Outcome == DapEvaluateOutcome.Failed
-                ? (null, QuickEvaluationFailedAfterResume, continued.RequiresDrain)
-                : (value, null, continued.RequiresDrain);
+                ? (null, QuickEvaluationFailedAfterResume, continued.RequiresDrain, false)
+                : (value, null, continued.RequiresDrain, false);
         }
         finally
         {
