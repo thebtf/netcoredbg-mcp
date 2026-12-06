@@ -550,6 +550,9 @@ internal sealed class NativeShimStage
         catch { directory.Dispose(); throw; }
     }
 
+    internal static void VerifyDiagnosticDirectoryIdentity(SafeFileHandle original, SafeFileHandle current) =>
+        RequireSameHandle(original, current, directory: true);
+
     internal static IEnumerable<string> EnumerateScopedDiagnosticNames(SafeFileHandle directory)
     {
         const int restart = 15, next = 14, headerSize = 68;
@@ -591,10 +594,16 @@ internal sealed class NativeShimStage
         SafeFileHandle handle;
         try { handle = OpenRelativeName(directory, name, 0x00100000 | 0x80, 1 | 2 | 4, 1, directory: false, exactName: true); }
         catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 }) { return null; }
-        if (GetFileTypeWindows(handle) == 1 && GetFileInformationByHandle(handle, out var info) &&
-            (info.Attributes & (0x10 | 0x40 | 0x400)) == 0 && info.NumberOfLinks == 1) return handle;
-        handle.Dispose();
-        return null;
+        try
+        {
+            if (GetFileTypeWindows(handle) != 1) { handle.Dispose(); return null; }
+            if (!GetFileInformationByHandle(handle, out var info))
+                throw new IOException("Could not inspect the diagnostic candidate.", new Win32Exception(Marshal.GetLastPInvokeError()));
+            if ((info.Attributes & (0x10 | 0x40 | 0x400)) == 0 && info.NumberOfLinks == 1) return handle;
+            handle.Dispose();
+            return null;
+        }
+        catch { handle.Dispose(); throw; }
     }
 
     internal static FileStream OpenScopedDiagnosticFile(SafeFileHandle directory, string name, SafeFileHandle original)

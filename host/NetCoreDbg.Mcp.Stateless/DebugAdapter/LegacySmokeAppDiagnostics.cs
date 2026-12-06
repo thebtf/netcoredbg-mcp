@@ -170,7 +170,7 @@ internal static class LegacySmokeAppDiagnostics
         try { path = Path.GetFullPath(raw); }
         catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException)
         { evidence["reason"] = "diagnostic JSON path is invalid"; return (null, evidence); }
-        using var root = project is null ? null : PinnedFrameSourceRoot.TryOpen(project, listDiagnostics: poll);
+        using var root = project is null ? null : PinnedFrameSourceRoot.TryOpen(project);
         if (root is null)
         {
             evidence["reason"] = "diagnostic JSON path is invalid";
@@ -189,10 +189,10 @@ internal static class LegacySmokeAppDiagnostics
                     : ((FileStream File, string Path, decimal Modified)?)null;
                 using var file = poll ? selected?.File : root.OpenFile(path, MaximumBytes);
                 if (file is null) throw new FileNotFoundException(missing);
-                string matched = selected?.Path ?? path;
+                string matchedPath = selected?.Path ?? path;
                 decimal modified = selected?.Modified ?? PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle);
-                evidence["matched_path"] = matched;
-                evidence["cursor"] = new JsonObject { ["name"] = Path.GetFileName(matched), ["mtime_ns"] = modified };
+                evidence["matched_path"] = matchedPath;
+                evidence["cursor"] = new JsonObject { ["name"] = Path.GetFileName(matchedPath), ["mtime_ns"] = modified };
                 long length = file.Length;
                 if (length > MaximumBytes) throw new IOException("Diagnostic JSON exceeds the read limit.");
                 var content = new byte[(int)length];
@@ -243,6 +243,7 @@ internal static class LegacySmokeAppDiagnostics
                     {
                         evidence["observed"] = true;
                         evidence.Remove("reason");
+                        evidence.Remove("error");
                         return (payload, evidence);
                     }
                     evidence["reason"] = "diagnostic JSON condition not satisfied";
@@ -261,6 +262,7 @@ internal static class LegacySmokeAppDiagnostics
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or System.Text.DecoderFallbackException)
             {
                 evidence["reason"] = "diagnostic JSON is not readable";
+                if (poll) evidence["error"] = exception.Message;
             }
             int remaining = (int)Math.Max(0, timeout - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             if (remaining == 0) return (null, evidence);

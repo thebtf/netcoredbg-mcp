@@ -10,7 +10,7 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
 {
     private const int MaximumSourceBytes = 1024 * 1024;
 
-    internal static PinnedFrameSourceRoot? TryOpen(string path, bool listDiagnostics = false)
+    internal static PinnedFrameSourceRoot? TryOpen(string path)
     {
         try
         {
@@ -20,7 +20,7 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             if (volume.Length == full.Length || !OrdinaryComponents(full.AsSpan(volume.Length))) return null;
             var prefix = full + Path.DirectorySeparatorChar;
             if (OperatingSystem.IsWindows())
-                return new PinnedFrameSourceRoot(prefix, NativeShimStage.OpenScopedSourceDirectory(full, listDiagnostics));
+                return new PinnedFrameSourceRoot(prefix, NativeShimStage.OpenScopedSourceDirectory(full));
             if (LinuxRegularJsonFile.Supported)
                 return new PinnedFrameSourceRoot(prefix, LinuxRegularJsonFile.OpenScopedDirectory(full));
             // Old Darwin kernels may ignore unrecognized open flags. Do not use a weaker fall-through.
@@ -71,15 +71,27 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             string? explicitName = null;
             string parent = full;
             var rootPath = prefix[..^1];
-            if (full != rootPath)
+            string? relativeParent = null;
+            if (OperatingSystem.IsWindows() && string.Equals(full, rootPath, StringComparison.OrdinalIgnoreCase))
             {
-                try { folder = OpenDirectory(RelativeWorkspacePath(full)); }
+                folder = NativeShimStage.OpenScopedSourceDirectory(full, list: true);
+                NativeShimStage.VerifyDiagnosticDirectoryIdentity(directory, folder);
+            }
+            else if (full != rootPath)
+            {
+                try
+                {
+                    relativeParent = RelativeWorkspacePath(full);
+                    folder = OpenDirectory(relativeParent);
+                }
                 catch (Exception error) when (error is DirectoryNotFoundException ||
                     error is IOException { InnerException: Win32Exception { NativeErrorCode: 267 } })
                 {
                     parent = Path.GetDirectoryName(full)!;
                     explicitName = Path.GetFileName(full);
-                    if (parent != rootPath) folder = OpenDirectory(RelativeWorkspacePath(parent));
+                    string relative = RelativeWorkspacePath(full);
+                    int lastSeparator = relative.Length - explicitName.Length - 1;
+                    relativeParent = lastSeparator < 0 ? null : relative[..lastSeparator];
                 }
             }
             var parentHandle = folder ?? directory;
@@ -91,8 +103,9 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             {
                 token.ThrowIfCancellationRequested();
                 if (!OrdinaryComponents(name) || (explicitName is null && !matches(name))) continue;
-                var candidate = OperatingSystem.IsWindows() ? NativeShimStage.PinScopedDiagnosticFile(parentHandle, name)
-                    : LinuxRegularJsonFile.PinScopedDiagnosticFile(parentHandle, name);
+                string entry = relativeParent is null ? name : Path.Combine(relativeParent, name);
+                var candidate = OperatingSystem.IsWindows() ? NativeShimStage.PinScopedDiagnosticFile(directory, entry)
+                    : LinuxRegularJsonFile.PinScopedDiagnosticFile(directory, entry);
                 if (candidate is null) continue;
                 try
                 {
@@ -108,8 +121,15 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             }
             if (winner is null || best is not { } selected) return null;
             token.ThrowIfCancellationRequested();
-            var file = OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedDiagnosticFile(parentHandle, selected.Name, winner)
-                : LinuxRegularJsonFile.OpenPinnedDiagnosticFile(winner, selected.Name, maximumBytes);
+            string selectedEntry = relativeParent is null ? selected.Name : Path.Combine(relativeParent, selected.Name);
+            if (folder is not null && relativeParent is not null)
+            {
+                using var current = OpenDirectory(relativeParent);
+                if (OperatingSystem.IsWindows()) NativeShimStage.VerifyDiagnosticDirectoryIdentity(folder, current);
+                else LinuxRegularJsonFile.VerifyDiagnosticDirectoryIdentity(folder, current);
+            }
+            var file = OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedDiagnosticFile(directory, selectedEntry, winner)
+                : LinuxRegularJsonFile.OpenPinnedDiagnosticFile(winner, selectedEntry, maximumBytes);
             try
             {
                 if (DiagnosticWriteNanoseconds(file.SafeFileHandle) != selected.Modified)

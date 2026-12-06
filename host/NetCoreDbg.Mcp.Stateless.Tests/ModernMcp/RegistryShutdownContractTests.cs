@@ -3292,6 +3292,16 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(path, (string?)pollResult?["value"]?["poll"]?["matched_path"]);
         Assert.Equal(marker, (string?)pollResult?["value"]?["observations"]?[0]?["value"]?["marker"]);
 
+        if (OperatingSystem.IsWindows())
+        {
+            string alias = Path.Combine(scratch, "DIAGNOSTIC-PROJECT");
+            probe["poll"] = new JsonObject { ["path"] = alias, ["pattern"] = "app-diagnostic.json" };
+            var aliasPoll = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-poll-root-alias"));
+            var aliasResult = aliasPoll["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal("PASS", (string?)aliasResult?["status"]);
+            Assert.Equal(marker, (string?)aliasResult?["value"]?["observations"]?[0]?["value"]?["marker"]);
+        }
+
         probe.AsObject().Remove("poll");
         probe["wait_json"] = original;
         probe["wait_json"]!["path"] = path;

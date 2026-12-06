@@ -66,6 +66,15 @@ internal static class LinuxRegularJsonFile
     internal static SafeFileHandle OpenScopedDiagnosticDirectory(SafeFileHandle root, string relative) =>
         OpenDestinationDescriptor(root, relative, PathOnly | DirectoryFlag);
 
+    internal static void VerifyDiagnosticDirectoryIdentity(SafeFileHandle original, SafeFileHandle current)
+    {
+        const int emptyPath = 0x1000;
+        if (Stat(original, "", emptyPath, StatInode, out var first) != 0 ||
+            Stat(current, "", emptyPath, StatInode, out var second) != 0 || (first.Mask & second.Mask & StatInode) == 0 ||
+            first.Inode != second.Inode || first.Device != second.Device)
+            throw new IOException("The admitted diagnostic directory is no longer at the requested project path.");
+    }
+
     internal static IEnumerable<string> EnumerateScopedDiagnosticNames(SafeFileHandle directory) =>
         Directory.EnumerateFileSystemEntries(DescriptorName(directory)).Select(static path => Path.GetFileName(path));
 
