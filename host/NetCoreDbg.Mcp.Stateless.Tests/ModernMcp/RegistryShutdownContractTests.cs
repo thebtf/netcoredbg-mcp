@@ -2229,6 +2229,111 @@ public sealed class RegistryShutdownContractTests
         finally { Environment.SetEnvironmentVariable(traceSourceVariable, previousSource); }
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_TracepointGuardReportsBothCleanupAttemptsForAbsoluteSource()
+    {
+        const string owner = "absolute-tracepoint-guard-owner";
+        const string traceSourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
+        const string remove = "debug.tracepoint.remove";
+        const string clear = "debug.trace_log.clear";
+        const int originalLine = 2;
+        const int probeLine = 8;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop",
+            StopReason: "breakpoint", StackTraceResponseMode: "legacy-breakpoint-frame", NextResponseMode: "continue-ack-only"));
+        harness.EnableLegacyCompat();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var source = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "GuardProbe.cs");
+        await File.WriteAllLinesAsync(source, Enumerable.Repeat("// Controlled DAP source", probeLine), deadline.Token);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller, deadline.Token));
+        async Task<JsonArray> ReadLog(string id) =>
+            Assert.IsType<JsonArray>((await Call("get_trace_log", new JsonObject(), id))["data"]?["entries"]);
+        JsonObject Trace(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        var probe = Trace(probeLine);
+        probe["kind"] = "debug.tracepoint";
+        probe["expected_hit_count"] = 0;
+        var input = new JsonObject
+        {
+            ["probe"] = probe,
+            ["tracepoint_guard"] = new JsonObject
+            {
+                ["cleanup"] = new JsonObject { ["operations"] = new JsonArray(remove, clear) },
+            },
+        };
+        var previousSource = Environment.GetEnvironmentVariable(traceSourceVariable);
+        Environment.SetEnvironmentVariable(traceSourceVariable, source);
+        try
+        {
+            var original = await Call("add_tracepoint", Trace(originalLine), "absolute-guard-original");
+            var originalId = Assert.IsType<string>((string?)original["data"]?["id"]);
+            var launch = await Call("start_debug", new JsonObject
+            {
+                ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+            }, "absolute-guard-launch");
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+            await harness.Fixture.WaitForTranscriptKindAsync("continue-acknowledged", deadline.Token);
+            JsonArray originalLog;
+            while ((originalLog = await ReadLog("absolute-guard-original-log")).Count == 0)
+                await Task.Delay(25, deadline.Token);
+            Assert.Equal(originalId, (string?)Assert.Single(originalLog)?["tracepoint_id"]);
+            var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            async Task<FixtureTranscriptEntry[]> Changes() => (await harness.Fixture.ReadTranscriptAsync()).Skip(before)
+                .Where(static entry => entry.Kind == "request" && entry.Command is "setBreakpoints" or "disconnect").ToArray();
+
+            var validation = await Call("runtime_smoke_validate_probe", input, "absolute-guard-validate");
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            Assert.False((bool?)validation["data"]?["run_created"]);
+            Assert.Null(validation["data"]?["run_id"]);
+            Assert.Empty(await Changes());
+            Assert.True(JsonNode.DeepEquals(originalLog, await ReadLog("absolute-guard-validated-log")));
+
+            var foreign = await Call("runtime_smoke_run_probe", input, "absolute-guard-foreign", "absolute-tracepoint-foreign");
+            Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+            Assert.Null(foreign["data"]?["run_id"]);
+            Assert.Empty(await Changes());
+            Assert.True(JsonNode.DeepEquals(originalLog, await ReadLog("absolute-guard-foreign-log")));
+
+            var started = await Call("runtime_smoke_run_probe", input, "absolute-guard-run");
+            Assert.True((bool?)started["data"]?["run_created"], started.ToJsonString());
+            var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            var terminal = await Call("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "absolute-guard-wait");
+            Assert.Equal("PASS", (string?)terminal["data"]?["status"]);
+            var changes = await Changes();
+            Assert.Equal(new[] { "setBreakpoints", "setBreakpoints" }, changes.Select(change => change.Command));
+            AssertReplacement(changes[0], [originalLine, probeLine]);
+            AssertReplacement(changes[1], [originalLine]);
+            foreach (var change in changes)
+                await harness.Fixture.WaitForDapResponseAsync("setBreakpoints", Assert.IsType<int>(change.Sequence), deadline.Token);
+
+            var result = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "absolute-guard-result");
+            Assert.Equal(runId, (string?)result["data"]?["run_id"]);
+            Assert.Equal("PASS", (string?)result["data"]?["status"]);
+            var cleanup = Assert.IsType<JsonObject>(result["data"]?["cleanup"]);
+            Assert.Equal("PASS", (string?)cleanup["status"]);
+            Assert.Equal(1, (int?)cleanup["tracepoints_removed"]);
+            Assert.Empty(await ReadLog("absolute-guard-cleaned-log"));
+            var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = originalId }, "absolute-guard-remove-original");
+            Assert.Equal(originalId, (string?)removed["data"]?["removed"]);
+            Assert.Equal(new[] { $"case:run_probe:{remove}:GuardProbe.cs:{probeLine}", $"case:run_probe:{clear}" },
+                cleanup["attempted"]?.Deserialize<string[]>());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(traceSourceVariable, previousSource);
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "absolute-guard-stop", owner);
+        }
+
+        void AssertReplacement(FixtureTranscriptEntry request, int[] lines)
+        {
+            using var frame = JsonDocument.Parse(Assert.IsType<string>(request.RawPayload));
+            var arguments = frame.RootElement.GetProperty("arguments");
+            Assert.Equal(source, arguments.GetProperty("source").GetProperty("path").GetString());
+            Assert.Equal(lines, arguments.GetProperty("breakpoints").EnumerateArray()
+                .Select(static point => point.GetProperty("line").GetInt32()).Order());
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
