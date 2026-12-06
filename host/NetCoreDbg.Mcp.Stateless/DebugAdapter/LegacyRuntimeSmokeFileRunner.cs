@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file and output sources. file.json, debug.tracepoint, process.metric, file-only oracle_pack and explicit app_diagnostics.wait_json support before and after phases; probes using output and debug.evaluate are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; case cleanup removes only its own tracepoints; plan cleanup supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Case cleanup removes its own tracepoints; plan cleanup supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,

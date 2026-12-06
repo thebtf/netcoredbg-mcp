@@ -544,7 +544,9 @@ internal static partial class Program
         private string? _legacyBreakpointSessionId;
         private long _legacySessionGeneration;
         private bool _legacyStarting;
-        private bool _legacyStopping;
+        private bool _legacySessionStopActive;
+        private bool _legacyDrainingSmoke;
+        private bool _legacyStopping => _legacySessionStopActive || _legacyDrainingSmoke;
         private bool _legacyHasOwner;
         private int _legacyCompositeEvaluations;
         private string? _legacySessionId;
@@ -1173,17 +1175,9 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } stoppingId && _slots.TryGetValue(stoppingId, out var stoppingSlot))
                         _ = stoppingSlot.RevokeStealthRestore();
-                    JsonObject? smokeStop = null;
-                    _legacyStopping = true;
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    try { smokeStop = await _legacySmoke.StopActiveAsync(muxId, CancellationToken.None).ConfigureAwait(false); }
-                    finally
-                    {
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        _legacyStopping = false;
-                    }
+                    var smokeStop = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
+                    if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
+                        return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     smokeDrainPending = smokeStop?["final"]?.GetValue<bool>() == false;
                 }
                 if (cleanupRequested)
@@ -1783,17 +1777,9 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } restartingId && _slots.TryGetValue(restartingId, out var restartingSlot))
                         _ = restartingSlot.RevokeStealthRestore();
-                    JsonObject? smokeStop = null;
-                    _legacyStopping = true;
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    try { smokeStop = await _legacySmoke.StopActiveAsync(muxId, CancellationToken.None).ConfigureAwait(false); }
-                    finally
-                    {
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        _legacyStopping = false;
-                    }
+                    var smokeStop = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
+                    if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
+                        return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     if (smokeStop?["final"]?.GetValue<bool>() == false)
                         return LegacyError("Runtime smoke is still draining; restart was not attempted.");
                     var restartArguments = new Dictionary<string, JsonElement>(_legacyLaunchConfig, StringComparer.Ordinal);
@@ -1804,7 +1790,7 @@ internal static partial class Program
                         RetireLegacyWpfScope();
                         if (_sessions.TryGetValue(previous, out var restartSession)) restartSession.VetoQuickPause();
                         _legacySessionGeneration++;
-                        _legacyStopping = true;
+                        _legacySessionStopActive = true;
                         _legacyInspectionSessionId = null;
                         _legacyInspectionContextId = null;
                         _legacyInspectionMuxId = null;
@@ -1824,7 +1810,7 @@ internal static partial class Program
                         {
                             await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                             gateHeld = true;
-                            _legacyStopping = false;
+                            _legacySessionStopActive = false;
                         }
                         if (stopped.IsError == true) { _legacyResources.Restore(retired); return LegacyNativeError(stopped); }
                         _legacyOutputEvidence.Clear();
@@ -2153,7 +2139,7 @@ internal static partial class Program
                     {
                         _legacyOutputEvidence.InvalidateForUnpublishedStart();
                         _legacyResources.Discard(generation!);
-                        _legacyStopping = true;
+                        _legacySessionStopActive = true;
                         _legacyGate.Release();
                         gateHeld = false;
                         CallToolResult cleanup;
@@ -2162,7 +2148,7 @@ internal static partial class Program
                         {
                             await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                             gateHeld = true;
-                            _legacyStopping = false;
+                            _legacySessionStopActive = false;
                         }
                         if (cleanup.IsError != true)
                         {
@@ -2659,7 +2645,7 @@ internal static partial class Program
                     }
                     if (foreignRetained || (orphaned.Length > 0 && (!_legacyHasOwner || _legacyOwner != muxId)))
                         return LegacyCleanupResult(cleanupObservations!, false, "Cleanup owner is unavailable or belongs to another agent.");
-                    _legacyStopping = true;
+                    _legacySessionStopActive = true;
                     _legacyGate.Release();
                     gateHeld = false;
                     try
@@ -2712,7 +2698,7 @@ internal static partial class Program
                     {
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         gateHeld = true;
-                        _legacyStopping = false;
+                        _legacySessionStopActive = false;
                     }
                     return smokeDrainPending
                         ? LegacyCleanupResult(cleanupObservations!, false, "Debugger cleanup finished; runtime smoke is still draining.")
@@ -2819,7 +2805,7 @@ internal static partial class Program
                     if (lease is null) return LegacyError("No active debug session.");
                     cancellationToken.ThrowIfCancellationRequested();
                     var restore = terminatingSlot.RevokeStealthRestore();
-                    _legacyStopping = true;
+                    _legacySessionStopActive = true;
                     _legacyGate.Release();
                     gateHeld = false;
                     string outcome;
@@ -2833,7 +2819,7 @@ internal static partial class Program
                     {
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         gateHeld = true;
-                        _legacyStopping = false;
+                        _legacySessionStopActive = false;
                     }
                     if (_legacySessionId != sessionId)
                         return LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", "unknown");
@@ -4387,7 +4373,7 @@ internal static partial class Program
             const string changed = "Debug session changed before runtime smoke cleanup.";
 
             bool HasScope() => generation == _legacySessionGeneration && sessionId == _legacySessionId &&
-                !_legacyStarting && !_legacyStopping && !_legacyAttachClosing &&
+                !_legacyStarting && !_legacySessionStopActive && !_legacyAttachClosing &&
                 (sessionId is null || _legacyHasOwner && _legacyOwner == owner);
 
             async Task<string?> Stop()
@@ -5503,11 +5489,28 @@ internal static partial class Program
                 ? result : LegacyError("Output evidence result exceeds 256 KiB.", state);
         }
 
+        private async Task<JsonObject?> DrainLegacySmokeUnderGateAsync(string? owner)
+        {
+            _legacyDrainingSmoke = true;
+            _legacyGate.Release();
+            try { return await _legacySmoke.StopActiveAsync(owner, CancellationToken.None).ConfigureAwait(false); }
+            finally
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                _legacyDrainingSmoke = false;
+            }
+        }
+
+        private static bool SmokeGracefulStopUnconfirmed(JsonObject? result) =>
+            result?["cleanup"]?["failures"] is JsonArray failures && failures.OfType<JsonObject>().Any(static failure =>
+                (string?)failure["kind"] == "debug.stop" && failure["result"] is JsonObject stop &&
+                (string?)stop["mode"] == "graceful" && (string?)stop["status"] == "FAIL");
+
         private async Task<CallToolResult> StopLegacyLaunchUnderGateAsync(string sessionId, CallToolRequestParams request)
         {
             if (_sessions.TryGetValue(sessionId, out var stopSession)) stopSession.VetoQuickPause();
             _legacySessionGeneration++;
-            _legacyStopping = true;
+            _legacySessionStopActive = true;
             OutputLifetime? retiringOutput;
             lock (_lifetimeGate) _outputs.TryGetValue(sessionId, out retiringOutput);
             var breakpointSession = _legacyBreakpointObserverSession;
@@ -5522,7 +5525,7 @@ internal static partial class Program
             finally
             {
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                _legacyStopping = false;
+                _legacySessionStopActive = false;
             }
             if (stopped.IsError == true)
             {

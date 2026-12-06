@@ -18,10 +18,11 @@ internal static partial class Program
             var guardedSources = new Dictionary<string, string>(_legacyBreakpointPathComparer);
             string? unresolvedWrite = null;
 
-            bool TryGetSession(out NetCoreDbgSession session, out SessionSlot slot)
+            bool TryGetSession(out NetCoreDbgSession session, out SessionSlot slot, bool forCleanup = false)
             {
                 if (sessionId is not null && _legacySessionGeneration == generation && _legacySessionId == sessionId
-                    && !_legacyStarting && !_legacyStopping && !_legacyAttachClosing && _legacyHasOwner && _legacyOwner == owner
+                    && !_legacyStarting && !_legacySessionStopActive && (forCleanup || !_legacyDrainingSmoke)
+                    && !_legacyAttachClosing && _legacyHasOwner && _legacyOwner == owner
                     && _sessions.TryGetValue(sessionId, out var current) && ReferenceEquals(current, _legacyBreakpointObserverSession)
                     && _slots.TryGetValue(sessionId, out var currentSlot) && !currentSlot.IsClosing && _isUsable(current))
                 {
@@ -138,7 +139,7 @@ internal static partial class Program
                     foreach (var group in guardedGroups)
                     {
                         var point = group.Tracepoints[0];
-                        if (!TryGetSession(out var session, out var slot)
+                        if (!TryGetSession(out var session, out var slot, forCleanup: true)
                             || !_legacyGroups.TryGetValue(group.Name, out var current) || !ReferenceEquals(group, current)
                             || !_legacyTracepoints.Contains(point))
                         {
@@ -152,7 +153,7 @@ internal static partial class Program
                         }
                         var (error, unknown) = await UpdateLegacySmokeTracepointAsync(session, slot, sessionId!, group, point,
                             remove: true, CancellationToken.None).ConfigureAwait(false);
-                        if (unknown || !TryGetSession(out _, out _))
+                        if (unknown || !TryGetSession(out _, out _, forCleanup: true))
                             failure ??= $"Tracepoint {point.Id} removal outcome is unknown. Do not retry automatically.";
                         else if (error is not null)
                             failure ??= $"Tracepoint {point.Id} cleanup failed. {error}";

@@ -1136,8 +1136,10 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
-    [Fact]
-    public async Task LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint(bool publicStop)
     {
         // The fixture's continued-ack mode records raw responses, including setBreakpoints.
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: "continue-ack-only"));
@@ -1225,7 +1227,12 @@ public sealed class RegistryShutdownContractTests
             var armRequest = Assert.Single((await harness.Fixture.ReadTranscriptAsync()).Skip(beforeStop.Count),
                 item => item.Kind == "request" && item.Command == "setBreakpoints");
             await harness.Fixture.WaitForDapResponseAsync("setBreakpoints", Assert.IsType<int>(armRequest.Sequence), budget.Token);
-            var stopped = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_stop",
+            if (publicStop)
+            {
+                var debugStop = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "stop-guard-debug", owner, budget.Token));
+                Assert.True((bool?)debugStop["data"]?["success"], debugStop.ToJsonString());
+            }
+            var stopped = Content(await harness.CallLegacyWithMetaAsync(publicStop ? "runtime_smoke_get_result" : "runtime_smoke_stop",
                 new JsonObject { ["run_id"] = heldId }, "stop-guard", owner, budget.Token));
             Assert.Equal("STOPPED", (string?)stopped["data"]?["lifecycle_status"]);
             Assert.Equal("PASS", (string?)stopped["data"]?["cleanup"]?["status"]);
@@ -1236,9 +1243,12 @@ public sealed class RegistryShutdownContractTests
             using var stoppedReplacement = JsonDocument.Parse(Assert.IsType<string>(stopUpdates[1].RawPayload));
             Assert.Equal(new[] { originalLine }, Lines(stoppedReplacement));
 
-            var removed = Content(await harness.CallLegacyWithMetaAsync("remove_tracepoint",
-                new JsonObject { ["tracepoint_id"] = userId }, "remove-user-trace", owner));
-            Assert.Equal(userId, (string?)removed["data"]?["removed"]);
+            if (!publicStop)
+            {
+                var removed = Content(await harness.CallLegacyWithMetaAsync("remove_tracepoint",
+                    new JsonObject { ["tracepoint_id"] = userId }, "remove-user-trace", owner));
+                Assert.Equal(userId, (string?)removed["data"]?["removed"]);
+            }
         }
         finally { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "guard-cleanup", owner); }
     }
@@ -2014,7 +2024,7 @@ public sealed class RegistryShutdownContractTests
                 transition["action"] = new JsonObject { ["kind"] = "ui.invoke", ["selector"] = new JsonObject { ["automation_id"] = Guid.NewGuid().ToString("N") } };
                 break;
             case "cleanup":
-                plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" }) };
+                plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "fixture.restore", ["path"] = path }) };
                 break;
             case "baseline":
                 plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" }) };
