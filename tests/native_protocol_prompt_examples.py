@@ -17,6 +17,8 @@ from .installed_reference_consumer import PROTOCOL, require
 from .native_protocol_content import NOTICE, encoded
 
 JOURNEY = "prompt-examples-console"
+SNAPSHOT_JOURNEY = "prompt-snapshot-console"
+SNAPSHOT_KEY = "promptSnapshot"
 PROMPT = {"name": "debug"}
 MISTAKES = {"name": "debug-mistakes"}
 CLEANUP_HEADING = "## 7. Using taskkill instead of the process manager"
@@ -32,6 +34,12 @@ SECTIONS = (
         ("tail", r"- (?P<call>(?P<name>get_output_tail)\((?P<key>lines)=(?P<value>30)\)) — check for errors, warnings, log messages"),
     )),
 )
+SNAPSHOT_SECTIONS = (("Snapshots compare state between stops:", (
+    ("snapshotBefore", r'1\. (?P<call>(?P<name>create_snapshot)\("(?P<name_arg>before)"\)) — capture all locals'),
+    ("snapshotResume", r"2\. step_over\(\) or (?P<call>(?P<name>continue_execution)\(\))"),
+    ("snapshotAfter", r'3\. (?P<call>(?P<name>create_snapshot)\("(?P<name_arg>after)"\)) — capture again'),
+    ("snapshotDiff", r'4\. (?P<call>(?P<name>diff_snapshots)\("(?P<name1_arg>before)", "(?P<name2_arg>after)"\)) — see exactly what changed'),
+)),)
 HEARTBEAT = re.compile(re.escape(active.HEARTBEAT) + r"([1-9][0-9]*)")
 
 
@@ -43,7 +51,7 @@ def result(exchange):
     return value
 
 
-def examples(exchange):
+def examples(exchange, *, snapshot_only=False):
     request, reply = exchange["request"], exchange["response"]
     require(request.get("method") == "prompts/get" and request.get("params") == PROMPT
             and type(request.get("id")) is int and type(reply.get("id")) is int
@@ -63,18 +71,24 @@ def examples(exchange):
     require(title_index < len(lines) and lines[title_index] == title and lines.count(title) == 1,
             "not the rendered Debug guide")
     found = {}
-    for heading, patterns in SECTIONS:
+    for heading, patterns in SNAPSHOT_SECTIONS if snapshot_only else SECTIONS:
         locations = [index for index, line in enumerate(lines) if line == heading]
         require(len(locations) == 1, f"missing or repeated Debug guide section: {heading}")
         start = locations[0] + 1
         end = next((index for index in range(start, len(lines)) if lines[index].startswith("## ")), len(lines))
+        previous_index = start - 1
         for label, pattern in patterns:
             matches = [(index, match) for index in range(start, end)
                        if (match := re.fullmatch(pattern, lines[index]))]
             require(len(matches) == 1, f"missing, altered or repeated Debug guide example: {label}")
             index, match = matches[0]
+            if snapshot_only:
+                require(index == previous_index + 1, f"missing or altered snapshot example order: {label}")
+                previous_index = index
             groups = match.groupdict()
             arguments = {groups["key"]: int(groups["value"])} if "key" in groups else {}
+            if snapshot_only:
+                arguments = {key.removesuffix("_arg"): value for key, value in groups.items() if key.endswith("_arg")}
             found[label] = {
                 "promptRequestId": exchange["request"]["id"], "messageIndex": 0,
                 "heading": heading, "line": index + 1, "column": match.start("call") + 1,
@@ -162,9 +176,94 @@ def same_source(actual, expected):
     return isinstance(actual, str) and path.normcase(path.normpath(actual)) == path.normcase(expected)
 
 
-async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
-    rendered = examples(await call("prompts/get", PROMPT))
-    cleanup = cleanup_example(await call("prompts/get", MISTAKES))
+async def exercise_snapshot(prepared, rendered, rendered_tool, setup, resource, until, bind_owner,
+                            confirm_cleanup, first_state, identity):
+    async def location(state):
+        thread = state.get("currentThreadId")
+        _, reply = await setup("get_stop_context")
+        data = reply.get("data") or {}
+        frames = data.get("frames")
+        frame = frames[0] if isinstance(frames, list) and frames and isinstance(frames[0], dict) else {}
+        require(reply.get("state") == data.get("state") == "stopped"
+                and state.get("stopReason") == data.get("reason") == "breakpoint"
+                and type(thread) is int and thread > 0 and data.get("threadId") == thread
+                and isinstance(frame.get("name"), str) and "NativePauseApp.Program.RunLoop" in frame["name"]
+                and same_source(frame.get("source"), prepared["source"])
+                and type(frame.get("line")) is int and frame["line"] == prepared["breakpointLine"],
+                "snapshot was not taken at the owned console heartbeat frame")
+        return frame
+
+    async def snapshot(label, frame):
+        reply = await rendered_tool(label)
+        data = reply.get("data")
+        require(reply.get("state") == "stopped" and isinstance(data, dict)
+                and data.get("name") == rendered[label]["params"]["arguments"]["name"]
+                and data.get("frame") == frame["name"] and type(data.get("variable_count")) is int
+                and data["variable_count"] > 0 and type(data.get("timestamp")) in (int, float),
+                f"{label} snapshot did not capture the named heartbeat frame")
+        return data
+
+    async def next_heartbeat(previous):
+        request_id, output = await until(active.OUTPUT, lambda text: len(heartbeats(text)) > len(previous),
+                                         with_id=True, failure="missing fresh original snapshot heartbeat output")
+        values = heartbeats(output)
+        require(active.READY in output.splitlines() and values[:-1] == previous
+                and values[-1] == (previous[-1] if previous else 0) + 20,
+                "snapshot output did not show exactly the next heartbeat")
+        line = next(line for line in reversed(output.splitlines()) if HEARTBEAT.fullmatch(line))
+        return values, {"requestId": request_id, "line": line, "iteration": values[-1]}
+
+    first_frame = await location(first_state)
+    baseline_output = await resource(active.OUTPUT)
+    require(active.READY in baseline_output.splitlines(), "snapshot output lost the console ready marker")
+    baseline = heartbeats(baseline_output)
+    before = await snapshot("snapshotBefore", first_frame)
+    resumed = await rendered_tool("snapshotResume")
+    require(resumed.get("state") == "stopped", "rendered snapshot continue did not reach the next stop")
+    second_state = json.loads(await resource(active.STATE))
+    first_at, second_at = first_state.get("lastStopAt"), second_state.get("lastStopAt")
+    require(second_state.get("state") == "stopped" and type(first_at) in (int, float)
+            and type(second_at) in (int, float) and second_at > first_at,
+            "snapshot continue did not produce a fresh second stop")
+    require(bind_owner(second_state) == identity, "snapshot stops did not share the same owned-console lifetime")
+    thread = first_state["currentThreadId"]
+    second_frame = await location(second_state)
+    require(second_state.get("currentThreadId") == thread and second_frame["name"] == first_frame["name"],
+            "snapshot stops did not share the same heartbeat frame and thread")
+    values, first_heartbeat = await next_heartbeat(baseline)
+    after = await snapshot("snapshotAfter", second_frame)
+    require(after["timestamp"] > before["timestamp"], "after snapshot was not freshly captured")
+    reply = await rendered_tool("snapshotDiff")
+    diff = reply.get("data")
+    require(reply.get("state") == "stopped" and isinstance(diff, dict)
+            and (diff.get("snapshot1"), diff.get("snapshot2")) == (before["name"], after["name"])
+            and isinstance(diff.get("changed"), list) and isinstance(diff.get("added"), list)
+            and isinstance(diff.get("removed"), list), "snapshot diff did not compare the two named stopped snapshots")
+    iteration = [row for row in diff["changed"] if isinstance(row, dict) and row.get("name") == "iteration"]
+    require(len(iteration) == 1 and not any(isinstance(row, dict) and row.get("name") == "iteration"
+                                           for row in diff["added"] + diff["removed"]),
+            "snapshot diff did not report a single changed iteration")
+
+    # The breakpoint is on WriteLine. Only the next resume lets the second stopped iteration print.
+    output_resume, resumed = await setup("continue_execution")
+    require(resumed.get("state") == "stopped", "snapshot output continue did not reach the next heartbeat stop")
+    _, second_heartbeat = await next_heartbeat(values)
+    require((iteration[0].get("old_value"), iteration[0].get("new_value"))
+            == (str(first_heartbeat["iteration"]), str(second_heartbeat["iteration"])),
+            "snapshot diff values disagree with the original heartbeat output")
+    stop_id, stopped = await setup("stop_debug")
+    require(stopped.get("state") == "idle", "snapshot stop_debug did not return idle")
+    await confirm_cleanup(stop_id, None)
+    return {"examples": rendered, "frames": [first_frame, second_frame], "threadId": thread,
+            "stopTimes": [first_at, second_at], "snapshots": [before, after], "diff": diff,
+            "heartbeats": [first_heartbeat, second_heartbeat], "outputResumeRequestId": output_resume,
+            "stopRequestId": stop_id}
+
+
+async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False, snapshot_only=False):
+    rendered = examples(await call("prompts/get", PROMPT), snapshot_only=snapshot_only)
+    if not snapshot_only:
+        cleanup = cleanup_example(await call("prompts/get", MISTAKES))
 
     async def tool(params):
         exchange = await call("tools/call", params)
@@ -176,6 +275,10 @@ async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
         value = active.payload(reply)
         require(isinstance(value, dict), f"malformed {params['name']} payload")
         active.refusal(value, params["name"], reply)
+        if (snapshot_only and params["name"] in ("create_snapshot", "diff_snapshots")
+                and "structuredContent" in reply["result"]):
+            text = active.payload({"result": {"content": reply["result"].get("content")}})
+            require(encoded(text) == encoded(value), "snapshot text and structured payloads disagree")
         return request_id, value
 
     async def rendered_tool(label):
@@ -189,21 +292,23 @@ async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
             params["_meta"] = {"progressToken": "owned-console-start"}
         return await tool(params)
 
-    async def resource(uri):
-        contents = result(await call("resources/read", {"uri": uri})).get("contents")
+    async def resource(uri, *, with_id=False):
+        exchange = await call("resources/read", {"uri": uri})
+        contents = result(exchange).get("contents")
         require(isinstance(contents, list) and len(contents) == 1 and isinstance(contents[0], dict)
                 and contents[0].get("uri") == uri and isinstance(contents[0].get("text"), str),
                 f"missing text from {uri}")
-        return contents[0]["text"]
+        text = contents[0]["text"]
+        return (exchange["request"]["id"], text) if with_id else text
 
-    async def until(uri, predicate):
+    async def until(uri, predicate, *, with_id=False, failure=None):
         for _ in range(active.SETTLE_ATTEMPTS):
-            text = await resource(uri)
+            request_id, text = await resource(uri, with_id=True)
             if predicate(text):
-                return text
+                return (request_id, text) if with_id else text
             if live:
                 await asyncio.sleep(active.SETTLE_INTERVAL)
-        raise ValueError(f"owned fixture did not settle at {uri}")
+        raise ValueError(failure or f"owned fixture did not settle at {uri}")
 
     project = prepared["buildProject"]
     await setup("start_debug", program=prepared["program"], cwd=_recorded_path(project).dirname(project),
@@ -212,6 +317,9 @@ async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
     await setup("add_breakpoint", file=prepared["source"], line=prepared["breakpointLine"])
     stopped = json.loads(await until(active.STATE, lambda text: json.loads(text).get("state") == "stopped"))
     identity = bind_owner(stopped)
+    if snapshot_only:
+        return await exercise_snapshot(prepared, rendered, rendered_tool, setup, resource, until, bind_owner,
+                                       confirm_cleanup, stopped, identity)
 
     state = await rendered_tool("state")
     data = state.get("data") or {}
@@ -273,7 +381,7 @@ async def exercise(call, bind_owner, prepared, confirm_cleanup, *, live=False):
             "debugMistakes": {"7": {"cleanup_processes": cleanup}}, "idleRequestId": idle_id}
 
 
-async def observe(wire, prepared, peer, sample_children):
+async def observe(wire, prepared, peer, sample_children, *, snapshot_only=False):
     record = {"prepared": prepared, "launchTime": None, "identity": None, "cleanup": None, "error": None}
     needs_stop = False
 
@@ -283,6 +391,9 @@ async def observe(wire, prepared, peer, sample_children):
         if name == "start_debug":
             record["launchTime"] = time.time()
             needs_stop = True
+        elif snapshot_only and name == "stop_debug":
+            sample_children()
+            needs_stop = False
         elif name == "cleanup_processes":
             descendants = sample_children()
             identity = record["identity"]
@@ -301,17 +412,22 @@ async def observe(wire, prepared, peer, sample_children):
     def bind(stopped):
         sample_children()
         identity = active.bind_identity(stopped, peer, prepared, record["launchTime"])
-        record["identity"] = identity
+        key = "secondIdentity" if snapshot_only and record["identity"] is not None else "identity"
+        record[key] = identity
         require(identity["error"] is None, f"cannot bind the owned console: {identity['error']}")
         return identity
 
     async def confirm_cleanup(request_id, pids):
         record["cleanup"] = {**await active.termination(record["identity"]),
                              "createTime": record["identity"]["createTime"], "requestId": request_id}
-        require_cleanup_witness(record, request_id, pids)
+        if snapshot_only:
+            require_snapshot_exit(record, request_id)
+        else:
+            require_cleanup_witness(record, request_id, pids)
 
     try:
-        record["observed"] = await exercise(call, bind, prepared, confirm_cleanup, live=True)
+        mode = {"snapshot_only": True} if snapshot_only else {}
+        record["observed"] = await exercise(call, bind, prepared, confirm_cleanup, live=True, **mode)
         needs_stop = False
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
@@ -360,9 +476,17 @@ def ordered_exchanges(frames):
     require(pending is None, "prompt console wire ended with an outstanding request")
 
 
-async def verify(side, prepared):
+def require_snapshot_exit(record, request_id):
+    cleanup, identity = record.get("cleanup"), record["identity"]
+    require(isinstance(cleanup, dict) and cleanup.get("pid") == identity["pid"]
+            and cleanup.get("createTime") == identity["createTime"] and cleanup.get("requestId") == request_id
+            and cleanup.get("terminated") is True and "error" in cleanup and cleanup["error"] is None,
+            "snapshot console lifetime was not observed gone after stop_debug")
+
+
+async def verify(side, prepared, *, snapshot_only=False):
     """Rebuild the complete serial journey from raw frames, not stored tool evidence."""
-    record = side["promptExamples"]
+    record = side[SNAPSHOT_KEY if snapshot_only else "promptExamples"]
     require(record["error"] is None, f"prompt console stopped: {record['error']}")
     require(record["prepared"] == prepared, "prompt console fixture identity changed")
     eof = side["eof"]
@@ -384,8 +508,10 @@ async def verify(side, prepared):
                 f"wire does not contain the expected {method} {params}")
         return exchange
 
+    lifetimes = iter(("identity", "secondIdentity") if snapshot_only else ("identity",))
+
     def bind(stopped):
-        identity, launched = record["identity"], record["launchTime"]
+        identity, launched = record.get(next(lifetimes)), record["launchTime"]
         require(isinstance(identity, dict) and identity.get("error") is None
                 and type(identity.get("pid")) is int and identity["pid"] == active.candidate_pid(stopped)
                 and type(launched) in (int, float) and type(identity.get("createTime")) in (int, float)
@@ -393,9 +519,12 @@ async def verify(side, prepared):
         return identity
 
     async def confirm_cleanup(request_id, pids):
-        require_cleanup_witness(record, request_id, pids)
+        if snapshot_only:
+            require_snapshot_exit(record, request_id)
+        else:
+            require_cleanup_witness(record, request_id, pids)
 
-    observed = await exercise(call, bind, prepared, confirm_cleanup)
+    observed = await exercise(call, bind, prepared, confirm_cleanup, snapshot_only=snapshot_only)
     require(next(exchanges, None) is None, "extra request in the prompt console wire")
     require(encoded(observed) == encoded(record["observed"]), "stored prompt evidence does not match the raw wire")
     digest = record.get("builtProgramSha256")

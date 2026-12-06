@@ -551,3 +551,174 @@ def test_copying_the_first_peers_lifetime_cannot_pass_for_both(evidence):
     reference = verify(evidence)
     with pytest.raises(ValueError, match="reused an owned-console lifetime"):
         prompt_console.require_pair({"reference": reference, "candidate": copy.deepcopy(reference)})
+
+SNAPSHOT_GUIDE = """# .NET Debugger Guide
+
+## Advanced Inspection Tools
+Snapshots compare state between stops:
+1. create_snapshot("before") — capture all locals
+2. step_over() or continue_execution()
+3. create_snapshot("after") — capture again
+4. diff_snapshots("before", "after") — see exactly what changed
+
+step_into with target selection:
+"""
+
+
+def snapshot_wire(tmp_path, *, native=False):
+    prepared = build_evidence(tmp_path)["promptExamples"]["prepared"]
+    frames = []
+    top = {"name": "NativePauseApp.Program.RunLoop()", "line": 45, "id": 0, "source": prepared["source"]}
+    ids = {}
+
+    def exchange(label, method, params, result):
+        number = len(ids) + 1
+        ids[label] = number
+        frames.extend((frame("sent", {"method": method, "params": params, "id": number}),
+                       frame("received", {"result": result, "id": number})))
+
+    def tool(label, tool_name, *, state="stopped", data=None, **arguments):
+        params = {"name": tool_name, "arguments": arguments}
+        if tool_name == "start_debug":
+            params["_meta"] = {"progressToken": "owned-console-start"}
+        body = {"state": state, "data": data}
+        result = {"content": [{"type": "text", "text": json.dumps(body)}]}
+        if native:
+            result["structuredContent"] = body
+        exchange(label, "tools/call", params, result)
+
+    def resource(label, uri, text):
+        exchange(label, "resources/read", {"uri": uri}, {"contents": [{"uri": uri, "text": text}]})
+
+    def stop(label, timestamp):
+        resource(label, "debug://state", json.dumps(
+            {"state": "stopped", "stopReason": "breakpoint", "currentThreadId": 7,
+             "debuggeePid": 12345, "lastStopAt": timestamp}))
+        tool(label + "Context", "get_stop_context", data={"state": "stopped", "reason": "breakpoint",
+                                                          "threadId": 7, "frames": [top]})
+
+    def output(label, *iterations):
+        resource(label, "debug://output", "\n".join(
+            ["NATIVE_PAUSE_READY", *(f"NATIVE_PAUSE_HEARTBEAT iteration={x}" for x in iterations)]))
+
+    exchange("initialize", "initialize", {"protocolVersion": PROTOCOL}, {"protocolVersion": PROTOCOL})
+    frames.append(frame("sent", {"method": "notifications/initialized", "params": {}}))
+    text = prompt_console.NOTICE + SNAPSHOT_GUIDE if native else SNAPSHOT_GUIDE
+    exchange("prompt", "prompts/get", {"name": "debug"}, prompt_result(text))
+    tool("start", "start_debug", state="running", program=prepared["program"], cwd=str(tmp_path),
+         pre_build=True, build_project=prepared["buildProject"], build_configuration="Debug")
+    output("ready")
+    tool("breakpoint", "add_breakpoint", state="running", file=prepared["source"], line=45)
+    stop("first", 110.0)
+    output("baseline", 20)
+    tool("before", "create_snapshot", name="before",
+         data={"name": "before", "frame": top["name"], "timestamp": 111.0, "variable_count": 3})
+    tool("resume", "continue_execution")
+    stop("second", 112.0)
+    output("firstHeartbeat", 20, 40)
+    tool("after", "create_snapshot", name="after",
+         data={"name": "after", "frame": top["name"], "timestamp": 113.0, "variable_count": 3})
+    tool("diff", "diff_snapshots", name1="before", name2="after",
+         data={"snapshot1": "before", "snapshot2": "after", "added": [], "removed": [],
+               "changed": [{"name": "iteration", "type": "long", "old_value": "40", "new_value": "60"}],
+               "unchanged_count": 2})
+    tool("outputResume", "continue_execution")
+    output("secondHeartbeat", 20, 40, 60)
+    tool("stop", "stop_debug", state="idle")
+    return prepared, frames, ids
+
+
+def observe_snapshot(monkeypatch, prepared, frames):
+    exchanges = iter(prompt_console.ordered_exchanges(frames))
+    next(exchanges)
+    identity = {"pid": 12345, "createTime": 101, "error": None}
+
+    class Wire:
+        async def call(self, method, params):
+            exchange = next(exchanges)
+            assert (method, params) == (exchange["request"]["method"], exchange["request"]["params"])
+            return exchange
+
+    async def termination(bound):
+        return {"pid": bound["pid"], "terminated": True, "error": None}
+
+    monkeypatch.setattr(prompt_console.time, "time", lambda: 100)
+    monkeypatch.setattr(prompt_console.active, "bind_identity", lambda *_: dict(identity))
+    monkeypatch.setattr(prompt_console.active, "termination", termination)
+    monkeypatch.setattr(prompt_console.active, "sha256", lambda _: "f" * 64)
+    program = Path(prepared["program"])
+    program.parent.mkdir()
+    program.touch()
+    record = asyncio.run(prompt_console.observe(Wire(), prepared, None, lambda: [], snapshot_only=True))
+    assert record["error"] is None
+    return {"frames": frames, "promptSnapshot": record,
+            "eof": {"forced": False, "natural": True, "exit_code": 0, "remaining_observed_processes": 0,
+                    "stdout_residue": ""}}
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_snapshot_witness_credits_original_render_operands_and_stdout(tmp_path, monkeypatch, native):
+    prepared, frames, ids = snapshot_wire(tmp_path, native=native)
+    evidence = observe_snapshot(monkeypatch, prepared, frames)
+    verified = asyncio.run(prompt_console.verify(evidence, prepared, snapshot_only=True))
+    assert [(row["line"], row["toolRequestId"], row["literal"], row["params"]["arguments"])
+            for row in verified["examples"].values()] == [
+                (5 + 2 * native, ids["before"], 'create_snapshot("before")', {"name": "before"}),
+                (6 + 2 * native, ids["resume"], "continue_execution()", {}),
+                (7 + 2 * native, ids["after"], 'create_snapshot("after")', {"name": "after"}),
+                (8 + 2 * native, ids["diff"], 'diff_snapshots("before", "after")',
+                 {"name1": "before", "name2": "after"}),
+            ]
+    assert verified["heartbeats"] == [
+        {"requestId": ids["firstHeartbeat"], "line": "NATIVE_PAUSE_HEARTBEAT iteration=40", "iteration": 40},
+        {"requestId": ids["secondHeartbeat"], "line": "NATIVE_PAUSE_HEARTBEAT iteration=60", "iteration": 60},
+    ]
+    assert verified["cleanup"]["requestId"] == ids["stop"]
+    assert verified["cleanEof"]
+
+
+@pytest.mark.parametrize("label, direction, change, match", [
+    ("prompt", "received", lambda msg: msg.update(result=prompt_result(
+        SNAPSHOT_GUIDE.replace('diff_snapshots("before", "after")', 'diff_snapshots("after", "before")'))),
+     "altered.*snapshot"),
+    ("diff", "sent", lambda msg: msg["params"]["arguments"].update(name1="after"), "expected tools/call"),
+    ("second", "received", lambda msg: msg["result"]["contents"][0].update(
+        text=json.dumps({"state": "stopped", "stopReason": "breakpoint", "debuggeePid": 12345,
+                         "currentThreadId": 7, "lastStopAt": 110.0})), "fresh.*stop"),
+    ("secondContext", "received", lambda msg: msg["result"]["content"][0].update(
+        text=json.dumps({"state": "stopped", "data": {"state": "stopped", "reason": "breakpoint", "threadId": 7,
+                                                     "frames": [{"source": "Other.cs", "line": 45}]}})),
+     "heartbeat frame"),
+    ("diff", "received", lambda msg: msg["result"]["content"][0].update(
+        text=json.dumps({"state": "stopped", "data": {"snapshot1": "before", "snapshot2": "after", "added": [],
+             "removed": [], "changed": [{"name": "iteration", "old_value": "20", "new_value": "40"}],
+             "unchanged_count": 2}})), "disagree.*heartbeat"),
+    ("secondHeartbeat", "received", lambda msg: msg["result"]["contents"][0].update(
+        text="NATIVE_PAUSE_READY\nNATIVE_PAUSE_HEARTBEAT iteration=20\nNATIVE_PAUSE_HEARTBEAT iteration=40"),
+     "expected resources/read.*debug://output"),
+    ("secondHeartbeat", "received", lambda msg: msg["result"]["contents"][0].update(
+        text="NATIVE_PAUSE_READY\nNATIVE_PAUSE_HEARTBEAT iteration=20\nNATIVE_PAUSE_HEARTBEAT iteration=40"
+             "\nNATIVE_PAUSE_HEARTBEAT iteration=80"), "exactly the next heartbeat"),
+])
+def test_snapshot_archive_rejects_altered_or_missing_original_evidence(tmp_path, monkeypatch, label, direction, change, match):
+    prepared, frames, ids = snapshot_wire(tmp_path)
+    evidence = observe_snapshot(monkeypatch, prepared, frames)
+    replace_frame(evidence, direction, ids[label], change)
+    with pytest.raises(ValueError, match=match):
+        asyncio.run(prompt_console.verify(evidence, prepared, snapshot_only=True))
+
+
+def test_snapshot_archive_rejects_different_native_text_and_structured_values(tmp_path, monkeypatch):
+    prepared, frames, ids = snapshot_wire(tmp_path, native=True)
+    evidence = observe_snapshot(monkeypatch, prepared, frames)
+    replace_payload(evidence, ids["diff"], lambda row: row["data"]["changed"][0].update(new_value="40"))
+    with pytest.raises(ValueError, match="text and structured payloads disagree"):
+        asyncio.run(prompt_console.verify(evidence, prepared, snapshot_only=True))
+
+
+def test_snapshot_archive_rejects_a_different_process_birth(tmp_path, monkeypatch):
+    prepared, frames, _ = snapshot_wire(tmp_path)
+    evidence = observe_snapshot(monkeypatch, prepared, frames)
+    evidence["promptSnapshot"]["secondIdentity"]["createTime"] += 1
+    with pytest.raises(ValueError, match="snapshot.*lifetime"):
+        asyncio.run(prompt_console.verify(evidence, prepared, snapshot_only=True))

@@ -106,6 +106,7 @@ async def capture(
     breakpoints_only: bool = False,
     prompt_examples_only: bool = False,
     prompt_exception_only: bool = False,
+    prompt_snapshot_only: bool = False,
     released_prompt: bool = False,
 ) -> dict:
     """Record a whole content capture from one installed peer over its own frames.
@@ -118,8 +119,9 @@ async def capture(
     connection, so idle evidence is already recorded and its own claim about a
     debugger never covers this stage's launch.
     """
-    prompt_only = prompt_examples_only or prompt_exception_only
-    prompt_key = "promptException" if prompt_exception_only else "promptExamples"
+    prompt_only = prompt_examples_only or prompt_exception_only or prompt_snapshot_only
+    prompt_key = (prompt_examples.SNAPSHOT_KEY if prompt_snapshot_only else
+                  "promptException" if prompt_exception_only else "promptExamples")
     workspace.mkdir(parents=True)
     command_line = [str(executable), *arguments, "--project", str(fixture)]
     with stderr.open("wb") as diagnostics:
@@ -202,6 +204,8 @@ async def capture(
                     if prompt_exception_only:
                         prompt_record = await prompt_exception.observe(wire, active, owner, sample_children, workspace,
                                                                        released=released_prompt)
+                    elif prompt_snapshot_only:
+                        prompt_record = await prompt_examples.observe(wire, active, owner, sample_children, snapshot_only=True)
                     else:
                         prompt_record = await prompt_examples.observe(wire, active, owner, sample_children)
                     pair.save(evidence.with_name(evidence.name.replace("-failure", "-observed")), prompt_record)
@@ -531,7 +535,8 @@ def summarize(
 def run(args: argparse.Namespace, checkout: Path) -> dict:
     scratch = scratch_root(args.platform, args.run_id, args.attempt)
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
-              if args.journey in (prompt_examples.JOURNEY, prompt_exception.JOURNEY, mux_active.JOURNEY)
+              if args.journey in (prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY,
+                                  prompt_exception.JOURNEY, mux_active.JOURNEY)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
@@ -567,7 +572,8 @@ def run_owned(args, checkout, scratch, output):
     fixture = work / "fixture"
     prompt_examples_only = args.journey == prompt_examples.JOURNEY
     prompt_exception_only = args.journey == prompt_exception.JOURNEY
-    prompt_only = prompt_examples_only or prompt_exception_only
+    prompt_snapshot_only = args.journey == prompt_examples.SNAPSHOT_JOURNEY
+    prompt_only = prompt_examples_only or prompt_exception_only or prompt_snapshot_only
     if not roots_only:
         fixture.mkdir()
         if not prompt_only:
@@ -578,7 +584,7 @@ def run_owned(args, checkout, scratch, output):
     active = {}
     if prompt_exception_only:
         active = {side: prompt_exception.prepare(checkout, fixture / side) for side in SIDES}
-    elif full or breakpoints_only or prompt_examples_only:
+    elif full or breakpoints_only or prompt_examples_only or prompt_snapshot_only:
         active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES}
 
     breakpoint_active = {}
@@ -640,9 +646,11 @@ def run_owned(args, checkout, scratch, output):
             recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active,
                                              breakpoints_only=breakpoints_only,
                                              prompt_examples_only=prompt_examples_only,
-                                             prompt_exception_only=prompt_exception_only)
+                                             prompt_exception_only=prompt_exception_only,
+                                             prompt_snapshot_only=prompt_snapshot_only)
         if prompt_only:
-            prompt_key = "promptException" if prompt_exception_only else "promptExamples"
+            prompt_key = (prompt_examples.SNAPSHOT_KEY if prompt_snapshot_only else
+                          "promptException" if prompt_exception_only else "promptExamples")
             summary = {**args.stamp, "slice": args.journey, "hashes": hashes,
                        prompt_key: frames, "peerProcesses": {side: row.get("peerProcesses")
                                                                    for side, row in recorded.items()},
@@ -881,9 +889,9 @@ def owned_build_environment(workspace):
 
 def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, *,
                   breakpoints_only=False, prompt_examples_only=False, prompt_exception_only=False,
-                  evidence_group=None):
+                  prompt_snapshot_only=False, evidence_group=None):
     """Drive both installed peers, retaining raw evidence for each side."""
-    prompt_only = prompt_examples_only or prompt_exception_only
+    prompt_only = prompt_examples_only or prompt_exception_only or prompt_snapshot_only
     raw, logs = output / "raw", work / "logs"
     if evidence_group is not None:
         raw, logs = raw / evidence_group, logs / evidence_group
@@ -923,7 +931,8 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
                 peer, arguments, project_root, workspace, env, stderr,
                 raw / f"{label}-failure.json", prepared,
                 breakpoints_only=breakpoints_only, prompt_examples_only=prompt_examples_only,
-                prompt_exception_only=prompt_exception_only, released_prompt=label == "reference",
+                prompt_exception_only=prompt_exception_only, prompt_snapshot_only=prompt_snapshot_only,
+                released_prompt=label == "reference",
             ))
         except Exception as error:
             if not prompt_only:
@@ -953,7 +962,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
                             f"the {label} console fixture changed: {name}")
                 verified = (prompt_exception.verify(recorded[label], prepared, workspace, released=label == "reference")
                             if prompt_exception_only
-                            else prompt_examples.verify(recorded[label], prepared))
+                            else prompt_examples.verify(recorded[label], prepared, snapshot_only=prompt_snapshot_only))
                 frames[label] = {**asyncio.run(verified), "rawFrameBinding": binding}
             except Exception as error:
                 frames[label] = {"error": f"{type(error).__name__}: {error}"}
@@ -1014,7 +1023,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
     parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
-                                              prompt_examples.JOURNEY, prompt_exception.JOURNEY), default="full")
+                                              prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY,
+                                              prompt_exception.JOURNEY), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
@@ -1042,6 +1052,7 @@ def main() -> None:
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
+                        prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_exception.JOURNEY: len(SIDES) * CAPTURE_PROCESSES}[args.journey],
     )
     args.stamp = stamp
@@ -1049,6 +1060,10 @@ def main() -> None:
     if args.journey == prompt_examples.JOURNEY:
         print("NCD-043 PROMPT EXAMPLES CONSOLE " + json.dumps(summary["promptExamples"], separators=(",", ":")))
         prompt_examples.require_pair(summary["promptExamples"])
+        return
+    if args.journey == prompt_examples.SNAPSHOT_JOURNEY:
+        print("NCD-043 PROMPT SNAPSHOT CONSOLE " + json.dumps(summary[prompt_examples.SNAPSHOT_KEY], separators=(",", ":")))
+        prompt_examples.require_pair(summary[prompt_examples.SNAPSHOT_KEY])
         return
     if args.journey == prompt_exception.JOURNEY:
         print("NCD-043 PROMPT EXCEPTION CONSOLE " + json.dumps(summary["promptException"], separators=(",", ":")))
