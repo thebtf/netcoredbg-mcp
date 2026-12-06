@@ -1521,6 +1521,81 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData("complete", "PASS", 3, 3, "third")]
+    [InlineData("failed-probe", "FAIL", 2, 2, "second")]
+    [InlineData("action-limit", "IMPASSE", 1, 1, "first")]
+    [InlineData("elapsed-limit", "IMPASSE", 2, 1, "first")]
+    public async Task LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence(
+        string mode, string status, int transitionCount, int actionCount, string lastComplete)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var plan = FileJsonSmokePlan(Path.Combine(root, "first-after.json"), "first-after");
+        var transitions = plan["cases"]![0]!["transitions"]!.AsArray();
+        var template = transitions[0]!.DeepClone();
+        transitions.Clear();
+        string[] names = ["first", "second", "third"];
+        foreach (var name in names)
+        {
+            var beforePath = Path.Combine(root, name + "-before.json");
+            var afterPath = Path.Combine(root, name + "-after.json");
+            await File.WriteAllTextAsync(beforePath, JsonSerializer.Serialize(new { run_id = name + "-before" }));
+            await File.WriteAllTextAsync(afterPath, JsonSerializer.Serialize(new { run_id = name + "-after" }));
+            var transition = template.DeepClone().AsObject();
+            transition["id"] = name;
+            var second = name == "second";
+            if (second && mode == "elapsed-limit")
+                transition["action"] = new JsonObject { ["kind"] = "wait", ["idle_ms"] = 60_000 };
+            else if (!second || mode != "action-limit")
+                transition["action"] = new JsonObject { ["kind"] = "noop" };
+            var probes = transition["probes"]!.AsArray();
+            var after = probes[0]!.AsObject();
+            after["path"] = afterPath;
+            after["expected"] = second && mode == "failed-probe" ? "wrong" : name + "-after";
+            var before = after.DeepClone().AsObject();
+            before["phase"] = "before";
+            before["path"] = beforePath;
+            before["expected"] = name + "-before";
+            probes.Insert(0, before);
+            transitions.Add(transition);
+        }
+        if (mode == "action-limit") plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
+        if (mode == "elapsed-limit") plan["budgets"] = new JsonObject { ["max_elapsed_seconds"] = 2 };
+        var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "ordered-validate"));
+        Assert.True(validated["data"]?["can_run"]?.GetValue<bool>(), validated.ToJsonString());
+        var response = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "ordered-run"));
+        var data = Assert.IsType<JsonObject>(response["data"]);
+        var row = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(data["cases"])));
+        var results = Assert.IsType<JsonArray>(row["transitions"]);
+        const string probe = "file.json.run_id";
+        Assert.Equal(status, (string?)data["status"]);
+        Assert.Equal(status, (string?)row["status"]);
+        Assert.Equal(actionCount, (int?)data["action_count"]);
+        Assert.Equal(names.Take(transitionCount), results.Select(result => (string?)result?["id"]));
+        Assert.Equal("first-before", (string?)results[0]?["before"]?[probe]);
+        Assert.Equal("first-after", (string?)results[0]?["after"]?[probe]);
+        Assert.Equal(lastComplete + "-after", (string?)row["after"]?[probe]);
+        Assert.Equal(lastComplete + "-before", (string?)row["diff"]?[probe]?["from"]);
+        Assert.Equal(lastComplete + "-after", (string?)row["diff"]?[probe]?["to"]);
+        if (mode == "action-limit") Assert.Equal("action budget exhausted", (string?)row["reason"]);
+        if (mode == "elapsed-limit")
+        {
+            Assert.Equal("elapsed time budget exhausted", (string?)row["reason"]);
+            Assert.Equal("second-before", (string?)row["before"]?[probe]);
+            Assert.Empty(Assert.IsType<JsonObject>(results[1]?["after"]));
+            Assert.Empty(Assert.IsType<JsonObject>(results[1]?["diff"]));
+        }
+        if (mode == "failed-probe")
+            Assert.Equal("wrong", (string?)results[1]?["probes"]?["after"]?[0]?["expected"]);
+        Assert.Equal("PASS", (string?)data["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
     [InlineData("ready", "PASS")]
     [InlineData("wrong", "FAIL")]
     public async Task LegacyRuntimeSmoke_MultipleReadOnlyProbesCollectEveryResult(string expected, string status)
