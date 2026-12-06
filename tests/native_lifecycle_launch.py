@@ -394,16 +394,16 @@ def requested_generation(tool: str, arguments: dict[str, Any]) -> str | None:
 
 def tool_payload(tool: str, reply: dict[str, Any], *, launch_generation: str | None = None) -> tuple[bool, dict[str, Any]]:
     if tool in ("start_debug", "restart_debug"):
-        raw_text = [json.dumps(reply, ensure_ascii=False)]
+        reply_projections = [json.dumps(reply, ensure_ascii=False)]
         for block in reply.get("content") or []:
             if not isinstance(block, dict) or block.get("type") != "text" or not isinstance(text := block.get("text"), str):
                 continue
             try:
-                raw_text.append(json.dumps(json.loads(text), ensure_ascii=False))
+                reply_projections.append(json.dumps(json.loads(text), ensure_ascii=False))
             except json.JSONDecodeError:
-                pass  # Plain text is already represented in the original envelope.
+                continue
         values = (*SECRET_VALUES, INHERITED_ENV_VALUE, launch_generation)
-        require(not any(value and value in text for text in raw_text for value in values),
+        require(not any(value and value in text for text in reply_projections for value in values),
                 "The raw launch reply exposed a fixture environment value")
     return payload(reply)
 

@@ -212,7 +212,6 @@ def check_custody(rows, fixtures, candidate, old_failure, workspace, program, *,
     stock_observed = any(isinstance(row.get("imagePath"), str) and PureWindowsPath(row["imagePath"]) == stock
                          for row in stock_ancestors)
     if legacy_paths and all("imagePath" not in row for row in indexed.values()):
-        # Older captures retained the two projections of the same exe() observation separately.
         stock_observed = (len(stock_ancestors) == 1
                           and sum(row["image"].lower() == stock.name for row in indexed.values()) == 1
                           and {path for path in images if path.name.lower() == stock.name} == {stock})

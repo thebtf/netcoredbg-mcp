@@ -116,7 +116,6 @@ def require_running_window(
                        "The coarse released observation lacks a client round trip at least as long as requested")
         return "coarse-released-clock-unproven"
     if elapsed > client_elapsed_ms + observations.CLIENT_CLOCK_TOLERANCE_MS:
-        # The authenticated historical receipt crossed one coarse Windows clock tick.
         if (historical_coarse_clock and allow_coarse_minimum and window_ms == 1
                 and client_elapsed_ms >= window_ms
                 and elapsed <= math.ceil(observations.TIMER_GRANULARITY_MS)):

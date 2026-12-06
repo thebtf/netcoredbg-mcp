@@ -103,7 +103,6 @@ def test_activity_refuses_a_nearby_window_even_if_its_timing_is_consistent(repor
 
 def test_only_released_minimum_may_report_zero_without_proving_a_duration():
     record = activity_window(1)
-    # Released Windows reference in run 47589643109/1.
     record.update(startedAt=957.343, endedAt=957.343, elapsedMs=0.0)
     with pytest.raises(ValueError, match="do not establish a 1 ms window"):
         options.require_running_window(record, 42, 1, client_elapsed_ms=1.5)
@@ -127,7 +126,6 @@ def test_positive_window_cannot_exceed_the_client_round_trip():
 
 def test_historical_positive_coarse_receipt_stays_unproven_without_changing_its_readings():
     record = activity_window(1)
-    # Released Windows reference in run 47584377323/1.
     elapsed = 15.99999999996271
     record.update(startedAt=676.484, endedAt=676.5, elapsedMs=elapsed)
     with pytest.raises(ValueError, match="exceeds the client round trip"):
