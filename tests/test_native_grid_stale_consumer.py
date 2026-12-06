@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 
+from . import native_grid_stale_consumer as stale
 from .native_grid_stale_consumer import (
     GRID, REFUSAL, SCOPE, commit_with_immediate_sample, scope_tree_ids, verify_commit, verify_later_row_identity,
     verify_no_mutation, verify_scope_identity,
@@ -121,3 +122,76 @@ def test_stale_commit_rejects_inconclusive_or_effectful_receipts(replacement_id,
     else:
         with pytest.raises(ValueError, match=message):
             verify_commit(*args)
+
+
+def realize_grid(instance=2, *, target_container=None):
+    return {"automationId": GRID, "gridInstance": instance, "rowCount": 160, "selectionChanges": 0,
+            "selectedRowNames": [], "detachedSelection": [] if instance == 2 else None,
+            "anchor": {"rowIndex": 0, "name": "Virtual row 0", "containerMatchesItem": True, "containerId": 11},
+            "target": {"rowIndex": 120, "name": "Virtual row 120", "containerMatchesItem": target_container is not None,
+                       "containerId": target_container}}
+
+
+def test_realize_prepare_precondition_rejects_an_already_realized_original():
+    with pytest.raises(ValueError, match="offscreen"):
+        stale.offscreen_grid(realize_grid(1, target_container=120))
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    (None, None),
+    ("realized-before", "offscreen"),
+    ("realized-immediate", "offscreen"),
+    ("realized-settled", "offscreen"),
+    ("decoy-changed", "decoy changed"),
+    ("decoy-stale", "did not acknowledge"),
+    ("unknown", "authenticated stale-target refusal"),
+    ("wrong-refusal", "authenticated stale-target refusal"),
+    ("lost-reply", "lost Realize reply"),
+])
+def test_stale_realize_requires_reply_and_two_ordered_receiver_samples(failure, message):
+    before = realize_grid(target_container=120 if failure == "realized-before" else None)
+    decoy = {"pid": 18, "processStartTicks": "32", "handle": "4", "virtualGrid": realize_grid(1)}
+    witness = (1, {**decoy, "seq": 1, "sampledSeq": 1})
+    bound = {"pid": 7, "windows": {"main": {"hwnd": "2"}}}
+    transcript = []
+    case = {}
+
+    async def exchange(stage, request):
+        assert request == {"operation": "action", "elementRuntimeId": [42, 101]}
+        transcript.append(stage)
+        await asyncio.sleep(0)
+        transcript.append("reply")
+        if failure == "lost-reply":
+            raise ValueError("lost Realize reply")
+        if failure == "unknown":
+            return {"status": "unknown"}
+        if failure == "wrong-refusal":
+            return {"status": "refused", "code": "INVALID_TOOL_ARGUMENTS"}
+        return REFUSAL
+
+    async def sample(label):
+        transcript.append((label, "owned"))
+        realized = {"afterRealizeCommit": "realized-immediate", "realizeSettled": "realized-settled"}
+        return {"virtualGrid": realize_grid(target_container=120 if failure == realized[label] else None)}
+
+    async def sample_decoy(label):
+        transcript.append((label, "decoy"))
+        sequence = {"afterRealizeCommit": 2, "realizeSettled": 3}[label]
+        observed = {**decoy, "seq": sequence, "sampledSeq": sequence}
+        if failure == "decoy-changed" and sequence == 2:
+            observed["virtualGrid"] = realize_grid(1, target_container=120)
+        if failure == "decoy-stale" and sequence == 2:
+            observed = witness[1]
+        return sequence, observed
+
+    result = stale.commit_stale_realize(exchange, [42, 101], [42, 102], before, sample, sample_decoy,
+                                       witness, bound, case)
+    if message is None:
+        assert asyncio.run(result)[0] == 3
+    else:
+        with pytest.raises(ValueError, match=message):
+            asyncio.run(result)
+    assert transcript == ([] if failure == "realized-before" else [
+        "commit", "reply", ("afterRealizeCommit", "owned"), ("afterRealizeCommit", "decoy"),
+        ("realizeSettled", "owned"), ("realizeSettled", "decoy"),
+    ])

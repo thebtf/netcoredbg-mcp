@@ -1,4 +1,4 @@
-"""Prove the installed helper rejects stale Grid range commits without selecting any row."""
+"""Exercise installed transport refusals for stale Grid range and Realize commits."""
 
 import argparse
 import asyncio
@@ -19,7 +19,7 @@ from .native_grid_reads_consumer import action_body
 from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_virtualized_item_consumer import GRID, PROFILE, grid_sample
+from .native_virtualized_item_consumer import GRID, NAME, PROFILE, grid_sample
 from .native_window_discovery_consumer import (
     DecoyOracle, Oracle, call, read_observation, require_fresh_pair, state, tree_facts, wait_for_phase,
 )
@@ -69,6 +69,41 @@ def verify_commit(old_id, new_id, commit, response, before, after, terminal):
     require(commit == {"operation": "action", "elementRuntimeId": old_id}, "commit did not echo the exact old identity")
     require(response == REFUSAL, f"expected an authenticated stale-target refusal, received {response}")
     require(before == after == terminal, "replacement or detached receiver changed across stale commit")
+
+
+def offscreen_grid(grid):
+    require(grid["anchor"]["containerId"] is not None and grid["target"]["containerId"] is None,
+            f"grid did not preserve a realized anchor and offscreen {NAME}")
+    return grid
+
+
+async def commit_stale_realize(exchange, old_id, new_id, before, sample, sample_decoy, witness, bound, case):
+    offscreen_grid(before)
+    commit = {"operation": "action", "elementRuntimeId": old_id}
+    post_commit = {}
+    try:
+        response = await exchange("commit", commit)
+    finally:
+        for label in ("afterRealizeCommit", "realizeSettled"):
+            for receiver, capture in (("owned", sample), ("decoy", sample_decoy)):
+                try:
+                    post_commit[label, receiver] = await capture(label)
+                except Exception as error:
+                    case.setdefault("sampleErrors", {})[f"{label}/{receiver}"] = f"{type(error).__name__}: {error}"
+    require("sampleErrors" not in case, "could not observe both receivers after Realize commit")
+    after = offscreen_grid(grid_sample(post_commit["afterRealizeCommit", "owned"]))
+    terminal = offscreen_grid(grid_sample(post_commit["realizeSettled", "owned"]))
+    verify_commit(old_id, new_id, commit, response, before, after, terminal)
+
+    foreign_after = post_commit["afterRealizeCommit", "decoy"]
+    foreign_terminal = post_commit["realizeSettled", "decoy"]
+    for baseline, observed in ((witness, foreign_after), (foreign_after, foreign_terminal)):
+        require_fresh_pair(baseline, observed, bound)
+        require({key: value for key, value in baseline[1].items() if key not in ("seq", "sampledSeq")} ==
+                {key: value for key, value in observed[1].items() if key not in ("seq", "sampledSeq")},
+                "the decoy changed across the stale Realize commit")
+    case["status"] = "passed"
+    return foreign_terminal
 
 
 def verify_selection_unchanged(before, after):
@@ -355,6 +390,8 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     expectation = {"processIdentity": target["processIdentity"], "hwnd": hwnd, "rootRuntimeId": root["window"]["runtimeId"]}
     prepare = {**target, "operation": "prepare_action", "action": "grid_select_range", "selector": RANGE,
                "expectedTarget": expectation}
+    prepare_realize = {**prepare, "action": "realize_virtualized_item",
+                       "selector": {"container_automation_id": GRID, "prop_name": "Name", "value": NAME}}
     pipe = partial(bridge_pipe, paths, oracle_dir.parent, output, pipes, target=target)
     later = trace["laterRowReplacement"]
     await replace_later_row(pipe, partial(owned.sample, bound, later["owned"]), prepare, later)
@@ -362,16 +399,23 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     if scope_replacement:
         await replace_scope(pipe, partial(owned.sample, bound, scope["owned"]), target, prepare, scope)
 
-    before = ready_grid(await owned.sample(bound, samples, "beforePrepare", "restore-virtual-grid-later-row"))
+    sample = partial(owned.sample, bound, samples)
+    realize_case = trace["realizeReplacement"]
+    before = offscreen_grid(ready_grid(await sample("beforePrepare", "restore-virtual-grid-later-row")))
+    offscreen_grid(grid_sample(witness[1]))
     require(before["detachedSelection"] is None, "receiver started with a replaced grid")
     commit = None
     post_commit = {}
     try:
-        async with bridge_pipe(paths, oracle_dir.parent, output, pipes, "stale", target) as exchange:
+        async with pipe("stale") as exchange, pipe("realize-stale") as realize:
             old_id = prepared_id(await exchange("prepare", prepare))
             frozen = ready_grid(await owned.sample(bound, samples, "afterPrepare"))
             require(frozen == before, "prepare alone changed the original receiver")
-            replacement = await owned.sample(bound, samples, "replaced", "replace-virtual-grid")
+            realize_old_id = prepared_id(await realize("prepare", prepare_realize))
+            require(realize_old_id == old_id, "Realize did not prepare the same old Grid as range selection")
+            require(offscreen_grid(ready_grid(await sample("afterRealizePrepare"))) == frozen,
+                    "Realize prepare changed the original receiver")
+            replacement = await sample("replaced", "replace-virtual-grid")
             after = ready_grid(replacement)
             replaced = replacement["virtualGridReplacement"]
             require(replaced["seq"] == replacement["seq"] and replaced["oldGridDetached"] is True and
@@ -380,11 +424,19 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
                     {row["containerId"] for row in after["rangeRows"]}.isdisjoint(row["containerId"] for row in frozen["rangeRows"]),
                     "replacement did not detach the prepared grid and preserve the same observable range on a new grid")
             # A fresh prepare proves the replacement is eligible without authorizing a second commit.
-            async with bridge_pipe(paths, oracle_dir.parent, output, pipes, "replacement", target) as fresh:
+            offscreen_grid(after)
+            async with pipe("replacement") as fresh:
                 new_id = prepared_id(await fresh("prepare", prepare))
             require(old_id != new_id, "replacement still reported the old provider runtime identity")
-            pre_commit = ready_grid(await owned.sample(bound, samples, "beforeCommit"))
-            require(pre_commit == after, "fresh prepare changed the replacement or detached grid")
+            async with pipe("realize-replacement") as fresh:
+                realize_new_id = prepared_id(await fresh("prepare", prepare_realize))
+            require(realize_new_id == new_id, "fresh Realize did not prepare the same replacement Grid as range selection")
+            realize_before = offscreen_grid(ready_grid(await sample("beforeRealizeCommit")))
+            require(realize_before == after, "fresh prepares changed the replacement or detached grid")
+            realize_decoy = await commit_stale_realize(realize, realize_old_id, realize_new_id, realize_before, sample,
+                                                      sample_decoy, witness, bound, realize_case)
+            pre_commit = ready_grid(await sample("beforeCommit"))
+            require(pre_commit == after, "Realize proof changed the range commit's fixture baseline")
             commit = {"operation": "action", "elementRuntimeId": old_id}
             response = await exchange("commit", commit)
     finally:
@@ -400,7 +452,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     terminal = ready_grid(post_commit["settled", "owned"])
     foreign_after = post_commit["afterCommit", "decoy"]
     foreign_terminal = post_commit["settled", "decoy"]
-    require_fresh_pair(witness, foreign_after, bound)
+    require_fresh_pair(realize_decoy, foreign_after, bound)
     require_fresh_pair(foreign_after, foreign_terminal, bound)
     require(grid_sample(witness[1]) == grid_sample(foreign_after[1]) == grid_sample(foreign_terminal[1]),
             "the same-selector decoy grid changed during the internal proof")
@@ -447,6 +499,7 @@ def run(positive, scope_replacement):
     root.mkdir()
     trace = {"scope": "internal-packaged-action-transport", "pipes": {}, "owned": {}, "decoy": {},
              "internalTransportRefused": False, "ordinaryMcpSelected": False,
+             "realizeReplacement": {"status": "incomplete", "scope": "internal-packaged-action-transport"},
              "laterRowReplacement": {"status": "incomplete", "owned": {}},
              "scopeReplacement": {"status": "incomplete" if scope_replacement else "not-requested", "owned": {}}}
     try:
