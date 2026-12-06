@@ -12,7 +12,8 @@ internal readonly record struct LegacyRuntimeSmokeTracepointCleanup(int Removed,
 
 internal sealed record LegacyRuntimeSmokeCleanupScope(
     Func<Task<string?>> Stop,
-    Func<Task<(int? Count, string? Error)>> ObserveRegistry)
+    Func<Task<(int? Count, string? Error)>> ObserveRegistry,
+    Func<Task<string?>> ClearTraceLog)
 {
     internal Func<LegacySmokeV1Teardown, LegacyFixtureRestoreExecution?, Task<LegacySmokeV1CleanupObservation>>? FinishV1 { get; init; }
 }

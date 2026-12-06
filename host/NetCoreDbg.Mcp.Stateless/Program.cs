@@ -1214,10 +1214,7 @@ internal static partial class Program
                 }
                 if (name == ClearTraceLog)
                 {
-                    var cleared = _legacyTraceLog.Count;
-                    _legacyTraceDropCount += cleared;
-                    _legacyTraceLog.Clear();
-                    return LegacyResponse(new { cleared });
+                    return LegacyResponse(new { cleared = ClearLegacyTraceLogUnderGate() });
                 }
                 if (name is GroupCreate or GroupInspect or GroupClear)
                 {
@@ -4213,7 +4210,7 @@ internal static partial class Program
             }
 
             var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
-            var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan)
+            var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseTraceLogCleanup(plan)
                 ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId) : null;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
@@ -4224,7 +4221,7 @@ internal static partial class Program
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
                 FixtureProjectRoot = fixtureProjectRoot,
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
-                    ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry()) : null,
+                    ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry(), () => cleanup!.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
                     () => tracepoints!.Cleanup()) : null,
                 ProcessMetric = LegacyRuntimeSmokeFileRunner.UsesProcessMetric(plan)
@@ -4358,7 +4355,7 @@ internal static partial class Program
         {
             var tracepoints = LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
             var processMetrics = LegacyRuntimeSmokeFileRunner.UsesProcessMetric(plan);
-            var planCleanup = LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan);
+            var planCleanup = LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseTraceLogCleanup(plan);
             if (hygiene is null && fixtureProjectRoot is null && !tracepoints && !processMetrics && !planCleanup && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
             return new LegacyRuntimeSmokeEffect
             {
@@ -4413,12 +4410,7 @@ internal static partial class Program
                     return data;
                 }
                 if (validationError is not null) return HygieneResult("FAIL", "invalid file scope", validationError);
-                if (clearLog)
-                {
-                    clearedLog = _legacyTraceLog.Count;
-                    _legacyTraceDropCount += clearedLog;
-                    _legacyTraceLog.Clear();
-                }
+                if (clearLog) clearedLog = ClearLegacyTraceLogUnderGate();
                 bool InScope(string file) => breakpointFile is null || _legacyBreakpointPathComparer.Equals(file, breakpointFile);
                 var stoppedOnFailure = false;
                 if (clearPoints)
@@ -4640,6 +4632,14 @@ internal static partial class Program
             JsonObject Failure(string reason) => new() { ["status"] = "FAIL", ["reason"] = reason, ["checkpoint"] = step.Checkpoint };
         }
 
+        private int ClearLegacyTraceLogUnderGate()
+        {
+            int cleared = _legacyTraceLog.Count;
+            _legacyTraceDropCount += cleared;
+            _legacyTraceLog.Clear();
+            return cleared;
+        }
+
         private LegacyRuntimeSmokeCleanupScope CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false, RequestId requestId = default)
         {
             const string uncertain = "Debug session cleanup is unconfirmed.";
@@ -4758,7 +4758,20 @@ internal static partial class Program
                 }
                 finally { _legacyGate.Release(); }
             }
-            return new(Stop, ObserveRegistry) { FinishV1 = sequential ? FinishV1 : null };
+            async Task<string?> ClearOwnedTraceLog()
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    if (!HasScope()) return changed;
+                    if (sessionId is null && !LegacyIdleCleanupConfirmed()) return uncertain;
+                    ClearLegacyTraceLogUnderGate();
+                    return null;
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            return new(Stop, ObserveRegistry, ClearOwnedTraceLog) { FinishV1 = sequential ? FinishV1 : null };
         }
 
         private async ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?> CaptureLegacySmokeProcessMetricAsync(

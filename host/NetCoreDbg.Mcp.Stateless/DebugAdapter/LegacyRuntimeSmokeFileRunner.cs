@@ -16,17 +16,20 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Baseline supports debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore; plan cleanup also supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Baseline supports debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore and debug.trace_log.clear; plan cleanup also supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints,
-        List<LegacyFixtureRestoreRequest>? Restores);
+        PreparedCleanup? Cleanup);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
         int? WaitMs, int SettleMs);
 
-    private abstract record PlanCleanupStep;
-    private sealed record StopCleanupStep(string Mode) : PlanCleanupStep;
-    private sealed record FixtureCleanupStep(LegacyFixtureRestoreRequest Request) : PlanCleanupStep;
-    private sealed record PlanCleanup(List<PlanCleanupStep> Steps, int RegistryAssertions)
+    private abstract record CleanupStep;
+    private sealed record StopCleanupStep(string Mode) : CleanupStep;
+    private sealed record FixtureCleanupStep(LegacyFixtureRestoreRequest Request) : CleanupStep;
+    private sealed record TraceLogClearStep : CleanupStep;
+    private static readonly TraceLogClearStep ClearTraceLogStep = new();
+    private const string TraceLogClearKind = "debug.trace_log.clear";
+    private sealed record PreparedCleanup(List<CleanupStep> Steps, int RegistryAssertions)
     {
         internal int Count => Steps.Count + RegistryAssertions;
     }
@@ -61,7 +64,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static JsonObject Validate(JsonNode? plan) => LegacyRuntimeSmokeV1.IsPlan(plan)
         ? LegacyRuntimeSmokeV1.Validate(plan!.AsObject()) : Prepare(plan, out _, out _, out _);
 
-    private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PlanCleanup? planCleanup,
+    private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PreparedCleanup? planCleanup,
         out List<BaselineStep>? baseline)
     {
         executable = [];
@@ -91,7 +94,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     }
 
     private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable,
-        out PlanCleanup? planCleanup, out List<BaselineStep>? baseline)
+        out PreparedCleanup? planCleanup, out List<BaselineStep>? baseline)
     {
         planCleanup = null;
         baseline = null;
@@ -101,7 +104,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (baseline?.Exists(static step => step is BaselineLaunchStep) == true && root.ContainsKey("diagnostics"))
             return "baseline launch does not support diagnostic launch metadata";
         if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
-            return "only plan cleanup with up to 16 debug.stop, process.registry.assert_empty or fixture.restore steps is supported";
+            return "only plan cleanup with up to 16 debug.stop, process.registry.assert_empty, fixture.restore or debug.trace_log.clear steps is supported";
         if (root.TryGetPropertyValue("diagnostics", out var diagnosticMetadata) &&
             (!JsonNode.DeepEquals(diagnosticMetadata, new JsonObject
             {
@@ -170,17 +173,22 @@ internal static class LegacyRuntimeSmokeFileRunner
                 prepared.Add(new SmokeTransition(transition, before, after, waitMs, settleMs));
             }
             HashSet<JsonObject>? guardedTracepoints = null;
-            List<LegacyFixtureRestoreRequest>? restores = null;
+            List<CleanupStep>? cleanupSteps = null;
             if (item.TryGetPropertyValue("cleanup", out var cleanup))
             {
                 if (cleanup is not JsonArray steps) return "cleanup must be a list";
-                for (int index = 0; index < steps.Count; index++)
+                for (int index = steps.Count - 1; index >= 0; index--)
                 {
+                    if (steps[index] is JsonObject clear && IsTraceLogClear(clear))
+                    {
+                        (cleanupSteps ??= []).Add(ClearTraceLogStep);
+                        continue;
+                    }
                     if (steps[index] is JsonObject fixture && Text(fixture["kind"]) == BaselineRestoreKind)
                     {
                         if (TryCleanupRestore(fixture, $"cases[{executable.Count}].cleanup[{index}]") is not { } restore)
                             return "fixture.restore cleanup requires path and baseline_file";
-                        (restores ??= []).Add(restore);
+                        (cleanupSteps ??= []).Add(new FixtureCleanupStep(restore));
                         continue;
                     }
                     if (steps[index] is not JsonObject request || !Only(request, "kind", "file", "line", "id")
@@ -198,7 +206,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (!matched) return "tracepoint cleanup does not match a probe in this case";
                 }
             }
-            executable.Add(new SmokeCase(item, prepared, guardedTracepoints, restores));
+            executable.Add(new SmokeCase(item, prepared, guardedTracepoints, cleanupSteps is null ? null : new(cleanupSteps, 0)));
         }
         return null;
     }
@@ -280,14 +288,14 @@ internal static class LegacyRuntimeSmokeFileRunner
         return null;
     }
 
-    private static bool TryPreparePlanCleanup(JsonObject cleanup, out PlanCleanup? prepared)
+    private static bool TryPreparePlanCleanup(JsonObject cleanup, out PreparedCleanup? prepared)
     {
         prepared = null;
         if (!Only(cleanup, "steps")) return false;
         if (!cleanup.TryGetPropertyValue("steps", out var raw)) return true;
         if (raw is not JsonArray { Count: <= 16 } steps) return false;
         if (steps.Count == 0) return true;
-        var ordered = new List<PlanCleanupStep>(steps.Count);
+        var ordered = new List<CleanupStep>(steps.Count);
         int assertions = 0;
         for (int i = steps.Count - 1; i >= 0; i--)
         {
@@ -302,6 +310,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                 case BaselineRestoreKind when TryCleanupRestore(step, $"cleanup.steps[{i}]") is { } restore:
                     ordered.Add(new FixtureCleanupStep(restore));
                     break;
+                case TraceLogClearKind when IsTraceLogClear(step):
+                    ordered.Add(ClearTraceLogStep);
+                    break;
                 case "process.registry.assert_empty" when Only(step, "kind"):
                     assertions++;
                     break;
@@ -312,6 +323,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         prepared = new(ordered, assertions);
         return true;
     }
+
+    private static bool IsTraceLogClear(JsonObject step) => Text(step["kind"]) == TraceLogClearKind && Only(step, "kind");
 
     private static LegacyFixtureRestoreRequest? TryCleanupRestore(JsonObject step, string location) =>
         Only(step, "kind", "path", "baseline_file") && Text(step["path"]) is { Length: > 0 } path &&
@@ -477,12 +490,18 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesBaselineLaunch(JsonNode? plan) => BaselineSteps(plan, BaselineLaunchKind).Any();
     internal static bool UsesBaselineHygiene(JsonNode? plan) => BaselineSteps(plan, BaselineHygieneKind).Any();
     internal static bool UsesFixtureRestore(JsonNode? plan) => plan is JsonObject root && Text(root["schema"]) == "netcoredbg.runtime_smoke.v2" &&
-        (BaselineSteps(plan, BaselineRestoreKind).Any() || root["cleanup"] is JsonObject cleanup && HasFixtureCleanup(cleanup["steps"]) ||
-         root["cases"] is JsonArray cases && cases.OfType<JsonObject>().Any(static item => HasFixtureCleanup(item["cleanup"])) ||
-         root["generate"] is JsonObject generate && generate["template"] is JsonObject template && HasFixtureCleanup(template["cleanup"]));
+        (BaselineSteps(plan, BaselineRestoreKind).Any() || root["cleanup"] is JsonObject cleanup && HasCleanupKind(cleanup["steps"], BaselineRestoreKind) ||
+         HasCaseCleanup(root, BaselineRestoreKind));
 
-    private static bool HasFixtureCleanup(JsonNode? node) => node is JsonArray steps &&
-        steps.OfType<JsonObject>().Any(static step => Text(step["kind"]) == BaselineRestoreKind);
+    internal static bool UsesCaseTraceLogCleanup(JsonNode? plan) => plan is JsonObject root && Text(root["schema"]) == "netcoredbg.runtime_smoke.v2" &&
+        HasCaseCleanup(root, TraceLogClearKind);
+
+    private static bool HasCaseCleanup(JsonObject root, string kind) =>
+        (root["cases"] is JsonArray cases && cases.OfType<JsonObject>().Any(item => HasCleanupKind(item["cleanup"], kind))) ||
+        (root["generate"] is JsonObject generate && generate["template"] is JsonObject template && HasCleanupKind(template["cleanup"], kind));
+
+    private static bool HasCleanupKind(JsonNode? node, string kind) => node is JsonArray steps &&
+        steps.OfType<JsonObject>().Any(step => Text(step["kind"]) == kind);
 
     internal static bool RequiresProjectRoot(JsonNode? plan) => UsesOwnedLaunch(plan) || UsesAppDiagnostics(plan) || UsesFixtureRestore(plan) ||
         LegacyRuntimeSmokeV1.UsesFreshness(plan) || LegacyRuntimeSmokeV1.UsesHygiene(plan) || LegacyRuntimeSmokeV1.UsesRestore(plan) ||
@@ -507,7 +526,8 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (LegacyRuntimeSmokeV1.IsPlan(plan))
             return await LegacyRuntimeSmokeV1.RunAsync(plan!.AsObject(), effect, cancellationToken).ConfigureAwait(false);
         bool usesFixtureRestore = UsesFixtureRestore(plan);
-        if (!usesFixtureRestore && !UsesPlanCleanup(plan)) cancellationToken.ThrowIfCancellationRequested();
+        bool usesCaseCleanup = usesFixtureRestore || UsesCaseTraceLogCleanup(plan);
+        if (!usesCaseCleanup && !UsesPlanCleanup(plan)) cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.StartNew();
         JsonObject admission = Prepare(plan, out var executable, out var planCleanup, out var baseline);
         if (Text(admission["status"]) != "PASS")
@@ -802,7 +822,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             traceCleanup = await tracepoints.Cleanup().ConfigureAwait(false);
                             effect!.RecordTracepointCleanup(traceCleanup);
                         }
-                        await RestoreCaseFixturesAsync(item, caseCleanup).ConfigureAwait(false);
+                        await ApplyCaseCleanupAsync(item, caseCleanup).ConfigureAwait(false);
                     }
                 }
 
@@ -853,20 +873,18 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             finished.Cancel();
             await deadline.ConfigureAwait(false);
-            if (cancellationToken.IsCancellationRequested && fixtures is not null)
+            if (cancellationToken.IsCancellationRequested && usesCaseCleanup)
                 while (nextCase < executable.Count)
-                    await RestoreCaseFixturesAsync(executable[nextCase++], null).ConfigureAwait(false);
+                    await ApplyCaseCleanupAsync(executable[nextCase++], null).ConfigureAwait(false);
             if (planCleanup is not null)
             {
-                var observedCleanup = await ExecutePlanCleanupAsync(planCleanup, effect?.PlanCleanup, fixtures).ConfigureAwait(false);
+                var observedCleanup = await ExecuteCleanupAsync(planCleanup, effect?.PlanCleanup, fixtures).ConfigureAwait(false);
                 MergePlanCleanup(cleanup, observedCleanup);
-                if (effect is not null) effect.PlanCleanupEvidence = cleanup;
             }
             if (effect is { BaselineCleanupUnconfirmed: true })
             {
                 cleanup["status"] = "FAIL";
                 cleanup["failures"]!.AsArray().Add("Debug session startup cleanup is unconfirmed.");
-                effect.PlanCleanupEvidence = cleanup;
             }
             if (fixtures?.HasUnconfirmedWrite == true)
             {
@@ -876,7 +894,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                     ["kind"] = BaselineRestoreKind, ["reason"] = "Fixture write is unconfirmed; do not retry automatically.",
                 });
             }
-            if (effect is not null && fixtures is not null) effect.PlanCleanupEvidence = cleanup;
+            if (effect is not null && (usesCaseCleanup || planCleanup is not null || effect.BaselineCleanupUnconfirmed))
+                effect.PlanCleanupEvidence = cleanup;
         }
         cancellationToken.ThrowIfCancellationRequested();
         if (Text(cleanup["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE" or "INVALID_SETUP"))
@@ -884,13 +903,11 @@ internal static class LegacyRuntimeSmokeFileRunner
         UpdateSummary();
         return result;
 
-        async Task RestoreCaseFixturesAsync(SmokeCase item, JsonObject? caseCleanup)
+        async Task ApplyCaseCleanupAsync(SmokeCase item, JsonObject? caseCleanup)
         {
-            if (item.Restores is not { } restores) return;
-            var observed = Cleanup();
-            for (int index = restores.Count - 1; index >= 0; index--)
-                await RestoreCleanupAsync(fixtures, restores[index], admit: true, observed).ConfigureAwait(false);
-            MergeCaseRestoreCleanup(Text(item.Data["id"]) ?? "", caseCleanup, cleanup, observed);
+            if (item.Cleanup is not { } declared) return;
+            var observed = await ExecuteCleanupAsync(declared, effect?.PlanCleanup, fixtures).ConfigureAwait(false);
+            MergeCaseCleanup(Text(item.Data["id"]) ?? "", caseCleanup, cleanup, observed);
         }
 
         bool DeadlineExpired() => maxSeconds is double limit &&
@@ -1030,7 +1047,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         });
     }
 
-    private static void MergeCaseRestoreCleanup(string caseId, JsonObject? item, JsonObject plan, JsonObject restored)
+    private static void MergeCaseCleanup(string caseId, JsonObject? item, JsonObject plan, JsonObject restored)
     {
         var attempted = restored["attempted"]!.AsArray();
         foreach (var attempt in attempted) plan["attempted"]!.AsArray().Add($"case:{caseId}:{Text(attempt)}");
@@ -1047,7 +1064,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         });
     }
 
-    private static async Task<JsonObject> ExecutePlanCleanupAsync(PlanCleanup plan, LegacyRuntimeSmokeCleanupScope? scope, FixtureEffects? fixtures)
+    private static async Task<JsonObject> ExecuteCleanupAsync(PreparedCleanup plan, LegacyRuntimeSmokeCleanupScope? scope, FixtureEffects? fixtures)
     {
         var cleanup = Cleanup();
         var attempted = cleanup["attempted"]!.AsArray();
@@ -1059,6 +1076,13 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (step is FixtureCleanupStep restore)
             {
                 await RestoreCleanupAsync(fixtures, restore.Request, admit: true, cleanup).ConfigureAwait(false);
+                continue;
+            }
+            if (step is TraceLogClearStep)
+            {
+                attempted.Add(TraceLogClearKind);
+                var error = scope is null ? "trace log cleanup service unavailable" : await scope.ClearTraceLog().ConfigureAwait(false);
+                if (error is not null) AddFailure(TraceLogClearKind, new JsonObject { ["status"] = "FAIL", ["reason"] = error });
                 continue;
             }
             var mode = ((StopCleanupStep)step).Mode;

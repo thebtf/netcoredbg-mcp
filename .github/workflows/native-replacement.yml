@@ -1046,7 +1046,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_TraceLogCleanup|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal|FullyQualifiedName~LegacyRuntimeSmoke_V1StopBeforeFirstStep|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan'
+          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_TraceLogCleanup|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal|FullyQualifiedName~LegacyRuntimeSmoke_V1StopBeforeFirstStep|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Exercise only the fixture file handle boundary
