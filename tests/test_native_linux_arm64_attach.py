@@ -1,8 +1,54 @@
 import copy
+import sys
+from contextlib import nullcontext
+from pathlib import Path, PurePosixPath
 
 import pytest
 
+from . import native_linux_arm64_attach as runner
 from .native_linux_arm64_attach import MUX_OWNER, require_platform_refusal
+from .native_lifecycle_launch import child_environment
+
+
+@pytest.mark.parametrize("socket_name", [
+    "dotnet-diagnostic-3179-127289-socket",
+    "dotnet-diagnostic-4194304-99999999-socket",
+])
+def test_arm_fixture_leaves_room_for_full_adapter_socket(tmp_path, monkeypatch, socket_name):
+    def scratch(*, prefix, dir):
+        assert dir == "/tmp"
+        path = tmp_path / f"{prefix}1g3d3lvd"
+        path.mkdir()
+        return nullcontext(path)
+
+    async def observe(inputs):
+        env = child_environment(inputs.root, inputs.entry, inputs.debugger, None)
+        temp = PurePosixPath("/tmp", *Path(env["TMPDIR"]).relative_to(tmp_path).parts)
+        socket = temp / ("netcoredbg-clr-" + "0" * 32) / socket_name
+        assert len(str(socket).encode("utf-8")) < 108, socket
+
+    stock = dict.fromkeys(("release", "name", "size", "digest", "sha256", "architecture"))
+    program = Path(__file__)
+
+    def stock_adapter(_platform, _work, _output, record):
+        record["stock"] = stock
+        return program
+
+    (tmp_path / "evidence").mkdir()
+    monkeypatch.setattr(sys, "argv", ["arm-attach", "reference.zip"])
+    for key, value in {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": "abc",
+                       "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(runner.os, "getuid", lambda: 1001, raising=False)
+    monkeypatch.setattr(runner.os, "geteuid", lambda: 1001, raising=False)
+    monkeypatch.setattr(runner, "admit", lambda _: None)
+    monkeypatch.setattr(runner, "prepare", lambda _platform, *, fixture: (tmp_path, {"host": program}))
+    monkeypatch.setattr(runner, "frozen_observation", lambda _: {"stock": stock, "fixtureSources": {}})
+    monkeypatch.setattr(runner, "stock", stock_adapter)
+    monkeypatch.setattr(runner, "build_fixture", lambda *_: (program, {}))
+    monkeypatch.setattr(runner, "TemporaryDirectory", scratch)
+    monkeypatch.setattr(runner, "observe", observe)
+    runner.main()
 
 
 @pytest.fixture

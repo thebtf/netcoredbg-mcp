@@ -88,7 +88,8 @@ def main() -> int:
               "frozenReference": REFERENCE, "runtimeVersion": RUNTIME, "productStatus": "NOT_QUALIFIED",
               "verdict": "setup-or-inconclusive"}
     try:
-        with TemporaryDirectory(prefix="n10-", dir="/tmp") as scratch:
+        # The stock adapter binds its CLR diagnostic socket below work/tmp/netcoredbg-clr-<guid>.
+        with TemporaryDirectory(prefix="", dir="/tmp") as scratch:
             work = Path(scratch).resolve(strict=True)
             debugger = stock(PLATFORM, work, output, record)
             keys = ("release", "name", "size", "digest", "sha256", "architecture")
@@ -99,11 +100,9 @@ def main() -> int:
             record.update(fixtureSources=sources, fixtureSha256=sha256(program))
             capture = output / "candidate"
             capture.mkdir()
-            session_root = work / "r"
-            session_root.mkdir()
             installed = Path(candidate["host"])
             inputs = Inputs("native", PLATFORM, installed, ["--legacy-compat"], debugger, program,
-                            session_root, capture, record["sourceSha"], "attach")
+                            work, capture, record["sourceSha"], "attach")
             try:
                 asyncio.run(observe(inputs))
                 record["verdict"] = ATTACHED
@@ -116,7 +115,7 @@ def main() -> int:
                 record["verdict"] = "observed-native-platform-refusal"
                 raise
             finally:
-                oracle = session_root / "attach-oracle"
+                oracle = work / "attach-oracle"
                 if oracle.is_dir():
                     shutil.copytree(oracle, capture / "attach-oracle")
     finally:
