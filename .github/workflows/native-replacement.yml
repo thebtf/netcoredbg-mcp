@@ -85,6 +85,7 @@ on:
             NCD-040,
             NCD-041,
             NCD-042,
+            NCD-044,
             NCD-046,
           ]
         default: NCD-027
@@ -891,6 +892,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
+
+  smoke-plan-files:
+    name: Smoke plan file paths / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && inputs.scope == 'preflight'
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            image: windows-latest
+          - platform: linux-x64
+            image: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Exercise published plan file arguments without a desktop
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Retain the original focused results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-plan-path
+          if-no-files-found: warn
 
   monitor-data:
     name: Monitor contracts / windows-x64

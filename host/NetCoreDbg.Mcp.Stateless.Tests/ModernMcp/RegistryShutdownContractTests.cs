@@ -1540,15 +1540,87 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
-    [Fact]
-    public async Task LegacyRuntimeSmoke_PlanPathIsExplicitlyBlocked()
+    [Theory]
+    [InlineData("json")]
+    [InlineData("YML")]
+    public async Task LegacyRuntimeSmoke_PlanPathValidatesThenRunsTheSamePlan(string extension)
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
         harness.EnableLegacyCompat();
-        var response = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
-            new JsonObject { ["plan_path"] = "plan.json" }, "smoke-plan-path"));
-        Assert.Equal("BLOCKED", response["data"]?["status"]?.GetValue<string>());
-        Assert.False(response["data"]?["can_run"]?.GetValue<bool>());
+        harness.SetProjectRoot(root);
+        var marker = Path.Combine(root, "marker.json");
+        var path = Path.Combine(root, $"plan.{extension}");
+        var plan = FileJsonSmokePlan(marker, "ready");
+        await File.WriteAllTextAsync(path, extension == "json" ? plan.ToJsonString() : $$"""
+            schema: netcoredbg.runtime_smoke.v2
+            cases:
+            - id: state-only
+              transitions:
+              - settle: { idle_ms: 0 }
+                probes:
+                - kind: file.json
+                  phase: after
+                  name: run_id
+                  path: {{JsonSerializer.Serialize(marker)}}
+                  jsonpath: $.run_id
+                  expected: ready
+            """);
+
+        var byFile = new JsonObject { ["plan_path"] = Path.GetFileName(path) };
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", byFile, "plan-file-validation"));
+        var inline = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan }, "plan-inline-validation"));
+        Assert.False(File.Exists(marker));
+        Assert.True(validation["data"]?["can_run"]?.GetValue<bool>());
+        Assert.Equal(inline["data"]?["case_count"]?.GetValue<int>(), validation["data"]?["case_count"]?.GetValue<int>());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal("file", validation["data"]?["plan_source"]?["kind"]?.GetValue<string>());
+        Assert.Equal(path, validation["data"]?["plan_source"]?["path"]?.GetValue<string>());
+        Assert.Equal(extension == "json" ? "json" : "yaml", validation["data"]?["plan_source"]?["format"]?.GetValue<string>());
+
+        await File.WriteAllTextAsync(marker, """{"run_id":"ready"}""");
+        var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan", byFile, "plan-file-run"));
+        var runId = Assert.IsType<string>(started["data"]?["run_id"]?.GetValue<string>());
+        Assert.Equal(path, started["data"]?["validation"]?["plan_source"]?["path"]?.GetValue<string>());
+        var waited = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "plan-file-result").WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("PASS", waited["data"]?["status"]?.GetValue<string>());
+        Assert.Equal("ready", waited["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?.GetValue<string>());
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData("outside.json", "plan_path validation failed")]
+    [InlineData("missing.json", "plan_path read failed")]
+    [InlineData("bad.json", "plan_path JSON parse failed")]
+    [InlineData("bad.yml", "plan_path YAML parse failed")]
+    [InlineData("list.yml", "plan_path YAML root must be an object")]
+    public async Task LegacyRuntimeSmoke_PlanPathRefusesInvalidFileBeforeRun(string name, string error)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        var scratch = Path.GetDirectoryName(harness.ProgramPath)!;
+        var root = Path.Combine(scratch, "project");
+        Directory.CreateDirectory(root);
+        harness.EnableLegacyCompat();
+        harness.SetProjectRoot(root);
+        var marker = Path.Combine(scratch, "marker.json");
+        await File.WriteAllTextAsync(marker, """{"run_id":"ready"}""");
+        await File.WriteAllTextAsync(Path.Combine(scratch, "outside.json"), FileJsonSmokePlan(marker, "ready").ToJsonString());
+        await File.WriteAllTextAsync(Path.Combine(root, "bad.json"), "{");
+        await File.WriteAllTextAsync(Path.Combine(root, "bad.yml"), "schema: [");
+        await File.WriteAllTextAsync(Path.Combine(root, "list.yml"), "- not an object");
+        var requested = name == "outside.json" ? Path.Combine("..", name) : name;
+        foreach (var tool in new[] { "runtime_smoke_validate_plan", "runtime_smoke_run_plan" })
+        {
+            var response = Content(await harness.CallLegacyAsync(tool,
+                new JsonObject { ["plan_path"] = requested }, "bad-plan-" + tool));
+            Assert.Equal("INVALID_SETUP", response["data"]?["status"]?.GetValue<string>());
+            Assert.False(response["data"]?["can_run"]?.GetValue<bool>());
+            Assert.Null(response["data"]?["run_id"]);
+            var messages = Assert.IsType<JsonArray>(response["data"]?["validation_errors"]);
+            Assert.StartsWith(error, Assert.Single(messages)!.GetValue<string>());
+        }
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
