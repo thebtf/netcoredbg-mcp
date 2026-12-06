@@ -16,24 +16,30 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file and output sources. file.json, debug.tracepoint, process.metric, file-only oracle_pack and explicit app_diagnostics.wait_json support before and after phases; probes using output and debug.evaluate are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file and output sources. file.json, debug.tracepoint, process.metric, file-only oracle_pack and explicit app_diagnostics.wait_json support before and after phases; probes using output and debug.evaluate are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; case cleanup removes only its own tracepoints; plan cleanup supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
         int? WaitMs, int SettleMs);
 
-    internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _);
+    private sealed record PlanCleanup(List<string> StopModes, int RegistryAssertions)
+    {
+        internal int Count => StopModes.Count + RegistryAssertions;
+    }
 
-    private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable)
+    internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _, out _);
+
+    private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PlanCleanup? planCleanup)
     {
         executable = [];
+        planCleanup = null;
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
         result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric", "oracle_pack", "app_diagnostics");
         result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
-        string? reason = Unsupported(plan, generated, executable);
+        string? reason = Unsupported(plan, generated, executable, out planCleanup);
         if (reason is not null)
         {
             result["status"] = "BLOCKED";
@@ -50,10 +56,13 @@ internal static class LegacyRuntimeSmokeFileRunner
         return result;
     }
 
-    private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable)
+    private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable, out PlanCleanup? planCleanup)
     {
+        planCleanup = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
-        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics")) return "unsupported plan field";
+        if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup")) return "unsupported plan field";
+        if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
+            return "only plan cleanup with up to 16 debug.stop or process.registry.assert_empty steps is supported";
         if (root.TryGetPropertyValue("diagnostics", out var diagnosticMetadata) &&
             (!JsonNode.DeepEquals(diagnosticMetadata, new JsonObject
             {
@@ -102,20 +111,19 @@ internal static class LegacyRuntimeSmokeFileRunner
                         settleMs = 0;
                     }
                 }
-                if (transition["probes"] is not JsonArray { Count: >= 1 and <= 16 } probes) return "one to 16 probes are supported";
+                var probes = transition["probes"] as IEnumerable<JsonNode?>;
                 var before = new List<JsonObject>();
                 var after = new List<JsonObject>();
-                probeCount += probes.Count;
-                if (probeCount > 16) return "one to 16 probes per case are supported";
-                foreach (var probeNode in probes)
+                foreach (var probeNode in probes ?? [])
                 {
+                    if (++probeCount > 16) return "up to 16 probes per case are supported";
                     if (probeNode is not JsonObject candidate) return "each probe must be an object";
                     string? reason = UnsupportedProbe(candidate);
                     if (reason is not null) return reason;
                     if (Text(candidate["kind"]) == "oracle_pack" && candidate["sources"] is JsonArray sources)
                     {
                         probeCount += sources.Count;
-                        if (probeCount > 16) return "one to 16 probes per case are supported";
+                        if (probeCount > 16) return "up to 16 probes per case are supported";
                     }
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
@@ -133,7 +141,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         return "only cleanup of a tracepoint requested by this case is supported";
                     var pathComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                     bool matched = false;
-                    foreach (var probe in prepared.SelectMany(transition => transition.Data["probes"]!.AsArray()).OfType<JsonObject>())
+                    foreach (var probe in prepared.SelectMany(transition => transition.Before.Concat(transition.After)))
                     {
                         if (Text(probe["kind"]) != "debug.tracepoint" || !TryTracepointLocation(probe, out var probeFile, out var probeLine)
                             || probeLine != guardLine || !pathComparer.Equals(probeFile, guardFile)) continue;
@@ -146,6 +154,36 @@ internal static class LegacyRuntimeSmokeFileRunner
             executable.Add(new SmokeCase(item, prepared, guardedTracepoints));
         }
         return null;
+    }
+
+    private static bool TryPreparePlanCleanup(JsonObject cleanup, out PlanCleanup? prepared)
+    {
+        prepared = null;
+        if (!Only(cleanup, "steps")) return false;
+        if (!cleanup.TryGetPropertyValue("steps", out var raw)) return true;
+        if (raw is not JsonArray { Count: <= 16 } steps) return false;
+        if (steps.Count == 0) return true;
+        var stopModes = new List<string>();
+        int assertions = 0;
+        for (int i = steps.Count - 1; i >= 0; i--)
+        {
+            if (steps[i] is not JsonObject step) return false;
+            switch (Text(step["kind"]))
+            {
+                case "debug.stop" when Only(step, "kind", "mode"):
+                    var mode = Text(step["mode"]);
+                    if ((step["mode"] is not null && mode is null) || mode is { Length: > 128 }) return false;
+                    stopModes.Add(string.IsNullOrEmpty(mode) ? "graceful" : mode);
+                    break;
+                case "process.registry.assert_empty" when Only(step, "kind"):
+                    assertions++;
+                    break;
+                default:
+                    return false;
+            }
+        }
+        prepared = new(stopModes, assertions);
+        return true;
     }
 
     private static bool TryWaitDuration(JsonObject action, out int duration)
@@ -304,6 +342,8 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
     internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
+    internal static bool UsesPlanCleanup(JsonNode? plan) => plan is JsonObject root &&
+        root["cleanup"] is JsonObject cleanup && cleanup["steps"] is JsonArray { Count: > 0 };
     internal static bool UsesAppDiagnostics(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "app_diagnostics");
 
     private static bool Patterns(JsonNode? node) => node is null ||
@@ -315,9 +355,9 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static async Task<JsonObject> RunAsync(JsonNode? plan, CancellationToken cancellationToken,
         Func<JsonObject, CancellationToken, Task<JsonObject>>? probeObserver, LegacyRuntimeSmokeEffect? effect = null)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (!UsesPlanCleanup(plan)) cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.StartNew();
-        JsonObject admission = Prepare(plan, out var executable);
+        JsonObject admission = Prepare(plan, out var executable, out var planCleanup);
         if (Text(admission["status"]) != "PASS")
         {
             admission["cleanup"] = Cleanup();
@@ -628,8 +668,16 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             finished.Cancel();
             await deadline.ConfigureAwait(false);
+            if (planCleanup is not null)
+            {
+                var observedCleanup = await ExecutePlanCleanupAsync(planCleanup, effect?.PlanCleanup).ConfigureAwait(false);
+                if (effect is not null) effect.PlanCleanupEvidence = observedCleanup;
+                MergePlanCleanup(cleanup, observedCleanup);
+            }
         }
         cancellationToken.ThrowIfCancellationRequested();
+        if (Text(cleanup["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE"))
+            (status, reason) = ("FAIL", "teardown failed");
         UpdateSummary();
         return result;
 
@@ -645,7 +693,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         bool FitsEvidence()
         {
             UpdateSummary();
-            return BoundedBytes(result, MaxEvidenceBytes - 1024) is not null;
+            return BoundedBytes(result, MaxEvidenceBytes - 1024 * (1 + (planCleanup?.Count ?? 0))) is not null;
         }
 
         void UpdateSummary()
@@ -670,6 +718,72 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (result["case_evidence_omitted"] is { } omitted) compact["case_evidence_omitted"] = omitted.DeepClone();
             result["compact"] = compact;
         }
+    }
+
+    private static async Task<JsonObject> ExecutePlanCleanupAsync(PlanCleanup plan, LegacyRuntimeSmokeCleanupScope? scope)
+    {
+        var cleanup = Cleanup();
+        var attempted = cleanup["attempted"]!.AsArray();
+        var failures = cleanup["failures"]!.AsArray();
+        var stopAttempted = false;
+        string? stopError = null;
+        foreach (string mode in plan.StopModes)
+        {
+            attempted.Add("debug.stop:" + mode);
+            JsonObject observation;
+            if (mode == "graceful")
+            {
+                if (!stopAttempted)
+                {
+                    stopAttempted = true;
+                    stopError = scope is null ? "debug stop service unavailable" : await scope.Stop().ConfigureAwait(false);
+                }
+                observation = stopError is null
+                    ? new JsonObject { ["status"] = "PASS", ["mode"] = mode, ["result"] = new JsonObject { ["success"] = true } }
+                    : new JsonObject { ["status"] = "FAIL", ["mode"] = mode, ["reason"] = stopError };
+            }
+            else
+            {
+                observation = new JsonObject
+                {
+                    ["status"] = "BLOCKED",
+                    ["reason"] = "unsupported debug.stop mode: " + mode,
+                    ["requested"] = new JsonObject { ["adapter"] = "debug.stop" },
+                    ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("debug.stop") },
+                    ["next_step"] = "Connect a service adapter for debug.stop.",
+                };
+            }
+            cleanup["debug_stop"] = new JsonObject { ["status"] = Text(observation["status"]), ["mode"] = mode, ["result"] = observation };
+            if (Text(observation["status"]) != "PASS") AddFailure("debug.stop", observation.DeepClone());
+        }
+        for (int i = 0; i < plan.RegistryAssertions; i++)
+        {
+            const string registry = "process.registry.assert_empty";
+            attempted.Add(registry);
+            (int? count, string? error) = scope is null ? (null, "process registry service unavailable")
+                : await scope.ObserveRegistry().ConfigureAwait(false);
+            if (count is int observed) cleanup["process_registry_after"] = observed;
+            if (error is null && count == 0) continue;
+            var failure = new JsonObject { ["status"] = "FAIL", ["reason"] = error ?? "process registry not empty" };
+            if (count is int live) failure["count"] = live;
+            AddFailure(registry, failure);
+        }
+        return cleanup;
+
+        void AddFailure(string kind, JsonNode observation)
+        {
+            cleanup["status"] = "FAIL";
+            failures.Add(new JsonObject { ["kind"] = kind, ["reason"] = Text(observation["reason"]), ["result"] = observation });
+        }
+    }
+
+    internal static void MergePlanCleanup(JsonObject cleanup, JsonObject plan)
+    {
+        foreach (var attempt in plan["attempted"]!.AsArray()) cleanup["attempted"]!.AsArray().Add(attempt?.DeepClone());
+        foreach (var failure in plan["failures"]!.AsArray()) cleanup["failures"]!.AsArray().Add(failure?.DeepClone());
+        if (Text(plan["status"]) == "FAIL") cleanup["status"] = "FAIL";
+        cleanup["debug_stop"] = plan["debug_stop"]?.DeepClone();
+        cleanup["process_registry_after"] = plan["process_registry_after"]?.DeepClone();
     }
 
     private static async Task ExpireAsync(double seconds, Stopwatch started, CancellationTokenSource execution,

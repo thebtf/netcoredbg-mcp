@@ -10,9 +10,15 @@ internal sealed record LegacyRuntimeSmokeTracepointScope(
 
 internal readonly record struct LegacyRuntimeSmokeTracepointCleanup(int Removed, string? Failure);
 
+internal sealed record LegacyRuntimeSmokeCleanupScope(
+    Func<Task<string?>> Stop,
+    Func<Task<(int? Count, string? Error)>> ObserveRegistry);
+
 internal sealed class LegacyRuntimeSmokeEffect
 {
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
+    internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
+    internal JsonObject? PlanCleanupEvidence { get; set; }
     internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
     internal int TracepointsRemoved { get; private set; }
     internal string? TracepointCleanupFailure { get; private set; }
@@ -175,6 +181,7 @@ internal sealed class LegacyRuntimeSmokeRuns
                 if (effect?.TracepointCleanupFailure is not null ||
                     (result is null && effect?.EvaluationUnresolved == true) ||
                     (result is not null && NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) ||
+                    (result is null && effect?.PlanCleanupEvidence is JsonObject planCleanup && NeedsPermanentCleanupHold(planCleanup)) ||
                     (cancellationToken.IsCancellationRequested && effect?.EvaluationUnresolved == true))
                     _directCleanupUnconfirmed = true;
                 _directCompletion = null;
@@ -416,6 +423,8 @@ internal sealed class LegacyRuntimeSmokeRuns
                 ["process_registry_after"] = null,
             };
             if (retainedWorker is not null) cleanup["pending_file_worker"] = retainedWorker;
+            if (run.Effect?.PlanCleanupEvidence is { } planCleanup)
+                LegacyRuntimeSmokeFileRunner.MergePlanCleanup(cleanup, planCleanup);
             var elapsed = (long)Stopwatch.GetElapsedTime(run.Started).TotalMilliseconds;
             result = new JsonObject
             {
@@ -444,7 +453,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         catch (Exception)
         {
-            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationUnresolved == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = null, ["evidence_refs"] = new JsonArray() };
+            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationUnresolved == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = run.Effect?.PlanCleanupEvidence?.DeepClone(), ["evidence_refs"] = new JsonArray() };
             eventKind = "failed";
         }
 
