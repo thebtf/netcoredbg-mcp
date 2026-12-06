@@ -21,12 +21,17 @@ internal sealed record LegacySmokeV1HygieneStep(string Phase, string? File, bool
 internal sealed record LegacySmokeV1FreshnessStep(string Phase, LegacyDebugFreshness.Arguments Arguments)
     : LegacySmokeV1Step(Phase, "verify_debug_freshness");
 
+internal readonly record struct LegacySmokeV1Teardown(bool Stop, bool Hygiene, bool Reset);
+
 internal sealed record LegacySmokeV1CleanupObservation(string? StopError, string? ResetError, string? ScopeError,
-    string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints);
+    string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints)
+{
+    internal JsonObject? Hygiene { get; init; }
+}
 
 internal sealed record LegacySmokeV1Scope(
     Func<LegacySmokeV1Step, LegacyRuntimeSmokeEffect, CancellationToken, Task<JsonObject>> RunStep,
-    Func<bool, bool, Task<LegacySmokeV1CleanupObservation>> Cleanup);
+    Func<LegacySmokeV1Teardown, Task<LegacySmokeV1CleanupObservation>> Cleanup);
 
 internal static class LegacyRuntimeSmokeV1
 {
@@ -44,7 +49,7 @@ internal static class LegacyRuntimeSmokeV1
         [("steps", "step"), ("actions", "action"), ("assertions", "assertion"), ("evidence", "evidence")];
     private static readonly string[] V2Only = ["baseline", "generate", "cases", "diagnostics", "metrics_thresholds", "input_policy", "run_confidence"];
 
-    private sealed record Plan(List<LegacySmokeV1Step> Steps, bool Stop, bool Reset, bool StopOnFailure,
+    private sealed record Plan(List<LegacySmokeV1Step> Steps, LegacySmokeV1Teardown Teardown, bool StopOnFailure,
         int MaxActions, double MaxSeconds);
 
     internal static bool IsPlan(JsonNode? plan) => plan is JsonObject root &&
@@ -60,7 +65,7 @@ internal static class LegacyRuntimeSmokeV1
          Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(item => item is JsonObject step && OperationName(step) == operation)));
 
     internal static bool RequestsStop(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
-        TryCleanup(root, out bool stop, out _) is null && stop;
+        TryCleanup(root, out var teardown) is null && teardown.Stop;
 
     internal static JsonObject Validate(JsonObject root)
     {
@@ -80,7 +85,7 @@ internal static class LegacyRuntimeSmokeV1
         if ((bool?)admission["can_run"] != true) return null;
 
         var steps = new List<LegacySmokeV1Step>();
-        string? reason = Parse(root, steps, out bool stop, out bool reset, out bool invalid);
+        string? reason = Parse(root, steps, out var teardown, out bool invalid);
         if (reason is not null)
         {
             admission["status"] = invalid ? "INVALID_SETUP" : "BLOCKED";
@@ -95,14 +100,14 @@ internal static class LegacyRuntimeSmokeV1
             ? (int)BigInteger.Min(int.MaxValue, BigInteger.Parse(actions.ToJsonString(), CultureInfo.InvariantCulture)) : 25;
         double maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsed
             ? Math.Max(0.001, double.Parse(elapsed.ToJsonString(), CultureInfo.InvariantCulture)) : 60;
-        return new(steps, stop, reset, !root.ContainsKey("stop_on_first_failed_assertion") || Truth(root["stop_on_first_failed_assertion"]),
+        return new(steps, teardown, !root.ContainsKey("stop_on_first_failed_assertion") || Truth(root["stop_on_first_failed_assertion"]),
             maxActions, maxSeconds);
     }
 
-    private static string? Parse(JsonObject root, List<LegacySmokeV1Step> steps, out bool stop, out bool reset, out bool invalid)
+    private static string? Parse(JsonObject root, List<LegacySmokeV1Step> steps, out LegacySmokeV1Teardown teardown, out bool invalid)
     {
         invalid = false;
-        string? reason = TryCleanup(root, out stop, out reset);
+        string? reason = TryCleanup(root, out teardown);
         if (reason is not null) return reason;
         if (Boolean(root[Preflight], out bool preflight) && preflight)
             steps.Add(new LegacySmokeV1HygieneStep(Preflight, null, true, true, false));
@@ -240,10 +245,10 @@ internal static class LegacyRuntimeSmokeV1
         _ => null,
     } : raw.ContainsKey("name") ? Text(raw["name"]) : defaultName;
 
-    private static string? TryCleanup(JsonObject root, out bool stop, out bool reset)
+    private static string? TryCleanup(JsonObject root, out LegacySmokeV1Teardown teardown)
     {
-        stop = false;
-        reset = true;
+        teardown = default;
+        bool reset = true;
         JsonNode? stopMode = null;
         bool hygiene = false;
         foreach (string section in new[] { "teardown", "cleanup" })
@@ -262,8 +267,8 @@ internal static class LegacyRuntimeSmokeV1
                 }
             }
         }
-        if (hygiene) return "v1 debug hygiene is outside the native output subset";
-        stop = Text(stopMode) == "graceful" || Boolean(stopMode, out bool enabled) && enabled;
+        bool stop = Text(stopMode) == "graceful" || Boolean(stopMode, out bool enabled) && enabled;
+        teardown = new(stop, hygiene, reset);
         return !stop && Truth(stopMode) ? "only graceful v1 debug stop is supported" : null;
     }
 
@@ -287,7 +292,7 @@ internal static class LegacyRuntimeSmokeV1
             foreach (var (key, value) in admission)
                 if (key == "validation_errors" || key.StartsWith("accepted_", StringComparison.Ordinal) ||
                     key is "operation_aliases" or "operation_required_fields") result[key] = value?.DeepClone();
-            result["cleanup"] = CleanupResult(false, false, new(null, null, null, null, null, null), observed: false);
+            result["cleanup"] = CleanupResult(default, new(null, null, null, null, null, null), observed: false);
             return Summarize();
         }
 
@@ -374,7 +379,7 @@ internal static class LegacyRuntimeSmokeV1
             try { await deadline.ConfigureAwait(false); }
             finally
             {
-                var cleanup = await FinishAsync(plan, scope).ConfigureAwait(false);
+                var cleanup = await FinishAsync(plan.Teardown, scope).ConfigureAwait(false);
                 if (effect is not null) effect.PlanCleanupEvidence = cleanup;
                 result["cleanup"] = cleanup;
             }
@@ -434,24 +439,24 @@ internal static class LegacyRuntimeSmokeV1
         }
     }
 
-    private static async Task<JsonObject> FinishAsync(Plan plan, LegacySmokeV1Scope? scope)
+    private static async Task<JsonObject> FinishAsync(LegacySmokeV1Teardown teardown, LegacySmokeV1Scope? scope)
     {
         LegacySmokeV1CleanupObservation observed;
         try
         {
             observed = scope is null ? Unavailable("owned runtime smoke cleanup service unavailable")
-                : await scope.Cleanup(plan.Stop, plan.Reset).ConfigureAwait(false);
+                : await scope.Cleanup(teardown).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
             observed = Unavailable(exception.Message);
         }
-        return CleanupResult(plan.Stop, plan.Reset, observed);
+        return CleanupResult(teardown, observed);
 
         LegacySmokeV1CleanupObservation Unavailable(string error) => new(null, null, error, null, null, null);
     }
 
-    private static JsonObject CleanupResult(bool stop, bool reset, LegacySmokeV1CleanupObservation observation, bool observed = true)
+    private static JsonObject CleanupResult(LegacySmokeV1Teardown teardown, LegacySmokeV1CleanupObservation observation, bool observed = true)
     {
         var attempted = new JsonArray();
         var failures = new JsonArray();
@@ -468,7 +473,7 @@ internal static class LegacyRuntimeSmokeV1
                 ["operation"] = "runtime_smoke_residue", ["reason"] = "runtime smoke state still owns instrumentation groups",
                 ["remaining_runtime_smoke_state"] = RuntimeState(groups, null),
             });
-        if (stop)
+        if (teardown.Stop)
         {
             attempted.Add("stop_debug:graceful");
             string? stopError = observation.StopError ?? scopeError;
@@ -480,7 +485,18 @@ internal static class LegacyRuntimeSmokeV1
                 failures.Add(new JsonObject { ["operation"] = "stop_debug", ["mode"] = "graceful", ["reason"] = stopError, ["result"] = debugStop.DeepClone() });
             }
         }
-        if (reset)
+        if (teardown.Hygiene)
+        {
+            attempted.Add(Hygiene);
+            if (Text(observation.Hygiene?["status"]) != "PASS")
+                failures.Add(new JsonObject
+                {
+                    ["operation"] = Hygiene,
+                    ["reason"] = Text(observation.Hygiene?["reason"]) ?? scopeError ?? "debug hygiene cleanup failed",
+                    ["result"] = observation.Hygiene,
+                });
+        }
+        if (teardown.Reset)
         {
             attempted.Add("runtime_smoke_reset");
             if (observation.RemainingGroups is { Length: > 0 })

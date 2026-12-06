@@ -4176,12 +4176,12 @@ internal static partial class Program
 
             var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
             var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan)
-                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1) : null;
+                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId) : null;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
             {
-                V1 = v1 ? new(RunV1Step, (stop, reset) => cleanup!.FinishV1!(stop, reset)) : null,
+                V1 = v1 ? new(RunV1Step, teardown => cleanup!.FinishV1!(teardown)) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
                     ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry()) : null,
@@ -4267,7 +4267,7 @@ internal static partial class Program
                             {
                                 runEffect.BaselineCleanupUnconfirmed = _legacySessionId is not null || !LegacyIdleCleanupConfirmed();
                                 if (cleanup is not null && !runEffect.BaselineCleanupUnconfirmed)
-                                    cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner, sequential: v1);
+                                    cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner, sequential: v1, requestId);
                             }
                         }
                         if (started.StructuredContent is not { } body)
@@ -4288,7 +4288,7 @@ internal static partial class Program
             {
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
-                if (cleanup is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1);
+                if (cleanup is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId);
                 if (v1) return;
                 if (hasTracepoints) tracepoints = CreateLegacySmokeTracepointScope(generation, sessionId, owner);
                 lock (_lifetimeGate)
@@ -4581,7 +4581,7 @@ internal static partial class Program
             JsonObject Failure(string reason) => new() { ["status"] = "FAIL", ["reason"] = reason, ["checkpoint"] = step.Checkpoint };
         }
 
-        private LegacyRuntimeSmokeCleanupScope CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false)
+        private LegacyRuntimeSmokeCleanupScope CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false, RequestId requestId = default)
         {
             const string uncertain = "Debug session cleanup is unconfirmed.";
             const string changed = "Debug session changed before runtime smoke cleanup.";
@@ -4620,7 +4620,7 @@ internal static partial class Program
                 return null;
             }
 
-            async Task<LegacySmokeV1CleanupObservation> FinishV1(bool stop, bool reset)
+            async Task<LegacySmokeV1CleanupObservation> FinishV1(LegacySmokeV1Teardown teardown)
             {
                 if (_legacySmokeTestSynchronization is { } synchronization)
                     await synchronization.BeforeV1Cleanup().ConfigureAwait(false);
@@ -4629,19 +4629,30 @@ internal static partial class Program
                 {
                     string? scopeError = !HasScope() ? changed : sessionId is null && !LegacyIdleCleanupConfirmed() ? uncertain : null;
                     if (scopeError is not null)
-                        return new(stop ? scopeError : null, reset ? scopeError : null, scopeError, null, null, null);
+                        return new(teardown.Stop ? scopeError : null, teardown.Reset ? scopeError : null, scopeError, null, null, null);
 
                     var groupsBefore = _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray();
-                    var stopError = stop ? await StopUnderGate().ConfigureAwait(false) : null;
+                    var stopError = teardown.Stop ? await StopUnderGate().ConfigureAwait(false) : null;
+                    JsonObject? hygiene = null;
+                    if (teardown.Hygiene)
+                    {
+                        if (stopError is null)
+                        {
+                            var result = await RunLegacyHygieneUnderGateAsync(null, null, clearPoints: true, clearLog: true,
+                                clearFilters: false, requestId, CancellationToken.None).ConfigureAwait(false);
+                            hygiene = JsonSerializer.SerializeToNode(result)!.AsObject();
+                        }
+                        else hygiene = new JsonObject { ["status"] = "FAIL", ["reason"] = stopError };
+                    }
                     string? resetError = null;
-                    if (reset)
+                    if (teardown.Reset)
                     {
                         if (stopError is not null || _legacyBreakpointSessionId is not null || _legacyGroups.Count != 0)
                             resetError = "Runtime smoke reset could not safely clear the retained debugger state.";
                         else _legacyOutputEvidence.Clear();
                     }
                     return new(stopError, resetError, null, groupsBefore,
-                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames());
+                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene };
                 }
                 finally { _legacyGate.Release(); }
             }
