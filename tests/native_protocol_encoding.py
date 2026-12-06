@@ -34,6 +34,7 @@ PROBES = (
 
 
 PROMPT_ARGUMENT_PROBE = {'name': 'investigate', 'arguments': {'symptom': 5}}
+PROMPT_CONTAINER_PROBE = {'name': 'investigate', 'arguments': []}
 
 
 async def observe(wire, modern):
@@ -67,6 +68,8 @@ async def observe(wire, modern):
         calls[label] = await wire.call('tools/call', {**meta, 'name': name, 'arguments': arguments})
     calls['unknown-method'] = await wire.call('encoding_unknown_method', meta)
     calls['invalid-prompt-argument'] = await wire.call('prompts/get', {**meta, **PROMPT_ARGUMENT_PROBE})
+    if not modern:
+        calls['invalid-prompt-container'] = await wire.call('prompts/get', PROMPT_CONTAINER_PROBE)
     return {'protocol': MODERN if modern else PROTOCOL, 'tools': tools, 'calls': calls}
 
 
@@ -91,14 +94,16 @@ def outcome(exchange):
             'blockKeys': sorted(blocks[0]), 'resultType': result.get('resultType'), 'decoded': decoded}
 
 
-def invalid_prompt_error(call, modern):
-    params = {**({'_meta': META} if modern else {}), **PROMPT_ARGUMENT_PROBE}
+def invalid_prompt_error(call, modern, probe=PROMPT_ARGUMENT_PROBE):
+    params = {**({'_meta': META} if modern else {}), **probe}
     require(call['request'].get('method') == 'prompts/get' and call['request'].get('params') == params,
             'malformed prompt observation used a different request')
     error = {'code': -32602, 'message': 'Invalid request parameters'}
     if not modern:
         error['data'] = ''
-    require(outcome(call) == {'channel': 'protocol-error', 'error': error}, 'malformed prompt refusal differs on the wire')
+    observed = outcome(call)
+    require(observed == {'channel': 'protocol-error', 'error': error},
+            f'malformed prompt refusal differs on the wire for {probe}: {observed}')
     return error
 
 
@@ -226,8 +231,15 @@ def compare(peers):
     prompt_errors = {side: invalid_prompt_error(facts[side]['calls']['invalid-prompt-argument'], False)
                      for side in ('reference', 'candidate')}
     prompt_errors['modern'] = invalid_prompt_error(modern['calls']['invalid-prompt-argument'], True)
+    prompt_containers = {side: record['calls']['invalid-prompt-container']
+                         for side, record in facts.items() if 'invalid-prompt-container' in record['calls']}
+    if prompt_containers:
+        require(prompt_containers.keys() == facts.keys(), 'missing paired malformed prompt container observation')
+    container_errors = {side: invalid_prompt_error(call, False, PROMPT_CONTAINER_PROBE)
+                        for side, call in prompt_containers.items()}
     return {'schemaDifferences': schema_delta, 'encodingDifferences': differences, 'calls': rows,
             'promptArgumentErrors': prompt_errors,
+            **({'promptArgumentContainerErrors': container_errors} if container_errors else {}),
             'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected),
             'annotationDifferences': hint_delta, 'stateChangeDifferences': state_change_differences(native),
             'effectiveAnnotationDifferences': [name for name, pair in hint_delta.items()

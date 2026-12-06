@@ -629,6 +629,8 @@ def run_owned(args, checkout, scratch, output):
                                              for side, record in records.items()}}
             else:
                 measured = {"encoding": encoding.compare(records)}
+                require(measured["encoding"].get("promptArgumentContainerErrors", {}).keys() == set(SIDES),
+                        "fresh encoding capture lacks paired malformed prompt container replies")
                 require((fixture / "Marker.cs").read_bytes() == FIXTURE, "read-only source marker changed")
             result = {**args.stamp, "slice": args.journey, "hashes": hashes, **measured,
                       "productStatus": "NOT_QUALIFIED", "receipt": None}

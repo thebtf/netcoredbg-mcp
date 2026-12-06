@@ -208,6 +208,18 @@ def test_bad_prompt_requests_keep_their_dialect_error_shape(modern):
         observe({**error, 'data': ''} if modern else error)
 
 
+def test_prompt_container_refusal_cannot_be_proved_with_a_value_refusal():
+    from tests.native_protocol_encoding import PROMPT_CONTAINER_PROBE, invalid_prompt_error
+
+    call = {
+        'request': {'id': 10, 'method': 'prompts/get', 'params': {'name': 'investigate', 'arguments': {'symptom': 5}}},
+        'response': {'jsonrpc': '2.0', 'id': 10,
+                     'error': {'code': -32602, 'message': 'Invalid request parameters', 'data': ''}},
+    }
+    with pytest.raises(ValueError, match='different request'):
+        invalid_prompt_error(call, False, PROMPT_CONTAINER_PROBE)
+
+
 def test_list_replay_follows_the_returned_cursor_and_preserves_absent_hints():
     from tests.native_protocol_encoding import listed_annotations
     frames = exchange(1, 'tools/list', {}, result={'tools': [{'name': 'read', 'annotations': {'readOnlyHint': True}}], 'nextCursor': 'opaque'})
