@@ -2799,6 +2799,68 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession(bool durable)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-baseline-launch-owner";
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "baseline-observation.json");
+        await File.WriteAllTextAsync(path, """{"run_id":"ready"}""");
+        var plan = FileJsonSmokePlan(path, "ready");
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["kind"] = "isolated_profile.launch",
+                ["launch"] = new JsonObject { ["program"] = harness.ProgramPath },
+            }),
+        };
+        plan["cleanup"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
+                new JsonObject { ["kind"] = "process.registry.assert_empty" }),
+        };
+        JsonObject PlanArguments() => new() { ["plan"] = plan.DeepClone() };
+        var validated = await Call("runtime_smoke_validate_plan", PlanArguments(), "baseline-validate");
+        Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+        Assert.Null(validated["data"]?["run_id"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", PlanArguments(), "baseline-run");
+        if (durable)
+        {
+            var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
+            _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "baseline-wait");
+            reply = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "baseline-result");
+            Assert.True((bool?)reply["data"]?["final"]);
+        }
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal("PASS", (string?)result["baseline"]?["status"]);
+        var step = Assert.Single(Assert.IsType<JsonArray>(result["baseline"]?["steps"]));
+        Assert.Equal("baseline-1", (string?)step?["id"]);
+        Assert.Equal("isolated_profile.launch", (string?)step?["kind"]);
+        Assert.Equal("launch completed", (string?)step?["result"]?["reason"]);
+        var launch = Assert.IsType<JsonObject>(step?["result"]?["result"]);
+        Assert.True((bool?)launch["success"]);
+        Assert.Equal(harness.ProgramPath, (string?)launch["program"]);
+        Assert.Null(launch["debugSessionId"]);
+        Assert.Equal("ready", (string?)result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync())
+            .Where(static item => item.Kind == "request" && item.Command is "launch" or "disconnect").ToArray();
+        Assert.Equal(new[] { "launch", "disconnect" }, effects.Select(item => item.Command));
+        var idle = await Call("get_debug_state", new JsonObject(), "baseline-final-state");
+        Assert.Equal("idle", (string?)idle["state"]);
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_DurablePlanBlocksUiActionBeforeRun()
     {
