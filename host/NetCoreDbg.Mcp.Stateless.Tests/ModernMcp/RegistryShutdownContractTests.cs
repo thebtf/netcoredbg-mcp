@@ -1170,6 +1170,117 @@ public sealed class RegistryShutdownContractTests
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1ConfirmedFixtureRefusalCountsMissingParentAsAction()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var marker = Path.Combine(root, "action-marker.txt");
+        var missingParent = Path.Combine(root, "absent-action-parent");
+        var missingTarget = Path.Combine(missingParent, "restore-target.txt");
+        var baseline = Path.Combine(root, "action-baseline.txt");
+        const string markerBefore = "before action";
+        const string markerAfter = "restored by first action";
+        await File.WriteAllTextAsync(marker, markerBefore);
+        await File.WriteAllTextAsync(baseline, "would restore under an existing parent");
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["steps"] = new JsonArray(
+                new JsonObject { ["op"] = "fixture.restore", ["path"] = marker, ["baseline_text"] = markerAfter },
+                new JsonObject { ["op"] = "fixture.restore", ["path"] = missingTarget, ["baseline_file"] = baseline }),
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "v1-missing-action-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(markerBefore, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "v1-missing-action-run"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        var reason = $"restore parent directory does not exist: {missingParent}";
+        Assert.Equal("BLOCKED", (string?)result["status"]);
+        Assert.Equal(reason, (string?)result["reason"]);
+        Assert.Equal(2, (int?)result["action_count"]);
+        Assert.Collection(Assert.IsType<JsonArray>(result["completed_steps"]),
+            step =>
+            {
+                Assert.Equal("action", (string?)step?["phase"]);
+                Assert.Equal("fixture.restore", (string?)step?["name"]);
+                Assert.Equal("PASS", (string?)step?["status"]);
+                Assert.Equal(marker, (string?)step?["result"]?["path"]);
+            },
+            step =>
+            {
+                Assert.Equal("action", (string?)step?["phase"]);
+                Assert.Equal("fixture.restore", (string?)step?["name"]);
+                Assert.Equal("BLOCKED", (string?)step?["status"]);
+                Assert.Equal("BLOCKED", (string?)step?["result"]?["status"]);
+                Assert.Equal(reason, (string?)step?["result"]?["reason"]);
+            });
+        Assert.Equal(markerAfter, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1ConfirmedFixtureRefusalRecordsMissingParentAndContinuesTeardown()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var missingParent = Path.Combine(root, "absent-teardown-parent");
+        var missingTarget = Path.Combine(missingParent, "restore-target.txt");
+        var marker = Path.Combine(root, "teardown-marker.txt");
+        const string markerBefore = "before teardown";
+        const string markerAfter = "restored after the refusal";
+        await File.WriteAllTextAsync(marker, markerBefore);
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["teardown"] = new JsonObject
+            {
+                ["reset_runtime_smoke"] = false,
+                ["restore_files"] = new JsonArray(
+                    new JsonObject { ["path"] = missingTarget, ["baseline_text"] = "would restore under an existing parent" },
+                    new JsonObject { ["path"] = marker, ["baseline_text"] = markerAfter }),
+            },
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "v1-missing-teardown-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(markerBefore, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "v1-missing-teardown-run"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("FAIL", (string?)result["status"]);
+        Assert.Equal("teardown failed", (string?)result["reason"]);
+        Assert.Equal(0, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["completed_steps"]));
+        var cleanup = Assert.IsType<JsonObject>(result["cleanup"]);
+        Assert.Equal("FAIL", (string?)cleanup["status"]);
+        Assert.Equal(new[] { $"restore_file:{missingTarget}", $"restore_file:{marker}" }, cleanup["attempted"]?.Deserialize<string[]>());
+        var failure = Assert.Single(Assert.IsType<JsonArray>(cleanup["failures"]));
+        Assert.Equal("fixture.restore", (string?)failure?["operation"]);
+        Assert.Equal(missingTarget, (string?)failure?["path"]);
+        Assert.Equal($"Restore parent directory does not exist: {missingParent}", (string?)failure?["reason"]);
+        var restored = Assert.Single(Assert.IsType<JsonArray>(cleanup["restored_files"]));
+        Assert.Equal(marker, (string?)restored?["path"]);
+        Assert.Equal(markerAfter, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [Theory]
     [InlineData("run_runtime_smoke")]
     [InlineData("runtime_smoke_run_plan")]
@@ -4008,6 +4119,69 @@ public sealed class RegistryShutdownContractTests
 
         static JsonObject Restore(string id, string target, string baseline) =>
             new() { ["id"] = id, ["kind"] = "fixture.restore", ["path"] = target, ["baseline_file"] = baseline };
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_BaselineMissingParentRefusesNamedStepAndRestoresPriorBytes()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var original = Path.Combine(root, "original-baseline.json");
+        var temporary = Path.Combine(root, "temporary-baseline.json");
+        var destination = Path.Combine(root, "baseline-target.json");
+        var missingParent = Path.Combine(root, "absent-baseline-parent");
+        var missingTarget = Path.Combine(missingParent, "restore-target.json");
+        var originalBytes = """{"run_id":"original"}"""u8.ToArray();
+        var temporaryBytes = """{"run_id":"temporary baseline"}"""u8.ToArray();
+        var dirtyBytes = """{"run_id":"before validation"}"""u8.ToArray();
+        await File.WriteAllBytesAsync(original, originalBytes);
+        await File.WriteAllBytesAsync(temporary, temporaryBytes);
+        await File.WriteAllBytesAsync(destination, dirtyBytes);
+        var plan = FileJsonSmokePlan(destination, "temporary baseline");
+        plan["cases"]![0]!["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(Restore("original", destination, original),
+                Restore("temporary", destination, temporary), Restore("missing-parent", missingTarget, original)),
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "v2-missing-baseline-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(dirtyBytes, await File.ReadAllBytesAsync(destination));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "v2-missing-baseline-run"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+        Assert.Equal("baseline setup failed", (string?)result["reason"]);
+        Assert.Equal(0, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+        Assert.Equal("missing-parent", (string?)baseline["failed_step_id"]);
+        var steps = Assert.IsType<JsonArray>(baseline["steps"]);
+        Assert.Equal(new[] { "original", "temporary", "missing-parent" }, steps.Select(step => (string?)step?["id"]));
+        Assert.Equal(new[] { "PASS", "PASS", "BLOCKED" }, steps.Select(step => (string?)step?["status"]));
+        Assert.Equal(originalBytes.Length, (int?)steps[0]?["result"]?["byte_count"]);
+        Assert.Equal(temporaryBytes.Length, (int?)steps[1]?["result"]?["byte_count"]);
+        var failedStep = Assert.IsType<JsonObject>(baseline["failed_step"]);
+        Assert.Equal("missing-parent", (string?)failedStep["id"]);
+        Assert.Equal("fixture.restore", (string?)failedStep["kind"]);
+        Assert.Equal("BLOCKED", (string?)failedStep["status"]);
+        Assert.Equal($"restore parent directory does not exist: {missingParent}", (string?)failedStep["result"]?["reason"]);
+        Assert.Equal("PASS", (string?)baseline["cleanup"]?["status"]);
+        Assert.Equal(new[] { $"fixture.restore:{destination}", $"fixture.restore:{destination}" },
+            baseline["cleanup"]?["attempted"]?.Deserialize<string[]>());
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(destination));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        static JsonObject Restore(string id, string path, string baselineFile) =>
+            new() { ["id"] = id, ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baselineFile };
     }
 
     [Fact]

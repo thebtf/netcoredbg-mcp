@@ -93,6 +93,27 @@ public sealed class LegacyFixtureWriteScopeTests
     }
 
     [Fact]
+    public void ValidateDestination_MissingParentDoesNotAdoptLaterDirectory()
+    {
+        if (!Supported) return;
+        using var fixture = new Fixture();
+        var parent = Path.Combine(fixture.Parent, "not-yet-present");
+        var target = Path.Combine(parent, "fixture.txt");
+        using var scope = Open(fixture.Root);
+
+        ValidateDestination(scope, target);
+        Assert.False(Directory.Exists(parent));
+        Directory.CreateDirectory(parent);
+        File.WriteAllText(target, "original later file");
+
+        Assert.ThrowsAny<IOException>(() => TryRestore(scope, target));
+        Assert.Equal("original later file", File.ReadAllText(target));
+        using var fresh = Open(fixture.Root);
+        TryRestore(fresh, target);
+        Assert.Equal("restored", File.ReadAllText(target));
+    }
+
+    [Fact]
     public void ValidateDestination_WindowsOpenFixture_AllowsRestoreAfterHandleCloses()
     {
         if (!OperatingSystem.IsWindows()) return;
