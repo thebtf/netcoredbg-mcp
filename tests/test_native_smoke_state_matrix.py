@@ -364,11 +364,41 @@ def test_cancel_journey_rejects_false_evidence(cancel_evidence, change, expected
     assert any(expected in error for error in matrix.cancel_errors(frames, row, marker, recovery, candidate=True))
 
 
-@pytest.mark.parametrize("platform, journey, accepted", [
-    ("linux-x64", "cancel", True), ("windows-x64", "cancel", False),
-    ("windows-x64", "phases", True), ("windows-x64", None, True),
+@pytest.mark.parametrize("change, diagnostic", [
+    (None, None), ("after-open", "unbroken after-file"), ("short-window", "unbroken after-file"),
+    ("no-before-open", "before-file open"), ("stale-recovery", "distinct file value"),
+    ("same-file", "unbroken after-file"),
 ])
-def test_cancel_cli_is_linux_only_without_changing_other_journeys(monkeypatch, capsys, platform, journey, accepted):
+def test_windows_cancellation_binds_a_distinct_unopened_after_file_through_recovery(cancel_evidence, change, diagnostic):
+    frames, row, marker, recovery = cancel_evidence
+    after = marker if change == "same-file" else marker.with_name("after.json")
+    request = json.loads(frames[0]["text"])
+    request["params"]["arguments"]["plan"] = matrix.make_cancel_plan(marker, after)
+    frames[0]["text"] = json.dumps(request)
+    start = frames[0]["monotonicNs"]
+    receiver = row["fileReceiver"] = {"path": str(marker), "afterPath": str(after),
+        "armedNs": start - 1, "beforeBreakNs": start + 20 * matrix.NS_PER_MS, "afterBreakNs": None,
+        "quietThroughWaitNs": frames[6]["monotonicNs"] - 1,
+        "quietThroughRecoveryNs": frames[-1]["monotonicNs"] + 1}
+    if change == "after-open":
+        receiver["afterBreakNs"] = frames[5]["monotonicNs"] + 1
+    elif change == "short-window":
+        receiver["quietThroughRecoveryNs"] = frames[-1]["monotonicNs"] - 1
+    elif change == "no-before-open":
+        receiver["beforeBreakNs"] = frames[2]["monotonicNs"] + 1
+    elif change == "stale-recovery":
+        row["files"]["recovery"]["run_id"] = row["files"]["before"]["run_id"]
+    errors = matrix.cancel_errors(frames, row, marker, recovery, after_marker=after)
+    if diagnostic is None:
+        assert errors == []
+    else:
+        assert any(diagnostic in error for error in errors)
+
+
+@pytest.mark.parametrize("platform, journey", [
+    ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"), ("windows-x64", None),
+])
+def test_smoke_journey_accepts_either_host_without_changing_default(monkeypatch, platform, journey):
     argv = ["state-matrix", "--platform", platform, "--source-sha", "exact-source", "--run-id", "12", "--attempt", "1"]
     if journey:
         argv += ["--journey", journey]
@@ -380,15 +410,8 @@ def test_cancel_cli_is_linux_only_without_changing_other_journeys(monkeypatch, c
         return 0
 
     monkeypatch.setattr(matrix, "run", run)
-    if accepted:
-        assert matrix.main() == 0
-        assert selected == [(platform, journey or "matrix")]
-    else:
-        with pytest.raises(SystemExit) as error:
-            matrix.main()
-        assert error.value.code == 2
-        assert "--journey cancel requires --platform linux-x64" in capsys.readouterr().err
-        assert not selected
+    assert matrix.main() == 0
+    assert selected == [(platform, journey or "matrix")]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux file receiver")

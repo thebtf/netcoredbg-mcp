@@ -471,13 +471,16 @@ def make_recovery_plan(marker: Path) -> dict:
     return plan
 
 
-def make_cancel_plan(marker: Path) -> dict:
+def make_cancel_plan(marker: Path, after_marker: Path | None = None) -> dict:
     plan = make_recovery_plan(marker)
     case, = plan["cases"]
     case["id"] = "cancel"
     transition, = case["transitions"]
     transition["action"] = {"kind": "wait", "idle_ms": CANCEL_WAIT_MS}
-    transition["probes"][0]["phase"] = "both"
+    probe, = transition["probes"]
+    probe["phase"] = "both" if after_marker is None else "before"
+    if after_marker is not None:
+        transition["probes"].append({**probe, "name": "after", "path": str(after_marker), "phase": "after"})
     return plan
 
 
@@ -566,13 +569,15 @@ def worker_errors(row: dict, before: int, active_request: int, stop_reply: int, 
     return ["worker exit was not independently observed for the original PID and birth"]
 
 
-def cancel_errors(frames: list[dict], row: dict, marker: Path, recovery: Path, *, candidate: bool) -> list[str]:
+def cancel_errors(frames: list[dict], row: dict, marker: Path, recovery: Path, *, candidate: bool = False,
+                  after_marker: Path | None = None) -> list[str]:
     errors = []
     try:
         start, active, stop, terminal, restart, *results = cancel_wire(frames)
         run_id = smoke.run_id_of(start[2])
         fresh_id = smoke.run_id_of(restart[2])
-        smoke.require(start[1] == {"plan": make_cancel_plan(marker)} and restart[1] == {"plan": make_recovery_plan(recovery)}
+        smoke.require(start[1] == {"plan": make_cancel_plan(marker, after_marker)}
+                      and restart[1] == {"plan": make_recovery_plan(recovery)}
                       and all(exchange[1] == {"run_id": run_id} for exchange in (active, stop, terminal))
                       and all(exchange[1] == {"run_id": fresh_id} for exchange in results), "wrong cancellation arguments")
         if run_id is None or fresh_id is None or run_id == fresh_id:
@@ -586,20 +591,28 @@ def cancel_errors(frames: list[dict], row: dict, marker: Path, recovery: Path, *
         if not all(stopped_result(exchange[2], run_id) for exchange in (stop, terminal)):
             errors.append("stop or later stopped result did not confirm the same final clean run without a completed wait")
         receiver = row["fileReceiver"]
-        reads = receiver["reads"]
-        times = [read["atNs"] for read in reads]
-        events = receiver_events(receiver)
-        if not (receiver["path"] == str(marker) and type(receiver["watch"]) is int and receiver["watch"] > 0
-                and times == sorted(times) and reads[0]["atNs"] <= start[3] and reads[0]["bytes"] == ""
-                and len(events) >= 2 and all(mask == IN_ACCESS for _, mask in events[:-1])
-                and events[-1][1] == IN_CLOSE_NOWRITE and start[3] <= events[0][0] <= events[-1][0] <= active[3]
-                and any(events[-1][0] + CANCEL_WAIT_MS * NS_PER_MS <= at <= terminal[3] for at in times)
-                and reads[-1]["atNs"] >= results[-1][4]):
-            errors.append("file receiver did not show one before read and no later samples through recovery")
-        if candidate:
-            errors.extend(worker_errors(row, events[-1][0] if events else start[3], active[3], stop[4], restart[3]))
-        elif row["workerSamples"]:
-            errors.append("the frozen peer must not claim native worker evidence")
+        if after_marker is None:
+            reads = receiver["reads"]
+            times = [read["atNs"] for read in reads]
+            events = receiver_events(receiver)
+            if not (receiver["path"] == str(marker) and type(receiver["watch"]) is int and receiver["watch"] > 0
+                    and times == sorted(times) and reads[0]["atNs"] <= start[3] and reads[0]["bytes"] == ""
+                    and len(events) >= 2 and all(mask == IN_ACCESS for _, mask in events[:-1])
+                    and events[-1][1] == IN_CLOSE_NOWRITE and start[3] <= events[0][0] <= events[-1][0] <= active[3]
+                    and any(events[-1][0] + CANCEL_WAIT_MS * NS_PER_MS <= at <= terminal[3] for at in times)
+                    and reads[-1]["atNs"] >= results[-1][4]):
+                errors.append("file receiver did not show one before read and no later samples through recovery")
+            if candidate:
+                errors.extend(worker_errors(row, events[-1][0] if events else start[3], active[3], stop[4], restart[3]))
+            elif row["workerSamples"]:
+                errors.append("the frozen peer must not claim native worker evidence")
+        elif not (len({marker, after_marker, recovery}) == 3
+                  and receiver["path"] == str(marker) and receiver["afterPath"] == str(after_marker)
+                  and receiver["armedNs"] <= start[3] <= receiver["beforeBreakNs"] <= active[3]
+                  and receiver["afterBreakNs"] is None
+                  and receiver["beforeBreakNs"] + CANCEL_WAIT_MS * NS_PER_MS <= receiver["quietThroughWaitNs"] <= terminal[3]
+                  and results[-1][4] <= receiver["quietThroughRecoveryNs"]):
+            errors.append("Windows file receiver did not show a before-file open and an unbroken after-file watch through recovery")
         before, after = (row["files"][stage]["run_id"] for stage in ("before", "recovery"))
         if not (all(isinstance(value, str) and value for value in (before, after)) and before != after
                 and terminal[4] <= row["recoveryPublishedNs"] <= restart[3]
@@ -734,6 +747,78 @@ async def exercise_cancel(peer: smoke.Peer, owned: smoke.Owned, project: Path, e
     row["errors"] = cancel_errors(peer.frames or [], row, marker, recovery, candidate=candidate)
 
 
+async def exercise_windows_cancel(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
+    from .native_windows_file_open_watch import FileOpenWatch
+
+    evidence.mkdir()
+    marker, after_marker, recovery = (project / name for name in ("cancel.json", "after.json", "recovery.json"))
+    files = row["files"] = {}
+
+    def publish(path: Path, stage: str) -> None:
+        pair.save(path, {"run_id": uuid.uuid4().hex})
+        original = evidence / path.name
+        shutil.copyfile(path, original)
+        files[stage] = json.loads(original.read_bytes())
+
+    publish(marker, "before")
+    publish(after_marker, "after")
+    receiver = row["fileReceiver"] = {"path": str(marker), "afterPath": str(after_marker), "afterBreakNs": None}
+    with FileOpenWatch(marker) as before, FileOpenWatch(after_marker) as after:
+        smoke.require(not before.broken() and not after.broken(), "the Windows canaries were opened before dispatch")
+        receiver["armedNs"] = time.monotonic_ns()
+
+        async def monitor_after() -> None:
+            while not after.broken():
+                await asyncio.sleep(0.02)
+            receiver["afterBreakNs"] = time.monotonic_ns()
+            after.close()
+
+        monitor = asyncio.create_task(monitor_after())
+        try:
+            deadline = time.monotonic_ns() + CANCEL_WAIT_MS * NS_PER_MS
+            _, admitted, _ = await smoke.call(peer, smoke.RUN, {"plan": make_cancel_plan(marker, after_marker)})
+            run_id = smoke.run_id_of(admitted)
+            smoke.require(run_id is not None and active_result(admitted, run_id), "cancellation run was not admitted active")
+            async with asyncio.timeout(4):
+                while not before.broken():
+                    await asyncio.sleep(0.02)
+            receiver["beforeBreakNs"] = time.monotonic_ns()
+            before.close()
+            await asyncio.sleep(0.15)
+            _, active, _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
+            smoke.require(active_result(active, run_id), "the before-file open was not followed by an active result")
+            smoke.require(time.monotonic_ns() < deadline, "cannot send stop before the wait deadline")
+            _, stopped, _ = await smoke.call(peer, STOP, {"run_id": run_id})
+            smoke.require(stopped_result(stopped, run_id), "public stop did not finish with clean cancellation")
+            smoke.require(time.monotonic_ns() < deadline, "stop did not finish before the wait deadline")
+            quiet_until = receiver["beforeBreakNs"] + (CANCEL_WAIT_MS + 200) * NS_PER_MS
+            await asyncio.sleep(max(0, (quiet_until - time.monotonic_ns()) / 1_000_000_000))
+            quiet_sample = time.monotonic_ns()
+            smoke.require(receiver["afterBreakNs"] is None and not after.broken(),
+                          "the canceled plan opened its distinct after-file")
+            receiver["quietThroughWaitNs"] = quiet_sample
+            _, terminal, _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
+            smoke.require(stopped_result(terminal, run_id), "later result did not retain clean cancellation")
+            publish(recovery, "recovery")
+            row["recoveryPublishedNs"] = time.monotonic_ns()
+            _, restarted, _ = await smoke.call(peer, smoke.RUN, {"plan": make_recovery_plan(recovery)})
+            fresh_id = smoke.run_id_of(restarted)
+            smoke.require(fresh_id is not None and fresh_id != run_id and active_result(restarted, fresh_id),
+                          "recovery did not admit a fresh run")
+            await smoke.durable(peer, fresh_id, {})
+            quiet_sample = time.monotonic_ns()
+            smoke.require(receiver["afterBreakNs"] is None and not after.broken(),
+                          "the canceled after-file was opened before recovery completed")
+            receiver["quietThroughRecoveryNs"] = quiet_sample
+        finally:
+            monitor.cancel()
+            try:
+                await monitor
+            except asyncio.CancelledError:
+                pass
+    row["errors"] = cancel_errors(peer.frames or [], row, marker, recovery, after_marker=after_marker)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix") -> dict:
     project = project_root / "project"
@@ -783,7 +868,10 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                         await exercise_phases(peer, project, evidence / journey, row)
                     elif journey == "cancel":
                         row = record["rows"][journey] = {}
-                        await exercise_cancel(peer, owned, project, evidence / journey, row, candidate=side == "candidate")
+                        if os.name == "nt":
+                            await exercise_windows_cancel(peer, project, evidence / journey, row)
+                        else:
+                            await exercise_cancel(peer, owned, project, evidence / journey, row, candidate=side == "candidate")
                     else:
                         seen_run_ids: set[str] = set()
                         for scenario in SCENARIOS:
@@ -887,8 +975,6 @@ def main() -> int:
     parser.add_argument("--attempt", type=int, required=True)
     parser.add_argument("--journey", choices=("matrix", "phases", "cancel"), default="matrix")
     args = parser.parse_args()
-    if args.journey == "cancel" and args.platform != "linux-x64":
-        parser.error("--journey cancel requires --platform linux-x64")
     return run(args)
 
 
