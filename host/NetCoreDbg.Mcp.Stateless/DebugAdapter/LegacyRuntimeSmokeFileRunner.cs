@@ -11,7 +11,7 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal static class LegacyRuntimeSmokeFileRunner
 {
-    private const int MaxFileBytes = 16 * 1024 * 1024;
+    internal const int MaxFileBytes = 16 * 1024 * 1024;
 
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
@@ -31,7 +31,8 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private sealed record BaselinePlan(string Id, JsonObject? Launch);
 
-    internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _, out _, out _);
+    internal static JsonObject Validate(JsonNode? plan) => LegacyRuntimeSmokeV1.IsPlan(plan)
+        ? LegacyRuntimeSmokeV1.Validate(plan!.AsObject()) : Prepare(plan, out _, out _, out _);
 
     private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PlanCleanup? planCleanup,
         out BaselinePlan? baseline)
@@ -405,7 +406,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         root["cleanup"] is JsonObject cleanup && cleanup["steps"] is JsonArray { Count: > 0 };
     internal static bool UsesAppDiagnostics(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "app_diagnostics");
 
-    private static bool Patterns(JsonNode? node) => node is null ||
+    internal static bool Patterns(JsonNode? node) => node is null ||
         (node is JsonArray { Count: <= 256 } items && items.All(item => Text(item) is string text && text.Length <= 4096));
 
     internal static Task<JsonObject> RunAsync(JsonNode? plan, CancellationToken cancellationToken) =>
@@ -414,6 +415,8 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static async Task<JsonObject> RunAsync(JsonNode? plan, CancellationToken cancellationToken,
         Func<JsonObject, CancellationToken, Task<JsonObject>>? probeObserver, LegacyRuntimeSmokeEffect? effect = null)
     {
+        if (LegacyRuntimeSmokeV1.IsPlan(plan))
+            return await LegacyRuntimeSmokeV1.RunAsync(plan!.AsObject(), effect, cancellationToken).ConfigureAwait(false);
         if (!UsesPlanCleanup(plan)) cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.StartNew();
         JsonObject admission = Prepare(plan, out var executable, out var planCleanup, out var baseline);
@@ -932,7 +935,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         cleanup["process_registry_after"] = plan["process_registry_after"]?.DeepClone();
     }
 
-    private static async Task ExpireAsync(double seconds, Stopwatch started, CancellationTokenSource execution,
+    internal static async Task ExpireAsync(double seconds, Stopwatch started, CancellationTokenSource execution,
         CancellationToken finished)
     {
         try
@@ -1080,7 +1083,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     /// from the spelling it was parsed with, so the walk stops before an oversized measurement
     /// can materialise it.
     /// </summary>
-    private static long? BoundedBytes(JsonNode? node, long limit)
+    internal static long? BoundedBytes(JsonNode? node, long limit)
     {
         long remaining = limit;
         return Fits(node) ? limit - remaining : null;

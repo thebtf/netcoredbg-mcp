@@ -12,7 +12,10 @@ internal readonly record struct LegacyRuntimeSmokeTracepointCleanup(int Removed,
 
 internal sealed record LegacyRuntimeSmokeCleanupScope(
     Func<Task<string?>> Stop,
-    Func<Task<(int? Count, string? Error)>> ObserveRegistry);
+    Func<Task<(int? Count, string? Error)>> ObserveRegistry)
+{
+    internal Func<bool, bool, Task<LegacySmokeV1CleanupObservation>>? FinishV1 { get; init; }
+}
 
 internal sealed class LegacyRuntimeSmokeEffect
 {
@@ -20,6 +23,7 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal bool BaselineCleanupUnconfirmed { get; set; }
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
+    internal LegacySmokeV1Scope? V1 { get; init; }
     internal JsonObject? PlanCleanupEvidence { get; set; }
     internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
     internal int TracepointsRemoved { get; private set; }
@@ -428,7 +432,8 @@ internal sealed class LegacyRuntimeSmokeRuns
         try
         {
             result = await runner(plan, run.Cancellation.Token).ConfigureAwait(false);
-            eventKind = result["exception"] is JsonObject ? "failed" : "completed";
+            eventKind = run.Effect?.V1 is not null && (bool?)result["stopped"] == true ? "stopped"
+                : result["exception"] is JsonObject ? "failed" : "completed";
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {

@@ -45,6 +45,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics' && 'Installed explicit application diagnostics / NCD-044' ||
@@ -142,6 +143,7 @@ on:
             smoke-app-diagnostics,
             smoke-owned-cleanup,
             smoke-baseline-launch,
+            smoke-v1-output,
             smoke-file-phases,
             smoke-cancel,
             smoke-tracepoint,
@@ -527,8 +529,8 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
 
   output-stock:
-    name: ${{ inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch')))
+    name: ${{ inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-v1-output')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 14
     strategy:
@@ -566,6 +568,9 @@ jobs:
       - name: Launch, observe and stop the baseline-owned console through installed MCP peers
         if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch'
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-baseline-launch
+      - name: Compare legacy inline and durable file plans on real output through installed MCP peers
+        if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-output
       - name: Check app diagnostics and affected plan callers
         if: always() && inputs.scope == 'smoke-app-diagnostics'
         shell: pwsh

@@ -1,0 +1,423 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Numerics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using static NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner;
+
+namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
+
+internal sealed record LegacySmokeV1OutputStep(string Phase, string Name, string Checkpoint, string[] Required,
+    string[] Forbidden, bool Regex, long MaxMatches);
+
+internal sealed record LegacySmokeV1CleanupObservation(string? StopError, string? ResetError, string? ScopeError,
+    string[]? GroupsBefore, string[]? RemainingGroups, string[]? RemainingCheckpoints);
+
+internal sealed record LegacySmokeV1Scope(Func<LegacySmokeV1OutputStep, CancellationToken, Task<JsonObject>> RunOutput,
+    Func<bool, bool, Task<LegacySmokeV1CleanupObservation>> Cleanup);
+
+internal static class LegacyRuntimeSmokeV1
+{
+    private const string Schema = "netcoredbg.runtime_smoke.v1";
+    private const string Checkpoint = "output_checkpoint";
+    private const string AssertSince = "output_assert_since";
+    private static readonly (string Collection, string Phase)[] Phases =
+        [("steps", "step"), ("actions", "action"), ("assertions", "assertion"), ("evidence", "evidence")];
+    private static readonly string[] V2Only = ["baseline", "generate", "cases", "diagnostics", "metrics_thresholds", "input_policy", "run_confidence"];
+
+    private sealed record Plan(List<LegacySmokeV1OutputStep> Steps, bool Stop, bool Reset, bool StopOnFailure,
+        int MaxActions, double MaxSeconds);
+
+    internal static bool IsPlan(JsonNode? plan) => plan is JsonObject root &&
+        (Text(root["schema"]) == Schema || (root["schema"] is null && !V2Only.Any(root.ContainsKey)));
+
+    internal static bool RequestsStop(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
+        TryCleanup(root, out bool stop, out _) is null && stop;
+
+    internal static JsonObject Validate(JsonObject root)
+    {
+        Prepare(root, out var admission);
+        return admission;
+    }
+
+    private static Plan? Prepare(JsonObject root, out JsonObject admission)
+    {
+        if (BoundedBytes(root, MaxFileBytes) is null)
+        {
+            admission = LegacyRuntimeSmokeValidation.ValidateNative(null);
+            admission["validation_errors"] = new JsonArray("runtime smoke plan exceeds the input size limit");
+            return null;
+        }
+        admission = LegacyRuntimeSmokeValidation.ValidateNative(root);
+        if ((bool?)admission["can_run"] != true) return null;
+
+        var steps = new List<LegacySmokeV1OutputStep>();
+        string? reason = Parse(root, steps, out bool stop, out bool reset, out bool invalid);
+        if (reason is not null)
+        {
+            admission["status"] = invalid ? "INVALID_SETUP" : "BLOCKED";
+            admission["can_run"] = false;
+            admission["reason"] = reason;
+            if (invalid) admission["validation_errors"]!.AsArray().Add(reason);
+            return null;
+        }
+
+        var budgets = root["budgets"] as JsonObject;
+        int maxActions = budgets?["max_actions"] is { } actions
+            ? (int)BigInteger.Min(int.MaxValue, BigInteger.Parse(actions.ToJsonString(), CultureInfo.InvariantCulture)) : 25;
+        double maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsed
+            ? Math.Max(0.001, double.Parse(elapsed.ToJsonString(), CultureInfo.InvariantCulture)) : 60;
+        return new(steps, stop, reset, !root.ContainsKey("stop_on_first_failed_assertion") || Truth(root["stop_on_first_failed_assertion"]),
+            maxActions, maxSeconds);
+    }
+
+    private static string? Parse(JsonObject root, List<LegacySmokeV1OutputStep> steps, out bool stop, out bool reset, out bool invalid)
+    {
+        invalid = false;
+        string? reason = TryCleanup(root, out stop, out reset);
+        if (reason is not null) return reason;
+        if (Truth(root["preflight"]) || root["launch"] is not null || root["freshness"] is not null || root["preflight"] is JsonObject)
+            return "v1 preflight, launch and freshness are outside the native output subset";
+        if (root["budgets"] is JsonObject budgets && budgets.Any(pair => pair.Key is not ("max_actions" or "max_elapsed_seconds")))
+            return "unsupported v1 budget field";
+        foreach (var (collection, phase) in Phases)
+        {
+            if (root[collection] is not JsonArray items) continue;
+            for (int index = 0; index < items.Count; index++)
+            {
+                var raw = items[index]!.AsObject();
+                bool publicOp = raw.ContainsKey("op");
+                string? name = publicOp ? Text(raw["op"]) switch
+                {
+                    "debug.output_checkpoint" => Checkpoint,
+                    "debug.output_assert_since" => AssertSince,
+                    _ => null,
+                } : Text(raw["name"]);
+                if (name is not (Checkpoint or AssertSince))
+                    return $"{collection}[{index}] is outside the native v1 output subset";
+
+                var args = raw["args"] as JsonObject;
+                string checkpointKey = name == Checkpoint ? "name" : "checkpoint";
+                if (name == AssertSince && (args?.Any(pair => !Allowed(pair.Key)) == true ||
+                    publicOp && raw.Any(pair => pair.Key is not ("id" or "op" or "args") && !Allowed(pair.Key))))
+                {
+                    invalid = true;
+                    return $"{collection}[{index}] contains an unsupported output assertion argument";
+                }
+                var checkpointValue = Argument(checkpointKey, out bool hasCheckpoint);
+                string? checkpoint = hasCheckpoint ? Text(checkpointValue) : "default";
+                var required = Argument("required", out _);
+                var forbidden = Argument("forbidden", out _);
+                var regexValue = Argument("regex", out bool hasRegex);
+                var maxMatchesValue = Argument("max_matches", out bool hasMaxMatches);
+                bool regex = true;
+                long maxMatches = 20;
+                if (checkpoint is null or { Length: > 4096 } || name == AssertSince &&
+                    (!Patterns(required) || !Patterns(forbidden) || (hasRegex && !Boolean(regexValue, out regex)) ||
+                    (hasMaxMatches && !JsonIntegerInput.TryRead(maxMatchesValue, out maxMatches))))
+                {
+                    invalid = true;
+                    return $"{collection}[{index}] contains invalid or oversized output arguments";
+                }
+                var requiredPatterns = name == AssertSince ? Strings(required) : [];
+                var forbiddenPatterns = name == AssertSince ? Strings(forbidden) : [];
+                if (requiredPatterns.Length + forbiddenPatterns.Length > 256 ||
+                    requiredPatterns.Concat(forbiddenPatterns).Sum(pattern => pattern.Length) > 256 * 1024)
+                {
+                    invalid = true;
+                    return $"{collection}[{index}] exceeds the output pattern limit";
+                }
+                steps.Add(new(phase, name, checkpoint, requiredPatterns, forbiddenPatterns, regex, maxMatches));
+
+                JsonNode? Argument(string key, out bool present)
+                {
+                    if (publicOp && raw.TryGetPropertyValue(key, out var top)) { present = true; return top; }
+                    present = args?.ContainsKey(key) == true;
+                    return args?[key];
+                }
+            }
+        }
+        return null;
+
+        static bool Allowed(string key) => key is "checkpoint" or "required" or "forbidden" or "regex" or "max_matches";
+    }
+
+    private static string? TryCleanup(JsonObject root, out bool stop, out bool reset)
+    {
+        stop = false;
+        reset = true;
+        JsonNode? stopMode = null;
+        bool hygiene = false;
+        foreach (string section in new[] { "teardown", "cleanup" })
+        {
+            if (!root.TryGetPropertyValue(section, out var raw)) continue;
+            if (raw is not JsonObject config) return $"{section} must be an object";
+            foreach (var (key, value) in config)
+            {
+                switch (key)
+                {
+                    case "stop_debug": stopMode = value; break;
+                    case "reset_runtime_smoke": reset = Truth(value); break;
+                    case "debug_hygiene": hygiene = Truth(value); break;
+                    case "instrumentation_groups" or "restore_files" when value is JsonArray { Count: 0 }: break;
+                    default: return $"unsupported v1 {section} field: {key}";
+                }
+            }
+        }
+        if (hygiene) return "v1 debug hygiene is outside the native output subset";
+        stop = Text(stopMode) == "graceful" || Boolean(stopMode, out bool enabled) && enabled;
+        return !stop && Truth(stopMode) ? "only graceful v1 debug stop is supported" : null;
+    }
+
+    internal static async Task<JsonObject> RunAsync(JsonObject root, LegacyRuntimeSmokeEffect? effect, CancellationToken cancellationToken)
+    {
+        var started = Stopwatch.StartNew();
+        var plan = Prepare(root, out var admission);
+        var completed = new JsonArray();
+        var failed = new JsonArray();
+        var refs = new JsonArray();
+        var result = new JsonObject { ["completed_steps"] = completed, ["failed_assertions"] = failed, ["evidence_refs"] = refs };
+        int actionCount = 0;
+        string status = "PASS", reason = "runtime smoke scenario passed";
+        const string elapsedReason = "elapsed time budget exhausted";
+        long remaining = MaxEvidenceBytes - 8192;
+        if (plan is null)
+        {
+            status = Text(admission["status"])!;
+            result["can_run"] = false;
+            reason = Text(admission["reason"]) ?? "invalid plan schema";
+            foreach (var (key, value) in admission)
+                if (key == "validation_errors" || key.StartsWith("accepted_", StringComparison.Ordinal) ||
+                    key is "operation_aliases" or "operation_required_fields") result[key] = value?.DeepClone();
+            result["cleanup"] = CleanupResult(false, false, new(null, null, null, null, null, null), observed: false);
+            return Summarize();
+        }
+
+        using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var finished = new CancellationTokenSource();
+        double maxSeconds = plan.MaxSeconds;
+        var deadline = ExpireAsync(maxSeconds, started, execution, finished.Token);
+        var scope = effect?.V1;
+        try
+        {
+            foreach (var step in plan.Steps)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (actionCount >= plan.MaxActions) { (status, reason) = ("IMPASSE", "action budget exhausted"); break; }
+                if (Expired()) { (status, reason) = ("IMPASSE", elapsedReason); break; }
+                JsonObject observed;
+                try
+                {
+                    observed = scope is null
+                        ? new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke output service unavailable" }
+                        : await scope.RunOutput(step, execution.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (execution.IsCancellationRequested) { throw; }
+                catch (Exception exception)
+                {
+                    observed = new JsonObject
+                    {
+                        ["status"] = "FAIL", ["reason"] = "runtime smoke operation raised exception", ["operation"] = step.Name,
+                        ["exception"] = new JsonObject { ["type"] = exception.GetType().Name, ["message"] = exception.Message },
+                    };
+                }
+                actionCount++;
+                string stepStatus = Text(observed["status"]) switch
+                {
+                    null or "PASS" or "WARN" => "PASS",
+                    "BLOCKED" => "BLOCKED",
+                    "IMPASSE" => "IMPASSE",
+                    "INVALID_SETUP" => "INVALID_SETUP",
+                    _ => "FAIL",
+                };
+                var stepRefs = observed["evidence_refs"] as JsonArray;
+                var record = new JsonObject { ["phase"] = step.Phase, ["name"] = step.Name, ["status"] = stepStatus, ["result"] = observed };
+                if (stepRefs is { Count: > 0 }) record["evidence_refs"] = stepRefs.DeepClone();
+                bool expired = Expired();
+                JsonObject? failure = null;
+                if (!expired && stepStatus != "PASS" && step.Phase == "assertion")
+                    failure = new() { ["name"] = step.Name, ["reason"] = Text(observed["reason"]) ?? "assertion failed" };
+                if (!Charge(record, completed.Count) || failure is not null && (!Charge(failure, failed.Count) || !Charge(observed, failed.Count)) ||
+                    stepRefs is not null && !stepRefs.Select((item, index) => (item, index)).All(entry => Charge(entry.item, refs.Count + entry.index)))
+                {
+                    (status, reason) = ("IMPASSE", expired ? elapsedReason : "runtime smoke evidence exceeds the result size limit");
+                    result["step_evidence_omitted"] = true;
+                    break;
+                }
+                completed.Add(record);
+                if (stepRefs is not null) foreach (var item in stepRefs) refs.Add(item?.DeepClone());
+                if (expired) { (status, reason) = ("IMPASSE", elapsedReason); break; }
+                if (failure is not null)
+                {
+                    failure["result"] = observed.DeepClone();
+                    failed.Add(failure);
+                    if (plan.StopOnFailure) { (status, reason) = ("FAIL", "assertion failed"); break; }
+                }
+                else if (stepStatus != "PASS")
+                {
+                    (status, reason) = stepStatus switch
+                    {
+                        "BLOCKED" => ("BLOCKED", Text(observed["reason"]) ?? "runtime smoke action blocked"),
+                        "IMPASSE" => ("IMPASSE", Text(observed["reason"]) ?? "runtime smoke action impasse"),
+                        _ => ("FAIL", Text(observed["reason"]) ?? "runtime smoke action failed"),
+                    };
+                    break;
+                }
+            }
+            if (status == "PASS" && failed.Count > 0) (status, reason) = ("FAIL", "assertions failed");
+        }
+        catch (OperationCanceledException) when (execution.IsCancellationRequested)
+        {
+            (status, reason) = ("IMPASSE", elapsedReason);
+        }
+        finally
+        {
+            finished.Cancel();
+            try { await deadline.ConfigureAwait(false); }
+            finally
+            {
+                var cleanup = await FinishAsync(plan, scope).ConfigureAwait(false);
+                if (effect is not null) effect.PlanCleanupEvidence = cleanup;
+                result["cleanup"] = cleanup;
+            }
+        }
+        if (cancellationToken.IsCancellationRequested)
+        {
+            (status, reason) = ("IMPASSE", "runtime smoke run stopped");
+            result["stopped"] = true;
+        }
+        if (Text(result["cleanup"]?["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE"))
+            (status, reason) = ("FAIL", "teardown failed");
+
+        Summarize();
+        if (BoundedBytes(result, MaxEvidenceBytes) is not null) return result;
+        result["cleanup"] = Compact(result["cleanup"], textLimit: 64, listLimit: 1);
+        result["cleanup_evidence_omitted"] = true;
+        return Summarize();
+
+        bool Expired() => execution.IsCancellationRequested || started.Elapsed.TotalSeconds > maxSeconds;
+
+        bool Charge(JsonNode? item, int index)
+        {
+            if (BoundedBytes(item, remaining) is not long bytes) return false;
+            remaining -= bytes + 1;
+            if (index >= 8) return true;
+            if (BoundedBytes(Compact(item), remaining) is not long compactBytes) return false;
+            remaining -= compactBytes + 1;
+            return true;
+        }
+
+        JsonObject Summarize()
+        {
+            result["status"] = status;
+            result["reason"] = reason;
+            result["action_count"] = actionCount;
+            result["elapsed_ms"] = started.ElapsedMilliseconds;
+            var compact = new JsonObject();
+            foreach (string key in new[] { "status", "reason", "elapsed_ms", "action_count", "failed_assertions", "cleanup", "evidence_refs", "completed_steps" })
+                compact[key] = Compact(result[key]);
+            result["compact"] = compact;
+            return result;
+        }
+    }
+
+    private static async Task<JsonObject> FinishAsync(Plan plan, LegacySmokeV1Scope? scope)
+    {
+        LegacySmokeV1CleanupObservation observed;
+        try
+        {
+            observed = scope is null ? Unavailable("owned runtime smoke cleanup service unavailable")
+                : await scope.Cleanup(plan.Stop, plan.Reset).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            observed = Unavailable(exception.Message);
+        }
+        return CleanupResult(plan.Stop, plan.Reset, observed);
+
+        LegacySmokeV1CleanupObservation Unavailable(string error) => new(null, null, error, null, null, null);
+    }
+
+    private static JsonObject CleanupResult(bool stop, bool reset, LegacySmokeV1CleanupObservation observation, bool observed = true)
+    {
+        var attempted = new JsonArray();
+        var failures = new JsonArray();
+        var resetFailures = new JsonArray();
+        JsonObject? debugStop = null;
+        var remaining = RuntimeState(observation.RemainingGroups, observation.RemainingCheckpoints);
+        string? scopeError = observation.ScopeError;
+        if (observed && scopeError is null && (observation.GroupsBefore is null || observation.RemainingGroups is null || observation.RemainingCheckpoints is null))
+            scopeError = "runtime smoke cleanup scope was not observed";
+        if (scopeError is not null) failures.Add(new JsonObject { ["operation"] = "runtime_smoke_scope", ["reason"] = scopeError });
+        if (observation.GroupsBefore is { Length: > 0 } groups)
+            failures.Add(new JsonObject
+            {
+                ["operation"] = "runtime_smoke_residue", ["reason"] = "runtime smoke state still owns instrumentation groups",
+                ["remaining_runtime_smoke_state"] = RuntimeState(groups, null),
+            });
+        if (stop)
+        {
+            attempted.Add("stop_debug:graceful");
+            string? stopError = observation.StopError ?? scopeError;
+            debugStop = new JsonObject { ["status"] = stopError is null ? "PASS" : "FAIL", ["mode"] = "graceful" };
+            if (stopError is null) debugStop["result"] = new JsonObject { ["success"] = true };
+            else
+            {
+                debugStop["reason"] = stopError;
+                failures.Add(new JsonObject { ["operation"] = "stop_debug", ["mode"] = "graceful", ["reason"] = stopError, ["result"] = debugStop.DeepClone() });
+            }
+        }
+        if (reset)
+        {
+            attempted.Add("runtime_smoke_reset");
+            if (observation.RemainingGroups is { Length: > 0 })
+                ResetFailure("instrumentation_groups", "instrumentation groups require asynchronous cleanup");
+            if ((observation.ResetError ?? scopeError) is { } resetError)
+                ResetFailure("runtime_smoke_reset", resetError);
+            else if (observation.RemainingCheckpoints is { Length: > 0 })
+                ResetFailure("output_checkpoints", "runtime smoke reset left output checkpoints");
+        }
+        return new()
+        {
+            ["status"] = failures.Count == 0 ? "PASS" : "FAIL", ["attempted"] = attempted, ["failures"] = failures,
+            ["restored_files"] = new JsonArray(), ["debug_stop"] = debugStop, ["reset_failures"] = resetFailures,
+            ["remaining_runtime_smoke_state"] = remaining,
+        };
+
+        void ResetFailure(string name, string error)
+        {
+            var failure = new JsonObject { ["name"] = name, ["error"] = error };
+            resetFailures.Add(failure);
+            failures.Add(new JsonObject { ["operation"] = "runtime_smoke_reset", ["reason"] = error, ["result"] = failure.DeepClone() });
+        }
+    }
+
+    private static JsonObject RuntimeState(string[]? groups, string[]? checkpoints) => new()
+    {
+        ["instrumentation_groups"] = groups is null ? null : StringArray(groups),
+        ["output_checkpoints"] = checkpoints is null ? null : StringArray(checkpoints),
+    };
+
+    private static JsonArray StringArray(string[] items) => new(items.Select(item => (JsonNode?)JsonValue.Create(item)).ToArray());
+    private static string[] Strings(JsonNode? node) => node is JsonArray values ? values.Select(item => Text(item)!).ToArray() : [];
+    private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+    private static bool Boolean(JsonNode? node, out bool boolean)
+    {
+        boolean = false;
+        return node is JsonValue value && value.TryGetValue<bool>(out boolean);
+    }
+    private static bool Truth(JsonNode? node) => node switch
+    {
+        null => false,
+        JsonArray items => items.Count != 0,
+        JsonObject fields => fields.Count != 0,
+        JsonValue value => value.GetValueKind() switch
+        {
+            JsonValueKind.False => false,
+            JsonValueKind.String => Text(value)!.Length != 0,
+            JsonValueKind.Number => double.Parse(value.ToJsonString(), CultureInfo.InvariantCulture) != 0,
+            _ => true,
+        },
+        _ => true,
+    };
+}
