@@ -58,6 +58,7 @@ run-name: >-
       inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && 'Authenticated stale grid refusals / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-selection' && 'Installed owned grid selection / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-reads' && 'Installed read-only grid actions / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open' && inputs.state_case == 'file-dialog-pending-open' && 'Installed pending Open cancellation / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open' && 'Installed closed Open dialog comparison / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-probe' && 'Open returned path and isolated Save probe / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'file-dialogs' && 'Installed Open and Save dialogs / NCD-034' ||
@@ -155,7 +156,7 @@ on:
         options: [both, primary, fallback]
       state_case:
         type: choice
-        description: Only for window states; the initial-default case requires the primary profile
+        description: Window state variant, or file-dialog-pending-open with NCD-034 file-dialog-closed-open
         options:
           [
             transitions,
@@ -165,6 +166,7 @@ on:
             foreground,
             foreground-denial,
             remaining-optional,
+            file-dialog-pending-open,
           ]
         default: transitions
       provider_slice:
@@ -903,7 +905,7 @@ jobs:
           if-no-files-found: warn
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["file-dialogs","file-dialog-probe","file-dialog-closed-open","grid-reads","grid-selection","grid-row-actions","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["file-dialogs","file-dialog-probe","file-dialog-closed-open","grid-reads","grid-selection","grid-row-actions","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (inputs.state_case == 'file-dialog-pending-open' && !(inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1535,6 +1537,7 @@ jobs:
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
+          FILE_DIALOG_PENDING_OPEN: ${{ inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open' && inputs.state_case == 'file-dialog-pending-open' }}
         if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'file-dialog-probe' || env.PARITY_MODE == 'file-dialog-closed-open' || env.PARITY_MODE == 'grid-reads' || env.PARITY_MODE == 'grid-selection' || env.PARITY_MODE == 'grid-row-actions' || env.PARITY_MODE == 'grid-stale'
         shell: pwsh
         run: |
@@ -1546,7 +1549,7 @@ jobs:
             dotnet publish tests/fixtures/AvaloniaSmokeApp/AvaloniaSmokeApp.csproj -c Debug -o (Join-Path $scratch 'AvaloniaSmokeApp')
             return
           }
-          if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named')) {
+          if ($env:FILE_DIALOG_PENDING_OPEN -ne 'true' -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -1742,8 +1745,14 @@ jobs:
           else { python -m tests.native_file_dialog_consumer }
 
       - name: Compare one Open call after the original owned dialog closes
-        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-closed-open'
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-closed-open' && inputs.state_case != 'file-dialog-pending-open'
         run: python -m tests.native_file_dialog_consumer --closed-open
+
+      - name: Check one installed Open canceled by the original FileOk handler
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-closed-open' && inputs.state_case == 'file-dialog-pending-open'
+        env:
+          PARITY_STATE_CASE: ${{ inputs.state_case }}
+        run: python -m tests.native_file_dialog_consumer --pending-open
 
       - name: Compare owned grid reads, aliases and viewport through installed peers
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-reads'

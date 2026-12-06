@@ -3,11 +3,13 @@
 import argparse
 import asyncio
 import json
+import os
 from functools import partial
+from pathlib import Path
 
 from .native_replacement_verify import require
 from .native_window_discovery_consumer import (
-    DecoyOracle, Oracle, Recorder, call, decoy_observation, publish_fixture_command, wait_for_phase, witness_log,
+    DecoyOracle, Oracle, Recorder, call, decoy_observation, publish_fixture_command, require_fresh_pair, wait_for_phase, witness_log,
 )
 from .native_window_read_pair import run
 
@@ -15,6 +17,8 @@ TOOL = "ui_file_dialog"
 TITLE = "Discovery File Dialog"
 PREFILLED = "not-the-requested-file.txt"
 PROFILE = {"NATIVE_DISCOVERY_FILE_DIALOGS": "1"}
+PENDING_CANCEL = {"NATIVE_DISCOVERY_CANCEL_PENDING_OPEN": "1"}
+PENDING_ARMED = {"rejectedPath": None, "closePosted": False}
 NATIVE_EDIT = "replace_selection(edit id=1001 within id=FileNameControlHost)"
 FILES = {"open": ("dialog-open-input.txt", "markerRead", "ncd-034-open-input"),
          "save": ("dialog-save-output.txt", "markerWritten", "ncd-034-save-output")}
@@ -157,10 +161,81 @@ def compare_closed_open(reference, candidate, tools):
                   "referenceCalls": left["raw"], "candidateCalls": right["raw"]}}
 
 
-async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, probe=False, closed_open_only=False):
+def pending_open_facts(answer, opened, closed, decoy_before, decoy_after):
+    identity = ("pid", "processStartTicks", "ownerHandle", "dialogHandle", "generation", "openSeq", "title", "role")
+    path = answer.arguments.get("path")
+    cancellation = closed.get("pendingCancel")
+    require(all(opened[field] == closed[field] for field in identity)
+            and opened["kind"] == closed["kind"] == "open" and opened["role"] == "main"
+            and isinstance(path, str) and path == opened["expectedPath"] == closed["expectedPath"]
+            and opened["phase"] == "open" and opened["dialogVisible"] is True and opened["fileOkCount"] == 0
+            and opened["openSeq"] == opened["seq"] and closed["seq"] == opened["seq"] + 1
+            and opened.get("pendingCancel") == PENDING_ARMED
+            and closed["phase"] == "closed" and closed["dialogDestroyed"] is True and closed["dialogVisible"] is False
+            and closed["outcome"] == "closed" and closed["dialogResult"] is False and closed["fileOkCount"] == 1
+            and isinstance(cancellation, dict) and cancellation.get("closePosted") is True
+            and cancellation.get("rejectedPath") == path
+            and all(field in closed and closed[field] is None for field in
+                    ("closeSeq", "acceptedPath", "returnedPath", "markerRead", "markerWritten")),
+            "the original Open dialog did not prove FileOk cancellation without a file effect")
+    require(decoy_before["role"] == "decoy" and decoy_before["title"] == opened["title"] == TITLE
+            and all(decoy_before[field] != opened[field] for field in ("pid", "ownerHandle", "dialogHandle"))
+            and decoy_before["phase"] == "open" and decoy_before["dialogVisible"] is True
+            and decoy_before["kind"] == "open" and decoy_before["fileOkCount"] == 0
+            and decoy_before.get("pendingCancel") is None and decoy_before["dialogResult"] is None
+            and decoy_before["acceptedPath"] is None
+            and isinstance(decoy_before.get("editStateHash"), str) and len(decoy_before["editStateHash"]) == 64
+            and {**decoy_before, "seq": decoy_before["seq"] + 1} == decoy_after,
+            "the same-title decoy was not independently observed live and untouched")
+    completed = answer.body.get("completed") is True
+    error = answer.error
+    require(completed != (error is not None), "pending Open reply did not report an unambiguous outcome")
+    return {"originalAccepted": False, "reply": "claimed-success" if completed else "refused", "decoyUntouched": True}
+
+
+def require_pending_open_refusal(facts):
+    require(facts["reply"] == "refused", "native Open claimed success after FileOk rejected the requested path")
+
+
+async def pending_open(wire, own, bound, decoy_dir, recorder):
+    foreign = await decoy_observation(decoy_dir)
+    require(foreign["pid"] != own.pid and foreign["handle"] != own.owner, "the decoy is not a separate owner")
+    decoy = DialogOracle(decoy_dir, "decoy", foreign["pid"], foreign["handle"])
+    decoy.birth = foreign["processStartTicks"]
+    await decoy.command(wire, "open-file-dialog", "open", "pending-open:decoy-live")
+    opened = await own.command(wire, "open-file-dialog", "open", "pending-open:original-live")
+    path = str(own.directory / "file-dialog-data" / FILES["open"][0])
+    require(opened["expectedPath"] == path and opened.get("pendingCancel") == PENDING_ARMED,
+            "the original did not arm cancellation for the disposable Open input")
+    before = await decoy.command(wire, "sample-file-dialog", "open", "pending-open:decoy-before")
+    owner = DecoyOracle(decoy_dir)
+    owner_before = await owner.bracket()
+    witness_log(decoy_dir, "pending-open:owner-before", owner_before[1], next_request=wire.next_id)
+    answer = await call(wire, TOOL, {"path": path})
+    closed = await own.command(wire, "sample-file-dialog", ("open", "closed"), "pending-open:original-after",
+                               retain_receiver_error=True)
+    after = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), "pending-open:decoy-after",
+                                retain_receiver_error=True)
+    owner_after = await owner.bracket()
+    witness_log(decoy_dir, "pending-open:owner-after", owner_after[1], next_request=wire.next_id)
+    if after["phase"] == "open":
+        await decoy.command(wire, "close-file-dialog", "closed", "pending-open:decoy-cleanup")
+    sampled = require_fresh_pair(owner_before, owner_after, bound)
+    require((sampled["pid"], sampled["processStartTicks"], sampled["handle"]) == (decoy.pid, decoy.birth, decoy.owner),
+            "the owner samples did not belong to the same-title decoy")
+    facts = pending_open_facts(answer, opened, closed, before, after)
+    recorder.record(f"tool:{TOOL}", "The original receiver closed after its FileOk handler vetoed Open", facts, [answer])
+
+
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, probe=False, closed_open_only=False,
+                  pending_open_only=False):
     recorder = Recorder(framework, side)
+    environment = {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}
+    if pending_open_only:
+        require(side == "candidate", "pending Open requires the native installed candidate")
+        environment.update(PENDING_CANCEL)
     launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
-        "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}, "pre_build": False, "stop_at_entry": False})
+        "env": environment, "pre_build": False, "stop_at_entry": False})
     require(not launched.error and launched.body.get("success") is True, f"{side} did not start the dialog receiver")
     bound = await wait_for_phase(Oracle(oracle_dir), "main", required=("main",))
     target = await call(wire, "get_debug_state")
@@ -168,6 +243,11 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, prob
     tree = await call(wire, "ui_get_window_tree", {"max_depth": 0})
     require(not tree.error, "the main window could not be observed before showing a modal")
     own = DialogOracle(oracle_dir, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
+
+    if pending_open_only:
+        own.birth = bound["started"]
+        await pending_open(wire, own, bound, decoy_dir, recorder)
+        return recorder
 
     if closed_open_only:
         own.birth = bound["started"]
@@ -269,9 +349,17 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--probe", action="store_true", help="probe the candidate native Save edit without a reference peer")
     mode.add_argument("--closed-open", action="store_true", help="compare one Open call after the owned dialog closes")
+    mode.add_argument("--pending-open", action="store_true", help="reject Open in the original modal's FileOk handler")
     args = parser.parse_args()
-    scope = "file-dialog-closed-open" if args.closed_open else "file-dialog-probe" if args.probe else "file-dialogs"
-    run("NCD-034", (TOOL,), partial(journey, probe=args.probe, closed_open_only=args.closed_open), profiles=("primary",),
-        reference_frameworks=() if args.probe else None,
+    if args.pending_open and os.environ.get("PARITY_STATE_CASE") != "file-dialog-pending-open":
+        parser.error("--pending-open requires the opt-in installed pending Open diagnostic")
+    scope = "file-dialog-closed-open" if args.closed_open or args.pending_open else "file-dialog-probe" if args.probe else "file-dialogs"
+    run("NCD-034", (TOOL,), partial(journey, probe=args.probe, closed_open_only=args.closed_open,
+                                   pending_open_only=args.pending_open), profiles=("primary",),
+        reference_frameworks=() if args.probe or args.pending_open else None,
         compare_observations=compare_closed_open if args.closed_open else compare_dialogs,
         scope=scope, decoy_environment=PROFILE)
+    if args.pending_open:
+        receipt = Path(os.environ["PARITY_SCRATCH"]) / "read-diagnostic" / "primary-candidate.json"
+        facts = json.loads(receipt.read_text(encoding="utf-8"))[f"tool:{TOOL}"]["facts"]
+        require_pending_open_refusal(facts)

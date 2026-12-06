@@ -24,6 +24,7 @@ internal sealed class FileDialogScene
     private readonly string _inputPath;
     private readonly string _outputPath;
     private readonly bool _decoy;
+    private readonly bool _cancelPendingOpen;
     private readonly string _processStartTicks = DiscoveryContract.ProcessStartTicks();
     private readonly DiscoveryObservationWriter _writer;
     private readonly DispatcherTimer _timer;
@@ -43,6 +44,8 @@ internal sealed class FileDialogScene
     private string? _editStateHash;
     private bool _dialogDestroyed;
     private bool _closePosted;
+    private bool _fileOkClosePosted;
+    private string? _fileOkRejectedPath;
     private string? _outcome;
     private string? _acceptedPath;
     private string? _returnedPath;
@@ -59,6 +62,7 @@ internal sealed class FileDialogScene
         _threadId = GetWindowThreadProcessId(_ownerHandle, out _);
         _scratch = scratch;
         _decoy = decoy;
+        _cancelPendingOpen = !decoy && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_CANCEL_PENDING_OPEN") == "1";
         _directory = Path.Combine(scratch, FileDialogContract.DataDirectory);
         _inputPath = Path.Combine(_directory, FileDialogContract.InputFile);
         _outputPath = Path.Combine(_directory, FileDialogContract.OutputFile);
@@ -180,6 +184,8 @@ internal sealed class FileDialogScene
         _editStateHash = null;
         _dialogDestroyed = false;
         _closePosted = false;
+        _fileOkClosePosted = false;
+        _fileOkRejectedPath = null;
         _outcome = _acceptedPath = _returnedPath = _markerRead = _markerWritten = _error = null;
         _phase = "opening";
         // Let the command tick return so the same dispatcher can publish inside the native dialog's modal loop.
@@ -211,7 +217,20 @@ internal sealed class FileDialogScene
             dialog.CheckPathExists = false;
             dialog.DereferenceLinks = false;
             dialog.ValidateNames = false;
-            dialog.FileOk += (_, _) => ++_fileOkCount;
+            dialog.FileOk += (_, args) =>
+            {
+                ++_fileOkCount;
+                if (!_cancelPendingOpen || _kind != "open")
+                    return;
+
+                args.Cancel = true;
+                if (_fileOkCount != 1)
+                    return;
+
+                _fileOkRejectedPath = dialog.FileName;
+                // Post the close so the shell gets the FileOk veto before handling WM_CLOSE.
+                _fileOkClosePosted = TryClose();
+            };
             _dialogResult = dialog.ShowDialog(_owner);
 
             _dialogDestroyed = _dialogHandle != IntPtr.Zero && !IsWindow(_dialogHandle);
@@ -365,6 +384,9 @@ internal sealed class FileDialogScene
             ["dialogVisible"] = _dialogVisible,
             ["dialogResult"] = _dialogResult,
             ["fileOkCount"] = _fileOkCount,
+            ["pendingCancel"] = _cancelPendingOpen && _kind == "open"
+                ? new JsonObject { ["rejectedPath"] = _fileOkRejectedPath, ["closePosted"] = _fileOkClosePosted }
+                : null,
             ["editStateHash"] = _editStateHash,
             ["dialogDestroyed"] = _dialogDestroyed,
             ["expectedPath"] = _expectedPath,

@@ -1,5 +1,6 @@
 import pytest
 
+from . import native_file_dialog_consumer as dialog_consumer
 from .native_file_dialog_consumer import (
     closed_open_facts, compare_closed_open, require_accepted, require_candidate_methods, require_unaccepted_close, unchanged_dialog,
 )
@@ -94,3 +95,59 @@ def test_a_close_must_destroy_the_original_incarnation_without_acceptance(mismat
     require_unaccepted_close(opened, closed)
     with pytest.raises(ValueError, match="original Open dialog"):
         require_unaccepted_close(opened, {**closed, **mismatch})
+
+
+PENDING_PATH = r"C:\scratch\dialog-open-input.txt"
+ARMED = {"rejectedPath": None, "closePosted": False}
+PENDING = {"kind": "open", "title": "Discovery File Dialog", "expectedPath": PENDING_PATH, "role": "main",
+           "pid": 42, "processStartTicks": "900", "ownerHandle": "30", "dialogHandle": "10", "generation": 1,
+           "seq": 1, "openSeq": 1, "phase": "open", "dialogVisible": True, "fileOkCount": 0,
+           "pendingCancel": ARMED, "closeSeq": None, "dialogResult": None, "acceptedPath": None,
+           "returnedPath": None, "markerRead": None, "markerWritten": None}
+CANCELED = {**PENDING, "seq": 2, "phase": "closed", "dialogDestroyed": True, "dialogVisible": False,
+            "dialogResult": False, "outcome": "closed", "fileOkCount": 1,
+            "pendingCancel": {"rejectedPath": PENDING_PATH, "closePosted": True}}
+DECOY = {**PENDING, "role": "decoy", "pid": 43, "ownerHandle": "31", "dialogHandle": "11", "seq": 2,
+         "pendingCancel": None, "editStateHash": "a" * 64}
+
+
+def pending_answer(reply):
+    return Call("ui_file_dialog", {"path": PENDING_PATH}, {}, {"result": {"structuredContent": reply}})
+
+
+def test_pending_open_preserves_actual_reply_before_failing_on_false_success():
+    success = pending_answer({"completed": True, "path": PENDING_PATH})
+    observed = dialog_consumer.pending_open_facts(success, PENDING, CANCELED, DECOY, {**DECOY, "seq": 3})
+    assert observed == {"originalAccepted": False, "reply": "claimed-success", "decoyUntouched": True}
+    with pytest.raises(ValueError, match="claimed success after FileOk rejected"):
+        dialog_consumer.require_pending_open_refusal(observed)
+
+    refused = pending_answer({"error": "The dialog action could not be confirmed."})
+    observed = dialog_consumer.pending_open_facts(refused, PENDING, CANCELED, DECOY, {**DECOY, "seq": 3})
+    assert observed["reply"] == "refused"
+    dialog_consumer.require_pending_open_refusal(observed)
+
+
+@pytest.mark.parametrize("changes", [
+    {"dialogHandle": "99"}, {"dialogResult": True}, {"fileOkCount": 0}, {"fileOkCount": 2}, {"closeSeq": 2},
+    {"pendingCancel": ARMED}, {"pendingCancel": {"rejectedPath": PATH, "closePosted": True}},
+    {"acceptedPath": PENDING_PATH}, {"returnedPath": PENDING_PATH}, {"markerRead": "ncd-034-open-input"},
+    {"markerWritten": "ncd-034-save-output"},
+])
+def test_pending_open_cannot_classify_success_without_causal_cancel_and_no_file_effect(changes):
+    answer = pending_answer({"completed": True})
+    with pytest.raises(ValueError, match="original Open dialog did not prove FileOk cancellation"):
+        dialog_consumer.pending_open_facts(answer, PENDING, {**CANCELED, **changes}, DECOY, {**DECOY, "seq": 3})
+
+
+@pytest.mark.parametrize("reply", [{}, {"completed": True, "error": "contradictory"}])
+def test_pending_open_does_not_classify_ambiguous_client_reply(reply):
+    with pytest.raises(ValueError, match="did not report an unambiguous outcome"):
+        dialog_consumer.pending_open_facts(pending_answer(reply), PENDING, CANCELED, DECOY, {**DECOY, "seq": 3})
+
+
+@pytest.mark.parametrize("changes", [{"fileOkCount": 1}, {"editStateHash": "b" * 64}, {"dialogVisible": False}, {"seq": 2}])
+def test_pending_open_cannot_classify_success_if_the_live_decoy_changed(changes):
+    answer = pending_answer({"completed": True})
+    with pytest.raises(ValueError, match="same-title decoy"):
+        dialog_consumer.pending_open_facts(answer, PENDING, CANCELED, DECOY, {**DECOY, "seq": 3, **changes})
