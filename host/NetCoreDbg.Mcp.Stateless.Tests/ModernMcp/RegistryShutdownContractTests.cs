@@ -3017,6 +3017,51 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task LegacyRuntimeSmoke_HeadlessInputPolicyPreservesScope(bool planPolicy, bool actionPolicy)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2",
+             "baseline":{"steps":[{"id":"prepare","kind":"control_set","action":{"kind":"ui.noop"}}]},
+             "cases":[{"id":"policy","transitions":[{"id":"sample","settle":{"idle_ms":0},
+               "action":{"kind":"wait","idle_ms":1}}]}]}
+            """)!.AsObject();
+        plan["input_policy"] = new JsonObject { ["no_global_input"] = planPolicy };
+        plan["cases"]![0]!["transitions"]![0]!["action"]!["input_policy"] = new JsonObject { ["no_global_input"] = actionPolicy };
+        var args = new JsonObject { ["plan"] = plan };
+        var admission = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", args, "policy-validate", "policy"));
+        Assert.True((bool?)admission["data"]?["can_run"], admission.ToJsonString());
+        Assert.Null(admission["data"]?["run_id"]);
+        var envelope = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", args, "policy-run", "policy"));
+        var result = Assert.IsType<JsonObject>(envelope["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        Assert.Equal(planPolicy ? true : (bool?)null, (bool?)result["input_policy"]?["no_global_input"]);
+        Assert.Equal(planPolicy ? true : (bool?)null, (bool?)result["operator_isolated"]);
+        Assert.Null(result["run_confidence"]);
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]?["steps"]?[0]?["result"]);
+        Assert.Equal("noop", (string?)baseline["route"]);
+        CheckPolicy(baseline, planPolicy);
+        var action = Assert.IsType<JsonObject>(result["cases"]?[0]?["transitions"]?[0]?["actions"]?[0]);
+        Assert.Equal("wait", (string?)action["route"]);
+        Assert.Equal(1, (int?)action["idle_ms"]);
+        CheckPolicy(action, planPolicy || actionPolicy);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        static void CheckPolicy(JsonObject action, bool expected)
+        {
+            Assert.Equal(expected ? true : (bool?)null, (bool?)action["input_policy"]?["no_global_input"]);
+            Assert.Equal(expected ? "BACKGROUND_SAFE" : null, (string?)action["input_classification"]);
+            Assert.Equal(expected ? false : (bool?)null, (bool?)action["physical_fallback_attempted"]);
+            Assert.Equal(expected ? true : (bool?)null, (bool?)action["operator_isolated"]);
+        }
+    }
+
+    [Theory]
     [InlineData("{\"max\":0}", false, false, "FAIL", "max")]
     [InlineData("{\"min\":1000000.5}", false, false, "FAIL", "min")]
     [InlineData("{\"max\":\"0\",\"min\":null}", false, true, "PASS", null)]
