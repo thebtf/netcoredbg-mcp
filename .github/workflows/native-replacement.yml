@@ -282,7 +282,7 @@ jobs:
     name: ${{ inputs.scope == 'smoke-process-metric' && 'Installed owned process metrics' || inputs.scope == 'smoke-tracepoint' && inputs.mode == 'preflight' && 'Controlled smoke tracepoint' || inputs.scope == 'smoke-tracepoint' && 'Installed smoke tracepoint' || inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-process-metric')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
-    timeout-minutes: 18
+    timeout-minutes: ${{ inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64' && 60 || 18 }}
     strategy:
       fail-fast: false
       matrix:
@@ -377,8 +377,8 @@ jobs:
         with:
           name: diagnostic-NCD-044-attach-metric-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/ncd-037-lifecycle-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
-            !${{ runner.temp }}/ncd-037-lifecycle-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
+            ${{ runner.temp }}/ncd-044-metric-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-044-metric-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always() && (inputs.scope != 'qualification' || steps.instrumentation-archive.outcome != 'success') && (inputs.scope != 'smoke-process-metric' || matrix.platform == 'windows-x64')

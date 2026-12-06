@@ -66,6 +66,8 @@ from .native_lifecycle_launch import (
 
 CARD = "NCD-037"
 LABEL = "037-lifecycle"
+ATTACH_METRIC_CARD = "NCD-044"
+ATTACH_METRIC_LABEL = "044-metric"
 SLICE = (
     "cold idle and profile refusals, then one owned console launched with entry stop, "
     "resumed and observed for freshness and activity, restarted without and with rebuild, "
@@ -876,7 +878,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         record["outcome"]["passed"] for record in records.values()
     )
     return {
-        "card": CARD,
+        "card": stamp["card"],
         "slice": slice_description(hashes),
         "diagnostic": True,
         "platform": stamp["platform"],
@@ -889,8 +891,8 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
         "productStatus": "NOT_QUALIFIED",
         "receipt": None,
         "receiptNote": (
-            "This two-sided launch diagnostic archives what each installed peer did and "
-            "issues no product-works receipt or label for NCD-037. A missing consumer or a "
+            "This two-sided diagnostic archives what each installed peer did and "
+            "issues no card acceptance receipt. A missing consumer or a "
             "failed side is a gap, never a pass."
         ),
         "sides": {
@@ -982,7 +984,7 @@ def summarize(stamp: dict, hashes: dict, records: dict[str, dict]) -> dict:
 def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
     """A run that stopped before observing still records what it reached and why."""
     return {
-        "card": CARD,
+        "card": stamp["card"],
         "slice": slice_description(hashes),
         "diagnostic": True,
         "platform": stamp["platform"],
@@ -996,7 +998,7 @@ def gap_summary(stamp: dict, hashes: dict, error: Exception) -> dict:
         "receipt": None,
         "receiptNote": (
             "The diagnostic stopped before either peer was observed; this archive records "
-            "the gap and issues no receipt or label for NCD-037."
+            "the gap and issues no card acceptance receipt."
         ),
         "gap": {"error": f"{type(error).__name__}: {error}"},
         "hashes": hashes,
@@ -1126,8 +1128,9 @@ def run_compound(
 
 
 def run(args: argparse.Namespace, checkout: Path) -> dict:
+    attach_metric = args.journey == ATTACH_METRIC
     stamp = pair.admission(
-        CARD,
+        ATTACH_METRIC_CARD if attach_metric else CARD,
         args.platform,
         checkout,
         args.source_sha,
@@ -1137,7 +1140,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     )
     if args.journey in (SHIM_ALTERNATE, STEALTH):
         require(args.platform == "windows-x64", f"{args.journey} is Windows x64 only")
-    if args.journey == ATTACH_METRIC:
+    if attach_metric:
         require(args.platform == "linux-x64", "The attached memory witness runs only on Linux x64")
     if args.journey in (COMPOUND, STEALTH):
         require(os.environ.get("GITHUB_JOB") == "lifecycle" and os.environ.get("GITHUB_SHA") == args.source_sha,
@@ -1145,8 +1148,9 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
         stamp["jobId"] = args.job_id
     if args.journey == COMPOUND:
         stamp["ownedChildren"] = len(compound_scopes(args.platform)) * len(SIDES)
-    scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
-    archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
+    label = ATTACH_METRIC_LABEL if attach_metric else LABEL
+    scratch = pair.owned_scratch(label, args.platform, args.run_id, args.attempt)
+    archive = pair.owned_evidence(label, args.platform, args.run_id, args.attempt)
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not archive.exists(), f"this run's archive already exists: {archive}")
     scratch.mkdir()
@@ -1286,7 +1290,7 @@ def main() -> int:
         print("NCD-037 compound collection complete; NOT_QUALIFIED")
         return 0
     print(
-        "NCD-037 LAUNCH DIAGNOSTIC "
+        f"{summary['card']} INSTALLED DIAGNOSTIC "
         + json.dumps(
             {
                 "platform": summary["platform"],
@@ -1305,7 +1309,8 @@ def main() -> int:
             separators=(",", ":"),
         )
     )
-    print(f"Archive: {pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)}")
+    label = ATTACH_METRIC_LABEL if args.journey == ATTACH_METRIC else LABEL
+    print(f"Archive: {pair.owned_evidence(label, args.platform, args.run_id, args.attempt)}")
     missing = sorted(label for label, side in summary["sides"].items() if not side["passed"])
     require(
         summary["complete"] and not missing,
