@@ -8,7 +8,7 @@ import pytest
 from .native_inspection_runner import InspectionWire
 from .native_value_runner import (
     NUMBERS, SMOKE_EVALUATION_PATH, fixture_rows, require_collection, require_object_depth,
-    require_smoke_evaluation, require_snapshot_effect, running_evaluation_outcome,
+    require_running_smoke_evaluation, require_smoke_evaluation, require_snapshot_effect, running_evaluation_outcome,
 )
 
 
@@ -95,6 +95,25 @@ def test_smoke_evaluation_requires_both_actual_phase_results(mutation):
         probes["before"].clear()
     with pytest.raises(ValueError):
         require_smoke_evaluation(result, 41)
+
+
+@pytest.mark.parametrize("mutation", ["wrong-answer", "missing-after", "timed-out"])
+def test_running_smoke_requires_the_actual_calculation_and_a_successful_run(mutation):
+    path = SMOKE_EVALUATION_PATH
+    sample = {"kind": "debug.evaluate", "path": path, "name": "answer", "value": "137", "status": "PASS"}
+    transition = {"id": "sample", "status": "PASS", "probes": {"before": [], "after": [sample]},
+                  "before": {}, "after": {path: "137"}}
+    result = {"status": "PASS", "action_count": 0, "cleanup": {"status": "PASS"},
+              "cases": [{"id": "running", "status": "PASS", "transitions": [transition]}]}
+    require_running_smoke_evaluation(result, "137")
+    if mutation == "wrong-answer":
+        sample["value"] = transition["after"][path] = "42"
+    elif mutation == "missing-after":
+        transition["after"].clear()
+    else:
+        result["status"] = "BLOCKED"
+    with pytest.raises(ValueError):
+        require_running_smoke_evaluation(result, "137")
 
 
 def test_ignoring_nondefault_collection_sample_cannot_pass_even_with_correct_statistics():

@@ -122,9 +122,7 @@ class ValueWitness:
             raise TimeoutError(diagnostic) from exc
 
 
-async def select_value_frame(wire, witness, source, marker):
-    point = data(await wire.tool("set-inspection-breakpoint", "add_breakpoint", file=str(source), line=marker))
-    require(point["line"] == marker, "Fixture breakpoint was registered on a different line")
+async def launch_value_fixture(wire, witness, source):
     launch = asyncio.create_task(wire.tool("launch", "start_debug", program=str(witness.program), cwd=str(source.parent), pre_build=False,
         env={"NCD040_ORACLE_DIR": str(witness.path.parent), "NCD040_ORACLE_NONCE": witness.nonce}))
     try:
@@ -136,6 +134,12 @@ async def select_value_frame(wire, witness, source, marker):
         if not launch.done():
             launch.cancel()
             await asyncio.gather(launch, return_exceptions=True)
+
+
+async def select_value_frame(wire, witness, source, marker):
+    point = data(await wire.tool("set-inspection-breakpoint", "add_breakpoint", file=str(source), line=marker))
+    require(point["line"] == marker, "Fixture breakpoint was registered on a different line")
+    await launch_value_fixture(wire, witness, source)
     await witness.until(lambda rows: witness.live() and any(row["phase"] == "before" for row in rows), "Fixture never reached the breakpoint")
     async with asyncio.timeout(12):
         for ordinal in range(1, 150):
@@ -260,7 +264,54 @@ async def inspect_smoke_evaluation(wire, witness, source, marker):
     return result
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, source, marker, *, smoke_evaluation=False):
+def require_running_smoke_evaluation(result, expected):
+    require(result["status"] == "PASS" and result["action_count"] == 0 and result["cleanup"]["status"] == "PASS",
+            f"Running smoke probe did not complete: {result}")
+    case, = result["cases"]
+    transition, = case["transitions"]
+    sample, = transition["probes"]["after"]
+    require(case["id"] == "running" and transition["id"] == "sample" and case["status"] == transition["status"] == "PASS"
+            and not transition["probes"]["before"] and transition["before"] == {}
+            and (sample["path"], sample["kind"], sample["name"], sample["status"], sample["value"])
+            == (SMOKE_EVALUATION_PATH, "debug.evaluate", "answer", "PASS", expected)
+            and "expected" not in sample and transition["after"] == {SMOKE_EVALUATION_PATH: expected},
+            "The after probe did not retain the result of the requested calculation")
+
+
+async def inspect_running_smoke_evaluation(wire, witness, source):
+    await launch_value_fixture(wire, witness, source)
+    finish = witness.path.with_suffix(".finish")
+    try:
+        await witness.until(lambda rows: witness.live() and sum(row["phase"] == "running" for row in rows) >= 3,
+                            "Original console never began running before the smoke probe")
+        state = data(await wire.tool("before-running-smoke", "get_debug_state"), state="running")
+        require(state["debuggeePid"] == witness.target[0], "MCP did not report the original running target")
+        operand = int(witness.nonce[:3], 16)
+        plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "running", "transitions": [{
+            "id": "sample", "settle": {"idle_ms": 0}, "probes": [{
+                "kind": "debug.evaluate", "name": "answer", "phase": "after", "expression": f"{operand} * 13 + 7",
+            }],
+        }]}]}
+        validation = data(await wire.tool("running-smoke-validate", "runtime_smoke_validate_plan", plan=plan), state="running")
+        require(validation["can_run"] is True and not validation.get("run_id"), "Validation did not admit the running smoke plan")
+        result = data(await wire.tool("running-smoke-run", "run_runtime_smoke", plan=plan), state="running")
+        require_running_smoke_evaluation(result, str(operand * 13 + 7))
+        after_probe = len(witness.rows())
+        await witness.until(lambda rows: witness.live() and len(rows) >= after_probe + 3,
+                            "The original console did not continue after the smoke result")
+    finally:
+        finish.touch(exist_ok=False)
+    final = await witness.until(lambda rows: not witness.live() and any(row["phase"] == "caller-after" for row in rows),
+                                "The original console did not exit on its independent finish marker")
+    require(only(final, "phase", "before")["value"] == only(final, "phase", "after")["value"] == 41
+            and only(final, "phase", "final")["value"] == 54, "The evaluation changed the original fixture values")
+    async with witness.family.monitor_shutdown():
+        closed = await wire.tool("close-session", "stop_debug")
+    require(data(closed, state="idle")["success"] is True, "Original debugger session did not retire")
+    return result
+
+
+async def observe(side, entry, adapter, environment, cwd, out, program, source, marker, *, smoke_evaluation=None):
     family = Family()
     nonce = uuid4().hex
     witness = ValueWitness(cwd / f"{nonce}.jsonl", nonce, family, program)
@@ -280,8 +331,12 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             await wire.send(method="notifications/initialized", params={})
             family.sample()
             family.begin()
-            evaluation = (await inspect_smoke_evaluation(wire, witness, source, marker) if smoke_evaluation
-                          else await inspect_values(wire, witness, source, marker, side=side))
+            if smoke_evaluation == "running":
+                evaluation = await inspect_running_smoke_evaluation(wire, witness, source)
+            elif smoke_evaluation == "stopped":
+                evaluation = await inspect_smoke_evaluation(wire, witness, source, marker)
+            else:
+                evaluation = await inspect_values(wire, witness, source, marker, side=side)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -321,7 +376,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
     return evaluation
 
 
-async def capture_stock(root, inputs, evidence, *, smoke_evaluation=False):
+async def capture_stock(root, inputs, evidence, *, smoke_evaluation=None):
     platform = inputs["platform"]
     native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
     source = project.with_name("Program.cs")
@@ -352,12 +407,13 @@ async def capture_stock(root, inputs, evidence, *, smoke_evaluation=False):
         except ValueError as exc:
             failures.append(str(exc))
     save(evidence / "summary.json", {"card": "NCD-044" if smoke_evaluation else "NCD-040",
-         "diagnostic": "smoke-evaluation" if smoke_evaluation else "stock-values", "failures": failures,
+         "diagnostic": "smoke-running-evaluation" if smoke_evaluation == "running" else ("smoke-evaluation" if smoke_evaluation else "stock-values"),
+         "failures": failures,
          ("smokeEvaluations" if smoke_evaluation else "runningEvaluations"): evaluations, "receipt": None})
     require(not failures, "; ".join(failures))
 
 
-async def capture(platform, *, include_buffer, smoke_evaluation=False):
+async def capture(platform, *, include_buffer, smoke_evaluation=None):
     root, inputs = prepare(platform, FIXTURE)
     evidence = root / "evidence"
     if not include_buffer:
@@ -378,6 +434,9 @@ if __name__ == "__main__":
     parser.add_argument("platform", choices=PLATFORMS)
     journey = parser.add_mutually_exclusive_group()
     journey.add_argument("--include-buffer", action="store_true", help="Use the same installed bytes for the stock and artificial trials")
-    journey.add_argument("--smoke-evaluation", action="store_true", help="Compare only the two-phase stopped smoke probe")
+    journey.add_argument("--smoke-evaluation", dest="smoke_evaluation", action="store_const", const="stopped",
+                         help="Compare only the two-phase stopped smoke probe")
+    journey.add_argument("--smoke-running-evaluation", dest="smoke_evaluation", action="store_const", const="running",
+                         help="Compare only the running smoke probe")
     args = parser.parse_args()
     asyncio.run(capture(args.platform, include_buffer=args.include_buffer, smoke_evaluation=args.smoke_evaluation))
