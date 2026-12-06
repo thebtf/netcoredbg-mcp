@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported probes per case. file.json, debug.tracepoint and process.metric support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, ordered transitions and up to 16 supported observations per case, including oracle_pack file sources. file.json, debug.tracepoint, process.metric and file-backed oracle_pack support before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; cleanup removes only tracepoints created by their case. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
@@ -29,7 +29,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         executable = [];
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
-        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric");
+        result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric", "oracle_pack");
         result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
@@ -104,6 +104,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (probeNode is not JsonObject candidate) return "each probe must be an object";
                     string? reason = UnsupportedProbe(candidate);
                     if (reason is not null) return reason;
+                    if (Text(candidate["kind"]) == "oracle_pack" && candidate["sources"] is JsonArray sources)
+                    {
+                        probeCount += sources.Count;
+                        if (probeCount > 16) return "one to 16 probes per case are supported";
+                    }
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
                 }
@@ -167,6 +172,23 @@ internal static class LegacyRuntimeSmokeFileRunner
                 return "debug.tracepoint requires a local source, a positive line and a bounded expression";
             if (probe["expected_route"] is not null && Text(probe["expected_route"]) is not { Length: <= 4096 })
                 return "debug.tracepoint expected_route must be a bounded string";
+            return null;
+        }
+        if (Text(probe["kind"]) == "oracle_pack")
+        {
+            if (!Only(probe, "kind", "phase", "phases", "name", "schema", "id", "status", "checks", "limits",
+                "description", "probes", "sources", "failure_modes", "redaction")) return "unsupported oracle_pack field";
+            if (Text(probe["id"]) is not { Length: > 0 and <= 4096 }) return "oracle_pack requires a bounded ID";
+            if (probe["sources"] is JsonArray sources)
+            {
+                if (sources.Count > 16) return "oracle_pack has too many file sources";
+                foreach (var source in sources)
+                {
+                    if (source is not JsonObject entry || entry["probe"] is not JsonObject input
+                        || Text(input["kind"]) != "file.json") return "native oracle_pack requires file.json sources";
+                    if (UnsupportedProbe(input) is { } reason) return reason;
+                }
+            }
             return null;
         }
         if (Text(probe["kind"]) == "process.metric")
@@ -425,6 +447,12 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 {
                                     if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
                                     observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                                }
+                                else if (kind == "oracle_pack")
+                                {
+                                    if (OperatingSystem.IsLinux() && probe["sources"] is JsonArray { Count: > 0 })
+                                        fileObservation ??= new LinuxFileObservationSession();
+                                    observation = await ObserveOraclePackAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
                                 }
                                 else if (kind == "debug.tracepoint" && tracepoints is not null)
                                     observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
@@ -862,6 +890,127 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
+    private static async Task<JsonObject> ObserveOraclePackAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
+        CancellationToken cancellationToken)
+    {
+        const string kind = "oracle_pack";
+        const string disagreement = "DISAGREEING_SOURCES";
+        var sources = new JsonArray();
+        var manifest = new JsonArray();
+        var comparable = new Dictionary<string, JsonNode?>(StringComparer.Ordinal);
+        string sourceStatus = "PASS";
+        if (probe["sources"] is JsonArray entries)
+        {
+            foreach (var entry in entries.OfType<JsonObject>())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var input = entry["probe"]!.AsObject();
+                var observation = await ObserveAsync(input, fileObservation, cancellationToken).ConfigureAwait(false);
+                string current = Text(observation["status"])!;
+                string id = Text(entry["id"])!;
+                var source = new JsonObject { ["id"] = id, ["kind"] = "file.json", ["status"] = current };
+                if (observation.TryGetPropertyValue("value", out var selected))
+                {
+                    if (current == "PASS") comparable.Add(id, selected);
+                    observation.Remove("value");
+                    source["value"] = selected;
+                }
+                string classification = current switch
+                {
+                    "FAIL" => "ORACLE_SOURCE_FAILED",
+                    "BLOCKED" => "ORACLE_SOURCE_BLOCKED",
+                    "IMPASSE" => "ORACLE_SOURCE_IMPASSE",
+                    _ => "ORACLE_SOURCE_PASS"
+                };
+                var provenance = new JsonObject
+                {
+                    ["id"] = id, ["kind"] = "file.json", ["status"] = current, ["classification"] = classification
+                };
+                foreach (string field in new[] { "reason", "evidence_ref" })
+                    if (Text(observation[field]) is { Length: > 0 } text)
+                    {
+                        source[field] = text;
+                        provenance[field] = text;
+                    }
+                sources.Add(source);
+                manifest.Add(provenance);
+                if (current == "FAIL" || current == "BLOCKED" && sourceStatus != "FAIL"
+                    || current == "IMPASSE" && sourceStatus == "PASS") sourceStatus = current;
+                if (fileObservation?.CleanupFailure is not null) break;
+            }
+        }
+        string status = Text(probe["status"]) ?? "PASS";
+        bool disagree = false;
+        if (status == "PASS")
+        {
+            if (sourceStatus != "PASS") status = sourceStatus;
+            else if (comparable.Count > 1)
+            {
+                var first = comparable.First().Value;
+                disagree = comparable.Any(item => !Equal(first, item.Value, typedNumbers: true));
+                if (disagree)
+                {
+                    status = "BLOCKED";
+                    foreach (var entry in manifest.OfType<JsonObject>()) entry["classification"] = disagreement;
+                }
+            }
+        }
+        string packId = Text(probe["id"])!;
+        var checks = probe["checks"]!.AsArray();
+        var limits = probe["limits"]!.AsObject();
+        var value = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["id"] = packId, ["status"] = status,
+            ["check_count"] = checks.Count, ["checks"] = checks.DeepClone(), ["source_count"] = sources.Count,
+            ["sources"] = sources, ["limits"] = limits.DeepClone(), ["manifest"] = new JsonObject { ["sources"] = manifest }
+        };
+        if (Text(probe["description"]) is { Length: > 0 } description) value["description"] = description;
+        var result = new JsonObject
+        {
+            ["name"] = Text(probe["name"]) is { Length: > 0 } name ? name : kind,
+            ["kind"] = kind, ["status"] = status, ["evidence_ref"] = $"diagnostic:oracle_pack:{packId}"
+        };
+        if (disagree)
+        {
+            value["source_values"] = new JsonObject(comparable.Select(pair => KeyValuePair.Create(pair.Key, pair.Value?.DeepClone())));
+            result["reason"] = disagreement;
+            result["classification"] = disagreement;
+            result["accepted"] = new JsonObject { ["source_values"] = "all comparable source values agree" };
+            result["next_step"] = "Inspect source evidence and fix the disagreeing oracle inputs.";
+        }
+        else if (status == "BLOCKED" && Text(probe["status"]) != "BLOCKED")
+        {
+            result["reason"] = "oracle source blocked";
+            result["accepted"] = new JsonObject { ["source_status"] = "PASS" };
+            result["next_step"] = "Inspect source evidence and make every source runnable.";
+        }
+        else if (status == "BLOCKED") result["reason"] = "oracle pack reported BLOCKED";
+        else if (status == "FAIL") result["reason"] = Text(probe["status"]) == "FAIL" ? "oracle pack reported FAIL" : "oracle source failed";
+        else if (status == "IMPASSE") result["reason"] = "oracle source impasse";
+        var bounded = BoundOracleEvidence(value, limits);
+        result["value"] = bounded;
+        if (status == "BLOCKED" && result.ContainsKey("accepted"))
+        {
+            string field = disagree ? "source_values" : "sources";
+            result["requested"] = bounded.TryGetPropertyValue(field, out var detail)
+                ? new JsonObject { [field] = detail?.DeepClone() }
+                : new JsonObject { ["omitted_fields"] = new JsonArray(field) };
+        }
+        return result;
+    }
+
+    private static JsonObject BoundOracleEvidence(JsonObject value, JsonObject limits)
+    {
+        var compact = Compact(value, limits["max_text_length"]!.GetValue<int>(), limits["max_list_items"]!.GetValue<int>(), omitTrees: true)!.AsObject();
+        if (BoundedBytes(compact, limits["max_json_bytes"]!.GetValue<int>()) is not null) return compact;
+        return new JsonObject
+        {
+            ["schema"] = compact["schema"]?.DeepClone(), ["status"] = compact["status"]?.DeepClone(),
+            ["json_bytes"] = Encoding.UTF8.GetByteCount(compact.ToJsonString()),
+            ["omitted_fields"] = new JsonArray("diagnostic_value")
+        };
+    }
+
     private static async Task<JsonObject> ObserveAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
         CancellationToken cancellationToken)
     {
@@ -981,13 +1130,14 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         return result;
     }
-    private static bool Equal(JsonNode? left, JsonNode? right)
+    private static bool Equal(JsonNode? left, JsonNode? right, bool typedNumbers = false)
     {
         if (left is null || right is null) return left is null && right is null;
+        if (typedNumbers && left.GetValueKind() != right.GetValueKind()) return false;
         if (left is JsonArray sequence && right is JsonArray other)
-            return sequence.Count == other.Count && sequence.Select((item, i) => Equal(item, other[i])).All(equal => equal);
+            return sequence.Count == other.Count && sequence.Select((item, i) => Equal(item, other[i], typedNumbers)).All(equal => equal);
         if (left is JsonObject mapping && right is JsonObject comparison)
-            return mapping.Count == comparison.Count && mapping.All(pair => comparison.TryGetPropertyValue(pair.Key, out var item) && Equal(pair.Value, item));
+            return mapping.Count == comparison.Count && mapping.All(pair => comparison.TryGetPropertyValue(pair.Key, out var item) && Equal(pair.Value, item, typedNumbers));
         if (left.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False &&
             right.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
         {
@@ -996,7 +1146,10 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (l.TryGetValue<long>(out var li) && r.TryGetValue<long>(out var ri)) return li == ri;
             var a = Number(l);
             var b = Number(r);
-            if (a.Integer is null && b.Integer is null) return a.Float == b.Float;
+            if (a.Integer is null && b.Integer is null) return typedNumbers
+                ? BitConverter.DoubleToInt64Bits(a.Float) == BitConverter.DoubleToInt64Bits(b.Float)
+                : a.Float == b.Float;
+            if (typedNumbers && (a.Integer is null || b.Integer is null)) return false;
             if (a.Integer is not null && b.Integer is not null) return a.Integer == b.Integer;
             var floating = a.Integer is null ? a.Float : b.Float;
             // Compare against the exact integer represented by the double. Converting
@@ -1016,7 +1169,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             : (null, double.Parse(text, CultureInfo.InvariantCulture));
     }
 
-    internal static JsonNode? Compact(JsonNode? value)
+    internal static JsonNode? Compact(JsonNode? value, int textLimit = 240, int listLimit = 8, bool omitTrees = false)
     {
         if (value is JsonObject obj)
         {
@@ -1024,12 +1177,14 @@ internal static class LegacyRuntimeSmokeFileRunner
             var omitted = new JsonArray();
             foreach (var item in obj)
             {
-                if (Text(item.Value) is string text && text.EnumerateRunes().Count() is var length && length > 240)
+                if (omitTrees && (item.Key is "children" or "descendants" or "tree"
+                    || item.Key.EndsWith("_tree", StringComparison.Ordinal))) continue;
+                if (Text(item.Value) is string text && text.EnumerateRunes().Count() is var length && length > textLimit)
                 {
                     result[item.Key + "_length"] = length;
                     omitted.Add(item.Key);
                 }
-                else result[item.Key] = Compact(item.Value);
+                else result[item.Key] = Compact(item.Value, textLimit, listLimit, omitTrees);
             }
             if (omitted.Count > 0) result["omitted_fields"] = omitted;
             return result;
@@ -1037,11 +1192,11 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (value is JsonArray array)
         {
             var result = new JsonArray();
-            foreach (var item in array.Take(8)) result.Add(Compact(item));
-            if (array.Count > 8) result.Add(new JsonObject { ["omitted_count"] = array.Count - 8 });
+            foreach (var item in array.Take(listLimit)) result.Add(Compact(item, textLimit, listLimit, omitTrees));
+            if (array.Count > listLimit) result.Add(new JsonObject { ["omitted_count"] = array.Count - listLimit });
             return result;
         }
-        if (Text(value) is string scalar && scalar.EnumerateRunes().Count() is var count && count > 240)
+        if (Text(value) is string scalar && scalar.EnumerateRunes().Count() is var count && count > textLimit)
             return new JsonObject { ["text_length"] = count };
         return value?.DeepClone();
     }

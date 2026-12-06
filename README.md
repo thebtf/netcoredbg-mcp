@@ -1522,10 +1522,11 @@ inline plan or use `plan_path` with `runtime_smoke_run_plan` for an in-project
 JSON or YAML file.
 
 Supported probes are `file.json`, `output.since`, `output.field`,
-`debug.evaluate`, `debug.tracepoint`, and `process.metric`. The file, tracepoint,
-and process-metric probes support before and after phases. The other probes are
-after-only. An ordinary probe failure does not skip the remaining probes in that
-transition. When outcomes differ, `FAIL` takes precedence over `BLOCKED` and
+`debug.evaluate`, `debug.tracepoint`, `process.metric`, and `oracle_pack` with
+`file.json` sources. Each source counts toward the case's probe limit. The file,
+tracepoint, process-metric, and file-backed oracle probes support before and
+after phases. The other probes are after-only. An ordinary probe failure does
+not skip the remaining probes in that transition. When outcomes differ, `FAIL` takes precedence over `BLOCKED` and
 `IMPASSE`. A failed transition or an exhausted budget stops subsequent transitions
 and retains the observations already made. An unknown evaluation outcome stops
 later probes and reports `IMPASSE`. Cleanup can remove tracepoints created by the

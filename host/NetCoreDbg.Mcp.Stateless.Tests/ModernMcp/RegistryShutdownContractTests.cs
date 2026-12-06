@@ -1596,13 +1596,14 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData("{\"ready\":true,\"rows\":3}", "PASS", "PASS", "ORACLE_SOURCE_PASS", null)]
-    [InlineData("{\"rows\":4,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES")]
-    [InlineData("{\"rows\":3.0,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES")]
-    [InlineData(null, "PASS", "FAIL", "ORACLE_SOURCE_FAILED", "oracle source failed")]
-    [InlineData("{\"rows\":4,\"ready\":true}", "FAIL", "FAIL", "ORACLE_SOURCE_PASS", "oracle pack reported FAIL")]
+    [InlineData("{\"ready\":true,\"rows\":3}", "PASS", "PASS", "ORACLE_SOURCE_PASS", null, 32_768)]
+    [InlineData("{\"rows\":4,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES", 32_768)]
+    [InlineData("{\"rows\":3.0,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES", 32_768)]
+    [InlineData(null, "PASS", "FAIL", "ORACLE_SOURCE_FAILED", "oracle source failed", 32_768)]
+    [InlineData("{\"rows\":4,\"ready\":true}", "FAIL", "FAIL", "ORACLE_SOURCE_PASS", "oracle pack reported FAIL", 32_768)]
+    [InlineData("{\"rows\":4,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES", 128)]
     public async Task LegacyRuntimeSmoke_OraclePackComparesActualFileSources(
-        string? rightValue, string declared, string status, string rightClassification, string? reason)
+        string? rightValue, string declared, string status, string rightClassification, string? reason, int maxBytes)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
@@ -1626,7 +1627,7 @@ public sealed class RegistryShutdownContractTests
             ["id"] = "sample",
             ["status"] = declared,
             ["checks"] = new JsonArray(),
-            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = maxBytes },
             ["sources"] = new JsonArray(Source("left", left), Source("right", right)),
         });
         var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
@@ -1637,6 +1638,17 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(status, (string?)observed["status"]);
         Assert.Equal(reason, (string?)observed["reason"]);
         var value = Assert.IsType<JsonObject>(observed["value"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        if (maxBytes == 128)
+        {
+            Assert.True((int?)value["json_bytes"] > maxBytes);
+            Assert.Null(value["sources"]);
+            Assert.Equal("diagnostic_value", (string?)Assert.Single(value["omitted_fields"]!.AsArray()));
+            Assert.Null(observed["requested"]?["source_values"]);
+            Assert.Equal("source_values", (string?)Assert.Single(observed["requested"]!["omitted_fields"]!.AsArray()));
+            return;
+        }
         Assert.Equal(new[] { "left", "right" }, value["sources"]!.AsArray().Select(item => (string?)item?["id"]));
         Assert.Equal(3, (int?)value["sources"]?[0]?["value"]?["rows"]);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(rightValue ?? "null"), value["sources"]?[1]?["value"]));
@@ -1647,8 +1659,6 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal("DISAGREEING_SOURCES", (string?)observed["classification"]);
             Assert.True(JsonNode.DeepEquals(value["source_values"], observed["requested"]?["source_values"]));
         }
-        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
-        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
     [Fact]
