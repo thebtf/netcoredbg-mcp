@@ -928,8 +928,15 @@ jobs:
           --filter 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise only native plan path contracts
+        if: inputs.scope == 'smoke-plan-files'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
-        if: always() && (inputs.scope == 'preflight' || inputs.scope == 'smoke-state-matrix')
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -1570,7 +1570,7 @@ public sealed class RegistryShutdownContractTests
                   expected: ready
             """);
 
-        var byFile = new JsonObject { ["plan_path"] = Path.GetFileName(path) };
+        var byFile = new JsonObject { ["plan_path"] = Path.GetRelativePath(Environment.CurrentDirectory, path) };
         var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", byFile, "plan-file-validation"));
         var inline = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
             new JsonObject { ["plan"] = plan }, "plan-inline-validation"));
@@ -1622,7 +1622,8 @@ public sealed class RegistryShutdownContractTests
         await File.WriteAllBytesAsync(Path.Combine(root, "invalid-utf8.json"), [0xc0, 0xaf]);
         await File.WriteAllTextAsync(Path.Combine(root, "bad.yml"), "schema: [");
         await File.WriteAllTextAsync(Path.Combine(root, "list.yml"), "- not an object");
-        var requested = name == "outside.json" ? Path.Combine("..", name) : name;
+        var path = Path.Combine(name == "outside.json" ? scratch : root, name);
+        var requested = Path.GetRelativePath(Environment.CurrentDirectory, path);
         foreach (var tool in new[] { "runtime_smoke_validate_plan", "runtime_smoke_run_plan" })
         {
             var response = Content(await harness.CallLegacyAsync(tool,

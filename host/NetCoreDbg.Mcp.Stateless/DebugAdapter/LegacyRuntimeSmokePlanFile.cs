@@ -17,7 +17,7 @@ internal sealed record LegacyRuntimeSmokePlanFile(JsonObject? Plan, JsonObject S
             return Failure(requested, "plan_path validation failed: project root is not resolved");
 
         string path;
-        try { path = Path.GetFullPath(requested, project); }
+        try { path = Path.GetFullPath(requested); }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or IOException)
         { return Failure(requested, "plan_path validation failed: path is not an ordinary workspace file"); }
 

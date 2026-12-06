@@ -25,11 +25,12 @@ RUN = "runtime_smoke_run_plan"
 RESULT = "runtime_smoke_get_result"
 STATE = "get_debug_state"
 EXPRESSION = "$.run_id"
-POSITIVE = ("inline", "json", "yaml")
+POSITIVE = ("inline", "json", "yaml", "relative-in-project")
 NEGATIVE = {
     "bad-json": "plan_path JSON parse failed",
     "bad-yaml": "plan_path YAML parse failed",
     "outside": "plan_path validation failed: Plan path outside project root",
+    "relative-outside": "plan_path validation failed: Plan path outside project root",
 }
 ROW_NAMES = tuple(f"{name}/{step}" for name in (*POSITIVE, *NEGATIVE) for step in ("validate", "run"))
 
@@ -107,6 +108,12 @@ def make_inputs(workspace: Path, evidence: Path, marker: Path, safe_marker: Path
         path.write_bytes(text.encode("utf-8"))
         shutil.copyfile(path, evidence / path.name)
         inputs[name] = ({"plan_path": str(path)}, plan_source(path, kind))
+    inside = project / "plan.json"
+    inputs["relative-in-project"] = ({"plan_path": str(inside.relative_to(workspace))}, plan_source(inside, "json"))
+    shadow = workspace / inside.name
+    shutil.copyfile(workspace / "outside.json", shadow)
+    shutil.copyfile(shadow, evidence / "outside-relative-plan.json")
+    inputs["relative-outside"] = ({"plan_path": shadow.name}, plan_source(Path(shadow.name), "json"))
     return inputs
 
 
@@ -172,7 +179,7 @@ async def exercise(peer: Peer, owned: Owned, inputs: dict, marker: Path, safe_ma
             row["error"] = validation_error(data, source, refusal)
             if run_id:
                 result = await durable(peer, run_id, row)
-                if name == "outside":
+                if name in {"outside", "relative-outside"}:
                     row["safeMarkerObserved"] = result_error(result, run_id, safe_marker, safe_value) is None
             continue
         if not run_id or run_id in seen_run_ids:
