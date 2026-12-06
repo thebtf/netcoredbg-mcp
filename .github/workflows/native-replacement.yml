@@ -12,6 +12,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-examples-console' && 'MCP rendered Debug prompt on an owned console / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-exception-console' && 'MCP rendered Exception prompt on an owned throw / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && 'MCP rendered Debug Mistakes on an owned WPF dispatcher / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-winforms-navigation' && 'MCP rendered Debug GUI on an owned WinForms window / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
@@ -156,6 +157,7 @@ on:
             prompt-examples-console,
             prompt-exception-console,
             prompt-gui,
+            prompt-winforms-navigation,
           ]
         default: full
       mcp_platform:
@@ -926,8 +928,9 @@ jobs:
   invalid-window-scope:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      ((inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && (inputs.scope != 'owned-reads' || inputs.mcp_platform != 'windows-x64')) ||
-      (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card) && !(inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui')) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+      ((inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation"]'), inputs.mcp_journey) && (inputs.scope != 'owned-reads' || inputs.mcp_platform != 'windows-x64')) ||
+      (inputs.mcp_journey == 'prompt-winforms-navigation' && inputs.card != 'NCD-043') ||
+      (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card) && !(inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation"]'), inputs.mcp_journey))) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1348,7 +1351,7 @@ jobs:
       ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
-      (inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && inputs.scope == 'owned-reads' && inputs.mcp_platform == 'windows-x64') ||
+      (inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation"]'), inputs.mcp_journey) && inputs.scope == 'owned-reads' && inputs.mcp_platform == 'windows-x64') ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
       (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
@@ -1557,6 +1560,7 @@ jobs:
 
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
+          MCP_JOURNEY: ${{ inputs.mcp_journey }}
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
         if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states'
         shell: pwsh
@@ -1585,7 +1589,7 @@ jobs:
             dotnet publish (Join-Path $priorSource 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'prior-bridge')
             if ($LASTEXITCODE -ne 0) { throw 'Cannot build the prior compatible bridge' }
           }
-          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('all','pattern-edges','edge-repair','first-named')) { @('ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-controls','action-repair','selection-removal','sibling-window')) { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('avalonia-selection', 'avalonia-assembled')) { @('AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins','provider-read-gaps','provider-read-repair')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
+          $fixtures = if ($env:PARITY_CARD -eq 'NCD-043' -and $env:MCP_JOURNEY -eq 'prompt-winforms-navigation') { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('all','pattern-edges','edge-repair','first-named')) { @('ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-controls','action-repair','selection-removal','sibling-window')) { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('avalonia-selection', 'avalonia-assembled')) { @('AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins','provider-read-gaps','provider-read-repair')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'qualification') {
             dotnet publish tests/fixtures/SmokeTestApp/SmokeTestApp.csproj -c Debug -p:SelectionRemovalFixture=true -o (Join-Path $scratch 'WinFormsSelectionTen')
           }
@@ -1748,6 +1752,10 @@ jobs:
       - name: Check the rendered GUI prompt on the installed WPF dispatcher
         if: env.PARITY_CARD == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && env.PARITY_MODE == 'owned-reads'
         run: python -m tests.native_protocol_prompt_gui
+
+      - name: Check the rendered GUI prompt on the installed WinForms window
+        if: env.PARITY_CARD == 'NCD-043' && inputs.mcp_journey == 'prompt-winforms-navigation' && env.PARITY_MODE == 'owned-reads'
+        run: python -m tests.native_protocol_prompt_gui --winforms-navigation
 
       - name: Retain the read diagnostic and original client frames
         if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
@@ -1997,7 +2005,7 @@ jobs:
     name: NCD-043 / ${{ matrix.platform }}
     env:
       NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'mux-active') && format('043-{0}', inputs.mcp_journey) || '043' }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:

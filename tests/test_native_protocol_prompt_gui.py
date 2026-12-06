@@ -191,3 +191,132 @@ def test_replay_rejects_evidence_without_required_gui_effect(tmp_path, bad):
         held["decoyAfter"] = held["decoyBefore"]
     with pytest.raises(ValueError):
         gui.replay(frames, witnesses, *paths)
+
+
+WINFORMS_PROMPT = '''# Debugging WPF / Avalonia / WinForms Apps
+
+## WinForms Differences
+
+When element search fails by automationId, try:
+1. ui_find_element(name="Save") — by visible text/AccessibleName
+2. ui_get_window_tree(max_depth=3) — inspect what's actually in the tree
+3. ui_take_annotated_screenshot() — see elements visually with IDs
+
+## Debugging Intelligence Tools
+'''
+
+
+def winforms_evidence(tmp_path, *, with_notice=False):
+    from .native_protocol_content import NOTICE
+
+    program = tmp_path / "SmokeTestApp.dll"
+    program.write_bytes(b"owned WinForms fixture")
+    oracle = tmp_path / "fixture"
+    fixture = observation()
+    fixture["input"] = {"count": 0}
+    root, = fixture["windows"]
+    marker = root["marker"]
+    main = {"pid": fixture["pid"], "hwnd": root["handle"], "thread": 10, "birth": 1664403200.0, "visible": True}
+    foreign = {"pid": 4243, "hwnd": "70003", "thread": 11, "birth": 1664403201.0, "visible": True}
+    decoy = {"pid": 4243, "handle": "70003", "processStartTicks": "638000000010000000",
+             "title": "Discovery Decoy", "visible": True, "exitRequested": False, "marker": {"text": "Decoy marker"}}
+    exchange = prompt_exchange((NOTICE if with_notice else "") + WINFORMS_PROMPT)
+    exchange["request"]["params"]["name"] = "debug-gui"
+    frames = []
+
+    def append(request, response):
+        frames.extend({"direction": direction, "text": json.dumps(message)}
+                      for direction, message in (("sent", request), ("received", response)))
+
+    def tool(name, args, result):
+        ident = len(frames) // 2 + 1
+        append({"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": {"name": name, "arguments": args}},
+               {"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": json.dumps(result)}]}})
+
+    def sample(label, seq):
+        return {"label": label, "observation": copy.deepcopy(fixture), "window": dict(main), "frameCount": len(frames),
+                "programSha256": gui.sha256(program), "decoyWindow": dict(foreign),
+                "decoy": [seq, {**decoy, "seq": seq, "sampledSeq": seq}]}
+
+    append(exchange["request"], exchange["response"])
+    tool("start_debug", {"program": str(program), "cwd": str(tmp_path), "pre_build": False, "stop_at_entry": False,
+                         "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}, {"data": {"success": True}})
+    before = sample("winforms-before-reads", 1)
+    tool("ui_find_element", {"name": "Main marker"}, {"found": True, **marker})
+    tool("ui_get_window_tree", {"max_depth": 3}, {"count": 1, "windows": [
+        {"name": root["title"], "automationId": root["automationId"], "children": [marker],
+         "rect": {"width": 520, "height": 320}},
+    ]})
+    after = sample("winforms-after-reads", 2)
+    tool("stop_debug", {}, {"state": "idle", "data": {"success": True}})
+    return frames, [before, after], program, oracle
+
+
+@pytest.mark.parametrize("with_notice", [False, True])
+def test_winforms_navigation_binds_only_the_first_two_rendered_operations(tmp_path, with_notice):
+    frames, witnesses, *paths = winforms_evidence(tmp_path, with_notice=with_notice)
+    bindings, calls = gui.replay_winforms(frames, witnesses, *paths)
+    rendered = json.loads(frames[1]["text"])["result"]["messages"][0]["content"]["text"].splitlines()
+    assert [(anchor["promptRequestId"], anchor["toolRequestId"], anchor["params"]["arguments"],
+             anchor["sourceLiteral"]) for anchor in bindings.values()] == [
+        (1, 3, {"name": "Main marker"}, 'ui_find_element(name="Save")'),
+        (1, 4, {"max_depth": 3}, "ui_get_window_tree(max_depth=3)"),
+    ]
+    assert [call.request["id"] for call in calls] == [3, 4]
+    assert all(anchor["sourceLiteral"] == rendered[anchor["line"] - 1][anchor["column"] - 1:].split(" — ")[0]
+               for anchor in bindings.values())
+
+
+def test_winforms_birth_samples_allow_subsecond_precision_difference(tmp_path):
+    frames, witnesses, *paths = winforms_evidence(tmp_path)
+    for witness in witnesses:
+        witness["window"]["birth"] += 0.25
+        witness["decoyWindow"]["birth"] -= 0.25
+    gui.replay_winforms(frames, witnesses, *paths)
+
+
+@pytest.mark.parametrize("bad", ["other-prompt", "stale-render", "changed-literal", "late-find", "wrong-request",
+                                 "fractional-depth", "screenshot", "foreign-find", "foreign-tree", "stale-decoy", "reused-main"])
+def test_winforms_navigation_rejects_unbound_render_or_receiver(tmp_path, bad):
+    frames, witnesses, *paths = winforms_evidence(tmp_path)
+
+    def change(index, patch):
+        message = json.loads(frames[index]["text"])
+        patch(message)
+        frames[index]["text"] = json.dumps(message)
+
+    def change_payload(index, patch):
+        def update(message):
+            content, = message["result"]["content"]
+            payload = json.loads(content["text"])
+            patch(payload)
+            content["text"] = json.dumps(payload)
+
+        change(index, update)
+
+    if bad == "other-prompt":
+        change(0, lambda message: message["params"].update(name="debug-mistakes"))
+    elif bad == "stale-render":
+        change(1, lambda message: message.update(id=99))
+    elif bad == "changed-literal":
+        change(1, lambda message: message["result"]["messages"][0]["content"].update(
+            text=WINFORMS_PROMPT.replace("max_depth=3", "max_depth=4")))
+    elif bad == "late-find":
+        frames[5], frames[6] = frames[6], frames[5]
+    elif bad == "wrong-request":
+        change(4, lambda message: message["params"]["arguments"].update(name="Save"))
+    elif bad == "fractional-depth":
+        change(6, lambda message: message["params"]["arguments"].update(max_depth=3.0))
+    elif bad == "screenshot":
+        change(8, lambda message: message["params"].update(name="ui_take_annotated_screenshot"))
+    elif bad == "foreign-find":
+        change_payload(5, lambda payload: payload.update(name="Decoy marker"))
+    elif bad == "foreign-tree":
+        change_payload(7, lambda payload: payload["windows"][0]["children"][0].update(name="Decoy marker"))
+    elif bad == "stale-decoy":
+        witnesses[1]["decoy"] = witnesses[0]["decoy"]
+    elif bad == "reused-main":
+        for witness in witnesses:
+            witness["window"]["birth"] += 2
+    with pytest.raises(ValueError):
+        gui.replay_winforms(frames, witnesses, *paths)

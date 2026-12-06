@@ -1,9 +1,11 @@
-"""Execute only Debug Mistakes §1 and §10 on the two installed Windows peers."""
+"""Execute narrow rendered GUI examples on the two installed Windows peers."""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -17,7 +19,7 @@ from .native_provider_evidence import original_tool_pairs
 from .native_replacement_verify import require, sha256
 from .native_window_discovery_consumer import (
     Call, DecoyOracle, MARKERS, MARKER_ID, MARKER_TYPE, Oracle, Recorder, call,
-    read_observation, require_fresh_pair, state, tree_facts, wait_for_phase,
+    depth, find_facts, read_observation, require_fresh_pair, state, tree_facts, wait_for_phase,
 )
 from .native_window_read_pair import run
 
@@ -101,10 +103,13 @@ def require_foreign_window(raw, main):
 
 
 def observe_window(raw):
+    return observe_hwnd(state(raw, required=("main",))["windows"]["main"]["hwnd"])
+
+
+def observe_hwnd(hwnd):
     import ctypes
     from ctypes import wintypes
 
-    hwnd = state(raw, required=("main",))["windows"]["main"]["hwnd"]
     user = ctypes.windll.user32
     owner = wintypes.DWORD()
     thread = user.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(owner))
@@ -125,7 +130,7 @@ def tree_ready(reply, main):
     root, = facts["roots"]
     require(root["title"] == main["title"] and root["automationId"] == main["automationId"]
             and root["markers"] == [{"automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}],
-            "window tree did not return the independently owned WPF root and marker")
+            "window tree did not return the independently owned root and marker")
 
 
 def point_enabled(reply, point):
@@ -319,8 +324,155 @@ async def journey(wire, program, oracle_dir, decoy_dir, framework, side, *, sour
     return recorder
 
 
+WINFORMS_PROMPT = {"name": "debug-gui"}
+WINFORMS_HEADING = "## WinForms Differences"
+WINDOW_BIRTH_TOLERANCE_SECONDS = 1
+WINFORMS_STEPS = (
+    ('ui_find_element(name="Save")', {"name": MARKERS["main"]}),
+    ("ui_get_window_tree(max_depth=3)", {"max_depth": 3}),
+)
+WINFORMS_TOOLS = tuple(literal.split("(", 1)[0] for literal, _ in WINFORMS_STEPS)
+
+
+def winforms_anchors(exchange):
+    lines, start = console_text(exchange, WINFORMS_PROMPT, "# Debugging WPF / Avalonia / WinForms Apps")
+    require(lines.count(WINFORMS_HEADING) == 1 and lines.index(WINFORMS_HEADING) > start,
+            "missing or misplaced WinForms Differences heading")
+    start = lines.index(WINFORMS_HEADING) + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+    first = next((i for i in range(start, end) if re.match(r"^[0-9]+\. ", lines[i])), end)
+    bindings = {}
+    for offset, (literal, arguments) in enumerate(WINFORMS_STEPS):
+        index = first + offset
+        prefix = f"{offset + 1}. "
+        require(index < end and lines[index].startswith(prefix + literal + " — "),
+                f"missing or altered WinForms literal {literal}")
+        name = WINFORMS_TOOLS[offset]
+        bindings[name] = {"promptRequestId": exchange["request"]["id"], "messageIndex": 0,
+                          "heading": WINFORMS_HEADING, "line": index + 1, "column": len(prefix) + 1,
+                          "renderedLine": lines[index], "sourceLiteral": literal, "arguments": arguments}
+    return bindings
+
+
+def winforms_launch(program, oracle):
+    return {"program": str(program), "cwd": str(program.parent), "pre_build": False, "stop_at_entry": False,
+            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}
+
+
+def require_live_identity(window, pid, hwnd, started):
+    birth = window["birth"]
+    require(window["pid"] == pid and window["hwnd"] == hwnd and window["visible"] is True
+            and type(window["thread"]) is int and window["thread"] > 0
+            and isinstance(birth, (int, float)) and birth > 0 and started.isdecimal()
+            and math.isclose(birth, (int(started) - 621355968000000000) / 10_000_000,
+                             abs_tol=WINDOW_BIRTH_TOLERANCE_SECONDS, rel_tol=0),
+            "the live HWND owner does not match the fixture birth")
+
+
+def replay_winforms(frames, witnesses, program, oracle):
+    samples = [row for row in witnesses if row.get("label") != "main"]
+    require([row["label"] for row in samples] == ["winforms-before-reads", "winforms-after-reads"],
+            "missing WinForms read brackets")
+    before, after = samples
+    raw = [json.loads(row["text"]) for row in frames]
+    render, = [i for i, message in enumerate(raw) if frames[i]["direction"] == "sent"
+               and message.get("method") == "prompts/get"]
+    render_id = raw[render]["id"]
+    rendered, = [i for i, message in enumerate(raw) if frames[i]["direction"] == "received"
+                 and message.get("id") == render_id]
+    bindings = winforms_anchors({"request": raw[render], "response": raw[rendered]})
+
+    calls = []
+    positions = []
+    for pair in original_tool_pairs(frames).values():
+        request, response = pair["request"], pair["response"]
+        params = request["params"]
+        calls.append(Call(params["name"], params["arguments"], request, response))
+        sent, = [i for i, message in enumerate(raw) if frames[i]["direction"] == "sent" and message == request]
+        received, = [i for i, message in enumerate(raw) if frames[i]["direction"] == "received" and message == response]
+        positions.extend((sent, received))
+    names = tuple(row.name for row in calls)
+    expected = ("start_debug", *WINFORMS_TOOLS)
+    require(names in (expected, (*expected, "stop_debug")), "unexpected WinForms prompt tool sequence")
+    launch, found, tree = calls[:3]
+    launch_sent, launch_reply, find_sent, find_reply, tree_sent, tree_reply = positions[:6]
+    require(render < rendered < launch_sent < launch_reply < before["frameCount"]
+            <= find_sent < find_reply < tree_sent < tree_reply < after["frameCount"] <= len(frames),
+            "the original render, readiness and WinForms reads did not occur in order")
+    require(launch.arguments == winforms_launch(program, oracle) and launch.error is None
+            and launch.body.get("success") is True, "the installed peer did not launch the requested fixture")
+    if len(calls) == 4:
+        stop_call = calls[3]
+        require(after["frameCount"] <= positions[6] < positions[7] and stop_call.arguments == {}
+                and stop_call.error is None and stop_call.body.get("success") is True,
+                "the runner did not stop after the WinForms reads")
+
+    initial, settled = (owned_window(sample["observation"], sample["window"]) for sample in samples)
+    require(initial == settled and before["window"] == after["window"], "the owned main window changed across the reads")
+    main = settled["windows"]["main"]
+    require_fresh_pair(before["decoy"], after["decoy"], settled)
+    require(before["decoyWindow"] == after["decoyWindow"], "the live decoy window changed across the reads")
+    for sample in samples:
+        require_live_identity(sample["window"], settled["pid"], main["hwnd"], settled["started"])
+        decoy = sample["decoy"][1]
+        require_foreign_window(decoy, settled)
+        require_live_identity(sample["decoyWindow"], decoy["pid"], decoy["handle"], decoy["processStartTicks"])
+        require(sample["programSha256"] == sha256(program), "WinForms fixture bytes changed")
+
+    marker = {"automationId": MARKER_ID, "name": main["marker"], "controlType": MARKER_TYPE}
+    require(find_facts(found) == {"found": True, **marker}, "name lookup did not find the owned Main marker")
+    tree_ready(tree, main)
+    require(depth(tree.body["windows"][0]) <= 4, "the tree exceeded max_depth=3")
+    for row in (found, tree):
+        anchor = bindings[row.name]
+        require(row.arguments == anchor["arguments"]
+                and all(type(row.arguments[key]) is type(value) for key, value in anchor["arguments"].items()),
+                f"incorrect WinForms literal binding for {row.name}")
+        anchor.update(toolRequestId=row.request["id"], params=row.request["params"])
+    return bindings, (found, tree)
+
+
+async def winforms_journey(wire, program, oracle_dir, decoy_dir, framework, side):
+    require(framework == "winforms", "WinForms prompt witness requires SmokeTestApp")
+    plan = winforms_anchors(await wire.call("prompts/get", WINFORMS_PROMPT))
+    launch = await call(wire, "start_debug", winforms_launch(program, oracle_dir))
+    require(launch.error is None and launch.body.get("success") is True, "the installed fixture did not start")
+    await wait_for_phase(Oracle(oracle_dir), "main", required=("main",))
+    decoy = DecoyOracle(decoy_dir)
+    witnesses = []
+    digest = sha256(program)
+
+    async def witness(label):
+        sample = await decoy.bracket()
+        raw = read_observation(oracle_dir)
+        row = {"label": label, "frameCount": len(wire.frames), "observation": raw,
+               "window": observe_window(raw), "programSha256": digest,
+               "decoy": sample, "decoyWindow": observe_hwnd(sample[1]["handle"])}
+        with (oracle_dir / "witnesses.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+        witnesses.append(row)
+
+    await witness("winforms-before-reads")
+    for name, anchor in plan.items():
+        await call(wire, name, anchor["arguments"])
+    await witness("winforms-after-reads")
+    bindings, calls = replay_winforms(wire.frames, witnesses, program, oracle_dir)
+    recorder = Recorder(framework, side)
+    for row in calls:
+        anchor = bindings[row.name]
+        recorder.record(f"tool:{row.name}", f"called {row.name} from {anchor['heading']} with the recorded arguments",
+                        {"section": anchor["heading"], "sourceLiteral": anchor["sourceLiteral"],
+                         "arguments": row.arguments}, [row])
+    return recorder
+
+
 def main():
-    run("NCD-043", TOOLS, journey, profiles=("primary",), frameworks=("wpf",))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--winforms-navigation", action="store_true")
+    if parser.parse_args().winforms_navigation:
+        run("NCD-043", WINFORMS_TOOLS, winforms_journey, profiles=("primary",), frameworks=("winforms",))
+    else:
+        run("NCD-043", TOOLS, journey, profiles=("primary",), frameworks=("wpf",))
 
 
 if __name__ == "__main__":
