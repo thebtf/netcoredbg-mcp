@@ -157,13 +157,6 @@ async def observe_explicit_hygiene(
         (await state("initialState"))["state"] == "running",
         "Hygiene requires the original running fixture",
     )
-    report["filterAcknowledgement"] = filters = await read(
-        "enableFilters", "configure_exceptions", {"filters": ["all"]}
-    )
-    require(
-        filters.get("configured") is True and filters.get("filters") == ["all"],
-        "The exception filter write was not acknowledged",
-    )
     trace = await read(
         "seedTrace", "add_tracepoint", {**scope, "line": trace_line, "expression": "iteration"}
     )
@@ -192,6 +185,13 @@ async def observe_explicit_hygiene(
             await asyncio.sleep(0.1)
         return observed
 
+    report["filterAcknowledgement"] = filters = await read(
+        "enableFilters", "configure_exceptions", {"filters": ["all"]}
+    )
+    require(
+        filters.get("configured") is True and filters.get("filters") == ["all"],
+        "The exception filter write was not acknowledged",
+    )
     requests[0].touch(exist_ok=False)
     try:
         exception_stop = await asyncio.wait_for(wait_exception_stop(), 12)

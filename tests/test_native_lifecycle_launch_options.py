@@ -107,7 +107,7 @@ def test_only_released_minimum_may_report_zero_without_proving_a_duration():
     with pytest.raises(ValueError, match="do not establish a 1 ms window"):
         options.require_running_window(record, 42, 1, client_elapsed_ms=1.5)
     assert options.require_running_window(
-        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=1.6008,
+        record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=1.6008,
     ) == "coarse-released-clock-unproven"
     assert record["elapsedMs"] == 0
 
@@ -116,7 +116,7 @@ def test_coarse_minimum_rejects_a_round_trip_shorter_than_the_request():
     record = activity_window(1)
     record.update(endedAt=record["startedAt"], elapsedMs=0)
     with pytest.raises(ValueError, match="coarse released observation.*client round trip"):
-        options.require_running_window(record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=0.7)
+        options.require_running_window(record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=0.7)
 
 
 def test_positive_window_cannot_exceed_the_client_round_trip():
@@ -124,27 +124,62 @@ def test_positive_window_cannot_exceed_the_client_round_trip():
         options.require_running_window(activity_window(1000), 42, 1000, client_elapsed_ms=1)
 
 
-def test_historical_positive_coarse_receipt_stays_unproven_without_changing_its_readings():
+def test_released_minimum_one_tick_overrun_stays_unproven_without_changing_its_readings():
     record = activity_window(1)
     elapsed = 15.99999999996271
     record.update(startedAt=676.484, endedAt=676.5, elapsedMs=elapsed)
     with pytest.raises(ValueError, match="exceeds the client round trip"):
-        options.require_running_window(record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=10.6924)
+        options.require_running_window(record, 42, 1, client_elapsed_ms=10.6924)
     assert options.require_running_window(
-        record, 42, 1, allow_coarse_minimum=True, client_elapsed_ms=10.6924, historical_coarse_clock=True,
+        record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=10.6924,
     ) == "coarse-released-clock-unproven"
-    assert record["elapsedMs"] == elapsed
+    assert (record["startedAt"], record["endedAt"], record["elapsedMs"]) == (676.484, 676.5, elapsed)
+    assert options.require_running_window(
+        record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=17,
+    ) == "monotonic-window"
 
 
-@pytest.mark.parametrize(("window", "elapsed", "client_elapsed"), [(1, 16, 0.7), (1, 1000, 10.6924), (1000, 1010, 1000)])
-def test_historical_coarse_receipt_cannot_excuse_other_positive_overruns(window, elapsed, client_elapsed):
+def test_released_maximum_window_within_one_tick_of_round_trip_stays_unproven():
+    record = activity_window(30000)
+    record.update(startedAt=612.359, endedAt=642.359, elapsedMs=30000.0)
+    with pytest.raises(ValueError, match="exceeds the client round trip"):
+        options.require_running_window(record, 42, 30000, client_elapsed_ms=29995.8427)
+    assert options.require_running_window(
+        record, 42, 30000, allow_coarse_clock=True, client_elapsed_ms=29995.8427,
+    ) == "coarse-released-clock-unproven"
+
+
+@pytest.mark.parametrize(("window", "elapsed", "client_elapsed"), [
+    (1, 16, 0.7), (1, 15.624, 10.6924), (1, 16.001, 10.6924),
+    (1000, 1016.001, 1000), (30000, 30000, 29983.999), (30000, 29994, 29983.999),
+])
+def test_released_coarse_clock_cannot_excuse_unbounded_positive_overruns(window, elapsed, client_elapsed):
     record = activity_window(window)
     record.update(endedAt=record["startedAt"] + elapsed / 1000, elapsedMs=elapsed)
     with pytest.raises(ValueError, match="exceeds the client round trip"):
-        options.require_running_window(
-            record, 42, window, allow_coarse_minimum=True, client_elapsed_ms=client_elapsed,
-            historical_coarse_clock=True,
-        )
+        options.require_running_window(record, 42, window, allow_coarse_clock=True, client_elapsed_ms=client_elapsed)
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("startedAt", float("nan"), "finite timing"),
+    ("endedAt", 676.499, "do not establish"),
+    ("elapsedMs", float("inf"), "finite timing"),
+    ("elapsedMs", "16", "finite timing"),
+])
+def test_released_coarse_minimum_requires_valid_and_consistent_readings(field, value, message):
+    record = activity_window(1)
+    record.update(startedAt=676.484, endedAt=676.5, elapsedMs=15.99999999996271)
+    record[field] = value
+    with pytest.raises(ValueError, match=message):
+        options.require_running_window(record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=10.6924)
+
+
+@pytest.mark.parametrize("client_elapsed", [None, True, float("nan"), float("inf"), "10.6924"])
+def test_released_coarse_minimum_requires_a_positive_finite_client_round_trip(client_elapsed):
+    record = activity_window(1)
+    record.update(startedAt=676.484, endedAt=676.5, elapsedMs=15.99999999996271)
+    with pytest.raises(ValueError, match="positive finite client round trip"):
+        options.require_running_window(record, 42, 1, allow_coarse_clock=True, client_elapsed_ms=client_elapsed)
 
 
 @pytest.mark.parametrize("window_ms", [1, 1000, 30000])

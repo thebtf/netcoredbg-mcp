@@ -235,6 +235,67 @@ def test_released_linux_options_replay_original(originals):
             if key in ("1", "default", "30000")} == {"client-time-unavailable-unproven"}
 
 
+@pytest.mark.parametrize(("archive", "error"), [
+    ("historical", None), ("current", None),
+    ("stale-minimum-label", "Activity timing witness does not match"),
+    ("stale-maximum-label", "Activity timing witness does not match"),
+    ("wrong-heartbeat", "Long activity window did not independently observe new output"),
+])
+def test_windows_reference_coarse_clock_uses_the_archive_timing_contract(tmp_path, originals, archive, error):
+    original = originals / "47584377323-1" / "windows" / "original"
+    identity = _load(original / "identity.json")
+    output = original
+    if archive != "historical":
+        output = tmp_path
+        scope = output / "scopes" / launch.LAUNCH_OPTIONS
+        shutil.copytree(original / "scopes" / launch.LAUNCH_OPTIONS, scope)
+        side_file = scope / "sides" / "reference.json"
+        side = _load(side_file)
+        identity["runId"] += 1
+        side["identity"] = identity
+        raw = scope / "raw" / "reference"
+        cleanup = _load(raw / "cleanup.json")
+        observation = _load(raw / "observation.json")
+        frames = _load(raw / "frames.json")
+        readings = {"startedAt": 612.359, "endedAt": 642.359, "elapsedMs": 30000.0}
+        _reply(frames, _request(frames, observe.ACTIVITY, lambda args: args == {"window_ms": 30000}),
+               lambda body: body["data"].update(readings))
+        side["evidence"]["frames.json"] = _write(raw / "frames.json", frames)
+        for name, record, stage in (
+            ("cleanup.json", cleanup, cleanup["stages"]["launchOptions"]),
+            ("observation.json", observation, observation["launchOptions"]),
+        ):
+            stage["activity"]["1"]["timing"] = (
+                "monotonic-window" if archive == "stale-minimum-label" else "coarse-released-clock-unproven"
+            )
+            longest = stage["activity"]["30000"]
+            longest["window"].update(readings)
+            longest["clientElapsedMs"] = 29995.8427
+            longest["timing"] = (
+                "monotonic-window" if archive == "stale-maximum-label" else "coarse-released-clock-unproven"
+            )
+            if archive == "wrong-heartbeat":
+                longest["heartbeat"]["new"] += 1
+            side["evidence"][name] = _write(raw / name, record)
+        _write(side_file, side)
+    capture = _Capture(output, launch.LAUNCH_OPTIONS, "reference", identity)
+    command = capture.record["command"]
+    debugger = command[command.index("--debugger") + 1]
+    full = {"stockShim": {"adapter": {"image": debugger}}}
+    if error:
+        with pytest.raises(ValueError, match=error):
+            replay._launch_options(capture, identity, full)
+    else:
+        activity = replay._launch_options(capture, identity, full)["launchOptions"]["activity"]
+        assert activity["1"]["timing"] == "coarse-released-clock-unproven"
+        assert activity["1"]["clientElapsedMs"] == 10.6924
+        assert activity["1"]["window"]["elapsedMs"] == 15.99999999996271
+        if archive == "current":
+            assert activity["30000"]["timing"] == "coarse-released-clock-unproven"
+            assert activity["30000"]["clientElapsedMs"] == 29995.8427
+            assert activity["30000"]["window"]["elapsedMs"] == 30000.0
+
+
 @pytest.mark.parametrize("system", ["windows", "linux"])
 def test_paired_full_originals_keep_other_scope_gaps_explicit(originals, system):
     output = originals / "47572948015-1" / system / "original"

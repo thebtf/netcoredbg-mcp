@@ -533,13 +533,20 @@ def _explicit_hygiene(c, calls, source_file, launch, environment):
             result.append(int(value))
         return result
 
+    def enable_filters():
+        filters = agrees("filterAcknowledgement", read("enableFilters", "configure_exceptions", {"filters": ["all"]}))
+        require(filters["configured"] is True and filters["filters"] == ["all"], "live hygiene did not enable caught throws")
+
     state(read("initialState", "get_debug_state", {}), "running")
-    filters = agrees("filterAcknowledgement", read("enableFilters", "configure_exceptions", {"filters": ["all"]}))
-    require(filters["configured"] is True and filters["filters"] == ["all"], "live hygiene did not enable caught throws")
+    filters_before_trace = ids["enableFilters"][0] < ids["seedTrace"][0]
+    if filters_before_trace:
+        enable_filters()
     trace_id = read("seedTrace", "add_tracepoint", {**source_arg, "line": trace_line, "expression": "iteration"})["id"]
     require(isinstance(trace_id, str) and bool(trace_id), "live hygiene did not identify the seeded tracepoint")
     waited = [iterations(log) for log in read_group("waitTrace", "get_trace_log", {}, repeated=True)]
     require(not any(waited[:-1]) and bool(waited[-1]), "live hygiene did not first observe a real trace before the throw")
+    if not filters_before_trace:
+        enable_filters()
 
     observed = read_group("exceptionState", "get_debug_state", {}, repeated=True)
     for running in observed[:-1]:

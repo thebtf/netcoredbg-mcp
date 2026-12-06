@@ -35,6 +35,7 @@ class OfflinePeer:
         self.cleared = False
         self.continued = 0
         self.output_after_resume = 0
+        self.trace_observed = False
         self.trace = {
             "tracepoint_id": "actual-trace",
             "file": str(self.source),
@@ -64,6 +65,8 @@ class OfflinePeer:
                 "debuggeePid": self.generation["pid"],
             }
         elif tool == "configure_exceptions":
+            if not self.trace_observed:
+                return True, {"error": "caught exceptions perturbed the initial trace observation"}
             result = {"configured": True, "filters": arguments["filters"]}
         elif tool == "add_tracepoint":
             result = {"id": "actual-trace"}
@@ -80,6 +83,7 @@ class OfflinePeer:
                     else self.trace
                 )
                 entries = [entry]
+                self.trace_observed = True
             result = {"entries": entries, "total": len(entries), "truncated": False}
         elif tool == "get_exception_info":
             result = {

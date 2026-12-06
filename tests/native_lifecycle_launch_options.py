@@ -73,7 +73,7 @@ def require_window_refusal(is_error: bool, body: dict[str, Any]) -> dict[str, An
 
 def require_running_window(
     record: dict[str, Any], pid: int, window_ms: int, *,
-    client_elapsed_ms: float | None, allow_coarse_minimum: bool = False, historical_coarse_clock: bool = False,
+    client_elapsed_ms: float | None, allow_coarse_clock: bool = False,
     historical_without_client_time: bool = False,
 ) -> str:
     launch.require(
@@ -96,7 +96,7 @@ def require_running_window(
         ),
         "Activity did not report finite timing readings",
     )
-    coarse_minimum = allow_coarse_minimum and window_ms == 1 and started == ended and elapsed == 0
+    coarse_minimum = allow_coarse_clock and window_ms == 1 and started == ended and elapsed == 0
     if not coarse_minimum:
         launch.require(
             ended > started
@@ -116,10 +116,16 @@ def require_running_window(
                        "The coarse released observation lacks a client round trip at least as long as requested")
         return "coarse-released-clock-unproven"
     if elapsed > client_elapsed_ms + observations.CLIENT_CLOCK_TOLERANCE_MS:
-        if (historical_coarse_clock and allow_coarse_minimum and window_ms == 1
-                and client_elapsed_ms >= window_ms
-                and elapsed <= math.ceil(observations.TIMER_GRANULARITY_MS)):
-            return "coarse-released-clock-unproven"
+        if allow_coarse_clock:
+            quantum = math.ceil(observations.TIMER_GRANULARITY_MS)
+            if window_ms == 1:
+                coarse_overrun = (client_elapsed_ms >= window_ms
+                                  and observations.TIMER_GRANULARITY_MS <= elapsed <= quantum)
+            else:
+                coarse_overrun = (client_elapsed_ms >= window_ms - quantum
+                                  and elapsed - client_elapsed_ms <= quantum)
+            if coarse_overrun:
+                return "coarse-released-clock-unproven"
         raise ValueError(f"Activity interval {elapsed} ms exceeds the client round trip {client_elapsed_ms} ms")
     return "monotonic-window" if elapsed >= window_ms else "timer-short-unproven"
 
@@ -309,7 +315,7 @@ async def observe(
                 "window": record, "clientElapsedMs": client_elapsed_ms,
             }
             sample["timing"] = require_running_window(
-                record, pid, expected_ms, allow_coarse_minimum=allow_coarse_minimum,
+                record, pid, expected_ms, allow_coarse_clock=allow_coarse_minimum,
                 client_elapsed_ms=client_elapsed_ms,
             )
             if expected_ms > 1:

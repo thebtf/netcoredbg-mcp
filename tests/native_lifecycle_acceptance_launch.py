@@ -449,21 +449,21 @@ def _launch_options(c, identity, full):
                                 ("30000", 30000, longest, {"window_ms": 30000})):
         sample = stage["activity"][key]
         window = observe.activity(c.success(call, args))
-        allow_coarse = not c.native and identity["platform"] == alternate.PLATFORM and ms == 1
+        allow_coarse = not c.native and identity["platform"] == alternate.PLATFORM
         historical_timing = (identity.get("runId"), identity.get("attempt"), identity.get("sourceSha")) == (
             47584377323, 1, "45fd0ce27fe8eca71b1ea6cc35a1caf9f5c9ba66")
-        historical_coarse = historical_timing and allow_coarse and window["elapsedMs"] > 0
         historical_without_client_time = (not c.native and "clientElapsedMs" not in sample and (
             identity.get("runId"), identity.get("attempt"), identity.get("sourceSha"),
             identity.get("journey"), identity["platform"],
         ) == (47576747899, 1, "3e12ecfbafb25196586247c2d24012b7ce8c87db", launch.LAUNCH_OPTIONS, "linux-x64"))
-        timing = options.require_running_window(window, pid, ms, allow_coarse_minimum=allow_coarse,
+        timing = options.require_running_window(window, pid, ms, allow_coarse_clock=allow_coarse,
                                                 client_elapsed_ms=sample.get("clientElapsedMs"),
-                                                historical_coarse_clock=historical_coarse,
                                                 historical_without_client_time=historical_without_client_time)
         expected_timing = {"timer-short-unproven": "monotonic-window",
                            "client-time-unavailable-unproven": "monotonic-window",
-                           "coarse-released-clock-unproven": "monotonic-window" if historical_coarse else "coarse-released-clock"}
+                           "coarse-released-clock-unproven": (
+                               "monotonic-window" if window["elapsedMs"] > 0 else "coarse-released-clock"
+                           )}
         require(sample.get("timing", "monotonic-window") == (expected_timing.get(timing, timing)
                 if historical_timing or historical_without_client_time else timing),
                 "Activity timing witness does not match the measured window")
