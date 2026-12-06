@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -23,8 +22,6 @@ internal sealed partial class NativeUiActionCommand
     private const uint DialogSmtoErrorOnExit = 0x0020;
     private const uint DialogEditTimeoutMs = 1_000;
     private const string StandardAcceptId = "1";
-    private const int DialogCloseTimeoutMs = 1_000;
-    private const int DialogObservationIntervalMs = 40;
 
     private sealed record DialogTarget(IntPtr Hwnd, int[] RuntimeId, DialogControl Combo, DialogControl Field,
         DialogControl Button, string FileNameHostId, bool UsesCombo, bool UsesStandardButton, uint NativeEditThread);
@@ -111,19 +108,8 @@ internal sealed partial class NativeUiActionCommand
                 return Unknown();
 
             after.Invoke.Invoke();
-            if (!ObserveFileDialogClose(target) || !OwnerHolds(_automation.FromHandle(_hwnd)) ||
-                FileDialogIsWindow(target.Hwnd) || !NoOtherOwnedDialogWindow(_hwnd, target.Hwnd))
-                return Unknown();
-
-            return Succeeded(new JsonObject
-            {
-                ["completed"] = true,
-                ["path"] = path,
-                ["editMethod"] = usesNativeEdit ? $"replace_selection(edit id={ShellFileNameEditId} within id={ShellFileNameHostId})" :
-                    target.UsesCombo ? $"set_value(id={target.FileNameHostId})" :
-                    $"set_value(edit within id={target.FileNameHostId})",
-                ["buttonMethod"] = target.UsesStandardButton ? "invoke(id=1)" : $"invoke(name={_request.AcceptButton})",
-            });
+            // Invoke does not report whether the original dialog accepted the path.
+            return Unknown();
         }
         catch (Exception)
         {
@@ -361,26 +347,6 @@ internal sealed partial class NativeUiActionCommand
         return true;
     }
 
-    private bool ObserveFileDialogClose(DialogTarget target)
-    {
-        var wait = Stopwatch.StartNew();
-        var sawClosed = false;
-        do
-        {
-            if (!NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd) ||
-                !NoOtherOwnedDialogWindow(_hwnd, target.Hwnd)) return false;
-            if (!FileDialogIsWindow(target.Hwnd))
-            {
-                if (sawClosed) return true;
-                sawClosed = true;
-            }
-            else if (sawClosed || FileDialogGetOwner(target.Hwnd, DialogOwnerRelationship) != _hwnd)
-                return false;
-            Thread.Sleep(DialogObservationIntervalMs);
-        } while (wait.ElapsedMilliseconds < DialogCloseTimeoutMs);
-        return false;
-    }
-
     // Check the native owner chains, even when a confirmation uses another provider or is not yet in the UIA tree.
     private static bool NoOtherOwnedDialogWindow(IntPtr owner, IntPtr dialog) =>
         FileDialogEnumWindows((hwnd, _) =>
@@ -425,10 +391,6 @@ internal sealed partial class NativeUiActionCommand
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern IntPtr FileDialogReadText(IntPtr hwnd, uint message, UIntPtr wParam, [Out] StringBuilder text,
         uint flags, uint timeout, out UIntPtr result);
-
-    [DllImport("user32.dll", EntryPoint = "IsWindow")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool FileDialogIsWindow(IntPtr hwnd);
 
     [DllImport("user32.dll", EntryPoint = "IsWindowVisible")]
     [return: MarshalAs(UnmanagedType.Bool)]

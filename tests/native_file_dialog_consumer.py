@@ -190,11 +190,15 @@ def pending_open_facts(answer, opened, closed, decoy_before, decoy_after):
     completed = answer.body.get("completed") is True
     error = answer.error
     require(completed != (error is not None), "pending Open reply did not report an unambiguous outcome")
-    return {"originalAccepted": False, "reply": "claimed-success" if completed else "refused", "decoyUntouched": True}
+    reply = "claimed-success" if completed else "unconfirmed" if (
+        isinstance(error, str) and "not confirmed" in error and "do not automatically retry" in error
+    ) else "other-error"
+    return {"originalAccepted": False, "reply": reply, "decoyUntouched": True}
 
 
-def require_pending_open_refusal(facts):
-    require(facts["reply"] == "refused", "native Open claimed success after FileOk rejected the requested path")
+def require_pending_open_uncertainty(facts):
+    require(facts["reply"] != "claimed-success", "native Open claimed success after FileOk rejected the requested path")
+    require(facts["reply"] == "unconfirmed", "native Open did not preserve uncertainty after dispatch")
 
 
 async def pending_open(wire, own, bound, decoy_dir, recorder):
@@ -212,7 +216,7 @@ async def pending_open(wire, own, bound, decoy_dir, recorder):
     owner_before = await owner.bracket()
     witness_log(decoy_dir, "pending-open:owner-before", owner_before[1], next_request=wire.next_id)
     answer = await call(wire, TOOL, {"path": path})
-    closed = await own.command(wire, "sample-file-dialog", ("open", "closed"), "pending-open:original-after",
+    closed = await own.command(wire, "sample-file-dialog", "closed", "pending-open:original-after",
                                retain_receiver_error=True)
     after = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), "pending-open:decoy-after",
                                 retain_receiver_error=True)
@@ -362,4 +366,4 @@ if __name__ == "__main__":
     if args.pending_open:
         receipt = Path(os.environ["PARITY_SCRATCH"]) / "read-diagnostic" / "primary-candidate.json"
         facts = json.loads(receipt.read_text(encoding="utf-8"))[f"tool:{TOOL}"]["facts"]
-        require_pending_open_refusal(facts)
+        require_pending_open_uncertainty(facts)

@@ -120,12 +120,17 @@ def test_pending_open_preserves_actual_reply_before_failing_on_false_success():
     observed = dialog_consumer.pending_open_facts(success, PENDING, CANCELED, DECOY, {**DECOY, "seq": 3})
     assert observed == {"originalAccepted": False, "reply": "claimed-success", "decoyUntouched": True}
     with pytest.raises(ValueError, match="claimed success after FileOk rejected"):
-        dialog_consumer.require_pending_open_refusal(observed)
+        dialog_consumer.require_pending_open_uncertainty(observed)
 
-    refused = pending_answer({"error": "The dialog action could not be confirmed."})
-    observed = dialog_consumer.pending_open_facts(refused, PENDING, CANCELED, DECOY, {**DECOY, "seq": 3})
-    assert observed["reply"] == "refused"
-    dialog_consumer.require_pending_open_refusal(observed)
+    uncertain = pending_answer({"error": "The result was not confirmed; do not automatically retry."})
+    observed = dialog_consumer.pending_open_facts(uncertain, PENDING, CANCELED, DECOY, {**DECOY, "seq": 3})
+    assert observed["reply"] == "unconfirmed"
+    dialog_consumer.require_pending_open_uncertainty(observed)
+
+    denied = pending_answer({"error": "Cannot find the requested dialog."})
+    observed = dialog_consumer.pending_open_facts(denied, PENDING, CANCELED, DECOY, {**DECOY, "seq": 3})
+    with pytest.raises(ValueError, match="did not preserve uncertainty after dispatch"):
+        dialog_consumer.require_pending_open_uncertainty(observed)
 
 
 @pytest.mark.parametrize("changes", [
