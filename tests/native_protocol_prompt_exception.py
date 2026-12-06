@@ -1,8 +1,9 @@
-"""Observe the rendered Exception Investigation Protocol on one owned throw per peer."""
+"""Observe the rendered Exception Investigation Protocol on an owned throw and restart per peer."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 from pathlib import Path
@@ -63,6 +64,10 @@ SECTIONS = (
     ("### Step 3: Inspect Local State", (("scopes", r"get_scopes\((?P<reference>frame_id)=<from step 2>\)"),
                                          ("variables", r"get_variables\((?P<reference>variables_reference)=<from scopes>\)"))),
     ("### Step 4: Check Recent Output", (("tail", r"get_output_tail\((?P<key>lines)=(?P<value>30)\)"),)),
+    ("### If No Exception Was Caught", (
+        ("configure", r'configure_exceptions\((?P<key>filters)=(?P<value>\["all"\])\)'),
+        ("restart", r"restart_debug\(\)"),
+    )),
 )
 
 
@@ -77,7 +82,8 @@ def prepare(checkout, directory):
     return {"sources": {name: active.sha256(directory / name) for name in files}, "source": str(source),
             "buildProject": str(directory / files[1]),
             "program": str(directory / "bin" / "Debug" / "net8.0" / f"{FIXTURE}.dll"),
-            "setupLine": markers["B_AFTER_FILTERED"], "throwLine": markers["B_THROW"]}
+            "setupLine": markers["B_AFTER_FILTERED"], "throwLine": markers["B_THROW"],
+            "restartLine": markers["B_BEGIN"]}
 
 
 def examples(exchange):
@@ -110,7 +116,7 @@ def examples(exchange):
                 raise ValueError(f"altered or moved Exception prompt example: {label}")
             groups = match.groupdict()
             literal = match[0]
-            arguments = {groups["key"]: int(groups["value"])} if "key" in groups else {}
+            arguments = {groups["key"]: json.loads(groups["value"])} if "key" in groups else {}
             found[label] = {"promptRequestId": request["id"], "messageIndex": 2, "heading": heading,
                             "line": i + 1, "column": 1, "renderedLine": lines[i], "literal": literal,
                             "params": {"name": literal.partition("(")[0], "arguments": arguments}}
@@ -254,6 +260,7 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
     fixture_source = Path(__file__).parent / "fixtures" / FIXTURE / "Program.cs"
     source_lines = fixture_source.read_text(encoding="utf-8-sig").splitlines()
     rendered = examples(await call("prompts/get", PROMPT))
+    recovery = {label: rendered.pop(label) for label in ("configure", "restart")}
     plans = await render_console_plans(call, str(source), released=released)
     mistakes = mistake_examples(await call("prompts/get", MISTAKES), released=released)
     requests = {}
@@ -291,6 +298,18 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
         row["toolRequestId"], value = await tool(**params)
         return data(value, state="stopped")
 
+    async def entry_stop(*, restarted=False):
+        for _ in range(active.SETTLE_ATTEMPTS):
+            state = await setup("get_debug_state")
+            if state.get("state") == "stopped":
+                pid, thread, timestamp = stop(state, "entry")
+                identity = bind_owner(state["data"], restarted=restarted)
+                return pid, thread, timestamp, identity
+            require(state.get("state") == "running", "fixture left the launch before its entry stop")
+            if live:
+                await asyncio.sleep(active.SETTLE_INTERVAL)
+        raise ValueError("owned inspection fixture did not reach its entry stop")
+
     _, launched = await tool("start_debug", {
         "program": prepared["program"], "cwd": str(source.parent), "pre_build": True, "stop_at_entry": True,
         "build_project": prepared["buildProject"], "build_configuration": "Debug",
@@ -309,17 +328,7 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
         require(isinstance(warnings, list) and any(row.get("severity") == "warning" for row in warnings),
                 "build diagnostics counted warnings without returning warning details")
     bind_mistake(8, build_id)
-    for _ in range(active.SETTLE_ATTEMPTS):
-        entry = await setup("get_debug_state")
-        if entry.get("state") == "stopped":
-            break
-        require(entry.get("state") == "running", "fixture left the launch before its entry stop")
-        if live:
-            await asyncio.sleep(active.SETTLE_INTERVAL)
-    else:
-        raise ValueError("owned inspection fixture did not reach its entry stop")
-    pid, _, entry_at = stop(entry, "entry")
-    identity = bind_owner(entry["data"])
+    pid, _, entry_at, identity = await entry_stop()
     require(not await witness("entry"), "fixture ran before the observed entry stop")
 
     await setup("add_breakpoint", file=str(source), line=prepared["setupLine"])
@@ -399,22 +408,86 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
 
     require(stop(await setup("get_debug_state"), "exception", pid) == (pid, thread, throw_at),
             "the prompt's reads did not stay on the original throw")
+    configure, restart = recovery["configure"], recovery["restart"]
+    configure["toolRequestId"], value = await tool(**configure["params"])
+    configured = data(value, state="stopped")
+    require(configured.get("configured") is True and configured.get("filters") == configure["params"]["arguments"]["filters"],
+            "the rendered recovery filter was not acknowledged")
+    restart["toolRequestId"], value = await tool(**restart["params"])
+    restarted = data(value)
+    require(restarted.get("success") is True and prompt_examples.same_source(restarted.get("program"), prepared["program"]),
+            "the rendered restart did not acknowledge the saved fixture launch")
+
+    new_pid, _, new_entry_at, new_identity = await entry_stop(restarted=True)
+    require(new_identity["createTime"] > identity["createTime"] and new_entry_at > throw_at,
+            "restart did not produce an independent fresh entry stop")
+    require(await witness("retired") == journal, "the retired fixture advanced past the original throw")
+    require(not await witness("restartEntry"), "the restarted fixture ran before its fresh entry stop")
+
+    async def startup_tail():
+        request_id, value = await tool(**rendered["tail"]["params"])
+        output = data(value, state="stopped").get("output")
+        require(isinstance(output, str), "missing restarted fixture output")
+        return request_id, [line.removeprefix("NCD038:") for line in output.splitlines() if line.startswith("NCD038:")]
+
+    entry_tail_id, entry_phases = await startup_tail()
+    require(not entry_phases, "retired fixture output remained at the fresh entry stop")
+    await setup("add_breakpoint", file=str(source), line=prepared["restartLine"])
+    fresh_id, fresh = await tool("continue_execution", {})
+    _, fresh_thread, fresh_at = stop(await setup("get_debug_state"), "breakpoint", new_pid)
+    location = fresh.get("location") or {}
+    require(fresh.get("state") == "stopped" and fresh.get("reason") == "breakpoint" and fresh.get("timed_out") is False
+            and fresh.get("thread_id") == fresh_thread and fresh_at > new_entry_at
+            and location.get("line") == prepared["restartLine"] and prompt_examples.same_source(location.get("file"), str(source)),
+            "restarted fixture did not reach its fresh startup breakpoint")
+    fresh_journal = await witness("restartBreakpoint")
+    fresh_rows = journal_rows(fresh_journal, nonce, new_identity)
+    require("b-ready" in fresh_rows and set(fresh_rows) <= {"a-ready", "b-ready"},
+            "restarted fixture did not write a fresh startup journal")
+    for _ in range(active.SETTLE_ATTEMPTS):
+        fresh_tail_id, fresh_phases = await startup_tail()
+        require(len(set(fresh_phases)) == len(fresh_phases) and set(fresh_phases) <= fresh_rows.keys(),
+                "restarted output did not match the fresh startup journal")
+        if "b-ready" in fresh_phases:
+            break
+        if live:
+            await asyncio.sleep(active.SETTLE_INTERVAL)
+    else:
+        raise ValueError("restarted fixture output did not reach the installed client")
     stop_id, final = await tool("stop_debug", {})
     require(final.get("state") == "idle", "stop_debug did not return the exception session to idle")
-    require(await witness("cleanup") == journal, "fixture advanced past the observed throw during cleanup")
+    cleaned_journal = await witness("cleanup")
+    cleaned_rows = journal_rows(cleaned_journal, nonce, new_identity)
+    require(set(cleaned_rows) <= {"a-ready", "b-ready"} and cleaned_journal.startswith(fresh_journal),
+            "the restarted fixture advanced during cleanup")
     require(all("toolRequestId" in anchor for plan in plans.values() for anchor in plan.values()),
             "a rendered console plan example did not resolve to an observed tool call")
     return {"examples": rendered, "consolePlans": plans, "debugMistakes": mistakes, "buildWarningCount": diagnostics["warningCount"],
             "frame": top, "threadId": thread, "exception": info, "outputPhases": phases,
-            "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE}
+            "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE,
+            "recovery": {"examples": recovery, "entryStopTime": new_entry_at, "breakpointStopTime": fresh_at,
+                         "entryTailRequestId": entry_tail_id, "breakpointRequestId": fresh_id,
+                         "tailRequestId": fresh_tail_id, "outputPhases": fresh_phases}}
+
+
+async def observe_exit(identity):
+    return {**await active.termination(identity), "createTime": identity["createTime"]}
+
+
+def require_exit(exit_record, identity, message):
+    require(isinstance(exit_record, dict) and exit_record.get("pid") == identity["pid"]
+            and exit_record.get("createTime") == identity["createTime"]
+            and exit_record.get("terminated") is True and exit_record.get("error") is None, message)
 
 
 async def observe(wire, prepared, peer, sample_children, workspace, *, released):
     nonce = uuid4().hex
     journal = Path(workspace) / f"{nonce}.jsonl"
+    retired_journal = journal.with_suffix(".retired.jsonl")
     gate = Path(workspace) / f"{nonce}.b-begin.release"
     record = {"prepared": prepared, "launchTime": None, "identity": None, "cleanup": None, "error": None,
-              "workspace": str(workspace), "nonce": nonce, "journal": {}}
+              "workspace": str(workspace), "nonce": nonce, "journal": {},
+              "restartTime": None, "restartIdentity": None, "retirement": None}
     needs_stop = False
 
     async def call(method, params):
@@ -423,6 +496,9 @@ async def observe(wire, prepared, peer, sample_children, workspace, *, released)
         if name == "start_debug":
             record["launchTime"] = time.time()
             needs_stop = True
+        elif name == "restart_debug":
+            sample_children()
+            record["restartTime"] = time.time()
         elif name == "stop_debug":
             sample_children()
             needs_stop = False
@@ -431,17 +507,24 @@ async def observe(wire, prepared, peer, sample_children, workspace, *, released)
             record["builtProgramSha256"] = active.sha256(Path(prepared["program"]))
         return exchange
 
-    def bind(state):
+    def bind(state, *, restarted):
         sample_children()
-        identity = active.bind_identity(state, peer, prepared, record["launchTime"])
-        record["identity"] = identity
+        launched = record["restartTime" if restarted else "launchTime"]
+        identity = active.bind_identity(state, peer, prepared, launched)
+        record["restartIdentity" if restarted else "identity"] = identity
         require(identity["error"] is None, f"cannot bind the owned inspection fixture: {identity['error']}")
         return identity
 
     async def witness(phase):
-        if phase == "cleanup":
-            record["cleanup"] = await active.termination(record["identity"])
-        text = journal.read_bytes().decode("utf-8") if journal.is_file() else ""
+        path = journal
+        if phase == "retired":
+            record["retirement"] = await observe_exit(record["identity"])
+            require_exit(record["retirement"], record["identity"], "original fixture survived restart")
+            # The restarted fixture reuses the saved nonce and creates its journal exclusively.
+            path = journal.rename(retired_journal)
+        elif phase == "cleanup":
+            record["cleanup"] = await observe_exit(record["restartIdentity"])
+        text = path.read_bytes().decode("utf-8") if path.is_file() else ""
         record["journal"][phase] = text
         if phase == "entry" and not text:
             gate.touch(exist_ok=False)
@@ -458,8 +541,10 @@ async def observe(wire, prepared, peer, sample_children, workspace, *, released)
             except Exception as cleanup_error:
                 record["cleanupStopError"] = f"{type(cleanup_error).__name__}: {cleanup_error}"
     finally:
-        if record["identity"] is not None and record["cleanup"] is None:
-            record["cleanup"] = await active.termination(record["identity"])
+        if record["identity"] is not None and record["retirement"] is None:
+            record["retirement"] = await observe_exit(record["identity"])
+        if record["restartIdentity"] is not None and record["cleanup"] is None:
+            record["cleanup"] = await observe_exit(record["restartIdentity"])
     return record
 
 
@@ -486,8 +571,9 @@ async def verify(side, prepared, workspace, *, released=False):
                 f"wire does not contain the expected {method} {params}")
         return exchange
 
-    def bind(state):
-        identity, launched = record["identity"], record["launchTime"]
+    def bind(state, *, restarted):
+        identity = record["restartIdentity" if restarted else "identity"]
+        launched = record["restartTime" if restarted else "launchTime"]
         require(isinstance(identity, dict) and identity.get("error") is None
                 and type(identity.get("pid")) is int and identity["pid"] == active.candidate_pid(state)
                 and type(launched) in (int, float) and type(identity.get("createTime")) in (int, float)
@@ -495,17 +581,18 @@ async def verify(side, prepared, workspace, *, released=False):
         return identity
 
     async def witness(phase):
+        if phase == "retired":
+            require_exit(record["retirement"], record["identity"], "original fixture survived restart")
         return record["journal"][phase]
 
     observed = await exercise(call, bind, witness, prepared, str(workspace), record["nonce"], released=released)
     require(next(exchanges, None) is None, "extra request in the exception prompt wire")
     require(encoded(observed) == encoded(record["observed"]), "stored exception prompt evidence does not match the raw wire")
     cleanup, digest = record["cleanup"], record.get("builtProgramSha256")
-    require(isinstance(cleanup, dict) and cleanup.get("pid") == record["identity"]["pid"]
-            and cleanup.get("terminated") is True and cleanup.get("error") is None,
-            "the bound exception fixture was not observed gone at cleanup")
+    require_exit(cleanup, record["restartIdentity"], "the restarted fixture was not observed gone at cleanup")
     require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "missing hash for the built inspection fixture")
-    return {**observed, "identity": record["identity"], "cleanup": cleanup, "builtProgramSha256": digest,
+    return {**observed, "identity": record["identity"], "retirement": record["retirement"],
+            "restartIdentity": record["restartIdentity"], "cleanup": cleanup, "builtProgramSha256": digest,
             "cleanEof": True}
 
 
@@ -513,5 +600,6 @@ def require_pair(observations):
     require(observations.keys() == {"reference", "candidate"}
             and all(row.get("cleanEof") is True for row in observations.values()),
             "both installed peers must complete the rendered exception prompt journey")
-    require(len({(row["identity"]["pid"], row["identity"]["createTime"]) for row in observations.values()}) == 2,
-            "the installed peers reused one exception fixture lifetime")
+    lifetimes = {(row[key]["pid"], row[key]["createTime"])
+                 for row in observations.values() for key in ("identity", "restartIdentity")}
+    require(len(lifetimes) == 4, "the installed peers reused an exception fixture lifetime")

@@ -43,6 +43,13 @@ get_output_tail(lines=30)
 
 ### Step 6: Decision
 - set_variable(...) — modify a value and continue (test hypothesis)
+
+### If No Exception Was Caught
+If the app crashes without the debugger stopping:
+```
+configure_exceptions(filters=["all"])
+restart_debug()
+```
 """
 INVESTIGATE = """# Investigation Plan: InvalidOperationException
 
@@ -212,8 +219,8 @@ def rendered(text):
                                             ("assistant", "I'll investigate. Let me gather details."), ("user", text))]}
 
 
-def journal_text(phases):
-    return "".join(json.dumps({"nonce": NONCE, "pid": PID, "birthUnixTicks": int(BIRTH * 10_000_000),
+def journal_text(phases, *, pid=PID, birth=BIRTH):
+    return "".join(json.dumps({"nonce": NONCE, "pid": pid, "birthUnixTicks": int(birth * 10_000_000),
                               "sequence": i, "thread": "inspection-b", "managedThreadId": 5,
                               "phase": phase, "value": None}) + "\n" for i, phase in enumerate(phases, 1))
 
@@ -224,7 +231,7 @@ def evidence(tmp_path):
     source = str(root / "Program.cs")
     workspace = str(tmp_path / "run")
     prepared = {"program": str(root / "bin" / "NativeInspectApp.dll"), "source": source,
-                "buildProject": str(root / "NativeInspectApp.csproj"), "setupLine": 77, "throwLine": 104}
+                "buildProject": str(root / "NativeInspectApp.csproj"), "setupLine": 77, "throwLine": 104, "restartLine": 70}
     frames, exchanges, ids = [], [], {}
 
     def add(method, params, result):
@@ -296,9 +303,27 @@ def evidence(tmp_path):
     tool("get_output_tail", arguments={"lines": 30}, body={"output": output, "total_lines": len(B_PHASES),
                                                           "returned_lines": len(B_PHASES)})
     tool("final-state", "get_debug_state", body=thrown)
+    tool("recovery-configure", "configure_exceptions", body={"configured": True, "filters": ["all"]},
+         arguments={"filters": ["all"]})
+    tool("restart_debug", body={"success": True, "program": prepared["program"]})
+    restarted = {**entry, "debuggeePid": PID + 1, "lastStopAt": 122.0}
+    tool("restart-entry", "get_debug_state", body=restarted)
+    tool("restart-entry-tail", "get_output_tail", arguments={"lines": 30},
+         body={"output": "", "total_lines": 0, "returned_lines": 0})
+    tool("restart-breakpoint", "add_breakpoint", arguments={"file": source, "line": 70})
+    tool("restart-continue", "continue_execution", reason="breakpoint", thread_id=THREAD, timed_out=False,
+         location={"file": source, "line": 70, "function": worker})
+    tool("restart-state", "get_debug_state", body={**restarted, "stopReason": "breakpoint",
+                                                   "currentThreadId": THREAD, "lastStopAt": 124.0})
+    tool("restart-tail", "get_output_tail", arguments={"lines": 30},
+         body={"output": "NCD038:b-ready", "total_lines": 1, "returned_lines": 1})
     tool("stop_debug", state="idle")
-    journal = {"entry": "", "exception": journal_text(B_PHASES), "cleanup": journal_text(B_PHASES)}
     identity = {"pid": PID, "createTime": BIRTH, "error": None}
+    restart_identity = {"pid": PID + 1, "createTime": 121.0, "error": None}
+    original = journal_text(B_PHASES)
+    fresh = journal_text(("b-ready",), pid=restart_identity["pid"], birth=restart_identity["createTime"])
+    journal = {"entry": "", "exception": original, "retired": original, "restartEntry": "",
+               "restartBreakpoint": fresh, "cleanup": fresh}
     serial = iter(exchanges[1:])
 
     async def call(_method, _params):
@@ -307,11 +332,16 @@ def evidence(tmp_path):
     async def witness(phase):
         return journal[phase]
 
-    observation = asyncio.run(probe.exercise(call, lambda _state: identity, witness, prepared, workspace, NONCE))
+    def bind(_state, *, restarted):
+        return restart_identity if restarted else identity
+
+    observation = asyncio.run(probe.exercise(call, bind, witness, prepared, workspace, NONCE))
     return {"frames": frames, "ids": ids,
             "promptException": {"prepared": prepared, "launchTime": 100, "error": None, "builtProgramSha256": "f" * 64,
                                 "workspace": workspace, "nonce": NONCE, "journal": journal, "identity": identity,
-                                "cleanup": {"pid": PID, "terminated": True, "error": None}, "observed": observation},
+                                "restartTime": 120.0, "restartIdentity": restart_identity,
+                                "retirement": {**identity, "terminated": True},
+                                "cleanup": {**restart_identity, "terminated": True}, "observed": observation},
             "eof": {"forced": False, "natural": True, "exit_code": 0, "remaining_observed_processes": 0,
                     "stdout_residue": ""}}
 
@@ -512,9 +542,72 @@ def test_clean_eof_without_observed_fixture_termination_is_not_cleanup(evidence)
         verify(evidence)
 
 
-def test_cleanup_cannot_let_the_fixture_advance_past_the_throw(evidence):
-    evidence["promptException"]["journal"]["cleanup"] = journal_text((*B_PHASES, "catch-caught-1"))
-    with pytest.raises(ValueError, match="advanced past the observed throw"):
+def test_restart_cannot_let_the_original_fixture_advance_past_the_throw(evidence):
+    evidence["promptException"]["journal"]["retired"] = journal_text((*B_PHASES, "catch-caught-1"))
+    with pytest.raises(ValueError, match="advanced past the original throw"):
+        verify(evidence)
+
+
+def test_recovery_binds_the_rendered_pair_and_two_observed_lifetimes(evidence):
+    result, ids = verify(evidence), evidence["ids"]
+    configure, restart = result["recovery"]["examples"].values()
+    assert configure["params"] == {"name": "configure_exceptions", "arguments": {"filters": ["all"]}}
+    assert configure["toolRequestId"] == ids["recovery-configure"] != ids["enable"]
+    assert restart["params"] == {"name": "restart_debug", "arguments": {}}
+    assert restart["toolRequestId"] == ids["restart_debug"]
+    assert result["recovery"]["tailRequestId"] == ids["restart-tail"]
+    assert result["retirement"]["createTime"] == BIRTH
+    assert result["restartIdentity"]["pid"] == result["cleanup"]["pid"] == PID + 1
+
+
+@pytest.mark.parametrize("altered", ["restart_debug(rebuild=False)", "start_debug()", "# restart_debug()"])
+def test_recovery_rejects_a_substituted_rendered_restart(evidence, altered):
+    replace_frame(evidence, "received", evidence["ids"]["prompt"],
+                  lambda row: row.update(result=rendered(GUIDE.replace("restart_debug()", altered))))
+    with pytest.raises(ValueError, match="example.*restart|example block"):
+        verify(evidence)
+
+
+def test_recovery_rejects_an_explicit_restart_override(evidence):
+    replace_frame(evidence, "sent", evidence["ids"]["restart_debug"],
+                  lambda row: row["params"]["arguments"].update(rebuild=True))
+    with pytest.raises(ValueError, match="expected tools/call.*restart_debug"):
+        verify(evidence)
+
+
+@pytest.mark.parametrize("change", [dict(terminated=False), dict(createTime=121.0)])
+def test_recovery_requires_retirement_of_the_original_lifetime(evidence, change):
+    evidence["promptException"]["retirement"].update(change)
+    with pytest.raises(ValueError, match="original fixture survived restart"):
+        verify(evidence)
+
+
+def test_recovery_rejects_reuse_of_the_original_lifetime(evidence):
+    record = evidence["promptException"]
+    record["restartIdentity"] = record["identity"]
+    record["restartTime"] = record["launchTime"]
+    replace_payload(evidence, evidence["ids"]["restart-entry"], lambda row: row["data"].update(debuggeePid=PID))
+    with pytest.raises(ValueError, match="independent fresh entry stop"):
+        verify(evidence)
+
+
+def test_recovery_rejects_a_startup_journal_from_the_original_lifetime(evidence):
+    evidence["promptException"]["journal"]["restartBreakpoint"] = journal_text(("b-ready",))
+    with pytest.raises(ValueError, match="same admitted process birth"):
+        verify(evidence)
+
+
+def test_recovery_rejects_output_already_present_at_fresh_entry(evidence):
+    replace_payload(evidence, evidence["ids"]["restart-entry-tail"],
+                    lambda row: row["data"].update(output="NCD038:b-ready"))
+    with pytest.raises(ValueError, match="retired fixture output remained"):
+        verify(evidence)
+
+
+def test_recovery_rejects_old_output_on_the_new_lifetime(evidence):
+    replace_payload(evidence, evidence["ids"]["restart-tail"],
+                    lambda row: row["data"].update(output="NCD038:b-ready\nNCD038:throw-caught-1"))
+    with pytest.raises(ValueError, match="output did not match the fresh startup journal"):
         verify(evidence)
 
 
