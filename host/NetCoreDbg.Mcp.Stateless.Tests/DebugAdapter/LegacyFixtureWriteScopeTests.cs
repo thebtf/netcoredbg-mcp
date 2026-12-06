@@ -67,6 +67,25 @@ public sealed class LegacyFixtureWriteScopeTests
     }
 
     [Fact]
+    public void ValidateDestination_WindowsOpenFixture_AllowsRestoreAfterHandleCloses()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var fixture = new Fixture();
+        var target = Path.Combine(fixture.Parent, "fixture.txt");
+        File.WriteAllText(target, "previous bytes");
+        using var scope = Open(fixture.Root);
+
+        using (File.Open(target, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            ValidateDestination(scope, target);
+        }
+
+        Assert.Equal("previous bytes", File.ReadAllText(target));
+        TryRestore(scope, target);
+        Assert.Equal("restored", File.ReadAllText(target));
+    }
+
+    [Fact]
     public void OpenDestination_LinkedParent_RefusesExistingAndMissingLeaves()
     {
         if (!Supported) return;
