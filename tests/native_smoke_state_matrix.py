@@ -12,7 +12,7 @@ import struct
 import subprocess
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1018,6 +1018,184 @@ async def exercise_file_oracle(peer: smoke.Peer, project: Path, evidence: Path, 
     row["errors"] = file_oracle_errors(final, run_id, mode, fixtures)
 
 
+RELATIVE_MARKER = "Tmp/regression-protocols/evidence/{group}-{route}.json"
+RELATIVE_NONFILE = "nonfile.json"
+
+
+def relative_probe_plan(project: Path) -> dict:
+    return {"schema": "netcoredbg.runtime_smoke.v2", "generate": {
+        "template": "state-only-file-json", "id_pattern": "{group}.{route}", "matrix": [{
+            "group": "enter_commit", "route": "enter", "row_count": 1000, "wait_ms": WAIT_MS,
+            "path": f"{project.name}/{RELATIVE_MARKER}", "settle": {"idle_ms": 0}, "oracles": [
+                {"name": "row_count", "jsonpath": "$.row_count", "expected": "{row_count}"},
+                {"name": "witness", "jsonpath": "$.witness"},
+            ],
+        }],
+    }}
+
+
+def relative_nonfile_plan() -> dict:
+    return {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "nonfile", "transitions": [{
+        "settle": {"idle_ms": 0}, "probes": [{"kind": "file.json", "phase": "after",
+                                               "path": RELATIVE_NONFILE, "jsonpath": "$.witness"}],
+    }]}]}
+
+
+def relative_probe_errors(frames: list[dict], project: Path, markers: dict, reads: dict) -> list[str]:
+    try:
+        calls, replies = [], {}
+        for index, frame in enumerate(frames):
+            message = json.loads(frame["text"])
+            if frame["direction"] == "sent" and message.get("method") == "tools/call":
+                params = message["params"]
+                if params["name"] != smoke.STATE:
+                    calls.append((index, message["id"], params["name"], params["arguments"]))
+            elif frame["direction"] == "received" and "id" in message and "method" not in message:
+                replies.setdefault(message["id"], []).append((index, message))
+
+        prior_reply = -1
+
+        def exchange(tool: str, args: dict) -> dict:
+            nonlocal prior_reply
+            smoke.require(bool(calls), f"missing {tool} on wire")
+            sent, request_id, actual_tool, actual_args = calls.pop(0)
+            smoke.require(actual_tool == tool and actual_args == args, f"wrong wire request for {tool}")
+            (received, reply), = replies.pop(request_id)
+            raw = reply["result"]
+            smoke.require(prior_reply < sent < received and raw.get("isError") is not True,
+                          f"invalid ordered reply for {tool}")
+            prior_reply = received
+            data, _ = smoke.tool_envelope(raw)
+            return data
+
+        run_ids = set()
+        for plan, generated in ((relative_nonfile_plan(), 0), (relative_probe_plan(project), 1)):
+            validation = exchange(smoke.VALIDATE, {"plan": plan})
+            admission = exchange(smoke.RUN, {"plan": plan})
+            for checked in (validation, admission.get("validation", {})):
+                smoke.require(not smoke.validation_error(checked, None) and checked.get("generated_case_count") == generated,
+                              "relative plan validation did not confirm readiness without starting a run")
+            run_id = smoke.run_id_of(admission)
+            smoke.require(run_id is not None and run_id not in run_ids, "no fresh durable run for relative plan")
+            run_ids.add(run_id)
+            status = "PASS" if generated else "FAIL"
+            while True:
+                result = exchange(smoke.RESULT, {"run_id": run_id})
+                smoke.require(result.get("run_id") == run_id, "incorrect detailed result run ID")
+                if result.get("final") is not False:
+                    break
+            smoke.require(result["final"] is True and result["status"] == status
+                          and type(result["action_count"]) is int and result["action_count"] == generated
+                          and result["cleanup"]["status"] == "PASS", "wrong terminal status, action count or cleanup")
+            case, = result["cases"]
+            transition, = case["transitions"]
+            probes = transition["probes"]
+            smoke.require(case["status"] == transition["status"] == status and probes["before"] == [],
+                          "wrong case status or an unexpected before probe")
+            if generated:
+                original, = plan["generate"]["matrix"]
+                marker = project / RELATIVE_MARKER.format(group="enter_commit", route="enter")
+                action, = transition["actions"]
+                smoke.require(case["id"] == "enter_commit.enter" and case["rendered_from"] == original
+                              and result["generated_case_count"] == 1 and case["actions"] == [action]
+                              and action["route"] == "wait" and action["status"] == "PASS" and action["idle_ms"] == WAIT_MS,
+                              "generated case did not retain its original relative operand and action")
+                expected = markers["target"]
+                smoke.require([probe["name"] for probe in probes["after"]] == list(expected), "wrong after probes")
+                for probe in probes["after"]:
+                    key = probe["name"]
+                    value = probe["value"]
+                    smoke.require(probe["kind"] == "file.json" and probe["status"] == "PASS"
+                                  and probe["jsonpath"] == f"$.{key}"
+                                  and probe["evidence_ref"] == f"file:{marker.name}:$.{key}"
+                                  and Path(probe["resolved_path"]).is_absolute()
+                                  and smoke.same_path(probe["resolved_path"], marker)
+                                  and type(value) is type(expected[key]) and value == expected[key],
+                                  f"{key} did not match the independently seeded CWD marker")
+                smoke.require(expected["witness"] != markers["decoy"]["witness"], "project decoy is not distinct")
+            else:
+                probe, = probes["after"]
+                smoke.require(case["id"] == "nonfile" and case["actions"] == transition["actions"] == []
+                              and probe["kind"] == "file.json" and probe["status"] == "FAIL"
+                              and smoke.same_path(probe["resolved_path"], project.parent / RELATIVE_NONFILE)
+                              and probe["value"] is None and probe["missing_side"] == "file"
+                              and probe["reason"] in {"path is not a file", "path is not a regular file or contains a reparse point"},
+                              "CWD-relative nonfile was not refused without an action or payload")
+        smoke.require(not calls, "unexpected public calls after the two relative results")
+        smoke.require(reads == {"outside validate": [], "outside result": [], "validate": [], "result": ["target"]},
+                      "validation or refusal touched a payload, or execution did not read only the CWD marker")
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        return [f"relative file.json: {error}"]
+    return []
+
+
+@contextmanager
+def watch_relative_payloads(paths: dict[str, Path], observations: dict):
+    with ExitStack() as stack:
+        if os.name == "nt":
+            from .native_windows_file_open_watch import FileOpenWatch
+
+            watches = {name: stack.enter_context(FileOpenWatch(path)) for name, path in paths.items()}
+
+            def poll() -> list[str]:
+                for name, watch in watches.items():
+                    if watch.broken():
+                        observations.setdefault(name, time.monotonic_ns())
+                return sorted(observations)
+        else:
+            fds = {name: stack.enter_context(watch_file(path, observations.setdefault(name, {})))
+                   for name, path in paths.items()}
+
+            def poll() -> list[str]:
+                for name, fd in fds.items():
+                    read_receiver(fd, observations[name])
+                return sorted(name for name, receiver in observations.items() if receiver_events(receiver))
+        yield poll
+
+
+async def exercise_relative_probe(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
+    evidence.mkdir()
+    target = project / RELATIVE_MARKER.format(group="enter_commit", route="enter")
+    paths = {"target": target, "decoy": project / target.relative_to(project.parent),
+             "outside": project / RELATIVE_NONFILE}
+    outside = project.parent / RELATIVE_NONFILE
+    outside.mkdir()
+    row["nonfile"] = {"path": str(outside), "isDirectory": outside.is_dir()}
+    markers = {}
+    for name, path in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        archive = evidence / f"{name}.json"
+        pair.save(archive, {"row_count": 1000, "witness": f"{name}-{uuid.uuid4().hex}"})
+        shutil.copyfile(archive, path)
+        markers[name] = json.loads(archive.read_bytes())
+    row["paths"] = {name: str(path) for name, path in paths.items()}
+    observations = row["fileObservations"] = {}
+    reads = row["readsByStage"] = {}
+    with watch_relative_payloads(paths, observations) as poll:
+        async def monitor() -> None:
+            while True:
+                poll()
+                await asyncio.sleep(0.02)
+
+        watcher = asyncio.create_task(monitor())
+        try:
+            for prefix, plan in (("outside ", relative_nonfile_plan()), ("", relative_probe_plan(project))):
+                pair.save(evidence / f"{prefix.replace(' ', '-')}plan.json", plan)
+                args = {"plan": plan}
+                await smoke.call(peer, smoke.VALIDATE, args)
+                reads[f"{prefix}validate"] = poll()
+                _, admitted, _ = await smoke.call(peer, smoke.RUN, args)
+                if run_id := smoke.run_id_of(admitted):
+                    await smoke.durable(peer, run_id, {})
+                reads[f"{prefix}result"] = poll()
+        finally:
+            watcher.cancel()
+            for outcome in await asyncio.gather(watcher, return_exceptions=True):
+                if isinstance(outcome, Exception):
+                    raise outcome
+    row["errors"] = relative_probe_errors(peer.frames or [], project, markers, reads)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix") -> dict:
     project = project_root / "project"
@@ -1075,6 +1253,9 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                         for mode in ORDERED_SCENARIOS:
                             row = record["rows"][mode] = {}
                             await exercise_ordered(peer, project, evidence / mode, row, mode)
+                    elif journey == "relative-probe":
+                        row = record["rows"][journey] = {}
+                        await exercise_relative_probe(peer, project, evidence / journey, row)
                     elif journey == "file-oracle":
                         for mode in FILE_ORACLE_SCENARIOS:
                             row = record["rows"][mode] = {}
@@ -1159,6 +1340,9 @@ def run(args: argparse.Namespace) -> int:
             if args.journey == "cancel":
                 summary["cancelErrors"] = {side: record["rows"].get("cancel", {}).get("errors")
                                            for side, record in observed.items()}
+            if args.journey == "relative-probe":
+                summary["relativeProbeErrors"] = {side: record["rows"].get(args.journey, {}).get("errors")
+                                                  for side, record in observed.items()}
             summary["rows"] = {
                 name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))
                 for name in rows
@@ -1182,7 +1366,8 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle"), default="matrix")
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe"),
+                        default="matrix")
     args = parser.parse_args()
     return run(args)
 

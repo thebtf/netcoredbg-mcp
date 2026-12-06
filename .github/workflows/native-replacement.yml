@@ -46,6 +46,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-launch' && (inputs.mode == 'preflight' && 'Controlled legacy smoke launch / NCD-044' || inputs.mode == 'diagnostic' && 'Linux durable legacy smoke launch diagnostic / NCD-044' || 'Installed legacy smoke launch / NCD-044') ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-relative-probe' && 'Installed relative file.json probe / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-fixture-restore-v2' && 'Installed v2 baseline restore / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-fixture-restore' && 'Installed fixture restore / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight / NCD-044' ||
@@ -145,6 +146,7 @@ on:
             smoke-fixture-restore,
             smoke-fixture-restore-v2,
             smoke-state-matrix,
+            smoke-relative-probe,
             smoke-transitions,
             smoke-file-oracle,
             smoke-output-oracle,
@@ -1009,8 +1011,8 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-plan-files:
-    name: ${{ inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
+    name: ${{ inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-relative-probe' || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1048,7 +1050,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_V2CaseCleanupStopsOriginalOwnerBeforeAssertingEmptyRegistry|FullyQualifiedName~LegacyRuntimeSmoke_TraceLogCleanup|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal|FullyQualifiedName~LegacyRuntimeSmoke_V1StopBeforeFirstStep|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan'
+          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_V2CaseCleanupStopsOriginalOwnerBeforeAssertingEmptyRegistry|FullyQualifiedName~LegacyRuntimeSmoke_TraceLogCleanup|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal|FullyQualifiedName~LegacyRuntimeSmoke_V1StopBeforeFirstStep|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Exercise only the fixture file handle boundary
@@ -1106,16 +1108,16 @@ jobs:
           if-no-files-found: warn
 
       - name: Check the matrix evidence failure controls
-        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle'
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe'
         run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py
       - name: Compare smoke execution through the installed MCP peers
-        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle'
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe'
         run: >-
           python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
-          --journey ${{ inputs.scope == 'smoke-file-phases' && 'phases' || inputs.scope == 'smoke-cancel' && 'cancel' || inputs.scope == 'smoke-transitions' && 'transitions' || inputs.scope == 'smoke-file-oracle' && 'file-oracle' || 'matrix' }}
+          --journey ${{ inputs.scope == 'smoke-file-phases' && 'phases' || inputs.scope == 'smoke-cancel' && 'cancel' || inputs.scope == 'smoke-transitions' && 'transitions' || inputs.scope == 'smoke-file-oracle' && 'file-oracle' || inputs.scope == 'smoke-relative-probe' && 'relative-probe' || 'matrix' }}
       - name: Retain original matrix plans, public frames and file witness values
-        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle')
+        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe')
         uses: actions/upload-artifact@v7
         with:
           name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

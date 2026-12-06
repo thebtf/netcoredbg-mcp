@@ -41,6 +41,72 @@ def fixture_result(scenario, cases, plan):
             "generated_case_count": 2, "cleanup": {"status": "PASS"}, "cases": rows}
 
 
+@pytest.mark.parametrize("change", ["absolute-wire-path", "wrong-marker", "skipped-run",
+                                    "validation-read", "outside-read", "outside-action"])
+def test_relative_probe_requires_original_wire_and_independent_file_evidence(tmp_path, change):
+    project = tmp_path / "project"
+    plan = matrix.relative_probe_plan(project)
+    generated, = plan["generate"]["matrix"]
+    assert generated["path"] == "project/Tmp/regression-protocols/evidence/{group}-{route}.json"
+    target = project / "Tmp/regression-protocols/evidence/enter_commit-enter.json"
+    markers = {"target": {"row_count": 1000, "witness": "cwd marker"},
+               "decoy": {"row_count": 1000, "witness": "project marker"}}
+    observed = {"outside validate": [], "outside result": [], "validate": [], "result": ["target"]}
+    valid = {"status": "PASS", "can_run": True, "case_count": 1, "generated_case_count": 1,
+             "validation_errors": []}
+    action = {"route": "wait", "status": "PASS", "idle_ms": matrix.WAIT_MS}
+    probes = [{"name": key, "kind": "file.json", "status": "PASS", "resolved_path": str(target),
+               "jsonpath": f"$.{key}", "evidence_ref": f"file:{target.name}:$.{key}", "value": value}
+            for key, value in markers["target"].items()]
+    result = {"run_id": "one-run", "status": "PASS", "final": True, "action_count": 1,
+              "generated_case_count": 1, "cleanup": {"status": "PASS"}, "cases": [{
+                  "id": "enter_commit.enter", "status": "PASS", "rendered_from": deepcopy(generated),
+                  "actions": [action], "transitions": [{"status": "PASS", "actions": [action],
+                                                        "probes": {"before": [], "after": probes}}],
+              }]}
+    arguments = {"plan": deepcopy(plan)}
+    outside = {"plan": matrix.relative_nonfile_plan()}
+    outside_valid = {**valid, "generated_case_count": 0}
+    refusal = {"run_id": "outside-run", "status": "FAIL", "action_count": 0, "final": True,
+               "cleanup": {"status": "PASS"}, "cases": [{"id": "nonfile", "status": "FAIL", "actions": [],
+                   "transitions": [{"status": "FAIL", "actions": [], "probes": {"before": [], "after": [{
+                       "kind": "file.json", "status": "FAIL", "resolved_path": str(tmp_path / "nonfile.json"),
+                       "value": None, "missing_side": "file", "reason": "path is not a file",
+                   }]}}]}]}
+    exchanges = [(matrix.smoke.VALIDATE, outside, outside_valid),
+                 (matrix.smoke.RUN, outside, {"run_id": "outside-run", "validation": outside_valid}),
+                 (matrix.smoke.RESULT, {"run_id": "outside-run"}, refusal),
+                 (matrix.smoke.VALIDATE, deepcopy(arguments), valid),
+                 (matrix.smoke.RUN, arguments, {"run_id": "one-run", "validation": valid}),
+                 (matrix.smoke.RESULT, {"run_id": "one-run"}, result)]
+
+    def grade():
+        frames = []
+        for id_, (tool, args, data) in enumerate(exchanges, 3):
+            frames.extend([
+                {"direction": "sent", "text": json.dumps({"jsonrpc": "2.0", "id": id_, "method": "tools/call",
+                                                          "params": {"name": tool, "arguments": args}})},
+                {"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": id_, "result": {
+                    "content": [{"type": "text", "text": json.dumps(data)}], "isError": False}})},
+            ])
+        return matrix.relative_probe_errors(frames, project, markers, observed)
+
+    assert grade() == []
+    if change == "absolute-wire-path":
+        arguments["plan"]["generate"]["matrix"][0]["path"] = str(target.with_name("{group}-{route}.json"))
+    elif change == "wrong-marker":
+        probes[1]["value"] = markers["decoy"]["witness"]
+    elif change == "skipped-run":
+        del exchanges[4:]
+    elif change == "validation-read":
+        observed["validate"].append("target")
+    elif change == "outside-read":
+        observed["outside result"].append("outside")
+    else:
+        refusal["action_count"] = 1
+    assert grade()
+
+
 def test_matrix_uses_independent_files_and_keeps_witnesses_out_of_the_plan():
     scenario = matrix.SCENARIOS[0]
     cases, plan = inputs(scenario)
