@@ -2414,18 +2414,25 @@ async def linux_attach_retry(
 async def attach_sibling(
     inputs: Inputs, peer: Peer, owned: Owned, program: Path, cwd: Path, stages: dict[str, Any],
 ) -> None:
+    from . import native_linux_clr_attach as clr
+
     dotnet = Path(need(shutil.which("dotnet"), "No SDK for the private console fixture")).resolve(strict=True)
     directory = inputs.root / "attach-oracle"
     directory.mkdir()
     env = child_environment(inputs.root, dotnet, inputs.debugger, dotnet)
     env["NCD037_ATTACH_ORACLE_DIR"] = str(directory)
     temporary = Path(env.get("TMPDIR", str(inputs.root)))
-    if inputs.platform == "linux-x64" and "TMPDIR" in env:
+    linux = inputs.platform in ("linux-x64", "linux-arm64")
+    linux_arm = inputs.platform == "linux-arm64"
+    if linux and "TMPDIR" in env:
         temporary.chmod(0o700)
     scratch_before = {entry.name for entry in temporary.iterdir() if entry.is_dir()}
     result: dict[str, Any] = {}
     stages["attach"] = result
-    target = await spawn(dotnet, [str(program)], cwd, env)
+    target_args = [str(program)]
+    if linux_arm:
+        target_args[:0] = ["exec", "--fx-version", clr.RUNTIME]
+    target = await spawn(dotnet, target_args, cwd, env)
     try:
         incarnation = identity(need(live_pid_any(target.pid), "The independently launched fixture is not live"))
         survivor = need(live(*incarnation), "The fixture exited before its owner could be verified")
@@ -2434,13 +2441,22 @@ async def attach_sibling(
         result["target"] = {"pid": incarnation[0], "birth": incarnation[1], "parent": os.getpid()}
 
         result["before"] = await sample_sibling(directory, 1, incarnation)
+        kernel = clr.child_identity(target) if linux_arm else None
+        if kernel is not None:
+            result["target"].update(kernel)
+            clr.runtime_prerequisites(dotnet, kernel, temporary, result)
+            result["originalFifos"] = {}
+            with clr.private_dir(temporary) as fd:
+                clr.observe_pair(fd, clr.pipe_names(kernel), result["originalFifos"])
         before_children = None
-        if inputs.platform == "linux-x64" and inputs.peer == "native":
+        if linux and inputs.peer == "native":
             require(result["before"].get("debuggerAttached") is False, "The owned fixture is not attested detached before attach")
             result["stateBefore"] = await state_body(peer)
             require(state_event(result["stateBefore"]) == "idle", "The MCP session is not idle before attach")
             owned.sample()
             before_children = {(row["pid"], row["birth"]) for row in owned.known.values()}
+        if kernel is not None:
+            require(clr.child_identity(target) == kernel, "Target birth changed before installed attach")
         attached = await peer.call("attach_debug", {"process_id": target.pid})
         result["attachReply"] = attached[1]
         refusal = refusal_of(*attached)
@@ -2451,6 +2467,15 @@ async def attach_sibling(
             if before_children is not None:
                 owned.sample()
             result["afterRefusal"] = await sample_sibling(directory, 2, incarnation)
+            if kernel is not None:
+                require(clr.child_identity(target) == kernel, "Target birth changed after refused attach")
+                result["afterRefusalFifos"] = {}
+                with clr.private_dir(temporary) as fd:
+                    clr.observe_pair(fd, clr.pipe_names(kernel), result["afterRefusalFifos"])
+                require(result["afterRefusalFifos"] == result["originalFifos"],
+                        "Refused attach changed the original CLR FIFOs")
+                result["remainingAttachScratch"] = sorted(entry.name for entry in temporary.iterdir()
+                                                          if entry.is_dir() and entry.name not in scratch_before)
             if before_children is not None:
                 result["stateAfterRefusal"] = await state_body(peer)
                 owned.sample()
@@ -2498,7 +2523,7 @@ async def attach_sibling(
         result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
         result["remainingAttachScratch"] = (sorted(entry.name for entry in temporary.iterdir()
                                                     if entry.is_dir() and entry.name not in scratch_before)
-                                            if inputs.platform == "linux-x64" else [])
+                                            if linux else [])
         if stage is not None:
             require(not stage.exists(), "Verified stock adapter stage survived passive stop")
             require("CLR detach is unconfirmed" in stopped[1].get("message", ""),
@@ -3191,7 +3216,8 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     process = await spawn(inputs.entry, peer_arguments, project, env)
     owned = Owned.anchor_at(process.pid, inputs.entry,
                             shim.debugger if shim is not None else inputs.debugger, program)
-    mux = inputs.journey == "mux" or (inputs.journey == "attach" and inputs.platform == "linux-x64" and inputs.peer == "native")
+    mux = inputs.journey == "mux" or (inputs.journey == "attach" and inputs.peer == "native" and
+                                     inputs.platform in ("linux-x64", "linux-arm64"))
     peer = Peer(process, frames, mux_session=MUX_OWNER if mux else None)
     outcome: dict[str, Any] | None = None
     failure: BaseException | None = None
