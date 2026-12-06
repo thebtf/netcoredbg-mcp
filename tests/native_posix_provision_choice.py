@@ -165,7 +165,10 @@ def stock_adapter(label, scratch, output, source):
 
 
 def capture_setup(entry, work, env, evidence, route):
-    argv = [str(entry), "--setup"]
+    argv = [str(entry)]
+    if route["route"] == "native-path":
+        argv.append("--legacy-compat")
+    argv.append("--setup")
     route.update(argv=argv, cwd=str(work), home=env["HOME"], path=env["PATH"],
                  beforePathAdapter=shutil.which("netcoredbg", path=env["PATH"]),
                  code=None, setupError=None, stdout="setup.stdout", stderr="setup.stderr")
@@ -297,14 +300,17 @@ def installed_inputs(label, install_root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=HOSTS)
-    label = parser.parse_args().platform
+    parser.add_argument("--native-path-only", action="store_true")
+    args = parser.parse_args()
+    label = args.platform
     install_root = admit(label)
     require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and getattr(os, "getuid")() == getattr(os, "geteuid")() != 0, "requires an unprivileged hosted dispatch")
     run_id, attempt = (int(os.environ[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
     output = owned_evidence("010-provision-choice", label, run_id, attempt)
     output.mkdir(mode=0o700)
-    summary = {"card": "NCD-010", "scope": "provision-choice-only", "platform": label, "runId": run_id,
+    scope = "native-path-only" if args.native_path_only else "provision-choice-only"
+    summary = {"card": "NCD-010", "scope": scope, "platform": label, "runId": run_id,
                "attempt": attempt, "sourceSha": os.environ["GITHUB_SHA"], "hostMachine": platform.machine(),
                "runnerImage": os.environ["ImageOS"] + ":" + os.environ["ImageVersion"],
                "frozenRelease": RELEASE, "frozenWheelSha256": DIGEST, "samsungLatestUrl": LATEST_URL,
@@ -312,20 +318,23 @@ def main():
                "adapterExecution": "none requested; setup selection and static executable inspection only",
                "recordedLatest": recorded_release(RECORDED_TAG), "liveLatest": None,
                "latestError": None, "inputsError": None, "stockError": None, "routes": {}}
-    try:
-        summary["liveLatest"] = live_latest(output)
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        summary["latestError"] = describe(error)
+    if not args.native_path_only:
+        try:
+            summary["liveLatest"] = live_latest(output)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            summary["latestError"] = describe(error)
     try:
         inputs = installed_inputs(label, install_root)
         save(output / "inputs.json", inputs)
         with TemporaryDirectory(prefix="choice-", dir=output.parent) as work:
             scratch = Path(work).resolve(strict=True)
             reference, native = (Path(inputs[field]) for field in ("reference", "host"))
-            summary["routes"]["frozen-cold"] = observe_route(
-                label, reference, scratch, output, "frozen-cold", summary["liveLatest"])
+            path_routes = [("native-path", native)]
+            if not args.native_path_only:
+                summary["routes"]["frozen-cold"] = observe_route(
+                    label, reference, scratch, output, "frozen-cold", summary["liveLatest"])
+                path_routes.insert(0, ("frozen-path", reference))
             stock = {}
-            path_routes = (("frozen-path", reference), ("native-path", native))
             try:
                 adapter = stock_adapter(label, scratch, output, stock)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
@@ -346,8 +355,11 @@ def main():
         summary["inputsError"] = describe(error)
     save(output / "summary.json", summary)
     print(json.dumps({"evidence": str(output), "routes": summary["routes"]}))
-    return int(not (summary["routes"].get("frozen-cold") in {"selected-latest-asset", "no-matching-latest-asset", "selected-other-architecture"}
-                    and all(summary["routes"].get(name) == "selected-pinned-path" for name in ("frozen-path", "native-path"))))
+    routes = summary["routes"]
+    if routes.get("native-path") != "selected-pinned-path":
+        return 1
+    return int(not args.native_path_only and (routes.get("frozen-path") != "selected-pinned-path"
+               or routes.get("frozen-cold") not in {"selected-latest-asset", "no-matching-latest-asset", "selected-other-architecture"}))
 
 
 if __name__ == "__main__":
