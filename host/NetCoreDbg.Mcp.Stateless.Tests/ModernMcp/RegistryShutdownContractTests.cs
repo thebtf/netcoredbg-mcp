@@ -3814,6 +3814,63 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_V2FixtureRestoreCleanupRestoresBetweenCasesAndAfterPlan()
+    {
+        const string initial = """{"run_id":"initial"}""";
+        const string afterCase = """{"run_id":"after-case"}""";
+        const string afterPlan = "{\"run_id\":\"after-plan\"}\r\n";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "cleanup-state.json");
+        var caseBaseline = Path.Combine(root, "case-cleanup-baseline.json");
+        var planBaseline = Path.Combine(root, "plan-cleanup-baseline.json");
+        await File.WriteAllTextAsync(path, initial);
+        await File.WriteAllTextAsync(caseBaseline, afterCase);
+        await File.WriteAllTextAsync(planBaseline, afterPlan);
+
+        var plan = FileJsonSmokePlan(path, "initial");
+        var cases = plan["cases"]!.AsArray();
+        cases[0]!["id"] = "before-case-cleanup";
+        cases[0]!["cleanup"] = new JsonArray(Restore(caseBaseline));
+        var nextCase = FileJsonSmokePlan(path, "after-case")["cases"]![0]!.DeepClone();
+        nextCase["id"] = "after-case-cleanup";
+        cases.Add(nextCase);
+        plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(Restore(planBaseline)) };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "v2-fixture-cleanup-validate"));
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(initial, await File.ReadAllTextAsync(path));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "v2-fixture-cleanup-run").WaitAsync(TimeSpan.FromSeconds(10)));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+        Assert.Collection(Assert.IsType<JsonArray>(result["cases"]),
+            first =>
+            {
+                Assert.Equal("before-case-cleanup", (string?)first?["id"]);
+                Assert.Equal("initial", (string?)first?["after"]?["file.json.run_id"]);
+            },
+            second =>
+            {
+                Assert.Equal("after-case-cleanup", (string?)second?["id"]);
+                Assert.Equal("after-case", (string?)second?["after"]?["file.json.run_id"]);
+            });
+        Assert.Equal(new[] { $"case:before-case-cleanup:fixture.restore:{path}", $"fixture.restore:{path}" },
+            result["cleanup"]?["attempted"]?.Deserialize<string[]>());
+        var expected = afterPlan.Replace("\r\n", Environment.NewLine, StringComparison.Ordinal);
+        Assert.Equal(System.Text.Encoding.UTF8.GetBytes(expected), await File.ReadAllBytesAsync(path));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        JsonObject Restore(string baseline) => new() { ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baseline };
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_BaselineRestoresPreviousFilesInReverseOnLaterRefusal()
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
