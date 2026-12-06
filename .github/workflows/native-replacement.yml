@@ -10,6 +10,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress' && 'MCP request-scoped execution progress / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-examples-console' && 'MCP rendered Debug prompt on an owned console / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-exception-console' && 'MCP rendered Exception prompt on an owned throw / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && 'MCP rendered Debug Mistakes on an owned WPF dispatcher / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
@@ -145,6 +146,7 @@ on:
             execution-progress,
             prompt-examples-console,
             prompt-exception-console,
+            prompt-gui,
           ]
         default: full
       mcp_platform:
@@ -885,7 +887,10 @@ jobs:
           if-no-files-found: warn
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      ((inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && (inputs.scope != 'owned-reads' || inputs.mcp_platform != 'windows-x64')) ||
+      (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card) && !(inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui')) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1306,6 +1311,7 @@ jobs:
       ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
+      (inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && inputs.scope == 'owned-reads' && inputs.mcp_platform == 'windows-x64') ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
       (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
@@ -1339,7 +1345,7 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -notin @('owned-reads','qualification')) {
             throw 'Invalid provider qualification scope.'
           }
-          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-035')) {
+          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-035','NCD-043')) {
             throw 'Invalid scope for window qualification.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
@@ -1702,6 +1708,10 @@ jobs:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_snapshot_consumer
 
+      - name: Check the rendered GUI prompt on the installed WPF dispatcher
+        if: env.PARITY_CARD == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && env.PARITY_MODE == 'owned-reads'
+        run: python -m tests.native_protocol_prompt_gui
+
       - name: Retain the read diagnostic and original client frames
         if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
         uses: actions/upload-artifact@v7
@@ -1950,7 +1960,7 @@ jobs:
     name: NCD-043 / ${{ matrix.platform }}
     env:
       NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console') && format('043-{0}', inputs.mcp_journey) || '043' }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:

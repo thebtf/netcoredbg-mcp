@@ -1,0 +1,327 @@
+"""Execute only Debug Mistakes §1 and §10 on the two installed Windows peers."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+import psutil
+
+from .native_inspection_runner import top_fixture_frame
+from .native_protocol_prompt_exception import MISTAKES, console_text, stop
+from .native_provider_evidence import original_tool_pairs
+from .native_replacement_verify import require, sha256
+from .native_window_discovery_consumer import (
+    Call, DecoyOracle, MARKERS, MARKER_ID, MARKER_TYPE, Oracle, Recorder, call,
+    read_observation, require_fresh_pair, state, tree_facts, wait_for_phase,
+)
+from .native_window_read_pair import run
+
+SOURCE = Path(__file__).resolve().parent / "fixtures/ProviderAttachFixture/DiscoveryScene.cs"
+MARKER = "// DEBUG_MISTAKES_DISPATCHER_BREAKPOINT"
+METHOD = "SampleMistakesDispatcher"
+OPT_IN = "NATIVE_DISCOVERY_MISTAKES_DISPATCHER"
+SAMPLE = "pattern-sample"
+HELD_SECONDS = 0.35
+SECTIONS = {
+    "## 1. Setting breakpoints before GUI window loads": (
+        'start_debug(program="App.dll", ...)',
+        'ui_get_window_tree()   # wait for window',
+        'add_breakpoint(file="MainWindow.xaml.cs", line=10)',
+    ),
+    "## 10. Asking user to interact with paused app": (
+        'get_debug_state()        # state=STOPPED',
+        'continue_execution()     # resume app',
+        '"Please click the Save button"',
+    ),
+}
+TOOLS = ("start_debug", "ui_get_window_tree", "add_breakpoint", "get_debug_state", "continue_execution")
+
+
+def anchors(exchange):
+    lines, start = console_text(exchange, MISTAKES, "# Debugging Anti-Patterns")
+    found = {}
+    for heading, expected in SECTIONS.items():
+        require(lines.count(heading) == 1 and lines.index(heading) >= start, f"missing or misplaced {heading}")
+        start = lines.index(heading) + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
+        blocks = [i for i in range(start, end) if lines[i] in ("WRONG:", "CORRECT:")]
+        fences = [i for i in range(start, end) if lines[i] == "```"]
+        require(len(blocks) == 2 and lines[blocks[0]] == "WRONG:" and lines[blocks[1]] == "CORRECT:"
+                and len(fences) == 4 and blocks[0] < fences[0] < fences[1] < blocks[1]
+                and fences[2:] == [blocks[1] + 1, blocks[1] + len(expected) + 2]
+                and tuple(lines[fences[2] + 1:fences[3]]) == expected, f"altered CORRECT block: {heading}")
+        for index in range(fences[2] + 1, fences[3]):
+            match = re.fullmatch(r"(?P<literal>(?P<tool>[a-z_]+)\(.*\))(?: +#.*)?", lines[index])
+            if match:
+                found[match["tool"]] = {"promptRequestId": exchange["request"]["id"], "messageIndex": 0,
+                                        "heading": heading, "block": "CORRECT", "line": index + 1, "column": 1,
+                                        "renderedLine": lines[index], "literal": match["literal"]}
+    require(tuple(found) == TOOLS, "wrong GUI prompt call sequence")
+    return found
+
+
+def source_line(source):
+    locations = [i for i, line in enumerate(source.read_text(encoding="utf-8-sig").splitlines(), 1)
+                 if line.strip() == f"_mistakesCompleted = sequence; {MARKER}"]
+    require(len(locations) == 1, "dispatcher breakpoint is not a unique fixture statement")
+    return locations[0]
+
+
+def launch_arguments(program, oracle):
+    return {"program": str(program), "cwd": str(program.parent), "pre_build": False, "stop_at_entry": False,
+            "env": {"NATIVE_DISCOVERY_ORACLE_DIR": str(oracle), OPT_IN: "1"}}
+
+
+def point_arguments(source):
+    return {"file": str(source), "line": source_line(source)}
+
+
+def owned_window(raw, observed):
+    bound = state(raw, required=("main",))
+    window = bound["windows"]["main"]
+    require(observed["pid"] == bound["pid"] and observed["hwnd"] == window["hwnd"]
+            and observed["visible"] is True and type(observed["thread"]) is int and observed["thread"] > 0
+            and isinstance(observed["birth"], (int, float)) and observed["birth"] > 0
+            and bound["started"].isdigit(), "fixture window did not match the independently observed live HWND")
+    require(raw.get("post") is None and bound["input"]["count"] == 0, "fixture received scoped input")
+    return bound
+
+
+def require_foreign_window(raw, main):
+    require(isinstance(raw, dict) and raw.get("visible") is True and raw.get("title") == "Discovery Decoy"
+            and raw.get("marker", {}).get("text") == "Decoy marker"
+            and type(raw.get("pid")) is int and raw["pid"] != main["pid"]
+            and isinstance(raw.get("handle"), str) and raw["handle"] != main["windows"]["main"]["hwnd"],
+            "window readiness was not observed alongside a distinct live decoy")
+
+
+def observe_window(raw):
+    import ctypes
+    from ctypes import wintypes
+
+    hwnd = state(raw, required=("main",))["windows"]["main"]["hwnd"]
+    user = ctypes.windll.user32
+    owner = wintypes.DWORD()
+    thread = user.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(owner))
+    require(thread != 0 and owner.value > 0, "the fixture HWND no longer has a live owner")
+    return {"hwnd": hwnd, "pid": owner.value, "thread": thread,
+            "visible": bool(user.IsWindowVisible(wintypes.HWND(int(hwnd)))),
+            "birth": psutil.Process(owner.value).create_time()}
+
+
+def cursor(raw):
+    sample = raw["mistakesDispatcher"]
+    return raw["seq"], sample["entered"], sample["completed"]
+
+
+def tree_ready(reply, main):
+    facts = tree_facts(reply.body)
+    require(reply.error is None and facts["count"] == 1, "window tree is not ready")
+    root, = facts["roots"]
+    require(root["title"] == main["title"] and root["automationId"] == main["automationId"]
+            and root["markers"] == [{"automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}],
+            "window tree did not return the independently owned WPF root and marker")
+
+
+def point_enabled(reply, point):
+    require(reply.error is None and reply.body.get("verified") is True
+            and reply.body.get("line") == point["line"]
+            and os.path.normcase(reply.body.get("file", "")) == os.path.normcase(point["file"]),
+            "the debugger did not verify the requested fixture breakpoint")
+
+
+def stopped_at(reply, source, line):
+    return top_fixture_frame(reply.envelope, lambda actual: actual == line, source,
+                             lambda method: METHOD in method)
+
+
+def require_resume(reply, top, source, line, thread):
+    body = reply.envelope
+    location = body.get("location") or {}
+    require(reply.error is None and body.get("state") == "stopped" and body.get("reason") == "breakpoint"
+            and body.get("timed_out") is False and body.get("thread_id") == thread
+            and os.path.normcase(location.get("file") or "") == os.path.normcase(str(source))
+            and location.get("line") == line and location.get("function") == top["name"],
+            "continue did not terminate at the bounded second dispatcher breakpoint")
+
+
+def replay(frames, witnesses, program, source, oracle, *, section_one_only=False):
+    witnesses = [row for row in witnesses if row.get("label") != "main"]
+    expected_labels = ["dispatcher-ready", "breakpoint-enabled"]
+    if not section_one_only:
+        expected_labels += ["dispatcher-held", "dispatcher-resumed"]
+    require([row["label"] for row in witnesses[:len(expected_labels)]] == expected_labels
+            and (section_one_only or len(witnesses) == len(expected_labels)), "missing dispatcher chronology")
+    if section_one_only:
+        witnesses = witnesses[:2]
+        frames = frames[:witnesses[-1]["frameCount"]]
+    raw = [json.loads(row["text"]) for row in frames]
+    render, = [i for i, frame in enumerate(raw) if frames[i]["direction"] == "sent" and frame.get("method") == "prompts/get"]
+    render_id = raw[render]["id"]
+    rendered, = [i for i, frame in enumerate(raw) if i > render and frames[i]["direction"] == "received"
+                 and frame.get("id") == render_id]
+    bindings = anchors({"request": raw[render], "response": raw[rendered]})
+    calls = []
+    for pair in original_tool_pairs(frames).values():
+        params = pair["request"]["params"]
+        calls.append(Call(params["name"], params["arguments"], pair["request"], pair["response"]))
+    require(len(calls) == 3 if section_one_only else len(calls) >= 6, "missing or extra GUI prompt calls")
+    launch, tree, breakpoint = calls[:3]
+    point = point_arguments(source)
+    bound_calls = {}
+
+    def bind(row, name, arguments):
+        require(row.name == name and row.arguments == arguments, f"incorrect literal binding for {name}")
+        bindings[name].update(toolRequestId=row.request["id"], params=row.request["params"])
+        bound_calls[name] = row
+
+    bind(launch, "start_debug", launch_arguments(program, oracle))
+    bind(tree, "ui_get_window_tree", {})
+    bind(breakpoint, "add_breakpoint", point)
+    require(launch.error is None and launch.body.get("success") is True, "the installed fixture did not start")
+
+    def position(row, direction):
+        expected = row.request if direction == "sent" else row.response
+        index, = [i for i, frame in enumerate(raw) if frame == expected and frames[i]["direction"] == direction]
+        return index
+
+    ready, enabled = witnesses[:2]
+    require(rendered < position(launch, "sent") < position(launch, "received") < ready["frameCount"]
+            <= position(tree, "sent") < position(tree, "received") < position(breakpoint, "sent")
+            < position(breakpoint, "received") < enabled["frameCount"] <= len(frames),
+            "the window tree did not precede the breakpoint on the wire")
+    main = owned_window(ready["observation"], ready["window"])
+    require_foreign_window(ready["decoy"], main)
+    require(ready["sourceSha256"] == sha256(source) and ready["programSha256"] == sha256(program),
+            "fixture source or assembly does not match the acquisition")
+    for row, expected in zip(witnesses, ((1, 1, 1), (1, 1, 1), (2, 2, 1), (3, 3, 2))):
+        fact = owned_window(row["observation"], row["window"])
+        require(fact["started"] == main["started"] and row["window"] == ready["window"], "fixture lifetime changed")
+        require(cursor(row["observation"]) == expected and row["observation"].get("rejections") == [],
+                f"incorrect dispatcher completion at {row['label']}")
+    tree_ready(tree, main["windows"]["main"])
+    point_enabled(breakpoint, point)
+    if section_one_only:
+        return {name: bindings[name] for name in bound_calls}, bound_calls
+
+    held, resumed = witnesses[2:]
+    trailing = int(calls[-1].name == "stop_debug")
+    motion = calls[3:len(calls) - trailing]
+    require(len(motion) >= 3, "missing pause or resume call")
+    paused, stack, resume = motion[-3:]
+    require(all(row.name == "get_debug_state" and row.arguments == {} and row.error is None
+                and row.envelope.get("state") == "running" for row in motion[:-3]), "unexpected preparation request")
+    bind(paused, "get_debug_state", {})
+    bind(resume, "continue_execution", {})
+    require(stack.name == "get_call_stack" and stack.arguments == {}, "missing actual dispatcher stack")
+    require(enabled["frameCount"] <= position(paused, "sent") < position(paused, "received")
+            < position(stack, "sent") < position(stack, "received") < held["frameCount"]
+            <= position(resume, "sent") < position(resume, "received") < resumed["frameCount"] <= len(frames),
+            "pause and resumed dispatcher evidence are not in wire order")
+    if trailing:
+        end = calls[-1]
+        require(resumed["frameCount"] <= position(end, "sent") and end.arguments == {}
+                and end.error is None and end.body.get("success") is True,
+                "the original stop did not retire the fixture after its resumed observation")
+    require(held["queuedCommand"] == {"seq": 3, "action": SAMPLE}
+            and held["heldNs"] >= int(HELD_SECONDS * 1_000_000_000), "no pending dispatcher command was held")
+    require_fresh_pair(held["decoyBefore"], held["decoyAfter"], main)
+    _, thread, _ = stop(paused.envelope, "breakpoint", pid=main["pid"])
+    top = stopped_at(stack, source, point["line"])
+    require_resume(resume, top, source, point["line"], thread)
+    return bindings, bound_calls
+
+
+class DispatcherOracle(Oracle):
+    commands = (SAMPLE,)
+
+    async def observe(self, sequence, completed):
+        async with asyncio.timeout(15):
+            while True:
+                require(not (self.directory / "observation.json.failed.json").exists(), "dispatcher observation write failed")
+                raw = read_observation(self.directory)
+                if isinstance(raw, dict) and raw.get("seq", -1) >= sequence:
+                    if cursor(raw) == (sequence, sequence, completed):
+                        return raw
+                    require(raw.get("seq") == sequence and raw["mistakesDispatcher"]["completed"] < completed,
+                            "dispatcher callback advanced while stopped or skipped the required observation")
+                await asyncio.sleep(0.05)
+
+
+async def journey(wire, program, oracle_dir, decoy_dir, framework, side, *, source=SOURCE):
+    require(framework == "wpf", "GUI prompt witness requires WPF")
+    plan = anchors(await wire.call("prompts/get", MISTAKES))
+    dispatcher = DispatcherOracle(oracle_dir)
+    decoy = DecoyOracle(decoy_dir)
+    witnesses = []
+
+    def witness(label, raw, **facts):
+        row = {"label": label, "frameCount": len(wire.frames), "observation": raw,
+               "window": observe_window(raw), **facts}
+        with (oracle_dir / "witnesses.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row) + "\n")
+        witnesses.append(row)
+
+    async def send(name, arguments=None):
+        require(name in plan, "unbound GUI prompt call")
+        return await call(wire, name, arguments)
+
+    launch = await send("start_debug", launch_arguments(program, oracle_dir))
+    require(launch.error is None and launch.body.get("success") is True, "the installed fixture did not start")
+    await wait_for_phase(dispatcher, "main", required=("main",))
+    warmup = dispatcher.send(SAMPLE)
+    ready = await dispatcher.observe(warmup, warmup)
+    _, foreign = await decoy.bracket()
+    witness("dispatcher-ready", ready, sourceSha256=sha256(source), programSha256=sha256(program), decoy=foreign)
+    main = owned_window(ready, witnesses[-1]["window"])
+    require_foreign_window(foreign, main)
+    tree_ready(await send("ui_get_window_tree"), main["windows"]["main"])
+    point = point_arguments(source)
+    point_enabled(await send("add_breakpoint", point), point)
+    witness("breakpoint-enabled", await dispatcher.observe(warmup, warmup))
+
+    held_seq = dispatcher.send(SAMPLE)
+    await dispatcher.observe(held_seq, warmup)
+    async with asyncio.timeout(15):
+        while True:
+            paused = await send("get_debug_state")
+            if paused.envelope.get("state") == "stopped":
+                break
+            require(paused.error is None and paused.envelope.get("state") == "running", "unexpected state awaiting the dispatcher hit")
+            await asyncio.sleep(0.05)
+    stop(paused.envelope, "breakpoint", pid=main["pid"])
+    stopped_at(await call(wire, "get_call_stack"), source, point["line"])
+    decoy_before = await decoy.bracket()
+    queued = dispatcher.send(SAMPLE)
+    issued_ns = time.monotonic_ns()
+    await asyncio.sleep(HELD_SECONDS)
+    decoy_after = await decoy.bracket()
+    require_fresh_pair(decoy_before, decoy_after, main)
+    held = await dispatcher.observe(held_seq, warmup)
+    witness("dispatcher-held", held, queuedCommand={"seq": queued, "action": SAMPLE},
+            heldNs=time.monotonic_ns() - issued_ns, decoyBefore=decoy_before, decoyAfter=decoy_after)
+
+    # The next callback acknowledges the resume and re-stops at the same point,
+    # so the released blocking continue returns without an arbitrary timeout.
+    await send("continue_execution")
+    witness("dispatcher-resumed", await dispatcher.observe(queued, held_seq))
+    bindings, calls = replay(wire.frames, witnesses, program, source, oracle_dir)
+    recorder = Recorder(framework, side)
+    for name, row in calls.items():
+        anchor = bindings[name]
+        recorder.record(f"tool:{name}", f"executed {anchor['heading']} CORRECT literal {anchor['literal']}",
+                        {"section": anchor["heading"], "literal": anchor["literal"]}, [row])
+    return recorder
+
+
+def main():
+    run("NCD-043", TOOLS, journey, profiles=("primary",), frameworks=("wpf",))
+
+
+if __name__ == "__main__":
+    main()
