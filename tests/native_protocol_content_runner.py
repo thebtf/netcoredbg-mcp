@@ -67,11 +67,11 @@ EOF_TIMEOUT = 20
 STREAM_LIMIT = 4 * 1024 * 1024
 TAIL_BYTES = 4096
 SIDES = ("reference", "candidate")
-# A side starts one process for the content capture, and the negotiation stage starts
-# one more per dialect it drives (modern discovery, release-era cancel-and-recover).
+# Full mode starts a separate peer for each of the content and live breakpoint
+# captures, plus one peer per negotiation dialect and the mux process group.
 CAPTURE_PROCESSES = 1
 NEGOTIATION_DIALECTS = 2
-PEER_PROCESSES_PER_SIDE = CAPTURE_PROCESSES + NEGOTIATION_DIALECTS
+PEER_PROCESSES_PER_SIDE = 2 * CAPTURE_PROCESSES + NEGOTIATION_DIALECTS
 OWNED_CHILDREN = len(SIDES) * (PEER_PROCESSES_PER_SIDE + sum(mux.OWNED_PER_SIDE.values()))
 
 
@@ -579,6 +579,13 @@ def run_owned(args, checkout, scratch, output):
     elif full or breakpoints_only or prompt_examples_only:
         active = {side: active_stage.prepare(checkout, fixture / side) for side in SIDES}
 
+    breakpoint_active = {}
+    breakpoint_fixture = work / "breakpoints"
+    if full:
+        breakpoint_fixture.mkdir()
+        (breakpoint_fixture / "Marker.cs").write_bytes(FIXTURE)
+        breakpoint_active = {side: active_stage.prepare(checkout, breakpoint_fixture / side) for side in SIDES}
+
     hashes = {
         "sourceSha": args.source_sha,
         "packageSha256": pair.sha256(package),
@@ -592,6 +599,8 @@ def run_owned(args, checkout, scratch, output):
         "stockAdapterSha256": None if roots_only else pair.sha256(adapter),
         "activeFixtures": {side: row["sources"] for side, row in active.items()},
         "activeBreakpointLine": active.get("reference", {}).get("breakpointLine"),
+        **({"liveBreakpointFixtures": {side: row["sources"] for side, row in breakpoint_active.items()}}
+           if full else {}),
         **({"exceptionThrowLine": active["reference"]["throwLine"]} if prompt_exception_only else {}),
     }
     require(hashes["wheelSha256"] == DIGEST, "the installed wheel is not the pinned release")
@@ -600,6 +609,7 @@ def run_owned(args, checkout, scratch, output):
         "reference": (reference, [], work / "run" / "reference"),
         "candidate": (executable, ["--legacy-compat"], work / "run" / "candidate"),
     }
+    live_breakpoints = None
     try:
         if roots_only or args.journey == "encoding":
             records = {}
@@ -642,19 +652,39 @@ def run_owned(args, checkout, scratch, output):
                        "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", summary)
             return summary
+        if full:
+            breakpoint_sides = {side: (peer, argv, workspace.with_name(f"{side}-breakpoints"))
+                                for side, (peer, argv, workspace) in sides.items()}
+            breakpoint_records, breakpoint_frames = capture_sides(
+                breakpoint_sides, breakpoint_fixture, adapter, work, output, checkout, breakpoint_active,
+                breakpoints_only=True, evidence_group="breakpoints",
+            )
+            observations = {side: breakpoint_observation(row) for side, row in breakpoint_records.items()}
+            mismatch = None
+            try:
+                require_matching_breakpoint_updates(observations)
+            except ValueError as error:
+                mismatch = str(error)
+            live_breakpoints = {"complete": mismatch is None, "error": mismatch, "observations": observations,
+                                "frames": breakpoint_frames,
+                                "peerProcesses": {side: row["peerProcesses"] for side, row in breakpoint_records.items()}}
         mux_results = capture_mux(args.platform, sides, adapter, work, output)
         hashes["mux"] = mux_results["staged"]
+        if full:
+            assert live_breakpoints is not None
+            return compare_sides(args.stamp, hashes, recorded, frames, output, mux_results["sides"], live_breakpoints)
     except Exception as error:
         try:
             gap = gap_summary(args.stamp, hashes, error)
-            if not full:
+            if full:
+                gap["liveBreakpoints"] = live_breakpoints
+                gap["combinedResources"] = {"complete": False, "gaps": [gap["gap"]["error"]]}
+            else:
                 gap.update(slice=args.journey, contentComplete=None)
             pair.save(output / "summary.json", gap)
         except ValueError:
             pass
         raise
-    if full:
-        return compare_sides(args.stamp, hashes, recorded, frames, output, mux_results["sides"])
     summary = {**args.stamp, "slice": "mux-only", "hashes": hashes, "muxClients": mux_results["sides"],
                "ownedChildren": sum(side["processCount"] for side in mux_results["sides"].values()),
                "productStatus": "NOT_QUALIFIED", "receipt": None}
@@ -790,7 +820,7 @@ def breakpoint_observation(side: dict) -> dict:
 
 
 def require_matching_breakpoint_updates(observations: dict) -> None:
-    require(all(side["complete"] for side in observations.values()),
+    require(observations.keys() == set(SIDES) and all(side["complete"] for side in observations.values()),
             "the installed breakpoint subscriptions or owned cleanup did not agree")
     reference, candidate = (observations[side]["resource"] for side in SIDES)
     for key in ("addDeliveries", "clearDeliveries"):
@@ -799,9 +829,15 @@ def require_matching_breakpoint_updates(observations: dict) -> None:
 
 
 def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, *,
-                  breakpoints_only=False, prompt_examples_only=False, prompt_exception_only=False):
+                  breakpoints_only=False, prompt_examples_only=False, prompt_exception_only=False,
+                  evidence_group=None):
     """Drive both installed peers, retaining raw evidence for each side."""
     prompt_only = prompt_examples_only or prompt_exception_only
+    raw, logs = output / "raw", work / "logs"
+    if evidence_group is not None:
+        raw, logs = raw / evidence_group, logs / evidence_group
+        raw.mkdir()
+        logs.mkdir()
     recorded, frames = {}, {}
     for label, (peer, arguments, workspace) in sides.items():
         require(
@@ -819,7 +855,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
             path = pair.require_no_python(env)
         else:
             path = env["PATH"].split(os.pathsep)
-        stderr = work / "logs" / f"{label}.stderr"
+        stderr = logs / f"{label}.stderr"
         neg = []
         if not (breakpoints_only or prompt_only):
             probe = work / "negotiation" / label
@@ -828,7 +864,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
                     peer, arguments, probe, pair.environment(probe, peer, adapter)
                 )
             )
-            pair.save(output / "raw" / f"{label}-negotiation.json", neg)
+            pair.save(raw / f"{label}-negotiation.json", neg)
             require(
                 len(neg) == NEGOTIATION_DIALECTS,
                 f"the negotiation stage ran {len(neg)} processes on {label}; "
@@ -839,7 +875,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
         try:
             recorded[label] = asyncio.run(capture(
                 peer, arguments, project_root, workspace, env, stderr,
-                output / "raw" / f"{label}-failure.json", prepared,
+                raw / f"{label}-failure.json", prepared,
                 breakpoints_only=breakpoints_only, prompt_examples_only=prompt_examples_only,
                 prompt_exception_only=prompt_exception_only, released_prompt=label == "reference",
             ))
@@ -861,8 +897,8 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
             },
             "streams": {"stderr": pair.tail_text(stderr)},
         }
+        pair.save(raw / f"{label}.json", recorded[label])
         if prompt_only:
-            pair.save(output / "raw" / f"{label}.json", recorded[label])
             try:
                 binding = verify_frames(recorded[label], label)
                 assert prepared is not None
@@ -879,11 +915,10 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
             frames[label] = verify_frames(recorded[label], label)
             require(not recorded[label]["idleChildren"]["debuggerStarted"],
                     f"the {label} peer started a debugger; idle content data must not need one")
-            pair.save(output / "raw" / f"{label}.json", recorded[label])
     return recorded, frames
 
 
-def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
+def compare_sides(stamp, hashes, recorded, frames, output, mux_results, live_breakpoints):
     counts = {
         label: {family: len(side["catalog"][family]) for family in FAMILIES}
         for label, side in recorded.items()
@@ -895,7 +930,8 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
     )
     report = content.compare(recorded["reference"]["capture"], recorded["candidate"]["capture"])
     pair.save(output / "comparison.json", report)
-    started = {side: row["peerProcesses"] + mux_results[side]["processCount"] for side, row in recorded.items()}
+    started = {side: row["peerProcesses"] + live_breakpoints["peerProcesses"][side]
+               + mux_results[side]["processCount"] for side, row in recorded.items()}
     require(
         started.keys() == set(SIDES),
         f"both installed peers must be observed, not {sorted(started)}",
@@ -908,6 +944,22 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results):
     pair.save(output / "active.json", active)
     summary["active"] = active
     summary["muxClients"] = mux_results
+    summary["liveBreakpoints"] = live_breakpoints
+    gaps = []
+    if not active["complete"]:
+        gaps.append("state, threads or output lifecycle incomplete; see active.json")
+    for side in SIDES:
+        deliveries = active["deliveries"][side]
+        for uri in active_stage.STAGE_URIS:
+            if not any(uri in deliveries.get(change, ()) for change in ("start", "breakpoint", "continue")):
+                gaps.append(f"{side}: no subscribed {uri} lifecycle update")
+            if (active["state"][side]["afterUnsubscribe"] or {}).get(uri):
+                gaps.append(f"{side}: {uri} update after unsubscribe drain")
+    if not live_breakpoints["complete"]:
+        gaps.append("live breakpoint subscription incomplete or different; see liveBreakpoints")
+    if not all(mux_results[side]["observedIsolation"] for side in SIDES):
+        gaps.append("two-client breakpoint mux isolation incomplete; see muxClients")
+    summary["combinedResources"] = {"complete": not gaps, "gaps": gaps}
     pair.save(output / "summary.json", summary)
     return summary
 
@@ -992,6 +1044,8 @@ def main() -> None:
                 "launchFeedback": summary["active"]["launchFeedback"],
                 "buildLogObserved": summary["active"]["buildLogObserved"],
                 "muxClients": summary["muxClients"],
+                "liveBreakpoints": summary["liveBreakpoints"],
+                "combinedResources": summary["combinedResources"],
                 "productStatus": summary["productStatus"],
                 "receipt": summary["receipt"],
                 "counts": summary["counts"],

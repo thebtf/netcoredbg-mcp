@@ -210,6 +210,163 @@ def test_live_breakpoint_observation_requires_silence_and_owned_cleanup(
     assert runner.breakpoint_observation(live)["complete"] is complete
 
 
+@pytest.mark.parametrize("candidate_updates", [0, 1, 2, "unbound", "state-silent"])
+def test_full_job_reports_the_breakpoint_wire_alongside_existing_resources(
+    monkeypatch, tmp_path, capsys, candidate_updates,
+):
+    from .test_native_protocol_active import wire
+
+    checkout = tmp_path / "checkout"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    output = tmp_path / "evidence"
+    installed = {label: tmp_path / label / "server" for label in runner.SIDES}
+    for peer in installed.values():
+        peer.parent.mkdir()
+        peer.touch()
+    launches = []
+    builds, installs = [], []
+
+    def build(platform, source, work):
+        builds.append(source)
+        return work / "package"
+
+    def install(target, wheel, requirements):
+        installs.append(wheel)
+        return installed["reference"], installed["reference"]
+
+    def prepare(source, work):
+        work.mkdir(parents=True)
+        return {"source": str(work / "Program.cs"), "breakpointLine": 19, "sources": {}}
+
+    async def negotiate(*args):
+        return [{}, {}]
+
+    async def capture(peer, argv, project, workspace, env, stderr, evidence, prepared, *, breakpoints_only, **kwargs):
+        label = peer.parent.name
+        assert peer == installed[label]
+        launches.append((label, breakpoints_only, workspace, env["HOME"], prepared["source"], stderr, evidence))
+        stage = {"source": prepared["source"]}
+        record = side()
+        if breakpoints_only:
+            active = runner.active_stage
+            uri = {"uri": active.BREAKPOINTS}
+            point = {"file": prepared["source"], "line": prepared["breakpointLine"]}
+            rows = {point["file"]: [{"line": point["line"]}]}
+
+            def read(value):
+                return ("resources/read", uri, {"result": {"contents": [{**uri, "text": json.dumps(value)}]}})
+
+            calls = {
+                "initialize": (INIT["method"], INIT["params"], {"result": INIT_RESULT["result"]}),
+                "breakpoints-initial": read({}),
+                "subscribe-breakpoints": ("resources/subscribe", uri, {"result": {}}),
+                "breakpoint-added": ("tools/call", {"name": "add_breakpoint", "arguments": point}, {"result": {}}),
+                "breakpoints-added": read(rows),
+                "breakpoint-cleared": ("tools/call", {"name": "clear_breakpoints", "arguments": {"file": point["file"]}}, {"result": {}}),
+                "breakpoints-cleared": read({}),
+                "unsubscribe-breakpoints": ("resources/unsubscribe", uri, {"result": {}}),
+                "drain": ("ping", {}, {"result": {}}),
+                "breakpoint-silent": ("tools/call", {"name": "add_breakpoint", "arguments": point}, {"result": {}}),
+                "breakpoints-after-unsubscribe": read(rows),
+            }
+            frames, exchanges, table = wire(calls, {
+                "breakpoints-added": [active.BREAKPOINTS] * (candidate_updates if isinstance(candidate_updates, int)
+                                                              and label == "candidate" else 1),
+                "breakpoints-cleared": [active.BREAKPOINTS],
+            })
+            frames.insert(2, frame("sent", READY))
+            record = {"frames": frames, "exchanges": exchanges}
+            stage = {"prepared": prepared, "calls": table, "reads": {}, "cleanup": {"terminated": True},
+                     "settled": {"state-idle-after": "state-idle-after-1"}}
+            stage["binding"] = active.verify(stage, exchanges)
+            stage["breakpoints"] = active.live_breakpoint_evidence(frames, table, prepared)
+            if candidate_updates == "unbound" and label == "candidate":
+                frames.pop()  # The claimed final read is not on the receiving wire.
+        return {**record, "active": stage, "catalog": {family: {} for family in runner.FAMILIES},
+                "subscriptions": {"idle": True}, "capture": {}, "eof": {"natural": True},
+                "children": {"debuggerStarted": True}, "idleChildren": {"debuggerStarted": False}}
+
+    report = {"complete": False, "findings": [], "prompts": [], "resources": [], "templates": {"empty": True},
+              "notice": {"occurrences": 0, "absent": 0, "altered_prefix_lengths": []},
+              "references": {"counts": {}, "blocking": [], "unresolved_total": 0, "released_unresolved": {},
+                             "candidate_regressions": {}, "candidate_new_references": {}, "candidate_only": {}}}
+    stamp = {"platform": "linux-x64", "sourceSha": "a" * 40, "runnerImage": "img", "runId": 1, "attempt": 1,
+             "ownedChildren": 18}
+    mux = {label: {"observedIsolation": True, "processCount": 5} for label in runner.SIDES}
+    monkeypatch.setattr(runner.pair, "build", build)
+    monkeypatch.setattr(runner.pair, "unpack", lambda *args: installed["candidate"])
+    monkeypatch.setattr(runner.pair, "sha256", lambda path: runner.DIGEST)
+    monkeypatch.setattr(runner.pair, "packaged_host_sha", lambda *args: runner.DIGEST)
+    monkeypatch.setattr(runner.pair, "stock_adapter", lambda platform, work: work / "adapter")
+    monkeypatch.setattr(runner.pair, "environment", lambda home, peer, _: {"HOME": str(home), "PATH": str(peer.parent)})
+    monkeypatch.setattr(runner.pair, "tail_text", lambda path: {})
+    monkeypatch.setattr(runner, "fetch_wheel", lambda work: work / "wheel")
+    monkeypatch.setattr(runner, "release_dependencies", lambda work: [])
+    monkeypatch.setattr(runner, "install_reference", install)
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *args, **kwargs: "3.12")
+    monkeypatch.setattr(runner.active_stage, "prepare", prepare)
+    monkeypatch.setattr(runner.negotiation, "capture", negotiate)
+    monkeypatch.setattr(runner, "capture", capture)
+    monkeypatch.setattr(runner, "capture_mux", lambda *args: {"staged": {}, "sides": mux})
+    monkeypatch.setattr(runner.content, "compare", lambda *args: report)
+    monkeypatch.setattr(runner, "release_counts", lambda catalog: {key: len(value) for key, value in catalog.items()})
+    lifecycle_deliveries = {label: {"start": list(runner.active_stage.STAGE_URIS)} for label in runner.SIDES}
+    if candidate_updates == "state-silent":
+        lifecycle_deliveries["candidate"]["start"].remove(runner.active_stage.STATE)
+    monkeypatch.setattr(runner.active_stage, "compare", lambda *args: {
+        "complete": True, "launchFeedback": {}, "buildLogObserved": {}, "deliveries": lifecycle_deliveries,
+        "state": {label: {"afterUnsubscribe": {}} for label in runner.SIDES},
+    })
+    monkeypatch.setattr(runner.pair, "admission", lambda *args, **kwargs: stamp)
+    monkeypatch.setattr(runner, "run", lambda args, _: runner.run_owned(args, checkout, scratch, output))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", stamp["sourceSha"])
+    monkeypatch.setattr("sys.argv", ["runner", "--journey", "full", "--platform", stamp["platform"],
+                                    "--source-sha", stamp["sourceSha"], "--run-id", "1", "--attempt", "1"])
+
+    if candidate_updates == "unbound":
+        with pytest.raises(ValueError, match="frames pair no request"):
+            runner.main()
+    else:
+        runner.main()
+
+    summary = json.loads((output / "summary.json").read_bytes())
+    assert summary["productStatus"] == "NOT_QUALIFIED" and summary["receipt"] is None
+    if candidate_updates == "unbound":
+        assert summary["combinedResources"]["complete"] is False
+        assert summary["liveBreakpoints"] is None
+        raw = json.loads((output / "raw" / "breakpoints" / "candidate.json").read_bytes())
+        with pytest.raises(ValueError, match="frames pair no request"):
+            runner.verify_frames(raw, "candidate")
+        return
+    diagnostic, archive = capsys.readouterr().out.splitlines()
+    logged = json.loads(diagnostic.removeprefix("NCD-043 CONTENT DIAGNOSTIC "))
+    assert logged["liveBreakpoints"] == summary["liveBreakpoints"]
+    assert logged["combinedResources"] == summary["combinedResources"]
+    assert archive.startswith("Archive: ")
+    assert builds == [checkout] and len(installs) == 1
+    assert {(label, live) for label, live, *_ in launches} == {(label, live) for label in runner.SIDES for live in (False, True)}
+    assert len(launches) == len({launch[2] for launch in launches}) == 4
+    assert all(str(workspace) == home for _, _, workspace, home, *_ in launches)
+    for index in (4, 5, 6):
+        assert len({launch[index] for launch in launches}) == 4
+    assert summary["declaredOwnedChildren"] == summary["ownedChildren"] == 18
+    assert summary["active"]["complete"] and summary["muxClients"] == mux
+    assert summary["combinedResources"]["complete"] is (candidate_updates == 1)
+    assert (summary["liveBreakpoints"]["error"] is None) is (candidate_updates in (1, "state-silent"))
+    if candidate_updates == "state-silent":
+        assert summary["combinedResources"]["gaps"] == ["candidate: no subscribed debug://state lifecycle update"]
+    for label in runner.SIDES:
+        assert json.loads((output / "raw" / f"{label}.json").read_bytes())["subscriptions"] == {"idle": True}
+        raw = json.loads((output / "raw" / "breakpoints" / f"{label}.json").read_bytes())
+        stage = raw["active"]
+        assert runner.verify_frames(raw, label) == summary["liveBreakpoints"]["frames"][label]
+        rebound = runner.active_stage.live_breakpoint_evidence(raw["frames"], stage["calls"], stage["prepared"])
+        assert rebound == summary["liveBreakpoints"]["observations"][label]["resource"]
+
+
 def test_two_deliveries_for_one_observed_update_are_not_released_parity():
     reference = {"complete": True, "resource": {"addDeliveries": 1, "clearDeliveries": 1}}
     candidate = {"complete": True, "resource": {"addDeliveries": 2, "clearDeliveries": 1}}
@@ -266,7 +423,7 @@ def test_this_run_uses_the_labels_the_workflow_and_negotiation_stage_name(monkey
 def test_the_admitted_child_bound_is_the_number_of_peers_this_run_starts():
     """Admission admits an observed scope; a stage that starts more must move the number."""
     assert runner.OWNED_CHILDREN == len(runner.SIDES) * (
-        runner.CAPTURE_PROCESSES + runner.NEGOTIATION_DIALECTS + sum(runner.mux.OWNED_PER_SIDE.values())
+        2 * runner.CAPTURE_PROCESSES + runner.NEGOTIATION_DIALECTS + sum(runner.mux.OWNED_PER_SIDE.values())
     )
 
 
@@ -333,7 +490,7 @@ def test_main_hands_admission_this_card_and_the_declared_child_bound(monkeypatch
     assert admitted["card"] == "NCD-043"
     assert admitted["platform_key"] == "linux-x64"
     assert admitted["run_id"] == 7 and admitted["attempt"] == 2
-    assert admitted["owned_children"] == {"full": runner.OWNED_CHILDREN, "mux": 10, "encoding": 4}[journey]
+    assert admitted["owned_children"] == {"full": 18, "mux": 10, "encoding": 4}[journey]
 
 
 @pytest.mark.parametrize("occupied", ["scratch", "evidence"])
