@@ -14,6 +14,7 @@ from .native_output_parity import (
     require_unbuilt_baseline,
     read_v1_launch_result,
     read_v1_target_inputs,
+    stock_launch_phase,
     require_bound_status,
     require_full_clear,
     require_limited_search,
@@ -314,6 +315,38 @@ def test_v1_target_inputs_require_same_lifetime_and_exact_markers(tmp_path, defe
         assert observed == {"cwd": str(expected_cwd), "env": expected_env}
     else:
         assert observed is None
+
+
+@pytest.mark.parametrize("reply_terminated", [False, True])
+def test_v1_launch_phase_retains_command_identity_without_payload(tmp_path, reply_terminated):
+    trace = tmp_path / "stock-engine.log"
+    assert stock_launch_phase(trace) == {"observed": False}
+
+    def entry(prefix, **values):
+        return prefix + json.dumps(values) + "\n"
+
+    log = entry("-> (C) ", seq=1, command="configurationDone", arguments={"unrelated": "not for the receipt"})
+    log += entry("<- (R) ", request_seq=1, command="configurationDone", success=True)
+    log += entry("<- (E) ", event="process", body={"systemProcessId": 33, "commandLine": "not for the receipt"})
+    log += entry("<- (R) ", request_seq=2, command="disconnect", success=True)
+    log += entry("-> (C) ", seq=3, command="disconnect")
+    expected = [
+        {"kind": "request", "seq": 1, "command": "configurationDone"},
+        {"kind": "response", "requestSeq": 1, "command": "configurationDone", "success": True},
+        {"kind": "event", "event": "process", "pid": 33},
+        {"kind": "request", "seq": 3, "command": "disconnect"},
+    ]
+    if reply_terminated:
+        log += entry("<- (E) ", event="terminated")
+        log += entry("<- (R) ", request_seq=3, command="disconnect", success=True)
+        expected.extend([
+            {"kind": "event", "event": "terminated"},
+            {"kind": "response", "requestSeq": 3, "command": "disconnect", "success": True},
+        ])
+    trace.write_text(log + '<- (R) {"request_seq":', encoding="utf8", newline="\n")
+    assert stock_launch_phase(trace) == {
+        "observed": True, "truncated": False, "ignoredIncomplete": 1, "entries": expected,
+    }
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "late-stop", "cleanup-timeout", "wrong-run", "already-final"])

@@ -7,6 +7,7 @@ import os
 import asyncio
 import json
 import re
+import shlex
 from collections import Counter
 from itertools import count
 from pathlib import Path
@@ -896,6 +897,62 @@ def read_v1_target_inputs(process, target, cwd, expected_env):
     return None
 
 
+def stock_launch_phase(path: Path) -> dict:
+    try:
+        with path.open("rb") as stream:
+            payload = stream.read(256 * 1024 + 1)
+    except FileNotFoundError:
+        return {"observed": False}
+    except OSError as exc:
+        return {"observed": False, "readError": type(exc).__name__}
+    commands = {"initialize", "launch", "configurationDone", "terminate", "disconnect"}
+    entries = []
+    requests = {}
+    ignored_incomplete = 0
+    for line in payload.splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            ignored_incomplete += 1
+            break
+        prefix = line[:7]
+        if prefix not in (b"-> (C) ", b"<- (R) ", b"<- (E) "):
+            continue
+        try:
+            message = json.loads(line[7:])
+        except (ValueError, UnicodeError):
+            ignored_incomplete += 1
+            continue
+        if not isinstance(message, dict):
+            continue
+        command = message.get("command")
+        if prefix == b"-> (C) " and isinstance(command, str) and command in commands:
+            sequence = message.get("seq")
+            if type(sequence) is int:
+                requests[sequence] = command
+                entries.append({"kind": "request", "seq": sequence, "command": command})
+        elif prefix == b"<- (R) " and type(sequence := message.get("request_seq")) is int:
+            if sequence in requests and requests[sequence] == command and type(message.get("success")) is bool:
+                entries.append({"kind": "response", "requestSeq": sequence, "command": command, "success": message["success"]})
+        elif prefix == b"<- (E) " and message.get("event") in ("process", "continued", "stopped", "exited", "terminated"):
+            event = {"kind": "event", "event": message["event"]}
+            body = message.get("body")
+            if event["event"] == "process" and isinstance(body, dict) and type(body.get("systemProcessId")) is int:
+                event["pid"] = body["systemProcessId"]
+            entries.append(event)
+    return {"observed": True, "truncated": len(payload) > 256 * 1024, "ignoredIncomplete": ignored_incomplete,
+            "entries": entries}
+
+
+def stock_phase_launcher(cwd: Path, adapter: Path) -> Path:
+    launch = cwd / "stock-phase-launch"
+    engine = cwd / "stock-engine.log"
+    with open(engine, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)):
+        pass
+    command = f'exec {shlex.quote(str(adapter))} {shlex.quote(f"--engineLogging={engine}")} "$@"'
+    with open(launch, "x", encoding="utf8", newline="\n", opener=lambda path, flags: os.open(path, flags, 0o700)) as script:
+        script.write(f"#!/bin/sh\n{command}\n")
+    return launch
+
+
 async def read_v1_launch_result(call, run_id, proof, observe_timeout=None):
     async def read(record, name, label, **kwargs):
         record["requestedAt"] = monotonic()
@@ -949,9 +1006,8 @@ async def exercise_v1_launch(call, family, peer, workspace, program, evidence, a
     identity = workspace / f"{nonce}.identity"
     neighbor_paths = {stage: workspace / f"{neighbor_nonce}.{stage}" for stage in ("identity", "after", "exit")}
     marker = f"source=oracle reason=ready marker={neighbor_nonce}"
-    launch_cwd = program.parent if diagnostic else workspace / "fixture-cwd"
-    if not diagnostic:
-        launch_cwd.mkdir()
+    launch_cwd = workspace / "fixture-cwd"
+    launch_cwd.mkdir()
     launch = {"program": str(program), "cwd": str(launch_cwd),
               "env": {"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": nonce}}
     plan = {"schema": "netcoredbg.runtime_smoke.v1",
@@ -985,6 +1041,7 @@ async def exercise_v1_launch(call, family, peer, workspace, program, evidence, a
     def observe_timeout():
         proof["atTimeout"] = snapshot = {"sampledAt": monotonic(), "inputOpen": not peer.stdin.is_closing(),
                                         "fixtureIdentityPublished": identity.exists()}
+        snapshot["stockProtocol"] = stock_launch_phase(workspace / "stock-engine.log")
         identities = {"peer": (peer.pid, peer_identity["birth"]), **proof.get("owned", {})}
         if "sessionHost" in proof:
             identities["sessionHost"] = proof["sessionHost"]
@@ -1801,11 +1858,12 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
     command += ["--project", str(project)]
     eof, forced, failure, fixture = False, False, None, None
     eof_requested_at = None
+    configured_adapter = stock_phase_launcher(cwd, adapter) if diagnostic else adapter
     with (out / "stderr.log").open("xb") as err:
         peer = await asyncio.create_subprocess_exec(
             *command,
             cwd=project if journey == LAUNCH_DIAGNOSTICS else cwd,
-            env={**environment, "NETCOREDBG_PATH": str(adapter)},
+            env={**environment, "NETCOREDBG_PATH": str(configured_adapter)},
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=err,
@@ -1830,6 +1888,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
+            protocol_before_eof = stock_launch_phase(cwd / "stock-engine.log") if diagnostic else None
             async with family.monitor_shutdown():
                 if journey in PRE_EOF_JOURNEYS:
                     eof_requested_at = monotonic()
@@ -1847,6 +1906,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
                         peer.kill()
                         await peer.wait()
             cleanup = await family.closed()
+            if protocol_before_eof is not None:
+                save(out / "stock-protocol-before-eof.json", protocol_before_eof)
             save(out / "frames.json", wire.frames)
             for path in cwd.glob("*.identity"):
                 (out / path.name).write_bytes(path.read_bytes())
