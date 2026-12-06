@@ -52,7 +52,7 @@ from typing import Any, TypeVar
 
 import psutil
 
-from .native_installed_pair import sha256
+from .native_installed_pair import sha256, stream_sha256
 
 from . import native_lifecycle_observations as observations
 from . import native_lifecycle_port_custody as ports
@@ -2184,8 +2184,9 @@ def require_retry_snapshot(resources: dict, phase: str) -> None:
     before, current = resources["beforeStop"], resources[phase]
     uid = resources["uid"]
     ticks = resources["kernelStartTicks"]
-    require(type(uid) is int and uid >= 0 and type(ticks) is int and ticks > 0,
-            "Invalid Linux retry UID or target kernel birth")
+    adapter_ticks = resources["adapterKernelStartTicks"]
+    require(type(uid) is int and uid >= 0 and all(type(value) is int and value > 0 for value in (ticks, adapter_ticks)),
+            "Invalid Linux retry UID or kernel birth")
     prefix = f"clr-debug-pipe-{resources['targetPid']}-{ticks}"
     names = {prefix + "-in", prefix + "-out"}
 
@@ -2206,8 +2207,21 @@ def require_retry_snapshot(resources: dict, phase: str) -> None:
                 "Original CLR FIFO identity or 2-to-1 link count changed")
     require(len({(item["device"], item["inode"]) for item in before["originals"].values()}) == 2,
             "Both original CLR FIFOs identify the same inode")
-    require(current["leased"] == (before["originals"] if initial else {}),
-            "Private CLR lease did not alias the originals or was not removed")
+    leased = current["leased"]
+    if initial:
+        require({name: leased.get(name) for name in names} == before["originals"],
+                "Private CLR lease did not alias the target originals")
+        adapter_prefix = f"clr-debug-pipe-{resources['adapter']['pid']}-{adapter_ticks}"
+        extras = set(leased) - names
+        require(not extras or extras == {adapter_prefix + "-in", adapter_prefix + "-out"},
+                "Private CLR lease contains entries outside the target and stock adapter FIFO pairs")
+        require(all(real_inode(leased[name]) and leased[name]["device"] == before["lease"]["device"]
+                    and leased[name]["uid"] == uid and leased[name]["links"] == 1
+                    and leased[name]["mode"] in (stat.S_IFIFO | 0o600, stat.S_IFIFO | 0o700) for name in extras)
+                and len({(item["device"], item["inode"]) for item in leased.values()}) == len(leased),
+                "The stock adapter FIFO pair does not have independent owned identities")
+    else:
+        require(leased == {}, "Private CLR lease was not removed")
     require(current["adapterLive"] is initial, "Exact stock adapter did not exit before the retry")
     for key, removed in (("stage", retried), ("lease", not initial)):
         pinned = before[key]
@@ -2224,6 +2238,16 @@ def require_retry_snapshot(resources: dict, phase: str) -> None:
     require((ATTACH_RETRY_MARKER in entries and "netcoredbg" in entries) if initial else
             entries == ([] if marker_removed else [ATTACH_RETRY_MARKER]),
             "The pinned stock stage did not retain only the marker until retry")
+
+
+def kernel_start_ticks(incarnation: tuple[int, float]) -> int:
+    pid = incarnation[0]
+    require(live(*incarnation) is not None, "The retained process exited before kernel birth sampling")
+    proc_stat = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii")
+    # Fields following the parenthesized command begin at field 3. Field 22 is kernel start time.
+    ticks = int(proc_stat.rsplit(")", 1)[1].split()[19])
+    require(ticks > 0 and live(*incarnation) is not None, "The retained process vanished during kernel birth sampling")
+    return ticks
 
 
 async def linux_attach_retry(
@@ -2243,15 +2267,13 @@ async def linux_attach_retry(
     require(lease.parent == temporary and re.fullmatch(r"netcoredbg-clr-[0-9a-f]{32}", lease.name) is not None,
             "The stock adapter is not using the fixture's exact private CLR lease")
     pid = incarnation[0]
-    target_stat = (Path("/proc") / str(pid) / "stat").read_text(encoding="ascii")
-    # Fields following the parenthesized command begin at field 3. Field 22 is kernel start time.
-    ticks = int(target_stat.rsplit(")", 1)[1].split()[19])
-    require(ticks > 0 and live(*incarnation) is not None, "The exact fixture vanished during kernel birth sampling")
+    ticks = kernel_start_ticks(incarnation)
+    adapter_ticks = kernel_start_ticks(adapter_id)
     fifo_names = [f"clr-debug-pipe-{pid}-{ticks}-{direction}" for direction in ("in", "out")]
     uid = os.geteuid()
     retry = result["retainedRetry"] = {}
     resources = retry["resources"] = {"adapter": adapter, "targetPid": pid, "kernelStartTicks": ticks,
-                                       "uid": uid, "stagePath": str(stage), "leasePath": str(lease)}
+                                       "adapterKernelStartTicks": adapter_ticks, "uid": uid, "stagePath": str(stage), "leasePath": str(lease)}
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
     async def stop(key, session):
@@ -2280,7 +2302,7 @@ async def linux_attach_retry(
             require(stat.S_ISREG(executable.st_mode) and executable.st_uid == uid and executable.st_nlink == 1 and
                     os.path.samestat(executable, running) and live(*adapter_id) is not None and owned.ancestry(adapter_id),
                     "Pinned stage executable does not identify the original live stock adapter")
-            resources["adapterSha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+            resources["adapterSha256"] = stream_sha256(stream)
         require(resources["adapterSha256"] == sha256(inputs.debugger), "Pinned executable bytes differ from the stock adapter")
 
         def verify_entry(parent, name, handle, *, removed=False):

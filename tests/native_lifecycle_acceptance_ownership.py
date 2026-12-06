@@ -315,9 +315,14 @@ def _attach_retry(c, calls, target, adapter):
     require(resources == retry["resources"], "Raw retained retry resources differ from the observation")
     stage = PurePosixPath(resources["stagePath"])
     lease = PurePosixPath(resources["leasePath"])
+    command = c.record["command"]
+    observer_args = command[:command.index("--")]
+    require(observer_args.count("--root") == 1 and observer_args.index("--root") + 1 < len(observer_args),
+            "No unique private observer root for the CLR lease")
+    root = PurePosixPath(observer_args[observer_args.index("--root") + 1])
     require(stage == adapter.parent and stage.parent == PurePosixPath("/tmp") and
             re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", stage.name) is not None and
-            lease.is_absolute() and ".." not in lease.parts and lease.parent.name == "tmp" and
+            root.is_absolute() and ".." not in root.parts and lease.parent == root / "tmp" and
             re.fullmatch(r"netcoredbg-clr-[0-9a-f]{32}", lease.name) is not None and
             resources["adapterSha256"] == c.record["identity"]["stockAdapterSha256"] and
             resources["adapter"] == c.stage["adapter"] and resources["targetPid"] == target[0],

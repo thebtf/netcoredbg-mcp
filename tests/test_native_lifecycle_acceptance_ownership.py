@@ -118,12 +118,15 @@ def test_current_linux_attach_cannot_reuse_historical_gap(monkeypatch):
 def _retry_source(mutation):
     stage = json.loads((mutation.raw / "observation.json").read_bytes())["attach"]
     target = stage["target"]["pid"]
+    adapter = stage["adapter"]["pid"]
+    command = mutation.record["command"]
+    root = ownership.PurePosixPath(command[command.index("--root") + 1])
     first_before = stage["afterPassiveStop"]
     final_after = {**first_before, "sequence": 4}
     resources = {"adapter": stage["adapter"], "adapterSha256": mutation.record["identity"]["stockAdapterSha256"],
-                 "targetPid": target, "kernelStartTicks": 54321, "uid": 1001,
+                 "targetPid": target, "kernelStartTicks": 54321, "adapterKernelStartTicks": 54346, "uid": 1001,
                  "stagePath": str(ownership.PurePosixPath(stage["adapter"]["image"]).parent),
-                 "leasePath": "/owned/fixture/tmp/netcoredbg-clr-" + "a" * 32}
+                 "leasePath": str(root / "tmp" / ("netcoredbg-clr-" + "a" * 32))}
 
     def file(inode, mode, links):
         return {"device": 91, "inode": inode, "uid": 1001, "mode": mode, "links": links}
@@ -134,11 +137,14 @@ def _retry_source(mutation):
         marker = "ncd037-stage-cleanup-marker"
         original = {f"clr-debug-pipe-{target}-54321-{end}": file(inode, 0o010600, 2 if first else 1)
                     for inode, end in enumerate(("in", "out"), 1)}
+        adapter_fifos = {f"clr-debug-pipe-{adapter}-54346-{end}": file(inode, 0o010700, 1)
+                         for inode, end in enumerate(("in", "out"), 6)}
         resources[phase] = {"stage": file(3, 0o040700, 0 if last else 2),
                             "lease": file(4, 0o040700, 2 if first else 0),
                             "marker": {**file(5, 0o100600, 0 if marker_removed else 1), "size": 0},
                             "stageEntries": [marker, "netcoredbg"] if first else [] if marker_removed else [marker],
-                            "originals": original, "leased": original if first else {}, "adapterLive": first}
+                            "originals": original, "leased": {**original, **adapter_fifos} if first else {},
+                            "adapterLive": first}
     failure = {"state": "unknown", "error": ownership.ATTACH_RETAINED_ERROR}
     denial = {"state": "unknown", "error": "Debug session is owned by another agent."}
     retry = {"failedStopRequestId": 6, "foreignStopRequestId": 7, "retryRequestId": 8,
@@ -175,6 +181,10 @@ def _retry_source(mutation):
     ("same-mux", "mux identity"), ("duplicate-retry-id", "retry IDs"),
     ("second-adapter", "additional adapter lifetime"), ("dead-fixture", "fixture did not prove CLR detach"),
     ("missing-original", "Raw retained retry resources differ"),
+    ("foreign-root", "not bound to the exact stock adapter"),
+    ("different-adapter-ticks", "outside the target and stock adapter FIFO pairs"),
+    ("aliased-adapter-fifo", "independent owned identities"),
+    ("adapter-fifo-survived", "lease was not removed"),
 ])
 def test_installed_linux_retry_replays_original_mcp_clr_and_resource_evidence(monkeypatch, defect, error):
     original, identity, mutation = _current_attach(monkeypatch)
@@ -212,6 +222,17 @@ def test_installed_linux_retry_replays_original_mcp_clr_and_resource_evidence(mo
                 resources["beforeRetry"]["stage"]["links"] = 0
             elif defect == "lease-survived":
                 failed["lease"]["links"] = 2
+            elif defect == "foreign-root":
+                resources["leasePath"] = "/unrelated/tmp/" + resources["leasePath"].rsplit("/", 1)[1]
+            elif defect == "different-adapter-ticks":
+                resources["adapterKernelStartTicks"] += 1
+            elif defect in ("aliased-adapter-fifo", "adapter-fifo-survived"):
+                before = resources["beforeStop"]
+                adapter_fifo = next(key for key in before["leased"] if key not in before["originals"])
+                if defect == "aliased-adapter-fifo":
+                    before["leased"][adapter_fifo]["inode"] = original_fifo["inode"]
+                else:
+                    failed["leased"][adapter_fifo] = before["leased"][adapter_fifo]
             else:
                 failed["adapterLive"] = True
         mutation.edit(ownership._ATTACH_RETRY_RAW, change_resource)
