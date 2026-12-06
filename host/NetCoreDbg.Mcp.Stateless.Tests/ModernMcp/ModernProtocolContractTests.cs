@@ -80,7 +80,7 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
-    public async Task LegacyCompat_Attach_TerminateFallbackRetainsOwnerUntilOwnedTargetExits()
+    public async Task LegacyCompat_Attach_TerminateRefusalRetainsOwnerUntilExternalTargetExits()
     {
         if (!OperatingSystem.IsWindows()) return;
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -94,17 +94,14 @@ public sealed class ModernProtocolContractTests
             var attached = await LegacyConsoleCallAsync(driver, "attach_debug", new JsonObject { ["process_id"] = target.Id }, owner);
             Assert.True(attached["data"]?["success"]?.GetValue<bool>());
             var before = (await driver.ReadNativeActionsAsync()).Count;
-            var fallback = await LegacyConsoleCallAsync(driver, "terminate_debug", new JsonObject(), owner, TimeSpan.FromSeconds(15));
-            Assert.Contains("unconfirmed", fallback["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+            var refused = await LegacyConsoleCallAsync(driver, "terminate_debug", new JsonObject(), owner);
+            Assert.Equal("Cannot terminate an externally owned process. Use stop_debug for passive detach.",
+                refused["error"]?.GetValue<string>());
             Assert.False(target.HasExited);
             var denied = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), other);
             Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
             var actions = (await driver.ReadNativeActionsAsync()).Skip(before).Where(static item => item.Kind == "request").ToArray();
-            Assert.DoesNotContain(actions, static item => item.Command == "terminate");
-            var disconnects = actions.Where(static item => item.Command == "disconnect").ToArray();
-            Assert.True(disconnects.Length <= 1);
-            if (disconnects.Length == 1)
-                Assert.False(JsonNode.Parse(disconnects[0].Detail!)?["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
+            Assert.DoesNotContain(actions, static item => item.Command is "terminate" or "disconnect");
             await FixtureProcess.StopOwnedTargetAsync(target);
             _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
             Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
@@ -149,6 +146,48 @@ public sealed class ModernProtocolContractTests
             Assert.DoesNotContain(actions, static item => item.Command == "terminate");
             var disconnect = Assert.Single(actions, static item => item.Command == "disconnect");
             Assert.False(JsonNode.Parse(disconnect.Detail!)?["arguments"]?["terminateDebuggee"]?.GetValue<bool>());
+            Assert.False(target.HasExited);
+        }
+        finally
+        {
+            await FixtureProcess.StopOwnedTargetAsync(target);
+            await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyCompat_Attach_ThreadsEofReturnsBeforeTargetExits(bool resource)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(SuppressLifecycleEvents: true, ThreadsResponseMode: "eof")));
+        using var target = driver.StartOwnedTarget();
+        var owner = new JsonObject { ["muxSessionId"] = "attached-threads-owner" };
+        var other = new JsonObject { ["muxSessionId"] = "attached-threads-other" };
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            var attached = await LegacyConsoleCallAsync(driver, "attach_debug", new JsonObject { ["process_id"] = target.Id }, owner);
+            Assert.True(attached["data"]?["success"]?.GetValue<bool>());
+            if (resource)
+            {
+                var failure = await Assert.ThrowsAsync<McpProtocolException>(async () =>
+                    ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/read",
+                        new JsonObject { ["uri"] = "debug://threads" }, new RequestId("attached-thread-reader"))
+                        .WaitAsync(timeout)));
+                Assert.Equal(McpErrorCode.InvalidRequest, failure.ErrorCode);
+            }
+            else
+            {
+                var threads = await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner, timeout);
+                Assert.Equal("DAP_THREADS_PROTOCOL_ERROR", threads["error"]?.GetValue<string>());
+            }
+            Assert.False(target.HasExited);
+            var denied = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), other, timeout);
+            Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
             Assert.False(target.HasExited);
         }
         finally
@@ -744,7 +783,8 @@ public sealed class ModernProtocolContractTests
         Assert.Empty(Assert.IsType<JsonArray>(data["modules"]));
         Assert.Empty(Assert.IsType<JsonObject>(data["loadedSources"]));
         Assert.Empty(Assert.IsType<JsonObject>(data["activeProgress"]));
-        var expectedActions = OperatingSystem.IsWindows()
+        var expectedActions = OperatingSystem.IsWindows() || OperatingSystem.IsLinux() &&
+            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64
             ? new[] { "start_debug", "attach_debug", "get_progress" }
             : new[] { "start_debug", "get_progress" };
         Assert.Equal(expectedActions, Assert.IsType<JsonArray>(state["next_actions"]).Select(static item => item?.GetValue<string>()));
@@ -6889,6 +6929,19 @@ public sealed class ModernProtocolContractTests
     public Task LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
         "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
 
+    [Fact]
+    public async Task LegacyCompat_StartDebugCatalog_AcceptsABooleanWithFalseDefault()
+    {
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("stealth-catalog")));
+        var launch = Assert.Single(Assert.IsType<JsonArray>(catalog["tools"]), tool => (string?)tool?["name"] == "start_debug");
+        var stealth = Assert.IsType<JsonObject>(launch!["inputSchema"]?["properties"]?["stealth_mode"]);
+        Assert.Equal("boolean", (string?)stealth["type"]);
+        Assert.False((bool?)stealth["default"]);
+        Assert.False(stealth.ContainsKey("const"));
+    }
+
     private static async Task AssertLegacyCatalogDefaultsAsync(params string[] names)
     {
         var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
@@ -7230,7 +7283,10 @@ public sealed class ModernProtocolContractTests
             var initialData = Assert.IsType<JsonObject>(initialState["data"]);
             Assert.Equal(initialState["state"]?.GetValue<string>(), initialData["state"]?.GetValue<string>());
             Assert.True(initialData.ContainsKey("debuggeeAlive"));
-            Assert.Null(initialData["debuggeeAlive"]);
+            // This adapter script publishes no process event, so no debuggee PID is bound and
+            // the field reports false - as the released wheel does when it holds no PID. It is
+            // never null here: null is reserved for an unknown execution outcome.
+            Assert.False(initialData["debuggeeAlive"]?.GetValue<bool>() ?? true);
             Assert.Equal("initial", Assert.Single(Assert.IsType<JsonArray>(initialData["modules"]))?["name"]?.GetValue<string>());
             Assert.Equal(20, initialData["activeProgress"]?["build"]?["percentage"]?.GetValue<int>());
             var before = (await driver.ReadNativeActionsAsync()).Count;

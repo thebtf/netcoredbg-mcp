@@ -421,29 +421,31 @@ internal static partial class Program
         private TaskCompletionSource<bool>? _startsDrained;
         private Exception? _startCleanupFailure;
         private readonly record struct CleanupAuthority(bool IsLegacy, string? MuxId);
-        private sealed class PendingShimStage(NativeShimStage stage)
+        private sealed class PendingStartupResource(Func<Task> release)
         {
-            private readonly object _gate = new();
+            private readonly SemaphoreSlim _gate = new(1, 1);
             private bool _cleaned;
-            internal void Cleanup()
+            internal async Task CleanupAsync()
             {
-                lock (_gate)
+                await _gate.WaitAsync().ConfigureAwait(false);
+                try
                 {
                     if (_cleaned) return;
-                    stage.Cleanup();
+                    await release().ConfigureAwait(false);
                     _cleaned = true;
                 }
+                finally { _gate.Release(); }
             }
         }
-        private readonly List<PendingShimStage> _failedShimStages = [];
-        private readonly Dictionary<PendingShimStage, CleanupAuthority> _failedShimAuthorities = [];
+        private readonly List<PendingStartupResource> _failedStartupResources = [];
+        private readonly Dictionary<PendingStartupResource, CleanupAuthority> _failedStartupResourceAuthorities = [];
         private readonly List<NetCoreDbgSession.FailedConstructedLaunchOwner> _failedConstructedOwners = [];
         private readonly Dictionary<NetCoreDbgSession.FailedConstructedLaunchOwner, CleanupAuthority> _failedConstructedAuthorities = [];
         private readonly List<NetCoreDbgSession> _failedStartOwners = [];
         private readonly Dictionary<NetCoreDbgSession, CleanupAuthority> _failedStartAuthorities = [];
         private readonly Dictionary<NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchOwner, CleanupAuthority> _failedLaunchAuthorities = [];
         private readonly List<NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchOwner> _failedLaunchOwners = [];
-        private bool HasUnconfirmedStartCleanup => _startCleanupFailure is not null || _failedStartOwners.Count != 0 || _failedLaunchOwners.Count != 0 || _failedShimStages.Count != 0 || _failedConstructedOwners.Count != 0;
+        private bool HasUnconfirmedStartCleanup => _startCleanupFailure is not null || _failedStartOwners.Count != 0 || _failedLaunchOwners.Count != 0 || _failedStartupResources.Count != 0 || _failedConstructedOwners.Count != 0;
         private readonly CancellationTokenSource _startShutdown = new();
         private readonly CancellationTokenSource _provisionShutdown = new();
         private List<(CancellationToken Token, CancellationTokenRegistration Registration)>? _startShutdownRegistrations;
@@ -468,6 +470,9 @@ internal static partial class Program
         private readonly Action<object>? _jobObservationForTest;
         private readonly Action<object>? _beforeAttachInitializeForTest;
         private readonly Action<object>? _beforePublishForTest;
+        private readonly Action? _beforeLaunchMetadataForTest;
+        private readonly TimeProvider _launchMetadataClock = TimeProvider.System;
+        private int _legacyLaunchMetadataRunning;
         private readonly Action<string, IntPtr, IntPtr>? _launchPhaseForTest;
         private readonly Func<IntPtr, IntPtr, bool>? _launchTerminateForTest;
         private readonly Func<IntPtr, uint, uint>? _launchWaitForTest;
@@ -548,7 +553,7 @@ internal static partial class Program
         private bool _legacyAttachClosing;
         private Dictionary<string, JsonElement>? _legacyLaunchConfig;
         private LegacyResolvedLaunch? _legacyResolvedLaunch;
-        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile);
+        private sealed record LegacyResolvedLaunch(string ProjectRoot, string Program, DapLaunchProfileResult Profile, string? AppType, string? Warning);
         private string? _legacyOwner;
         private long _legacyOwnerActivity;
         private string? _legacyInspectionSessionId;
@@ -859,6 +864,8 @@ internal static partial class Program
             } : lifecycle.State;
             var frame = !idle && _legacyInspectionSessionId == _legacySessionId && _legacyInspectionContextId is { } context
                 && session!.CaptureInspectionState(context) is not null ? _legacyCurrentFrameId : null;
+            var debuggeePid = idle ? null : state.ProcessId;
+            var debuggeeAlive = LegacyAliveness(lifecycle.State, debuggeePid);
             var payload = new
             {
                 state = lifecycle.State,
@@ -872,8 +879,8 @@ internal static partial class Program
                 exceptionInfo = idle ? null : state.ExceptionInfo,
                 processId = idle ? null : state.ProcessId,
                 processName = idle ? null : state.ProcessName,
-                debuggeePid = idle ? null : state.ProcessId,
-                debuggeeAlive = idle ? (bool?)false : null,
+                debuggeePid,
+                debuggeeAlive,
                 lastResumeAt = idle ? null : state.LastResumeAt,
                 lastStopAt = idle ? null : state.LastStopAt,
                 modules,
@@ -1070,6 +1077,8 @@ internal static partial class Program
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
                     {
+                        if (_legacySessionId is { } expiredId && _slots.TryGetValue(expiredId, out var expiredSlot))
+                            _ = expiredSlot.RevokeStealthRestore();
                         RetireLegacyWpfScope();
                         _legacyHasOwner = false;
                         _legacyOwner = null;
@@ -1097,6 +1106,11 @@ internal static partial class Program
                 if (IsLegacyWpfTool(name))
                 {
                     var state = LegacySnapshot().State;
+                    if (name == "ui_hover")
+                        return _legacySessionId is { } hoverId && _slots.TryGetValue(hoverId, out var hoverSlot) &&
+                            !hoverSlot.IsClosing && hoverSlot.LegacyStealthEffective
+                            ? LegacyError("ui_hover is unavailable in stealth mode because it moves the real pointer; call ui_bring_to_front to exit stealth mode first", state)
+                            : LegacyError("Physical hover is not supported by the native host.", state);
                     if (name == "ui_text" && InvalidTextRead(arguments, state) is { } invalidText) return invalidText;
                     if (name == "ui_text" && _legacySessionId is null) return LegacyError("No debug session is active. Start debugging first.", state);
                     if (name == "ui_diff")
@@ -1119,7 +1133,8 @@ internal static partial class Program
                             return WindowStateReply(state, null, noSession);
                     }
                     if ((_legacyAttachSession is not null && name != "ui_text") || _legacySessionId is not { } id ||
-                        !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug))
+                        !_nativeSceneBindings.TryGetValue(id, out var binding) || !_sessions.TryGetValue(id, out var debug) ||
+                        !_slots.TryGetValue(id, out var wpfSlot))
                     {
                         // A bad field list or an existing name is answered from data alone; only a
                         // real capture needs a current owned target.
@@ -1139,13 +1154,14 @@ internal static partial class Program
                             Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Retire();
                     }
                     var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+                    if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
                     if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
                     _legacyGate.Release();
                     gateHeld = false;
                     try
                     {
-                        return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug,
+                        return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug, wpfSlot,
                             context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
                     }
                     finally { if (!monitorRead) scope.Exit(); }
@@ -1155,6 +1171,8 @@ internal static partial class Program
                 if (name == StopDebug)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (_legacySessionId is { } stoppingId && _slots.TryGetValue(stoppingId, out var stoppingSlot))
+                        _ = stoppingSlot.RevokeStealthRestore();
                     JsonObject? smokeStop = null;
                     _legacyStopping = true;
                     _legacyGate.Release();
@@ -1763,6 +1781,8 @@ internal static partial class Program
                         || project.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(project.GetString())))
                         return LegacyError("Cannot rebuild on restart: no build_project in saved configuration");
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (_legacySessionId is { } restartingId && _slots.TryGetValue(restartingId, out var restartingSlot))
+                        _ = restartingSlot.RevokeStealthRestore();
                     JsonObject? smokeStop = null;
                     _legacyStopping = true;
                     _legacyGate.Release();
@@ -1831,7 +1851,7 @@ internal static partial class Program
                 }
                 if (name == AttachDebug)
                 {
-                    if (!OperatingSystem.IsWindows()) return LegacyError("Safe process-bound attach is supported only on Windows.");
+                    if (!NetCoreDbgSession.SupportsProcessBoundAttach) return LegacyError("Safe process-bound attach is unavailable on this platform.");
                     if (!arguments.TryGetValue("process_id", out var requestedPid) || requestedPid.ValueKind != JsonValueKind.Number
                         || !requestedPid.TryGetInt32(out var processId) || processId <= 0) return LegacyError("Invalid process_id.");
                     if (string.IsNullOrWhiteSpace(_debuggerPath)) return LegacyError("Debugger is unavailable.");
@@ -1888,7 +1908,7 @@ internal static partial class Program
                         attachSlot = new SessionSlot(StopTimeout, attached.StopForOwnerAsync,
                             () => DisposeSlotResourcesAsync(attached!, attachBinding!),
                             () => RemoveSlot(attachToken, attached!, attachBinding!, attachSlot!, attachOutput),
-                            () => DrainAttachedSessionAsync(attached!));
+                            attached.RetirePassiveAttachAsync, attached.CloseAttachAdmission);
                         lock (_lifetimeGate)
                         {
                             if (_shutdownRequested) throw new InvalidOperationException("The debug-session registry is shutting down.");
@@ -1923,16 +1943,10 @@ internal static partial class Program
                     catch (Exception exception)
                     {
                         if (exception is DapStartupCleanupException startupCleanup) RecordStartupCleanupException(startupCleanup, new CleanupAuthority(true, muxId));
-                        else if (exception is NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException failedLaunch)
-                            RecordFailedLaunchCleanup(failedLaunch, new CleanupAuthority(true, muxId));
+                        else _ = TryRetainAttachStartupResource(exception, new CleanupAuthority(true, muxId));
                     }
                     finally
                     {
-                        if (!attachSucceeded && attachRegistered)
-                        {
-                            try { _ = attached!.DisconnectAttachOnceAsync(CancellationToken.None); }
-                            catch (Exception) { }
-                        }
                         attachLease?.Dispose();
                         if (!attachSucceeded)
                         {
@@ -2008,11 +2022,9 @@ internal static partial class Program
                 {
                     if (!arguments.TryGetValue("program", out var program) || program.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(program.GetString()))
                         return LegacyError("A program is required.");
-                    if (arguments.TryGetValue("stealth_mode", out var stealth))
-                    {
-                        if (stealth.ValueKind != JsonValueKind.False) return LegacyError("stealth_mode is not supported.");
-                        arguments.Remove("stealth_mode");
-                    }
+                    if (arguments.TryGetValue("stealth_mode", out var stealth) && stealth.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        return LegacyError("Invalid stealth_mode.");
+                    var requestedStealth = stealth.ValueKind == JsonValueKind.True;
                     if (arguments.TryGetValue("pre_build", out var preBuild) && preBuild.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                         return LegacyError("Invalid pre_build.");
                     if (arguments.TryGetValue("stop_at_entry", out var stopAtEntry) && stopAtEntry.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -2028,6 +2040,8 @@ internal static partial class Program
                         }
                     }
                     var launchConfig = new Dictionary<string, JsonElement>(arguments, StringComparer.Ordinal);
+                    arguments.Remove("stealth_mode");
+                    using var foreground = requestedStealth && OperatingSystem.IsWindows() ? new NativeForeground.LaunchSnapshot() : null;
                     arguments["justMyCode"] = JsonSerializer.SerializeToElement(false);
                     var startupFiles = _legacyBreakpoints.Select(static point => point.File).Concat(_legacyGroups.Values.SelectMany(static group => group.Breakpoints.Select(static point => point.File))).Concat(_legacyTracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
                     var startupBreakpoints = startupFiles.SelectMany(file => SnapshotLegacyBreakpointLines(file).Select(line => (File: file, Line: line))).ToArray();
@@ -2062,7 +2076,8 @@ internal static partial class Program
                             generation.Observe(eventName);
                             if (eventName == "stopped") ScheduleLegacyTrace(traceGeneration);
                         }, breakpointOptions, _legacyFunctionBreakpoints.ToArray(), restarting ? _legacyResolvedLaunch : null, value => resolvedLaunch = value,
-                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId)).ConfigureAwait(false);
+                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), requestedStealth,
+                            foreground is null ? null : foreground.Capture).ConfigureAwait(false);
                         startCompleted = true;
                     }
                     finally
@@ -2091,7 +2106,50 @@ internal static partial class Program
                     lock (_lifetimeGate)
                         if (_outputs.TryGetValue(token, out var legacyOutput)) _legacyBreakpointObserverSession = legacyOutput.LegacySession;
                     ReconcileLegacyFunctionBreakpoints();
-                    if (cancellationToken.IsCancellationRequested)
+                    var published = false;
+                    var launchRequestId = context.JsonRpcRequest.Id.ToString();
+                    lock (_lifetimeGate)
+                    {
+                        if (!_shutdownRequested && !cancellationToken.IsCancellationRequested &&
+                            _slots.TryGetValue(token, out var publishedSlot) && _sessions.TryGetValue(token, out var publishedSession))
+                        {
+                            bool WhileCurrent(Func<bool> action)
+                            {
+                                lock (_lifetimeGate)
+                                {
+                                    return !_shutdownRequested && !cancellationToken.IsCancellationRequested &&
+                                        Volatile.Read(ref _legacyHasOwner) && Volatile.Read(ref _legacyOwner) == muxId &&
+                                        Volatile.Read(ref _legacySessionId) == token && Interlocked.Read(ref _legacySessionGeneration) == traceGeneration &&
+                                        _slots.TryGetValue(token, out var liveSlot) && ReferenceEquals(liveSlot, publishedSlot) &&
+                                        _sessions.TryGetValue(token, out var liveSession) && ReferenceEquals(liveSession, publishedSession) &&
+                                        publishedSlot.TryRestoreStealthForeground(action);
+                                }
+                            }
+                            published = publishedSlot.TryPublishLegacyLaunch(() =>
+                            {
+                                _legacyBreakpointObservationsIncomplete = false;
+                                _legacyUnconfirmedBreakpointFiles.Clear();
+                                _legacyUnconfirmedBreakpointOverflow = false;
+                                _legacyResources.Publish(generation!, token);
+                                _legacyLaunchConfig = launchConfig;
+                                _legacyResolvedLaunch = resolvedLaunch;
+                            }, foreground is null ? null : CreateRestore);
+
+                            Func<CancellationToken, Task>? CreateRestore()
+                            {
+                                if (foreground?.Take() is not { } pin) return null;
+                                var publishedAt = Stopwatch.GetTimestamp();
+                                return async stop =>
+                                {
+                                    void Terminal(NetCoreDbgSession _) => publishedSlot.RevokeStealthRestore();
+                                    publishedSession.NativeUiInvokeAuthorityRevoked += Terminal;
+                                    try { await pin.RestoreAsync(publishedSession, WhileCurrent, launchRequestId, token, publishedAt, stop).ConfigureAwait(false); }
+                                    finally { publishedSession.NativeUiInvokeAuthorityRevoked -= Terminal; }
+                                };
+                            }
+                        }
+                    }
+                    if (!published)
                     {
                         _legacyOutputEvidence.InvalidateForUnpublishedStart();
                         _legacyResources.Discard(generation!);
@@ -2114,15 +2172,20 @@ internal static partial class Program
                             _legacyOwner = null;
                         }
                         cancellationToken.ThrowIfCancellationRequested();
+                        return LegacyError("The debug session closed before launch was published.");
                     }
-                    _legacyBreakpointObservationsIncomplete = false;
-                    _legacyUnconfirmedBreakpointFiles.Clear();
-                    _legacyUnconfirmedBreakpointOverflow = false;
-                    _legacyResources.Publish(generation!, token);
-                    _legacyLaunchConfig = launchConfig;
-                    _legacyResolvedLaunch = resolvedLaunch;
                     ScheduleLegacyTrace(traceGeneration);
-                    return LegacyResponse(new { success = true, program = resolvedLaunch!.Program });
+                    var appType = resolvedLaunch!.AppType;
+                    var launchState = LegacySnapshot().State;
+                    if (restarting)
+                        return LegacyResponseWithMessage(
+                            LegacyLaunchSummary.BuildRestartData(resolvedLaunch.Program, appType, resolvedLaunch.Warning),
+                            launchState, LegacyLaunchSummary.RestartMessage(appType));
+                    return LegacyResponseWithMessage(
+                        LegacyLaunchSummary.BuildLaunchData(resolvedLaunch.Program, appType, resolvedLaunch.Warning,
+                            resolvedLaunch.Profile.Metadata),
+                        launchState,
+                        LegacyLaunchSummary.StartMessage(appType) ?? LegacyStateMessage(launchState));
                 }
                 if (name == GetBuildDiagnostics)
                 {
@@ -2573,7 +2636,7 @@ internal static partial class Program
                     NetCoreDbgSession[] failedStarts;
                     NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchOwner[] failedLaunches;
                     NetCoreDbgSession.FailedConstructedLaunchOwner[] failedConstructed;
-                    PendingShimStage[] failedStages;
+                    PendingStartupResource[] failedStages;
                     bool foreignRetained;
                     lock (_lifetimeGate)
                     {
@@ -2581,9 +2644,9 @@ internal static partial class Program
                         failedStarts = _failedStartOwners.ToArray();
                         failedLaunches = _failedLaunchOwners.ToArray();
                         failedConstructed = _failedConstructedOwners.ToArray();
-                        failedStages = _failedShimStages.ToArray();
+                        failedStages = _failedStartupResources.ToArray();
                         foreignRetained = _failedStartAuthorities.Values.Concat(_failedLaunchAuthorities.Values)
-                            .Concat(_failedConstructedAuthorities.Values).Concat(_failedShimAuthorities.Values)
+                            .Concat(_failedConstructedAuthorities.Values).Concat(_failedStartupResourceAuthorities.Values)
                             .Any(authority => !authority.IsLegacy || !StringComparer.Ordinal.Equals(authority.MuxId, muxId));
                     }
                     if (foreignRetained || (orphaned.Length > 0 && (!_legacyHasOwner || _legacyOwner != muxId)))
@@ -2631,8 +2694,8 @@ internal static partial class Program
                         {
                             try
                             {
-                                await Task.Run(owner.Cleanup).ConfigureAwait(false);
-                                lock (_lifetimeGate) { _failedShimStages.Remove(owner); _failedShimAuthorities.Remove(owner); }
+                                await owner.CleanupAsync().ConfigureAwait(false);
+                                lock (_lifetimeGate) { _failedStartupResources.Remove(owner); _failedStartupResourceAuthorities.Remove(owner); }
                             }
                             catch (Exception) { }
                         }
@@ -2729,7 +2792,7 @@ internal static partial class Program
                     {
                         _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(context.JsonRpcRequest.Id, quickCancellation));
                         quickLease.Dispose();
-                        if (close) { try { await quickSlot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                        if (close) await DrainAfterUncertainOperationAsync(quickSlot).ConfigureAwait(false);
                     }
                     await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                     gateHeld = true;
@@ -2747,8 +2810,11 @@ internal static partial class Program
                 {
                     if (!_sessions.TryGetValue(sessionId, out var terminatingSession) || !_slots.TryGetValue(sessionId, out var terminatingSlot))
                         return LegacyError("No active debug session.");
+                    if (terminatingSlot.IsAttached) return LegacyError("Cannot terminate an externally owned process. Use stop_debug for passive detach.");
                     using var lease = terminatingSlot.TryAcquire();
                     if (lease is null) return LegacyError("No active debug session.");
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var restore = terminatingSlot.RevokeStealthRestore();
                     _legacyStopping = true;
                     _legacyGate.Release();
                     gateHeld = false;
@@ -2756,6 +2822,7 @@ internal static partial class Program
                     try
                     {
                         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
+                        await restore.ConfigureAwait(false);
                         outcome = await terminatingSession.TerminateLegacyAsync(linked.Token).ConfigureAwait(false);
                     }
                     finally
@@ -2787,6 +2854,7 @@ internal static partial class Program
                 }
                 if (name == StopDebug && _legacyAttachSession is not null && _legacyAttachSlot is { } attachedSlot)
                 {
+                    var passiveSession = _legacyAttachSession;
                     _legacyAttachClosing = true;
                     _legacySessionGeneration++;
                     _legacyInspectionSessionId = null;
@@ -2830,6 +2898,10 @@ internal static partial class Program
                         if (retiringOutput?.Buffer.Snapshot(false, null).Length > 0) idleGeneration.Observe("output");
                         idleGeneration.Observe("thread");
                         _legacyResources.Publish(idleGeneration);
+                        if (passiveSession.PassiveAdapterStopped && !smokeDrainPending)
+                            return cleanupForce ? LegacyCleanupResult(cleanupObservations!, true,
+                                    "Debugger adapter stopped; CLR detach is unconfirmed.", "idle") :
+                                LegacyResponseWithMessage(new { success = true }, "idle", "Debugger adapter stopped; CLR detach is unconfirmed.");
                         return cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")
                             : LegacyUncertainError("CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
@@ -3322,7 +3394,26 @@ internal static partial class Program
                     return LegacyExecution("terminated", null, null, false,
                         content.TryGetProperty("exitCode", out var exit) ? exit.GetInt32() : null);
                 if (name == ContinueExecution && kind == "continue_timed_out")
-                    return LegacyExecution("unknown", null, content.GetProperty("threadId").GetInt32(), true, null);
+                {
+                    var observed = LegacySnapshot(sessionId);
+                    var timedOut = ProjectLegacyTimedOutExecution(
+                        observed.State, observed.Reason, observed.ThreadId, observed.ExitCode);
+                    if (timedOut.State == "running")
+                        return new CallToolResult
+                        {
+                            IsError = false,
+                            ResultType = context.JsonRpcRequest.Context?.ProtocolVersion == "2026-07-28" ? "complete" : null,
+                            Content = [new TextContentBlock { Text = JsonSerializer.Serialize(new
+                            {
+                                state = timedOut.State, reason = timedOut.Reason, thread_id = timedOut.ThreadId,
+                                timed_out = true, message = timedOut.Message,
+                                next_actions = new[] { "get_output", "pause_execution", "get_debug_state", "stop_debug" },
+                                description = "", text = "",
+                            }) }],
+                        };
+                    return LegacyExecution(timedOut.State, timedOut.Reason, timedOut.ThreadId, true,
+                        timedOut.ExitCode, message: timedOut.Message);
+                }
                 return LegacyError($"Native operation outcome: {kind ?? "unknown"}.", observedState);
             }
             finally
@@ -3621,7 +3712,7 @@ internal static partial class Program
                     finally { _legacyGate.Release(); }
                 }
                 lease?.Dispose();
-                if (!callerClassifies && close && slot is not null) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (!callerClassifies && close && slot is not null) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -4881,7 +4972,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -5115,7 +5206,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (close) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -5151,6 +5242,46 @@ internal static partial class Program
             return ("unknown", null, null, null);
         }
 
+        /// <summary>
+        /// Whether the public state may claim the debuggee is alive, from this session's own
+        /// retained state only - never from a fresh process inspection.
+        ///
+        /// The released wheel (src/netcoredbg_mcp/session/state.py, SessionState.to_dict)
+        /// reports alive whenever it holds a debuggee PID and the session is neither idle nor
+        /// terminated, and null only while the execution outcome is itself unknown. An idle
+        /// or terminated session is dead. Projecting null for a live PID is a defect, not a
+        /// variant: a caller cannot tell a running console from an unknown one.
+        /// </summary>
+        internal static bool? LegacyAliveness(string state, int? debuggeePid) => state switch
+        {
+            "unknown" => null,
+            "idle" or "terminated" => false,
+            _ => debuggeePid is not null,
+        };
+
+        /// <summary>
+        /// The public reply for a resume whose bounded wait ended without a stop.
+        ///
+        /// The wait's own addressee thread is stale once execution resumed, so it is not
+        /// echoed back. What the caller may rely on is the state this session actually
+        /// reached, read from the same retained snapshot every other reply uses. A running
+        /// program is reported running; an unknown state is reported only when the session
+        /// itself could not say, and never optimistically as running.
+        /// </summary>
+        internal static (string State, string? Reason, int? ThreadId, int? ExitCode, string Message)
+            ProjectLegacyTimedOutExecution(string observedState, string? observedReason, int? observedThreadId, int? observedExitCode) =>
+            observedState switch
+            {
+                "running" => ("running", null, null, null,
+                    "Program is still running after timeout. Breakpoint may not have been reached."),
+                "stopped" => ("stopped", observedReason, observedThreadId, observedExitCode,
+                    "Program stopped after timeout."),
+                "terminated" => ("terminated", null, null, observedExitCode,
+                    "Program terminated after timeout."),
+                _ => ("unknown", null, null, null,
+                    "The execution wait timed out; current state is unknown."),
+            };
+
         private static (string State, int? ThreadId, string? Reason, int? ExitCode) ProjectLegacyState(DapSessionState state)
         {
             if (state.Event == "stopped" && state.CurrentThreadId is null)
@@ -5166,7 +5297,7 @@ internal static partial class Program
 
         private static string[] LegacyActions(string state) => state switch
         {
-            "idle" => OperatingSystem.IsWindows() ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
+            "idle" => NetCoreDbgSession.SupportsProcessBoundAttach ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
             "stopped" => ["get_debug_state", "get_threads", "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "step_over", "step_into", "step_out", "continue_execution", "get_progress", "apply_code_change", "get_output", "get_output_tail", "search_output", "stop_debug"],
             "running" => ReleasedActions(state),
             _ => ["get_debug_state", "get_output", "get_output_tail", "stop_debug"],
@@ -5282,7 +5413,7 @@ internal static partial class Program
             lock (_lifetimeGate)
             {
                 owners = _ownedSlots.ToArray();
-                complete = _failedStartOwners.Count == 0 && _failedLaunchOwners.Count == 0 && _failedConstructedOwners.Count == 0 && _failedShimStages.Count == 0;
+                complete = _failedStartOwners.Count == 0 && _failedLaunchOwners.Count == 0 && _failedConstructedOwners.Count == 0 && _failedStartupResources.Count == 0;
             }
             var entries = new Dictionary<int, LegacyProcessEntry>();
             var capturedOwners = new (NetCoreDbgSession Session, int ForcedBefore)[owners.Length];
@@ -5332,7 +5463,7 @@ internal static partial class Program
             bool unavailable;
             lock (_lifetimeGate)
             {
-                remaining = _ownedSlots.Count + _failedStartOwners.Count + _failedLaunchOwners.Count + _failedConstructedOwners.Count + _failedShimStages.Count;
+                remaining = _ownedSlots.Count + _failedStartOwners.Count + _failedLaunchOwners.Count + _failedConstructedOwners.Count + _failedStartupResources.Count;
                 unavailable = _shutdownRequested || HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _buildActive || _starts != 0;
             }
             var complete = success && remaining == 0 && !unavailable;
@@ -5354,7 +5485,7 @@ internal static partial class Program
             };
             var state = stateOverride ?? LegacySnapshot().State;
             return complete
-                ? LegacyResponseWithMessage(data, state, "Cleanup complete; the count includes only confirmed forced roots.")
+                ? LegacyResponseWithMessage(data, state, reason ?? "Cleanup complete; the count includes only confirmed forced roots.")
                 : LegacyUncertainError(error, state, data);
         }
 
@@ -5472,9 +5603,9 @@ internal static partial class Program
         }
 
         private static CallToolResult LegacyExecution(string state, string? reason, int? threadId, bool timedOut, int? exitCode,
-            LegacyExecutionLocation? location = null) =>
+            LegacyExecutionLocation? location = null, string? message = null) =>
             Result(new LegacyExecutionContent(state, reason, threadId, timedOut, exitCode,
-                timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed.",
+                message ?? (timedOut ? "The execution wait timed out; current state is unknown." : "Execution event observed."),
                 LegacyActions(state), location), false);
 
         private LegacyExecutionLocation? CurrentLegacyLocation(string sessionId, LegacyExecutionObservation observation) =>
@@ -5521,6 +5652,7 @@ internal static partial class Program
                 catch (Exception exception) when (exception is IOException or InvalidDataException or TimeoutException) { }
             }
         }
+
         private ProjectRootResolver? _projectRootResolver;
         internal ProjectRootResolver ProjectRootResolver
         {
@@ -5575,6 +5707,13 @@ internal static partial class Program
         {
             _beforeAttachInitializeForTest = beforeAttachInitializeForTest;
             _beforePublishForTest = beforePublishForTest;
+        }
+
+        private DebugSessionRegistry(string? debuggerPath, Action beforeLaunchMetadataForTest, TimeProvider launchMetadataClock)
+            : this(debuggerPath)
+        {
+            _beforeLaunchMetadataForTest = beforeLaunchMetadataForTest;
+            _launchMetadataClock = launchMetadataClock;
         }
 
         private DebugSessionRegistry(string? debuggerPath, Action<string, IntPtr, IntPtr> launchPhaseForTest,
@@ -5693,11 +5832,51 @@ internal static partial class Program
             };
         }
 
+        private async Task<(string? AppType, string? Warning)> CollectLegacyLaunchMetadataAsync(
+            string program, string debuggerPath, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.CompareExchange(ref _legacyLaunchMetadataRunning, 1, 0) != 0) return default;
+
+            var timeout = TimeSpan.FromMilliseconds(500);
+            var startedAt = _launchMetadataClock.GetTimestamp();
+            using var deadline = new CancellationTokenSource(timeout, _launchMetadataClock);
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            var workToken = wait.Token;
+            var work = Task.Run(() =>
+            {
+                try
+                {
+                    if (workToken.IsCancellationRequested) return default;
+                    _beforeLaunchMetadataForTest?.Invoke();
+                    return LegacyLaunchSummary.ReadMetadata(program, debuggerPath, workToken);
+                }
+                finally
+                {
+                    // A timeout only abandons the wait. The synchronous read still owns the slot.
+                    Volatile.Write(ref _legacyLaunchMetadataRunning, 0);
+                }
+            });
+            try
+            {
+                var result = await work.WaitAsync(workToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return deadline.IsCancellationRequested || _launchMetadataClock.GetElapsedTime(startedAt) >= timeout
+                    ? default : result;
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return default;
+            }
+        }
+
         private async ValueTask<CallToolResult> StartAsync(
             RequestContext<CallToolRequestParams> context,
             CancellationToken cancellationToken, IDictionary<string, JsonElement>? argumentsOverride = null, Action<string>? resourceObserver = null, LegacyRequestedLine[]? breakpointOptions = null,
             LegacyFunctionBreakpoint[]? functionBreakpoints = null, LegacyResolvedLaunch? resolvedLaunch = null, Action<LegacyResolvedLaunch>? captureResolvedLaunch = null,
-            Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default)
+            Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default,
+            bool requestedStealth = false, Action? captureForeground = null)
         {
             var arguments = argumentsOverride ?? context.Params.Arguments;
             if (!TryReadProgram(arguments, out var program, out var hasProgram)
@@ -5859,6 +6038,8 @@ internal static partial class Program
                     }
                 }
 
+                startupCancellation.Token.ThrowIfCancellationRequested();
+                captureForeground?.Invoke();
                 if (preBuild.Enabled)
                 {
                     if (!DapBuildCoordinator.TryCreatePlan(projectRoot, preBuild.Project, preBuild.Configuration, out var plan))
@@ -5915,11 +6096,17 @@ internal static partial class Program
                     { return Error("start_debug_program_unavailable", "START_DEBUG_PROGRAM_UNAVAILABLE"); }
                 }
 
-                if (profile.Environment is not null)
+                var legacyDefaultCwd = cleanupAuthority.IsLegacy && launchOptions?.WorkingDirectory is null
+                    ? Path.GetDirectoryName(program!) : null;
+                if (legacyDefaultCwd is not null || profile.Environment is not null)
                 {
                     launchOptions = launchOptions is null
-                        ? new DapLaunchOptions(null, null, null, null, profile.Environment)
-                        : launchOptions with { Environment = profile.Environment };
+                        ? new DapLaunchOptions(legacyDefaultCwd, null, null, null, profile.Environment)
+                        : launchOptions with
+                        {
+                            WorkingDirectory = legacyDefaultCwd ?? launchOptions.WorkingDirectory,
+                            Environment = profile.Environment ?? launchOptions.Environment,
+                        };
                 }
                 if (launchOptions?.Environment is { } environment
                     && environment.TryGetValue("PATH", out var pathOverride) && pathOverride is null
@@ -5995,8 +6182,11 @@ internal static partial class Program
                         return Error("debugger_package_invalid", "DEBUGGER_PACKAGE_INVALID");
                     }
                 }
+                var launchMetadata = captureResolvedLaunch is null ? default :
+                    await CollectLegacyLaunchMetadataAsync(program!, launchDebuggerPath, startupCancellation.Token).ConfigureAwait(false);
                 var token = CreateToken();
                 binding = new NativeSceneSessionBinding(token, _bridgePath, _artifactRoot, _supportsNativeSceneCapture);
+                if (captureResolvedLaunch is not null) startupCancellation.Token.ThrowIfCancellationRequested();
                 adapterStartAttempted?.Invoke();
                 session = await NetCoreDbgSession.StartAsync(
                     launchDebuggerPath,
@@ -6021,7 +6211,7 @@ internal static partial class Program
                     session.StopForOwnerAsync,
                     () => DisposeSlotResourcesAsync(session, binding, ownedFrameSource),
                     () => RemoveSlot(token, session, binding, slot!, output))
-                { FrameSource = ownedFrameSource };
+                { FrameSource = ownedFrameSource, RequestedStealth = requestedStealth };
                 lock (_lifetimeGate)
                 {
                     if (_shutdownRequested)
@@ -6052,7 +6242,7 @@ internal static partial class Program
                 {
                     OnRetirementRequested(token, session);
                 }
-                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile));
+                captureResolvedLaunch?.Invoke(new LegacyResolvedLaunch(projectRoot, program!, profile, launchMetadata.AppType, launchMetadata.Warning));
 
                 var metadata = profile.Metadata;
                 return Result(new StartDebugSuccessContent(
@@ -6236,15 +6426,7 @@ internal static partial class Program
             if (!isUsable)
             {
                 if (_slots.TryGetValue(sessionId!, out var slot))
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                    await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
                 else if (TryRemoveUnownedSession(sessionId!, session))
                 {
                     await RemoveNativeSceneBindingAsync(sessionId!).ConfigureAwait(false);
@@ -6393,16 +6575,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -6458,11 +6631,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try { await slot.CloseAndDrainAsync().ConfigureAwait(false); }
-                    catch (Exception) { }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -6525,16 +6694,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
         private async ValueTask<CallToolResult> GetCallStackAsync(
@@ -6615,16 +6775,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -6833,7 +6984,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7056,16 +7207,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7097,7 +7239,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (close) { try { await slot.CloseAndDrainAsync().ConfigureAwait(false); } catch (Exception) { } }
+                if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7186,16 +7328,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7270,16 +7403,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7338,11 +7462,7 @@ internal static partial class Program
             finally
             {
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try { await slot.CloseAndDrainAsync().ConfigureAwait(false); }
-                    catch (Exception) { }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7487,16 +7607,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7754,16 +7865,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7825,16 +7927,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7865,11 +7958,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, caller));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try { await slot.CloseAndDrainAsync().ConfigureAwait(false); }
-                    catch (Exception) { }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -7964,16 +8053,7 @@ internal static partial class Program
             {
                 _stepOverRequests.TryRemove(new KeyValuePair<RequestId, CancellationTokenSource>(requestId, callerCancellation));
                 lease.Dispose();
-                if (closeAfterLease)
-                {
-                    try
-                    {
-                        await slot.CloseAndDrainAsync().ConfigureAwait(false);
-                    }
-                    catch (Exception)
-                    {
-                    }
-                }
+                if (closeAfterLease) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
             }
         }
 
@@ -8376,11 +8456,11 @@ internal static partial class Program
                 }
             }
             NetCoreDbgSession.FailedConstructedLaunchOwner[] failedConstructed;
-            PendingShimStage[] failedStages;
+            PendingStartupResource[] failedStages;
             lock (_lifetimeGate)
             {
                 failedConstructed = _failedConstructedOwners.ToArray();
-                failedStages = _failedShimStages.ToArray();
+                failedStages = _failedStartupResources.ToArray();
             }
             foreach (var owner in failedConstructed)
             {
@@ -8395,8 +8475,8 @@ internal static partial class Program
             {
                 try
                 {
-                    await Task.Run(owner.Cleanup).ConfigureAwait(false);
-                    lock (_lifetimeGate) { _failedShimStages.Remove(owner); _failedShimAuthorities.Remove(owner); }
+                    await owner.CleanupAsync().ConfigureAwait(false);
+                    lock (_lifetimeGate) { _failedStartupResources.Remove(owner); _failedStartupResourceAuthorities.Remove(owner); }
                 }
                 catch (Exception retryFailure) { (retryFailures ??= []).Add(retryFailure); }
             }
@@ -8571,6 +8651,8 @@ internal static partial class Program
             {
                 var state = session.State;
                 if (state.Event is "exited" or "terminated") output.RetirementState = state;
+                if (slot.IsAttached && _ownedSlots.TryGetValue(token, out var owner) && ReferenceEquals(owner.Slot, slot))
+                    _ownedSlots.Remove(token);
                 _slots.TryRemove(new KeyValuePair<string, SessionSlot>(token, slot));
                 _sessions.TryRemove(new KeyValuePair<string, NetCoreDbgSession>(token, session));
                 _nativeSceneBindings.TryRemove(new KeyValuePair<string, NativeSceneSessionBinding>(token, binding));
@@ -8673,11 +8755,10 @@ internal static partial class Program
             }
 
             var unconfirmed = session is not null &&
-                (disposeFailure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException ||
-                 (stopFailure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException && disposeFailure is not null));
+                (IsRetryableOwnerCleanup(disposeFailure) || (disposeFailure is not null && IsRetryableOwnerCleanup(stopFailure)));
             if (unconfirmed) RetainFailedStartOwner(session!, cleanupAuthority);
             var genuine = new[] { stopFailure, bindingFailure, disposeFailure }
-                .Where(static failure => failure is not null and not NetCoreDbgSession.WindowsJobCleanupUnconfirmedException)
+                .Where(static failure => failure is not null && !IsRetryableOwnerCleanup(failure))
                 .Cast<Exception>().ToArray();
             if (genuine.Length != 0) RecordStartCleanupFailure(genuine.Length == 1 ? genuine[0] : new AggregateException(genuine));
             if (unconfirmed)
@@ -8686,21 +8767,56 @@ internal static partial class Program
             if (genuine.Length > 1) throw new AggregateException(genuine);
         }
 
+        private static bool IsRetryableOwnerCleanup(Exception? failure) =>
+            failure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException or NetCoreDbgSession.AttachResourceCleanupUnconfirmedException;
+
         private void RetainShimStage(NativeShimStage stage, CleanupAuthority authority)
         {
-            var owner = new PendingShimStage(stage);
+            RetainStartupResource(stage.Cleanup, authority);
+            ReportProvisioningDiagnostic($"Debugger shim stage cleanup is unconfirmed at {JsonSerializer.Serialize(stage.RootPath)}; retry owner cleanup before removing it.");
+        }
+
+        private void RetainStartupResource(Action release, CleanupAuthority authority) =>
+            RetainStartupResource(() => Task.Run(release), authority);
+
+        private void RetainStartupResource(Func<Task> release, CleanupAuthority authority)
+        {
+            var owner = new PendingStartupResource(release);
             lock (_lifetimeGate)
             {
-                _failedShimStages.Add(owner);
-                _failedShimAuthorities.Add(owner, authority);
+                _failedStartupResources.Add(owner);
+                _failedStartupResourceAuthorities.Add(owner, authority);
             }
-            ReportProvisioningDiagnostic($"Debugger shim stage cleanup is unconfirmed at {JsonSerializer.Serialize(stage.RootPath)}; retry owner cleanup before removing it.");
         }
 
         private void RecordStartupCleanupException(DapStartupCleanupException exception, CleanupAuthority authority)
         {
-            if (exception.RetainedSession is { } session) RetainFailedStartOwner(session, authority);
-            else RecordStartCleanupFailure(exception);
+            _ = TryRetainAttachStartupResource(exception.StartupFailure, authority);
+            if (exception.RetainedSession is { } session)
+                RetainFailedStartOwner(session, authority);
+            else if (!TryRetainAttachStartupResource(exception.CleanupFailure, authority))
+                RecordStartCleanupFailure(exception);
+        }
+
+        private bool TryRetainAttachStartupResource(Exception failure, CleanupAuthority authority)
+        {
+            switch (failure)
+            {
+                case LinuxClrAttachPipeAdmissionCleanupException fifo:
+                    RetainStartupResource(fifo.Lease.Dispose, authority);
+                    return true;
+                case PassiveStockAdapterStageCleanupException stage:
+                    RetainStartupResource(stage.Stage.Dispose, authority);
+                    return true;
+                case NetCoreDbgSession.UnadoptedAttachCleanupException unadopted:
+                    RetainStartupResource(unadopted.Retry, authority);
+                    return true;
+                case NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException launch:
+                    RecordFailedLaunchCleanup(launch, authority);
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         private void RecordFailedLaunchCleanup(NetCoreDbgSession.WindowsProcessTreeOwnership.FailedLaunchCleanupException exception, CleanupAuthority authority)
@@ -8733,15 +8849,6 @@ internal static partial class Program
             }
         }
 
-        private static async Task DrainAttachedSessionAsync(NetCoreDbgSession session)
-        {
-            try { await session.DisconnectAttachOnceAsync(CancellationToken.None).ConfigureAwait(false); }
-            catch (Exception) { }
-            if (session.AttachMayHaveDispatched)
-                await session.WaitForAttachTargetExitAsync().ConfigureAwait(false);
-            await session.StopForOwnerAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-
         private sealed class SessionCleanupUnconfirmedException(Exception inner)
             : InvalidOperationException("Debug session cleanup is unconfirmed.", inner)
         { }
@@ -8754,6 +8861,7 @@ internal static partial class Program
             private readonly Func<ValueTask> _dispose;
             private readonly Action _remove;
             private readonly Func<Task>? _attachDrain;
+            private readonly Action? _closeAttachAdmission;
             private readonly CancellationTokenSource _abort = new();
             private CancellationTokenRegistration? _cancellationRegistration;
             private CancellationToken _externalCloseCancellation;
@@ -8764,23 +8872,87 @@ internal static partial class Program
             private int _leases;
             private bool _closed;
             private bool _abortDisposed;
+            private bool _legacyLaunchPublished;
+            private bool _legacyStealthEffective;
+            private CancellationTokenSource? _stealthRestoreStop;
+            private Task? _stealthRestoreCancellation;
+            private Task? _stealthRestore;
 
             internal SessionSlot(
                 TimeSpan drainTimeout,
                 Func<CancellationToken, Task> stop,
                 Func<ValueTask> dispose,
-                Action remove, Func<Task>? attachDrain = null)
+                Action remove, Func<Task>? attachDrain = null, Action? closeAttachAdmission = null)
             {
                 _drainTimeout = drainTimeout;
                 _stop = stop;
                 _dispose = dispose;
                 _remove = remove;
                 _attachDrain = attachDrain;
+                _closeAttachAdmission = closeAttachAdmission;
             }
 
             internal bool IsClosing { get { lock (_gate) return _closed; } }
             internal bool IsAttached => _attachDrain is not null;
             internal PinnedFrameSourceRoot? FrameSource { get; init; }
+            internal bool RequestedStealth { get; init; }
+            internal bool LegacyStealthEffective => Volatile.Read(ref _legacyStealthEffective);
+
+            internal bool TryPublishLegacyLaunch(Action publish, Func<Func<CancellationToken, Task>?>? createRestore)
+            {
+                lock (_gate)
+                {
+                    if (_closed || IsAttached || _legacyLaunchPublished) return false;
+                    _legacyLaunchPublished = true;
+                    var effective = RequestedStealth && OperatingSystem.IsWindows();
+                    Volatile.Write(ref _legacyStealthEffective, effective);
+                    publish();
+                    if (effective && createRestore?.Invoke() is { } restore)
+                    {
+                        var stop = new CancellationTokenSource();
+                        _stealthRestoreStop = stop;
+                        _stealthRestore = Task.Run(() => restore(stop.Token));
+                    }
+                    return true;
+                }
+            }
+
+            internal bool TryRestoreStealthForeground(Func<bool> restore)
+            {
+                lock (_gate) return !_closed && _legacyStealthEffective && _stealthRestoreStop is { IsCancellationRequested: false } && restore();
+            }
+
+            internal Task RevokeStealthRestore()
+            {
+                lock (_gate)
+                {
+                    if (_stealthRestoreStop is { IsCancellationRequested: false } stop)
+                        _stealthRestoreCancellation = stop.CancelAsync();
+                    return _stealthRestore ?? Task.CompletedTask;
+                }
+            }
+
+            internal async Task<bool> HandoffStealthRestoreAsync(Func<bool> current, CancellationToken token)
+            {
+                Task restore;
+                lock (_gate)
+                {
+                    if (_closed || token.IsCancellationRequested || !current() || token.IsCancellationRequested) return false;
+                    restore = RevokeStealthRestore();
+                }
+                await restore.WaitAsync(token).ConfigureAwait(false);
+                lock (_gate) return !_closed && !token.IsCancellationRequested && current();
+            }
+
+            internal bool TryEndLegacyStealth(Func<bool> current)
+            {
+                lock (_gate)
+                {
+                    if (_closed || _stealthRestore is { IsCompletedSuccessfully: false } || !current()) return false;
+                    Volatile.Write(ref _legacyStealthEffective, false);
+                    return true;
+                }
+            }
 
             internal bool TryGrantProviderWrite(Func<bool> grant)
             {
@@ -8816,7 +8988,9 @@ internal static partial class Program
                         return _closeTask;
                     }
 
+                    _closeAttachAdmission?.Invoke();
                     _closed = true;
+                    RevokeStealthRestore();
                     drained = _leases == 0
                         ? Task.CompletedTask
                         : (_drained ??= new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
@@ -8918,12 +9092,30 @@ internal static partial class Program
 
             private async Task StopLaunchedOnceAsync(Task drained)
             {
-                _remove();
-                var drainExpired = await Task.WhenAny(drained, Task.Delay(_drainTimeout)).ConfigureAwait(false) != drained;
-                if (drainExpired) _abort.Cancel();
-                await drained.ConfigureAwait(false);
-                await _stop(_abort.IsCancellationRequested ? _abort.Token : CancellationToken.None).ConfigureAwait(false);
-                lock (_gate) _externalCloseCancellation.ThrowIfCancellationRequested();
+                try
+                {
+                    if (_stealthRestore is { } restore)
+                    {
+                        try { await Task.WhenAll(restore, _stealthRestoreCancellation!).ConfigureAwait(false); }
+                        finally
+                        {
+                            lock (_gate)
+                            {
+                                _stealthRestoreStop!.Dispose();
+                                _stealthRestoreStop = null;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    _remove();
+                    var drainExpired = await Task.WhenAny(drained, Task.Delay(_drainTimeout)).ConfigureAwait(false) != drained;
+                    if (drainExpired) _abort.Cancel();
+                    await drained.ConfigureAwait(false);
+                    await _stop(_abort.IsCancellationRequested ? _abort.Token : CancellationToken.None).ConfigureAwait(false);
+                    lock (_gate) _externalCloseCancellation.ThrowIfCancellationRequested();
+                }
             }
 
             private async Task DisposeForCloseAsync()
@@ -10070,6 +10262,7 @@ internal static partial class Program
                 Tool("ui_resize_window", "Resize a window to the given dimensions via TransformPattern.\n\n        Returns {resized: false, reason: \"...\"} if the window cannot be resized\n        (CanResize = false). Does NOT raise an exception in that case.\n\n        Args:\n            width: Target window width in pixels.\n            height: Target window height in pixels.\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"height":{"title":"Height","type":"integer"},"width":{"title":"Width","type":"integer"},"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"required":["width","height"],"title":"ui_resize_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_close_window", "Close a top-level window via WindowPattern.\n\n        Closing the selected window invalidates operations on it.\n\n        Args:\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_close_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_restore_window", "Restore a minimized or maximized window to normal state via WindowPattern.\n\n        Args:\n            window_title: Match a unique partial title, or omit to use the explicitly selected window, otherwise the initial bound window.\n        ", """{"properties":{"window_title":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Window Title"}},"title":"ui_restore_windowArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool("ui_hover", "Report why physical hover is unavailable. In stealth mode, use ui_bring_to_front first.", """{"type":"object","properties":{"automation_id":{"type":["string","null"],"default":null},"name":{"type":["string","null"],"default":null},"control_type":{"type":["string","null"],"default":null},"root_id":{"type":["string","null"],"default":null},"xpath":{"type":["string","null"],"default":null},"timeout_ms":{"type":"integer","default":5000}},"additionalProperties":false}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_bring_to_front", "Request foreground once and report the final point-in-time evidence.", """{"properties":{},"title":"ui_bring_to_frontArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_set_focus", "Set keyboard focus on the verified control in the owned window. XPath can confirm an exact attribute alongside an ordinary selector; it cannot select a control by itself.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_set_focusArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
                 Tool("ui_focus", "Read bounded focus evidence for a selector without moving focus.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action"],"title":"ui_focusArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
@@ -10084,7 +10277,7 @@ internal static partial class Program
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSelectItems, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSelectItems, FlaUIBridge.Commands.NativeUiActionContract.SchemaSelectItems, new ToolAnnotations { OpenWorldHint = false }),
                 Tool("ui_invoke", "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.", FlaUIBridge.Commands.NativeUiActionContract.SchemaInvoke, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return an inline PNG of the last observed main window. Refuses a changed window, resize, persistent evidence or another format.", """{"type":"object","properties":{"format":{"const":"png"},"max_width":{"type":"integer","minimum":1,"maximum":1568,"default":1568}},"required":["format"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode true is unsupported.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"const":false}},"required":["program"],"additionalProperties":false}"""),
+                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("run_runtime_smoke", "Run an admitted native file.json or output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
@@ -10100,7 +10293,7 @@ internal static partial class Program
                 Tool("runtime_smoke_mark_event_cursor", "Mark an owned native lifecycle cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_event_delta", "Read lifecycle events after an owned cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_cleanup_contract", "Check native runtime-smoke cleanup; unconfirmed cleanup remains blocked.", """{"type":"object","properties":{},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("attach_debug", "Attach to an existing Windows process. Stop reports unconfirmed CLR detach; do not attach to a process that cannot be lost.", """{"type":"object","properties":{"process_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["process_id"],"additionalProperties":false}"""),
+                Tool("attach_debug", "Attach to an existing local process (Windows or qualified Linux x64 stock CLR transport). Stop never terminates an attached target; CLR detach may remain unconfirmed.", """{"type":"object","properties":{"process_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["process_id"],"additionalProperties":false}"""),
                 Tool("restart_debug", "Restart with the saved launch configuration; rebuild defaults to true and requires build_project.", """{"type":"object","properties":{"rebuild":{"type":"boolean","default":true}},"additionalProperties":false}"""),
                 Tool("terminate_debug", "Terminate the owned debuggee or disconnect if terminate is unsupported.", """{"type":"object","properties":{},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true }),
                 Tool("apply_code_change", "Apply sequential same-line Edit-and-Continue deltas while the source and observed module state remain compatible. Windows and an EnC-enabled debugger are required; unconfirmed outcomes are not retried.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"edits":{"type":"array","items":{"type":"object","properties":{"start_line":{"type":"integer"},"end_line":{"type":"integer"},"new_text":{"type":"string"}},"required":["start_line","end_line","new_text"]}}},"required":["file","edits"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }, dictionaryOutput: true),

@@ -47,6 +47,12 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-transport' && 'Linux stock CLR transport / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'restart' && 'Installed owned restart / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'cleanup' && 'Installed owned cleanup / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'compound' && 'Single-install lifecycle evidence / NCD-037' ||
+      inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'qualification' && 'Native replacement / NCD-037' || inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
@@ -62,7 +68,7 @@ on:
   workflow_dispatch:
     inputs:
       card:
-        description: Installed contract to exercise
+        description: Installed contract or lifecycle diagnostic to exercise
         type: choice
         options:
           [
@@ -72,6 +78,7 @@ on:
             NCD-035,
             NCD-029,
             NCD-030,
+            NCD-037,
             NCD-033,
             NCD-038,
             NCD-039,
@@ -192,6 +199,34 @@ on:
         description: Expression check mode (auto checks without starting installed peers)
         default: auto
         options: [auto, preflight, qualification]
+      lifecycle_journey:
+        description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
+        type: choice
+        options:
+          [
+            full,
+            compound,
+            qualification,
+            observations,
+            launch-options,
+            restart,
+            attach,
+            attach-managed,
+            owner-tools,
+            mux,
+            cleanup,
+            shim-alternate,
+            stealth,
+            stop-overlap,
+            linux-clr-transport,
+            linux-clr-detach,
+          ]
+        default: qualification
+      lifecycle_platform:
+        description: Limit a lifecycle diagnostic to the affected system
+        type: choice
+        options: [all, windows-x64, linux-x64]
+        default: all
 
 permissions:
   actions: read
@@ -1781,3 +1816,265 @@ jobs:
           }
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
+
+  lifecycle-linux-clr-transport:
+    name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require the Linux lifecycle platform
+        if: inputs.lifecycle_platform != 'linux-x64'
+        run: |
+          echo 'Select lifecycle_platform=linux-x64 for linux-clr-transport.' >&2
+          exit 1
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check the stock transport witness without starting a process
+        run: |
+          python -m pip install psutil==7.2.2 pytest==9.0.2
+          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_linux_clr_attach.py
+      - name: Observe the requested stock CLR phase on the original fixture
+        env:
+          JOURNEY: ${{ inputs.lifecycle_journey }}
+        run: >-
+          python -m tests.native_linux_clr_attach --journey "$JOURNEY" --platform linux-x64
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Retain stock DAP and original fixture observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-037-clr-transport-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-037-clr-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+  lifecycle:
+    name: ${{ inputs.lifecycle_journey == 'qualification' && 'NCD-037' || inputs.lifecycle_journey == 'compound' && 'NCD-037 compound' || 'NCD-037 diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ (inputs.lifecycle_journey == 'compound' || inputs.lifecycle_journey == 'qualification') && 180 || 60 }}
+    env:
+      LIFECYCLE_JOURNEY: ${{ inputs.lifecycle_journey == 'qualification' && 'compound' || inputs.lifecycle_journey || 'full' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON((inputs.lifecycle_journey == 'qualification' || !inputs.lifecycle_platform || inputs.lifecycle_platform == 'all') && '["windows-x64","linux-x64"]' || format('[{0}]', toJSON(inputs.lifecycle_platform))) }}
+    steps:
+      - name: Check out the exact run source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up the .NET SDKs
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Set up Python for the external diagnostic driver
+        if: inputs.lifecycle_journey != 'attach-managed'
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the pinned runner dependencies
+        if: inputs.lifecycle_journey != 'attach-managed'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install uv==0.13.5 psutil==7.2.2
+
+      - name: Check legacy liveness and resume contracts on the isolated Windows worker
+        if: matrix.platform == 'windows-x64' && inputs.lifecycle_journey == 'observations'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyPublicProjectionTests|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchCompatibility_InspectsWithoutClaimingAShimSwap'
+
+      - name: Verify that concurrent stop and shutdown share one passive detach
+        if: matrix.platform == 'windows-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed' || env.LIFECYCLE_JOURNEY == 'compound')
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyAttach_ConcurrentStopAndShutdownJoinOneDetach|FullyQualifiedName~LegacyAttach_CloseBeforeAdmissionNeverWritesAttachLater|FullyQualifiedName~LegacyAttach_LateReplyStillAllowsOnePassiveDisconnect|FullyQualifiedName~LegacyAttach_JobDrainRetryDoesNotReplayDisconnect|FullyQualifiedName~LegacyAttach_TargetExitDuringPendingHandshakeDoesNotForceAdapter|FullyQualifiedName~LegacyAttach_ConfigurationRefusedWithoutAttachReply_SendsOnePassiveDisconnect|FullyQualifiedName~LegacyCompat_Attach_ThreadsEofReturnsBeforeTargetExits|FullyQualifiedName~LegacyCompat_Attach_TerminateRefusalRetainsOwnerUntilExternalTargetExits|FullyQualifiedName~LegacyCleanupProcesses_AttachedTargetSurvivesUnconfirmedDetachAndRetry|FullyQualifiedName~PassiveStockAdapterStageTests'
+          --logger 'console;verbosity=normal' --logger 'trx;LogFileName=attach.trx'
+          --results-directory "${{ runner.temp }}/ncd-037-managed"
+
+      - name: Verify Linux admission, original CLR FIFO leases and their cleanup without a desktop
+        if: matrix.platform == 'linux-x64' && (inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed' || env.LIFECYCLE_JOURNEY == 'compound')
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LinuxClrAttachPipeLeaseTests|FullyQualifiedName~LegacyCompat_IdleDebugState_ContainsTheIdleResourceStateAndAvailableActions|FullyQualifiedName~PassiveStockAdapterStageTests'
+          --logger 'trx;LogFileName=attach.trx' --results-directory "${{ runner.temp }}/ncd-037-managed"
+
+      - name: Verify optional launch metadata never strands an owner
+        if: inputs.lifecycle_journey == 'attach-managed' || env.LIFECYCLE_JOURNEY == 'compound'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --no-build -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyStartDebug_OptionalMetadataTimeoutOrCancellationDoesNotStrandOwner|FullyQualifiedName~LegacyLaunchSummaryTests|FullyQualifiedName~LegacyLaunchCompatibilityTests|FullyQualifiedName~LegacyLaunchCompatibility_InspectsWithoutClaimingAShimSwap'
+
+      - name: Check merged restart, timeout and stopped-location contracts without a desktop
+        if: inputs.lifecycle_journey == 'restart'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --disable-build-servers -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyCompat_Restart|FullyQualifiedName~LegacyCompat_ExecutionLocation_|FullyQualifiedName~LegacyPublicProjectionTests|FullyQualifiedName~LegacyCompat_Variables_SelectsTheRequestedSubsetBeforePaging'
+
+      - name: Verify retained ownership after a controlled root-termination refusal
+        if: matrix.platform == 'windows-x64' && (inputs.lifecycle_journey == 'cleanup' || env.LIFECYCLE_JOURNEY == 'compound')
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyCleanupProcesses_RootTerminationFailureRetainsOwnerUntilRetry'
+          --logger 'console;verbosity=normal' --logger 'trx;LogFileName=cleanup.trx'
+          --results-directory "${{ runner.temp }}/ncd-037-managed"
+
+      - name: Verify the released default launch working directory
+        if: env.LIFECYCLE_JOURNEY == 'launch-options' || env.LIFECYCLE_JOURNEY == 'compound'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyStartDebug_ResolvesRelativeExecutableAndWorkingDirectory'
+
+      - name: Check stealth admission and cleanup before the optional desktop witness
+        if: env.LIFECYCLE_JOURNEY == 'stealth' || env.LIFECYCLE_JOURNEY == 'compound'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~Stealth|FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~NativeSceneObservedWindowCaptureTests'
+
+      - name: Prepare hosted WPF stealth witness prerequisites
+        if: matrix.platform == 'windows-x64' && (env.LIFECYCLE_JOURNEY == 'stealth' || env.LIFECYCLE_JOURNEY == 'compound')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) {
+            throw 'Stealth observation requires an isolated interactive desktop.'
+          }
+          python -m pip install Pillow==12.2.0
+          'PARITY_STEALTH_HOSTED=1' >> $env:GITHUB_ENV
+
+      - name: Resolve the exact lifecycle matrix job
+        if: always() && !cancelled() && (env.LIFECYCLE_JOURNEY == 'compound' || env.LIFECYCLE_JOURNEY == 'stealth')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIFECYCLE_PLATFORM: ${{ matrix.platform }}
+          EVIDENCE_INPUT: ${{ inputs.lifecycle_journey }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
+          $label = switch ($env:EVIDENCE_INPUT) { 'qualification' { 'NCD-037' } 'compound' { 'NCD-037 compound' } default { 'NCD-037 diagnostic' } }
+          $match = @($jobs.jobs | Where-Object { $_.name -ceq "$label / $env:LIFECYCLE_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT -and $_.status -ceq 'in_progress' })
+          if ($match.Count -ne 1 -or [long]$match[0].id -le 0) { throw 'Wrong lifecycle run/job identity.' }
+          "NCD037_LIFECYCLE_JOB_ID=$($match[0].id)" >> $env:GITHUB_ENV
+
+      - name: Bind managed retry observations to this job
+        if: env.LIFECYCLE_JOURNEY == 'compound'
+        shell: pwsh
+        run: python -m tests.native_lifecycle_managed_evidence ${{ matrix.platform }} $env:NCD037_LIFECYCLE_JOB_ID
+
+      - name: Run the two-sided lifecycle diagnostic
+        if: ${{ !cancelled() && inputs.lifecycle_journey != 'attach-managed' && (success() || env.LIFECYCLE_JOURNEY == 'compound') }}
+        env:
+          PARITY_CARD: NCD-037
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $jobArgs = @()
+          if ($env:LIFECYCLE_JOURNEY -in @('compound', 'stealth')) {
+            $jobArgs = @('--job-id', $env:NCD037_LIFECYCLE_JOB_ID)
+          }
+          python -m tests.native_lifecycle_driver --journey $env:LIFECYCLE_JOURNEY --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT @jobArgs
+
+      - name: Preserve same-job managed lifecycle observations
+        if: always() && (env.LIFECYCLE_JOURNEY == 'compound' || inputs.lifecycle_journey == 'attach' || inputs.lifecycle_journey == 'attach-managed' || inputs.lifecycle_journey == 'cleanup')
+        shell: pwsh
+        run: |
+          $results = Join-Path $env:RUNNER_TEMP 'ncd-037-managed'
+          if (Test-Path -LiteralPath $results -PathType Container) {
+            $directory = Join-Path $env:RUNNER_TEMP "ncd-037-lifecycle-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+            Move-Item -LiteralPath $results -Destination (Join-Path $directory 'managed')
+          }
+
+      - name: Replay the exact lifecycle behavior and frozen option evidence
+        if: inputs.lifecycle_journey == 'qualification'
+        shell: pwsh
+        run: python -m tests.native_lifecycle_qualification assemble ${{ matrix.platform }} $env:NCD037_LIFECYCLE_JOB_ID
+
+      - name: Retain raw qualifying lifecycle evidence
+        id: lifecycle-evidence
+        if: inputs.lifecycle_journey == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
+          if-no-files-found: error
+          overwrite: false
+
+      - name: Retain the mandatory exact candidate package before issuing its receipt
+        id: lifecycle-package
+        if: inputs.lifecycle_journey == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+
+      - name: Print the qualified lifecycle receipt
+        if: inputs.lifecycle_journey == 'qualification'
+        shell: pwsh
+        env:
+          NCD037_ARCHIVE_DIGEST: ${{ steps.lifecycle-evidence.outputs.artifact-digest }}
+          NCD037_PACKAGE_ARCHIVE_DIGEST: ${{ steps.lifecycle-package.outputs.artifact-digest }}
+        run: python -m tests.native_lifecycle_qualification receipt ${{ matrix.platform }} $env:NCD037_LIFECYCLE_JOB_ID
+
+      - name: Retain the diagnostic archive, including whatever one side reached
+        if: always() && (inputs.lifecycle_journey != 'qualification' || failure())
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
+          if-no-files-found: warn
+          overwrite: false
+
+      - name: Retain the diagnostic candidate package this run built
+        if: always() && (inputs.lifecycle_journey != 'qualification' || (failure() && steps.lifecycle-package.outcome != 'success'))
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-037-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-037-lifecycle-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages
+          if-no-files-found: warn
+          compression-level: 0
+
+      - name: Read back the diagnostic summary
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $summary = Join-Path $env:RUNNER_TEMP "ncd-037-lifecycle-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $file = Join-Path $summary 'summary.json'
+          if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+            Write-Host "This run wrote no summary at $file"
+            return
+          }
+          Get-Content -LiteralPath $file -Raw
