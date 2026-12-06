@@ -909,7 +909,7 @@ async def exercise_ordered(peer: smoke.Peer, project: Path, evidence: Path, row:
     if mode == "action-limit":
         plan["budgets"] = {"max_actions": 1}
     if mode == "elapsed-limit":
-        plan["budgets"] = {"max_elapsed_seconds": 2}
+        plan["budgets"] = {"max_elapsed_seconds": ELAPSED_LIMIT}
     plan_path = project / mode / "plan.json"
     pair.save(evidence / "plan.json", plan)
     shutil.copyfile(evidence / "plan.json", plan_path)
