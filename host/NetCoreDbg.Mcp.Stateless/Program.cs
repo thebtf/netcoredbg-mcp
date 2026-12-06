@@ -4205,7 +4205,7 @@ internal static partial class Program
         {
             var v1 = LegacyRuntimeSmokeV1.IsPlan(plan);
             var hasHygiene = LegacyRuntimeSmokeFileRunner.UsesBaselineHygiene(plan);
-            var fixtureProjectRoot = LegacyRuntimeSmokeFileRunner.UsesBaselineRestore(plan) ? projectRoot : null;
+            var fixtureProjectRoot = LegacyRuntimeSmokeFileRunner.UsesFixtureRestore(plan) ? projectRoot : null;
             if (!v1 && !LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan))
             {
                 var current = CreateLegacySmokeEffect(plan, generation, sessionId, owner, hasHygiene ? RunHygiene : null, fixtureProjectRoot);
