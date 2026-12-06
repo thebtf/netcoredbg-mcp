@@ -1,3 +1,4 @@
+import json
 from copy import deepcopy
 from pathlib import Path
 
@@ -141,3 +142,112 @@ def test_native_refusal_never_substitutes_for_the_installed_reference_observatio
     assert matrix.blocked(baseline, admission=True)
     assert not matrix.blocked({**baseline, "reason": "access denied"}, admission=True)
     assert not matrix.blocked({**baseline, "run_id": "unexpected"}, admission=True)
+
+
+@pytest.fixture
+def phase_evidence():
+    marker = Path.cwd() / "state.json"
+    plan_path = marker.with_name("plan.json")
+    initial = {"generation": "first-generation", "tag": "first-tag"}
+    final = {"generation": "second-generation", "tag": "second-tag"}
+    source = {"kind": "file", "path": str(plan_path), "format": "json"}
+    validation = {"status": "PASS", "can_run": True, "validation_errors": [], "case_count": 1,
+                  "generated_case_count": 0, "plan_source": source}
+    admission = {"run_id": "one-run", "final": False, "validation": validation}
+    probes = {phase: [{"name": key, "kind": "file.json", "status": "PASS", "path": f"file.json.{key}",
+                       "jsonpath": f"$.{key}", "resolved_path": str(marker), "value": value}
+                      for key, value in state.items()]
+              for phase, state in (("before", initial), ("after", final))}
+    snapshots = {"before": {"file.json.generation": "first-generation", "file.json.tag": "first-tag"},
+                 "after": {"file.json.generation": "second-generation", "file.json.tag": "second-tag"},
+                 "diff": {"file.json.generation": {"from": "first-generation", "to": "second-generation"},
+                          "file.json.tag": {"from": "first-tag", "to": "second-tag"}}}
+    action = {"route": "wait", "status": "PASS", "idle_ms": 4000, "duration_ms": 4008}
+    transition = {"id": "observe-wait", "status": "PASS", "actions": [action], "probes": probes, **snapshots}
+    case = {"id": "phases", "status": "PASS", "actions": [action], "transitions": [transition], **snapshots}
+    result = {"run_id": "one-run", "final": True, "status": "PASS", "action_count": 1,
+              "cleanup": {"status": "PASS"}, "cases": [case], "generated_case_count": 0}
+    exchanges = [("runtime_smoke_validate_plan", {"plan_path": str(plan_path)}, validation),
+                 ("runtime_smoke_run_plan", {"plan_path": str(plan_path)}, admission),
+                 ("runtime_smoke_get_result", {"run_id": "one-run"}, result)]
+    frames = []
+    for id_, (name, args, data) in enumerate(exchanges, start=3):
+        frames += [
+            {"direction": "sent", "text": json.dumps({"jsonrpc": "2.0", "id": id_, "method": "tools/call",
+                                                       "params": {"name": name, "arguments": args}}) + "\n"},
+            {"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": id_,
+                                                           "result": {"structuredContent": {"data": data}}}) + "\n"},
+        ]
+    row = {"beforeValidation": initial, "afterValidation": initial,
+           "validationElapsed": 0.01, "terminalFile": final, "publishedFile": final, "dispatchAt": 10.0, "admittedAt": 10.1,
+           "replaceStartedAt": 11.4, "replaceEndedAt": 11.41, "resultDispatchAt": 14.6, "terminalAt": 14.7}
+    return frames, row, marker, plan_path
+
+
+def test_phase_journey_plan_and_matching_public_evidence(phase_evidence):
+    _, row, marker, _ = phase_evidence
+    plan = matrix.make_phase_plan(marker)
+    probes = plan["cases"][0]["transitions"][0]["probes"]
+    assert [probe["phase"] for probe in probes] == ["both", "both"]
+    assert {probe["path"] for probe in probes} == {str(marker)}
+    assert not any(value in json.dumps(plan) for key in ("beforeValidation", "terminalFile")
+                   for value in row[key].values())
+    assert matrix.phase_errors(*phase_evidence) == []
+
+
+@pytest.mark.parametrize("change", ["same-sample", "reversed", "phase-label", "foreign-path", "missing-diff",
+                                    "case-diff-elided", "foreign-run", "validator-action", "validator-run",
+                                    "reordered-replies", "duplicate-reply", "missing-inbound", "extra-result",
+                                    "early-publication", "late-publication", "validation-mutated-file",
+                                    "witness-contradiction", "validator-wait-duration"])
+def test_phase_journey_rejects_false_evidence(phase_evidence, change):
+    frames, row, marker, plan_path = phase_evidence
+    original = json.loads(frames[-1]["text"])
+    result = original["result"]["structuredContent"]["data"]
+    case = result["cases"][0]
+    (transition,) = case["transitions"]
+    probes = transition["probes"]
+    if change == "same-sample":
+        probes["after"] = deepcopy(probes["before"])
+    elif change == "reversed":
+        probes["before"], probes["after"] = probes["after"], probes["before"]
+    elif change == "phase-label":
+        probes["after"][0]["phase"] = "before"
+    elif change == "foreign-path":
+        probes["after"][0]["resolved_path"] = str(marker.with_name("other.json"))
+    elif change == "missing-diff":
+        transition["diff"] = {}
+    elif change == "case-diff-elided":
+        del case["diff"]
+    elif change == "foreign-run":
+        result["run_id"] = "another-run"
+    frames[-1]["text"] = json.dumps(original) + "\n"
+    if change in {"validator-action", "validator-run"}:
+        reply = json.loads(frames[1]["text"])
+        validation = reply["result"]["structuredContent"]["data"]
+        validation.update({"action_count": 1} if change == "validator-action" else {"run_created": True})
+        frames[1]["text"] = json.dumps(reply) + "\n"
+    elif change == "reordered-replies":
+        frames[1], frames[3] = frames[3], frames[1]
+    elif change == "duplicate-reply":
+        frames.append(frames[-1])
+    elif change == "missing-inbound":
+        frames[-1]["direction"] = "sent"
+    elif change == "extra-result":
+        duplicate = json.loads(frames[-2]["text"])
+        duplicate["id"] += 1
+        frames.append({"direction": "sent", "text": json.dumps(duplicate) + "\n"})
+    elif change == "early-publication":
+        row.update(replaceStartedAt=10.2, replaceEndedAt=10.21)
+    elif change == "late-publication":
+        row.update(replaceStartedAt=14.2, replaceEndedAt=14.21)
+    elif change == "validation-mutated-file":
+        row["afterValidation"] = row["terminalFile"]
+    elif change == "validator-wait-duration":
+        row["validationElapsed"] = 4.0
+    elif change == "witness-contradiction":
+        row["publishedFile"] = {**row["publishedFile"], "tag": "not-the-terminal-tag"}
+    errors = matrix.phase_errors(frames, row, marker, plan_path)
+    assert errors
+    if change in {"early-publication", "late-publication"}:
+        assert any("capture timing ambiguous" in error for error in errors)

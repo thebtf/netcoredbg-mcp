@@ -16,9 +16,9 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     private const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported after-only probes per case. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; no cleanup steps. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered declared and generated v2 cases, one transition and up to 16 supported probes per case. file.json supports before and after phases; other probes are after-only. Supports omitted action, noop, ui.noop and wait; default settle or idle_ms=0; independent action and elapsed budgets; no cleanup steps. file.json requires local regular files on Windows or Linux; debug.evaluate requires a selected stopped frame and can execute code.";
 
-    private sealed record SmokeCase(JsonObject Data, JsonObject Transition, JsonArray Probes, int? WaitMs, int SettleMs);
+    private sealed record SmokeCase(JsonObject Data, JsonObject Transition, List<JsonObject> Before, List<JsonObject> After, int? WaitMs, int SettleMs);
 
     internal static JsonObject Validate(JsonNode? plan) => Prepare(plan, out _);
 
@@ -28,7 +28,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
         result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate");
-        result["accepted_probe_phases"] = new JsonArray("after");
+        result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
         string? reason = Unsupported(plan, generated, executable);
@@ -88,13 +88,17 @@ internal static class LegacyRuntimeSmokeFileRunner
                 }
             }
             if (transition["probes"] is not JsonArray { Count: >= 1 and <= 16 } probes) return "one to 16 probes are supported";
+            var before = new List<JsonObject>();
+            var after = new List<JsonObject>();
             foreach (var node in probes)
             {
                 if (node is not JsonObject candidate) return "each probe must be an object";
                 string? reason = UnsupportedProbe(candidate);
                 if (reason is not null) return reason;
+                if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
+                if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
             }
-            executable.Add(new SmokeCase(item, transition, probes, waitMs, settleMs));
+            executable.Add(new SmokeCase(item, transition, before, after, waitMs, settleMs));
         }
         return null;
     }
@@ -122,7 +126,8 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static string? UnsupportedProbe(JsonObject probe)
     {
-        if (Text(probe["phase"]) != "after") return "only an explicit after-phase probe is supported";
+        if (Text(probe["kind"]) != "file.json" && Text(probe["phase"]) != "after")
+            return "only file.json supports before-phase observation";
         if (probe["name"] is not null && Text(probe["name"]) is null) return "probe name must be a string";
         if (Text(probe["kind"]) == "output.since")
         {
@@ -148,7 +153,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         if (Text(probe["kind"]) != "file.json") return "only file.json, output.since, output.field, and debug.evaluate probes are supported";
         if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native file observation requires Windows or 64-bit Linux";
-        if (!Only(probe, "kind", "phase", "name", "path", "jsonpath", "expected", "expect")) return "unsupported probe field";
+        if (!Only(probe, "kind", "phase", "phases", "name", "path", "jsonpath", "expected", "expect")) return "unsupported probe field";
         string? path = Text(probe["path"]);
         if (path is null || !LocalFilePath(path)) return OperatingSystem.IsWindows()
             ? "file path must be on a Windows drive reported as fixed, without device names or alternate streams"
@@ -253,30 +258,18 @@ internal static class LegacyRuntimeSmokeFileRunner
                 }
 
                 var actions = new JsonArray();
-                var observed = new JsonArray();
-                var metricClock = Stopwatch.StartNew();
+                var before = new JsonArray();
+                var after = new JsonArray();
+                var metricClock = new Stopwatch();
+                bool beforeComplete = false;
                 bool settled = false;
                 bool timedOut = false;
                 bool unknownEffect = false;
                 LegacyJsonPathException? evaluationFailure = null;
                 LinuxFileObservationSession? fileObservation = null;
-                try
+                async Task<bool> ObservePhaseAsync(List<JsonObject> probes, JsonArray results)
                 {
-                    CheckDeadline();
-                    if (item.WaitMs is int waitMs)
-                    {
-                        var actionClock = Stopwatch.StartNew();
-                        if (waitMs != 0) await Task.Delay(waitMs, executionToken).ConfigureAwait(false);
-                        CheckDeadline();
-                        actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = actionClock.ElapsedMilliseconds });
-                    }
-                    else if (item.Transition.ContainsKey("action"))
-                        actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
-                    if (item.SettleMs != 0) await Task.Delay(item.SettleMs, executionToken).ConfigureAwait(false);
-                    CheckDeadline();
-                    settled = true;
-                    metricClock.Stop();
-                    foreach (var probe in item.Probes.OfType<JsonObject>())
+                    foreach (var probe in probes)
                     {
                         CheckDeadline();
                         string kind = Text(probe["kind"])!;
@@ -295,10 +288,35 @@ internal static class LegacyRuntimeSmokeFileRunner
                         if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
                             effect?.MarkEvaluationResolved();
                         cancellationToken.ThrowIfCancellationRequested();
-                        observed.Add(observation);
+                        observation["path"] = ProbeKey(probe);
+                        results.Add(observation);
                         unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
-                        if (unknownEffect || fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null) break;
+                        if (unknownEffect || fileObservation?.CleanupFailure is not null || LinuxFileObservationOwnership.Shared.UnresolvedReason is not null) return false;
                         CheckDeadline();
+                    }
+                    return true;
+                }
+                try
+                {
+                    CheckDeadline();
+                    beforeComplete = await ObservePhaseAsync(item.Before, before).ConfigureAwait(false);
+                    if (beforeComplete)
+                    {
+                        metricClock.Start();
+                        if (item.WaitMs is int waitMs)
+                        {
+                            var actionClock = Stopwatch.StartNew();
+                            if (waitMs != 0) await Task.Delay(waitMs, executionToken).ConfigureAwait(false);
+                            CheckDeadline();
+                            actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "wait", ["idle_ms"] = waitMs, ["duration_ms"] = actionClock.ElapsedMilliseconds });
+                        }
+                        else if (item.Transition.ContainsKey("action"))
+                            actions.Add(new JsonObject { ["status"] = "PASS", ["route"] = "noop", ["duration_ms"] = 0 });
+                        if (item.SettleMs != 0) await Task.Delay(item.SettleMs, executionToken).ConfigureAwait(false);
+                        CheckDeadline();
+                        settled = true;
+                        metricClock.Stop();
+                        await ObservePhaseAsync(item.After, after).ConfigureAwait(false);
                     }
                 }
                 catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
@@ -308,7 +326,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
                 {
                     timedOut = true;
-                    observed.Clear();
+                    if (!beforeComplete) before.Clear();
+                    after.Clear();
                 }
                 finally
                 {
@@ -332,11 +351,11 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (workerReason is not null) MarkWorkerCleanupUnconfirmed(cleanup, workerReason);
                 actionCount += actions.Count;
                 long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
-                var fileBudget = new FileEvidenceBudget(observed, item.Probes);
+                var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut);
                 int priorRefs = refs.Count;
                 while (true)
                 {
-                    var (caseResult, caseStatus, caseReason) = ProjectCase(item, actions, observed, refs,
+                    var (caseResult, caseStatus, caseReason) = ProjectCase(item, actions, before, after, refs,
                         latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, unconfirmedEffect, workerReason);
                     cases.Add(caseResult);
                     status = caseStatus;
@@ -348,8 +367,10 @@ internal static class LegacyRuntimeSmokeFileRunner
                     while (refs.Count > priorRefs) refs.RemoveAt(refs.Count - 1);
                     if (fileBudget.HasValues)
                     {
-                        observed.Parent!.AsObject().Remove("after");
-                        fileBudget.BlockLargest(observed);
+                        var phases = before.Parent!.AsObject();
+                        phases.Remove("before");
+                        phases.Remove("after");
+                        fileBudget.BlockLargest();
                         continue;
                     }
                     result["case_evidence_omitted"] = true;
@@ -417,12 +438,12 @@ internal static class LegacyRuntimeSmokeFileRunner
     }
 
     private static (JsonObject Result, string Status, string Reason) ProjectCase(SmokeCase item, JsonArray actions,
-        JsonArray observed, JsonArray refs, long latency, bool settled, string? timeout, bool unknownEffect,
+        JsonArray before, JsonArray after, JsonArray refs, long latency, bool settled, string? timeout, bool unknownEffect,
         bool unconfirmedEffect, string? workerReason)
     {
         JsonObject? selectedFailure = null;
         int failureRank = 0;
-        foreach (var row in observed.OfType<JsonObject>())
+        foreach (var row in after.Concat(before).OfType<JsonObject>())
         {
             int rank = Text(row["status"]) switch { "FAIL" => 3, "BLOCKED" => 2, "IMPASSE" => 1, "PASS" => 0, _ => 2 };
             if (rank > failureRank || row["outcome_unknown"]?.GetValue<bool>() == true)
@@ -437,21 +458,30 @@ internal static class LegacyRuntimeSmokeFileRunner
         string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Evaluation outcome is unknown. Do not retry automatically."
             : workerReason ?? timeout
             ?? (status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed");
-        var after = new JsonObject();
+        var beforeValues = ProjectPhase(before, "before");
+        var afterValues = ProjectPhase(after, "after");
         var diff = new JsonObject();
-        for (int i = 0; i < observed.Count; i++)
+        if (timeout is null)
         {
-            var probe = item.Probes[i]!.AsObject();
-            var observation = observed[i]!.AsObject();
-            string kind = Text(probe["kind"])!;
-            string name = Text(probe["name"]) is { Length: > 0 } n ? n : kind;
-            string key = ProbeKey(probe);
-            observation["path"] = key;
-            JsonNode? value = observation["value"];
-            after[key] = value?.DeepClone();
-            if (value is not null) diff[key] = new JsonObject { ["from"] = null, ["to"] = value.DeepClone() };
-            if (Text(observation["evidence_ref"]) is string evidence)
-                refs.Add(new JsonObject { ["case_id"] = item.Data["id"]?.DeepClone(), ["phase"] = "after", ["probe"] = name, ["evidence_ref"] = evidence });
+            foreach (var key in beforeValues.Select(row => row.Key).Union(afterValues.Select(row => row.Key), StringComparer.Ordinal).Order(StringComparer.Ordinal))
+            {
+                var from = beforeValues[key];
+                var to = afterValues[key];
+                if (!Equal(from, to)) diff[key] = new JsonObject { ["from"] = from?.DeepClone(), ["to"] = to?.DeepClone() };
+            }
+        }
+
+        JsonObject ProjectPhase(JsonArray observations, string phase)
+        {
+            var values = new JsonObject();
+            foreach (var observation in observations.OfType<JsonObject>())
+            {
+                values[Text(observation["path"])!] = observation["value"]?.DeepClone();
+                if (Text(observation["evidence_ref"]) is string evidence)
+                    refs.Add(new JsonObject { ["case_id"] = item.Data["id"]?.DeepClone(), ["phase"] = phase,
+                        ["probe"] = observation["name"]?.DeepClone(), ["evidence_ref"] = evidence });
+            }
+            return values;
         }
         var metrics = Metrics(latency);
         var transitionResult = new JsonObject
@@ -461,10 +491,10 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["reason"] = reason,
             ["actions"] = actions.DeepClone(),
             ["metrics"] = metrics,
-            ["before"] = new JsonObject(),
-            ["after"] = after,
+            ["before"] = beforeValues,
+            ["after"] = afterValues,
             ["diff"] = diff,
-            ["probes"] = new JsonObject { ["before"] = new JsonArray(), ["after"] = observed }
+            ["probes"] = new JsonObject { ["before"] = before, ["after"] = after }
         };
         if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = item.SettleMs };
         var caseCleanup = Cleanup();
@@ -479,8 +509,8 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["reason"] = caseReason,
             ["actions"] = actions.DeepClone(),
             ["transitions"] = new JsonArray(transitionResult),
-            ["before"] = new JsonObject(),
-            ["after"] = after.DeepClone(),
+            ["before"] = beforeValues.DeepClone(),
+            ["after"] = afterValues.DeepClone(),
             ["diff"] = diff.DeepClone(),
             ["metrics"] = metrics.DeepClone(),
             ["failed_assertions"] = new JsonArray(),
@@ -547,46 +577,36 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private sealed class FileEvidenceBudget
     {
-        private readonly List<(long Bytes, int Index)> _files = [];
+        private readonly List<(long Bytes, int Order, JsonObject Row)> _files = [];
 
-        internal FileEvidenceBudget(JsonArray observed, JsonArray probes)
+        internal FileEvidenceBudget(JsonArray before, JsonArray after, bool includeDiff)
         {
-            // Shared names overwrite map projections; only unique keys guarantee four extra
-            // copies. This lower bound rejects an impossible batch before constructing those maps.
-            var keys = new HashSet<string>(StringComparer.Ordinal);
-            var duplicates = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var probe in probes.OfType<JsonObject>())
-            {
-                var key = ProbeKey(probe);
-                if (!keys.Add(key)) duplicates.Add(key);
-            }
             long bytes = 0;
-            for (int i = 0; i < observed.Count; ++i)
+            // Every value is repeated in the case and transition. When both phases observed values,
+            // an unchanged value has no diff. The exact finished envelope is checked separately.
+            int copies = includeDiff && (before.Count == 0 || after.Count == 0) ? 4 : 2;
+            foreach (var row in before.Concat(after).OfType<JsonObject>())
             {
-                var row = observed[i]!.AsObject();
                 if (Text(row["kind"]) != "file.json" || (row["value"] is null && row["expected"] is null)) continue;
-                // A row at or over the whole budget is charged one byte above it: it is blocked
-                // first, and the closure stops measuring before that row can be materialised.
                 long? rowBytes = BoundedBytes(row, MaxEvidenceBytes);
                 long cost = rowBytes ?? MaxEvidenceBytes + 1;
-                if (rowBytes is not null && row["value"] is { } value && !duplicates.Contains(ProbeKey(probes[i]!.AsObject())))
+                if (rowBytes is not null && row["value"] is { } value)
                 {
                     long? valueBytes = BoundedBytes(value, MaxEvidenceBytes);
-                    cost = valueBytes is null ? MaxEvidenceBytes + 1 : cost + 4 * valueBytes.Value;
+                    cost = valueBytes is null ? MaxEvidenceBytes + 1 : cost + copies * valueBytes.Value;
                 }
                 bytes += cost;
-                _files.Add((cost, i));
+                _files.Add((cost, _files.Count, row));
             }
-            _files.Sort();
-            while (bytes > MaxEvidenceBytes && _files.Count > 0) bytes -= BlockLargest(observed);
+            _files.Sort(static (a, b) => a.Bytes == b.Bytes ? a.Order.CompareTo(b.Order) : a.Bytes.CompareTo(b.Bytes));
+            while (bytes > MaxEvidenceBytes && _files.Count > 0) bytes -= BlockLargest();
         }
 
         internal bool HasValues => _files.Count != 0;
-        internal long BlockLargest(JsonArray observed)
+        internal long BlockLargest()
         {
-            var (cost, index) = _files[^1];
+            var (cost, _, row) = _files[^1];
             _files.RemoveAt(_files.Count - 1);
-            var row = observed[index]!.AsObject();
             row["observation_status"] = Text(row["status"]);
             row["status"] = "BLOCKED";
             row["reason"] = "The complete file.json evidence exceeds the native response budget; no partial value was returned.";

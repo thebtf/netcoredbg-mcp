@@ -118,7 +118,7 @@ internal static class LegacyRuntimeSmokeV2
         return invalid.Count == 0 ? null : "phases contains unaccepted values: [" + string.Join(", ", invalid.Select(Quote)) + "]";
     }
 
-    private static bool RunsInPhase(JsonObject probe, string phase)
+    internal static bool RunsInPhase(JsonObject probe, string phase)
     {
         JsonNode? value = probe["phases"] ?? probe["phase"];
         if (value is null) return true;

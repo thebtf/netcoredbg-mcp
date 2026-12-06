@@ -1,4 +1,4 @@
-"""Compare the retained headless v2 state matrix on both installed MCP peers."""
+"""Compare headless v2 matrix or file-phase evidence on both installed MCP peers."""
 
 from __future__ import annotations
 
@@ -276,7 +276,169 @@ async def exercise(peer: smoke.Peer, project: Path, evidence: Path, row: dict,
     )
 
 
-async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path) -> dict:
+PHASE_WAIT_MS = 4000
+PHASE_FIELDS = ("generation", "tag")
+
+
+def make_phase_plan(marker: Path) -> dict:
+    return {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "name": "Headless smoke file phases",
+        "cases": [{"id": "phases", "transitions": [{
+            "id": "observe-wait",
+            "action": {"kind": "wait", "idle_ms": PHASE_WAIT_MS},
+            "settle": {"idle_ms": 0},
+            "probes": [{"kind": "file.json", "name": key, "jsonpath": f"$.{key}",
+                        "phase": "both", "path": str(marker)} for key in PHASE_FIELDS],
+        }]}],
+    }
+
+
+def phase_wire(frames: list[dict], plan_path: Path) -> tuple[dict, dict, dict]:
+    calls = []
+    replies = {}
+    for index, frame in enumerate(frames):
+        message = json.loads(frame["text"])
+        smoke.require(message.get("jsonrpc") == "2.0", "invalid phase JSON-RPC frame")
+        if frame["direction"] == "sent" and message.get("method") == "tools/call":
+            params = message["params"]
+            if params["name"] != smoke.STATE:
+                calls.append((index, message["id"], params["name"], params["arguments"]))
+        elif frame["direction"] == "received" and "method" not in message and "id" in message:
+            replies.setdefault(message["id"], []).append((index, message))
+
+    smoke.require([call[2] for call in calls] in ([smoke.VALIDATE, smoke.RUN],
+                                                 [smoke.VALIDATE, smoke.RUN, smoke.RESULT]),
+                  "expected one public validation, one start and at most one result request")
+    prior_reply = -1
+    data = []
+    for sent, request_id, tool, arguments in calls:
+        expected = {"run_id": smoke.run_id_of(data[1])} if tool == smoke.RESULT else {"plan_path": str(plan_path)}
+        smoke.require(arguments == expected and all(expected.values()), f"wrong arguments for {tool}")
+        smoke.require(len(replies.get(request_id, ())) == 1, f"expected one incoming reply for {tool}")
+        [(received, reply)] = replies[request_id]
+        smoke.require(prior_reply < sent < received, f"out-of-order public exchange for {tool}")
+        raw = reply.get("result")
+        smoke.require(isinstance(raw, dict) and raw.get("isError") is not True and "error" not in reply,
+                      f"{tool} did not return a public tool result")
+        decoded, _ = smoke.tool_envelope(raw)
+        smoke.require(bool(decoded), f"{tool} did not return structured data")
+        data.append(decoded)
+        prior_reply = received
+    validation, admission, *terminal = data
+    return validation, admission, terminal[0] if terminal else {}
+
+
+def phase_errors(frames: list[dict], row: dict, marker: Path, plan_path: Path) -> list[str]:
+    errors = []
+    try:
+        validation, admission, result = phase_wire(frames, plan_path)
+        source = smoke.plan_source(plan_path, "json")
+        for name, readiness_data in (("validate-only", validation), ("start admission", admission.get("validation"))):
+            if (not isinstance(readiness_data, dict) or smoke.validation_error(readiness_data, source)
+                    or readiness_data.get("generated_case_count") != 0 or readiness_data.get("cases")
+                    or readiness_data.get("actions") or readiness_data.get("action_count", 0) != 0):
+                errors.append(f"{name} did not report one ready case without action or run creation")
+        before, after = row["beforeValidation"], row["terminalFile"]
+        if row["afterValidation"] != before:
+            errors.append("the file changed before run start")
+        if not 0 <= row["validationElapsed"] < PHASE_WAIT_MS / 1000 * 0.9:
+            errors.append("validation timing ambiguous: validate-only took long enough to execute the wait")
+        run_id = smoke.run_id_of(admission)
+        if run_id and result.get("run_id") == run_id and result.get("final") is False:
+            return errors + ["capture timing ambiguous: one result request arrived before completion"]
+        if not (run_id and result.get("run_id") == run_id and result.get("final") is True):
+            reason = admission.get("reason") if not run_id else result.get("reason")
+            return errors + [f"missing final incoming result for the one admitted run ({reason!r})"]
+        if (result.get("status") != "PASS" or result.get("generated_case_count") != 0
+                or type(result.get("action_count")) is not int or result["action_count"] != 1
+                or result["cleanup"]["status"] != "PASS"):
+            errors.append("the phase run did not finish one action and clean up")
+        if (set(before) != set(PHASE_FIELDS) or set(after) != set(PHASE_FIELDS)
+                or not all(isinstance(value, str) and value for state in (before, after) for value in state.values())
+                or len(set((*before.values(), *after.values()))) != 4):
+            return errors + ["disk observations did not contain distinct generation and tag values"]
+        if row["publishedFile"] != after:
+            errors.append("the terminal file differed from the independently published replacement")
+        (case,) = result["cases"]
+        (transition,) = case["transitions"]
+        (action,) = transition["actions"]
+        if (case["id"] != "phases" or transition["id"] != "observe-wait"
+                or case["status"] != "PASS" or transition["status"] != "PASS" or case["actions"] != [action]):
+            errors.append("wrong case, transition or completed action")
+        duration = action["duration_ms"]
+        if (action["route"] != "wait" or action["status"] != "PASS"
+                or type(action["idle_ms"]) is not int or action["idle_ms"] != PHASE_WAIT_MS
+                or type(duration) not in (int, float) or not PHASE_WAIT_MS * 0.9 <= duration
+                <= (row["terminalAt"] - row["dispatchAt"]) * 1000):
+            errors.append("the public action did not measure the requested bounded wait")
+        else:
+            # Dispatch bounds the earliest start; terminal receipt bounds the latest end.
+            # Use the intersection of all possible wait intervals, allowing for timer rounding.
+            lower = min(duration, PHASE_WAIT_MS) / 1000 - 0.01
+            start, end = row["replaceStartedAt"], row["replaceEndedAt"]
+            if not (row["dispatchAt"] < row["admittedAt"] < start <= end
+                    < row["resultDispatchAt"] < row["terminalAt"]
+                    and row["terminalAt"] - lower < start <= end < row["dispatchAt"] + lower):
+                errors.append("capture timing ambiguous: atomic publication is not proven inside the wait")
+        maps = {}
+        for phase, state in (("before", before), ("after", after)):
+            probes = transition["probes"][phase]
+            maps[phase] = {f"file.json.{key}": state[key] for key in PHASE_FIELDS}
+            if [probe["name"] for probe in probes] != list(PHASE_FIELDS):
+                errors.append(f"{phase} did not record both file probes in plan order")
+            for key, probe in zip(PHASE_FIELDS, probes):
+                if (probe["kind"] != "file.json" or probe["status"] != "PASS" or probe.get("phase", phase) != phase
+                        or probe["path"] != f"file.json.{key}" or probe["jsonpath"] != f"$.{key}"
+                        or not smoke.same_path(probe["resolved_path"], marker) or probe["value"] != state[key]):
+                    errors.append(f"{phase} {key} did not observe the independently recorded value of the same file")
+        maps["diff"] = {key: {"from": value, "to": maps["after"][key]} for key, value in maps["before"].items()}
+        for name, projection in (("transition", transition), ("case", case)):
+            if any(projection.get(key) != value for key, value in maps.items()):
+                errors.append(f"{name} did not preserve the phase maps and actual diff")
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as error:
+        errors.append(f"missing or invalid phase evidence: {error}")
+    return errors
+
+
+async def exercise_phases(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
+    evidence.mkdir()
+    marker = project / "phase-state.json"
+    plan_path = project / "phase-plan.json"
+    pair.save(plan_path, make_phase_plan(marker))
+    shutil.copyfile(plan_path, evidence / "plan.json")
+    pair.save(marker, {key: uuid.uuid4().hex for key in PHASE_FIELDS})
+    shutil.copyfile(marker, evidence / "before.json")
+    row["beforeValidation"] = json.loads((evidence / "before.json").read_bytes())
+    arguments = {"plan_path": str(plan_path)}
+    validation_started = time.monotonic()
+    await smoke.call(peer, smoke.VALIDATE, arguments)
+    row["validationElapsed"] = time.monotonic() - validation_started
+    row["afterValidation"] = json.loads(marker.read_bytes())
+    row["dispatchAt"] = time.monotonic()
+    _, started, _ = await smoke.call(peer, smoke.RUN, arguments)
+    row["admittedAt"] = time.monotonic()
+    run_id = smoke.run_id_of(started)
+    if run_id:
+        await asyncio.sleep(max(0, row["dispatchAt"] + 1.35 - time.monotonic()))
+        staged = marker.with_suffix(".staged")
+        pair.save(staged, {key: uuid.uuid4().hex for key in PHASE_FIELDS})
+        shutil.copyfile(staged, evidence / "published.json")
+        row["publishedFile"] = json.loads((evidence / "published.json").read_bytes())
+        row["replaceStartedAt"] = time.monotonic()
+        staged.replace(marker)
+        row["replaceEndedAt"] = time.monotonic()
+        await asyncio.sleep(max(0, row["dispatchAt"] + PHASE_WAIT_MS / 1000 + 0.6 - time.monotonic()))
+        row["resultDispatchAt"] = time.monotonic()
+        await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
+        row["terminalAt"] = time.monotonic()
+    shutil.copyfile(marker, evidence / "after.json")
+    row["terminalFile"] = json.loads((evidence / "after.json").read_bytes())
+    row["errors"] = phase_errors(peer.frames or [], row, marker, plan_path)
+
+
+async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
+                  journey: str = "matrix") -> dict:
     project = project_root / "project"
     project.mkdir(parents=True)
     evidence.mkdir()
@@ -312,13 +474,19 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     init = await peer.initialize()
                     smoke.require(init.get("protocolVersion") == smoke.PROTOCOL, "protocol negotiation failed")
                     tools = await peer.load_tools()
-                    smoke.require({smoke.VALIDATE, smoke.RUN, smoke.RESULT, smoke.STATE, DIRECT} <= set(tools),
-                                  "peer did not advertise the requested public tools")
+                    required = {smoke.VALIDATE, smoke.RUN, smoke.RESULT, smoke.STATE}
+                    if journey == "matrix":
+                        required.add(DIRECT)
+                    smoke.require(required <= set(tools), "peer did not advertise the requested public tools")
                     record["before"] = await smoke.idle(peer)
-                    seen_run_ids: set[str] = set()
-                    for scenario in SCENARIOS:
-                        row = record["rows"][scenario.name] = {}
-                        await exercise(peer, project, evidence / scenario.name, row, scenario, seen_run_ids)
+                    if journey == "phases":
+                        row = record["rows"][journey] = {}
+                        await exercise_phases(peer, project, evidence / journey, row)
+                    else:
+                        seen_run_ids: set[str] = set()
+                        for scenario in SCENARIOS:
+                            row = record["rows"][scenario.name] = {}
+                            await exercise(peer, project, evidence / scenario.name, row, scenario, seen_run_ids)
                     record["after"] = await smoke.idle(peer)
                     smoke.require(not peer.late_replies, "uncorrelated late public replies")
             finally:
@@ -345,8 +513,9 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
     return record
 
 
-async def observe_pair(candidate: Path, reference: Path, adapter: Path, scratch: Path, archive: Path) -> dict:
-    return {side: await observe(side, cli, adapter, scratch / side, archive / side)
+async def observe_pair(candidate: Path, reference: Path, adapter: Path, scratch: Path, archive: Path,
+                       journey: str = "matrix") -> dict:
+    return {side: await observe(side, cli, adapter, scratch / side, archive / side, journey)
             for side, cli in (("candidate", candidate), ("reference", reference))}
 
 
@@ -381,12 +550,16 @@ def run(args: argparse.Namespace) -> int:
                 "stockRelease": pair.STOCK_RELEASE, "stockAdapterSha256": pair.sha256(adapter),
             })
             with smoke.consumer_family() as family:
-                observed = asyncio.run(observe_pair(candidate, reference, adapter, scratch, archive))
+                observed = asyncio.run(observe_pair(candidate, reference, adapter, scratch, archive, args.journey))
                 summary["processFamily"] = family()
             summary["issues"] = {side: record["issues"] for side, record in observed.items()}
+            rows = ("phases",) if args.journey == "phases" else tuple(scenario.name for scenario in SCENARIOS)
+            if args.journey == "phases":
+                summary["phaseErrors"] = {side: record["rows"].get("phases", {}).get("errors")
+                                          for side, record in observed.items()}
             summary["rows"] = {
-                scenario.name: grade(*(observed[side]["rows"].get(scenario.name, {}) for side in ("candidate", "reference")))
-                for scenario in SCENARIOS
+                name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))
+                for name in rows
             }
             summary["passed"] = (all(status == "MATCH" for status in summary["rows"].values())
                                  and not any(summary["issues"].values())
@@ -407,6 +580,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
+    parser.add_argument("--journey", choices=("matrix", "phases"), default="matrix")
     return run(parser.parse_args())
 
 

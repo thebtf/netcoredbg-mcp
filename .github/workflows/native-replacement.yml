@@ -46,6 +46,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-phases' && 'Installed before and after smoke probes / NCD-044' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -126,6 +127,7 @@ on:
             values-controls,
             smoke-plan-files,
             smoke-state-matrix,
+            smoke-file-phases,
             intel-shim-diagnostic,
           ]
         default: qualification
@@ -897,8 +899,8 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-plan-files:
-    name: ${{ inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-state-matrix')
+    name: ${{ inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases')
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -917,7 +919,7 @@ jobs:
             8.0.x
             10.0.x
       - name: Exercise native smoke plan and result contracts without a desktop
-        if: inputs.scope == 'preflight' || inputs.scope == 'smoke-state-matrix'
+        if: inputs.scope == 'preflight' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
@@ -962,15 +964,16 @@ jobs:
           if-no-files-found: warn
 
       - name: Check the matrix evidence failure controls
-        if: inputs.scope == 'smoke-state-matrix'
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases'
         run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py
-      - name: Compare generated cases, waits and budgets through installed MCP
-        if: inputs.scope == 'smoke-state-matrix'
+      - name: Compare smoke execution through the installed MCP peers
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases'
         run: >-
           python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+          --journey ${{ inputs.scope == 'smoke-file-phases' && 'phases' || 'matrix' }}
       - name: Retain original matrix plans, public frames and file witness values
-        if: always() && inputs.scope == 'smoke-state-matrix'
+        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases')
         uses: actions/upload-artifact@v7
         with:
           name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

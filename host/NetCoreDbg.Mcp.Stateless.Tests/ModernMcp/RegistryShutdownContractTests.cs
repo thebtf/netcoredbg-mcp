@@ -1865,6 +1865,38 @@ public sealed class RegistryShutdownContractTests
         finally { File.Delete(pipe); }
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        using var before = new LocalJsonFixture();
+        using var after = new LocalJsonFixture();
+        await File.WriteAllTextAsync(before.Name, """{"run_id":"before"}""");
+        await File.WriteAllTextAsync(after.Name, """{"run_id":"after"}""");
+        var plan = FileJsonSmokePlan(before.Name, "before");
+        var probes = plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray();
+        probes[0]!["phase"] = "before";
+        var afterProbe = probes[0]!.DeepClone();
+        afterProbe["phase"] = "after";
+        afterProbe["path"] = after.Name;
+        afterProbe["expected"] = "after";
+        probes.Add(afterProbe);
+
+        var response = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "two-file-phases"));
+        var result = Assert.IsType<JsonObject>(response["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        var row = result["cases"]![0]!;
+        var transition = row["transitions"]![0]!;
+        Assert.Equal(before.Name, (string?)transition["probes"]!["before"]![0]!["resolved_path"]);
+        Assert.Equal(after.Name, (string?)transition["probes"]!["after"]![0]!["resolved_path"]);
+        Assert.Equal("before", (string?)row["before"]!["file.json.run_id"]);
+        Assert.Equal("after", (string?)row["after"]!["file.json.run_id"]);
+        Assert.Equal("before", (string?)row["diff"]!["file.json.run_id"]!["from"]);
+        Assert.Equal("after", (string?)row["diff"]!["file.json.run_id"]!["to"]);
+    }
+
     private static JsonObject FileJsonSmokePlan(string path, string expected) => new()
     {
         ["schema"] = "netcoredbg.runtime_smoke.v2",
