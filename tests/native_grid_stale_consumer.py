@@ -391,7 +391,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     prepare = {**target, "operation": "prepare_action", "action": "grid_select_range", "selector": RANGE,
                "expectedTarget": expectation}
     prepare_realize = {**prepare, "action": "realize_virtualized_item",
-                       "selector": {"container_automation_id": GRID, "prop_name": "Name", "value": NAME}}
+                       "selector": {"container_automation_id": GRID, "property": "Name", "value": NAME}}
     pipe = partial(bridge_pipe, paths, oracle_dir.parent, output, pipes, target=target)
     later = trace["laterRowReplacement"]
     await replace_later_row(pipe, partial(owned.sample, bound, later["owned"]), prepare, later)
