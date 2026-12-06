@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+from shutil import copyfile
+from uuid import uuid4
 
 from .native_inspection_runner import data
 from .native_install_runner import require, save
 
 SCHEMA = "netcoredbg.runtime_smoke.diagnostics.v1"
 CONDITION = "$.observations[0].value.ready"
+DIRECTORY_PATTERN = "diagnostic-*.json"
+STALE_REASON = "diagnostic JSON not observed after since cursor"
 
 
 def read_document(path, pid, ready):
@@ -116,3 +121,137 @@ async def exercise_diagnostics(call, project: Path, workspace: Path, evidence: P
     probe["wait_json"].update(timeout_ms=0)
     mismatched = data(await call("run_runtime_smoke", "diagnostic-wrong-pid", plan=plan))
     require_acquired(mismatched, wrong, pid, path.name)
+
+
+def require_directory_poll_validation(validation, opened):
+    require(validation.get("status") == "PASS" and validation.get("can_run") is True
+            and validation.get("case_count") == 1 and validation.get("validation_errors") == []
+            and all(validation.get(key) is None for key in ("run_id", "active_run_id"))
+            and validation.get("run_created") is not True and not validation.get("actions")
+            and validation.get("action_count", 0) == 0,
+            f"Validation did not admit the directory poll without running it: {validation}")
+    require(not opened, f"Validation opened a diagnostic payload: {opened}")
+
+
+def require_directory_poll_result(result, directory, since, *, run_id=None, winner=None):
+    status = "BLOCKED" if winner is None else "PASS"
+    reason = STALE_REASON if winner is None else None
+    value = checked_probe(result, status, reason)
+    (case,) = result["cases"]
+    (transition,) = case["transitions"]
+    (probe,) = transition["probes"]["after"]
+    require(probe.get("kind") == "app_diagnostics" and "wait_json" not in value
+            and type(result.get("action_count")) is int and result["action_count"] == 0,
+            "Directory poll did not execute as an action-free app diagnostics probe")
+    require(run_id is None or (bool(run_id) and result.get("run_id") == run_id and result.get("final") is True),
+            "Directory poll result is not the original final durable run")
+    acquisition = value["poll"]
+    require(acquisition.get("path") == str(directory) and acquisition.get("pattern") == DIRECTORY_PATTERN
+            and acquisition.get("since") == since and type(acquisition["since"]["mtime_ns"]) is int
+            and acquisition.get("timeout_ms") == 0 and acquisition.get("polls") == 1,
+            "Directory poll lost the immediate directory selection boundary or exact since cursor")
+    (manifest,) = value["manifest"]["sources"]
+    classification = "APP_DIAGNOSTICS_STALE" if winner is None else "APP_DIAGNOSTICS_OBSERVED"
+    require(manifest.get("id") == "app_diagnostics.poll" and manifest.get("status") == status
+            and manifest.get("classification") == classification,
+            "Directory poll manifest lost its explicit source or classification")
+    if winner is None:
+        require(acquisition.get("observed") is False and acquisition.get("reason") == reason
+                and "matched_path" not in acquisition and "cursor" not in acquisition
+                and "artifact_path" not in manifest and manifest.get("reason") == reason
+                and value.get("observation_count") == 0 and value.get("observations") == [],
+                "Directory poll retained an artifact or observations despite the stale cursor")
+        return
+    name = Path(winner["path"]).name
+    require(acquisition.get("observed") is True and acquisition.get("matched_path") == winner["path"]
+            and acquisition.get("cursor") == {"name": name, "mtime_ns": winner["mtime_ns"]}
+            and type(acquisition["cursor"]["mtime_ns"]) is int and manifest.get("artifact_path") == name
+            and value.get("observation_count") == 1 and value.get("observations") == winner["document"]["observations"],
+            "Directory poll did not retain the elected artifact, exact cursor and independently published marker")
+
+
+async def exercise_directory_poll(call, project: Path, evidence: Path):
+    from .native_smoke_state_matrix import watch_relative_payloads
+
+    directory = project / "reports"
+    directory.mkdir()
+    directory = directory.resolve(strict=True)
+    files = {}
+    proof: dict = {"files": files, "validationFileObservations": {}}
+
+    def publish(name, timestamp):
+        path = directory / name
+        save(path, {"schema": SCHEMA, "app": {"name": "DirectoryWriter"}, "status": "PASS",
+                    "observations": [{"kind": "app.snapshot", "status": "PASS", "value": {"marker": uuid4().hex}}]})
+        os.utime(path, ns=(timestamp, timestamp))
+        archive = evidence / name
+        copyfile(path, archive)
+        row = {"path": str(path), "mtime_ns": path.stat().st_mtime_ns, "document": json.loads(archive.read_bytes())}
+        files[name] = row
+        return row
+
+    try:
+        timestamp = 1_700_000_000_123_456_700 if os.name == "nt" else 1_700_000_000_123_456_789
+        stale_name = "diagnostic-a.json"
+        stale = publish(stale_name, timestamp)
+        since = {"name": stale_name, "mtime_ns": stale["mtime_ns"]}
+        decoy = publish("unrelated.json", since["mtime_ns"] + 2_000_000_000)
+        require(decoy["mtime_ns"] > since["mtime_ns"], "The nonmatching decoy is not newer than the cursor")
+        plan = {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": "directory-poll", "transitions": [
+            {"id": "observe", "probes": [
+                {"kind": "app_diagnostics", "phase": "after", "schema": SCHEMA, "app": {"name": "Declared"},
+                 "status": "PASS", "observations": [], "redaction": {"omit_fields": ["raw_tree"]},
+                 "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32_768},
+                 "poll": {"path": str(directory), "pattern": DIRECTORY_PATTERN, "since": since, "timeout_ms": 0}},
+            ]},
+        ]}]}
+        save(evidence / "directory-poll-plan.json", plan)
+        stale_result = data(await call("run_runtime_smoke", "diagnostic-directory-stale", plan=plan))
+
+        # Put both fresh names in place before either peer can choose. Watch them while
+        # validating so an invalid validation-time acquisition has a real payload to open.
+        loser = publish("diagnostic-b.json", since["mtime_ns"])
+        winner = publish("diagnostic-c.json", since["mtime_ns"])
+        require(loser["mtime_ns"] == winner["mtime_ns"] == since["mtime_ns"],
+                "Fixture filesystem did not reproduce the cursor timestamp")
+        proof["directoryBeforeValidation"] = sorted(path.name for path in directory.iterdir())
+        data(await call("get_debug_state", "diagnostic-directory-before-validation"), state="idle")
+        paths = {name: Path(row["path"]) for name, row in files.items()}
+        with watch_relative_payloads(paths, proof["validationFileObservations"]) as poll:
+            async def monitor():
+                while True:
+                    poll()
+                    await asyncio.sleep(.02)
+
+            watcher = asyncio.create_task(monitor())
+            try:
+                validation = data(await call("runtime_smoke_validate_plan", "diagnostic-directory-validate", plan=plan))
+                data(await call("get_debug_state", "diagnostic-directory-after-validation"), state="idle")
+            finally:
+                watcher.cancel()
+                (outcome,) = await asyncio.gather(watcher, return_exceptions=True)
+                if isinstance(outcome, Exception):
+                    raise outcome
+                proof["validationOpened"] = poll()
+        require_directory_poll_validation(validation, proof["validationOpened"])
+        proof["directoryAfterValidation"] = sorted(path.name for path in directory.iterdir())
+        require(proof["directoryBeforeValidation"] == proof["directoryAfterValidation"]
+                and all(path.read_bytes() == (evidence / name).read_bytes()
+                        and path.stat().st_mtime_ns == files[name]["mtime_ns"] for name, path in paths.items()),
+                "Validation changed the private diagnostic artifacts")
+
+        admission = data(await call("runtime_smoke_run_plan", "diagnostic-directory-start", plan=plan))
+        run_id = admission.get("run_id")
+        require(isinstance(run_id, str) and bool(run_id), "Directory poll was not admitted durably")
+        proof["runId"] = run_id
+        async with asyncio.timeout(8):
+            while True:
+                result = data(await call("runtime_smoke_get_result", "diagnostic-directory-result", run_id=run_id))
+                require(result.get("run_id") == run_id, "Directory poll returned another run")
+                if result.get("final") is True:
+                    break
+                await asyncio.sleep(.035)
+        require_directory_poll_result(stale_result, directory, since)
+        require_directory_poll_result(result, directory, since, run_id=run_id, winner=winner)
+    finally:
+        save(evidence / "diagnostic-directory-observations.json", proof)

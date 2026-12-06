@@ -28,7 +28,78 @@ from .native_output_parity import (
     require_v2_preflight_output,
     require_v2_preflight_result,
 )
-from .native_smoke_app_diagnostics import CONDITION, require_acquired
+from .native_smoke_app_diagnostics import (
+    CONDITION,
+    require_acquired,
+    require_directory_poll_result,
+    require_directory_poll_validation,
+)
+
+
+@pytest.mark.parametrize("defect", ["run identity", "action effect", "payload open"])
+def test_directory_poll_validation_rejects_effects(defect):
+    validation = {"status": "PASS", "can_run": True, "case_count": 1, "validation_errors": []}
+    require_directory_poll_validation(validation, [])
+    opened = []
+    if defect == "run identity":
+        validation["active_run_id"] = "unexpected"
+    elif defect == "action effect":
+        validation["action_count"] = 1
+    else:
+        opened.append("diagnostic-c.json")
+    with pytest.raises(ValueError, match="Validation"):
+        require_directory_poll_validation(validation, opened)
+
+
+@pytest.mark.parametrize("defect", ["run", "filename", "cursor", "marker", "manifest"])
+def test_directory_poll_requires_original_result_and_elected_artifact(tmp_path, defect):
+    directory = tmp_path / "reports"
+    since = {"name": "diagnostic-a.json", "mtime_ns": 1_700_000_000_123_456_700}
+    winner = {"path": str(directory / "diagnostic-c.json"), "mtime_ns": since["mtime_ns"],
+              "document": {"observations": [{"kind": "app.snapshot", "status": "PASS", "value": "file-only"}]}}
+    acquisition = {"path": str(directory), "pattern": "diagnostic-*.json", "since": since.copy(),
+                   "timeout_ms": 0, "polls": 1, "observed": True, "matched_path": winner["path"],
+                   "cursor": {"name": "diagnostic-c.json", "mtime_ns": winner["mtime_ns"]}}
+    manifest = {"id": "app_diagnostics.poll", "classification": "APP_DIAGNOSTICS_OBSERVED",
+                "status": "PASS", "artifact_path": "diagnostic-c.json"}
+    value = {"poll": acquisition, "observations": [winner["document"]["observations"][0].copy()],
+             "observation_count": 1, "manifest": {"sources": [manifest]}}
+    result = {"status": "PASS", "action_count": 0, "cleanup": {"status": "PASS"}, "run_id": "original",
+              "final": True, "cases": [{"transitions": [{"probes": {"after": [
+                  {"kind": "app_diagnostics", "status": "PASS", "value": value},
+              ]}}]}]}
+    require_directory_poll_result(result, directory, since, run_id="original", winner=winner)
+    if defect == "run":
+        result["run_id"] = "replacement"
+    elif defect == "filename":
+        acquisition["matched_path"] = str(directory / "diagnostic-b.json")
+    elif defect == "cursor":
+        acquisition["cursor"]["mtime_ns"] += 100
+    elif defect == "marker":
+        value["observations"][0]["value"] = "runner substituted this"
+    else:
+        manifest["id"] = "app_diagnostics.wait_json"
+    with pytest.raises(ValueError, match="Directory poll"):
+        require_directory_poll_result(result, directory, since, run_id="original", winner=winner)
+
+
+def test_directory_poll_stale_result_cannot_retain_the_equal_cursor_candidate(tmp_path):
+    directory = tmp_path / "reports"
+    since = {"name": "diagnostic-a.json", "mtime_ns": 1_700_000_000_123_456_700}
+    reason = "diagnostic JSON not observed after since cursor"
+    acquisition = {"path": str(directory), "pattern": "diagnostic-*.json", "since": since.copy(),
+                   "timeout_ms": 0, "polls": 1, "observed": False, "reason": reason}
+    manifest = {"id": "app_diagnostics.poll", "classification": "APP_DIAGNOSTICS_STALE",
+                "status": "BLOCKED", "reason": reason}
+    value = {"poll": acquisition, "observations": [], "observation_count": 0, "manifest": {"sources": [manifest]}}
+    result = {"status": "BLOCKED", "action_count": 0, "cleanup": {"status": "PASS"},
+              "cases": [{"transitions": [{"probes": {"after": [
+                  {"kind": "app_diagnostics", "status": "BLOCKED", "reason": reason, "value": value},
+              ]}}]}]}
+    require_directory_poll_result(result, directory, since)
+    acquisition["matched_path"] = str(directory / since["name"])
+    with pytest.raises(ValueError, match="Directory poll"):
+        require_directory_poll_result(result, directory, since)
 
 
 def test_full_clear_rejects_lost_repeated_rows_even_when_it_empties_the_buffer():

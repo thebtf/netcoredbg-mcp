@@ -21,7 +21,7 @@ from .native_inspection_runner import InspectionWire, data, top_fixture_frame
 from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
-from .native_smoke_app_diagnostics import CONDITION, SCHEMA, exercise_diagnostics, read_document
+from .native_smoke_app_diagnostics import CONDITION, SCHEMA, exercise_diagnostics, exercise_directory_poll, read_document
 
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "NativeOutputApp"
@@ -31,6 +31,7 @@ V1_OUTPUT = "smoke-v1-output"
 V1_LAUNCH = "smoke-v1-launch"
 V1_SCOPE = "smoke-v1-scope"
 V2_PREFLIGHT = "smoke-v2-preflight"
+DIRECTORY_POLL = "app-diagnostics-poll"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
 PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
@@ -1467,13 +1468,16 @@ async def exercise_v2_preflight(call, wire, family, workspace, program, evidence
         save(evidence / "v2-preflight-observations.json", proof)
 
 
-async def exercise(wire, family, workspace: Path, program: Path, side, evidence, journey, *, adapter, environment,
+async def exercise(wire, family, workspace: Path, program: Path | None, side, evidence, journey, *, adapter, environment,
                    mode=None, diagnostic=False, neighbor_program=None):
     ids = count(1)
 
     async def call(name, label=None, /, **args):
         return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
 
+    if journey == DIRECTORY_POLL:
+        return await exercise_directory_poll(call, workspace / "project", evidence)
+    assert program is not None
     if journey in (BASELINE_LAUNCH, BASELINE_BUILD):
         proof = await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence, adapter,
                                                environment, mode, neighbor_program=neighbor_program)
@@ -1703,11 +1707,19 @@ async def stop_output_fixture(call, family, target, ticks, nonce):
 async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None, *, diagnostic=False):
     family = Family()
     out.mkdir()
+    directory_poll = journey == DIRECTORY_POLL
     neighbor_program = None
     if journey == BASELINE_BUILD:
+        assert program is not None
         neighbor_program, program = program, prepare_baseline_build(program, cwd, out)
     command = [str(entry)] + (["--legacy-compat"] if side == "candidate" else [])
-    command += ["--project", str(program.parents[3])]
+    if directory_poll:
+        project = cwd / "project"
+        project.mkdir()
+    else:
+        assert program is not None
+        project = program.parents[3]
+    command += ["--project", str(project)]
     eof, forced, failure, fixture = False, False, None, None
     eof_requested_at = None
     with (out / "stderr.log").open("xb") as err:
@@ -1732,7 +1744,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             # NativeOutputApp exits on its own after 45 seconds without the first release.
             # Bound this journey from before launch so such an exit cannot pass as cleanup.
             owned_cleanup = journey in PRE_EOF_JOURNEYS
-            async with asyncio.timeout(60 if diagnostic else 35 if owned_cleanup else None):
+            async with asyncio.timeout(60 if diagnostic else 35 if owned_cleanup else 20 if directory_poll else None):
                 fixture = await exercise(wire, family, cwd, program, side, out, journey,
                                          adapter=adapter, environment=environment, mode=mode, diagnostic=diagnostic,
                                          neighbor_program=neighbor_program)
@@ -1782,7 +1794,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
         and peer.returncode == 0
         and cleanup["complete"]
         and not cleanup["remaining"]
-        and family.current_adapters(str(adapter)),
+        and bool(family.current_adapters(str(adapter))) != directory_poll,
         f"{side}: output peers did not drain",
     )
     if side == "candidate":
@@ -1803,14 +1815,8 @@ def capture_cells(platform, journey, *, diagnostic):
     return [(side, mode) for side in ("candidate", "reference") for mode in modes]
 
 
-async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
-    cells = capture_cells(platform, journey, diagnostic=diagnostic)
-    root, inputs = prepare(platform, FIXTURE)
+async def prepare_smoke_inputs(root, inputs, platform, native, sdk):
     evidence = root / "evidence"
-    native, wheel, project, sdk = (
-        Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk")
-    )
-    program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
     setup_dir = root / "stock-setup"
     setup_dir.mkdir()
     setup = await run(
@@ -1825,17 +1831,25 @@ async def capture(platform, journey="stock-output-boundary", *, diagnostic=False
     stock = Path(config["env"]["NETCOREDBG_PATH"]).resolve(strict=True)
     require(stock.is_relative_to(setup_dir / "home"), "Unexpected stock adapter path")
     digest = sha256(stock)
-    source = project.with_name("Program.cs")
-    (evidence / source.name).write_bytes(source.read_bytes())
-    save(
-        evidence / "identity.json",
-        {
-            **inputs,
-            "fixtureSha256": sha256(program),
-            "sourceSha256": sha256(source),
-            "stockSha256": digest,
-        },
-    )
+    identity = {**inputs, "stockSha256": digest}
+    program = None
+    if "project" in inputs:
+        project = Path(inputs["project"])
+        program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
+        source = project.with_name("Program.cs")
+        (evidence / source.name).write_bytes(source.read_bytes())
+        identity.update(fixtureSha256=sha256(program), sourceSha256=sha256(source))
+    save(evidence / "identity.json", identity)
+    return program, stock, digest
+
+
+async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
+    cells = capture_cells(platform, journey, diagnostic=diagnostic)
+    directory_poll = journey == DIRECTORY_POLL
+    root, inputs = prepare(platform, None if directory_poll else FIXTURE)
+    evidence = root / "evidence"
+    native, wheel, sdk = (Path(inputs[k]) for k in ("host", "reference", "buildSdk"))
+    program, stock, digest = await prepare_smoke_inputs(root, inputs, platform, native, sdk)
     failures = []
     for side, mode in cells:
         entry = native if side == "candidate" else wheel
@@ -1864,7 +1878,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
     parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "app-diagnostics",
-                                              *PRE_EOF_JOURNEYS),
+                                              DIRECTORY_POLL, *PRE_EOF_JOURNEYS),
                         default="stock-output-boundary")
     parser.add_argument("--diagnostic", action="store_true", help="Observe only the installed Linux durable v1 launch")
     args = parser.parse_args()
