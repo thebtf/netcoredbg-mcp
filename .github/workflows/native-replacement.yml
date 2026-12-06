@@ -911,6 +911,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
@@ -918,6 +919,7 @@ jobs:
             8.0.x
             10.0.x
       - name: Exercise published plan file arguments without a desktop
+        if: inputs.scope == 'preflight'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
@@ -925,7 +927,7 @@ jobs:
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
-        if: always()
+        if: always() && inputs.scope == 'preflight'
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
