@@ -3916,6 +3916,61 @@ public sealed class RegistryShutdownContractTests
             new() { ["id"] = id, ["kind"] = "fixture.restore", ["path"] = target, ["baseline_file"] = baseline };
     }
 
+    [Fact]
+    public async Task LegacyRuntimeSmoke_BaselineRestoreSurvivesExpiredCaseBudget()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var baselineFile = Path.Combine(root, "elapsed-baseline.txt");
+        var destination = Path.Combine(root, "elapsed-target.txt");
+        var witness = Path.Combine(root, "elapsed-case-witness.json");
+        var originalBytes = "before restoration"u8.ToArray();
+        var baselineBytes = "restored baseline"u8.ToArray();
+        var witnessBytes = """{"run_id":"untouched"}"""u8.ToArray();
+        await File.WriteAllBytesAsync(baselineFile, baselineBytes);
+        await File.WriteAllBytesAsync(destination, originalBytes);
+        await File.WriteAllBytesAsync(witness, witnessBytes);
+
+        var plan = FileJsonSmokePlan(witness, "case must not reach this probe");
+        plan["cases"]![0]!["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        // Positive for validation and shorter than one elapsed clock tick.
+        plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 1e-20 };
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "restore-before-cases",
+                ["kind"] = "fixture.restore",
+                ["path"] = destination,
+                ["baseline_file"] = baselineFile,
+            }),
+        };
+
+        var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "baseline-elapsed-validate"));
+        Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(destination));
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "baseline-elapsed-run").WaitAsync(ObservationTimeout));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("IMPASSE", (string?)result["status"]);
+        Assert.Equal("elapsed time budget exhausted", (string?)result["reason"]);
+        Assert.Equal(0, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+        Assert.Equal("PASS", (string?)baseline["status"]);
+        var step = Assert.Single(Assert.IsType<JsonArray>(baseline["steps"]));
+        Assert.Equal("restore-before-cases", (string?)step?["id"]);
+        Assert.Equal("fixture.restore", (string?)step?["kind"]);
+        Assert.Equal("PASS", (string?)step?["status"]);
+        Assert.Equal(baselineBytes, await File.ReadAllBytesAsync(destination));
+        Assert.Equal(witnessBytes, await File.ReadAllBytesAsync(witness));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
     [Theory]
     [InlineData(false, "owned")]
     [InlineData(true, "owned")]
