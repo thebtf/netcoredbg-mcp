@@ -880,6 +880,9 @@ public sealed class RegistryShutdownContractTests
             await beforeCleanup.Task.WaitAsync(deadline.Token);
             var checkpoint = await Call("output_assert_since", new JsonObject { ["checkpoint"] = "original-session-output" }, "v1-direct-checkpoint");
             Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+            var foreign = await Call("stop_debug", new JsonObject(), "v1-direct-foreign-stop", nextOwner);
+            Assert.NotNull(foreign["error"]);
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
             stop = Call("stop_debug", new JsonObject(), "v1-direct-public-stop");
             await Task.WhenAny(drainPending.Task, stop).WaitAsync(deadline.Token);
             releaseCleanup.TrySetResult();
@@ -974,6 +977,10 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(0, (int?)result["action_count"]);
             Assert.Empty(Assert.IsType<JsonArray>(result["completed_steps"]));
             Assert.Empty(Assert.IsType<JsonArray>(result["failed_assertions"]));
+            var compact = Assert.IsType<JsonObject>(result["compact"]);
+            Assert.Equal(0, (int?)compact["action_count"]);
+            Assert.Empty(Assert.IsType<JsonArray>(compact["completed_steps"]));
+            Assert.Empty(Assert.IsType<JsonArray>(compact["failed_assertions"]));
         }
         finally
         {

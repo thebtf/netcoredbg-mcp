@@ -281,11 +281,7 @@ internal static class LegacyRuntimeSmokeV1
                 result["cleanup"] = cleanup;
             }
         }
-        if (cancellationToken.IsCancellationRequested)
-        {
-            (status, reason) = ("IMPASSE", "runtime smoke run stopped");
-            result["stopped"] = true;
-        }
+        if (cancellationToken.IsCancellationRequested) result["stopped"] = true;
         if (Text(result["cleanup"]?["status"]) == "FAIL" && status is not ("FAIL" or "IMPASSE"))
             (status, reason) = ("FAIL", "teardown failed");
 
@@ -313,11 +309,30 @@ internal static class LegacyRuntimeSmokeV1
             result["reason"] = reason;
             result["action_count"] = actionCount;
             result["elapsed_ms"] = started.ElapsedMilliseconds;
+            if ((bool?)result["stopped"] == true) MarkStopped(result);
             var compact = new JsonObject();
             foreach (string key in new[] { "status", "reason", "elapsed_ms", "action_count", "failed_assertions", "cleanup", "evidence_refs", "completed_steps" })
                 compact[key] = Compact(result[key]);
             result["compact"] = compact;
             return result;
+        }
+    }
+
+    internal static void MarkStopped(JsonObject result)
+    {
+        Reset(result);
+        if (result["compact"] is JsonObject compact) Reset(compact);
+        result["stopped"] = true;
+        result.Remove("step_evidence_omitted");
+
+        static void Reset(JsonObject summary)
+        {
+            summary["status"] = "IMPASSE";
+            summary["reason"] = "runtime smoke run stopped";
+            summary["action_count"] = 0;
+            summary["completed_steps"]!.AsArray().Clear();
+            summary["failed_assertions"]!.AsArray().Clear();
+            summary["evidence_refs"]!.AsArray().Clear();
         }
     }
 

@@ -125,7 +125,8 @@ internal sealed class LegacyRuntimeSmokeFacade
     }
 
     internal Task<JsonObject> RunDirectAsync(JsonNode? plan, Func<JsonObject, CancellationToken, Task<JsonObject>>? observer,
-        LegacyRuntimeSmokeEffect? effect, CancellationToken cancellationToken) => _runs.RunDirectAsync(plan, observer, effect, cancellationToken);
+        string? owner, LegacyRuntimeSmokeEffect? effect, CancellationToken cancellationToken) =>
+        _runs.RunDirectAsync(plan, observer, owner, effect, cancellationToken);
 
     internal JsonObject GetResult(string runId, string? owner) => _runs.GetResult(runId, owner);
 

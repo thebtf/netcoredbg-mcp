@@ -91,7 +91,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
         using var cancellation = new CancellationTokenSource();
         var direct = (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
-            .Invoke(registry, [plan, observer, effect, cancellation.Token])!;
+            .Invoke(registry, [plan, observer, "test", effect, cancellation.Token])!;
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => direct);
@@ -139,7 +139,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal(!confirmed, (bool?)cleanup["contaminated"]);
         // A confirmed evaluation leaves no effect behind: the next admission is not held.
         var next = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
-            .Invoke(registry, [plan, null, null, CancellationToken.None])!;
+            .Invoke(registry, [plan, null, "test", null, CancellationToken.None])!;
         Assert.Equal(!confirmed, ((string?)next["reason"])!.Contains("cleanup is unconfirmed", StringComparison.Ordinal));
     }
 
@@ -176,7 +176,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         };
         var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
         var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
-            .Invoke(registry, [plan, observer, effect, CancellationToken.None])!;
+            .Invoke(registry, [plan, observer, "test", effect, CancellationToken.None])!;
 
         Assert.Equal("IMPASSE", (string?)result["status"]);
         Assert.Equal("elapsed time budget exhausted", (string?)result["reason"]);
@@ -227,7 +227,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
         var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
         var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
-            .Invoke(registry, [plan, null, effect, CancellationToken.None])!;
+            .Invoke(registry, [plan, null, "test", effect, CancellationToken.None])!;
 
         Assert.Equal(sameLifetime ? "PASS" : "BLOCKED", (string?)result["status"]);
         var probes = result["cases"]![0]!["transitions"]![0]!["probes"]!;

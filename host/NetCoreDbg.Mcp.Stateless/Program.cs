@@ -2149,11 +2149,12 @@ internal static partial class Program
                                 return LegacyError("Debug session changed before runtime smoke admission.");
                         }
                         var (effect, observer) = CreateLegacySmokeBindings(plan, generation, sessionIdAtAdmission, muxId, projectRoot);
+                        var run = _legacySmoke.RunDirectAsync(plan, observer, muxId, effect, cancellationToken);
                         _legacyGate.Release();
                         gateHeld = false;
                         try
                         {
-                            data = await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                            data = await run.ConfigureAwait(false);
                         }
                         catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
                         {

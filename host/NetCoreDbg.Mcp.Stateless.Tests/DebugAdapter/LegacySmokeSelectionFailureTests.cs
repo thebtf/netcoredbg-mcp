@@ -74,7 +74,7 @@ public sealed class LegacySmokeSelectionFailureTests
             }
             else
             {
-                var active = (Task<JsonObject>)direct.Invoke(registry, [plan, observe, effect, CancellationToken.None])!;
+                var active = (Task<JsonObject>)direct.Invoke(registry, [plan, observe, "test", effect, CancellationToken.None])!;
                 if (unknown) Assert.Equal("IMPASSE", (string?)(await active)["status"]);
                 else
                 {
@@ -85,7 +85,7 @@ public sealed class LegacySmokeSelectionFailureTests
             Assert.Equal(1, observations);
             var cleanup = (JsonObject)type.GetMethod("CleanupContract", Instance)!.Invoke(registry, ["test", null])!;
             Assert.Equal(unknown, (bool?)cleanup["contaminated"]);
-            var next = await (Task<JsonObject>)direct.Invoke(registry, [Plan(FileProbe("$.items[0]")), null, null, CancellationToken.None])!;
+            var next = await (Task<JsonObject>)direct.Invoke(registry, [Plan(FileProbe("$.items[0]")), null, "test", null, CancellationToken.None])!;
             Assert.Equal(unknown ? "BLOCKED" : "PASS", (string?)next["status"]);
             if (!unknown) Assert.Equal(4L, (long?)next["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]);
         }
