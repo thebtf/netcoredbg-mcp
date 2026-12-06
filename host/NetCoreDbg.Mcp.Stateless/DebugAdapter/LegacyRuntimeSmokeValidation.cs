@@ -70,7 +70,7 @@ internal static class LegacyRuntimeSmokeValidation
         return n is JsonValue v && v.GetValueKind() == JsonValueKind.Number && double.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
     }
     private static bool Strings(JsonNode? n) => n is JsonArray a && a.All(x => Str(x) is not null);
-    private static bool Truth(JsonNode? n) => n switch { null => false, JsonObject o => o.Count != 0, JsonArray a => a.Count != 0, _ when Str(n) is string s => s.Length != 0, _ when Bool(n) => n!.GetValue<bool>(), _ when Number(n, out var d) => d != 0, _ => true };
+    internal static bool Truth(JsonNode? n) => n switch { null => false, JsonObject o => o.Count != 0, JsonArray a => a.Count != 0, _ when Str(n) is string s => s.Length != 0, _ when Bool(n) => n!.GetValue<bool>(), _ when Number(n, out var d) => d != 0, _ => true };
     private static bool Eq(JsonNode? node, string value) => Str(node) == value;
     private static string Alias(string name) => name switch { "debug.hygiene_preflight" => "debug_hygiene_preflight", "debug.freshness.verify" => "verify_debug_freshness", "debug.output_checkpoint" => "output_checkpoint", "debug.output_assert_since" => "output_assert_since", "instrumentation.group_clear" => "instrumentation_group_clear", "ui.key_sequence" => "ui_key_sequence", _ => name };
 

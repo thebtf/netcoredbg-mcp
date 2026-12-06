@@ -1968,8 +1968,7 @@ internal static partial class Program
                         var sessionIdAtAdmission = _legacySessionId;
                         string? projectRoot = null;
                         var needsLaunch = LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(plan);
-                        if ((needsLaunch || LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan) || LegacyRuntimeSmokeV1.UsesFreshness(plan)
-                             || LegacyRuntimeSmokeV1.UsesHygiene(plan)) &&
+                        if (LegacyRuntimeSmokeFileRunner.RequiresProjectRoot(plan) &&
                             (bool?)LegacyRuntimeSmokeFileRunner.Validate(plan)["can_run"] == true)
                         {
                             if (needsLaunch && sessionIdAtAdmission is not null)
@@ -4168,9 +4167,10 @@ internal static partial class Program
             JsonNode? plan, long generation, string? sessionId, string? owner, string? projectRoot, RequestId requestId)
         {
             var v1 = LegacyRuntimeSmokeV1.IsPlan(plan);
+            var hasHygiene = LegacyRuntimeSmokeFileRunner.UsesBaselineHygiene(plan);
             if (!v1 && !LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan))
             {
-                var current = CreateLegacySmokeEffect(plan, generation, sessionId, owner);
+                var current = CreateLegacySmokeEffect(plan, generation, sessionId, owner, hasHygiene ? RunHygiene : null);
                 return (current, CreateLegacySmokeObserver(plan, generation, sessionId, owner, current, projectRoot));
             }
 
@@ -4183,6 +4183,7 @@ internal static partial class Program
             {
                 V1 = v1 ? new(RunV1Step, teardown => cleanup!.FinishV1!(teardown)) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
+                BaselineHygiene = hasHygiene ? RunHygiene : null,
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
                     ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
@@ -4197,20 +4198,7 @@ internal static partial class Program
                 if (step is LegacySmokeV1OutputStep output)
                     return await RunLegacySmokeV1OutputAsync(output, generation, sessionId, owner, token).ConfigureAwait(false);
                 if (step is LegacySmokeV1HygieneStep hygiene)
-                {
-                    (string? file, string? scopeError) = hygiene.File is { } requested ? LegacyHygieneFile(requested, projectRoot) : (null, null);
-                    await _legacyGate.WaitAsync(token).ConfigureAwait(false);
-                    try
-                    {
-                        if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing
-                            || sessionId is not null && (!_legacyHasOwner || _legacyOwner != owner))
-                            return new JsonObject { ["status"] = "FAIL", ["reason"] = "Debug session changed before runtime smoke hygiene." };
-                        var result = await RunLegacyHygieneUnderGateAsync(file, scopeError, hygiene.ClearBreakpoints, hygiene.ClearTraceLog,
-                            hygiene.ClearExceptionFilters, requestId, token).ConfigureAwait(false);
-                        return JsonSerializer.SerializeToNode(result)!.AsObject();
-                    }
-                    finally { _legacyGate.Release(); }
-                }
+                    return await RunHygiene(hygiene.Hygiene, token).ConfigureAwait(false);
                 if (step is LegacySmokeV1FreshnessStep freshness)
                 {
                     await _legacyGate.WaitAsync(token).ConfigureAwait(false);
@@ -4229,6 +4217,22 @@ internal static partial class Program
                 return error is null
                     ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = data }
                     : new JsonObject { ["status"] = "BLOCKED", ["reason"] = error, ["operation"] = "launch" };
+            }
+
+            async Task<JsonObject> RunHygiene(LegacySmokeHygiene hygiene, CancellationToken token)
+            {
+                (string? file, string? scopeError) = hygiene.File is { } requested ? LegacyHygieneFile(requested, projectRoot) : (null, null);
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing
+                        || sessionId is not null && (!_legacyHasOwner || _legacyOwner != owner))
+                        return new JsonObject { ["status"] = "FAIL", ["reason"] = "Debug session changed before runtime smoke hygiene." };
+                    var result = await RunLegacyHygieneUnderGateAsync(file, scopeError, hygiene.ClearBreakpoints, hygiene.ClearTraceLog,
+                        hygiene.ClearExceptionFilters, requestId, token).ConfigureAwait(false);
+                    return JsonSerializer.SerializeToNode(result)!.AsObject();
+                }
+                finally { _legacyGate.Release(); }
             }
 
             Task<JsonObject> Observe(JsonObject probe, CancellationToken token)
@@ -4297,14 +4301,16 @@ internal static partial class Program
             }
         }
 
-        private LegacyRuntimeSmokeEffect? CreateLegacySmokeEffect(JsonNode? plan, long generation, string? sessionId, string? owner)
+        private LegacyRuntimeSmokeEffect? CreateLegacySmokeEffect(JsonNode? plan, long generation, string? sessionId, string? owner,
+            Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? hygiene)
         {
             var tracepoints = LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
             var processMetrics = LegacyRuntimeSmokeFileRunner.UsesProcessMetric(plan);
             var planCleanup = LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan);
-            if (!tracepoints && !processMetrics && !planCleanup && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
+            if (hygiene is null && !tracepoints && !processMetrics && !planCleanup && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
             return new LegacyRuntimeSmokeEffect
             {
+                BaselineHygiene = hygiene,
                 PlanCleanup = planCleanup ? CreateLegacySmokeCleanupScope(generation, sessionId, owner) : null,
                 Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner) : null,
                 ProcessMetric = processMetrics ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,

@@ -79,9 +79,9 @@ internal sealed class LegacyRuntimeSmokeFacade
                 var probe = JsonNode.Parse(rawProbe.GetRawText())!.AsObject();
                 var (plan, validation) = LegacyRuntimeSmokeProbe.Prepare(probe, options);
                 if (name != "runtime_smoke_run_probe" || !CanRun(validation)) return new(null, validation);
-                var diagnosticProject = LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan)
+                var root = LegacyRuntimeSmokeFileRunner.RequiresProjectRoot(plan)
                     ? await resolveRoot(token).ConfigureAwait(false) : null;
-                return new(plan, validation, diagnosticProject);
+                return new(plan, validation, root);
             }
             catch (ArgumentException exception)
             {
@@ -100,8 +100,7 @@ internal sealed class LegacyRuntimeSmokeFacade
         {
             var prepared = PreparePlan(JsonNode.Parse(rawPlan.GetRawText())!.AsObject(), null);
             return name != "runtime_smoke_validate_plan" &&
-                (LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(prepared.Plan) || LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(prepared.Plan)
-                    || LegacyRuntimeSmokeV1.UsesFreshness(prepared.Plan) || LegacyRuntimeSmokeV1.UsesHygiene(prepared.Plan))
+                LegacyRuntimeSmokeFileRunner.RequiresProjectRoot(prepared.Plan)
                 ? prepared with { ProjectRoot = await resolveRoot(token).ConfigureAwait(false) } : prepared;
         }
 

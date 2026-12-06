@@ -20,6 +20,7 @@ internal sealed record LegacyRuntimeSmokeCleanupScope(
 internal sealed class LegacyRuntimeSmokeEffect
 {
     internal Func<JsonObject, LegacyRuntimeSmokeEffect, CancellationToken, Task<(JsonObject? Data, string? Error)>>? BaselineLaunch { get; init; }
+    internal Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? BaselineHygiene { get; init; }
     internal bool BaselineCleanupUnconfirmed { get; set; }
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }

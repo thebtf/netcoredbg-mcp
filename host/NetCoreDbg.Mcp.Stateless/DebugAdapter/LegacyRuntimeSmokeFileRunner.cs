@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Baseline supports one isolated_profile.launch. Case cleanup removes its own tracepoints; plan cleanup supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case; output and evaluation are after-only. Actions may be omitted or use noop, ui.noop or wait. Settle defaults or idle_ms=0. Baseline supports debug_hygiene_preflight and up to one isolated_profile.launch. Case cleanup removes its own tracepoints; plan cleanup supports graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation needs a stopped frame and can execute code.";
 
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
@@ -29,13 +29,17 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private const string BaselineLaunchKind = "isolated_profile.launch";
 
-    private sealed record BaselinePlan(string Id, JsonObject? Launch);
+    private const string BaselineHygieneKind = "debug_hygiene_preflight";
+
+    private abstract record BaselineStep(string Id, string Kind);
+    private sealed record BaselineLaunchStep(string Id, JsonObject Launch) : BaselineStep(Id, BaselineLaunchKind);
+    private sealed record BaselineHygieneStep(string Id, LegacySmokeHygiene Hygiene) : BaselineStep(Id, BaselineHygieneKind);
 
     internal static JsonObject Validate(JsonNode? plan) => LegacyRuntimeSmokeV1.IsPlan(plan)
         ? LegacyRuntimeSmokeV1.Validate(plan!.AsObject()) : Prepare(plan, out _, out _, out _);
 
     private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PlanCleanup? planCleanup,
-        out BaselinePlan? baseline)
+        out List<BaselineStep>? baseline)
     {
         executable = [];
         planCleanup = null;
@@ -64,14 +68,14 @@ internal static class LegacyRuntimeSmokeFileRunner
     }
 
     private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable,
-        out PlanCleanup? planCleanup, out BaselinePlan? baseline)
+        out PlanCleanup? planCleanup, out List<BaselineStep>? baseline)
     {
         planCleanup = null;
         baseline = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
         if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline")) return "unsupported plan field";
         if (PrepareBaseline(root["baseline"], out baseline) is { } baselineError) return baselineError;
-        if (baseline?.Launch is not null && root.ContainsKey("diagnostics"))
+        if (baseline?.Exists(static step => step is BaselineLaunchStep) == true && root.ContainsKey("diagnostics"))
             return "baseline launch does not support diagnostic launch metadata";
         if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
             return "only plan cleanup with up to 16 debug.stop or process.registry.assert_empty steps is supported";
@@ -168,24 +172,52 @@ internal static class LegacyRuntimeSmokeFileRunner
         return null;
     }
 
-    private static string? PrepareBaseline(JsonNode? raw, out BaselinePlan? baseline)
+    private static string? PrepareBaseline(JsonNode? raw, out List<BaselineStep>? baseline)
     {
         baseline = null;
         if (raw is null or JsonObject { Count: 0 }) return null;
         if (raw is not JsonObject config || !Only(config, "steps")) return "unsupported baseline field";
-        if (config["steps"] is not JsonArray { Count: <= 1 } steps)
-            return "baseline.steps must be a list with at most one step";
-        if (steps.Count == 0)
+        if (config["steps"] is not JsonArray steps) return "baseline.steps must be a list";
+        baseline = new(steps.Count);
+        bool launches = false;
+        foreach (var node in steps)
         {
-            baseline = new("baseline-1", null);
-            return null;
+            if (node is not JsonObject step) return "baseline step must be an object";
+            string? id = Text(step["id"]);
+            if (step["id"] is not null && id is null) return "baseline step id must be a string";
+            if (string.IsNullOrEmpty(id)) id = $"baseline-{baseline.Count + 1}";
+            switch (Text(step["kind"]))
+            {
+                case BaselineLaunchKind:
+                    if (launches) return "baseline supports at most one isolated_profile.launch";
+                    if (!Only(step, "id", "kind", "launch")) return "unsupported baseline step field";
+                    if (step["launch"] is not JsonObject launch) return "isolated_profile.launch requires a launch object";
+                    if (ValidateBaselineLaunch(launch) is { } error) return error;
+                    baseline.Add(new BaselineLaunchStep(id, launch));
+                    launches = true;
+                    break;
+                case BaselineHygieneKind:
+                    if (!Only(step, "id", "kind", "file", "clear_breakpoints", "clear_trace_log", "clear_exception_filters"))
+                        return "unsupported baseline step field";
+                    var rawFile = step["file"];
+                    bool scoped = LegacyRuntimeSmokeValidation.Truth(rawFile);
+                    string? file = scoped ? Text(rawFile) : null;
+                    if (scoped && file is null) return "baseline hygiene file must be a string or null";
+                    baseline.Add(new BaselineHygieneStep(id, new(file, Flag(step, "clear_breakpoints", true),
+                        Flag(step, "clear_trace_log", true), Flag(step, "clear_exception_filters", false))));
+                    break;
+                default:
+                    return "only isolated_profile.launch and debug_hygiene_preflight are supported in baseline.steps";
+            }
         }
-        if (steps[0] is not JsonObject step || Text(step["kind"]) != BaselineLaunchKind)
-            return "only isolated_profile.launch is supported in baseline.steps";
-        if (!Only(step, "id", "kind", "launch")) return "unsupported baseline step field";
-        string? id = Text(step["id"]);
-        if (step["id"] is not null && id is null) return "baseline step id must be a string";
-        if (step["launch"] is not JsonObject launch) return "isolated_profile.launch requires a launch object";
+        return null;
+
+        static bool Flag(JsonObject step, string key, bool fallback) =>
+            step.TryGetPropertyValue(key, out var value) ? LegacyRuntimeSmokeValidation.Truth(value) : fallback;
+    }
+
+    private static string? ValidateBaselineLaunch(JsonObject launch)
+    {
         foreach (var (key, value) in launch)
         {
             switch (key)
@@ -208,7 +240,6 @@ internal static class LegacyRuntimeSmokeFileRunner
                     return "unsupported baseline launch field";
             }
         }
-        baseline = new(string.IsNullOrEmpty(id) ? "baseline-1" : id, launch);
         return null;
     }
 
@@ -399,10 +430,15 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
     internal static bool UsesProcessMetric(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "process.metric");
     internal static bool UsesOwnedLaunch(JsonNode? plan) => UsesBaselineLaunch(plan) || LegacyRuntimeSmokeV1.UsesLaunch(plan);
-    internal static bool UsesBaselineLaunch(JsonNode? plan) => plan is JsonObject root &&
-        Text(root["schema"]) == "netcoredbg.runtime_smoke.v2" &&
-        root["baseline"] is JsonObject baseline && baseline["steps"] is JsonArray { Count: 1 } steps &&
-        steps[0] is JsonObject step && Text(step["kind"]) == BaselineLaunchKind && step["launch"] is JsonObject;
+    internal static bool UsesBaselineLaunch(JsonNode? plan) => BaselineSteps(plan, BaselineLaunchKind).Any();
+    internal static bool UsesBaselineHygiene(JsonNode? plan) => BaselineSteps(plan, BaselineHygieneKind).Any();
+    internal static bool RequiresProjectRoot(JsonNode? plan) => UsesOwnedLaunch(plan) || UsesAppDiagnostics(plan) ||
+        LegacyRuntimeSmokeV1.UsesFreshness(plan) || LegacyRuntimeSmokeV1.UsesHygiene(plan) ||
+        BaselineSteps(plan, BaselineHygieneKind).Any(step => !string.IsNullOrEmpty(Text(step["file"])));
+
+    private static IEnumerable<JsonObject> BaselineSteps(JsonNode? plan, string kind) => plan is JsonObject root &&
+        Text(root["schema"]) == "netcoredbg.runtime_smoke.v2" && root["baseline"] is JsonObject baseline &&
+        baseline["steps"] is JsonArray steps ? steps.OfType<JsonObject>().Where(step => Text(step["kind"]) == kind) : [];
     internal static bool UsesPlanCleanup(JsonNode? plan) => plan is JsonObject root &&
         root["cleanup"] is JsonObject cleanup && cleanup["steps"] is JsonArray { Count: > 0 };
     internal static bool UsesAppDiagnostics(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "app_diagnostics");
@@ -464,7 +500,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 try
                 {
-                    if (baseline.Launch is not null) CheckDeadline();
+                    if (baseline.Count != 0) CheckDeadline();
                     var baselineResult = await ExecuteBaselineAsync(baseline, effect, executionToken).ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     result["baseline"] = baselineResult;
@@ -478,9 +514,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                         result["baseline"] = null;
                         result.Remove("blocked");
                         result["baseline_evidence_omitted"] = true;
-                        if (status == "PASS") (status, reason) = ("BLOCKED", "Baseline launch completed, but its evidence exceeds the native response budget.");
+                        if (status == "PASS") (status, reason) = ("BLOCKED", "Baseline completed, but its evidence exceeds the native response budget.");
                     }
-                    if (baseline.Launch is not null) CheckDeadline();
+                    if (baseline.Count != 0) CheckDeadline();
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
                 {
@@ -820,7 +856,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
-    private static async Task<JsonObject> ExecuteBaselineAsync(BaselinePlan baseline, LegacyRuntimeSmokeEffect? effect,
+    private static async Task<JsonObject> ExecuteBaselineAsync(List<BaselineStep> baseline, LegacyRuntimeSmokeEffect? effect,
         CancellationToken cancellationToken)
     {
         var steps = new JsonArray();
@@ -830,43 +866,51 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["steps"] = steps,
             ["cleanup"] = new JsonObject { ["status"] = "PASS", ["attempted"] = new JsonArray(), ["failures"] = new JsonArray() }
         };
-        if (baseline.Launch is not { } launch) return result;
-
-        (JsonObject? data, string? error) = effect is { BaselineLaunch: { } execute }
-            ? await execute(launch, effect, cancellationToken).ConfigureAwait(false)
-            : (null, "launch service unavailable");
-        string status = data is null ? "BLOCKED" : "PASS";
-        var outcome = new JsonObject
+        foreach (var step in baseline)
         {
-            ["id"] = baseline.Id,
-            ["kind"] = BaselineLaunchKind,
-            ["status"] = status,
-            ["result"] = data is null
-                ? new JsonObject
-                {
-                    ["status"] = status,
-                    ["reason"] = error ?? "launch failed",
-                    ["requested"] = new JsonObject { ["adapter"] = "launch" },
-                    ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("launch") },
-                    ["next_step"] = "Connect a service adapter for launch."
-                }
-                : new JsonObject { ["status"] = status, ["reason"] = "launch completed", ["result"] = data }
-        };
-        steps.Add(outcome);
-        if (data is not null) return result;
+            cancellationToken.ThrowIfCancellationRequested();
+            JsonObject data;
+            if (step is BaselineLaunchStep launch)
+            {
+                (JsonObject? observed, string? error) = effect is { BaselineLaunch: { } execute }
+                    ? await execute(launch.Launch, effect, cancellationToken).ConfigureAwait(false)
+                    : (null, "launch service unavailable");
+                data = observed is not null ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = observed }
+                    : new JsonObject
+                    {
+                        ["status"] = "BLOCKED",
+                        ["reason"] = error ?? "launch failed",
+                        ["requested"] = new JsonObject { ["adapter"] = "launch" },
+                        ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("launch") },
+                        ["next_step"] = "Connect a service adapter for launch."
+                    };
+            }
+            else
+            {
+                var hygiene = ((BaselineHygieneStep)step).Hygiene;
+                data = effect?.BaselineHygiene is { } executeHygiene
+                    ? await executeHygiene(hygiene, cancellationToken).ConfigureAwait(false)
+                    : new JsonObject { ["status"] = "BLOCKED", ["reason"] = "hygiene service unavailable" };
+            }
+            var status = Text(data["status"]) ?? "PASS";
+            var outcome = new JsonObject { ["id"] = step.Id, ["kind"] = step.Kind, ["status"] = status, ["result"] = data };
+            steps.Add(outcome);
+            if (status == "PASS") continue;
 
-        result["status"] = "BLOCKED";
-        result["reason"] = "baseline setup failed";
-        result["failed_step_id"] = baseline.Id;
-        result["failed_step"] = outcome.DeepClone();
-        result["cleanup"] = Cleanup();
-        result["blocked"] = new JsonObject
-        {
-            ["reason"] = "baseline setup failed",
-            ["requested"] = new JsonObject { ["step_id"] = baseline.Id, ["kind"] = BaselineLaunchKind },
-            ["accepted"] = new JsonObject { ["baseline_step_kinds"] = new JsonArray("control_set", "debug_hygiene_preflight", "fixture.restore", BaselineLaunchKind) },
-            ["next_step"] = "Fix the failing baseline step before running cases."
-        };
+            result["status"] = "BLOCKED";
+            result["reason"] = "baseline setup failed";
+            result["failed_step_id"] = step.Id;
+            result["failed_step"] = outcome.DeepClone();
+            result["cleanup"] = Cleanup();
+            result["blocked"] = new JsonObject
+            {
+                ["reason"] = "baseline setup failed",
+                ["requested"] = new JsonObject { ["step_id"] = step.Id, ["kind"] = step.Kind },
+                ["accepted"] = new JsonObject { ["baseline_step_kinds"] = new JsonArray("control_set", BaselineHygieneKind, "fixture.restore", BaselineLaunchKind) },
+                ["next_step"] = "Fix the failing baseline step before running cases."
+            };
+            break;
+        }
         return result;
     }
 

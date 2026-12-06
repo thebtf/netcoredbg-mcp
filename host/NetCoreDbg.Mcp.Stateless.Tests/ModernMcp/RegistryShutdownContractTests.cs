@@ -3475,6 +3475,10 @@ public sealed class RegistryShutdownContractTests
     [InlineData(true, "missing")]
     [InlineData(false, "busy")]
     [InlineData(true, "busy")]
+    [InlineData(false, "preflight-order")]
+    [InlineData(true, "preflight-order")]
+    [InlineData(false, "preflight-refusal")]
+    [InlineData(true, "preflight-refusal")]
     public async Task LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession(bool durable, string scenario)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
@@ -3504,6 +3508,19 @@ public sealed class RegistryShutdownContractTests
                     : new JsonObject { ["program"] = program },
             }),
         };
+        bool hasPreflight = scenario is "preflight-order" or "preflight-refusal";
+        if (hasPreflight)
+        {
+            var queued = await Call("add_breakpoint", new JsonObject { ["file"] = program, ["line"] = 6 }, "baseline-queue-breakpoint");
+            Assert.False((bool?)queued["data"]?["verified"], queued.ToJsonString());
+            var baseline = plan["baseline"]!["steps"]!.AsArray();
+            baseline.Insert(0, new JsonObject { ["kind"] = "debug_hygiene_preflight", ["file"] = program });
+            baseline.Add(new JsonObject
+            {
+                ["kind"] = "debug_hygiene_preflight", ["id"] = "check-launched",
+                ["file"] = scenario == "preflight-refusal" ? Path.Combine(root, "..", "outside.cs") : program,
+            });
+        }
         plan["cleanup"] = new JsonObject
         {
             ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
@@ -3553,10 +3570,30 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal("PASS", (string?)recovery["data"]?["status"]);
             return;
         }
+        var baselineSteps = Assert.IsType<JsonArray>(result["baseline"]?["steps"]);
+        if (hasPreflight)
+        {
+            Assert.Equal(new[] { "baseline-1", "baseline-2", "check-launched" }, baselineSteps.Select(entry => (string?)entry?["id"]));
+            Assert.Equal(1, (int?)baselineSteps[0]?["result"]?["cleared"]?["breakpoints"]);
+            var requests = (await harness.Fixture.ReadTranscriptAsync()).Where(static item => item.Kind == "request").ToArray();
+            Assert.DoesNotContain(requests, static item => item.Command == "setBreakpoints");
+            if (scenario == "preflight-refusal")
+            {
+                Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+                Assert.Equal("check-launched", (string?)result["baseline"]?["failed_step_id"]);
+                Assert.Equal("Path outside project root.", (string?)result["baseline"]?["failed_step"]?["result"]?["validation_error"]);
+                Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+                Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+                Assert.Single(requests, static item => item.Command == "launch");
+                Assert.Single(requests, static item => item.Command == "disconnect");
+                return;
+            }
+            Assert.Equal("PASS", (string?)baselineSteps[2]?["status"]);
+        }
         Assert.Equal("PASS", (string?)result["status"]);
         Assert.Equal("PASS", (string?)result["baseline"]?["status"]);
-        var step = Assert.Single(Assert.IsType<JsonArray>(result["baseline"]?["steps"]));
-        Assert.Equal("baseline-1", (string?)step?["id"]);
+        var step = hasPreflight ? baselineSteps[1] : Assert.Single(baselineSteps);
+        Assert.Equal(hasPreflight ? "baseline-2" : "baseline-1", (string?)step?["id"]);
         Assert.Equal("isolated_profile.launch", (string?)step?["kind"]);
         Assert.Equal("launch completed", (string?)step?["result"]?["reason"]);
         var launch = Assert.IsType<JsonObject>(step?["result"]?["result"]);

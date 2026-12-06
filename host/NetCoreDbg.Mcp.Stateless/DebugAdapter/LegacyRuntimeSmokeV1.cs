@@ -15,7 +15,9 @@ internal sealed record LegacySmokeV1OutputStep(string Phase, string Name, string
 internal sealed record LegacySmokeV1LaunchStep(string Phase, Dictionary<string, JsonElement> Arguments)
     : LegacySmokeV1Step(Phase, "launch");
 
-internal sealed record LegacySmokeV1HygieneStep(string Phase, string? File, bool ClearBreakpoints, bool ClearTraceLog, bool ClearExceptionFilters)
+internal readonly record struct LegacySmokeHygiene(string? File, bool ClearBreakpoints, bool ClearTraceLog, bool ClearExceptionFilters);
+
+internal sealed record LegacySmokeV1HygieneStep(string Phase, LegacySmokeHygiene Hygiene)
     : LegacySmokeV1Step(Phase, "debug_hygiene_preflight");
 
 internal sealed record LegacySmokeV1FreshnessStep(string Phase, LegacyDebugFreshness.Arguments Arguments)
@@ -110,7 +112,7 @@ internal static class LegacyRuntimeSmokeV1
         string? reason = TryCleanup(root, out teardown);
         if (reason is not null) return reason;
         if (Boolean(root[Preflight], out bool preflight) && preflight)
-            steps.Add(new LegacySmokeV1HygieneStep(Preflight, null, true, true, false));
+            steps.Add(new LegacySmokeV1HygieneStep(Preflight, new(null, true, true, false)));
         else if (root[Preflight] is JsonObject setup && Add(setup, Preflight, Preflight, Hygiene, out invalid) is { } setupError)
             return setupError;
         else if (root[Preflight] is JsonArray setups)
@@ -163,8 +165,8 @@ internal static class LegacyRuntimeSmokeV1
                     invalidArgument = true;
                     return $"{location} contains an invalid hygiene file";
                 }
-                steps.Add(new LegacySmokeV1HygieneStep(phase, file, Flag("clear_breakpoints", true),
-                    Flag("clear_trace_log", true), Flag("clear_exception_filters", false)));
+                steps.Add(new LegacySmokeV1HygieneStep(phase, new(file, Flag("clear_breakpoints", true),
+                    Flag("clear_trace_log", true), Flag("clear_exception_filters", false))));
                 return null;
             }
             if (name == VerifyFreshness)
