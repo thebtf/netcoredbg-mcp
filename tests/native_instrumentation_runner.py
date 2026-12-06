@@ -418,6 +418,106 @@ class Journey:
         self.release("second")
         await self.finish(retained_checkpoint=checkpoint, cleared_trace=(cursor, delta))
 
+    async def exercise_smoke_process_metric(self, output):
+        checkpoint = marker(self.source, "CHECKPOINT")
+        point = await self.call("add_breakpoint", file=str(self.source), line=checkpoint)
+        require(point.get("line") == checkpoint, "Could not set the natural-exit checkpoint")
+        await self.start()
+        identity, _ = self.generations[-1]
+        pid, birth = identity
+        ready = self.rows()
+        require(len(ready) == 1 and ready[0]["phase"] == "ready", "Fixture is not ready-held")
+
+        def sample():
+            process = self.family.process(pid)
+            require(process.create_time() == birth, "Process birth changed before memory read")
+            info = process.memory_info()
+            require(self.live(identity), "Process birth changed during memory read")
+            return {"pid": pid, "birth": birth, "rssBytes": info.rss, "privateBytes": info.private}
+
+        idle_ms = 200
+        name = "ready-fixture-memory"
+        kind = "process.metric"
+
+        def plan_for(requested_pid):
+            return {
+                "schema": "netcoredbg.runtime_smoke.v2",
+                "name": name,
+                "cases": [{"id": name, "transitions": [{
+                    "action": {"kind": "wait", "idle_ms": idle_ms},
+                    "settle": {"idle_ms": 0},
+                    "probes": [{"kind": kind, "name": name, "phase": "both", "pid": requested_pid}],
+                }]}],
+            }
+
+        bracket_start = sample()
+        started = self.family.now()
+        result = await self.call("run_runtime_smoke", name, plan=plan_for(pid))
+        elapsed_ms = (self.family.now() - started) * 1000
+        bracket_end = sample()
+        # Allow modest working-set changes between OS reads and both peers' 0.001 MiB rounding.
+        slack_mb = 1
+        save(output / "process-metric.json", {
+            "requestBracket": [bracket_start, bracket_end],
+            "requestElapsedMs": elapsed_ms,
+            "waitMs": idle_ms,
+            "memorySlackMiB": slack_mb,
+            "ready": ready[0],
+        })
+        require(
+            result.get("status") == "PASS" and result["cleanup"]["status"] == "PASS",
+            f"Metric plan did not pass with clean smoke state: {result}",
+        )
+        (case,) = result["cases"]
+        (transition,) = case["transitions"]
+        (baseline,) = transition["probes"]["before"]
+        (difference,) = transition["probes"]["after"]
+        for observation in (baseline, difference):
+            require(
+                observation.get("kind") == kind and observation.get("name") == name
+                and observation.get("status") == "PASS"
+                and type(observation.get("pid")) is int and observation["pid"] == pid,
+                f"Metric sample was not for the original fixture: {observation}",
+            )
+        before, after = baseline["value"], difference["value"]
+        require(
+            set(before) == {"working_set_mb", "private_bytes_mb"}
+            and set(after) == {"working_set_delta_mb", "private_bytes_delta_mb", "action_latency_ms"},
+            f"Incorrect metric value fields: {before}, {after}",
+        )
+        latency = after["action_latency_ms"]
+        require(
+            type(latency) is int and idle_ms - 32 <= latency <= elapsed_ms + 32,
+            f"Metric elapsed time {latency} ms does not span the wait inside the {elapsed_ms} ms call",
+        )
+        for field, counter in (("working_set", "rssBytes"), ("private_bytes", "privateBytes")):
+            measured = [bracket_start[counter], bracket_end[counter]]
+            require(all(type(value) is int and value > 0 for value in measured),
+                    f"No positive independent {counter} measurements: {measured}")
+            base, delta = before[f"{field}_mb"], after[f"{field}_delta_mb"]
+            require(type(base) in (int, float) and type(delta) in (int, float),
+                    f"Non-numeric Windows {field} metric: {base}, {delta}")
+            lower = min(measured) / (1024 * 1024) - slack_mb
+            upper = max(measured) / (1024 * 1024) + slack_mb
+            require(
+                all(value > 0 and lower <= value <= upper for value in (base, base + delta)),
+                f"{field} baseline {base} and delta {delta} do not fit OS samples {measured}",
+            )
+
+        if self.side == "candidate":
+            invalid = await self.call("runtime_smoke_validate_plan", "reject-zero-pid", plan=plan_for(0))
+            require(
+                invalid.get("can_run") is False and invalid.get("status") == "BLOCKED"
+                and "positive PID" in invalid.get("reason", "") and invalid.get("run_id") is None,
+                f"Native validation did not refuse an invalid supplied PID: {invalid}",
+            )
+        require(self.rows() == ready, "Metric calls advanced or retired the original ready fixture")
+        self.release("first")
+        await self.stop_at("first", "before-checkpoint", self.source, checkpoint, "RunPass")
+        self.release("second")
+        await self.continue_to("second", "before-checkpoint", self.source, checkpoint, "RunPass")
+        await self.finish()
+
     async def exercise(self, *, candidate_prefix=False):
         src = self.source
         other = src.with_name("ControlSites.cs")
@@ -617,6 +717,8 @@ async def observe(side, entry, adapter, environment, directory, output, program,
                 await journey.exercise_programmable()
             elif profile == "smoke-tracepoint":
                 await journey.exercise_smoke_tracepoint()
+            elif profile == "smoke-process-metric":
+                await journey.exercise_smoke_process_metric(output)
             else:
                 await journey.exercise(candidate_prefix=profile == "candidate-prefix")
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
@@ -760,6 +862,8 @@ async def stock_capabilities(adapter, environment, cwd, evidence):
 
 
 async def capture(platform, *, profile, prepared=None):
+    if profile == "smoke-process-metric":
+        require(platform == "windows-x64" and os.name == "nt", "The process metric profile requires Windows x64")
     if prepared is None:
         root, inputs = prepare(platform, FIXTURE)
         evidence = root / "evidence"
@@ -826,7 +930,7 @@ async def capture(platform, *, profile, prepared=None):
     save(
         evidence / "summary.json",
         {
-            "card": "NCD-044" if profile == "smoke-tracepoint" else "NCD-039",
+            "card": "NCD-044" if profile in ("smoke-tracepoint", "smoke-process-metric") else "NCD-039",
             "diagnostic": profile,
             "failures": failures,
         },
@@ -838,7 +942,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
     parser.add_argument(
-        "--profile", choices=("stock", "programmable", "candidate-prefix", "smoke-tracepoint"),
+        "--profile",
+        choices=("stock", "programmable", "candidate-prefix", "smoke-tracepoint", "smoke-process-metric"),
         default="stock",
     )
     args = parser.parse_args()
