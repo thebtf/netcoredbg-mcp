@@ -12,14 +12,14 @@ internal sealed class LegacyRuntimeSmokeFacade
 
     internal sealed record Prepared(JsonObject? Plan, JsonObject Data);
 
-    internal static bool IsTool(string name) => name is "runtime_smoke_validate_probe" or "runtime_smoke_run_probe"
+    internal static bool IsTool(string name) => name is "runtime_smoke_validate_plan" or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe"
         or "runtime_smoke_run_plan" or "runtime_smoke_get_result" or "runtime_smoke_wait_for_result" or "runtime_smoke_stop"
         or "runtime_smoke_start" or "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events"
         or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta" or "runtime_smoke_cleanup_contract";
 
-    internal static bool RequiresOwner(string name) => name != "runtime_smoke_validate_probe" && IsTool(name);
+    internal static bool RequiresOwner(string name) => name is not ("runtime_smoke_validate_probe" or "runtime_smoke_validate_plan") && IsTool(name);
 
-    internal static bool IsReadOnly(string name) => name is "runtime_smoke_validate_probe" or "runtime_smoke_get_result"
+    internal static bool IsReadOnly(string name) => name is "runtime_smoke_validate_plan" or "runtime_smoke_validate_probe" or "runtime_smoke_get_result"
         or "runtime_smoke_wait_for_result" or "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events"
         or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta";
 
@@ -30,6 +30,7 @@ internal sealed class LegacyRuntimeSmokeFacade
             var valid = name switch
             {
                 "runtime_smoke_validate_probe" or "runtime_smoke_run_probe" => key is "probe" or "name" or "phase" or "budgets" or "debug_preflight" or "tracepoint_guard" or "agent_mode",
+                "runtime_smoke_validate_plan" => key is "plan" or "plan_path",
                 "runtime_smoke_run_plan" => key is "plan" or "plan_path" or "agent_mode",
                 "runtime_smoke_start" => key == "plan",
                 "runtime_smoke_evidence_bundle" => key is "run_id" or "after_cursor" or "event_limit" or "agent_mode",
@@ -46,7 +47,8 @@ internal sealed class LegacyRuntimeSmokeFacade
         return true;
     }
 
-    internal Prepared Prepare(string name, IReadOnlyDictionary<string, JsonElement> arguments)
+    internal async Task<Prepared> PrepareAsync(string name, IReadOnlyDictionary<string, JsonElement> arguments,
+        Func<CancellationToken, ValueTask<string?>> resolveRoot, CancellationToken token)
     {
         if (arguments.TryGetValue("agent_mode", out var agentMode) && agentMode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return new(null, Invalid("agent_mode must be a boolean"));
@@ -90,12 +92,13 @@ internal sealed class LegacyRuntimeSmokeFacade
             (hasPlan && rawPlan.ValueKind != JsonValueKind.Object))
             return new(null, Invalid("plan must be an object and plan_path must be a string"));
         if (hasPlan == hasPath)
-            return new(null, Invalid("provide exactly one runtime smoke plan input: plan or plan_path"));
-        if (hasPath)
-            return new(null, Blocked("Native plan_path loading is not supported; provide an inline plan."));
-        var inlinePlan = JsonNode.Parse(rawPlan.GetRawText())!.AsObject();
-        var result = LegacyRuntimeSmokeFileRunner.Validate(inlinePlan);
-        return new(CanRun(result) ? inlinePlan : null, result);
+            return new(null, PlanInputError("provide exactly one runtime smoke plan input: plan or plan_path", null));
+        if (!hasPath)
+            return PreparePlan(JsonNode.Parse(rawPlan.GetRawText())!.AsObject(), null);
+
+        var project = await resolveRoot(token).ConfigureAwait(false);
+        var file = await LegacyRuntimeSmokePlanFile.ReadAsync(project, rawPath.GetString()!, token).ConfigureAwait(false);
+        return file.Plan is { } plan ? PreparePlan(plan, file.Source) : new(null, PlanInputError(file.Error!, file.Source));
     }
 
     internal JsonObject Start(string name, Prepared prepared, string? owner, Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = null, LegacyRuntimeSmokeEffect? effect = null)
@@ -189,6 +192,26 @@ internal sealed class LegacyRuntimeSmokeFacade
     }
 
     private static bool CanRun(JsonObject data) => data["can_run"] is JsonValue value && value.TryGetValue<bool>(out var canRun) && canRun;
+
+    private static Prepared PreparePlan(JsonObject plan, JsonObject? source)
+    {
+        var result = LegacyRuntimeSmokeFileRunner.Validate(plan);
+        if (source is not null) result["plan_source"] = source;
+        return new(CanRun(result) ? plan : null, result);
+    }
+
+    private static JsonObject PlanInputError(string reason, JsonObject? source)
+    {
+        var data = LegacyRuntimeSmokeValidation.ValidateNative(null);
+        data["validation_errors"] = new JsonArray(reason);
+        data["accepted_input"] = new JsonObject
+        {
+            ["plan"] = "inline JSON object",
+            ["plan_path"] = "path to a UTF-8 JSON or YAML object plan file",
+        };
+        if (source is not null) data["plan_source"] = source;
+        return data;
+    }
 
     private static JsonObject ValidationSummary(JsonObject data)
     {

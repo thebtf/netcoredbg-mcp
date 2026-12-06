@@ -22,7 +22,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         result["accepted_action_kinds"] = new JsonArray("ui.noop");
         result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate");
         result["accepted_probe_phases"] = new JsonArray("after");
-        result["native_execution_subset"] = "One inline v2 case with up to 16 after-only file.json (local regular files on Windows and Linux), output.since, output.field, or debug.evaluate probes in order; evaluation requires a selected stopped frame and can execute code. Optional ui.noop, default budgets, and no cleanup. Validation vocabulary does not imply broader execution support.";
+        result["native_execution_subset"] = "One v2 case with up to 16 after-only file.json (local regular files on Windows and Linux), output.since, output.field, or debug.evaluate probes in order; evaluation requires a selected stopped frame and can execute code. Optional ui.noop, default budgets, and no cleanup. Validation vocabulary does not imply broader execution support.";
         if (Text(result["status"]) == "INVALID_SETUP") return result;
         string? reason = Unsupported(plan);
         if (reason is not null)
@@ -34,7 +34,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             {
                 ["reason"] = reason,
                 ["requested"] = new JsonObject(),
-                ["accepted"] = new JsonObject { ["native_subset"] = "one inline v2 case with up to 16 supported after-only probes, optional ui.noop and default budgets, and no cleanup" },
+                ["accepted"] = new JsonObject { ["native_subset"] = "one v2 case with up to 16 supported after-only probes, optional ui.noop and default budgets, and no cleanup" },
                 ["next_step"] = "Use a supported plan or run this plan with the Python runtime."
             };
         }
@@ -48,10 +48,10 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     private static string? Unsupported(JsonNode? plan)
     {
-        if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only inline v2 plans are supported";
+        if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
         if (!Only(root, "schema", "name", "description", "cases", "budgets")) return "unsupported plan field";
         if (root.ContainsKey("budgets") && (root["budgets"] is not JsonObject budgets || !Only(budgets, "max_actions", "max_elapsed_seconds") || budgets.Count != 2 || !IntegerEquals(budgets["max_actions"], 1) || !IntegerEquals(budgets["max_elapsed_seconds"], 5))) return "only default budgets max_actions=1 and max_elapsed_seconds=5 are supported";
-        if (root["cases"] is not JsonArray { Count: 1 } cases || cases[0] is not JsonObject item) return "exactly one inline case is supported";
+        if (root["cases"] is not JsonArray { Count: 1 } cases || cases[0] is not JsonObject item) return "exactly one case is supported";
         if (!Only(item, "id", "transitions")) return "unsupported case field";
         if (item["id"] is not null && Text(item["id"]) is null) return "case id must be a string";
         if (item["transitions"] is not JsonArray { Count: 1 } transitions || transitions[0] is not JsonObject transition) return "exactly one transition is supported";

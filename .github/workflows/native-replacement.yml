@@ -920,7 +920,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath|FullyQualifiedName~LegacyRuntimeSmoke_Durable|FullyQualifiedName~LegacyRuntimeSmoke_Invalid|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyCompat_FrameSource_'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results

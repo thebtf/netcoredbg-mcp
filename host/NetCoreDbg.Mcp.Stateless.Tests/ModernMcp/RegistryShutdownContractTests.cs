@@ -1542,6 +1542,7 @@ public sealed class RegistryShutdownContractTests
 
     [Theory]
     [InlineData("json")]
+    [InlineData("duplicate.json")]
     [InlineData("YML")]
     public async Task LegacyRuntimeSmoke_PlanPathValidatesThenRunsTheSamePlan(string extension)
     {
@@ -1552,7 +1553,9 @@ public sealed class RegistryShutdownContractTests
         var marker = Path.Combine(root, "marker.json");
         var path = Path.Combine(root, $"plan.{extension}");
         var plan = FileJsonSmokePlan(marker, "ready");
-        await File.WriteAllTextAsync(path, extension == "json" ? plan.ToJsonString() : $$"""
+        var json = extension != "YML";
+        var planText = plan.ToJsonString();
+        await File.WriteAllTextAsync(path, json ? (extension == "duplicate.json" ? "{\"schema\":\"ignored\"," + planText[1..] : planText) : $$"""
             schema: netcoredbg.runtime_smoke.v2
             cases:
             - id: state-only
@@ -1577,7 +1580,7 @@ public sealed class RegistryShutdownContractTests
         Assert.Null(validation["data"]?["run_id"]);
         Assert.Equal("file", validation["data"]?["plan_source"]?["kind"]?.GetValue<string>());
         Assert.Equal(path, validation["data"]?["plan_source"]?["path"]?.GetValue<string>());
-        Assert.Equal(extension == "json" ? "json" : "yaml", validation["data"]?["plan_source"]?["format"]?.GetValue<string>());
+        Assert.Equal(json ? "json" : "yaml", validation["data"]?["plan_source"]?["format"]?.GetValue<string>());
 
         await File.WriteAllTextAsync(marker, """{"run_id":"ready"}""");
         var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan", byFile, "plan-file-run"));
@@ -1594,6 +1597,7 @@ public sealed class RegistryShutdownContractTests
     [InlineData("outside.json", "plan_path validation failed")]
     [InlineData("missing.json", "plan_path read failed")]
     [InlineData("bad.json", "plan_path JSON parse failed")]
+    [InlineData("invalid-utf8.json", "plan_path UTF-8 decode failed")]
     [InlineData("bad.yml", "plan_path YAML parse failed")]
     [InlineData("list.yml", "plan_path YAML root must be an object")]
     public async Task LegacyRuntimeSmoke_PlanPathRefusesInvalidFileBeforeRun(string name, string error)
@@ -1608,6 +1612,7 @@ public sealed class RegistryShutdownContractTests
         await File.WriteAllTextAsync(marker, """{"run_id":"ready"}""");
         await File.WriteAllTextAsync(Path.Combine(scratch, "outside.json"), FileJsonSmokePlan(marker, "ready").ToJsonString());
         await File.WriteAllTextAsync(Path.Combine(root, "bad.json"), "{");
+        await File.WriteAllBytesAsync(Path.Combine(root, "invalid-utf8.json"), [0xc0, 0xaf]);
         await File.WriteAllTextAsync(Path.Combine(root, "bad.yml"), "schema: [");
         await File.WriteAllTextAsync(Path.Combine(root, "list.yml"), "- not an object");
         var requested = name == "outside.json" ? Path.Combine("..", name) : name;
@@ -6293,7 +6298,7 @@ public sealed class RegistryShutdownContractTests
                 var debuggerPath = noDebugger ? null : debuggerPathFactory?.Invoke(scratch) ?? fixture.ExecutablePath;
                 var assemblyPath = TestOutputPathResolver.ResolveManagedAssembly(
                     RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless");
-                var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(assemblyPath);
+                var assembly = Assembly.LoadFrom(assemblyPath);
                 var programType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program", throwOnError: true)!;
                 var registryType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
                 object registry;

@@ -2230,18 +2230,21 @@ internal static partial class Program
                 if (LegacyRuntimeSmokeFacade.IsTool(name))
                 {
                     JsonObject data;
-                    if (name is "runtime_smoke_validate_probe" or "runtime_smoke_run_probe" or "runtime_smoke_run_plan" or "runtime_smoke_start")
+                    if (name is RuntimeSmokeValidatePlan or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe" or "runtime_smoke_run_plan" or "runtime_smoke_start")
                     {
                         var generation = _legacySessionGeneration;
                         _legacyGate.Release();
                         gateHeld = false;
-                        var prepared = await Task.Run(() => _legacySmoke.Prepare(name, arguments), cancellationToken).ConfigureAwait(false);
+                        var prepared = await Task.Run(() => _legacySmoke.PrepareAsync(name, arguments,
+                            token => ProjectRootResolver.ResolveAsync(context.Server, token, context.Params.InputResponses,
+                                context.JsonRpcRequest.Context?.ProtocolVersion), cancellationToken), cancellationToken).ConfigureAwait(false);
                         await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                         gateHeld = true;
-                        if (name != "runtime_smoke_validate_probe" &&
+                        var readOnly = name is RuntimeSmokeValidatePlan or "runtime_smoke_validate_probe";
+                        if (!readOnly &&
                             (generation != _legacySessionGeneration || _legacyStarting || _legacyStopping || (_legacyHasOwner && _legacyOwner != muxId)))
                             return LegacyError("Debug session changed before runtime smoke admission.");
-                        if (name == "runtime_smoke_validate_probe") data = prepared.Data;
+                        if (readOnly) data = prepared.Data;
                         else
                         {
                             var effect = LegacyRuntimeSmokeFileRunner.UsesEvaluation(prepared.Plan) ? new LegacyRuntimeSmokeEffect() : null;
@@ -2275,6 +2278,10 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     var next = data["next_actions"] is JsonArray proposed
                         ? proposed.Select(static item => item!.GetValue<string>()).ToArray()
+                        : name == RuntimeSmokeValidatePlan && data["accepted_input"] is null
+                            ? new[] { "runtime_smoke_run_plan", "runtime_smoke_start", "run_runtime_smoke" }
+                        : (name == RuntimeSmokeValidatePlan || name == "runtime_smoke_run_plan" && data["run_id"] is null)
+                            ? new[] { "runtime_smoke_validate_plan", "runtime_smoke_run_plan" }
                         : name == "runtime_smoke_validate_probe" && data["can_run"]?.GetValue<bool>() == true
                             ? new[] { "runtime_smoke_run_probe", "runtime_smoke_validate_plan" }
                             : data["run_id"] is not null
@@ -2284,40 +2291,27 @@ internal static partial class Program
                     return response.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                         ? response : LegacyError("Runtime smoke result exceeds 256 KiB.", state);
                 }
-                if (name is RuntimeSmokeValidatePlan or RunRuntimeSmoke)
+                if (name == RunRuntimeSmoke)
                 {
-                    var hasPlan = arguments.TryGetValue("plan", out var planValue) && planValue.ValueKind != JsonValueKind.Null;
-                    var hasPath = arguments.TryGetValue("plan_path", out var pathValue) && pathValue.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(pathValue.GetString());
-                    if ((hasPlan && planValue.ValueKind != JsonValueKind.Object) ||
-                        (arguments.ContainsKey("plan_path") && pathValue.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)))
+                    if (arguments.TryGetValue("plan", out var value) && value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object))
                         return LegacyError("Unsupported or invalid argument.");
                     JsonObject data;
-                    if ((name == RuntimeSmokeValidatePlan && hasPlan == hasPath) || (name == RunRuntimeSmoke && !hasPlan))
+                    if (value.ValueKind != JsonValueKind.Object)
                     {
                         data = LegacyRuntimeSmokeValidation.ValidateNative(null);
                         data["validation_errors"] = new JsonArray("provide exactly one runtime smoke plan input: plan or plan_path");
                         data["accepted_input"] = new JsonObject { ["plan"] = "inline JSON object", ["plan_path"] = "path to a UTF-8 JSON or YAML object plan file" };
                     }
-                    else if (hasPath)
-                    {
-                        data = LegacyRuntimeSmokeValidation.ValidateNative(null);
-                        data["status"] = "BLOCKED";
-                        data["can_run"] = false;
-                        data["validation_errors"] = new JsonArray("Native plan_path loading is not supported; provide an inline plan.");
-                    }
                     else
                     {
-                        var plan = JsonNode.Parse(planValue.GetRawText());
-                        var effect = name == RunRuntimeSmoke && LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
-                        var observer = name == RunRuntimeSmoke
-                            ? CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect) : null;
+                        var plan = JsonNode.Parse(value.GetRawText());
+                        var effect = LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
+                        var observer = CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect);
                         _legacyGate.Release();
                         gateHeld = false;
                         try
                         {
-                            data = name == RuntimeSmokeValidatePlan
-                                ? LegacyRuntimeSmokeFileRunner.Validate(plan)
-                                : await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                            data = await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
                         }
                         catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
                         {
@@ -2330,9 +2324,7 @@ internal static partial class Program
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     var state = LegacySnapshot().State;
-                    var next = name == RuntimeSmokeValidatePlan && data["can_run"]?.GetValue<bool>() == true
-                        ? new[] { "run_runtime_smoke" } : new[] { "runtime_smoke_validate_plan" };
-                    var response = Result(new { state, next_actions = next, message = "Native runtime smoke result.", data }, false);
+                    var response = Result(new { state, next_actions = new[] { RuntimeSmokeValidatePlan }, message = "Native runtime smoke result.", data }, false);
                     return response.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                         ? response : LegacyError("Runtime smoke result exceeds 256 KiB.", state);
                 }
@@ -4714,7 +4706,6 @@ internal static partial class Program
                 {
                     StartDebug => key is not ("program" or "cwd" or "args" or "env" or "launch_profile" or "stop_at_entry" or "pre_build" or "build_project" or "build_configuration" or "stealth_mode"),
                     InspectLaunchCompatibility => key != "program",
-                    RuntimeSmokeValidatePlan => key is not ("plan" or "plan_path"),
                     RunRuntimeSmoke => key != "plan",
                     AttachDebug => key != "process_id",
                     CleanupProcesses => key != "force",
