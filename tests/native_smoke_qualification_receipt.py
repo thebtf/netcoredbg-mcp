@@ -1652,7 +1652,7 @@ def emit(root, stamp, archive_digest, package_digest):
         if name == "criteria":
             for row in trace["records"]:
                 for side in ("actual", "reference"):
-                    for scenario in row["request"]["requiredCells"]:
+                    for scenario in CRITERIA[row["id"]]:
                         if scenario in capture.EVIDENCE_GUIDANCE_SCENARIOS:
                             original = row[side][scenario]
                             folder = evidence / original["directory"]

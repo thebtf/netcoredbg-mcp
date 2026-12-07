@@ -42,13 +42,65 @@ internal static class LegacyRuntimeSmokeAgentGuidance
         }
         else if (runId is not null)
         {
-            cursor = AdmissionCursor(data, runId);
+            cursor = LifecycleCursor(data, runId, data["next_cursor"]?.GetValue<int>() ?? 0);
             next = Evidence;
             requestArguments = new JsonObject { ["run_id"] = runId, ["agent_mode"] = true, ["event_limit"] = EventLimit };
         }
         else next = RunPlan;
 
         string reason = runId is null ? "runtime smoke run not started" : "run is not final";
+        data["agent_mode"] = Compact(next, requestArguments, cursor, new JsonObject
+        {
+            ["time_to_verdict_ms"] = NoData(reason),
+            ["retry_count"] = NoData(runId is null ? reason : "retry count evidence is not present"),
+            ["evidence_completeness"] = NoData(reason),
+            ["wrong_target_prevention"] = NoData(reason),
+            ["focus_foreground_checks"] = NoData(reason),
+        });
+    }
+
+    internal static JsonObject ApplyLifecycleObservation(JsonObject data)
+    {
+        var window = data["event_cursor"]!.AsObject();
+        bool found = window["oldest_cursor"] is not null;
+        var events = data["events"]!.AsArray();
+        bool final = data["final"]!.GetValue<bool>();
+        var result = data["result"] as JsonObject;
+        string reason = !found ? "runtime smoke run not found" : final ? "source evidence is absent" : "run is not final";
+        var metrics = new JsonObject
+        {
+            ["time_to_verdict_ms"] = final && result?["elapsed_ms"] is JsonValue elapsed && elapsed.TryGetValue<long>(out long milliseconds)
+                ? new JsonObject { ["status"] = "MEASURED", ["value"] = milliseconds } : NoData(reason),
+            ["retry_count"] = NoData(found ? "retry count evidence is not present" : reason),
+            ["evidence_completeness"] = found && final ? new JsonObject
+            {
+                ["status"] = result is not null && events.Count > 0 ? "COMPLETE" : "PARTIAL",
+                ["signals"] = new JsonObject { ["result"] = result is not null, ["events"] = events.Count > 0, ["event_cursor"] = true },
+            } : NoData(reason),
+            ["wrong_target_prevention"] = NoData(found && final ? "wrong-target prevention evidence is not present" : reason),
+            ["focus_foreground_checks"] = NoData(found && final ? "focus/foreground evidence is not present" : reason),
+        };
+        if (!found)
+        {
+            data["agent_mode"] = Compact(RunPlan, null, null, metrics);
+            return data;
+        }
+
+        // The window's high-water mark can include events the caller has not read yet.
+        var next = events.Count > 0 ? events[^1]!["cursor"]!.GetValue<int>() : window["after_cursor"]!.GetValue<int>();
+        var cursor = data["cursor"] as JsonObject ?? LifecycleCursor(window, data["run_id"]!.GetValue<string>(), next);
+        if (cursor["after_cursor"]!.GetValue<int>() != next)
+        {
+            cursor["after_cursor"] = next;
+            cursor["next_cursor"] = next;
+        }
+        var arguments = new JsonObject { ["cursor"] = cursor.DeepClone(), ["agent_mode"] = true, ["event_limit"] = EventLimit };
+        data["agent_mode"] = Compact(GetDelta, arguments, cursor.Parent is null ? cursor : (JsonObject)cursor.DeepClone(), metrics);
+        return data;
+    }
+
+    private static JsonObject Compact(string next, JsonObject? requestArguments, JsonObject? cursor, JsonObject metrics)
+    {
         var guidance = new JsonObject
         {
             ["profile"] = "compact",
@@ -69,33 +121,22 @@ internal static class LegacyRuntimeSmokeAgentGuidance
                 ["fields"] = new JsonArray("time_to_verdict_ms", "retry_count", "evidence_completeness", "wrong_target_prevention", "focus_foreground_checks"),
                 ["missing_state"] = Missing,
             },
-            ["metrics"] = new JsonObject
-            {
-                ["time_to_verdict_ms"] = NoData(reason),
-                ["retry_count"] = NoData(runId is null ? reason : "retry count evidence is not present"),
-                ["evidence_completeness"] = NoData(reason),
-                ["wrong_target_prevention"] = NoData(reason),
-                ["focus_foreground_checks"] = NoData(reason),
-            },
+            ["metrics"] = metrics,
             ["event_cursor_tools"] = new JsonArray(MarkCursor, GetDelta),
         };
         if (requestArguments is not null) guidance["next_request"] = new JsonObject { ["tool"] = next, ["arguments"] = requestArguments };
         if (cursor is not null) guidance["cursor"] = cursor;
-        data["agent_mode"] = guidance;
-
-        static JsonObject NoData(string reason) => new() { ["status"] = Missing, ["reason"] = reason };
+        return guidance;
     }
 
-    private static JsonObject AdmissionCursor(JsonObject data, string runId)
+    private static JsonObject NoData(string reason) => new() { ["status"] = Missing, ["reason"] = reason };
+
+    private static JsonObject LifecycleCursor(JsonObject data, string runId, int next) => new()
     {
-        var next = data["next_cursor"]?.GetValue<int>() ?? 0;
-        return new JsonObject
-        {
-            ["run_id"] = runId, ["after_cursor"] = next, ["next_cursor"] = next,
-            ["oldest_cursor"] = data["oldest_cursor"]?.DeepClone(), ["dropped_count"] = data["dropped_count"]?.GetValue<int>() ?? 0,
-            ["stale_cursor"] = data["stale_cursor"]?.GetValue<bool>() ?? false,
-        };
-    }
+        ["run_id"] = runId, ["after_cursor"] = next, ["next_cursor"] = next,
+        ["oldest_cursor"] = data["oldest_cursor"]?.DeepClone(), ["dropped_count"] = data["dropped_count"]?.GetValue<int>() ?? 0,
+        ["stale_cursor"] = data["stale_cursor"]?.GetValue<bool>() ?? false,
+    };
 
     private static string? Text(JsonNode? node) => node is JsonValue { } value && value.TryGetValue<string>(out var text) ? text : null;
 }

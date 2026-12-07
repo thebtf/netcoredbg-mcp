@@ -136,7 +136,9 @@ internal sealed class LegacyRuntimeSmokeFacade
     {
         if (arguments.TryGetValue("agent_mode", out var mode) && mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return Invalid("agent_mode must be a boolean");
-        if (mode.ValueKind == JsonValueKind.True) return Blocked("Native agent_mode guidance is not yet supported.");
+        bool agentMode = mode.ValueKind == JsonValueKind.True;
+        if (agentMode && name == "runtime_smoke_mark_event_cursor")
+            return Blocked("Native agent_mode guidance is not yet supported.");
 
         if (name == "runtime_smoke_get_event_delta")
         {
@@ -153,7 +155,8 @@ internal sealed class LegacyRuntimeSmokeFacade
                 (position.ValueKind != JsonValueKind.Number || !position.TryGetInt32(out after) || after < 0))
                 return Invalid("cursor token after_cursor must be a non-negative integer");
             if (!Number(arguments, "event_limit", 50, 128, out var limit)) return Invalid("event_limit must be between 0 and 128");
-            return _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit);
+            var delta = _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit);
+            return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(delta) : delta;
         }
 
         if (!arguments.TryGetValue("run_id", out var rawRunId) || rawRunId.ValueKind != JsonValueKind.String ||
@@ -173,9 +176,9 @@ internal sealed class LegacyRuntimeSmokeFacade
         if (!Number(arguments, "after_cursor", 0, int.MaxValue, out var afterCursor)) return Invalid("after_cursor must be non-negative");
         var limitKey = name == "runtime_smoke_tail_events" ? "limit" : "event_limit";
         if (!Number(arguments, limitKey, 50, 128, out var eventLimit)) return Invalid($"{limitKey} must be between 0 and 128");
-        return name == "runtime_smoke_tail_events"
-            ? _runs.TailEvents(runId, owner, afterCursor, eventLimit)
-            : _runs.EvidenceBundle(runId, owner, afterCursor, eventLimit);
+        if (name == "runtime_smoke_tail_events") return _runs.TailEvents(runId, owner, afterCursor, eventLimit);
+        var bundle = _runs.EvidenceBundle(runId, owner, afterCursor, eventLimit);
+        return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(bundle) : bundle;
     }
 
     internal async Task<JsonObject> WaitAsync(string runId, string? owner, IReadOnlyDictionary<string, JsonElement> arguments, CancellationToken cancellationToken)
