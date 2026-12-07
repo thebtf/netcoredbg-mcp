@@ -761,13 +761,14 @@ public static partial class GridCommands
         int index,
         List<string> columns,
         List<string> headers,
-        GridReadScope? scope = null)
+        GridReadScope? scope = null,
+        bool requireLogicalIndex = false)
     {
         var cells = BuildCells(row, columns, headers, scope);
         var projected = new JsonObject
         {
             ["index"] = index,
-            ["row_index"] = RowIndex(row, index, scope),
+            ["row_index"] = RowIndex(row, requireLogicalIndex ? null : index, scope),
             ["automation_id"] = SafeString(() => row.AutomationId),
             ["name"] = SafeString(() => row.Name),
             ["control_type"] = SafeString(() => row.ControlType.ToString()),
@@ -1285,12 +1286,12 @@ public static partial class GridCommands
         return fallback;
     }
 
-    private static int RowIndex(AutomationElement row, int fallback, GridReadScope? scope = null)
+    private static int? RowIndex(AutomationElement row, int? fallback, GridReadScope? scope = null)
     {
         try
         {
-            if (row.Patterns.GridItem.TryGetPattern(out var pattern))
-                return pattern.Row.Value;
+            if (row.Patterns.GridItem.TryGetPattern(out var pattern) && TryReadIndex(pattern, out var index))
+                return index;
         }
         catch { /* fallback */ }
 
@@ -1300,14 +1301,22 @@ public static partial class GridCommands
             foreach (var cell in gridRow.Cells)
             {
                 scope?.Admit(cell);
-                if (cell.Patterns.GridItem.TryGetPattern(out var pattern))
-                    return pattern.Row.Value;
+                if (cell.Patterns.GridItem.TryGetPattern(out var pattern) && TryReadIndex(pattern, out var index))
+                    return index;
             }
         }
         catch (NativeWindowReadException) { throw; }
         catch { /* fallback */ }
 
         return fallback;
+
+        bool TryReadIndex(IGridItemPattern item, out int index)
+        {
+            if (fallback is null)
+                return item.Row.TryGetValue(out index) && index >= 0;
+            index = item.Row.Value;
+            return true;
+        }
     }
 
     private static string ReadCellText(AutomationElement element, GridReadScope? scope = null)

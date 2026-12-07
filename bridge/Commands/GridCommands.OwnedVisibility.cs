@@ -146,7 +146,7 @@ public static partial class GridCommands
                 RequireCurrent();
                 return Blocked(
                     "grid row does not support ScrollItemPattern and is not visibly bounded",
-                    RequestedRow(IntValue(found.Row["row_index"]) ?? IntValue(found.Row["index"]), RowIdentity(found.Row)),
+                    RequestedRow(IntValue(found.Row["row_index"]), RowIdentityCandidates(found.Row).FirstOrDefault()),
                     new JsonObject { ["pattern"] = "ScrollItemPattern", ["bounds"] = "row bounds intersect DataGrid bounds" },
                     "Use a DataGrid row that supports UIA ScrollItemPattern or a provider that exposes visible row bounds.");
             }
@@ -382,7 +382,7 @@ public static partial class GridCommands
         List<string> headers, GridReadScope scope)
     {
         var id = ReadOwnedVisibilityRuntimeId(row, "row_runtime_id_unavailable");
-        var projected = BuildRow(row, ordinal, columns, headers, scope);
+        var projected = BuildRow(row, ordinal, columns, headers, scope, requireLogicalIndex: true);
         if (!id.AsSpan().SequenceEqual(ReadOwnedVisibilityRuntimeId(row, "row_runtime_id_unavailable")))
             throw new OwnedVisibilityEvidenceException("row_runtime_id_changed_during_read", retryable: true);
         return new RowMatch(row, projected, id);
@@ -411,8 +411,8 @@ public static partial class GridCommands
             return;
         foreach (var row in view.Rows)
         {
-            var logicalIndex = RowIndex(row.Element, -1, scope);
-            if (logicalIndex < 0)
+            var logicalIndex = RowIndex(row.Element, null, scope);
+            if (logicalIndex is null)
                 throw new OwnedVisibilityEvidenceException("logical_index_unavailable", retryable: true);
             if (logicalIndex != IntValue(row.Row["row_index"]))
                 throw new OwnedVisibilityEvidenceException("logical_index_changed_during_read");
@@ -448,7 +448,7 @@ public static partial class GridCommands
             if (!MatchesOwnedGrid(owner, gridId, scope))
                 throw new OwnedVisibilityEvidenceException("target_selection_owner_changed");
         }
-        return RowIndex(row, -1, scope);
+        return RowIndex(row, null, scope) ?? -1;
     }
 
     private static int[] ReadOwnedVisibilityRuntimeId(AutomationElement element, string unavailable)
@@ -548,7 +548,7 @@ public static partial class GridCommands
                     !JsonNode.DeepEquals(realizedRow["row_index"], current.Row["row_index"]))
                     throw new OwnedVisibilityEvidenceException("selection_realized_data_changed", retryable: true);
                 name = StringValue(realizedRow["name"]);
-                logicalIndex = RowIndex(candidate.Element, -1, scope);
+                logicalIndex = RowIndex(candidate.Element, null, scope) ?? -1;
                 if (logicalIndex >= 0 && logicalIndex != IntValue(realizedRow["row_index"]))
                     throw new OwnedVisibilityEvidenceException("selection_realized_index_changed", retryable: true);
             }
@@ -612,7 +612,7 @@ public static partial class GridCommands
             ["next_step"] = "Disambiguate the row with row_index or a unique row_key."
         };
 
-    private static string OwnedVisibilityIdentity(JsonObject row, List<string> identity)
+    private static string? OwnedVisibilityIdentity(JsonObject row, List<string> identity)
     {
         if (row["cells"] is JsonObject cells)
         {
@@ -627,12 +627,15 @@ public static partial class GridCommands
             foreach (var cell in values.OfType<JsonObject>())
                 if ((ViewportText(cell["text"]) ?? ViewportText(cell["value"])) is { } text)
                     return text;
-        return RowIdentity(row);
+        return RowIdentityCandidates(row).FirstOrDefault() ??
+            (IntValue(row["row_index"]) is int index ? $"row:{index}" : null);
     }
 
     private static JsonObject CompactOwnedVisibilityRow(JsonObject row, List<string> identity)
     {
         var compact = CompactRow(row);
+        if (row["row_index"] is null)
+            compact["index"] = null;
         compact["identity"] = OwnedVisibilityIdentity(row, identity);
         return compact;
     }
@@ -652,7 +655,7 @@ public static partial class GridCommands
                 var row = CompactOwnedVisibilityRow(match.Row, identity);
                 visible.Add(row);
                 included |= ReferenceEquals(match, required);
-                if (IntValue(row["row_index"]) is int index)
+                if (IntValue(match.Row["row_index"]) is int index)
                 {
                     first ??= index;
                     last = index;

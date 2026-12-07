@@ -125,7 +125,7 @@ public static partial class GridCommands
 
     private static JsonObject ProjectViewportRow(JsonObject row, string? column, out int? index, out bool derived)
     {
-        index = IntValue(row["row_index"]) ?? IntValue(row["index"]);
+        index = IntValue(row["row_index"]);
         var cells = row["cells"] as JsonObject;
         var identity = column is null ? null : ViewportText(cells?[column]);
         identity ??= ViewportText(row["stable_id"]) ?? ViewportText(row["id"]) ??

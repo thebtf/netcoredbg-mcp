@@ -180,6 +180,31 @@ public sealed class NativeUiGridContractTests
         Assert.False(BridgeAccepts(observation));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    public void ViewportPositionRequiresAProviderIndex(int? providerIndex)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var projection = new JsonObject
+        {
+            ["index"] = 7,
+            ["row_index"] = providerIndex,
+            ["automation_id"] = "order-a",
+        };
+        object?[] arguments = [projection, null, null, null];
+
+        var row = (JsonObject)grid.GetMethod("ProjectViewportRow", Static)!.Invoke(null, arguments)!;
+        var compact = (JsonObject)grid.GetMethod("CompactOwnedVisibilityRow", Static)!.Invoke(null, [projection, new List<string>()])!;
+
+        Assert.True(row.ContainsKey("index"));
+        Assert.Equal(providerIndex, (int?)row["index"]);
+        Assert.Equal(providerIndex, (int?)arguments[2]);
+        Assert.Equal("order-a", (string?)row["identity"]);
+        Assert.Equal(providerIndex, (int?)compact["row_index"]);
+        Assert.Equal(providerIndex.HasValue ? 7 : (int?)null, (int?)compact["index"]);
+    }
+
     [Fact]
     public void ViewportComparisonExpectationsAreRefusedWithoutDispatch()
     {
