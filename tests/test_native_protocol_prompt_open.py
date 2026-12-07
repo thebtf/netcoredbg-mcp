@@ -1,8 +1,13 @@
+import hashlib
 import json
+from io import BytesIO
+from pathlib import PureWindowsPath
+from zipfile import ZipFile
 
 import pytest
 
-from .native_protocol_prompt_open import replay
+from .native_protocol_prompt_open import CELL, NONCE, ROUTE, TOOLS, replay, replay_archives, require_cleanup, require_literal_runner
+from .native_window_read_pair import candidate_reference_frameworks
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES
 
 
@@ -20,7 +25,9 @@ def staged_open():
 
     text = ('# Debugging WPF / Avalonia / WinForms Apps\n\n'
             '| Complete file dialog | ui_file_dialog(path="C:/data/test.txt") — enters path and clicks Open |')
-    tool(2, "start_debug", {"program": "fixture.dll"}, {"success": True})
+    nonce = "a0" * 16
+    effect = f"ncd-043-literal-open:{nonce}"
+    tool(2, "start_debug", {"program": "fixture.dll", "env": {NONCE: nonce}}, {"success": True})
     exchange(3, "prompts/get", {"name": "debug-gui"},
              {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]})
     tool(4, "get_debug_state", {}, {"debuggeePid": 21})
@@ -41,9 +48,11 @@ def staged_open():
                "markerNames": MARKERS, "windows": [main], "markers": [{**marker, "windowRole": "main"}]}
     opened = {"schemaVersion": 1, "pid": 21, "processStartTicks": birth, "ownerHandle": "1001", "dialogHandle": "1002",
               "generation": 1, "openSeq": 1, "seq": 2, "phase": "open", "title": "Discovery File Dialog", "role": "main",
-              "kind": "open", "dialogVisible": True, "expectedPath": path, "fileOkCount": 0, "dialogResult": None}
+              "kind": "open", "dialogVisible": True, "expectedPath": path, "fileOkCount": 0, "dialogResult": None,
+              "literalFileIdentity": "12345678:0123456789abcdef", "literalParentCreated": True}
     closed = {**opened, "seq": 3, "phase": "closed", "dialogVisible": False, "dialogDestroyed": True, "dialogResult": True,
-              "outcome": "accepted", "fileOkCount": 1, "acceptedPath": path, "returnedPath": path, "markerRead": "ncd-034-open-input"}
+              "outcome": "accepted", "fileOkCount": 1, "acceptedPath": path, "returnedPath": path, "markerRead": effect,
+              "literalReadSha256": hashlib.sha256(effect.encode()).hexdigest()}
     return frames, {"nextRequest": 7, "observation": opened}, {"nextRequest": 8, "observation": closed}, fixture
 
 
@@ -52,7 +61,9 @@ def test_binds_original_wire_and_fixture_read_separately(staged_open):
     assert fact["promptRequestId"] == 3 and fact["toolRequestId"] == 7
     assert fact["literal"] == 'ui_file_dialog(path="C:/data/test.txt")'
     assert fact["receiverPath"] == r"C:\data\test.txt"
-    assert fact["markerRead"] == "ncd-034-open-input" and fact["applicationOutcome"] == "unconfirmed"
+    assert fact["markerRead"] == "ncd-043-literal-open:" + "a0" * 16
+    assert fact["applicationOutcome"] == "unconfirmed"
+    assert fact["fileIdentity"] == "12345678:0123456789abcdef"
 
 
 @pytest.mark.parametrize(("frame", "change", "reason"), [
@@ -78,8 +89,117 @@ def test_rejects_changed_public_render_or_action(staged_open, frame, change, rea
     (2, "processStartTicks", "621355970000000001", "original Open receiver"),
     (2, "returnedPath", r"C:\data\elsewhere.txt", "read the independent marker"),
     (2, "markerRead", None, "read the independent marker"),
+    (2, "markerRead", "ncd-034-open-input", "read the independent marker"),
+    (2, "fileOkCount", 2, "exactly one acceptance"),
+    (2, "literalFileIdentity", "12345678:0123456789abcdee", "file identity or receiver byte digest"),
+    (2, "literalReadSha256", "0" * 64, "file identity or receiver byte digest"),
 ])
 def test_rejects_absent_or_misdirected_receiver_effect(staged_open, sample, field, change, reason):
     staged_open[sample]["observation"][field] = change
     with pytest.raises(ValueError, match=reason):
         replay(*staged_open)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("RUNNER_ENVIRONMENT", "self-hosted"), ("GITHUB_EVENT_NAME", "push"), ("GITHUB_JOB", "another-job"),
+    ("PARITY_INSTALL_PLATFORM", "all"), ("PARITY_READ_PROFILE", "both"), ("PARITY_MODE", "qualification"),
+    ("PARITY_CARD", "NCD-034"), ("GITHUB_ACTIONS", "false"),
+])
+def test_literal_open_refuses_nearby_hosted_scopes(monkeypatch, key, value):
+    for name, expected in {**ROUTE, "RUNNER_OS": "Windows", "GITHUB_SHA": "a" * 40}.items():
+        monkeypatch.setenv(name, expected)
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="isolated GitHub-hosted|exact public hosted"):
+        require_literal_runner("a" * 40)
+
+
+def test_literal_open_cannot_select_a_reference_or_fallback_peer():
+    assert candidate_reference_frameworks("NCD-043", TOOLS, ("primary",), ("wpf",), CELL, None) == ()
+    for profiles, references in ((("fallback",), None), (("primary",), ("wpf",))):
+        with pytest.raises(ValueError):
+            candidate_reference_frameworks("NCD-043", TOOLS, profiles, ("wpf",), CELL, references)
+
+
+def test_open_retires_only_its_own_input_and_parent():
+    previous = {"volume": 1, "fileId": 52, "attributes": 16}
+    kept = {"parentBefore": previous, "parentAfter": previous, "fileAfter": None}
+    require_cleanup(kept, {"parentCreated": False})
+    created = {"parentBefore": None, "parentAfter": None, "fileAfter": None}
+    require_cleanup(created, {"parentCreated": True})
+    for proof, created_here in (({**kept, "parentAfter": None}, False),
+                                ({**kept, "fileAfter": {"fileId": 67}}, False),
+                                ({**created, "parentAfter": previous}, True)):
+        with pytest.raises(ValueError, match="retire only its own"):
+            require_cleanup(proof, {"parentCreated": created_here})
+
+def test_archived_open_binds_package_attempt_and_original_receiver(staged_open, tmp_path):
+    frames, before, after, receiver = staged_open
+    root = PureWindowsPath(r"D:\a\_temp\native-replacement-41-2")
+    fixture_path = "ProviderAttachFixture/ProviderAttachFixture.dll"
+    adapter_path = "stock/netcoredbg/netcoredbg.exe"
+    native_host = root / "installed-read/candidate/NetCoreDbg.Mcp.Stateless.exe"
+    bridge = native_host.parent / "bridge/FlaUIBridge.exe"
+    runtime = root / "installed-read/fixture-runtime/dotnet.exe"
+    debugger = root / adapter_path
+    initial = json.loads(frames[0]["text"])
+    launch = initial["params"]["arguments"]
+    launch.update(program=str(root / fixture_path), cwd=str((root / fixture_path).parent), pre_build=False, stop_at_entry=False)
+    launch["env"].update(ROUTE, NATIVE_DISCOVERY_FILE_DIALOGS="1", RUNNER_TEMP=str(root.parent), GITHUB_RUN_ID="41",
+                         GITHUB_RUN_ATTEMPT="2", NATIVE_DISCOVERY_ORACLE_DIR=str(root / "installed-read/primary-wpf-candidate/fixture"))
+    frames[0]["text"] = json.dumps(initial)
+    witnesses = [{"label": "main", "observation": receiver},
+                 {"label": "prompt-open:picker", "observation": {**before["observation"], "seq": 1}},
+                 {**before, "label": "prompt-open:before"}, {**after, "label": "prompt-open:after"}]
+    cleanup = {"pid": 21, "stopResponseFrameCount": len(frames), "parentBefore": None, "parentAfter": None, "fileAfter": None}
+    exit_ = {"exit_code": 0, "forced": False, "remaining_observed_processes": 0}
+    processes = {"decoy": {**exit_, "pid": 22}, "peer": {**exit_, "pid": 11,
+        "images": list(map(str, (native_host, bridge, runtime, debugger))), "inventory": [
+            {"pid": 11, "parent": 1, "birth": 1, "imagePath": str(native_host)},
+            {"pid": 13, "parent": 11, "birth": 1, "imagePath": str(debugger)},
+            {"pid": 21, "parent": 13, "birth": 200, "imagePath": str(runtime)},
+        ]}}
+    package = BytesIO()
+    with ZipFile(package, "w") as native:
+        native.writestr("NetCoreDbg.Mcp.Stateless.exe", b"apphost")
+        native.writestr("bridge/FlaUIBridge.exe", b"bridge")
+    package_artifact = tmp_path / "package.zip"
+    with ZipFile(package_artifact, "w") as uploaded:
+        uploaded.writestr("netcoredbg-mcp-native-windows-x64.zip", package.getvalue())
+
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    fixture_digest = digest(b"fixture")
+    stamp = {"sourceSha": "a" * 40, "runId": 41, "attempt": 2, "jobId": 8, "packageSha256": digest(package.getvalue()),
+             "hostSha256": digest(b"apphost"), "candidateBridgeSha256": digest(b"bridge"), "fixtureSha256": fixture_digest,
+             "stockDebuggerSha256": digest(b"adapter"), "card": "NCD-043", "scope": CELL, "platform": "windows-x64",
+             "requestedProfiles": ["primary"], "requestedReferenceFrameworks": [], "productStatus": "NOT_QUALIFIED"}
+    setup = {"mcpServers": {"netcoredbg": {"command": str(native_host), "args": ["--legacy-compat", "--project-from-cwd"],
+                                         "env": {"NETCOREDBG_PATH": str(debugger), "FLAUI_BRIDGE_PATH": str(bridge)}}}}
+    replayed = {**replay(frames, before, after, receiver), "receiverPid": 21, "stopRequestId": 8, "fixtureSha256": fixture_digest}
+    diagnostic = tmp_path / "diagnostic.zip"
+
+    def write_diagnostic():
+        with ZipFile(diagnostic, "w") as uploaded:
+            uploaded.writestr(fixture_path, b"fixture")
+            uploaded.writestr(adapter_path, b"adapter")
+            for name, member in {"identity": stamp, "wpf-candidate-wire": frames, "wpf-candidate-processes": processes,
+                                 "wpf-candidate-setup": setup, "literal-open-cleanup": cleanup, "literal-open-replay": replayed}.items():
+                uploaded.writestr(f"read-diagnostic/{name}.json", json.dumps(member))
+            uploaded.writestr("read-diagnostic/wpf-candidate-fixture-witnesses.jsonl", "\n".join(map(json.dumps, witnesses)))
+
+    def verify(**override):
+        context = {"diagnostic_sha256": digest(diagnostic.read_bytes()), "package_archive_sha256": digest(package_artifact.read_bytes()),
+                   "source_sha": "a" * 40, "run_id": 41, "attempt": 2, "job_id": 8}
+        return replay_archives(diagnostic, package_artifact, **(context | override))
+
+    write_diagnostic()
+    assert verify() == replayed
+    with pytest.raises(ValueError, match="GitHub digest"):
+        verify(diagnostic_sha256="0" * 64)
+    with pytest.raises(ValueError, match="different sources or attempts"):
+        verify(attempt=1)
+    processes["peer"]["inventory"][-1]["parent"] = 11
+    write_diagnostic()
+    with pytest.raises(ValueError, match="stock adapter"):
+        verify()

@@ -138,6 +138,7 @@ on:
             console-qualification-continue,
             console-stock-guardian,
             literal-prompt-grid,
+            literal-prompt-open,
             winforms-modal,
             owned-reads,
             grid-reads,
@@ -869,7 +870,7 @@ jobs:
 
   console-inspection:
     name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038' && inputs.scope != 'literal-prompt-grid'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1096,7 +1097,7 @@ jobs:
 
   verify-stock-metadata:
     name: Verify publisher metadata
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && inputs.scope != 'literal-prompt-grid'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1265,7 +1266,7 @@ jobs:
           --filter 'FullyQualifiedName~NativeUiGridContractTests|FullyQualifiedName~LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns|FullyQualifiedName~LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement'
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && !contains(fromJSON('["preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && !contains(fromJSON('["preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1394,7 +1395,7 @@ jobs:
   # green build run can never be mistaken for an installed proof of NCD-008.
   expressions:
     name: ${{ (inputs.card == 'NCD-008' && inputs.mode == 'qualification') && format('NCD-008 / {0}', matrix.platform) || format('Expression preflight / {0}', matrix.platform) }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
     strategy:
       fail-fast: false
       matrix:
@@ -1685,7 +1686,7 @@ jobs:
 
   bootstrap-preflight:
     name: Bootstrap preflight / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid"]'), inputs.scope)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -1772,7 +1773,8 @@ jobs:
       (!contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) || (inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && inputs.pointer_case != 'decoy-exit') ||
-       (inputs.scope != 'literal-prompt-grid' &&
+       (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary') ||
+       (!contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) &&
         ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
@@ -1993,7 +1995,7 @@ jobs:
         env:
           POINTER_CASE: ${{ inputs.card == 'NCD-031' && inputs.pointer_case || '' }}
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || env.PARITY_MODE == 'literal-prompt-grid'
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2008,7 +2010,7 @@ jobs:
             dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
             return
           }
-          if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-row-gestures','grid-offscreen-viewport','grid-stale','literal-prompt-grid') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
+          if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-row-gestures','grid-offscreen-viewport','grid-stale','literal-prompt-grid','literal-prompt-open') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -2415,6 +2417,27 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
           overwrite: false
 
+      - name: Capture only the installed WPF prompt Open example
+        id: literal-open
+        if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        env:
+          PARITY_INSTALL_PLATFORM: ${{ inputs.install_platform }}
+          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+        run: python -m tests.native_protocol_prompt_open
+
+      - name: Retain the original Open diagnostic and fixture bytes
+        id: upload-literal-open
+        if: always() && env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-literal-prompt-open-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/read-diagnostic
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/ProviderAttachFixture/ProviderAttachFixture.dll
+            ${{ env.PARITY_DEBUGGER }}
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          overwrite: false
+
       - name: Capture the two-sided installed evidence
         id: capture
         if: env.PARITY_MODE == 'qualification'
@@ -2443,13 +2466,25 @@ jobs:
           }
 
       - name: Retain the exact native ZIP used in the installed observation
-        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["minimized-click","minimized-click-corrective","fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && env.PARITY_PACKAGE != '') || (env.PARITY_MODE == 'literal-prompt-grid' && steps.literal-grid.outcome != 'skipped')) }}
+        id: upload-parity-package
+        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["minimized-click","minimized-click-corrective","fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && env.PARITY_PACKAGE != '') || (env.PARITY_MODE == 'literal-prompt-grid' && steps.literal-grid.outcome != 'skipped') || (env.PARITY_MODE == 'literal-prompt-open' && steps.literal-open.outcome != 'skipped')) }}
         uses: actions/upload-artifact@v7
         with:
           name: package-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-windows-x64.zip
           if-no-files-found: error
           compression-level: 0
+
+      - name: Report both immutable Open artifact identities
+        if: always() && steps.upload-literal-open.outcome == 'success' && steps.upload-parity-package.outcome == 'success'
+        env:
+          DIAGNOSTIC_ID: ${{ steps.upload-literal-open.outputs.artifact-id }}
+          DIAGNOSTIC_SHA256: ${{ steps.upload-literal-open.outputs.artifact-digest }}
+          PACKAGE_ID: ${{ steps.upload-parity-package.outputs.artifact-id }}
+          PACKAGE_SHA256: ${{ steps.upload-parity-package.outputs.artifact-digest }}
+        shell: pwsh
+        run: |
+          Write-Output "Literal Open diagnostic $env:DIAGNOSTIC_ID $env:DIAGNOSTIC_SHA256; package $env:PACKAGE_ID $env:PACKAGE_SHA256"
 
       - name: Retain the two-sided evidence
         id: upload
@@ -2521,7 +2556,7 @@ jobs:
 
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && inputs.scope != 'literal-prompt-grid' && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2561,7 +2596,7 @@ jobs:
 
   lifecycle:
     name: ${{ inputs.lifecycle_journey == 'qualification' && 'NCD-037' || inputs.lifecycle_journey == 'compound' && 'NCD-037 compound' || 'NCD-037 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && inputs.scope != 'literal-prompt-grid' && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: ${{ (inputs.lifecycle_journey == 'compound' || inputs.lifecycle_journey == 'qualification') && 180 || 60 }}
     env:

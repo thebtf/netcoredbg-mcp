@@ -1,21 +1,38 @@
 """Bind the installed debug-gui Open example to its independently sampled receiver."""
 
+import asyncio
+import hashlib
 import json
+import math
+import os
 import re
+import secrets
+from pathlib import Path, PureWindowsPath
+
+import psutil
 from zipfile import ZipFile
 
 from .native_protocol_prompt_exception import console_text
 from .native_protocol_prompt_grid import PROMPT, TITLE
 from .native_provider_evidence import original_tool_pairs, require_single_lifetime
-from .native_replacement_verify import require, sha256
+from .native_replacement_verify import load, require, save, sha256, stream_sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_consumer import Call, TITLES, call, state, tree_facts
+from .native_window_discovery_consumer import Call, Oracle, TITLES, call, state, tree_facts, wait_for_phase
+from .native_window_discovery_runner import capture_side
 from .native_window_read_pair import drained
 
 TOOL = "ui_file_dialog"
 DIALOG_TITLE = "Discovery File Dialog"
 LITERAL_PATH = "C:/data/test.txt"
 OPEN_MARKER = "ncd-034-open-input"
+CELL = "literal-prompt-open"
+NONCE = "NATIVE_DISCOVERY_LITERAL_PROMPT_OPEN_NONCE"
+TOOLS = ("start_debug", "get_debug_state", "ui_get_window_tree", "ui_switch_window", TOOL, "stop_debug")
+ROUTE = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
+         "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_JOB": "parity",
+         "RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_ARCH": "X64",
+         "PARITY_CARD": "NCD-043", "PARITY_MODE": CELL,
+         "PARITY_INSTALL_PLATFORM": "windows-x64", "PARITY_READ_PROFILE": "primary"}
 ORIGINAL_SHA256 = "1153107f04cb1f615b20cc8183aade1593da916e31c19cf013809b93abf8b565"
 
 
@@ -47,7 +64,7 @@ def require_owned_open(before, fixture, path):
     require(before.get("expectedPath") == path.replace("/", "\\"), "the original fixture staged a different file path")
 
 
-def replay_effect(answer, before, after, fixture):
+def replay_effect(answer, before, after, fixture, *, nonce=None):
     path = answer.arguments.get("path")
     require(isinstance(path, str) and answer.arguments == {"path": path}, "Open changed its exact tool arguments")
     request_id = answer.request["id"]
@@ -70,11 +87,23 @@ def replay_effect(answer, before, after, fixture):
             and not closed.get("error") and not closed.get("commandError"),
             "the original Open receiver did not acknowledge exactly one acceptance")
     expected = path.replace("/", "\\")
+    marker = OPEN_MARKER if nonce is None else f"ncd-043-literal-open:{nonce}"
     require(all(closed.get(key) == expected for key in ("expectedPath", "acceptedPath", "returnedPath"))
-            and closed.get("markerRead") == OPEN_MARKER and closed.get("markerWritten") is None,
+            and closed.get("markerRead") == marker and closed.get("markerWritten") is None,
             "the application did not read the independent marker from the requested path")
-    return {"toolRequestId": request_id, "receiverPath": expected, "markerRead": closed["markerRead"],
-            "inputStatus": payload["input_status"], "applicationOutcome": payload["application_outcome"]}
+    result = {"toolRequestId": request_id, "receiverPath": expected, "markerRead": closed["markerRead"],
+              "inputStatus": payload["input_status"], "applicationOutcome": payload["application_outcome"]}
+    if nonce is not None:
+        identity = opened.get("literalFileIdentity")
+        digest = hashlib.sha256(marker.encode("utf-8")).hexdigest()
+        require(re.fullmatch(r"[0-9a-f]{8}:[0-9a-f]{16}", identity or "") is not None
+                and closed.get("literalFileIdentity") == identity
+                and type(opened.get("literalParentCreated")) is bool
+                and closed.get("literalParentCreated") is opened["literalParentCreated"]
+                and opened.get("literalReadSha256") is None and closed.get("literalReadSha256") == digest,
+                "the original file identity or receiver byte digest did not match")
+        result.update(fileIdentity=identity, markerSha256=digest, parentCreated=opened["literalParentCreated"])
+    return result
 
 
 def require_original_main(answer):
@@ -87,8 +116,7 @@ def require_selected_open(answer):
             "the installed peer did not select the owned Open picker")
 
 
-async def open_from_prompt(wire, own, fixture, source_sha):
-    require_runner(source_sha)
+async def open_from_prompt(wire, own, fixture, nonce):
     step = prompt_step(await wire.call("prompts/get", PROMPT))
     debug = await call(wire, "get_debug_state")
     require(debug.error is None and debug.body.get("debuggeePid") == fixture["pid"],
@@ -100,12 +128,13 @@ async def open_from_prompt(wire, own, fixture, source_sha):
     before = await own.command(wire, "sample-file-dialog", "open", "prompt-open:before")
     next_before = wire.next_id
     require_owned_open(before, fixture, LITERAL_PATH)
-    require(all(before[key] == opened[key] for key in ("dialogHandle", "generation", "openSeq")),
+    require(opened["openSeq"] == opened["seq"] == 1 and before["seq"] == 2
+            and all(before[key] == opened[key] for key in ("dialogHandle", "generation", "openSeq", "literalFileIdentity")),
             "the original Open picker changed before dispatch")
     answer = await call(wire, **step["params"])
     after = await own.command(wire, "sample-file-dialog", "closed", "prompt-open:after", retain_receiver_error=True)
     return {**step, **replay_effect(answer, {"observation": before, "nextRequest": next_before},
-                                   {"observation": after, "nextRequest": wire.next_id}, fixture)}
+                                   {"observation": after, "nextRequest": wire.next_id}, fixture, nonce=nonce)}
 
 
 def replay(frames, before, after, fixture):
@@ -141,7 +170,13 @@ def replay(frames, before, after, fixture):
             "the installed peer names a different receiver")
     require_original_main(tree)
     require_selected_open(select)
-    return {**step, **replay_effect(Call(TOOL, step["params"]["arguments"], request, response), before, after, fixture)}
+    start = pairs[lifetime["start_debug"]]["request"]["params"]["arguments"]
+    nonce = start.get("env", {}).get(NONCE, "")
+    require(re.fullmatch(r"[0-9a-f]{32}", nonce) is not None, "missing original run nonce")
+    require(set(pairs) == {lifetime["start_debug"], lifetime["stop_debug"], request["id"],
+                          *(pair["request"]["id"] for pair in active)}, "unexpected action in the literal Open lifetime")
+    return {**step, **replay_effect(Call(TOOL, step["params"]["arguments"], request, response),
+                                   before, after, fixture, nonce=nonce)}
 
 
 def replay_original(path):
@@ -160,3 +195,187 @@ def replay_original(path):
                          for label in ("open:selected-wrong-mode:after", "open:after"))
         fixture = next(row["observation"] for row in rows if row["label"] == "main")
         return replay_effect(Call(TOOL, params["arguments"], pair["request"], pair["response"]), before, after, fixture)
+
+
+def require_literal_runner(source_sha):
+    require_runner(source_sha)
+    require(re.fullmatch(r"[0-9a-f]{40}", source_sha) is not None and os.environ.get("RUNNER_OS") == "Windows"
+            and all(os.environ.get(key) == value for key, value in ROUTE.items()),
+            "literal Open requires the exact public hosted primary Windows scope")
+
+
+def path_status(path):
+    try:
+        status = path.lstat()
+    except FileNotFoundError:
+        return None
+    return {"volume": status.st_dev, "fileId": status.st_ino, "attributes": status.st_file_attributes}
+
+
+def require_cleanup(cleanup, facts):
+    parent = cleanup["parentBefore"]
+    require(cleanup["fileAfter"] is None and cleanup["parentAfter"] == (None if facts["parentCreated"] else parent)
+            and facts["parentCreated"] == (parent is None), "literal Open did not retire only its own file and parent")
+
+
+async def capture_open(source_sha, paths, workspace, output, proof):
+    from .native_file_dialog_consumer import DialogOracle, PROFILE
+
+    require_literal_runner(source_sha)
+    fixture, host, bridge, debugger, runtime = paths
+    runner_env = {key: os.environ[key] for key in ("RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}
+    scratch = Path(runner_env["RUNNER_TEMP"]).resolve(strict=True) / (
+        f"native-replacement-{int(runner_env['GITHUB_RUN_ID'])}-{int(runner_env['GITHUB_RUN_ATTEMPT'])}"
+    )
+    require(all(path.resolve().is_relative_to(scratch) and path.resolve() != scratch for path in (*paths, workspace, output)),
+            "literal Open capture paths must belong to the exact hosted run")
+    require(bridge.is_file(), "literal Open requires the installed primary provider")
+    target_path = Path(LITERAL_PATH)
+    parent = path_status(target_path.parent)
+    require(parent is None or parent["attributes"] & 0x410 == 0x10, "literal Open parent is not an ordinary directory")
+    require(path_status(target_path) is None, "literal Open refuses a preexisting input")
+    nonce = secrets.token_hex(16)
+    program_hash = sha256(fixture)
+    oracle = workspace / "fixture"
+    launch = {"program": str(fixture), "cwd": str(fixture.parent), "pre_build": False, "stop_at_entry": False,
+              "env": {**PROFILE, **ROUTE, **runner_env, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}
+    label = "wpf-candidate"
+
+    async def journey(wire, program, directory, _decoy, _framework, _side):
+        require(program == fixture and directory == oracle and sha256(program) == program_hash,
+                "literal Open receiver bytes changed before launch")
+        started = await call(wire, "start_debug", launch)
+        require(not started.error and started.body.get("success") is True, "the original WPF receiver did not start")
+        bound = await wait_for_phase(Oracle(directory), "main", required=("main",), next_request=wire.next_id)
+        own = DialogOracle(directory, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
+        own.birth = bound["started"]
+        facts = await open_from_prompt(wire, own, bound, nonce)
+        return psutil.Process(bound["pid"]), facts
+
+    async def after_stop(wire, observations):
+        target, facts = observations
+        while target.is_running() and wire.process.returncode is None:
+            await asyncio.sleep(0.05)
+        require(not target.is_running() and wire.process.returncode is None and not wire.process.stdin.is_closing(),
+                "stop did not retire the original receiver before the MCP peer closed")
+        cleanup = {"pid": target.pid, "stopResponseFrameCount": len(wire.frames), "parentBefore": parent,
+                   "parentAfter": path_status(target_path.parent), "fileAfter": path_status(target_path)}
+        save(output / "literal-open-cleanup.json", cleanup)
+        require_cleanup(cleanup, facts)
+
+    await capture_side("candidate", "wpf", paths, workspace, output, proof, journey=journey,
+                       tools=TOOLS, after_stop=after_stop)
+    stamp = load(output / "identity.json")
+    processes = load(output / f"{label}-processes.json")
+    frames = load(output / f"{label}-wire.json")
+    with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as stream:
+        main, opened, before, after = (json.loads(line) for line in stream)
+    cleanup = load(output / "literal-open-cleanup.json")
+    result = replay_capture(frames, (main, opened, before, after), processes, cleanup, launch,
+                            stamp, sha256(fixture), host, bridge, debugger, runtime)
+    save(output / "literal-open-replay.json", result)
+
+
+def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_hash, host, bridge, debugger, runtime):
+    main, opened, before, after = samples
+    require([row["label"] for row in samples] == ["main", "prompt-open:picker", "prompt-open:before", "prompt-open:after"],
+            "literal Open needs exactly one original picker and its two bracketing samples")
+    fixture = main["observation"]
+    facts = replay(frames, before, after, fixture)
+    picker, previous, effect = (row["observation"] for row in (opened, before, after))
+    require_owned_open(picker, fixture, LITERAL_PATH)
+    require((picker["generation"], picker["openSeq"], picker["seq"], previous["seq"], effect["seq"]) == (1, 1, 1, 2, 3)
+            and all(picker[key] == previous[key] for key in ("dialogHandle", "generation", "openSeq", "literalFileIdentity")),
+            "literal Open changed the original picker or used more than one acceptance")
+    pairs = original_tool_pairs(frames)
+    start, stop = [pair for pair in pairs.values() if pair["request"]["params"]["name"] in ("start_debug", "stop_debug")]
+    require(start["request"]["params"]["arguments"] == launch and launch["env"].items() >= ROUTE.items(),
+            "installed MCP did not launch the exact opted-in receiver")
+    require(stamp["scope"] == CELL and stamp["platform"] == "windows-x64" and stamp["card"] == "NCD-043"
+            and stamp["requestedProfiles"] == ["primary"] and stamp["requestedReferenceFrameworks"] == []
+            and stamp["productStatus"] == "NOT_QUALIFIED" and stamp["fixtureSha256"] == program_hash,
+            "literal Open evidence describes a different installed cell")
+    require(drained(processes), "the installed peer or decoy did not drain naturally")
+    peer = processes["peer"]
+    bound = state(fixture, required=("main",))
+    pid = bound["pid"]
+    peer_images = {PureWindowsPath(image) for image in peer["images"]}
+    adapters = {item["pid"] for item in peer["inventory"]
+                if PureWindowsPath(item["imagePath"]) == PureWindowsPath(debugger) and item["parent"] == peer["pid"]}
+    birth_ticks = int(bound["started"]) - 621355968000000000
+    require(any(item["pid"] == pid and PureWindowsPath(item["imagePath"]) == PureWindowsPath(runtime)
+                and item["parent"] in adapters
+                and abs(round(item["birth"] * 10_000_000) - birth_ticks) <= math.ceil(2 * math.ulp(item["birth"]) * 10_000_000)
+                for item in peer["inventory"]),
+            "the original WPF receiver was not a child of the installed stock adapter")
+    require({PureWindowsPath(image) for image in (host, bridge, debugger, runtime)} <= peer_images
+            and not any(image.name.casefold().startswith(("python", "pypy")) for image in peer_images)
+            and len({pid, peer["pid"], processes["decoy"]["pid"]}) == 3
+            and any(row["pid"] == peer["pid"] and PureWindowsPath(row["imagePath"]) == PureWindowsPath(host)
+                    for row in peer["inventory"]),
+            "literal Open did not run in the original native package and receiver lifetime")
+    stop_count = cleanup["stopResponseFrameCount"]
+    require(type(stop_count) is int and 0 < stop_count <= len(frames), "missing original stop response position")
+    stop_frame = frames[stop_count - 1]
+    require(cleanup["pid"] == pid and stop_frame["direction"] == "received"
+            and json.loads(stop_frame["text"]) == stop["response"], "marker cleanup did not follow the original stop")
+    require_cleanup(cleanup, facts)
+    return {**facts, "stopRequestId": stop["request"]["id"], "receiverPid": pid, "fixtureSha256": program_hash}
+
+
+def replay_archives(diagnostic, package_artifact, *, diagnostic_sha256, package_archive_sha256,
+                    source_sha, run_id, attempt, job_id):
+    """Rebuild the diagnostic from the two GitHub artifacts and their trusted attempt metadata."""
+    require(sha256(diagnostic) == diagnostic_sha256 and sha256(package_artifact) == package_archive_sha256,
+            "literal Open archive does not match its GitHub digest")
+    with ZipFile(diagnostic) as raw, ZipFile(package_artifact) as upload:
+        require(len(set(raw.namelist())) == len(raw.namelist()) and raw.testzip() is None
+                and upload.namelist() == ["netcoredbg-mcp-native-windows-x64.zip"], "invalid literal Open upload layout")
+        raw_dir = "read-diagnostic/"
+        stamp = json.loads(raw.read(raw_dir + "identity.json"))
+        with upload.open(upload.namelist()[0]) as package_stream:
+            require((stamp["sourceSha"], stamp["runId"], stamp["attempt"], stamp["jobId"]) == (source_sha, run_id, attempt, job_id)
+                    and stream_sha256(package_stream) == stamp["packageSha256"],
+                    "the installed package and diagnostic are from different sources or attempts")
+            with ZipFile(package_stream) as package:
+                require(len(set(name.casefold() for name in package.namelist())) == len(package.namelist()), "duplicate installed member")
+                for member, field in (("NetCoreDbg.Mcp.Stateless.exe", "hostSha256"), ("bridge/FlaUIBridge.exe", "candidateBridgeSha256")):
+                    with package.open(member) as executable:
+                        require(stream_sha256(executable) == stamp[field], "installed package member changed")
+        raw_path = PureWindowsPath("ProviderAttachFixture/ProviderAttachFixture.dll")
+        program_hash = hashlib.sha256(raw.read(raw_path.as_posix())).hexdigest()
+        frames = json.loads(raw.read(raw_dir + "wpf-candidate-wire.json"))
+        start, = [pair["request"]["params"]["arguments"] for pair in original_tool_pairs(frames).values()
+                  if pair["request"]["params"]["name"] == "start_debug"]
+        env = start["env"]
+        root = PureWindowsPath(env["RUNNER_TEMP"]) / f"native-replacement-{run_id}-{attempt}"
+        candidate = root / "installed-read" / "candidate"
+        host, bridge = candidate / "NetCoreDbg.Mcp.Stateless.exe", candidate / "bridge" / "FlaUIBridge.exe"
+        runtime = root / "installed-read" / "fixture-runtime" / "dotnet.exe"
+        setup = json.loads(raw.read(raw_dir + "wpf-candidate-setup.json"))["mcpServers"]["netcoredbg"]
+        debugger = PureWindowsPath(setup["env"]["NETCOREDBG_PATH"])
+        require(root.is_absolute() and PureWindowsPath(start["program"]) == root / raw_path
+                and PureWindowsPath(start["cwd"]) == (root / raw_path).parent
+                and PureWindowsPath(env["NATIVE_DISCOVERY_ORACLE_DIR"]) == root / "installed-read/primary-wpf-candidate/fixture"
+                and env["GITHUB_RUN_ID"] == str(run_id) and env["GITHUB_RUN_ATTEMPT"] == str(attempt)
+                and env.get("NATIVE_DISCOVERY_FILE_DIALOGS") == "1"
+                and start["pre_build"] is False and start["stop_at_entry"] is False,
+                "the native launch is outside the original hosted fixture layout")
+        require(PureWindowsPath(setup["command"]) == host and setup["args"] == ["--legacy-compat", "--project-from-cwd"]
+                and PureWindowsPath(setup["env"]["FLAUI_BRIDGE_PATH"]) == bridge
+                and debugger.is_relative_to(root / "stock") and debugger.name == "netcoredbg.exe"
+                and hashlib.sha256(raw.read(debugger.relative_to(root).as_posix())).hexdigest() == stamp["stockDebuggerSha256"],
+                "the original MCP setup or stock adapter changed")
+        samples = [json.loads(line) for line in raw.read(raw_dir + "wpf-candidate-fixture-witnesses.jsonl").splitlines()]
+        processes = json.loads(raw.read(raw_dir + "wpf-candidate-processes.json"))
+        cleanup = json.loads(raw.read(raw_dir + "literal-open-cleanup.json"))
+        replayed = replay_capture(frames, samples, processes, cleanup, start, stamp, program_hash, host, bridge, debugger, runtime)
+        require(replayed == json.loads(raw.read(raw_dir + "literal-open-replay.json")), "stored literal Open facts differ from originals")
+        return replayed
+
+
+if __name__ == "__main__":
+    from .native_window_read_pair import run
+
+    require_literal_runner(os.environ.get("GITHUB_SHA", ""))
+    run("NCD-043", TOOLS, capture_open, profiles=("primary",), candidate_slice=CELL, scope=CELL)
