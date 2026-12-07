@@ -158,7 +158,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
-        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -171,14 +171,14 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         {
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
         });
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff, scheduledWait: scheduledWait);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
-        bool packagedObserver = false, StealthRestoreHandoff? handoff = null)
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, TimeSpan scheduledWait = default)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
@@ -188,7 +188,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var physical = NativePhysicalClick.IsTool(tool);
         var textKeys = NativeTextKeys.IsTool(tool);
         var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"]?["arguments"] is JsonObject drag
-            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag)) : OperationTimeout;
+            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag)) : OperationTimeout + scheduledWait;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);

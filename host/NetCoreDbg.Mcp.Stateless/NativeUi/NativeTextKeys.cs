@@ -14,6 +14,9 @@ internal static class NativeTextKeys
 {
     internal const string Targeted = "ui_send_keys", Focused = "ui_send_keys_focused", Batch = "ui_send_keys_batch";
     internal const string Uncertain = "Keyboard delivery may have sent a prefix; do not automatically retry.";
+    internal const string BatchTimerRefusal = "The keyboard batch delay exceeds the supported operation timer range.";
+    private const int DefaultBatchDelay = 50;
+    private const long MaxTimerMilliseconds = uint.MaxValue - 1L;
     internal const string TargetedSchema = """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"keys":{"title":"Keys","type":"string"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["keys"],"title":"ui_send_keysArguments","type":"object"}""";
     internal const string FocusedSchema = """{"properties":{"keys":{"title":"Keys","type":"string"}},"required":["keys"],"title":"ui_send_keys_focusedArguments","type":"object"}""";
     internal const string BatchSchema = """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"delay_ms":{"default":50,"title":"Delay Ms","type":"integer"},"keys":{"items":{"type":"string"},"title":"Keys","type":"array"}},"required":["keys"],"title":"ui_send_keys_batchArguments","type":"object"}""";
@@ -22,7 +25,7 @@ internal static class NativeTextKeys
     internal sealed record Entry(string Rendered, List<Chord> Chords);
     internal sealed record Plan(string Tool, bool Primary, bool Flash, string[] Source, int Delay, Entry[] Entries)
     {
-        internal JsonObject Reply(int flashMs)
+        internal JsonObject Reply(long flashMs)
         {
             if (!Primary) return Tool switch
             {
@@ -56,13 +59,30 @@ internal static class NativeTextKeys
             _ => false,
         });
 
+    internal static bool TryGetBatchWait(Dictionary<string, JsonElement> args, TimeSpan baseTimeout, out TimeSpan wait)
+    {
+        wait = TimeSpan.Zero;
+        var delay = BatchDelay(args);
+        if (delay <= 0) return true;
+        var nonempty = 0;
+        foreach (var entry in args["keys"].EnumerateArray())
+            if (!entry.ValueEquals(string.Empty)) nonempty++;
+        var milliseconds = (long)Math.Max(0, nonempty - 1) * delay;
+        if (milliseconds > MaxTimerMilliseconds - baseTimeout.TotalMilliseconds) return false;
+        wait = TimeSpan.FromMilliseconds(milliseconds);
+        return true;
+    }
+
+    private static int BatchDelay(Dictionary<string, JsonElement> args) =>
+        args.TryGetValue("delay_ms", out var delay) ? delay.GetInt32() : DefaultBatchDelay;
+
     internal static JsonObject Arguments(string tool, Dictionary<string, JsonElement> args, bool flash)
     {
         var selector = new JsonObject();
         foreach (var (name, value) in args)
             if (name is not ("keys" or "delay_ms") && value.GetString() is { Length: > 0 } text) selector[name] = text;
         return new JsonObject { ["selector"] = selector, ["keys"] = JsonNode.Parse(args["keys"].GetRawText()),
-            ["delay_ms"] = tool == Batch ? args.TryGetValue("delay_ms", out var delay) ? delay.GetInt32() : 50 : 0, ["flash"] = flash };
+            ["delay_ms"] = tool == Batch ? BatchDelay(args) : 0, ["flash"] = flash };
     }
 
     internal static Plan Parse(string tool, bool primary, JsonObject input)
@@ -287,7 +307,7 @@ internal static class NativeTextKeys
             send(new JsonObject { ["status"] = "unknown", ["message"] = Uncertain + " " + failure });
             return 0;
         }
-        send(new JsonObject { ["status"] = "complete", ["data"] = plan.Reply((int)started.ElapsedMilliseconds) });
+        send(new JsonObject { ["status"] = "complete", ["data"] = plan.Reply(started.ElapsedMilliseconds) });
         return 0;
     }
 

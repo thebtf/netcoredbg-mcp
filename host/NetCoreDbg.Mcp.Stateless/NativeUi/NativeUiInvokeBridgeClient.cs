@@ -253,7 +253,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (!JsonNode.DeepEquals(request["selectedWindow"], prepared) || request["keySend"] is not JsonObject input) return false;
             var plan = NativeTextKeys.Parse(tool!, (bool?)request["primary"] == true, input);
             var flash = body["flash_ms"];
-            var flashMs = flash is JsonValue value && value.TryGetValue<int>(out var elapsed) ? elapsed : -1;
+            var flashMs = flash is JsonValue value && value.TryGetValue<long>(out var elapsed) ? elapsed : -1;
             return (flash is null || flashMs >= 0) && JsonNode.DeepEquals(plan.Reply(flashMs), body);
         }
         if (tool == NativeKeySequence.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeKeySequence.IsReport(request, body);

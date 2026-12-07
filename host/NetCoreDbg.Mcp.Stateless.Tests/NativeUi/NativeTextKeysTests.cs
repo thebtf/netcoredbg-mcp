@@ -27,6 +27,26 @@ public sealed class NativeTextKeysTests
     }
 
     [Theory]
+    [InlineData("""{"keys":["","a","","b",""]}""", 50L)]
+    [InlineData("""{"keys":["a","","\u0020","b"],"delay_ms":8000}""", 16000L)]
+    [InlineData("""{"keys":["",""],"delay_ms":2147483647}""", 0L)]
+    [InlineData("""{"keys":["","a",""],"delay_ms":2147483647}""", 0L)]
+    [InlineData("""{"keys":["a","b"],"delay_ms":0}""", 0L)]
+    [InlineData("""{"keys":["a","b"],"delay_ms":-2147483648}""", 0L)]
+    [InlineData("""{"keys":["a","b","c"],"delay_ms":2147476147}""", 4294952294L)]
+    [InlineData("""{"keys":["a","b","c"],"delay_ms":2147476148}""", null)]
+    [InlineData("""{"keys":["a","b","c","d"],"delay_ms":2147483647}""", null)]
+    public void BatchWait_BudgetsOnlyActualIntervalsWithinTimerRange(string json, long? waitMs)
+    {
+        var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!;
+        object?[] parameters = [arguments, TimeSpan.FromSeconds(15), null];
+        var accepted = (bool)Contract.GetMethod("TryGetBatchWait", Static)!.Invoke(null, parameters)!;
+        Assert.Equal(waitMs.HasValue, accepted);
+        if (waitMs is { } expected)
+            Assert.Equal(TimeSpan.FromMilliseconds(expected), (TimeSpan)parameters[2]!);
+    }
+
+    [Theory]
     [InlineData(true, "VirtualKey:0011:down Unicode:002B:down Unicode:002B:up VirtualKey:0011:up Unicode:0073:down Unicode:0073:up")]
     [InlineData(false, "VirtualKey:0011:down VirtualKey:0010:down VirtualKey:0053:down VirtualKey:0053:up VirtualKey:0010:up VirtualKey:0011:up")]
     public void Shortcut_AppliesReleasedProfileGrammar(bool primary, string expected)
@@ -91,7 +111,7 @@ public sealed class NativeTextKeysTests
     }
 
     private static JsonObject Reply(object plan) => (JsonObject)plan.GetType().GetMethod("Reply", BindingFlags.Instance | BindingFlags.NonPublic)!
-        .Invoke(plan, [0])!;
+        .Invoke(plan, [0L])!;
 
     private static string Packet(string encoding, ushort key, bool up) => $"{encoding}:{key:X4}:{(up ? "up" : "down")}";
 

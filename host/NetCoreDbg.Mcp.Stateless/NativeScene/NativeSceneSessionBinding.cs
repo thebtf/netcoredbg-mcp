@@ -220,7 +220,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     internal Task<JsonObject> SendTextKeysAsync(string tool, JsonObject input, JsonObject? selected, InitialStateRoot? initial,
-        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, TimeSpan scheduledWait)
     {
         static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
         var primary = _bridgePath is not null;
@@ -239,7 +239,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged keyboard helper is unavailable.");
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, input, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) &&
-                live.Equals(target) && TryGetBoundWindowHandle(out var bound) && (bound == hwnd || bound == selectedHwnd), handoff, token);
+                live.Equals(target) && TryGetBoundWindowHandle(out var bound) && (bound == hwnd || bound == selectedHwnd), handoff, token, scheduledWait);
     }
 
     internal Task<JsonObject> KeySequenceAsync(JsonObject sequence, JsonObject? selected, InitialStateRoot? initial, bool stealth,

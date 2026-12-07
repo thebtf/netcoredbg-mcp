@@ -285,6 +285,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]
+    mode = os.environ.get("PARITY_MODE")
     holds_reply = archive_held_invoke or os.environ.get("PROVIDER_SLICE") in ("invoke-reply-loss", "invoke-cancel")
     shares = {"peer": {}, "decoy": {}}
     frames = []
@@ -299,7 +300,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 {
                     **env,
                     "NATIVE_DISCOVERY_ROLE": "decoy",
-                    **({"NATIVE_DISCOVERY_SCOPED_KEYS": "1"} if os.environ.get("PARITY_MODE") in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary", "owned-text-keys") else {}),
+                    **({"NATIVE_DISCOVERY_SCOPED_KEYS": "1"} if mode in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary", "owned-text-keys", "owned-text-long-batch") else {}),
                     **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("physical-click", "element-gestures", "owned-drag", "drag-modifier-drift") else {}),
                     **({"NATIVE_DISCOVERY_ELEMENT_GESTURES": "1"} if os.environ.get("PARITY_POINTER_CASE") == "element-gestures" else {}),
                     **({"NATIVE_DISCOVERY_OWNED_DRAG": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("owned-drag", "drag-modifier-drift") else {}),
@@ -314,7 +315,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     proc,
                     seen,
                 ):
-                    wire = RecordingWire(proc)
+                    wire = RecordingWire(proc, response_timeout=40 if mode == "owned-text-long-batch" else 15)
                     frames = wire.frames
                     hello = await wire.request(
                         "initialize",

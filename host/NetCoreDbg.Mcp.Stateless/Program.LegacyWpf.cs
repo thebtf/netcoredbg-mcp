@@ -1104,15 +1104,18 @@ internal static partial class Program
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
             CancellationToken cancellationToken, JsonObject? scopedKeys)
         {
+            var deadline = TimeSpan.FromSeconds(name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
+                ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
+                : name == NativePhysicalClick.DragTool && args.TryGetValue("speed_ms", out var duration)
+                    ? 15 + duration.GetInt32() / 1000d : 15);
+            var scheduledWait = TimeSpan.Zero;
+            if (name == NativeTextKeys.Batch && !NativeTextKeys.TryGetBatchWait(args, deadline, out scheduledWait))
+                return LegacyError(NativeTextKeys.BatchTimerRefusal, state);
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
             using var cancellation = monitorRead || NativeTextKeys.IsTool(name)
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var deadline = name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
-                ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
-                : name == NativePhysicalClick.DragTool && args.TryGetValue("speed_ms", out var duration)
-                    ? 15 + duration.GetInt32() / 1000d : 15;
-            if (name != "ui_monitor_wait") cancellation.CancelAfter(TimeSpan.FromSeconds(deadline));
+            if (name != "ui_monitor_wait") cancellation.CancelAfter(deadline + scheduledWait);
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
                 Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
@@ -1178,7 +1181,7 @@ internal static partial class Program
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var input = NativeTextKeys.Arguments(name, args, slot.LegacyStealthEffective);
                     var reply = await binding.SendTextKeysAsync(name, input, scope.WindowExplicitlySelected ? scope.Window : null,
-                        scope.InitialStateWindow, Current, Handoff, cancellation.Token).ConfigureAwait(false);
+                        scope.InitialStateWindow, Current, Handoff, cancellation.Token, scheduledWait).ConfigureAwait(false);
                     return (string?)reply["status"] switch
                     {
                         "complete" when reply["data"] is JsonObject data => LegacyResponse(data, state),

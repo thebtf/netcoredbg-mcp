@@ -7,6 +7,7 @@ from .native_scoped_keys_consumer import EDITOR, pair, suffix, transitions
 from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, call, read_observation, require, witness_log
 
 SCOPE = 'owned-text-keys'
+LONG_BATCH_SCOPE = 'owned-text-long-batch'
 TARGETED, FOCUSED, BATCH = TOOLS = ('ui_send_keys', 'ui_send_keys_focused', 'ui_send_keys_batch')
 NEXT = 'ScopedKeysNext'
 EDITOR_LABEL = 'Owned keyboard editor'
@@ -60,7 +61,36 @@ def unchanged_decoy(before, after):
             'the independent decoy received input or changed identity')
 
 
-async def journey(wire, fixture, directory, decoy_directory, framework, side, *, profile='primary'):
+async def long_batch(wire, observe, foreign, before, other, identity, recorder, primary):
+    args = {'automation_id': EDITOR, 'keys': ['a', '{ENTER}', 'b']}
+    refused = await call(wire, BATCH, {**args, 'delay_ms': 2147483647})
+    require(refused.error == 'The keyboard batch delay exceeds the supported operation timer range.',
+            f'an unrepresentable batch was not refused before delivery: {refused.envelope}')
+    require(await observe('long-batch-refused', fresh=True) == before, 'the unrepresentable batch changed the fixture')
+
+    delay = 8000
+    batch = await call(wire, BATCH, {**args, 'delay_ms': delay})
+    expected = {'sent': True, 'count': 3, 'delay_ms': delay, 'method': 'bridge_batch'} if primary else {
+        'sent': True, 'count': 3, 'method': 'pywinauto_sequential'
+    }
+    if batch.error or batch.body != expected:
+        await observe('long-batch-unconfirmed', fresh=True)
+        raise ValueError(f'long batch reply changed: {batch.envelope}')
+    after = await observe('long-batch-complete', fresh=True)
+    packets = received(before, after, EDITOR, unicode_pairs('a') + pair(13, 0x1C) + unicode_pairs('b'))
+    require(after['text'].replace('\r\n', '\n') == 'a\nb' and after['nextText'] == before['nextText'],
+            'the long batch did not deliver all three entries to one editor')
+    gaps = [packets[i + 2]['observedMs'] - packets[i]['observedMs'] for i in (0, 2)]
+    require(all(gap >= delay - 50 for gap in gaps) and sum(gaps) > 15000,
+            f'long batch did not cross both former deadlines at the requested cadence: {gaps}')
+    unchanged_decoy(other, await foreign('long-batch-after'))
+    require(await observe('long-batch-settled', fresh=True) == after, 'the completed batch was replayed')
+    recorder.record('tool:' + BATCH, 'one long batch delivered three signed pairs past both former deadlines',
+                    {**identity, 'text': after['text'], 'packets': packets, 'entryGapsMs': gaps}, [refused, batch])
+    return recorder
+
+
+async def journey(wire, fixture, directory, decoy_directory, framework, side, *, profile='primary', long_only=False):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_directory, 'wrong text keys fixture cell')
     primary = profile == 'primary'
     recorder = Recorder(framework, side, profile)
@@ -107,6 +137,11 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     if not primary:
         before = await observe('fallback-before-exact-id', fresh=True)
         require(before['foreground'] == hwnd, 'the fallback receiver was not already foreground')
+
+    if long_only:
+        before = await observe('long-batch-before', fresh=True)
+        return await long_batch(wire, observe, foreign, before, other,
+                                {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd}, recorder, primary)
 
     selector_calls = []
     selector = {'automation_id': EDITOR}
@@ -190,7 +225,11 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
 
 
 if __name__ == '__main__':
+    import os
+
     from .native_window_read_pair import run
 
-    run('NCD-032', TOOLS, journey, fallback=partial(journey, profile='fallback'),
-        candidate_slice=SCOPE, scope=SCOPE)
+    long_only = os.environ['PARITY_MODE'] == LONG_BATCH_SCOPE
+    scope = LONG_BATCH_SCOPE if long_only else SCOPE
+    run('NCD-032', (BATCH,) if long_only else TOOLS, partial(journey, long_only=long_only),
+        fallback=partial(journey, profile='fallback', long_only=long_only), candidate_slice=scope, scope=scope)

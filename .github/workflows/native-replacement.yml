@@ -8,6 +8,7 @@ run-name: >-
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-text-long-batch' && 'Installed long keyboard batch / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-text-keys' && 'Installed owned text keys / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
       inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
@@ -129,6 +130,7 @@ on:
             scoped-keys-remaining,
             scoped-keys-boundary,
             owned-text-keys,
+            owned-text-long-batch,
             provider-fields,
             provider-reads,
             provider-read-close,
@@ -169,7 +171,7 @@ on:
           [all, windows-x64, linux-x64, linux-arm64, macos-x64, macos-arm64]
       read_profile:
         type: choice
-        description: Backends to run in a supported window or owned-text-keys diagnostic
+        description: Backends to run in a supported window or owned text diagnostic
         default: both
         options: [both, primary, fallback]
       pointer_case:
@@ -1699,7 +1701,7 @@ jobs:
       ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
       (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
-      (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys"]'), inputs.scope)) ||
+      (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch"]'), inputs.scope)) ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
@@ -1737,7 +1739,7 @@ jobs:
           if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035')) {
             throw 'Invalid scope for window qualification.'
           }
-          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys'))) {
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch'))) {
             throw 'Use the dedicated NCD-032 theme or key scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
@@ -2120,7 +2122,7 @@ jobs:
           python -m tests.native_window_state_consumer
 
       - name: Build and exercise the installed WPF keyboard receiver and its independent decoy
-        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys"]'), env.PARITY_MODE)
+        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch"]'), env.PARITY_MODE)
         shell: pwsh
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
@@ -2129,7 +2131,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'Keyboard delivery requires an isolated interactive desktop.' }
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
-          if ($env:PARITY_MODE -eq 'owned-text-keys') {
+          if ($env:PARITY_MODE -in @('owned-text-keys','owned-text-long-batch')) {
             if ($env:PARITY_READ_PROFILE -ne 'fallback') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter FullyQualifiedName~NativeTextKeysTests
             }
@@ -2149,7 +2151,7 @@ jobs:
         run: python -m tests.native_snapshot_consumer
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys"]'), env.PARITY_MODE)
+        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch"]'), env.PARITY_MODE)
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
