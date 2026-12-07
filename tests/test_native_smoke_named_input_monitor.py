@@ -1,7 +1,11 @@
 """Data-only controls for distinguishing actual named v1 evidence from nearby routes."""
 
+import asyncio
+import json
+from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -241,10 +245,6 @@ def test_native_cleanup_allows_only_retired_system_console_host(change):
 @pytest.mark.parametrize("moves_after_validation", [False, True])
 @pytest.mark.parametrize("substitution", [{"live": False}, {"creationFileTime": 1}])
 def test_wrong_or_retired_handle_prevents_named_run(tmp_path, monkeypatch, moves_after_validation, substitution):
-    import asyncio
-    from contextlib import asynccontextmanager, contextmanager
-    from types import SimpleNamespace
-
     desktop = {"station": "WinSta0", "input": {"name": "Default", "receivesInput": True}}
     calls = []
     executable = tmp_path / "candidate.exe"
@@ -303,3 +303,68 @@ def test_wrong_or_retired_handle_prevents_named_run(tmp_path, monkeypatch, moves
     assert row["canary"]["eof"] == row["canary"]["seed"]
     (issue,) = row["issues"]
     assert "original installed peer" in issue
+    assert json.loads((tmp_path / "evidence" / "observations.json").read_bytes()) == row
+
+
+@pytest.mark.parametrize("failure", [None, "close", "contrast"])
+def test_refusal_pair_saves_one_receipt_and_keeps_partial_capture(tmp_path, monkeypatch, failure):
+    default = {"name": "Default", "receivesInput": True}
+    desktop = {"station": "WinSta0", "input": default, "observer": default}
+    archive = tmp_path / "evidence"
+    private_out = archive / "candidate-non-input"
+    observe_private = monitor.observe
+    contrast = {"issues": [], "launch": {**LAUNCH, "desktop": r"WinSta0\Default", "pid": 23}}
+
+    @contextmanager
+    def private_desktop(evidence):
+        evidence["created"] = PRIVATE_DESKTOP
+        try:
+            yield monitor.PrivateDesktop(PRIVATE_DESKTOP, evidence, lambda: PRIVATE_DESKTOP)
+        finally:
+            evidence["closed"] = failure != "close"
+            if failure == "close":
+                evidence["closeWinError"] = 170
+
+    def no_peer(*args):
+        raise OSError("peer setup failed")
+
+    async def observe(*args, default_launcher=False, **kwargs):
+        if not default_launcher:
+            return await observe_private(*args, **kwargs)
+        if failure == "contrast":
+            raise OSError("contrast setup failed")
+        return contrast
+
+    monkeypatch.setattr(monitor, "os", SimpleNamespace(name="nt", environ={
+        "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+    }))
+    monkeypatch.setattr(monitor, "WindowsWitness", lambda: SimpleNamespace(
+        input_state=lambda: desktop, private_desktop=private_desktop,
+    ))
+    monkeypatch.setattr(monitor.pair, "environment", no_peer)
+    monkeypatch.setattr(monitor, "observe", observe)
+
+    capture = monitor.observe_pair(tmp_path / "candidate.exe", None, tmp_path / "adapter.exe",
+                                   tmp_path / "workspace", archive)
+    observed = None
+    if failure == "contrast":
+        with pytest.raises(OSError, match="contrast setup failed"):
+            asyncio.run(capture)
+    else:
+        observed = asyncio.run(capture)
+
+    receipt = json.loads((private_out / "observations.json").read_bytes())
+    assert "OSError: peer setup failed" in receipt["issues"]
+    assert json.loads((private_out / "frames.json").read_bytes()) == []
+    assert json.loads((private_out / "plans.json").read_bytes())["named"]["schema"] == monitor.SCHEMA
+    assert receipt["privateDesktop"] == json.loads((archive / "private-desktop.json").read_bytes())
+    if failure == "contrast":
+        assert "defaultLauncherControl" not in receipt
+    else:
+        assert observed is not None and observed["candidateNonInput"] == receipt
+        assert receipt["defaultLauncherControl"] == contrast
+    if failure == "close":
+        assert receipt["privateDesktop"]["closeWinError"] == 170
+        assert "the owned non-input desktop did not close" in receipt["issues"]
+    else:
+        assert receipt["privateDesktop"]["closed"] is True

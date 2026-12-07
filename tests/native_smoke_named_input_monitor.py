@@ -205,7 +205,7 @@ def cleanup_confirmed(cleanup: dict, peer: dict | None, *, system_directory: str
 
 async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Path,
                   windows: WindowsWitness, desktop: dict, *, default_launcher: bool = False,
-                  private: PrivateDesktop | None = None) -> dict:
+                  private: PrivateDesktop | None = None, deferred_receipt: dict | None = None) -> dict:
     out.mkdir()
     project = workspace / "project"
     project.mkdir(parents=True)
@@ -221,7 +221,8 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
     second = plan(case, uuid4().hex) if side == "candidate" and not explicit_desktop else None
     expected_desktop = private.expected if private is not None else desktop["input"]
     target = f"{desktop['station']}\\{expected_desktop['name']}"
-    row = {"issues": [], "cleanup": {}, "canary": {}, "command": [], "desktop": {}, "wire": []}
+    row = deferred_receipt if deferred_receipt is not None else {}
+    row.update(issues=[], cleanup={}, canary={}, command=[], desktop={}, wire=[])
     if private is not None:
         row["privateDesktop"] = private.evidence
     frames = []
@@ -355,7 +356,8 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
         if not cleanup_confirmed(row["cleanup"], row.get("peer"), system_directory=row.get("systemDirectory")):
             row["issues"].append("natural MCP EOF and owned cleanup without adapter or debuggee were not confirmed")
         pair.save(out / "frames.json", frames)
-        pair.save(out / "observations.json", row)
+        if deferred_receipt is None:
+            pair.save(out / "observations.json", row)
     return row
 
 
@@ -374,30 +376,34 @@ async def observe_pair(candidate: Path, reference: Path | None, adapter: Path, s
             results[side] = await observe(side, exe, adapter, scratch / side, archive / side, windows, desktop)
     smoke.require(desktop["input"]["name"].casefold() == "default", "the hosted input desktop is not Default")
     private = {}
+    refusal = {}
     private_out = archive / "candidate-non-input"
     try:
-        with windows.private_desktop(private) as owned_desktop:
-            smoke.require(windows.input_state() == desktop, "creating the fixture changed the active desktop")
-            refusal = await observe(
-                "candidate", candidate, adapter, scratch / "candidate-non-input", private_out,
-                windows, desktop, private=owned_desktop,
-            )
+        try:
+            with windows.private_desktop(private) as owned_desktop:
+                smoke.require(windows.input_state() == desktop, "creating the fixture changed the active desktop")
+                await observe(
+                    "candidate", candidate, adapter, scratch / "candidate-non-input", private_out,
+                    windows, desktop, private=owned_desktop, deferred_receipt=refusal,
+                )
+        finally:
+            pair.save(archive / "private-desktop.json", private)
+        refusal["defaultLauncherControl"] = await observe(
+            "candidate", candidate, adapter, scratch / "default-launcher-control",
+            private_out / "default-launcher-control", windows, desktop, default_launcher=True,
+        )
+        try:
+            require_refusal_pair(refusal)
+            if reference is not None and not refusal["issues"]:
+                active, fresh = results["candidate"].get("peer"), refusal.get("peer")
+                smoke.require(active is not None and fresh is not None
+                              and (active["pid"], active["create_time"]) != (fresh["pid"], fresh["create_time"]),
+                              "the refusal did not run in a fresh installed native process")
+            smoke.require(windows.input_state() == desktop, "the active input desktop changed after fixture cleanup")
+        except ValueError as error:
+            refusal["issues"].append(str(error))
     finally:
-        pair.save(archive / "private-desktop.json", private)
-    refusal["defaultLauncherControl"] = await observe(
-        "candidate", candidate, adapter, scratch / "default-launcher-control", private_out / "default-launcher-control",
-        windows, desktop, default_launcher=True,
-    )
-    try:
-        require_refusal_pair(refusal)
-        if reference is not None and not refusal["issues"]:
-            active, fresh = results["candidate"].get("peer"), refusal.get("peer")
-            smoke.require(active is not None and fresh is not None
-                          and (active["pid"], active["create_time"]) != (fresh["pid"], fresh["create_time"]),
-                          "the refusal did not run in a fresh installed native process")
-        smoke.require(windows.input_state() == desktop, "the active input desktop changed after fixture cleanup")
-    except ValueError as error:
-        refusal["issues"].append(str(error))
-    pair.save(private_out / "observations.json", refusal)
+        if refusal:
+            pair.save(private_out / "observations.json", refusal)
     results["candidateNonInput"] = refusal
     return results
