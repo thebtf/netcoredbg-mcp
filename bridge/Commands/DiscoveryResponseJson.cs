@@ -31,6 +31,8 @@ internal static class DiscoveryResponseJson
     {
         var limit = snapshot ? MaximumSnapshotFrameBytes : MaximumObservationFrameBytes;
         var bytes = SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
+        if (bytes.Length > limit && observation.Remove(NativeGestureObservation.Key))
+            bytes = SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
         return bytes.Length <= limit ? bytes : SerializeToUtf8Bytes(new
         {
             nonce,

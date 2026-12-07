@@ -1,6 +1,8 @@
 import pytest
 
+from .native_element_gesture_consumer import TOOLS, require_catalog, require_element_delivery
 from .native_physical_click_consumer import require_delivery, require_no_delivery
+from .native_window_read_pair import candidate_reference_frameworks
 from .native_pointer_witness_check import check, delta
 
 
@@ -23,10 +25,11 @@ def test_a_gap_or_replaced_receiver_cannot_prove_an_interval(changed):
         delta(sample(2, 4, 0, range(1, 5)), {**sample(3, 6, 4, (5, 6)), **changed})
 
 
-def test_off_worker_refusal_precedes_looking_for_the_executable(monkeypatch):
+@pytest.mark.parametrize('decoy_exit', [False, True])
+def test_off_worker_refusal_precedes_looking_for_the_executable(monkeypatch, decoy_exit):
     monkeypatch.setenv('RUNNER_ENVIRONMENT', 'self-hosted')
     with pytest.raises(ValueError, match='GitHub-hosted'):
-        check('not-a-fixture.exe')
+        check('not-a-fixture.exe', decoy_exit=decoy_exit)
 
 
 def physical_interval():
@@ -59,3 +62,56 @@ def test_refusal_oracle_detects_even_a_lone_release_at_the_wrong_receiver():
     after.update(lastSequence=1, buttonClicks=0, packets=[{**after['packets'][1], 'seq': 1}])
     with pytest.raises(ValueError, match='unexpected button input'):
         require_no_delivery(before, after)
+
+
+def gesture_interval(right):
+    before = {**sample(4, 0, 0, []), 'dpi': 144, 'buttonClicks': 0, 'doubleClicks': 0, 'menuOpens': 0,
+              'menuOpen': False, 'menuOwnsButton': False}
+    packet = {'screenX': -2080, 'screenY': 152, 'clientX': 15, 'clientY': 30, 'mapped': True,
+              'dpi': 144, 'signature': 0x4E434442}
+    kinds = ('right-down', 'right-up') if right else ('left-down', 'left-up', 'left-double', 'left-up')
+    after = {**before, 'seq': 5, 'lastSequence': len(kinds), 'menuOpens': int(right), 'menuOpen': right,
+             'menuOwnsButton': right, 'doubleClicks': int(not right),
+             'packets': [{**packet, 'seq': n, 'kind': kind, 'left': not right and n % 2 == 1,
+                          'right': right and n % 2 == 1} for n, kind in enumerate(kinds, 1)]}
+    return before, after
+
+
+@pytest.mark.parametrize('right', [False, True])
+def test_gesture_oracle_requires_signed_packets_and_the_original_controls_actual_effect(right):
+    before, after = gesture_interval(right)
+    point = {'x': -2080, 'y': 152}
+    assert len(require_element_delivery(before, after, point, client=(15, 30), dpi=144, right=right)) == (2 if right else 4)
+    changed = {'menuOwnsButton': False} if right else {'doubleClicks': 0, 'buttonClicks': 2}
+    with pytest.raises(ValueError):
+        require_element_delivery(before, {**after, **changed}, point, client=(15, 30), dpi=144, right=right)
+    after['packets'][-1]['signature'] = 0
+    with pytest.raises(ValueError, match='wrong physical point'):
+        require_element_delivery(before, after, point, client=(15, 30), dpi=144, right=right)
+
+
+def test_double_oracle_rejects_two_presses_without_both_releases():
+    before, after = gesture_interval(False)
+    after.update(lastSequence=3, packets=after['packets'][:3])
+    with pytest.raises(ValueError, match='wrong double packet order'):
+        require_element_delivery(before, after, {'x': -2080, 'y': 152}, client=(15, 30), dpi=144, right=False)
+
+
+def test_gesture_catalog_oracle_rejects_coordinate_shaped_input():
+    from .installed_python_reference import REFERENCE
+    import json
+
+    tools = json.loads((REFERENCE / 'catalog.json').read_bytes())['catalog']['tools']
+    require_catalog(tools)
+    tools[TOOLS[1]]['inputSchema']['properties']['x'] = {'type': 'integer'}
+    with pytest.raises(ValueError, match='frozen public schema changed'):
+        require_catalog(tools)
+
+
+def test_gesture_diagnostic_does_not_schedule_the_coordinate_or_reference_runs():
+    select = candidate_reference_frameworks
+    assert select('NCD-031', TOOLS, ('primary',), ('wpf',), 'element-gestures', None) == ()
+    with pytest.raises(ValueError):
+        select('NCD-031', ('ui_click_at',), ('primary',), ('wpf',), 'element-gestures', None)
+    with pytest.raises(ValueError):
+        select('NCD-031', TOOLS, ('primary',), ('wpf',), 'element-gestures', ('wpf',))
