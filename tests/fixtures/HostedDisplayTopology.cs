@@ -43,31 +43,50 @@ public static class HostedDisplayTopology
     {
         var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>(), Name = "" };
         if (!GetMonitorInfoW(monitor, ref info))
-            throw new Win32Exception();
+            return new { Monitor = monitor.ToInt64(), BoundsError = new Win32Exception().NativeErrorCode };
+
         var bounds = info.Bounds;
+        var (hwnd, dpi, observerError, closeError) = ObserveWindow(monitor, bounds);
+        return new
+        {
+            info.Name, Primary = (info.Flags & 1) != 0,
+            bounds.Left, bounds.Top, bounds.Right, bounds.Bottom,
+            Monitor = monitor.ToInt64(), Hwnd = hwnd, Dpi = dpi, ObserverError = observerError,
+            ObserverCloseError = closeError,
+        };
+    }
+
+    private static (long? Hwnd, uint? Dpi, string Error, int? CloseError) ObserveWindow(IntPtr monitor, Rect bounds)
+    {
         var window = CreateWindowExW(0, "STATIC", "NCD-031 DPI observer", 0x80000000,
             bounds.Left + (bounds.Right - bounds.Left) / 2 - 8,
             bounds.Top + (bounds.Bottom - bounds.Top) / 2 - 8,
             16, 16, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (window == IntPtr.Zero)
-            throw new Win32Exception();
+            return (null, null, "CreateWindowExW failed: " + new Win32Exception().NativeErrorCode, null);
+
+        uint? dpi = null;
+        string error = null;
+        int? closeError = null;
         try
         {
-            var dpi = GetDpiForWindow(window);
-            if (dpi == 0 || MonitorFromWindow(window, 0) != monitor)
-                throw new InvalidOperationException("The observer HWND did not resolve to " + info.Name);
-            return new
+            if (MonitorFromWindow(window, 0) != monitor)
+                error = "The observer HWND did not resolve to its monitor.";
+            else
             {
-                info.Name, Primary = (info.Flags & 1) != 0,
-                bounds.Left, bounds.Top, bounds.Right, bounds.Bottom,
-                Hwnd = window.ToInt64(), Monitor = monitor.ToInt64(), Dpi = dpi,
-            };
+                var measured = GetDpiForWindow(window);
+                if (measured != 0)
+                    dpi = measured;
+                else
+                    error = "GetDpiForWindow returned zero.";
+            }
         }
         finally
         {
             if (!DestroyWindow(window))
-                throw new Win32Exception();
+                closeError = new Win32Exception().NativeErrorCode;
         }
+        return (window.ToInt64(), dpi, error, closeError);
     }
 
     [StructLayout(LayoutKind.Sequential)]
