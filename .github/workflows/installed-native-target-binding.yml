@@ -67,7 +67,7 @@ jobs:
             } elseif ($env:JOURNEY -eq 'raster-compositor') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests|FullyQualifiedName~CompositorFallbackContractTests' --nologo
             } elseif ($env:JOURNEY -eq 'raster-annotations') {
-              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_AnnotatedScreenshotCatalog' --nologo
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_AnnotatedScreenshotCatalog|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedBitBlt_CancelledWithLostReplyPreservesUnconfirmedEffect' --nologo
             } elseif ($env:JOURNEY -eq 'raster-geometry') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests.ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership' --nologo
             }

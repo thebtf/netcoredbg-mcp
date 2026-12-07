@@ -924,16 +924,25 @@ public sealed class ModernProtocolContractTests
         var ownFocus = await LegacyConsoleCallAsync(driver, "ui_set_focus", focusArgs.DeepClone().AsObject(), owner);
         Assert.Equal("The bound debuggee window is unavailable.", ownFocus["error"]!.GetValue<string>());
         Assert.Null(ownFocus["data"]);
-        foreach (var literal in new[] { "1280.0", "1.28e3", "1280.000000000000000000000000000001" })
+        var screenshotArgs = new JsonObject { ["format"] = "png" };
+        var unavailable = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", screenshotArgs, owner);
+        var unavailableError = unavailable["error"]!.GetValue<string>();
+        Assert.Contains("originally observed window", unavailableError);
+        foreach (var (key, literal, valid) in new[]
         {
-            var numeric = await LegacyConsoleCallAsync(driver, "ui_take_screenshot",
-                new JsonObject { ["format"] = "png", ["max_width"] = JsonNode.Parse(literal) }, owner);
-            var error = numeric["error"]!.GetValue<string>();
-            if (literal.EndsWith('1')) Assert.Contains("invalid argument", error, StringComparison.OrdinalIgnoreCase);
-            else Assert.Contains("Find the element", error);
+            ("max_width", "1280.0", true), ("max_width", "1.28e3", true),
+            ("max_width", "1280.000000000000000000000000000001", false),
+            ("evidence", "true", true), ("evidence", "\"yes\"", false),
+        })
+        {
+            var options = screenshotArgs.DeepClone().AsObject();
+            options[key] = JsonNode.Parse(literal);
+            var reply = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", options, owner);
+            var error = reply["error"]!.GetValue<string>();
+            if (valid) Assert.Equal(unavailableError, error);
+            else Assert.Contains("invalid argument", error, StringComparison.OrdinalIgnoreCase);
+            Assert.Null(reply["data"]);
         }
-        var extra = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", new JsonObject { ["format"] = "png", ["evidence"] = true }, owner);
-        Assert.Contains("invalid argument", extra["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
         var stoppedDiff = await LegacyConsoleCallAsync(driver, "ui_diff", unrelated, owner);
         Assert.Null(stoppedDiff["error"]);

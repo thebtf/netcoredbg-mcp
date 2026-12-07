@@ -156,7 +156,7 @@ internal static class ObservedWindowScreenshot
 
         var output = resized ?? bitmap;
         var drawMarks = raster.Annotation is { Marks.Length: > 0 };
-        if (drawMarks) DrawAnnotations(output, raster, raster.Annotation!);
+        if (drawMarks && !TryDrawAnnotations(output, raster, raster.Annotation!)) return null;
         using var webp = output.Encode(SKEncodedImageFormat.Webp, PreviewQuality);
         if (webp is null)
             return null;
@@ -183,7 +183,7 @@ internal static class ObservedWindowScreenshot
     }
 
 #if WINDOWS_SCREENSHOT_CODEC
-    private static void DrawAnnotations(SKBitmap output, ObservedWindowPng raster, WindowAnnotation annotation)
+    private static bool TryDrawAnnotations(SKBitmap output, ObservedWindowPng raster, WindowAnnotation annotation)
     {
         var origin = annotation.WindowBounds;
         var scaleX = (double)output.Width / raster.Width;
@@ -205,16 +205,66 @@ internal static class ObservedWindowScreenshot
             rects[i] = rect;
             canvas.DrawRect(rect, border);
         }
+        var badges = new (SKRect Plate, string Label)[rects.Length];
         for (var i = 0; i < rects.Length; i++)
         {
             var label = (i + 1).ToString(CultureInfo.InvariantCulture);
-            var width = font.MeasureText(label) + 4;
-            var left = Math.Clamp(rects[i].Left, 0, Math.Max(0, output.Width - width));
-            var top = Math.Clamp(rects[i].Top - 15, 0, Math.Max(0, output.Height - 15));
-            canvas.DrawRect(new SKRect(left, top, left + width, top + 15), badge);
-            canvas.DrawText(label, left + 2, top + 12, SKTextAlign.Left, font, digits);
+            var width = (int)Math.Ceiling(font.MeasureText(label)) + 4;
+            if (!TryPlaceBadge(rects[i], width, output.Width, output.Height, badges.AsSpan(0, i), out var plate))
+                return false;
+            badges[i] = (plate, label);
+            if (plate.Left != (int)rects[i].Left || plate.Bottom != (int)rects[i].Top)
+                canvas.DrawLine(plate.Left + width / 2f, plate.Bottom, rects[i].Left, rects[i].Top, border);
+        }
+        foreach (var (plate, label) in badges)
+        {
+            canvas.DrawRect(plate, badge);
+            canvas.DrawText(label, plate.Left + 2, plate.Top + 12, SKTextAlign.Left, font, digits);
         }
         canvas.Flush();
+        return true;
+    }
+
+    private static bool TryPlaceBadge(SKRect bounds, int width, int imageWidth, int imageHeight,
+        ReadOnlySpan<(SKRect Plate, string Label)> occupied, out SKRect plate)
+    {
+        const int height = 15;
+        const int gap = 4;
+        var maxX = imageWidth - width;
+        var maxY = imageHeight - height;
+        plate = default;
+        if (maxX < 0 || maxY < 0) return false;
+
+        var preferredX = Math.Min((int)bounds.Left, maxX);
+        var preferredY = Math.Clamp((int)bounds.Top - height, 0, maxY);
+        if (TryBadgeRow(preferredX, preferredY, maxX, width, height, gap, occupied, out plate)) return true;
+        if (preferredX > 0 && TryBadgeRow(0, preferredY, maxX, width, height, gap, occupied, out plate)) return true;
+        for (var top = 0; top <= maxY; top += height + gap)
+            if (TryBadgeRow(0, top, maxX, width, height, gap, occupied, out plate)) return true;
+        return false;
+    }
+
+    private static bool TryBadgeRow(int left, int top, int maxX, int width, int height, int gap,
+        ReadOnlySpan<(SKRect Plate, string Label)> occupied, out SKRect plate)
+    {
+        while (left <= maxX)
+        {
+            var next = left;
+            foreach (var (other, _) in occupied)
+            {
+                if (top < other.Bottom + gap && top + height + gap > other.Top &&
+                    left < other.Right + gap && left + width + gap > other.Left)
+                    next = Math.Max(next, (int)other.Right + gap);
+            }
+            if (next == left)
+            {
+                plate = new SKRect(left, top, left + width, top + height);
+                return true;
+            }
+            left = next;
+        }
+        plate = default;
+        return false;
     }
 #endif
 }

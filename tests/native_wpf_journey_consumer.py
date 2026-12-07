@@ -385,14 +385,14 @@ async def fixture_journey(
             return await raster_geometry_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
         if args.raster_annotations:
             return await raster_annotations_journey(wire, app, original, other, target, artifacts, args.evidence, captures)
-        raster_paths = set()
+        raster_digests = {}
         cases = [("default", {}, "WEBP", 1568), ("narrow", {"format": "webp", "max_width": 113}, "WEBP", 113),
                  ("jpeg", {"format": "jpeg", "max_width": 320}, "JPEG", 320),
                  ("png", {"format": "png", "max_width": 4096}, "PNG", 4096)]
         for label, settings, encoding, max_width in cases:
             before, path = await capture(label, original, INITIAL, size, encoding, max_width, **settings)
-            require(path not in raster_paths, "two distinct captures reused an HD file")
-            raster_paths.add(path)
+            require(path not in raster_digests, "two distinct captures reused an HD file")
+            raster_digests[path] = before
         invoked = envelope(await tool_call(wire, "ui_invoke", **selector))["data"]
         require(
             invoked.get("invoked") is True and invoked.get("method") == "InvokePattern",
@@ -408,7 +408,8 @@ async def fixture_journey(
         await observation(app, changed["sequence"] + 1)
         image_sha, path = await capture("post-invoke", changed, INVOKED, size, "PNG", 4096,
                                         format="png", max_width=4096)
-        raster_paths.add(path)
+        require(path not in raster_digests, "post-invoke capture reused an HD file")
+        raster_digests[path] = image_sha
         require(
             before != image_sha and measured(changed) == (size, True),
             "target not covered across capture",
@@ -443,13 +444,15 @@ async def fixture_journey(
             rebound.get("found") is True and rebound["automationId"] == ACTION,
             "replacement was not independently selectable",
         )
-        _, path = await capture("rebound", fresh, INITIAL, measured(fresh)[0], "PNG", 640,
-                                format="png", max_width=640)
-        raster_paths.add(path)
-        require(all(path.is_file() for path in raster_paths), "HD retention ended before stop")
+        rebound_sha, path = await capture("rebound", fresh, INITIAL, measured(fresh)[0], "PNG", 640,
+                                          format="png", max_width=640)
+        require(path not in raster_digests, "rebound capture reused an HD file")
+        raster_digests[path] = rebound_sha
+        require(all(path.is_file() and digest(path) == sha for path, sha in raster_digests.items()),
+                "a previously issued HD file changed or disappeared before stop")
         stopped = envelope(await tool_call(wire, "stop_debug"))
         require(stopped["state"] == "idle", str(stopped))
-        require(not any(path.exists() for path in raster_paths), "stop left retained HD files")
+        require(not any(path.exists() for path in raster_digests), "stop left retained HD files")
         await asyncio.to_thread(target.wait, 10)
     return image_sha
 
@@ -652,24 +655,38 @@ def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
             # Lossy chroma subsampling mixes a two-pixel red line with its neighbors.
             return r >= 130 and r - max(g, b) >= 27
 
-        glyphs = []
-        for left, top, right, bottom in boxes:
+        labels = {}
+        for number, box in boxes:
+            labels.setdefault(box, []).append(number)
+        for (left, top, right, bottom), numbers in labels.items():
             x = (left + right) // 2
             y = (top + bottom) // 2
             border = [(x, bottom), (right, y), (left, y)]
             for px, py in border:
                 require(any(red(px + dx, py + dy) for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)))
                         == marked, f"unexpected box pixels at the independently mapped coordinate {px, py}")
-            if marked:
-                plate = [rgb.getpixel((px, py)) for px in range(left + 2, left + 9)
-                         for py in range(top - 12, top - 2)]
+            if not marked:
+                continue
+            plate_y = top - 14
+            band = range(left - 1, min(right, left + len(numbers) * 18))
+            plates = []
+            for px in band:
+                if red(px, plate_y):
+                    if plates and plates[-1][-1] == px - 1:
+                        plates[-1].append(px)
+                    else:
+                        plates.append([px])
+            require(len(plates) == len(numbers), f"missing or overlapping number badges above {left, top}")
+            for number, columns in zip(numbers, plates, strict=True):
                 threshold = 190 if encoding == "PNG" else 150
-                glyph = tuple(min(color) >= threshold for color in plate)
-                require(any(glyph) and any(c[0] >= 155 and max(c[1:]) <= 95 for c in plate),
-                        f"missing visible number on its red label above {left, top}")
-                glyphs.append(glyph)
-        if marked and encoding == "PNG":
-            require(len(set(glyphs)) == len(boxes), "different element labels drew the same numeral")
+                strokes = [tuple(px for px in columns if min(rgb.getpixel((px, py))) >= threshold)
+                           for py in range(top - 12, top - 2)]
+                ink = [row for row in strokes if row]
+                # In this fixture, 1 has a narrow lower stem and 2 has a wide foot.
+                require(len(ink) >= 7 and (
+                    (number == 1 and max(map(len, ink[-2:])) <= 2) or
+                    (number == 2 and len(ink[-1]) >= 3)
+                ), f"badge above {left, top} does not show element number {number}")
 
 
 async def raster_annotations_journey(wire, app, original, cover, target, artifacts, evidence, captures):
@@ -677,7 +694,7 @@ async def raster_annotations_journey(wire, app, original, cover, target, artifac
                 "nativeAnnotationText": ("Annotation text witness", "Text")}
     files = {}
 
-    async def capture(stage, report, options, encoding, *, marked=True):
+    async def capture(stage, report, options, encoding, *, marked=True, overlapping=False):
         hwnd, cover_hwnd = int(report["hwnd"]), int(cover["hwnd"])
         geometry, covered = window_geometry(hwnd, cover_hwnd)
         bounds, _, dpi = geometry
@@ -686,10 +703,12 @@ async def raster_annotations_journey(wire, app, original, cover, target, artifac
         width, height = bounds["right"] - bounds["left"], bounds["bottom"] - bounds["top"]
         output_width = min(options.get("max_width", 1568), width)
         size = output_width, max(1, height * output_width // width)
-        boxes = [tuple(int((rect[key] - bounds[origin]) * size[axis] / (width, height)[axis])
-                       for key, origin, axis in (("left", "left", 0), ("top", "top", 1),
-                                                 ("right", "left", 0), ("bottom", "top", 1)))
-                 for rect in report["annotationGeometry"].values()]
+        boxes = {automation_id: tuple(int((rect[key] - bounds[origin]) * size[axis] / (width, height)[axis])
+                                     for key, origin, axis in (("left", "left", 0), ("top", "top", 1),
+                                                               ("right", "left", 0), ("bottom", "top", 1)))
+                 for automation_id, rect in ((ACTION, report["annotationGeometry"]["button"]),
+                                             ("nativeAnnotationText", report["annotationGeometry"]["text"]))}
+        require((len(set(boxes.values())) == 1) == overlapping, "unexpected annotation fixture overlap")
         row = {"stage": stage, "requestId": wire.next_id, "window": report, "cover": cover,
                "geometry": geometry, "mappedBoxes": boxes, "arguments": options}
         captures.append(row)
@@ -716,11 +735,14 @@ async def raster_annotations_journey(wire, app, original, cover, target, artifac
         if evidence is not None:
             (evidence / f"{stage}-hd.{encoding.lower()}").write_bytes(hd)
             (evidence / f"{stage}-inline.webp").write_bytes(inline)
-        verify_annotation_pixels(hd, encoding, size, boxes, marked=marked)
-        verify_annotation_pixels(inline, "WEBP", size, boxes, marked=marked)
-        report_after = await observation(app)
-        require(report_after["hwnd"] == report["hwnd"] and report_after["invokeCount"] == 0
-                and report_after["annotationGeometry"] == report["annotationGeometry"], "annotation mutated the fixture")
+        numbered_boxes = [(number, boxes[automation_id]) for number, automation_id in enumerate(expected, 1)]
+        verify_annotation_pixels(hd, encoding, size, numbered_boxes, marked=marked)
+        verify_annotation_pixels(inline, "WEBP", size, numbered_boxes, marked=marked)
+        watermark = await observation(app)
+        report_after = await observation(app, watermark["sequence"] + 1)
+        row.update(receiverWatermark=watermark["sequence"], receiverAfter=report_after)
+        require(all(report_after[key] == report[key] for key in ("hwnd", "pid", "processStartTicks", "annotationGeometry"))
+                and report_after["invokeCount"] == 0, "annotation mutated the fixture")
         return meta
 
     captures.append({"stage": "invalid-annotation-arguments", "requestId": wire.next_id})
@@ -754,9 +776,11 @@ async def raster_annotations_journey(wire, app, original, cover, target, artifac
             "stale root returned a generation or changed retained files")
     switched = envelope(await tool_call(wire, "ui_switch_window", name="Provider attach fixture"))["data"]
     require(switched.get("switched") is True, "fixture replacement was not explicitly selected")
-    fresh = await capture("reselected-fallback", replacement, {"format": "unsupported"}, "WEBP")
+    fresh = await capture("reselected-fallback", replacement, {"format": "unsupported"}, "WEBP", overlapping=True)
     require(fresh["generation"] == 4 and fresh["elements"] == compact["elements"],
             "failed capture advanced generation or reselected index drifted")
+    require({p: digest(p) for p in artifacts.rglob("*") if p.is_file()} == files,
+            "annotation replaced or lost a previously issued HD file before stop")
     captures.append({"stage": "stop", "requestId": wire.next_id})
     stopped = envelope(await tool_call(wire, "stop_debug"))
     require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left annotation files")
@@ -1300,7 +1324,7 @@ async def qualify(args: argparse.Namespace) -> dict:
     return {
         "sha": args.sha,
         "legacy_wire": True,
-        **({"default_width_1568": True, "lossless_crop": True, "cohort_publication_rolled_back": True,
+        **({"default_width_1568": True, "lossless_crop": True, "first_publication_failure_cleaned": True,
             "invalid_crops_refused": True, "stop_removed_evidence_files": True}
            if args.raster_evidence else {}),
         **({"wrong_hwnd_refused": True, "matched_geometry": True, "size_mismatch_preview_only": True,

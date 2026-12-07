@@ -1083,6 +1083,9 @@ internal static partial class Program
             }
         }
 
+        private static CallToolResult LegacyBitBltOutcomeUnknown(ObservedBitBltOutcomeUnknownException error, string state) =>
+            RememberUiAction(LegacyUncertainError(error.Message, state), error.Message);
+
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken)
         {
@@ -1224,7 +1227,7 @@ internal static partial class Program
                 }
                 catch (ObservedBitBltOutcomeUnknownException error)
                 {
-                    return LegacyUncertainError(error.Message, state);
+                    return LegacyBitBltOutcomeUnknown(error, state);
                 }
                 catch (ObservedCompositorRefusalException error)
                 {

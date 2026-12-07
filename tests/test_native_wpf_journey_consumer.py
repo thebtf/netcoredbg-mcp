@@ -6,11 +6,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from tests.native_wpf_journey_consumer import (
     COVER, FRAME, INITIAL, INVOKED, compositor_response, envelope, verify_lossless_evidence, verify_screenshot,
-    verify_target_comparison,
+    verify_annotation_pixels, verify_target_comparison,
 )
 
 
@@ -192,6 +192,32 @@ class WindowPixelOracleTests(unittest.TestCase):
         self.assertEqual(envelope(reply), body)
         with self.assertRaisesRegex(ValueError, "conflicting"):
             envelope({**reply, "structuredContent": {"state": "idle"}})
+
+    def test_annotation_oracle_refuses_swapped_or_overwritten_badges(self):
+        size = (100, 90)
+        box = (22, 40, 70, 65)
+        glyphs = (('.#.', '##.', '.#.', '.#.', '.#.', '.#.', '.#.'),
+                  ('###', '..#', '..#', '.#.', '#..', '#..', '###'))
+
+        def verify(order):
+            picture = Image.new("RGB", size, INITIAL)
+            draw = ImageDraw.Draw(picture)
+            draw.rectangle(box, outline="red")
+            for left, number in zip((22, 36), order):
+                draw.rectangle((left, 25, left + 9, 39), fill="red")
+                for y, row in enumerate(glyphs[number - 1], 29):
+                    for x, value in enumerate(row, left + 3):
+                        if value == '#':
+                            draw.point((x, y), fill="white")
+            output = io.BytesIO()
+            picture.save(output, format="PNG")
+            verify_annotation_pixels(output.getvalue(), "PNG", size, [(1, box), (2, box)], marked=True)
+
+        verify((1, 2))
+        with self.assertRaisesRegex(ValueError, "does not show element number 1"):
+            verify((2, 1))
+        with self.assertRaisesRegex(ValueError, "missing or overlapping number badges"):
+            verify((2,))
 
     def test_error_with_pixels_does_not_count_as_refusal(self):
         reply = self.reply()

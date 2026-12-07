@@ -147,6 +147,14 @@ public partial class MainWindow : Window
                 HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, 55, 35, 0),
             };
+            if (_replacementHandled)
+            {
+                _annotationText.Width = action.Width;
+                _annotationText.Height = action.Height;
+                _annotationText.HorizontalAlignment = action.HorizontalAlignment;
+                _annotationText.VerticalAlignment = action.VerticalAlignment;
+                _annotationText.Margin = action.Margin;
+            }
             AutomationProperties.SetAutomationId(_annotationText, "nativeAnnotationText");
             _marker.Child = new Grid { Children = { action, _annotationText } };
         }
