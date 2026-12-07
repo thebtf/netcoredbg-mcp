@@ -193,7 +193,8 @@ public partial class MainWindow : Window
             };
             worker.Start();
         }
-        if (_captureCalibrationMode is "marker" or "black" or "compositor-marker" or "compositor-protected")
+        if (_captureCalibrationMode is "marker" or "black" or "compositor-marker" or "compositor-protected"
+            or "compositor-dark-marker")
         {
             ContentRendered += OnCalibrationContentRendered;
             Closed += OnCalibrationClosed;
@@ -314,8 +315,9 @@ public partial class MainWindow : Window
         Hide();
         _captureCalibrationWindow = new NativeCalibrationWindow(
             drawMarker: _captureCalibrationMode != "black",
-            compositorMarker: _captureCalibrationMode == "compositor-marker",
-            protectCapture: _captureCalibrationMode == "compositor-protected");
+            compositorMarker: _captureCalibrationMode is "compositor-marker" or "compositor-dark-marker",
+            protectCapture: _captureCalibrationMode == "compositor-protected",
+            darkCompositorMarker: _captureCalibrationMode == "compositor-dark-marker");
         _captureCalibrationWindow.Show();
     }
 

@@ -845,7 +845,8 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
     artifacts = root / "artifacts"
     settings = {"evidence": True, "format": "png", "compositor_fallback": True}
     diagnostic = args.raster_compositor == "diagnostic"
-    bridge_sha = digest(args.bridge.with_name("FlaUIBridge.dll")) if diagnostic else None
+    stock = args.raster_compositor == "stock"
+    bridge_sha = digest(args.bridge.with_name("FlaUIBridge.dll"))
 
     async def launch(fixture, env):
         started = envelope(await tool_call(wire, "start_debug", program=str(fixture), cwd=str(fixture.parent),
@@ -908,7 +909,8 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
         metadata, inline = compositor_response(result, row, args.evidence)
         compositor = metadata["compositor"]
         size = tuple(compositor["frame_content_size"][key] for key in ("width", "height"))
-        require(size != window_size and compositor["item_size"] == compositor["frame_content_size"]
+        require((stock or size != window_size)
+                and compositor["item_size"] == compositor["frame_content_size"]
                 and compositor["frame_time_ticks"] > 0 and compositor["window_closed"] is False
                 and compositor["process_identity"]["process_id"] == metadata["process_id"] == report["pid"]
                 and metadata["hwnd"] == report["hwnd"]
@@ -918,10 +920,11 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
                 and metadata["alternate_attempts"] == 1
                 and metadata["capture_policy"] == compositor["policy"] == {
                     "status": "ALLOWED", "affinity": 0, "source_api": "GetWindowDisplayAffinity"}, str(metadata))
+        require(metadata["bridge_assembly"]["sha256"] == bridge_sha,
+                "the frame did not come from the selected capture assembly")
         if diagnostic:
-            require(metadata["bridge_assembly"]["sha256"] == bridge_sha
-                    and metadata["fallback_reason"] == "printwindow_failed",
-                    "the frame did not come from the real capture assembly after the controlled primary failure")
+            require(metadata["fallback_reason"] == "printwindow_failed",
+                    "the frame did not follow the controlled primary failure")
         bounds, client, dpi = row["geometry"]
         require(all(metadata["window_bounds"][key] == value for key, value in bounds.items())
                 and all(metadata["client_rect"][key] == value for key, value in client.items())
@@ -964,6 +967,9 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
             rgb = raster.convert("RGB")
             require(raster.format == "PNG" and raster.size == size and rgb.getpixel(marker) == expected_color
                     and not any(color == COVER for color in rgb.getdata()), "wrong raw WGC pixels")
+            if stock:
+                require(rgb.getpixel((size[0] // 2, size[1] // 2)) == (0, 0, 0),
+                        "the dark calibration background is absent")
         require(metadata["evidence_grade"] == "compositor_window_raster" and metadata["raw_sha256"] == digest
                 and (metadata["raw_width"], metadata["raw_height"]) == size and metadata["raw_mime"] == "image/png"
                 and metadata["sha256"] == digest and hd == raw and raw_path != hd_path, str(metadata))
@@ -1004,7 +1010,7 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
     _enable_per_monitor_dpi_coordinates()
     async with unbound_witness(args.fixture, root / "cover", role="cover") as cover:
         cover = {**cover, "hwnd": int(cover["hwnd"])}
-        if not diagnostic:
+        if not (diagnostic or stock):
             target, report, _ = await calibration("compositor-protected")
             require(effective_affinity(report["hwnd"]) == 0x11, "fixture is not protected by Windows")
             refusal, row = await screenshot("protected-affinity", report, cover, settings)
@@ -1017,9 +1023,20 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
         if args.raster_compositor == "full":
             await verify_printwindow(cover)
 
-        target, report, size = await calibration("compositor-marker")
+        target, report, size = await calibration(
+            "compositor-dark-marker" if stock else "compositor-marker",
+        )
         hwnd = report["hwnd"]
         require(cover["pid"] != target.pid and cover["hwnd"] != hwnd, "calibration and cover are not independent")
+        if stock:
+            marker = _repaint_compositor_marker(hwnd, target.pid, 0)
+            result, row = await screenshot("stock-compositor-frame", report, cover, settings)
+            _, raw_sha, expected_files = verify_compositor(
+                result, report, row, size, marker, CALIBRATION_RGB, mismatch=False,
+            )
+            require(files() == expected_files, "stock WGC retained unexpected files")
+            await stop(target)
+            return raw_sha
         case = dict(settings, expected_hwnd=hwnd, expected_physical_width=size[0], expected_physical_height=size[1])
         if args.raster_compositor == "full":
             wrong, _ = await screenshot("wrong-hwnd", report, cover, dict(case, expected_hwnd=cover["hwnd"]))
@@ -1289,6 +1306,8 @@ async def qualify(args: argparse.Namespace) -> dict:
             "stop_removed_evidence_files": True} if args.raster_geometry else {}),
         **({"guarded_wgc_frames": True, "distinct_frame_geometry": True, "protected_fixture_refused": True,
             "foreground_unchanged": True} if args.raster_compositor in ("full", "retry") else {}),
+        **({"stock_wgc_frame": True, "natural_fallback_proven": True, "foreground_unchanged": True}
+           if args.raster_compositor == "stock" else {}),
         **({"real_wgc_frames_diagnostic": True, "controlled_primary_failure": True,
             "natural_fallback_proven": False} if args.raster_compositor == "diagnostic" else {}),
         **({"real_bitblt_and_foreground_diagnostic": True, "controlled_black_primary": True,
@@ -1328,6 +1347,8 @@ if __name__ == "__main__":
     branch.add_argument("--raster-compositor", dest="raster_compositor", action="store_const", const="full")
     branch.add_argument("--raster-compositor-retry", dest="raster_compositor", action="store_const", const="retry",
                         help="run only the protected-affinity and guarded WGC cases")
+    branch.add_argument("--raster-compositor-stock", dest="raster_compositor", action="store_const", const="stock",
+                        help="exercise unmodified capture on one dark, borderless composition window")
     branch.add_argument("--raster-compositor-diagnostic", dest="raster_compositor", action="store_const", const="diagnostic",
                         help="exercise real WGC with a controlled failed primary in a test-only bridge")
     branch.add_argument("--raster-bitblt-diagnostic", action="store_true",

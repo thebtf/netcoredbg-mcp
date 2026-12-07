@@ -36,10 +36,13 @@ internal sealed class NativeCalibrationWindow : IDisposable
     private readonly bool _drawMarker;
     private readonly bool _compositorMarker;
     private readonly bool _protectCapture;
+    private readonly bool _darkCompositorMarker;
     private DispatcherQueueController? _compositionQueue;
     private CompositorController? _composition;
     private DesktopWindowTarget? _compositionTarget;
     private SpriteVisual? _markerVisual;
+    private SpriteVisual? _backgroundVisual;
+    private CompositionColorBrush? _backgroundBrush;
     private CompositionColorBrush? _markerBrush;
     private readonly string _className = $"WpfSmokeApp.Calibration.{Environment.ProcessId}";
     private readonly IntPtr _instance = GetModuleHandle(null);
@@ -47,11 +50,13 @@ internal sealed class NativeCalibrationWindow : IDisposable
     private bool _disposed;
     private IntPtr _hwnd;
 
-    public NativeCalibrationWindow(bool drawMarker, bool compositorMarker, bool protectCapture)
+    public NativeCalibrationWindow(bool drawMarker, bool compositorMarker, bool protectCapture,
+        bool darkCompositorMarker)
     {
         _drawMarker = drawMarker;
         _compositorMarker = compositorMarker;
         _protectCapture = protectCapture;
+        _darkCompositorMarker = darkCompositorMarker;
         var windowClass = new WindowClass
         {
             cbSize = checked((uint)Marshal.SizeOf<WindowClass>()),
@@ -63,7 +68,7 @@ internal sealed class NativeCalibrationWindow : IDisposable
             throw new Win32Exception(Marshal.GetLastWin32Error());
 
         _classRegistered = true;
-        var style = _drawMarker ? WsOverlappedWindow : WsPopup;
+        var style = _drawMarker && !_darkCompositorMarker ? WsOverlappedWindow : WsPopup;
         _hwnd = CreateWindowEx(
             _compositorMarker ? WsExNoRedirectionBitmap : 0,
             _className,
@@ -150,7 +155,18 @@ internal sealed class NativeCalibrationWindow : IDisposable
         _markerVisual.Offset = new Vector3(20, 20, 0);
         _markerVisual.Size = new Vector2(40, 40);
         _markerVisual.Brush = _markerBrush;
-        _compositionTarget.Root = _markerVisual;
+        if (_darkCompositorMarker)
+        {
+            // Remove the bright non-client area so the real primary classifies the dark scene as probable black.
+            if (!GetClientRect(_hwnd, out var client))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            _backgroundVisual = compositor.CreateSpriteVisual();
+            _backgroundVisual.Size = new Vector2(client.Right - client.Left, client.Bottom - client.Top);
+            _backgroundBrush = compositor.CreateColorBrush(MarkerColor(0));
+            _backgroundVisual.Brush = _backgroundBrush;
+            _backgroundVisual.Children.InsertAtTop(_markerVisual);
+        }
+        _compositionTarget.Root = _backgroundVisual ?? _markerVisual;
         _composition.Commit();
     }
 
@@ -163,6 +179,8 @@ internal sealed class NativeCalibrationWindow : IDisposable
         if (!SupportsComposition) return;
         if (_compositionTarget is not null)
             _compositionTarget.Root = null;
+        _backgroundVisual?.Dispose();
+        _backgroundBrush?.Dispose();
         _markerVisual?.Dispose();
         _markerBrush?.Dispose();
         _compositionTarget?.Dispose();
