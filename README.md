@@ -1536,8 +1536,16 @@ When outcomes differ, `FAIL` takes precedence over `BLOCKED` and `IMPASSE`. A fa
 and retains the observations already made. An unknown evaluation outcome stops
 later probes and reports `IMPASSE`. Cleanup can remove tracepoints created by the
 case.
-`process.metric` requires an owned target on Windows or an owned attached target
-on Linux.
+`process.metric` and the case memory threshold use the same owned target. Linux reports
+resident memory (RSS); private bytes are unavailable. Linux can sample a passive attach or
+an ordinary installed launch through stock Samsung netcoredbg 3.2.0-1092 on x64 or arm64.
+Launch sampling requires Linux 5.8-era pidfd and procfs capabilities and a supported local
+managed launch recipe. The packaged helper needs no runtime compiler or download.
+Unverified adapters, unavailable kernel capabilities and unsupported recipes retain normal
+debugging without launch metrics. This includes privileged or non-ELF hosts. A custom host
+must start CoreCLR in the original process to qualify. Launches at the kernel argument-size
+limit can exceed that limit with the additional handoff argument. The public name stays the same;
+raw DAP and native observers can see the pre-CLR helper.
 
 `file.json` reads a named absolute JSON file of up to 16 MiB. Windows requires a
 fixed drive and rejects device paths and reparse points. Its path checks are

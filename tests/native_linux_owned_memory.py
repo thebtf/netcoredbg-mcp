@@ -1,0 +1,273 @@
+"""Observe one ordinary installed Linux launch, allocation and stop on a hosted runner."""
+from __future__ import annotations
+
+# pyright: reportAttributeAccessIssue=false  # Hosted Linux exposes the pidfd and Unix socket APIs.
+
+import argparse
+import array
+import asyncio
+import hashlib
+import json
+import os
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import uuid
+import zipfile
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import native_installed_pair as pair
+from .installed_reference_consumer import require
+from .native_lifecycle_driver import build_fixture
+from .native_lifecycle_launch import (Owned, Peer, await_facts, await_idle, data_of, entry_stop,
+                                      live, observe_case_memory, quiet, recover, refusal_of, state_body,
+                                      resume_to_running, spawn)
+from .native_linux_clr_attach import fifo_info, pipe_names, private_dir
+from .native_linux_exec_launch import exited, group_members, identity, pidfd_matches
+
+LABEL = "044-owned-rss"
+ARGS = ("alpha", "two words", "", "plain\\", "space trail\\", "雪")
+STOCK_TAIL = ["alpha", "two words", "plain\\", "雪"]
+INHERITED = "NCD037_INHERITED_ENV"
+
+
+def verify_helper(package: Path, install: Path, platform: str) -> dict:
+    name = pair.LINUX_LAUNCH_HELPER
+    with zipfile.ZipFile(package) as archive:
+        member, = (member for member in archive.infolist() if member.filename == name)
+        mode = member.external_attr >> 16
+        require(mode == 0o100755, "The actual package must contain one regular executable helper")
+        raw = archive.read(member)
+    installed = install / name
+    digest = hashlib.sha256(raw).hexdigest()
+    require(installed.lstat().st_mode == mode and pair.sha256(installed) == digest,
+            "Installed helper bytes or executable mode differ from the archive")
+    require(raw[:7] == b"\x7fELF\x02\x01\x01", "The helper is not native ELF64 little endian")
+    machine, = struct.unpack_from("<H", raw, 18)
+    require(machine == {"linux-x64": 62, "linux-arm64": 183}[platform], "Wrong helper machine for the RID")
+    program_headers, = struct.unpack_from("<Q", raw, 32)
+    entry_size, count = struct.unpack_from("<HH", raw, 54)
+    require(entry_size == 56 and count > 0 and 64 <= program_headers <= len(raw) - count * entry_size,
+            "Invalid helper program header table")
+    types = [struct.unpack_from("<I", raw, program_headers + entry_size * i)[0] for i in range(count)]
+    require(1 in types and 2 not in types and 3 not in types,
+            "The helper has a dynamic table or requires an ELF interpreter")
+    return {"entry": name, "mode": oct(mode), "sha256": digest, "elfMachine": machine,
+            "programHeaderTypes": types}
+
+
+def exercise_helper(helper: Path, root: Path) -> dict:
+    """Cancel before commit, reject a wrong broker, and lose the reply after commit."""
+    path = root / "protocol"
+    receipts = {}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.settimeout(4)
+        listener.bind(str(path))
+        listener.listen(1)
+        for case in ("wrong-server", "no-manifest", "truncated-manifest", "no-commit", "lost-reply"):
+            marker = root / case
+            pid = os.getpid() + (1 if case == "wrong-server" else 0)
+            with subprocess.Popen([str(helper), f"{pid}:{path}", str(marker)],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL) as child:
+                try:
+                    peer, _ = listener.accept()
+                    with peer, ExitStack() as resources:
+                        peer.settimeout(4)
+                        payload, rights, flags, _ = peer.recvmsg(2, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
+                        descriptors = array.array("i")
+                        for level, kind, data in rights:
+                            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                                descriptors.frombytes(data[:len(data) - len(data) % descriptors.itemsize])
+                        for fd in descriptors:
+                            resources.callback(os.close, fd)
+                        if case == "wrong-server":
+                            require(payload == b"" and not descriptors, "The helper accepted a mismatched server PID")
+                        else:
+                            fd, = descriptors
+                            require(payload == b"P1" and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) and
+                                    pidfd_matches(fd, child.pid) and not os.get_inheritable(fd), "Invalid live helper pin")
+                            if case == "truncated-manifest":
+                                peer.sendall(b"M")
+                            elif case != "no-manifest":
+                                peer.sendall(b"M1/usr/bin/touch")
+                                require(peer.recv(2) == b"R", "The helper did not prepare the complete recipe")
+                                require(not marker.exists(), "A prepared helper executed before commit")
+                                if case == "lost-reply":
+                                    peer.sendall(b"C")
+                    code = child.wait(timeout=4)
+                    require((code == 0 and marker.is_file()) if case == "lost-reply" else
+                            (code != 0 and not marker.exists()), f"Unexpected exec effect in {case}")
+                    receipts[case] = {"exit": code, "executed": marker.exists()}
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=4)
+    path.unlink()
+    return receipts
+
+
+def rendezvous_entries() -> set[Path]:
+    return {path for path in Path("/tmp").glob("ncdl-*") if path.lstat().st_uid == os.geteuid()}
+
+
+def exact_pipe_census(directory: int, names: tuple[str, ...]) -> dict:
+    result = {}
+    for name in names:
+        try:
+            result[name] = fifo_info(os.lstat(name, dir_fd=directory), name, os.fstat(directory).st_dev)
+        except FileNotFoundError:
+            continue
+    return result
+
+
+async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence: Path, record: dict):
+    project = program.parents[3]
+    cwd, allocation, temp = project / "launch cwd", root / "allocation", root / "t"
+    for path in (cwd, allocation, temp):
+        path.mkdir(mode=0o700)
+    nonce = uuid.uuid4().hex
+    receipt = cwd / f".ncd-entry-{nonce}.json"
+    env = pair.environment(root, host, adapter)
+    env.update({"TMPDIR": str(temp), INHERITED: "must not reach the fixture"})
+    pair.require_no_python(env)
+    previous = rendezvous_entries()
+    sleeper = await asyncio.create_subprocess_exec("/usr/bin/sleep", "120", start_new_session=True)
+    frames = []
+    try:
+        with ExitStack() as resources:
+            sibling = os.pidfd_open(sleeper.pid)
+            resources.callback(os.close, sibling)
+            process = await spawn(host, ["--legacy-compat", "--project", str(project)], cwd, env)
+            peer = Peer(process, frames)
+            owned = Owned.anchor_at(process.pid, host, adapter, program)
+            try:
+                await peer.initialize()
+                request = {"program": str(program), "cwd": str(cwd), "pre_build": False, "stop_at_entry": True,
+                           "args": list(ARGS), "env": {
+                               "NCD037_FACTS": nonce, "NCD_INSTALL_ENTRY_RECEIPT": nonce,
+                               "NCD037_ATTACH_ORACLE_DIR": str(allocation), "NCD037_ENV_A": "custom",
+                               "NCD037_ENV_B": "spaced value", "NCD037_ENV_C": "", INHERITED: None,
+                           }}
+                failed, reply = await peer.call("start_debug", request)
+                require(refusal_of(failed, reply) is None, f"Public start refused: {reply}")
+                entry = record["entry"] = await entry_stop(peer, owned, program)
+                pid = entry["pid"]
+                record["publicProcessName"] = data_of(await state_body(peer))["processName"]
+                require(record["publicProcessName"] == "dotnet" and not receipt.exists(),
+                        "The public name or the held original entry was not preserved")
+                target = identity(pid)
+                adapter_birth = identity(target["parent"])
+                guardian = identity(adapter_birth["parent"])
+                require(Path(adapter_birth["image"]).samefile(adapter) and guardian["parent"] == process.pid and
+                        os.getpgid(pid) == os.getpgid(adapter_birth["pid"]) == guardian["pid"],
+                        "The original entry is not in the verified adapter and guardian tree")
+                pins = {}
+                for key, row in (("target", target), ("adapter", adapter_birth), ("guardian", guardian)):
+                    pins[key] = os.pidfd_open(row["pid"])
+                    resources.callback(os.close, pins[key])
+                require(identity(pid) == target and identity(adapter_birth["pid"]) == adapter_birth and
+                        identity(guardian["pid"]) == guardian, "Owned birth changed before verification")
+                record["births"] = {"target": target, "adapter": adapter_birth, "guardian": guardian}
+                active = rendezvous_entries() - previous
+                require(len(active) == 1, "No unique owned one-use rendezvous was observed during launch")
+                rendezvous, = active
+                require(stat.S_ISSOCK((rendezvous / "s").lstat().st_mode), "The owned rendezvous entry is not a socket")
+                record["rendezvous"] = str(rendezvous)
+                failed, stack = await peer.call("get_call_stack", {"thread_id": entry["state"]["threadId"], "levels": 1})
+                top, = data_of(stack)["frames"]
+                require(not failed and top["name"].startswith("NativePauseApp.Program.Main("),
+                        "The installed debugger did not stop at original managed Main")
+                record["entryTopFrame"] = top
+                await resume_to_running(peer, program, entry)
+                facts, _ = await await_facts(peer, nonce)
+                require(facts["pid"] == pid and facts["cwd"] == str(cwd) and facts["argv"] == [str(program), *STOCK_TAIL] and
+                        facts["env"] == {"NCD037_ENV_A": "custom", "NCD037_ENV_B": "spaced value", "NCD037_ENV_C": ""} and
+                        facts["inheritedEnvironmentAbsent"] is True and identity(pid) == target,
+                        "The original entry did not inherit the expected stock argv, cwd and environment")
+                entered = json.loads(receipt.read_bytes())
+                require(entered["token"] == nonce and entered["pid"] == pid and
+                        abs(entered["writerStartUnixTicks"] / 10_000 - facts["startedUnixMs"]) <= 1,
+                        "The original entry receipt did not bind to the observed birth")
+                record.update(entryReceipt=entered, facts=facts)
+                with private_dir(temp) as temp_fd:
+                    names = pipe_names(target)
+                    fifos = exact_pipe_census(temp_fd, names)
+                    await observe_case_memory(peer, (pid, entry["birth"]), cwd, allocation,
+                                              record.setdefault("memory", {}), released=False, explicit_probe=True)
+                    require(record["memory"]["kernelBirth"] == target["startTicks"] and identity(pid) == target,
+                            "The public memory plan did not retain the entry's kernel birth")
+                    failed, stopped = await peer.call("stop_debug", {})
+                    require(refusal_of(failed, stopped) is None and data_of(stopped)["success"] is True,
+                            "Public stop did not report owner cleanup")
+                    record["idle"] = await await_idle(peer)
+                    require(all(exited(fd) for fd in pins.values()) and not rendezvous.exists(),
+                            "The original target, adapter, guardian or rendezvous survived stop")
+                    async with asyncio.timeout(4):
+                        while group_members(guardian["pid"]):
+                            await asyncio.sleep(.025)
+                    remaining = exact_pipe_census(temp_fd, names)
+                    for name, info in remaining.items():
+                        require(fifos.get(name) == info, "An unknown CLR FIFO appeared after stop")
+                        os.unlink(name, dir_fd=temp_fd)
+                    record["cleanup"] = {"pidfdExit": sorted(pins), "groupEmpty": True,
+                                         "rendezvousAbsent": True, "knownClrFifosRemoved": remaining}
+            finally:
+                record["eof"] = await quiet(peer)
+                (evidence / "peer.stderr").write_text(await recover(process), encoding="utf-8")
+            eof = record["eof"]
+            require(eof["stdout_eof"] and not eof["escalated"] and eof["exit_code"] == 0 and
+                    not eof["residual_stdout"].strip() and not exited(sibling) and live(*owned.anchor) is None,
+                    "The installed peer did not reach natural EOF or touched the unrelated sibling")
+            record["cleanup"]["unrelatedSiblingSurvived"] = True
+    finally:
+        pair.save(evidence / "mcp-frames.json", frames)
+        if sleeper.returncode is None:
+            sleeper.terminate()
+        await sleeper.wait()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=("linux-x64", "linux-arm64"), required=True)
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--run-id", type=int, required=True)
+    parser.add_argument("--attempt", type=int, required=True)
+    args = parser.parse_args()
+    checkout = Path(__file__).resolve().parent.parent
+    record = pair.admission("NCD-044", args.platform, checkout, args.source_sha,
+                            run_id=args.run_id, attempt=args.attempt, owned_children=3)
+    require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.getuid() == os.geteuid() != 0,
+            "An explicitly dispatched, unprivileged runner is required")
+    evidence = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
+    evidence.mkdir(mode=0o700)
+    try:
+        with TemporaryDirectory(prefix="ncdl-", dir=pair.runner_temp()) as scratch:
+            root = Path(scratch)
+            package = pair.build(args.platform, checkout, root)
+            retained = evidence / package.name
+            package.rename(retained)
+            host = pair.unpack(retained, root / "installed", pair.HOSTS[args.platform])
+            require(pair.sha256(host) == pair.packaged_host_sha(retained, host.name), "Wrong installed host bytes")
+            record["package"] = {"name": retained.name, "sha256": pair.sha256(retained), "hostSha256": pair.sha256(host),
+                                 "helper": verify_helper(retained, host.parent, args.platform)}
+            record["helperProtocol"] = exercise_helper(host.parent / pair.LINUX_LAUNCH_HELPER, root)
+            adapter = pair.stock_adapter(args.platform, root)
+            program, sources = build_fixture(checkout, root / "fixture")
+            record.update(adapterSha256=pair.sha256(adapter), fixtureSha256=pair.sha256(program), fixtureSources=sources)
+            asyncio.run(observe(host, adapter, program, root, evidence, record))
+        record["verdict"] = "OBSERVED_ORIGINAL_LAUNCH_RSS"
+    except Exception as error:
+        record.update(verdict="FAILED", error=f"{type(error).__name__}: {error}")
+        raise
+    finally:
+        pair.save(evidence / "summary.json", record)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

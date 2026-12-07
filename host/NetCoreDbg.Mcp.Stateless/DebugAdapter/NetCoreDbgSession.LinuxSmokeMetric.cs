@@ -2,7 +2,7 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed partial class NetCoreDbgSession
 {
-    internal (int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)? CaptureLinuxAttachedSmokeProcessMetric(int? requestedPid)
+    internal (int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)? CaptureLinuxSmokeProcessMetric(int? requestedPid)
     {
         if (!OperatingSystem.IsLinux()) return null;
 
@@ -10,8 +10,12 @@ internal sealed partial class NetCoreDbgSession
         lock (_stateGate)
         {
             if (_cleanupTask is not null || _attachClosing || _inspectionClosed ||
-                _executionAdmission == ExecutionAdmission.Closing || !IsUsable ||
-                _providerAttachTargetChanged || _attachHandshake?.IsCompletedSuccessfully != true ||
+                _executionAdmission == ExecutionAdmission.Closing || !IsUsable) return null;
+
+            if (_linuxLaunchCustody is { } custody)
+                return _providerLaunchAccepted ? custody.CaptureMetric(requestedPid) : null;
+
+            if (_providerAttachTargetChanged || _attachHandshake?.IsCompletedSuccessfully != true ||
                 _linuxAttachTarget is not { } target || (requestedPid is { } requested && requested != target.ProcessId))
                 return null;
 

@@ -20,11 +20,6 @@ internal static class Program
     private static void Main()
     {
         Console.WriteLine("NATIVE_PAUSE_READY"); // NATIVE_PAUSE_BREAKPOINT
-        if (Environment.GetEnvironmentVariable("NCD037_ATTACH_ORACLE_DIR") is { Length: > 0 } directory)
-        {
-            ObserveAttachedLifetime(directory);
-            return;
-        }
         if (Environment.GetEnvironmentVariable("NCD_INSTALL_ENTRY_RECEIPT") is { } token)
         {
             try { RecordEntry(token); }
@@ -32,6 +27,12 @@ internal static class Program
             {
                 Console.Error.WriteLine("NCD_INSTALL_ENTRY_UNAVAILABLE");
             }
+        }
+        if (Environment.GetEnvironmentVariable("NCD037_ATTACH_ORACLE_DIR") is { Length: > 0 } directory)
+        {
+            WriteLifecycleFacts();
+            ObserveAttachedLifetime(directory);
+            return;
         }
         var marker = Environment.GetEnvironmentVariable("NCD_INSTALL_PROFILE");
         if (marker is "from-profile" or "from-tool")

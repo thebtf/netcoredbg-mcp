@@ -9,16 +9,16 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed class LinuxClrAttachTarget : IDisposable
 {
-    private const int PathOnly = 0x200000;
-    private const int CloseOnExec = 0x80000;
-    private static readonly int DirectoryOnly = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000 : 0x10000;
-    private static readonly int NoFollow = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x8000 : 0x20000;
+    internal const int PathOnly = 0x200000;
+    internal const int CloseOnExec = 0x80000;
+    internal static readonly int DirectoryOnly = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000 : 0x10000;
+    internal static readonly int NoFollow = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x8000 : 0x20000;
     private const int Nonblock = 0x800;
     private const int EmptyPath = 0x1000;
-    private const int SymlinkNoFollow = 0x100;
+    internal const int SymlinkNoFollow = 0x100;
     private const uint IdentityMask = 0x1101; // STATX_MNT_ID | STATX_INO | STATX_TYPE
-    private const ushort DirectoryMode = 0x4000;
-    private const ushort RegularMode = 0x8000;
+    internal const ushort DirectoryMode = 0x4000;
+    internal const ushort RegularMode = 0x8000;
     private const ushort SymlinkMode = 0xA000;
     private const long ProcFsMagic = 0x9FA0;
     private const short PollIn = 0x1;
@@ -152,7 +152,7 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         }
     }
 
-    private static ulong? ParseWorkingSetBytes(string status)
+    internal static ulong? ParseWorkingSetBytes(string status)
     {
         ulong? bytes = null;
         var rows = status.AsSpan();
@@ -183,7 +183,7 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         _pidfd.Dispose();
     }
 
-    private static SafeFileHandle OpenProc()
+    internal static SafeFileHandle OpenProc()
     {
         var proc = RequireDescriptor(OpenNative("/proc", PathOnly | DirectoryOnly | CloseOnExec | NoFollow));
         try
@@ -198,7 +198,7 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         }
     }
 
-    private static SafeFileHandle OpenSelf(SafeFileHandle proc, ulong procMount)
+    internal static SafeFileHandle OpenSelf(SafeFileHandle proc, ulong procMount)
     {
         using var numericSelf = OpenChild(proc, ProcessName(Environment.ProcessId), PathOnly | DirectoryOnly | NoFollow);
         RequireProcLink(proc, procMount, "self");
@@ -218,13 +218,13 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         }
     }
 
-    private static SafeFileHandle OpenProcRoot(SafeFileHandle directory, ulong procMount)
+    internal static SafeFileHandle OpenProcRoot(SafeFileHandle directory, ulong procMount)
     {
         RequireProcLink(directory, procMount, "root");
         return OpenChild(directory, "root", PathOnly | DirectoryOnly);
     }
 
-    private static ProcessScope ReadScope(SafeFileHandle directory, ulong procMount, SafeFileHandle root) => new(
+    internal static ProcessScope ReadScope(SafeFileHandle directory, ulong procMount, SafeFileHandle root) => new(
         ReadIdentity(root, DirectoryMode), ReadNamespace(directory, procMount, "ns/pid"),
         ReadNamespace(directory, procMount, "ns/user"), ReadNamespace(directory, procMount, "ns/mnt"));
 
@@ -243,12 +243,12 @@ internal sealed class LinuxClrAttachTarget : IDisposable
     private static ProcessStat ReadProcessStat(SafeFileHandle directory, ulong procMount, int processId) =>
         ParseProcessStat(ReadProcText(directory, procMount, "stat"), processId);
 
-    private static void RequireUid(SafeFileHandle directory, ulong procMount, uint uid)
+    internal static void RequireUid(SafeFileHandle directory, ulong procMount, uint uid)
     {
         if (!UidsMatch(ReadProcText(directory, procMount, "status"), uid)) throw Refused();
     }
 
-    private static string ReadProcText(SafeFileHandle directory, ulong procMount, string child)
+    internal static string ReadProcText(SafeFileHandle directory, ulong procMount, string child)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(MaximumProcTextBytes);
         try
@@ -401,7 +401,7 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         catch (DecoderFallbackException) { throw Refused(); }
     }
 
-    private static bool HasExited(SafeFileHandle pidfd)
+    internal static bool HasExited(SafeFileHandle pidfd)
     {
         bool acquired = false;
         try
@@ -420,7 +420,7 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         }
     }
 
-    private static FileIdentity ReadIdentity(SafeFileHandle handle, ushort expectedMode, string path = "",
+    internal static FileIdentity ReadIdentity(SafeFileHandle handle, ushort expectedMode, string path = "",
         int flags = EmptyPath | SymlinkNoFollow)
     {
         if (Stat(handle, path, flags, IdentityMask, out var stat) != 0 ||
@@ -429,16 +429,24 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         return new FileIdentity(stat.DeviceMajor, stat.DeviceMinor, stat.Inode, stat.MountId);
     }
 
-    private static SafeFileHandle OpenChild(SafeFileHandle directory, string child, int flags) =>
+    internal static (ushort Mode, uint Owner) ReadModeOwner(SafeFileHandle file)
+    {
+        const uint typeModeAndUid = 0x0B;
+        if (Stat(file, "", EmptyPath | SymlinkNoFollow, typeModeAndUid, out var stat) != 0 ||
+            (stat.Mask & typeModeAndUid) != typeModeAndUid) throw Refused();
+        return (stat.Mode, stat.Uid);
+    }
+
+    internal static SafeFileHandle OpenChild(SafeFileHandle directory, string child, int flags) =>
         RequireDescriptor(OpenAt(directory, child, CloseOnExec | flags));
 
-    private static SafeFileHandle RequireDescriptor(nint fd)
+    internal static SafeFileHandle RequireDescriptor(nint fd)
     {
         if (fd < 0) throw new IOException("Linux CLR target metadata is unavailable.", new Win32Exception(Marshal.GetLastPInvokeError()));
         return new SafeFileHandle(fd, ownsHandle: true);
     }
 
-    private static string ProcessName(int processId) => processId.ToString(CultureInfo.InvariantCulture);
+    internal static string ProcessName(int processId) => processId.ToString(CultureInfo.InvariantCulture);
     private static IOException Refused() => new("Could not attest the Linux CLR attach target.");
 
     private readonly record struct ProcessStat(ulong StartTicks, ulong EnvironmentStart, ulong EnvironmentEnd)
@@ -446,8 +454,8 @@ internal sealed class LinuxClrAttachTarget : IDisposable
         internal int EnvironmentLength => (int)(EnvironmentEnd - EnvironmentStart);
     }
 
-    private readonly record struct FileIdentity(uint DeviceMajor, uint DeviceMinor, ulong Inode, ulong Mount);
-    private readonly record struct ProcessScope(FileIdentity Root, FileIdentity PidNamespace,
+    internal readonly record struct FileIdentity(uint DeviceMajor, uint DeviceMinor, ulong Inode, ulong Mount);
+    internal readonly record struct ProcessScope(FileIdentity Root, FileIdentity PidNamespace,
         FileIdentity UserNamespace, FileIdentity MountNamespace);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -463,6 +471,7 @@ internal sealed class LinuxClrAttachTarget : IDisposable
     private struct StatInfo
     {
         [FieldOffset(0)] internal uint Mask;
+        [FieldOffset(20)] internal uint Uid;
         [FieldOffset(28)] internal ushort Mode;
         [FieldOffset(32)] internal ulong Inode;
         [FieldOffset(136)] internal uint DeviceMajor;
@@ -474,10 +483,10 @@ internal sealed class LinuxClrAttachTarget : IDisposable
     private struct FsInfo { [FieldOffset(0)] internal long Type; }
 
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
-    private static extern nint OpenPidfd(nint number, int pid, uint flags);
+    internal static extern nint OpenPidfd(nint number, int pid, uint flags);
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int OpenNative([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+    internal static extern int OpenNative([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
 
     [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
     private static extern int OpenAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
@@ -490,7 +499,7 @@ internal sealed class LinuxClrAttachTarget : IDisposable
     private static extern int FileSystem(SafeFileHandle handle, out FsInfo info);
 
     [DllImport("libc", EntryPoint = "geteuid")]
-    private static extern uint GetEffectiveUid();
+    internal static extern uint GetEffectiveUid();
 
     [DllImport("libc", EntryPoint = "poll", SetLastError = true)]
     private static extern int Poll(ref PollDescriptor descriptor, nuint count, int timeout);

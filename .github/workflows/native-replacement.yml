@@ -64,6 +64,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostic boundary / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-action-threshold' && 'Owned smoke action thresholds / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-linux-owned-memory' && 'Installed Linux launch memory / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-case-memory' && 'Owned smoke case memory / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics-poll' && 'Installed diagnostic directory poll / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics' && 'Installed explicit application diagnostics / NCD-044' ||
@@ -196,6 +197,7 @@ on:
             smoke-running-evaluation-stock,
             smoke-action-threshold,
             smoke-case-memory,
+            smoke-linux-owned-memory,
             smoke-transitions,
             smoke-file-oracle,
             smoke-output-oracle,
@@ -2560,6 +2562,43 @@ jobs:
           }
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
+
+  linux-owned-memory:
+    name: Installed Linux owned memory / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && inputs.scope == 'smoke-linux-owned-memory' && inputs.mode == 'diagnostic'
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm"}')[matrix.platform] }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Check installed launch, same-birth RSS and natural cleanup
+        run: >-
+          python -m tests.native_linux_owned_memory --platform ${{ matrix.platform }}
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Retain package and actual MCP and kernel observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-owned-rss-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-owned-rss-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
 
   linux-exec-bootstrap:
     name: NCD-044 stock exec launch discriminator / linux-x64

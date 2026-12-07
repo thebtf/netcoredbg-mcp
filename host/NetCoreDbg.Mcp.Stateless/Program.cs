@@ -4876,7 +4876,7 @@ internal static partial class Program
                     || slot.IsClosing) return null;
                 return OperatingSystem.IsWindows()
                     ? session.CaptureWindowsSmokeProcessMetric(pid)
-                    : session.CaptureLinuxAttachedSmokeProcessMetric(pid);
+                    : session.CaptureLinuxSmokeProcessMetric(pid);
             }
             finally { _legacyGate.Release(); }
         }
@@ -9542,7 +9542,8 @@ internal static partial class Program
         }
 
         private static bool IsRetryableOwnerCleanup(Exception? failure) =>
-            failure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException or NetCoreDbgSession.AttachResourceCleanupUnconfirmedException;
+            failure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException or NetCoreDbgSession.AttachResourceCleanupUnconfirmedException
+                or NetCoreDbgSession.LinuxLaunchCleanupUnconfirmedException;
 
         private void RetainShimStage(NativeShimStage stage, CleanupAuthority authority)
         {

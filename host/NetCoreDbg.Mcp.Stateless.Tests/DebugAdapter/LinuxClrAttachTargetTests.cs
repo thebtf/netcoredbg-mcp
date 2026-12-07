@@ -52,6 +52,19 @@ public sealed class LinuxClrAttachTargetTests
         Assert.Equal(expected, (bool)Call(TargetType.GetMethod("UidsMatch", Static)!, null, status, 1200u));
 
     [Theory]
+    [InlineData("Pid:\t41\nNSpid:\t41\n", 41, true)]
+    [InlineData("Pid:\t41\nNSpid:\t41\n", 42, false)]
+    [InlineData("Pid:\t-1\nNSpid:\t-1\n", 41, false)]
+    [InlineData("Pid:\t41\nNSpid:\t41\t63\n", 41, false)]
+    [InlineData("Pid:\t41\nPid:\t41\nNSpid:\t41\n", 41, false)]
+    [InlineData("Pid:\t41\n", 41, false)]
+    public void LaunchReceipt_RequiresOneLivePidInTheBrokerNamespace(string receipt, int peer, bool expected)
+    {
+        var custody = TargetType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession+LinuxLaunchCustody", throwOnError: true)!;
+        Assert.Equal(expected, (bool)Call(custody.GetMethod("MatchesPidfd", Static)!, null, receipt, peer));
+    }
+
+    [Theory]
     [InlineData("VmHWM:\t8 kB\nVmRSS:\t 2 kB\nRssAnon:\t1 kB\n", 2048UL)]
     [InlineData("VmRSS:\t0 kB\n", 0UL)]
     [InlineData("VmRSS:\t18014398509481983 kB\n", 18446744073709550592UL)]

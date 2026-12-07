@@ -306,7 +306,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             var bytes = 256 + 6 * Encoding.UTF8.GetByteCount(entry.Value.Name ?? string.Empty);
             if (index == result.Length || budget + bytes > 192 * 1024) { complete = false; break; }
             budget += bytes;
-            result[index++] = new(entry.Key, "debuggee", entry.Value.Name, entry.Value.ObservedAt, ObservePidAlive(entry.Key));
+            bool? alive = _linuxLaunchCustody is { } custody ? custody.ObserveAlive(entry.Key) : ObservePidAlive(entry.Key);
+            result[index++] = new(entry.Key, "debuggee", entry.Value.Name, entry.Value.ObservedAt, alive);
         }
         if (index != result.Length) Array.Resize(ref result, index);
         return result;
@@ -739,7 +740,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 ? debuggerPath : DapLaunchEnvironment.FindExecutable(debuggerPath);
             session._encHookPresent = OperatingSystem.IsWindows() && resolvedDebugger is not null
                 && File.Exists(Path.Combine(Path.GetDirectoryName(resolvedDebugger)!, "ncdbhook.dll"));
-            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken, functionBreakpoints).ConfigureAwait(false);
+            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken,
+                functionBreakpoints, resolvedDebugger, removals?.Contains("PATH") == true).ConfigureAwait(false);
             return session;
         }
         catch (Exception startupFailure)
@@ -777,7 +779,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             catch (Exception cleanupFailure)
             {
                 throw new DapStartupCleanupException(startupFailure, cleanupFailure,
-                    cleanupFailure is WindowsJobCleanupUnconfirmedException ? session : null);
+                    cleanupFailure is WindowsJobCleanupUnconfirmedException or LinuxLaunchCleanupUnconfirmedException ? session : null);
             }
 
             throw;
@@ -2390,7 +2392,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         IReadOnlyDictionary<string, string>? launchEnvironment,
         IReadOnlyList<DapSourceBreakpoint> breakpoints,
         DapLaunchOptions? launchOptions,
-        CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null)
+        CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
+        string? resolvedDebuggerPath = null, bool inheritedPathRemoved = false)
     {
         await InitializeProtocolAsync(initializeTimeout, cancellationToken).ConfigureAwait(false);
         if (_encHookPresent)
@@ -2435,6 +2438,21 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _nativeSceneLaunchPending = _nativeSceneCaptureAuthorityInvalidated == 0 && HasNativeLaunchHistory();
         }
         _startupPhase = NativeStartupDiagnostic.PhaseLaunchRequest;
+        if (OperatingSystem.IsLinux() && _supportsConfigurationDone && resolvedDebuggerPath is not null &&
+            _processTreeOwnership is UnixProcessGroupOwnership)
+        {
+            _linuxLaunchCustody = LinuxLaunchCustody.TryCreate(_process.Id, resolvedDebuggerPath, launchArguments, inheritedPathRemoved);
+            if (_linuxLaunchCustody is { } custody)
+            {
+                if (custody.Arm(launchArguments, _requestTimeout, cancellationToken) is { } wrapped)
+                    launchArguments = wrapped;
+                else
+                {
+                    custody.Dispose();
+                    _linuxLaunchCustody = null;
+                }
+            }
+        }
         var launch = await BeginRequestAsync(
             "launch",
             launchArguments,
@@ -2469,6 +2487,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 throw NativeStartupDiagnostic.LaunchRefusal(response.StockErrorCode);
             }
+            if (_linuxLaunchCustody is { } custody)
+                await custody.ConfirmAsync(_requestTimeout, cancellationToken).ConfigureAwait(false);
             _startupPhase = NativeStartupDiagnostic.PhaseStarted;
             _providerLaunchAccepted = true;
         }
@@ -4083,14 +4103,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     _providerAttachTargetChanged = true;
                 }
                 CaptureNativeSceneTargetIdentity(body);
+                var processId = TryGetInt32(body, "systemProcessId");
+                var processName = TryGetString(body, "name");
+                if (_linuxLaunchCustody is { } linuxLaunch)
+                {
+                    processName = linuxLaunch.ObserveProcess(processId, processName, TryGetString(body, "startMethod"),
+                        body.ValueKind == JsonValueKind.Object && body.TryGetProperty("isLocalProcess", out var isLocal) &&
+                        isLocal.ValueKind == JsonValueKind.True);
+                    if (processName is null) break;
+                }
                 if (_resourceEventObserver is not null)
                 {
                     lock (_stateGate)
                     {
                         _legacyProcessEventSeen = true;
-                        _legacyProcessId = TryGetInt32(body, "systemProcessId");
-                        var name = TryGetString(body, "name");
-                        _legacyProcessName = name is not null && Encoding.UTF8.GetByteCount(name) <= 4096 ? name : null;
+                        _legacyProcessId = processId;
+                        _legacyProcessName = processName is not null && Encoding.UTF8.GetByteCount(processName) <= 4096 ? processName : null;
                         if (_legacyProcessId is { } observedPid)
                         {
                             _legacyProcessObservations ??= [];
@@ -4290,6 +4318,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 break;
             case "exited":
             case "terminated":
+                _linuxLaunchCustody?.ObserveTerminal();
                 HandleTerminalEvent(message, eventName, body);
                 break;
         }
@@ -5200,10 +5229,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private Task EnsureCleanupAsync()
     {
         CloseProviderGrants();
+        _linuxLaunchCustody?.BeginClosing();
         lock (_cleanupGate)
         {
             if (_cleanupTask is { IsFaulted: true } previous && previous.Exception?.InnerException is
-                    WindowsJobCleanupUnconfirmedException or AttachResourceCleanupUnconfirmedException)
+                    WindowsJobCleanupUnconfirmedException or AttachResourceCleanupUnconfirmedException or LinuxLaunchCleanupUnconfirmedException)
             {
                 _cleanupTask = null;
                 if (_cleanupRootTask is { IsFaulted: true } or { IsCanceled: true }) _cleanupRootTask = null;
@@ -5228,12 +5258,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             try
             {
-                await (_cleanupRootTask ??= CleanupRootAsync()).ConfigureAwait(false);
+                if (_linuxLaunchCustody is { } custody)
+                {
+                    try { await (_cleanupRootTask ??= CleanupRootAsync()).ConfigureAwait(false); }
+                    finally { await custody.DrainAsync(_stopTimeout).ConfigureAwait(false); }
+                }
+                else await (_cleanupRootTask ??= CleanupRootAsync()).ConfigureAwait(false);
             }
             catch (Exception exception) when (_processTreeOwnership is WindowsProcessTreeOwnership)
             {
                 retainOwnership = true;
                 throw new WindowsJobCleanupUnconfirmedException(exception);
+            }
+            catch (Exception exception) when (_linuxLaunchCustody is not null)
+            {
+                retainOwnership = true;
+                throw new LinuxLaunchCleanupUnconfirmedException(exception);
             }
             catch (Exception exception) when (_linuxAttachTarget is not null)
             {
@@ -5332,6 +5372,13 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         await (_cleanupPreparationTask ??= PrepareCleanupAsync()).ConfigureAwait(false);
         var unixOwnership = _processTreeOwnership as UnixProcessGroupOwnership;
         var guardianSignaled = unixOwnership is not null;
+        if (_linuxLaunchCustody is not null)
+        {
+            // Release the existing guardian without falling back to numeric process-tree termination.
+            if (_forceCleanup.IsCancellationRequested) unixOwnership!.Terminate();
+            else unixOwnership!.SignalGracefulShutdown();
+            return;
+        }
 
         if (_forceCleanup.IsCancellationRequested)
         {
@@ -5409,6 +5456,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                                 _attachReplyLifetime?.Dispose();
                                 _attachTarget?.Dispose();
                                 _linuxAttachTarget?.Dispose();
+                                _linuxLaunchCustody?.Dispose();
                             }
                         }
                     }

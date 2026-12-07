@@ -2448,7 +2448,7 @@ async def observe_attached_memory(peer: Peer, target: tuple[int, float], adapter
 
 
 async def observe_case_memory(peer: Peer, target: tuple[int, float], cwd: Path, directory: Path, record: dict,
-                              *, released: bool) -> None:
+                              *, released: bool, explicit_probe: bool = False) -> None:
     from .native_smoke_state_matrix import watch_relative_payloads
 
     mib = 1024 * 1024
@@ -2461,6 +2461,10 @@ async def observe_case_memory(peer: Peer, target: tuple[int, float], cwd: Path, 
             "cases": [{"id": "memory-limits", "transitions": [{"id": "allocation", "settle": {"idle_ms": 0},
                 "action": {"kind": "wait", "idle_ms": 2400}, "probes": [{"kind": "file.json", "phase": "before",
                     "name": "baseline", "path": str(marker), "jsonpath": "$.nonce"}]}]}]}
+    if explicit_probe:
+        plan["cases"][0]["transitions"][0]["probes"].append({
+            "kind": "process.metric", "phase": "both", "name": "original-rss", "pid": pid,
+        })
     record.update(pid=pid, kernelBirth=ticks, nonce=nonce, plan=plan)
 
     def sample() -> int:
@@ -2508,6 +2512,18 @@ async def observe_case_memory(peer: Peer, target: tuple[int, float], cwd: Path, 
     require(abs(record["allocation"]["startedUnixMs"] - target[1] * 1000) <= BIRTH_TOLERANCE_MS,
             "The allocation receipt belongs to a different process birth")
     record["metricDisposition"] = classify_case_memory(record, released=released, linux=os.name != "nt")
+    if explicit_probe:
+        transition = data_of(reply)["cases"][0]["transitions"][0]
+        before, = [probe for probe in transition["probes"]["before"] if probe["kind"] == "process.metric"]
+        after, = transition["probes"]["after"]
+        require(all(probe["kind"] == "process.metric" and probe["status"] == "PASS" and probe.get("pid") == pid
+                    for probe in (before, after)), "The explicit metric did not read the original target")
+        baseline, delta = before["value"], after["value"]
+        low, high, settled = (record[key] / mib for key in ("rssLowBytes", "rssHighBytes", "rssAfterBytes"))
+        require(abs(baseline["working_set_mb"] - low) <= 2 and
+                min(high, settled) - low - 2 <= delta["working_set_delta_mb"] <= max(high, settled) - low + 2 and
+                baseline["private_bytes_mb"] is None and delta["private_bytes_delta_mb"] is None,
+                "The explicit probe did not measure the independent RSS allocation on this birth")
 
 
 def classify_case_memory(record: dict, *, released: bool, linux: bool) -> str:
@@ -2515,7 +2531,7 @@ def classify_case_memory(record: dict, *, released: bool, linux: bool) -> str:
     case, = result["cases"]
     transition, = case["transitions"]
     wait, = transition["actions"]
-    probe, = transition["probes"]["before"]
+    probe, = [probe for probe in transition["probes"]["before"] if probe["kind"] == "file.json"]
     metrics = case["metrics"]
     mib = 1024 * 1024
     low, high, settled = (record[key] / mib for key in ("rssLowBytes", "rssHighBytes", "rssAfterBytes"))
