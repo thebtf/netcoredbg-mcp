@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
@@ -10,7 +11,7 @@ namespace FlaUIBridge.Commands;
 
 // Preparation resolves a title once inside the debuggee. A commit cannot supply a selector or replace the prepared root.
 internal sealed class NativeWindowStateCommand(Process process, string identity, IntPtr anchor, UIA3Automation automation,
-    string tool, string? fragment, IntPtr handle, int[] runtimeId, int first, int second, ActivationWindowPair? transformPair) : IDisposable
+    string tool, string? fragment, IntPtr handle, int[] runtimeId, int first, int second, ActivationWindowPair? transformPair, string? themeMode) : IDisposable
 {
     private int _used;
 
@@ -61,13 +62,17 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
         command = null;
         var tool = (string?)request["tool"];
         var transform = tool is "ui_move_window" or "ui_resize_window";
+        var theme = tool == "ui_send_system_event";
+        var mode = theme ? (string?)request["mode"] : null;
+        if (theme && (mode is not ("light" or "dark" or "toggle") || request["windowTitle"] is not null))
+            return Failure("Invalid theme-change request.");
         int first = 0, second = 0;
         if (transform && (request["first"] is not JsonValue a || !a.TryGetValue<int>(out first) ||
             request["second"] is not JsonValue b || !b.TryGetValue<int>(out second) || tool == "ui_resize_window" && (first <= 0 || second <= 0)))
             return Failure("Invalid window transform dimensions or coordinates.");
-        if (request.Count != (transform ? 9 : 7) || !request.ContainsKey("windowTitle") || !request.ContainsKey("selectedWindow") ||
+        if (request.Count != (transform ? 9 : theme ? 8 : 7) || !request.ContainsKey("windowTitle") || !request.ContainsKey("selectedWindow") ||
             (string?)request["operation"] != "prepare_window_state" || (int?)request["processId"] != boundPid ||
-            tool is not ("ui_maximize_window" or "ui_minimize_window" or "ui_restore_window" or "ui_move_window" or "ui_resize_window" or "ui_close_window") ||
+            tool is not ("ui_maximize_window" or "ui_minimize_window" or "ui_restore_window" or "ui_move_window" or "ui_resize_window" or "ui_close_window" or "ui_send_system_event") ||
             (string?)request["processIdentity"] is not { Length: > 0 } identity || (long?)request["hwnd"] is not > 0)
             return Failure("Invalid window-state request.");
         var fragment = (string?)request["windowTitle"];
@@ -117,7 +122,7 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
             }
             var pair = transform ? ActivationWindowPair.Capture(anchor, hwnd, PinRoot) : null;
             if (transform && (pair is null || !NativeUiInvokeCommand.IsTargetCurrent(process, identity, anchor) || !pair.Matches(anchor))) return Changed();
-            command = new(process, identity, anchor, automation, tool, fragment, hwnd, id, first, second, pair);
+            command = new(process, identity, anchor, automation, tool, fragment, hwnd, id, first, second, pair, mode);
             process = null;
             return new JsonObject { ["status"] = "ready", ["window"] = NativeUiLegacyDiscoveryCommand.WindowIdentity(hwnd.ToInt64().ToString(CultureInfo.InvariantCulture), id) };
         }
@@ -151,6 +156,13 @@ internal sealed class NativeWindowStateCommand(Process process, string identity,
                 !NativeUiInvokeCommand.ReadRuntimeId(matches[0].Root).SequenceEqual(runtimeId) || !title.Contains(fragment, StringComparison.OrdinalIgnoreCase)) return Changed();
         }
         bool Authorized() => Current() && NativeUiInvokeCommand.IsTargetCurrent(process, identity, anchor);
+        if (themeMode is not null)
+        {
+            if (!Authorized()) return Changed();
+            try { return Complete(SystemEventCommands.SendThemeChange(themeMode)); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException or InvalidOperationException)
+            { return Failure(error.Message); }
+        }
         if (tool is "ui_move_window" or "ui_resize_window") return Transform(root, title, Authorized);
         if (!root.Patterns.Window.TryGetPattern(out var pattern)) return Failure("FlaUI bridge error: Internal error: Element does not support WindowPattern");
         if (tool == "ui_close_window")
