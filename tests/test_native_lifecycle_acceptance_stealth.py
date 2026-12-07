@@ -152,19 +152,25 @@ def archive_cell(directory, label, case, slot, *, historical):
         png_before = view(5515, original, "before-png")
         exchange(5516, "ui_find_element", {"automation_id": "HostedStealthWitness"},
                  {"data": {"found": True, "automationId": "HostedStealthWitness"}})
-        fmt = "PNG" if candidate else "WEBP"
+        archived_inline = candidate and historical
+        fmt = "PNG" if archived_inline else "WEBP"
         pixels, hd = pixel_art(fmt), pixel_art("PNG")
         digest = hashlib.sha256(hd).hexdigest()
         metadata = {"format": "png", "width": SIZE[0], "height": SIZE[1], "preview_width": SIZE[0]}
         png = {"status": "marker-decoded", "sha256": digest}
         if candidate:
             metadata.update(process_id=target["pid"], hwnd=target["hwnd"], sha256=digest)
+            if not archived_inline:
+                metadata.update(hd_path=str(workspace / "artifacts" / ("R" * 43 + ".png")),
+                                preview_sha256=hashlib.sha256(pixels).hexdigest())
         else:
             metadata.update(mode="stealth", hd_path=str(workspace / "cache/screenshot_abcd1234.png"))
+        if not archived_inline:
+            retained = directory / f"{label}-hd.png"
             png.update(previewMime="image/webp", previewSha256=hashlib.sha256(pixels).hexdigest(),
-                       hdArtifact="reference-positive-hd.png")
+                       hdArtifact=retained.name)
             if not missing:
-                (directory / "reference-positive-hd.png").write_bytes(hd)
+                retained.write_bytes(hd)
         proof["pngRequest"] = exchange(5519, "ui_take_screenshot", {"format": "png", "max_width": 1568},
             {"content": [{"type": "image", "mimeType": f"image/{fmt.lower()}", "data": base64.b64encode(pixels).decode()},
                          {"type": "text", "text": json.dumps(metadata)}]}, raw=True)
@@ -270,6 +276,7 @@ def test_complete_replay_proves_six_cases_without_embedding_samples_or_bytes(tmp
     assert result["actual"]["positive"]["requests"]["denialRequest"] == 8
     assert result["reference"]["positive"]["png"]["previewMime"] == "image/webp"
     assert result["reference"]["positive"]["png"]["hdPath"] == "stealth/reference-positive-hd.png"
+    assert result["actual"]["positive"]["png"]["hdPath"] == "stealth/candidate-positive-hd.png"
     assert '"cursor"' not in json.dumps(result) and '"data"' not in json.dumps(result)
 
 
@@ -278,6 +285,7 @@ def test_exact_historic_preview_never_substitutes_for_hd_and_terminal_stop(tmp_p
     assert "reference-positive-hd.png" in result["gaps"][0] and "terminal stop_debug" in result["gaps"][0]
     assert result["reference"]["positive"]["png"]["status"] == "preview-only-historical-gap"
     assert "stopRequest" not in result["reference"]["positive"]["requests"]
+    assert result["actual"]["positive"]["png"]["mime"] == "image/png"
 
 
 @pytest.mark.parametrize("mutation, expected", [
@@ -287,6 +295,8 @@ def test_exact_historic_preview_never_substitutes_for_hd_and_terminal_stop(tmp_p
     ("stop", "Incomplete stealth wire"),
     ("candidate missing", "actual image"),
     ("candidate altered", "original bytes"),
+    ("candidate HD missing", "Missing independent candidate"),
+    ("candidate HD altered", "original bytes"),
     ("wheel preview", "Wheel WebP"),
     ("wheel HD missing", "Missing independent"),
     ("wheel HD altered", "capture receipt"),
@@ -309,6 +319,10 @@ def test_receipts_cannot_replace_the_raw_action_response_or_image(tmp_path, muta
     elif mutation == "candidate altered":
         altered = base64.b64encode(pixel_art("PNG", (255, 0, 0))).decode()
         alter_wire(directory, "candidate-positive", 7, "received", lambda f: f["result"]["content"][0].update(data=altered))
+    elif mutation == "candidate HD missing":
+        (directory / "candidate-positive-hd.png").unlink()
+    elif mutation == "candidate HD altered":
+        (directory / "candidate-positive-hd.png").write_bytes(pixel_art("PNG") + b"changed")
     elif mutation == "wheel preview":
         altered = base64.b64encode(pixel_art("WEBP", (255, 0, 0))).decode()
         alter_wire(directory, "reference-positive", 7, "received", lambda f: f["result"]["content"][0].update(data=altered))
