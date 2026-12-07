@@ -617,6 +617,24 @@ def test_retained_windows_stock_guard_replays_both_peers(tmp_path, side):
             receipt.guard_stock_updates(messages, cuts, source, row["lines"], PureWindowsPath)
 
 
+def test_windows_qualification_receipt_rechecks_stock_chain(tmp_path):
+    original = os.environ.get("NCD044_WINDOWS_QUALIFICATION_ARCHIVE")
+    if not original:
+        pytest.skip("requires the retained Windows qualification archive")
+    path = Path(original)
+    assert receipt.pair.sha256(path) == "1a24eaf3f23219d1f5abad1cb75d2f7a3f42df3201136ab8c870427da68a7171"
+    with ZipFile(path) as archive:
+        archive.extractall(tmp_path)
+    identity = receipt.capture.load(tmp_path / "identity.json")
+    rows = receipt.capture.load(tmp_path / "traces/criteria.json")["records"]
+    receipt.verify_wrapper_replays(tmp_path, identity, rows)
+
+    guard = next(row["actual"]["probe-guard"] for row in rows if "probe-guard" in row["actual"])
+    del guard["replay"]["guard-run"]["stock"]
+    with pytest.raises(ValueError, match="probe-guard/candidate: wrapper trace lacks the original evidence chain"):
+        receipt.verify_wrapper_replays(tmp_path, identity, rows)
+
+
 @pytest.mark.parametrize("route", ["candidate-guardian", "reference-guardian", "reference-direct"])
 @pytest.mark.parametrize("change", [None, "wrong-end", "foreign-owner", "reused-guardian", "guardian-retains-stdout"])
 def test_linux_guard_replay_binds_both_pipe_ends_to_the_original_peer(route, change):

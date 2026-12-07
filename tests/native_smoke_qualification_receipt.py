@@ -1532,6 +1532,14 @@ def replay_wrapper(folder, observation, scenario, platform, *, side):
     return _replay_wrapper(folder, observation, scenario, platform, side=side, historical=False)
 
 
+def replay_current_wrapper(evidence, original, folder, observation, identity, scenario, side):
+    if scenario == capture.state.PROBE_GUARD:
+        worker = capture.load(evidence / original["worker"]["member"])
+        return replay_guard(folder, observation, identity, side=side,
+                            observer_pid=worker["processFamily"]["observerPid"])
+    return replay_wrapper(folder, observation, scenario, identity["platform"], side=side)
+
+
 def _replay_wrapper(folder, observation, scenario, platform, *, side, historical):
     row = observation["rows"][scenario]
     wire = Connection(capture.load(folder / "frames.json"))
@@ -1702,14 +1710,11 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
             elif scenario in ("fixture-restore", "fixture-restore-v2"):
                 provenance["replay"] = replay_restore(folder, platform, version=2 if scenario.endswith("-v2") else 1)
             elif scenario in (capture.state.PROBE_PROFILES, capture.state.PROBE_GUARD):
-                if scenario == capture.state.PROBE_GUARD and not historical_wrappers:
-                    worker = capture.load(evidence / provenance["worker"]["member"])
-                    wrappers[key] = replay_guard(folder, observation, identity, side=side,
-                                                 observer_pid=worker["processFamily"]["observerPid"])
+                if historical_wrappers:
+                    wrappers[key] = _replay_wrapper(folder, observation, scenario, platform, side=side, historical=True)
                 else:
-                    wrappers[key] = _replay_wrapper(folder, observation, scenario, platform,
-                                                    side=side, historical=historical_wrappers)
-                if not historical_wrappers:
+                    wrappers[key] = replay_current_wrapper(evidence, provenance, folder, observation, identity,
+                                                           scenario, side)
                     provenance["replay"] = wrappers[key]
             elif "rows" in observation:
                 replay_state(folder, observation, platform, scenario, side)
@@ -1908,6 +1913,20 @@ def verify_frozen_trace_members(evidence, platform, name, rows):
         require(not key or key in original["arguments"], "frozen profile omitted the required argument")
 
 
+def verify_wrapper_replays(evidence, identity, rows):
+    for row in rows:
+        for field, side in (("actual", "candidate"), ("reference", "reference")):
+            for scenario in CRITERIA[row["id"]]:
+                if scenario in capture.EVIDENCE_GUIDANCE_SCENARIOS:
+                    original = row[field][scenario]
+                    folder = evidence / original["directory"]
+                    measured = replay_current_wrapper(evidence, original, folder,
+                                                      capture.load(folder / "observations.json"), identity,
+                                                      scenario, side)
+                    require(original.get("replay") == measured,
+                            f"{scenario}/{side}: wrapper trace lacks the original evidence chain")
+
+
 def emit(root, stamp, archive_digest, package_digest):
     evidence = root / "evidence"
     receipt = capture.load(evidence / "qualification.json")
@@ -1927,15 +1946,7 @@ def emit(root, stamp, archive_digest, package_digest):
         verify_trace_members(evidence, trace["records"])
         verify_frozen_trace_members(evidence, identity["platform"], name, trace["records"])
         if name == "criteria":
-            for row in trace["records"]:
-                for side in ("actual", "reference"):
-                    for scenario in CRITERIA[row["id"]]:
-                        if scenario in capture.EVIDENCE_GUIDANCE_SCENARIOS:
-                            original = row[side][scenario]
-                            folder = evidence / original["directory"]
-                            measured = replay_wrapper(folder, capture.load(folder / "observations.json"),
-                                                      scenario, identity["platform"], side=side)
-                            require(original.get("replay") == measured, "wrapper trace lacks the original evidence chain")
+            verify_wrapper_replays(evidence, identity, trace["records"])
         require(rows == [{"id": row["id"], "observed": row["observed"], "status": "PRODUCT_WORKS", "source": source}
                          for row in trace["records"]], "index does not bind the exact trace rows")
     artifact = f"{receipt['card']}-{receipt['platform']}-{receipt['runId']}-{receipt['attempt']}"
