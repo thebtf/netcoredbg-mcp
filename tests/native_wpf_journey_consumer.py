@@ -49,50 +49,59 @@ def envelope(result: dict, *, refused: bool = False) -> dict:
     return body
 
 
-def verify_png(
-    result: dict, report: dict, marker: tuple[int, int, int], size: tuple[int, int]
-) -> str:
-    require(not result.get("isError"), "screenshot returned a tool error")
-    blocks = result["content"]
-    if len(blocks) != 2 or [b["type"] for b in blocks] != ["image", "text"]:
-        raise ValueError(f"missing image/metadata: {result.get('structuredContent')}")
-    require(blocks[0]["mimeType"] == "image/png", "wrong inline MIME type")
-    meta = json.loads(blocks[1]["text"])
-    raw = base64.b64decode(blocks[0]["data"], validate=True)
-    sha = hashlib.sha256(raw).hexdigest()
-    require(
-        meta["sha256"] == sha
-        and meta["process_id"] == report["pid"]
-        and meta["hwnd"] == int(report["hwnd"]),
-        "screenshot does not describe this fixture window and these bytes",
-    )
-    with Image.open(io.BytesIO(raw)) as image:
-        require(
-            image.format == "PNG" and image.size == size == (meta["width"], meta["height"]),
-            "invalid PNG provenance",
-        )
-        require(
-            0 < image.width <= 1568 and 0 < image.height <= 1568, "unexpected fixture dimensions"
-        )
+def verify_pixels(data, encoding, size, marker):
+    with Image.open(io.BytesIO(data)) as image:
+        require(image.format == encoding and image.size == size, f"wrong decoded {encoding} raster")
         rgb = image.convert("RGB")
-        center = (rgb.width // 2, rgb.height // 2)
-        histogram = dict(
-            (color, count) for count, color in (rgb.getcolors(rgb.width * rgb.height) or [])
-        )
+        tolerance = 0 if encoding == "PNG" else 20
+
+        def close(actual, expected):
+            return max(abs(a - b) for a, b in zip(actual, expected)) <= tolerance
+
+        center = rgb.getpixel((rgb.width // 2, rgb.height // 2))
+        require(close(center, marker), f"wrong visual state at center: {center}; expected {marker}")
         require(
-            rgb.getpixel(center) == marker
-            and histogram.get(marker, 0) > rgb.width * rgb.height // 32,
-            f"wrong visual state at center: {rgb.getpixel(center)}; expected {marker}",
-        )
-        require(
-            all(
-                rgb.getpixel(p) == FRAME
-                for p in [(rgb.width // 2, rgb.height // 16), (rgb.width // 32, rgb.height // 2)]
-            ),
+            all(close(rgb.getpixel(p), FRAME) for p in
+                [(rgb.width // 2, rgb.height // 16), (rgb.width // 32, rgb.height // 2)]),
             "expected the window frame outside the colored marker",
         )
-        require(histogram.get(COVER, 0) == 0, "covering window leaked into the screenshot")
-    return sha
+        if encoding == "PNG":
+            histogram = {color: count for count, color in rgb.getcolors(rgb.width * rgb.height)}
+            require(histogram.get(marker, 0) > rgb.width * rgb.height // 32, "missing exact PNG marker")
+            require(histogram.get(COVER, 0) == 0, "covering window leaked into the screenshot")
+
+
+def verify_screenshot(result, report, marker, size, artifact_root, encoding, max_width=1568):
+    require(not result.get("isError"), "screenshot returned a tool error")
+    blocks = result["content"]
+    if [block["type"] for block in blocks] != ["image", "text"]:
+        raise ValueError(f"missing image/metadata: {result.get('structuredContent')}")
+    require(blocks[0]["mimeType"] == "image/webp", "wrong inline MIME type")
+    meta = json.loads(blocks[1]["text"])
+    inline = base64.b64decode(blocks[0]["data"], validate=True)
+    width = min(size[0], max_width)
+    dimensions = (width, max(1, size[1] * width // size[0]))
+    path = Path(meta["hd_path"])
+    require(path.is_absolute() and not path.is_symlink(), "invalid HD file path")
+    path = path.resolve(strict=True)
+    require(path.is_relative_to(artifact_root) and path.suffix == "." + encoding.lower(),
+            "HD file is not retained in the session's artifact root in the requested format")
+    hd = path.read_bytes()
+    sha = hashlib.sha256(hd).hexdigest()
+    require(
+        meta["sha256"] == sha
+        and meta["preview_sha256"] == hashlib.sha256(inline).hexdigest()
+        and meta["process_id"] == report["pid"]
+        and meta["hwnd"] == int(report["hwnd"])
+        and meta["evidence_grade"] == "preview_only"
+        and meta["format"] == encoding.lower()
+        and (meta["width"], meta["height"]) == dimensions
+        and meta["preview_width"] == width,
+        "metadata does not describe this fixture window and the two delivered images",
+    )
+    verify_pixels(inline, "WEBP", dimensions, marker)
+    verify_pixels(hd, encoding, dimensions, marker)
+    return sha, path
 
 
 def window_observation(target: int, cover: int) -> tuple[tuple[int, int], bool]:
@@ -191,12 +200,21 @@ async def fixture_journey(
             while not measured(original)[1]:
                 await asyncio.sleep(0.1)
 
-        async def screenshot():
-            return await tool_call(wire, "ui_take_screenshot", format="png", max_width=1568)
+        async def screenshot(**kwargs):
+            return await tool_call(wire, "ui_take_screenshot", **kwargs)
 
+        artifacts = root / "artifacts"
         size, occluded = measured(original)
-        require(occluded, "original window no longer covered")
-        before = verify_png(await screenshot(), original, INITIAL, size)
+        require(occluded and 1568 < size[0] < 4096, "fixture must be covered and wider than the default")
+        raster_paths = set()
+        cases = [({}, "WEBP", 1568), ({"format": "webp", "max_width": 113}, "WEBP", 113),
+                 ({"format": "jpeg", "max_width": 320}, "JPEG", 320),
+                 ({"format": "png", "max_width": 4096}, "PNG", 4096)]
+        for settings, encoding, max_width in cases:
+            before, path = verify_screenshot(await screenshot(**settings), original, INITIAL,
+                                             size, artifacts, encoding, max_width)
+            require(path not in raster_paths, "two distinct captures reused an HD file")
+            raster_paths.add(path)
         invoked = envelope(await tool_call(wire, "ui_invoke", **selector))["data"]
         require(
             invoked.get("invoked") is True and invoked.get("method") == "InvokePattern",
@@ -210,7 +228,9 @@ async def fixture_journey(
             "wrong action target",
         )
         await observation(app, changed["sequence"] + 1)
-        image_sha = verify_png(await screenshot(), changed, INVOKED, size)
+        image_sha, path = verify_screenshot(await screenshot(format="png", max_width=4096),
+                                            changed, INVOKED, size, artifacts, "PNG", 4096)
+        raster_paths.add(path)
         require(
             before != image_sha and measured(changed) == (size, True),
             "target not covered across capture",
@@ -225,7 +245,9 @@ async def fixture_journey(
         )
         stale = envelope(await tool_call(wire, "ui_invoke", **selector), refused=True)
         require("changed" in stale["error"].lower(), f"expected stale-window refusal: {stale}")
+        inventory = set(artifacts.rglob("*"))
         envelope(await screenshot(), refused=True)
+        require(set(artifacts.rglob("*")) == inventory, "stale screenshot retained a new file")
         watermark = await observation(app)
         fresh = await observation(app, watermark["sequence"] + 1)
         require(
@@ -238,9 +260,13 @@ async def fixture_journey(
             rebound.get("found") is True and rebound["automationId"] == ACTION,
             "replacement was not independently selectable",
         )
-        verify_png(await screenshot(), fresh, INITIAL, measured(fresh)[0])
+        _, path = verify_screenshot(await screenshot(format="png", max_width=640), fresh, INITIAL,
+                                    measured(fresh)[0], artifacts, "PNG", 640)
+        raster_paths.add(path)
+        require(all(path.is_file() for path in raster_paths), "HD retention ended before stop")
         stopped = envelope(await tool_call(wire, "stop_debug"))
         require(stopped["state"] == "idle", str(stopped))
+        require(not any(path.exists() for path in raster_paths), "stop left retained HD files")
         await asyncio.to_thread(target.wait, 10)
     return image_sha
 

@@ -50,10 +50,12 @@ public sealed class NativeSceneObservedWindowCaptureTests
         Func<Func<bool>, CancellationToken, Task<bool>> handoff = (_, _) => throw new InvalidOperationException("Unadmitted capture took restore ownership.");
         var callback = Delegate.CreateDelegate(capture.GetParameters()[4].ParameterType, handoff.Target, handoff.Method);
 
-        var result = (Task<JsonObject?>)capture.Invoke(binding,
-            [ValidExpectation(), maxWidth, true, current, callback, CancellationToken.None])!;
+        var encoding = Enum.Parse(capture.GetParameters()[5].ParameterType, "Webp");
+        var result = (Task)capture.Invoke(binding,
+            [ValidExpectation(), maxWidth, true, current, callback, encoding, CancellationToken.None])!;
 
-        Assert.Null(await result);
+        await result;
+        Assert.Null(result.GetType().GetProperty("Result")!.GetValue(result));
     }
 
     [Theory]

@@ -88,9 +88,9 @@ public partial class MainWindow : Window
         WindowStyle = WindowStyle.None;
         ResizeMode = ResizeMode.NoResize;
         WindowStartupLocation = WindowStartupLocation.Manual;
-        Left = 200;
+        Left = -200;
         Top = 200;
-        Width = 640;
+        Width = 1664;
         Height = 420;
         if (_role == "cover")
         {

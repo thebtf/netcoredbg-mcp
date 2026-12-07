@@ -31,7 +31,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     private const int MaximumPngBase64Length = 89_478_488;
     private const int MaximumObservedWindowPngBytes = 4 * 1024 * 1024;
     private const int MaximumObservedWindowPngBase64Length = 5_592_408;
-    private const int MaximumObservedWindowWidth = 4_096;
+    private const int MaximumObservedWindowWidth = ObservedWindowScreenshot.MaximumWidth;
     private static readonly TimeSpan BridgeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ArtifactRetention = TimeSpan.FromHours(4);
 
@@ -263,12 +263,13 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     internal bool TryGetCandidate(out JsonElement candidate)
         => TryGetCandidate(NativeSceneContractCatalog.LegacyContract, out candidate);
 
-    internal async Task<JsonObject?> CaptureObservedWindowPngAsync(
+    internal async Task<RetainedWindowScreenshot?> CaptureObservedWindowPngAsync(
         JsonObject expectation,
         int maxWidth,
         bool rejectProbablyBlack,
         Func<bool> isSessionCurrent,
         StealthRestoreHandoff handoff,
+        ScreenshotEncoding encoding,
         CancellationToken cancellationToken)
     {
         if (!TryValidateObservedWindowRequest(expectation, maxWidth, out var validatedExpectation))
@@ -334,14 +335,14 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 ["processIdentity"] = target.ProcessIdentity,
                 ["hwnd"] = hwnd,
                 ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
-                ["maxWidth"] = maxWidth,
+                ["maxWidth"] = MaximumObservedWindowWidth,
             };
             if (rejectProbablyBlack) request["rejectProbablyBlack"] = true;
             var payload = await ExchangeObservedWindowPngAsync(request, Exchange, Current, handoff, cancellationToken).ConfigureAwait(false);
             if (payload is null ||
-                !IsWithinObservedWindowBounds(payload, hwnd, maxWidth) ||
+                !IsWithinObservedWindowBounds(payload, hwnd, MaximumObservedWindowWidth) ||
                 !TryReadPng(payload, target, out var png) ||
-                !IsValidObservedWindowPng(png, payload, maxWidth))
+                !IsValidObservedWindowPng(png, payload, MaximumObservedWindowWidth))
             {
                 return null;
             }
@@ -349,7 +350,33 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             if (cancellationToken.IsCancellationRequested || !Current())
                 return null;
 
-            return payload;
+            var provenance = (JsonObject)payload["provenance"]!;
+            var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(),
+                provenance["height"]!.GetValue<int>(), hwnd, target.ProcessId);
+            var formatted = ObservedWindowScreenshot.Format(raster, maxWidth, encoding);
+            if (!Current()) return null;
+            if (formatted is null) throw new IOException("The captured window could not be encoded.");
+
+            var staged = await GetOrCreateArtifactStore().StageRasterFileAsync(
+                _debugSessionId, CreateOpaqueId(), formatted.HdMediaType, ArtifactSchemaVersion, formatted.Hd,
+                cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var commit = await staged.CommitWhileCurrentAsync(Current, cancellationToken).ConfigureAwait(false);
+                if (commit.Descriptor is not { } descriptor)
+                {
+                    if (!Current()) return null;
+                    throw new IOException("The captured window's HD file could not be retained.");
+                }
+
+                return new RetainedWindowScreenshot(formatted.Preview, staged, descriptor.Sha256,
+                    formatted.HdMediaType[6..], formatted.Width, formatted.Height, raster.Hwnd, raster.ProcessId);
+            }
+            finally
+            {
+                if (staged.CommitResult is null)
+                    await staged.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -448,16 +475,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         if (declaredWidth is < 1 or > MaximumObservedWindowWidth || declaredHeight is < 1 or > MaximumObservedWindowWidth ||
             declaredWidth > maxWidth || !TryGetInt32(provenance, "width", out var width) || width != declaredWidth ||
             !TryGetInt32(provenance, "height", out var height) || height != declaredHeight) return false;
-        try
-        {
-            using var stream = new MemoryStream(png, writable: false);
-            using var image = System.Drawing.Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
-            return image.RawFormat.Guid == System.Drawing.Imaging.ImageFormat.Png.Guid && image.Width == width && image.Height == height;
-        }
-        catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException)
-        {
-            return false;
-        }
+        return true;
     }
 
     internal bool TryGetCandidate(NativeSceneContractContext contract, out JsonElement candidate)

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -112,8 +113,7 @@ internal static partial class Program
                 return FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out _);
             if (name == "ui_take_screenshot")
-                return args.Keys.All(key => key is "format" or "max_width") && args.TryGetValue("format", out var format) &&
-                    format.ValueKind == JsonValueKind.String && format.GetString() == "png" && TryReadLegacyWpfWidth(args, out _);
+                return TryReadLegacyScreenshot(args, out _, out _);
             if (name == "ui_diff")
                 return args.Count == 3 && args.TryGetValue("before", out var before) && before.ValueKind == JsonValueKind.String &&
                     args.TryGetValue("after", out var after) && after.ValueKind == JsonValueKind.String &&
@@ -218,11 +218,24 @@ internal static partial class Program
             });
         }
 
-        private static bool TryReadLegacyWpfWidth(Dictionary<string, JsonElement> args, out int width)
+        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out int width, out ScreenshotEncoding encoding)
         {
-            width = 1568;
+            width = ObservedWindowScreenshot.DefaultWidth;
+            encoding = ScreenshotEncoding.Webp;
+            if (!args.Keys.All(key => key is "format" or "max_width")) return false;
+            if (args.TryGetValue("format", out var format))
+            {
+                if (format.ValueKind != JsonValueKind.String) return false;
+                switch (format.GetString())
+                {
+                    case "webp": break;
+                    case "png": encoding = ScreenshotEncoding.Png; break;
+                    case "jpeg": encoding = ScreenshotEncoding.Jpeg; break;
+                    default: return false;
+                }
+            }
             if (!args.TryGetValue("max_width", out var raw)) return true;
-            if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > 1568) return false;
+            if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > ObservedWindowScreenshot.MaximumWidth) return false;
             width = (int)exact;
             return true;
         }
@@ -898,34 +911,50 @@ internal static partial class Program
                         cancellation.Token).ConfigureAwait(false);
                 if (scope.Selection is not { } selected || !Current())
                     return LegacyError("Find the element in the original window first.", state);
-                if (!TryReadLegacyWpfWidth(args, out var maxWidth)) return LegacyError("Invalid screenshot width.", state);
-                var image = await binding.CaptureObservedWindowPngAsync(selected, maxWidth, slot.LegacyStealthEffective,
-                    Current, Handoff, cancellation.Token).ConfigureAwait(false);
-                if (!Current()) return LegacyError("Window authority changed before image delivery.", state);
-                if (image is null) return LegacyError(slot.LegacyStealthEffective
-                    ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."
-                    : "No PNG is available for the originally observed window.", state);
-                var source = image["provenance"]!;
+                if (!TryReadLegacyScreenshot(args, out var maxWidth, out var encoding))
+                    return LegacyError("Invalid screenshot arguments.", state);
+                RetainedWindowScreenshot? image;
+                try
+                {
+                    image = await binding.CaptureObservedWindowPngAsync(selected, maxWidth, slot.LegacyStealthEffective,
+                        Current, Handoff, encoding, cancellation.Token).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                    DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException)
+                {
+                    return LegacyError("Could not encode or retain the captured window.", state);
+                }
+                if (image is null)
+                {
+                    if (!Current()) return LegacyError("Window authority changed before image delivery.", state);
+                    return LegacyError(slot.LegacyStealthEffective
+                        ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."
+                        : "No PNG is available for the originally observed window.", state);
+                }
                 var metadata = JsonSerializer.Serialize(new
                 {
-                    width = source["width"],
-                    height = source["height"],
-                    preview_width = source["width"],
-                    format = "png",
+                    width = image.Width,
+                    height = image.Height,
+                    preview_width = image.Width,
+                    format = image.Format,
                     evidence_grade = "preview_only",
                     state,
-                    hwnd = source["hwnd"],
-                    process_id = source["processId"],
-                    sha256 = image["sha256"]
+                    hwnd = image.Hwnd,
+                    process_id = image.ProcessId,
+                    hd_path = image.HdFile.CommittedPath,
+                    sha256 = image.HdSha256,
+                    preview_sha256 = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
                 });
-                var resultImage = new CallToolResult
+                var result = new CallToolResult
                 {
                     ResultType = "complete",
                     Content = [
-                    new ImageContentBlock { Data = Encoding.UTF8.GetBytes(image["pngBase64"]!.GetValue<string>()), MimeType = "image/png" },
-                    new TextContentBlock { Text = metadata }]
+                        new ImageContentBlock { Data = Encoding.UTF8.GetBytes(Convert.ToBase64String(image.Preview)), MimeType = "image/webp" },
+                        new TextContentBlock { Text = metadata }]
                 };
-                return Current() ? resultImage : LegacyError("Window authority changed before image delivery.", state);
+                if (Current()) return result;
+                await image.HdFile.DiscardCommittedRasterAsync().ConfigureAwait(false);
+                return LegacyError("Window authority changed before image delivery.", state);
             }
             catch (OperationCanceledException) when (monitorRead && !cancellationToken.IsCancellationRequested && scope.Retirement.IsCancellationRequested)
             {
