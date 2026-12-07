@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from tests import native_smoke_qualification_capture as capture
 
@@ -47,7 +51,9 @@ def test_profile_locator_separates_partial_and_failed_peer_exchanges(monkeypatch
     assert indexed[f"tool:{tool}/probe"]["reference"][0]["responseObserved"] is True
 
 
-def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenarios", [("debug-preflight", "named-v1"),
+                                       ("smoke-v1-output/direct", "smoke-v1-output/durable", "named-v1")])
+def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path, monkeypatch, scenarios):
     root = tmp_path / "hosted-install"
     initial = root / "project"
     sdk_bin = str(tmp_path / "sdk" / "dotnet")
@@ -67,14 +73,18 @@ def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path
     (sources / "Program.cs").write_text("// retained independent fixture", encoding="utf-8")
     monkeypatch.setattr(capture.install, "TESTS", tmp_path / "tests")
 
+    built = []
+
     def build(sdk, command, project, *_, cwd):
+        built.append(project.stem)
         assert (sdk, command) == (sdk_bin, "build")
         assert project.parent == cwd and project.stem == capture.VALUE_FIXTURE
         fixture(project, capture.VALUE_FIXTURE)
 
     monkeypatch.setattr(capture.install, "run", build)
-    staged = capture.prepare_fixtures(root, {"project": str(first), "buildSdk": sdk_bin},
-                                      ("debug-preflight", "named-v1"))
+    staged = capture.prepare_fixtures(root, {"project": str(first), "buildSdk": sdk_bin}, scenarios)
+
+    assert built == [capture.VALUE_FIXTURE]
 
     for key, archived, name in (("outputFixture", "output-fixture", capture.output.FIXTURE),
                                 ("valueFixture", "value-fixture", capture.VALUE_FIXTURE)):
@@ -84,3 +94,175 @@ def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path
         assert staged[key]["files"][program.name] == capture.pair.sha256(program)
     assert Path(staged["outputFixture"]["project"]) == first
     assert (root / "evidence" / "value-fixture" / "source" / "Program.cs").read_text(encoding="utf-8") == "// retained independent fixture"
+
+
+STATE_JOURNEYS = ("relative-probe", "transitions", "phases", "action-threshold", "file-oracle",
+                  "headless-input-policy", "no-operator-confidence", "cancel")
+OUTPUT_CELLS = (
+    ("mixed-output-oracle", None), ("output-phases", None),
+    ("smoke-baseline-launch", "direct"), ("smoke-baseline-launch", "durable"),
+    ("smoke-baseline-build", "direct"), ("smoke-owned-cleanup", None),
+    ("app-diagnostics", None), ("smoke-launch-diagnostics", None), ("app-diagnostics-poll", None),
+    ("smoke-v1-launch", "direct"), ("smoke-v1-launch", "durable"),
+    ("smoke-v1-output", "direct"), ("smoke-v1-output", "durable"), ("smoke-v1-scope", None),
+)
+
+
+def output_key(journey, mode):
+    return f"{journey}/{mode}" if mode else journey
+
+
+def test_only_assembled_selects_the_full_observer_matrix():
+    original = ("plan-files", "plan-file-supplement", "probe-profiles", "probe-guard",
+                "plan-source-retention", "direct-plan", "debug-preflight")
+    operations = ("declared-diagnostics", "named-v1")
+    assert capture.selected_scenarios() == original
+    assert capture.selected_scenarios(operations=True) == operations
+    assert capture.selected_scenarios(assembled=True) == (
+        *original, *operations, *STATE_JOURNEYS, "fixture-restore", "fixture-restore-v2",
+        *(output_key(journey, mode) for journey, mode in OUTPUT_CELLS),
+    )
+
+
+@pytest.mark.parametrize("side", ("candidate", "reference"))
+@pytest.mark.parametrize("cell, route, argument", (
+    *((name, "state", name) for name in STATE_JOURNEYS),
+    ("fixture-restore", "restore", 1), ("fixture-restore-v2", "restore", 2),
+    *((output_key(journey, mode), "output", (journey, mode)) for journey, mode in OUTPUT_CELLS),
+))
+def test_assembled_routes_keep_observer_arguments_and_evidence_paths(tmp_path, monkeypatch, side, cell, route, argument):
+    work, evidence = tmp_path / "work", tmp_path / "evidence"
+    work.mkdir()
+    evidence.mkdir()
+    entry, adapter, server, program = (tmp_path / name for name in (side, "stock", "server", "output.dll"))
+    for path in (entry, adapter, server):
+        path.write_bytes(path.name.encode())
+    identity = {"platform": "windows-x64", "host": str(entry), "reference": str(entry), "server": str(server),
+                "stockAdapter": str(adapter), "hostSha256": capture.pair.sha256(entry),
+                "referenceEntrySha256": capture.pair.sha256(entry), "serverSha256": capture.pair.sha256(server),
+                "stockAdapterSha256": capture.pair.sha256(adapter), "buildSdk": str(tmp_path / "dotnet"),
+                "outputFixture": {"program": str(program)}}
+    calls = []
+
+    def record(name):
+        async def call(*args, **kwargs):
+            calls.append((name, args, kwargs))
+        return call
+
+    monkeypatch.setattr(capture.state, "observe", record("state"))
+    monkeypatch.setattr(capture.plans, "observe_pair", record("restore"))
+    monkeypatch.setattr(capture.output, "observe", record("output"))
+    monkeypatch.setattr(capture, "private_env", lambda *_: {"PATH": ""})
+    monkeypatch.setattr(capture.pair, "require_no_python", lambda _: [])
+    monkeypatch.setattr(capture.shutil, "which", lambda *_, **__: None)
+
+    asyncio.run(capture.observe_cell(identity, cell, side, work, evidence, None))
+
+    if route == "state":
+        assert calls == [(route, (side, entry, adapter, work / side, evidence / side, argument), {})]
+    elif route == "restore":
+        assert calls == [(route, ({side: entry}, adapter, work, evidence, identity), {"restore_version": argument})]
+    else:
+        journey, mode = argument
+        relative = Path(side, mode) if mode else Path(side)
+        if journey == "app-diagnostics-poll":
+            program = None
+        assert calls == [(route, (side, entry, adapter, {"PATH": ""}, work / relative, evidence / relative,
+                                  program, journey, mode), {})]
+        assert (evidence / relative / "candidate-python-path.json").exists() is (side == "candidate")
+
+
+@pytest.mark.parametrize("platform, active, assembled", [
+    ("windows-x64", 1, False), ("windows-x64", 1, True), ("windows-x64", 2, True),
+    ("linux-x64", 1, True), ("linux-x64", 2, True),
+])
+def test_capture_retains_reference_divergence_and_stops_on_process_residue(tmp_path, monkeypatch, platform, active, assembled):
+    root = tmp_path / "hosted"
+    stamp = {"sourceSha": "source"}
+    prepared = []
+    invoked = []
+    stock = root / "stock-input" / "stock" / "netcoredbg"
+    evidence = root / "evidence"
+    tool = "run_runtime_smoke"
+
+    def prepare(label, fixture):
+        prepared.append((label, fixture))
+        root.mkdir()
+        return root, {**stamp, "package": str(root / "package"), "wheel": str(root / "wheel"),
+                      "hostSha256": "host", "reference": str(root / "reference")}
+
+    def prepare_stock(*_):
+        stock.parent.mkdir()
+        return stock
+
+    def child(command, **_):
+        scenario, side = command[-2:]
+        invoked.append((scenario, side))
+        assert ("--assembled" in command) is assembled
+        family = ({"observerPid": 5, "kind": "private-self-job", "activeProcesses": active, "totalProcesses": 3}
+                  if platform == "windows-x64" else {"observerPid": 5, "kind": "child-subreaper",
+                                                     "waitStatus": "ECHILD" if active == 1 else "child-live"})
+        if scenario == "debug-preflight":
+            archive = evidence / "scenarios" / scenario
+            worker, path = archive / f"{side}-worker.json", archive / side
+        else:
+            assert scenario == "smoke-v1-output/durable"
+            worker = evidence / "scenarios" / "smoke-v1-output" / side / "durable-worker.json"
+            path = worker.parent / "durable"
+        capture.pair.save(worker, {"error": None, "processFamily": family})
+        capture.pair.save(path / "observation.json", {"calls": {"launch": 1}, "failure": None})
+        capture.pair.save(path / "frames.json", [
+            frame("sent", id=1, method="tools/call", params={"name": tool, "arguments": {"plan": {}}}),
+            frame("received", id=1, result={"content": []}),
+        ])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(capture.install, "prepare", prepare)
+    monkeypatch.setattr(capture.pair, "stock_adapter", prepare_stock)
+    monkeypatch.setattr(capture.pair, "sha256", lambda path: capture.DIGEST if path.name == "wheel" else path.name)
+    monkeypatch.setattr(capture.install, "archive_member", lambda _, member: "netcoredbg" if member == "netcoredbg" else "host")
+    monkeypatch.setattr(capture, "prepare_fixtures", lambda *_: {})
+    monkeypatch.setattr(capture.subprocess, "run", child)
+    scenarios = ("debug-preflight", "smoke-v1-output/durable") if assembled else ("debug-preflight",)
+
+    result = capture.capture(platform, stamp, root, scenarios, assembled=assembled)
+
+    manifest = capture.load(evidence / "manifest.json")
+    assert prepared == [(platform, "NativeOutputApp")]
+    assert manifest.get("productStatus") == ("NOT_QUALIFIED" if assembled else None)
+    assert manifest.get("captureMode") == ("assembled" if assembled else None)
+    cells = manifest["scenarios"]["debug-preflight"]["sides"]
+    assert cells["candidate"]["familyEmpty"] is (active == 1)
+    expected = [("debug-preflight", "candidate")]
+    historical = assembled and platform == "windows-x64"
+    if historical:
+        reference = cells["reference"]
+        path = evidence / reference["evidence"]
+        assert reference["status"] == "REFERENCE_DIVERGENCE"
+        assert capture.load(path / "historical-reference.json") == reference["historicalReference"]
+        assert reference["historicalReference"]["artifactId"] == 16027952377
+        assert "workerExit" not in reference and not (path / "frames.json").exists()
+    elif active == 1:
+        expected.append(("debug-preflight", "reference"))
+        assert cells["reference"]["familyEmpty"] is True
+    if assembled:
+        mode_cells = manifest["scenarios"]["smoke-v1-output/durable"]["sides"]
+        if active == 1:
+            expected.extend(("smoke-v1-output/durable", side) for side in ("candidate", "reference"))
+            for side, cell in mode_cells.items():
+                path = f"scenarios/smoke-v1-output/{side}/durable"
+                assert cell["evidence"] == path
+                assert (evidence / path / "observation.json").is_file()
+                assert manifest["profiles"][f"tool:{tool}/plan"][side][-1] == {
+                    "scenario": "smoke-v1-output/durable", "frames": f"{path}/frames.json",
+                    "requestId": 1, "responseObserved": True,
+                }
+        else:
+            assert all(cell["status"] == "NOT_RUN_PROCESS_RESIDUE" for cell in mode_cells.values())
+            assert not any((evidence / cell["evidence"] / "frames.json").exists() for cell in mode_cells.values())
+    else:
+        assert set(manifest) == {"sourceSha", "scenarios", "failures", "profiles"}
+        assert set(cells["candidate"]) == {"evidence", "workerExit", "error", "processFamily", "familyEmpty",
+                                            "rows", "issues", "rowErrors", "differences"}
+    assert invoked == expected
+    assert result == int(historical or active != 1)

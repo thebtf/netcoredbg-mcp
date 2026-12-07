@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_IMODE
 from uuid import uuid4
@@ -36,6 +37,68 @@ SCENARIOS = ("plan-files", "plan-file-supplement", state.PROBE_PROFILES, state.P
              state.PLAN_SOURCE_RETENTION, "direct-plan", "debug-preflight")
 OPERATION_SCENARIOS = ("declared-diagnostics", "named-v1")
 TOOLS = (plans.VALIDATE, plans.RUN, state.DIRECT, VALIDATE_PROBE, RUN_PROBE)
+
+
+@dataclass(frozen=True)
+class AssembledCase:
+    observer: str
+    journey: str
+    mode: str | None = None
+    restore_version: int | None = None
+    rows: tuple[str, ...] = ()
+
+    @property
+    def key(self) -> str:
+        return f"{self.journey}/{self.mode}" if self.mode else self.journey
+
+
+_ASSEMBLED_CASES = {case.key: case for case in (
+    *(AssembledCase("state", name, rows=rows) for name, rows in (
+        ("relative-probe", ("relative-probe",)),
+        ("transitions", tuple(state.ORDERED_SCENARIOS)),
+        ("phases", ("phases",)),
+        ("action-threshold", ("action-threshold",)),
+        ("file-oracle", tuple(state.FILE_ORACLE_SCENARIOS)),
+        ("headless-input-policy", ("headless-input-policy",)),
+        ("no-operator-confidence", ("no-operator-confidence",)),
+        ("cancel", ("cancel",)),
+    )),
+    AssembledCase("restore", "fixture-restore", restore_version=1, rows=plans.RESTORE_ROWS),
+    AssembledCase("restore", "fixture-restore-v2", restore_version=2, rows=plans.RESTORE_ROWS),
+    *(AssembledCase("output", journey, mode=mode) for journey in (
+        "mixed-output-oracle", "output-phases", output.BASELINE_LAUNCH, output.BASELINE_BUILD,
+        "smoke-owned-cleanup", "app-diagnostics", output.LAUNCH_DIAGNOSTICS, output.DIRECTORY_POLL,
+        output.V1_LAUNCH, output.V1_OUTPUT, output.V1_SCOPE,
+    ) for mode in (("direct", "durable") if journey in output.PAIRED_MODES
+                   else ("direct",) if journey == output.BASELINE_BUILD else (None,))),
+)}
+
+_WINDOWS_PREFLIGHT_REFERENCE = {
+    "sourceSha": "db18dde2f55420c6075c9bd553da0c11cefcd2e5",
+    "runId": 47746226274,
+    "attempt": 1,
+    "artifactId": 16027952377,
+    "artifactSha256": "49d2826b10c89a793a5f0fc586daf8a7da9e6d432fef1e93b67febd1e5c1d061",
+    "observation": "Request 29 stopped again at a breakpoint after request 26 listed no point. "
+                   "There was no post-line output or normal fixture exit.",
+    "limitation": "Historical provenance only. This attempt has no authenticated reference frames for this cell. "
+                  "The unchanged wheel continuation was not repeated.",
+}
+
+
+def selected_scenarios(*, operations: bool = False, assembled: bool = False) -> tuple[str, ...]:
+    if assembled:
+        return (*SCENARIOS, *OPERATION_SCENARIOS, *_ASSEMBLED_CASES)
+    return OPERATION_SCENARIOS if operations else SCENARIOS
+
+
+def _cell_locations(root: Path, scenario: str, side: str) -> tuple[Path, Path, Path, Path]:
+    case = _ASSEMBLED_CASES.get(scenario)
+    journey = case.journey if case else scenario
+    work, archive = root / "work" / journey, root / "evidence" / "scenarios" / journey
+    if case and case.mode:
+        return work, archive, archive / side / case.mode, archive / side / f"{case.mode}-worker"
+    return work, archive, archive / side, archive / f"{side}-worker"
 
 
 def load(path: Path):
@@ -297,7 +360,29 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
     if side == "candidate":
         install.require(pair.sha256(Path(identity["server"])) == identity["serverSha256"], "installed server changed")
     sdk = Path(identity["buildSdk"])
-    if scenario == "plan-files":
+    case = _ASSEMBLED_CASES.get(scenario)
+    if case and case.observer == "state":
+        await state.observe(side, entry, adapter, work / side, archive / side, case.journey)
+    elif case and case.observer == "restore":
+        await plans.observe_pair({side: entry}, adapter, work, archive, identity, restore_version=case.restore_version)
+    elif case and case.observer == "output":
+        relative = Path(side, case.mode) if case.mode else Path(side)
+        cwd, out = work / relative, archive / relative
+        cwd.mkdir(parents=True)
+        env = private_env(cwd, identity["platform"], sdk, entry, side == "candidate")
+        python_path = None
+        if side == "candidate":
+            directories = pair.require_no_python(env)
+            lookups = {name: shutil.which(name, path=env["PATH"]) for name in sorted(pair.PYTHON_NAMES)}
+            install.require(not any(lookups.values()), "a Python entry is discoverable on candidate PATH")
+            python_path = {"directories": directories, "lookups": lookups}
+        fixture = None if case.journey == output.DIRECTORY_POLL else Path(identity["outputFixture"]["program"])
+        try:
+            await output.observe(side, entry, adapter, env, cwd, out, fixture, case.journey, case.mode)
+        finally:
+            if python_path is not None:
+                pair.save(out / "candidate-python-path.json", python_path)
+    elif scenario == "plan-files":
         try:
             await plans.observe_pair({side: entry}, adapter, work, archive, identity)
         finally:
@@ -341,7 +426,7 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
 
 
 def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
-    work, archive = root / "work" / scenario, root / "evidence" / "scenarios" / scenario
+    work, archive, _, worker = _cell_locations(root, scenario, side)
     report = {"error": None, "processFamily": None}
     try:
         program = None
@@ -358,7 +443,7 @@ def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
     except Exception as exc:
         report["error"] = error_text(exc)
     finally:
-        pair.save(archive / f"{side}-worker.json", report)
+        pair.save(worker.with_suffix(".json"), report)
     return int(report["error"] is not None or not family_empty(identity["platform"], report["processFamily"]))
 
 
@@ -367,11 +452,18 @@ def file_row_errors(rows: dict) -> dict:
             for name, row in rows.items()}
 
 
+def _needs_output_fixture(scenarios: tuple[str, ...]) -> bool:
+    return "debug-preflight" in scenarios or any(
+        case.observer == "output" and case.journey != output.DIRECTORY_POLL
+        for name in scenarios if (case := _ASSEMBLED_CASES.get(name)) is not None
+    )
+
+
 def prepare_fixtures(root: Path, inputs: dict, scenarios: tuple[str, ...]) -> dict:
-    selected = [(key, fixture, archived) for scenario, key, fixture, archived in (
-        ("debug-preflight", "outputFixture", output.FIXTURE, "output-fixture"),
-        ("named-v1", "valueFixture", VALUE_FIXTURE, "value-fixture"),
-    ) if scenario in scenarios]
+    selected = [(key, fixture, archived) for needed, key, fixture, archived in (
+        (_needs_output_fixture(scenarios), "outputFixture", output.FIXTURE, "output-fixture"),
+        ("named-v1" in scenarios, "valueFixture", VALUE_FIXTURE, "value-fixture"),
+    ) if needed]
     evidence: dict = {}
     for key, fixture, archived in selected:
         project = Path(inputs["project"])
@@ -386,13 +478,17 @@ def prepare_fixtures(root: Path, inputs: dict, scenarios: tuple[str, ...]) -> di
     return evidence
 
 
-def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...]) -> int:
+def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], *, assembled: bool = False) -> int:
     install.require(not root.exists(), "this hosted attempt already has an install directory")
     evidence = root / "evidence"
-    manifest = {**stamp, "scenarios": {}, "failures": []}
+    mode = {"captureMode": "assembled"} if assembled else {}
+    manifest = {**stamp, **mode, "scenarios": {}, "failures": []}
+    if assembled:
+        manifest["productStatus"] = "NOT_QUALIFIED"
     failures = manifest["failures"]
     try:
-        fixture = output.FIXTURE if "debug-preflight" in scenarios else VALUE_FIXTURE
+        fixture = (output.FIXTURE if _needs_output_fixture(scenarios)
+                   else VALUE_FIXTURE if not assembled or "named-v1" in scenarios else None)
         prepared, inputs = install.prepare(platform, fixture)
         install.require(root == prepared and inputs["sourceSha"] == stamp["sourceSha"], "install identity changed")
         stock_dir = root / "stock-input"
@@ -409,40 +505,67 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...]) 
         install.require(install.archive_member(stock_archive, stock_member) == stock_digest,
                         "stock adapter is not the published archive member")
         fixtures = prepare_fixtures(root, inputs, scenarios)
-        identity = {**stamp, **inputs, "wheelSha256": wheel_digest, "referenceReleaseCommit": RELEASE,
+        identity = {**stamp, **inputs, **mode, "wheelSha256": wheel_digest, "referenceReleaseCommit": RELEASE,
                     "referenceVersion": "0.23.17", "referenceEntrySha256": pair.sha256(Path(inputs["reference"])),
                     "stockRelease": pair.STOCK_RELEASE, "stockAdapter": str(stock), "stockAdapterSha256": stock_digest,
                     "stockArchive": str(stock_archive), "stockArchiveSha256": pinned_archive,
                     "stockArchiveMember": stock_member, "stockArchiveMemberSha256": stock_digest,
                     **fixtures}
         pair.save(evidence / "identity.json", identity)
+        residue = None
         for scenario in scenarios:
-            archive = evidence / "scenarios" / scenario
-            archive.mkdir(parents=True)
-            (root / "work" / scenario).mkdir(parents=True)
+            case = _ASSEMBLED_CASES.get(scenario)
             sides = {}
-            manifest["scenarios"][scenario] = {"sides": sides}
+            comparison = manifest["scenarios"][scenario] = {"sides": sides}
+            if case:
+                comparison.update(observer=case.observer, journey=case.journey)
+                if case.mode is not None:
+                    comparison["mode"] = case.mode
+                if case.restore_version is not None:
+                    comparison["restoreVersion"] = case.restore_version
+            observed_rows = {}
             for side in SIDES:
-                path = archive / side
+                work, _, path, worker = _cell_locations(root, scenario, side)
+                work.mkdir(parents=True, exist_ok=True)
+                worker.parent.mkdir(parents=True, exist_ok=True)
                 cell: dict = {"evidence": path.relative_to(evidence).as_posix()}
                 sides[side] = cell
+                if assembled and (platform, scenario, side) == ("windows-x64", "debug-preflight", "reference"):
+                    cell.update(status="REFERENCE_DIVERGENCE", historicalReference=_WINDOWS_PREFLIGHT_REFERENCE)
+                    pair.save(path / "historical-reference.json", _WINDOWS_PREFLIGHT_REFERENCE)
+                    failures.append(f"{scenario}/{side}: historical frozen wheel divergence; no current reference observation")
+                    continue
+                if residue is not None:
+                    cell.update(status="NOT_RUN_PROCESS_RESIDUE", residueFrom=residue)
+                    continue
                 try:
-                    with (archive / f"{side}-worker.log").open("xb") as log:
-                        child = subprocess.run([sys.executable, "-B", "-m", MODULE, platform, "--observe", scenario, side],
-                                               cwd=install.REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
+                    command = [sys.executable, "-B", "-m", MODULE, platform]
+                    if assembled:
+                        command.append("--assembled")
+                    command.extend(("--observe", scenario, side))
+                    with worker.with_suffix(".log").open("xb") as log:
+                        child = subprocess.run(command, cwd=install.REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
                     cell["workerExit"] = child.returncode
-                    report = load(archive / f"{side}-worker.json")
+                    report = load(worker.with_suffix(".json"))
                     cell.update(report)
-                    cell["familyEmpty"] = family_empty(platform, report["processFamily"])
-                    singular = scenario in ("debug-preflight", "named-v1")
+                    family = report["processFamily"]
+                    cell["familyEmpty"] = family_empty(platform, family)
+                    if assembled and isinstance(family, dict) and (
+                        family.get("waitStatus") == "child-live"
+                        or (type(active := family.get("activeProcesses")) is int and active > 1)
+                    ):
+                        residue = f"{scenario}/{side}"
+                        failures.append(f"{residue}: live owned processes remain; no subsequent peers will start")
+                    singular = (case is not None and case.observer == "output") or scenario in ("debug-preflight", "named-v1")
                     observation = load(path / ("observation.json" if singular else "observations.json"))
-                    rows = observation.get("rows", {})
+                    rows = observed_rows[side] = observation.get("rows", {})
                     cell.update(rows=list(rows or observation.get("calls", {})), issues=observation.get("issues", []),
                                 rowErrors=file_row_errors(rows),
                                 differences={name: row["differences"] for name, row in rows.items() if row.get("differences")})
                     if observation.get("failure"):
                         cell["issues"].append(observation["failure"])
-                    if child.returncode or cell["issues"] or any(cell["rowErrors"].values()):
+                    if (child.returncode or cell["issues"] or any(cell["rowErrors"].values())
+                            or (assembled and not cell["familyEmpty"])):
                         failures.append(f"{scenario}/{side}: see the worker, observation and raw frames")
                     elif scenario == "plan-files":
                         cell["replayedRequests"] = replay_plan_files(path, platform)
@@ -451,6 +574,14 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...]) 
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     cell["captureError"] = error_text(exc)
                     failures.append(f"{scenario}/{side}: {cell['captureError']}")
+            if case and case.rows:
+                results = comparison["rowComparison"] = {}
+                for name in case.rows:
+                    native, released = (observed_rows.get(side, {}).get(name) for side in SIDES)
+                    results[name] = (plans.compare_row(native, released) if case.observer == "restore"
+                                     else state.grade(native or {}, released or {}))
+                if any(result != "MATCH" for result in results.values()):
+                    failures.append(f"{scenario}: required installed comparison rows are unmatched or unproven")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         failures.append(error_text(exc))
     finally:
@@ -473,7 +604,7 @@ def main() -> int:
     parser.add_argument("platform", choices=tuple(pair.HOSTS))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
-    mode.add_argument("--assembled", action="store_true", help="use one package and wheel for the combined diagnostic")
+    mode.add_argument("--assembled", action="store_true", help="capture installed headless witnesses using one package and wheel")
     parser.add_argument("--observe", nargs=2, metavar=("SCENARIO", "SIDE"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = install.admit(args.platform)
@@ -482,14 +613,20 @@ def main() -> int:
                            owned_children=1)
     if args.observe:
         scenario, side = args.observe
-        if scenario not in (*SCENARIOS, *OPERATION_SCENARIOS) or side not in SIDES:
+        if scenario not in selected_scenarios(assembled=True) or side not in SIDES:
             parser.error("unknown capture worker cell")
         identity = load(root / "evidence" / "identity.json")
         install.require(all(identity[key] == stamp[key] for key in ("sourceSha", "platform", "runId", "attempt")),
                         "worker identity differs from the installed capture")
+        install.require(identity.get("captureMode") == ("assembled" if args.assembled else None),
+                        "worker mode differs from the installed capture")
+        if not args.assembled and scenario in _ASSEMBLED_CASES:
+            parser.error("assembled worker cell requires --assembled")
+        if args.assembled and (args.platform, scenario, side) == ("windows-x64", "debug-preflight", "reference"):
+            parser.error("the assembled Windows reference preflight is historical only")
         return observe_worker(root, identity, scenario, side)
-    scenarios = (*SCENARIOS, *OPERATION_SCENARIOS) if args.assembled else OPERATION_SCENARIOS if args.operations else SCENARIOS
-    return capture(args.platform, stamp, root, scenarios)
+    scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled)
+    return capture(args.platform, stamp, root, scenarios, assembled=args.assembled)
 
 
 if __name__ == "__main__":
