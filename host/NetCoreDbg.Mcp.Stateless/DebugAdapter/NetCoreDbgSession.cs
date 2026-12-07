@@ -129,6 +129,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private double? _legacyLastStopAt;
     private double? _legacyLastResumeAt;
     private long _activityContinued, _activityStopped, _activityStepStops, _activityOutput;
+    private long _threadExitRevision;
     private long _activityModuleNew, _activityModuleChanged, _activityModuleRemoved;
     private long _legacyBreakpointRevision;
     private volatile bool _legacyTraceEvaluatorReady;
@@ -1129,9 +1130,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         return threads;
     }
 
-    private static int? ReadThreads(JsonElement threads, DapThread[]? normalized)
+    private static int? ReadThreads(JsonElement threads, DapThread[]? normalized, int? requestedThread = null)
     {
-        int? firstThread = null;
+        int? selectedThread = null;
         var index = 0;
         foreach (var thread in threads.EnumerateArray())
         {
@@ -1142,9 +1143,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 throw new InvalidDataException("DAP thread name exceeds the supported maximum.");
             }
 
-            if (index == 0)
+            if (requestedThread is null ? index == 0 : id == requestedThread)
             {
-                firstThread = id;
+                selectedThread = id;
             }
             if (normalized is not null)
             {
@@ -1153,7 +1154,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             index++;
         }
 
-        return firstThread;
+        return selectedThread;
     }
 
     internal Task<DapCallStackResult> GetCallStackAsync(
@@ -1668,44 +1669,83 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     internal async Task<(DapEvaluateResult? Value, string? Error, bool Drain, bool Uncertain)> QuickEvaluateAsync(
         string expression, int? frameId, CancellationToken cancellationToken, Action? onEvaluationWriteStarted = null)
     {
+        var observation = await QuickEvaluateCoreAsync(expression, frameId, null, null, cancellationToken, onEvaluationWriteStarted)
+            .ConfigureAwait(false);
+        return (observation.Value, observation.Error, observation.Drain, observation.Uncertain);
+    }
+
+    internal Task<DapQuickEvaluationResult> QuickEvaluateForSmokeAsync(string expression, int? threadId, string? frameName,
+        CancellationToken cancellationToken, Action onEvaluationWriteStarted) =>
+        QuickEvaluateCoreAsync(expression, null, threadId, frameName, cancellationToken, onEvaluationWriteStarted);
+
+    private async Task<DapQuickEvaluationResult> QuickEvaluateCoreAsync(string expression, int? frameId, int? threadId, string? frameName,
+        CancellationToken cancellationToken, Action? onEvaluationWriteStarted)
+    {
         var observed = new TaskCompletionSource<(int ThreadId, string Context)?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_stateGate)
         {
             if (_quickPauseStop is not null || _inspectionClosed || IsRetirementRequested || LegacyStateUnderLock().Event != "continued")
-                return (null, "Program is not running or another quick evaluation is active.", false, false);
+                return new(null, "Program is not running or another quick evaluation is active.");
             _quickPauseStop = observed;
         }
         try
         {
-            var pause = await PauseCoreAsync(null, cancellationToken, requireRunning: true).ConfigureAwait(false);
+            var pause = await PauseCoreAsync(threadId, cancellationToken, requireRunning: true).ConfigureAwait(false);
+            if (threadId is { } requested && pause.Outcome == DapPauseOutcome.NoThreads)
+                return new(null, $"Thread {requested} was not observed by the adapter.", PauseSettled: true);
             if (pause.Outcome != DapPauseOutcome.Acknowledged)
-                return (null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain,
+                return new(null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain,
                     pause.Outcome is DapPauseOutcome.TimedOut or DapPauseOutcome.ProtocolError);
             (int ThreadId, string Context)? stopped;
             try { stopped = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false); }
-            catch (TimeoutException) { return (null, "No pause stop was observed; do not retry automatically.", false, true); }
+            catch (TimeoutException) { return new(null, "No pause stop was observed; do not retry automatically.", Uncertain: true); }
             if (stopped is not { } target || target.ThreadId != pause.ThreadId || !IsStoppedContextCurrent(target.ThreadId, target.Context))
-                return (null, "The stop was not owned by this pause or has changed.", false, false);
+                return new(null, "The stop was not owned by this pause or has changed.");
             var selectedFrame = frameId;
+            string? selectionError = null;
             if (selectedFrame is null)
             {
-                var stack = await GetCallStackAsync(target.ThreadId, 0, 1, true, cancellationToken).ConfigureAwait(false);
-                if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != target.Context)
-                    return (null, "Stopped context changed or no frame is available.", RequiresInspectionDrain(), false);
-                selectedFrame = stack.Frames[0].Id;
+                var stack = await GetCallStackAsync(target.ThreadId, 0, frameName is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit,
+                    true, cancellationToken).ConfigureAwait(false);
+                if (stack.IsRefused || stack.InspectionContextId != target.Context)
+                    return new(null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
+                if (frameName is not null)
+                    (selectedFrame, selectionError) = stack.ResolveNamedEvaluationFrame(frameName, target.ThreadId);
+                else if (stack.Frames.Count == 0)
+                    return new(null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
+                else
+                    selectedFrame = stack.Frames[0].Id;
             }
-            var value = await EvaluateExpressionCoreAsync(target.Context, selectedFrame.Value, expression, null, null,
-                cancellationToken, onEvaluationWriteStarted).ConfigureAwait(false);
-            if (value.Outcome is not (DapEvaluateOutcome.Success or DapEvaluateOutcome.Failed)
-                || !IsStoppedContextCurrent(target.ThreadId, target.Context))
-                return (null, "Evaluation outcome is unknown; do not retry automatically.", RequiresInspectionDrain(), true);
+            if (threadId is not null)
+            {
+                lock (_stateGate)
+                {
+                    if (_quickPauseRecord is null || !IsStoppedContextCurrent(target.ThreadId, target.Context))
+                        return new(null, "The stop was not owned by this pause or has changed.");
+                }
+            }
+
+            DapEvaluateResult? value = null;
+            if (selectedFrame is { } frame)
+            {
+                value = await EvaluateExpressionCoreAsync(target.Context, frame, expression, null, null,
+                    cancellationToken, onEvaluationWriteStarted).ConfigureAwait(false);
+                if (threadId is not null && value.Outcome == DapEvaluateOutcome.Refused)
+                    return new(null, "The stopped context changed before evaluation dispatch.", RequiresInspectionDrain());
+                if (value.Outcome is not (DapEvaluateOutcome.Success or DapEvaluateOutcome.Failed)
+                    || !IsStoppedContextCurrent(target.ThreadId, target.Context))
+                    return new(null, "Evaluation outcome is unknown; do not retry automatically.", RequiresInspectionDrain(), true);
+            }
+            else if (!IsStoppedContextCurrent(target.ThreadId, target.Context))
+                return new(null, "The stop was not owned by this pause or has changed.");
+
             cancellationToken.ThrowIfCancellationRequested();
             var continued = await ContinueCoreAsync(target.ThreadId, cancellationToken, target.Context, null, null, acknowledgementOnly: true).ConfigureAwait(false);
             if (!continued.Acknowledged || continued.Outcome != DapContinueOutcome.TimedOut)
-                return (null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain, true);
-            return value.Outcome == DapEvaluateOutcome.Failed
-                ? (null, QuickEvaluationFailedAfterResume, continued.RequiresDrain, false)
-                : (value, null, continued.RequiresDrain, false);
+                return new(null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain, true);
+            if (value is null || value.Outcome == DapEvaluateOutcome.Failed)
+                return new(null, selectionError ?? QuickEvaluationFailedAfterResume, continued.RequiresDrain, PauseSettled: true);
+            return new(value, null, continued.RequiresDrain, PauseSettled: true, ThreadId: target.ThreadId, FrameId: selectedFrame);
         }
         finally
         {
@@ -1731,6 +1771,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private async Task<DapPauseResult> PauseCoreAsync(int? threadId, CancellationToken cancellationToken, bool requireRunning)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var requestedThread = requireRunning ? threadId : null;
         PauseRecord active;
         lock (_stateGate)
         {
@@ -1756,6 +1797,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
             active = new PauseRecord(_requestTimeout, _stepOverTimeProvider, cancellationToken);
             active.RequireRunning = requireRunning;
+            if (requestedThread is not null) active.ThreadObservationRevision = (_activityContinued, _threadExitRevision);
             if (requireRunning) _quickPauseRecord = active;
             _activePause = active;
         }
@@ -1775,7 +1817,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                             ? new DapPauseResult(DapPauseOutcome.ProtocolError) : active.Outcome ?? DapPauseResult.Refused);
                     }
 
-                    selectedThread ??= _state.CurrentThreadId;
+                    selectedThread = requestedThread is null ? selectedThread ?? _state.CurrentThreadId : null;
                     active.ThreadId = selectedThread;
                 }
 
@@ -1804,7 +1846,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     return CompletePause(active, DapPauseResult.Refused);
                 }
 
-                var discoveredThread = ReadThreads(RequireThreads(response.Body), normalized: null);
+                var discoveredThread = ReadThreads(RequireThreads(response.Body), normalized: null, requestedThread);
                 RemovePending(request);
                 await _callStackAdmissionGate.WaitAsync(active.DeadlineToken).ConfigureAwait(false);
                 try
@@ -1817,7 +1859,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                                 ? new DapPauseResult(DapPauseOutcome.ProtocolError) : active.Outcome ?? DapPauseResult.Refused);
                         }
 
-                        selectedThread = _state.CurrentThreadId ?? discoveredThread;
+                        selectedThread = requestedThread is null ? _state.CurrentThreadId ?? discoveredThread : discoveredThread;
                         if (!selectedThread.HasValue)
                         {
                             return CompletePause(active, new DapPauseResult(DapPauseOutcome.NoThreads));
@@ -1894,7 +1936,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         ReferenceEquals(_activePause, active) && active.Outcome is null && active.ProtocolFailure is null
         && !_inspectionClosed && !IsRetirementRequested && _executionAdmission != ExecutionAdmission.Closing
         && _state.Event is not "exited" and not "terminated"
-        && (!active.RequireRunning || LegacyStateUnderLock().Event == "continued");
+        && (!active.RequireRunning || LegacyStateUnderLock().Event == "continued")
+        && (active.ThreadObservationRevision is not { } revision
+            || revision == (_activityContinued, _threadExitRevision) && ReferenceEquals(_quickPauseRecord, active)
+            && _quickPauseStop?.Task.IsCompleted == false);
 
     private static bool PauseWriteRequiresDrain(PauseRecord active) =>
         active.ProtocolFailure is not null || active.Outcome?.Outcome == DapPauseOutcome.Terminal
@@ -4240,6 +4285,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 InvalidateInspectionContext();
                 break;
             case "thread" when string.Equals(TryGetString(body, "reason"), "exited", StringComparison.Ordinal):
+                lock (_stateGate) _threadExitRevision++;
                 InvalidateInspectionContext();
                 break;
             case "exited":
@@ -6904,6 +6950,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         public PendingRequest? Request { get; set; }
         public int? ThreadId { get; set; }
         public bool RequireRunning { get; set; }
+        public (long Continued, long ThreadExit)? ThreadObservationRevision { get; set; }
         public bool Finalized { get; set; }
         public bool AcknowledgementObserved { get; private set; }
         public DapPauseResult? Outcome { get; private set; }
@@ -7449,6 +7496,25 @@ internal sealed record DapStackFrame(
 internal sealed record DapCallStackResult(
     bool IsRefused, IReadOnlyList<DapStackFrame> Frames, uint? TotalFrames, string? InspectionContextId = null)
 {
+    internal const uint NamedEvaluationFrameLimit = 32;
+
+    internal (int? FrameId, string? Error) ResolveNamedEvaluationFrame(string frameName, int threadId)
+    {
+        int frameId = 0;
+        int matches = 0;
+        for (int index = 0; index < Frames.Count && index < NamedEvaluationFrameLimit; index++)
+        {
+            var frame = Frames[index];
+            if (StringComparer.Ordinal.Equals(frame.Name, frameName))
+            {
+                frameId = frame.Id;
+                matches++;
+            }
+        }
+        return matches == 1 ? (frameId, null) : (null,
+            $"Expected one frame named '{frameName}' on thread {threadId}; found {matches} in the first {NamedEvaluationFrameLimit} frames.");
+    }
+
     internal static DapCallStackResult Refused { get; } = new(true, Array.Empty<DapStackFrame>(), null);
 
     internal static DapCallStackResult Succeeded(
@@ -7525,6 +7591,9 @@ internal sealed record DapEvaluateResult(
     internal static DapEvaluateResult Failed { get; } = new(DapEvaluateOutcome.Failed);
     internal static DapEvaluateResult OutcomeUnknown { get; } = new(DapEvaluateOutcome.OutcomeUnknown);
 }
+
+internal readonly record struct DapQuickEvaluationResult(DapEvaluateResult? Value, string? Error, bool Drain = false,
+    bool Uncertain = false, bool PauseSettled = false, int? ThreadId = null, int? FrameId = null);
 
 internal enum DapSetVariableOutcome { Success, Unsupported, Refused, Failed, OutcomeUnknown }
 

@@ -29,6 +29,13 @@ internal sealed record LegacySmokeV1RestoreStep(string Phase, LegacyFixtureResto
 internal sealed record LegacySmokeV1GroupClearStep(string Phase, string Group)
     : LegacySmokeV1Step(Phase, "instrumentation_group_clear");
 
+internal sealed record LegacySmokeV1StopStep(string Phase) : LegacySmokeV1Step(Phase, "debug.stop");
+
+internal sealed record LegacySmokeV1RegistryCountStep(string Phase) : LegacySmokeV1Step(Phase, "process.registry.count");
+
+internal sealed record LegacySmokeV1EvaluateStep(string Phase, string Expression, int? ThreadId, string? FrameName)
+    : LegacySmokeV1Step(Phase, "debug.evaluate");
+
 internal readonly record struct LegacySmokeV1Teardown(bool Stop, bool Hygiene, bool Reset, LegacyFixtureRestoreRequest[]? Restores = null,
     string[]? Groups = null);
 
@@ -83,7 +90,7 @@ internal static class LegacyRuntimeSmokeV1
          Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(item => item is JsonObject step && OperationName(step) == operation)));
 
     internal static bool RequestsStop(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
-        TryCleanup(root, out var teardown) is null && teardown.Stop;
+        (TryCleanup(root, out var teardown) is null && teardown.Stop || UsesOperation(plan, "debug.stop", "debug.stop"));
 
     internal static JsonObject Validate(JsonObject root)
     {
@@ -224,6 +231,33 @@ internal static class LegacyRuntimeSmokeV1
                 steps.Add(new LegacySmokeV1RestoreStep(phase, new(location, path, text, file)));
                 return null;
             }
+            if (name is "debug.stop" or "process.registry.count" or "debug.evaluate")
+            {
+                if (raw.Any(pair => pair.Key is not ("id" or "name" or "args")))
+                {
+                    invalidArgument = true;
+                    return $"{location} requires legacy name/args syntax";
+                }
+                LegacySmokeV1Step? step = name switch
+                {
+                    "debug.stop" when Only("mode") && (args?["mode"] is null || Text(args?["mode"]) is "" or "graceful") =>
+                        new LegacySmokeV1StopStep(phase),
+                    "process.registry.count" when args is null or { Count: 0 } => new LegacySmokeV1RegistryCountStep(phase),
+                    "debug.evaluate" when Only("expression", "thread_id", "frame_name") &&
+                        Text(args?["expression"]) is { Length: <= 4096 } expression && !string.IsNullOrWhiteSpace(expression) &&
+                        TryThreadId(args?["thread_id"], out var thread) &&
+                        (args?["frame_name"] is null || thread is not null && !string.IsNullOrWhiteSpace(Text(args?["frame_name"]))) =>
+                        new LegacySmokeV1EvaluateStep(phase, expression, thread, Text(args?["frame_name"])),
+                    _ => null,
+                };
+                if (step is null)
+                {
+                    invalidArgument = true;
+                    return $"{location} contains invalid {name} arguments";
+                }
+                steps.Add(step);
+                return null;
+            }
             if (name is not (Checkpoint or AssertSince)) return $"{location} is outside the native v1 operation subset";
 
             string checkpointKey = name == Checkpoint ? "name" : "checkpoint";
@@ -259,6 +293,8 @@ internal static class LegacyRuntimeSmokeV1
             steps.Add(new LegacySmokeV1OutputStep(phase, name, checkpoint, requiredPatterns, forbiddenPatterns, regex, maxMatches));
             return null;
 
+            bool Only(params string[] keys) => args is null || args.All(pair => keys.Contains(pair.Key));
+
             bool Flag(string key, bool fallback)
             {
                 var value = Argument(key, out bool present);
@@ -274,6 +310,17 @@ internal static class LegacyRuntimeSmokeV1
         }
 
         static bool Allowed(string key) => key is "checkpoint" or "required" or "forbidden" or "regex" or "max_matches";
+    }
+
+    private static bool TryThreadId(JsonNode? value, out int? threadId)
+    {
+        threadId = null;
+        if (value is null) return true;
+        if (value is not JsonValue number || number.GetValueKind() != JsonValueKind.Number) return false;
+        var element = number.TryGetValue<JsonElement>(out var raw) ? raw : JsonSerializer.SerializeToElement(number);
+        if (!element.TryGetInt32(out int id) || id <= 0) return false;
+        threadId = id;
+        return true;
     }
 
     private static string? OperationName(JsonObject raw, string? defaultName = null) => raw.ContainsKey("op") ? Text(raw["op"]) switch
@@ -423,6 +470,14 @@ internal static class LegacyRuntimeSmokeV1
                 {
                     failure["result"] = observed.DeepClone();
                     failed.Add(failure);
+                }
+                if (Boolean(observed["outcome_unknown"], out bool unknown) && unknown)
+                {
+                    (status, reason) = ("IMPASSE", Text(observed["reason"]) ?? "runtime smoke operation outcome is unknown");
+                    break;
+                }
+                if (failure is not null)
+                {
                     if (plan.StopOnFailure) { (status, reason) = ("FAIL", "assertion failed"); break; }
                 }
                 else if (stepStatus != "PASS")
@@ -553,6 +608,14 @@ internal static class LegacyRuntimeSmokeV1
             observed = Unavailable(exception.Message);
         }
         var cleanup = CleanupResult(teardown, observed);
+        if (effect?.EvaluationUnresolved == true)
+        {
+            cleanup["status"] = "FAIL";
+            cleanup["failures"]!.AsArray().Add(new JsonObject
+            {
+                ["operation"] = "debug.evaluate", ["reason"] = "evaluation outcome is unconfirmed",
+            });
+        }
         if (effect is not null && fixtures is { HasUnconfirmedWrite: false } && observed.Restores is not null &&
             cleanup["failures"] is JsonArray { Count: > 0 } failures && failures.All(static row => Text(row?["operation"]) == Restore))
             effect.ConfirmedFixtureCleanupRefusal = true;
@@ -591,9 +654,9 @@ internal static class LegacyRuntimeSmokeV1
                 ["operation"] = "runtime_smoke_residue", ["reason"] = "runtime smoke state still owns instrumentation groups",
                 ["remaining_runtime_smoke_state"] = RuntimeState(groups, null),
             });
-        if (teardown.Stop)
+        if (teardown.Stop || observation.StopError is not null)
         {
-            attempted.Add("stop_debug:graceful");
+            if (teardown.Stop) attempted.Add("stop_debug:graceful");
             string? stopError = observation.StopError ?? scopeError;
             debugStop = new JsonObject { ["status"] = stopError is null ? "PASS" : "FAIL", ["mode"] = "graceful" };
             if (stopError is null) debugStop["result"] = new JsonObject { ["success"] = true };

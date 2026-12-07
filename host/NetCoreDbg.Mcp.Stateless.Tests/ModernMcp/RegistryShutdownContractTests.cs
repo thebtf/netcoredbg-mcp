@@ -1606,6 +1606,148 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(false, "unique")]
+    [InlineData(true, "unique")]
+    [InlineData(false, "duplicate")]
+    [InlineData(true, "duplicate")]
+    [InlineData(false, "stale")]
+    public async Task LegacyRuntimeSmoke_V1NamedOperationsObserveAndStopOriginalDebugger(bool running, string stackCase)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const int thread = 2;
+        var stackMode = stackCase switch
+        {
+            "duplicate" => "full-stack-with-total-frames",
+            "stale" => "hold-then-continued-restop",
+            _ => "empty-name-source-reference",
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop",
+            StackTraceResponseMode: stackMode,
+            PauseResponseMode: "ack-before-stopped-held", PauseEventThreadId: thread, NextResponseMode: "continue-ack-only",
+            SuppressLifecycleEvents: running));
+        harness.EnableLegacyCompat();
+        const string owner = "v1-named-operations-owner";
+        const int frame = 2;
+        var frameName = stackCase == "unique" ? "source-reference-only" : "frame";
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(deadline.Token));
+        static JsonObject Input(params JsonObject[] steps) => new()
+        {
+            ["plan"] = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v1", ["assertions"] = new JsonArray(steps) },
+        };
+        static JsonObject Named(string name, JsonObject? args = null) => new()
+        {
+            ["name"] = name,
+            ["args"] = args ?? new JsonObject(),
+        };
+        static JsonObject Evaluate(int thread, string frameName) => Named("debug.evaluate", new JsonObject
+        {
+            ["expression"] = "6 * 7", ["thread_id"] = thread, ["frame_name"] = frameName,
+        });
+
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = !running,
+        }, "v1-named-launch");
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        if (running) harness.Fixture.ReleasePauseStoppedEvent();
+        else await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-named-barrier");
+        var startup = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "startup");
+        using var adapter = Process.GetProcessById(Assert.IsType<int>(startup.ProcessId));
+
+        foreach (var invalid in new[]
+        {
+            Named("debug.stop", new JsonObject { ["mode"] = "force" }),
+            new JsonObject { ["op"] = "debug.stop" },
+            Named("debug.evaluate", new JsonObject { ["expression"] = "6 * 7", ["thread_id"] = thread, ["frame_id"] = frame }),
+            Named("debug.evaluate", new JsonObject { ["expression"] = "6 * 7", ["frame_name"] = frameName }),
+            Evaluate(0, frameName),
+            Named("debug.evaluate", new JsonObject { ["expression"] = "6 * 7", ["thread_id"] = 2.5, ["frame_name"] = frameName }),
+        })
+        {
+            var validation = await Call("runtime_smoke_validate_plan", Input(invalid), "v1-named-invalid");
+            Assert.False((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        }
+        var mismatches = new List<(JsonObject Step, string Reason)> { (Evaluate(thread + 1, frameName), "was not observed") };
+        if (stackCase == "stale")
+        {
+            harness.Fixture.ReleaseStackTraceResponse();
+            mismatches.Add((Evaluate(thread, frameName), "context changed before frame selection"));
+        }
+        else
+        {
+            mismatches.Add((Evaluate(thread, frameName.ToUpperInvariant()), "found 0 in the first 32 frames"));
+            if (stackCase == "duplicate") mismatches.Add((Evaluate(thread, frameName), "found 32 in the first 32 frames"));
+        }
+        foreach (var (mismatch, reason) in mismatches)
+        {
+            var refused = await Call("run_runtime_smoke", Input(mismatch, Named("debug.stop")), "v1-named-refused");
+            Assert.Equal("FAIL", (string?)refused["data"]?["status"]);
+            var failed = Assert.Single(Assert.IsType<JsonArray>(refused["data"]?["failed_assertions"]));
+            Assert.Equal("BLOCKED", (string?)failed?["result"]?["status"]);
+            Assert.Contains(reason, (string?)failed?["result"]?["reason"]);
+        }
+        var refusedEffects = await harness.Fixture.ReadTranscriptAsync();
+        Assert.DoesNotContain(refusedEffects, entry => entry.Kind == "request" && entry.Command is "evaluate" or "disconnect");
+        int expectedPauses = !running ? 0 : stackCase == "duplicate" ? 2 : 1;
+        Assert.Equal(expectedPauses, refusedEffects.Count(entry => entry.Kind == "request" && entry.Command == "pause"));
+        Assert.Equal(expectedPauses, refusedEffects.Count(entry => entry.Kind == "request" && entry.Command == "continue"));
+        if (stackCase != "unique")
+        {
+            var cleanup = await Call("run_runtime_smoke", Input(Named("debug.stop")), "v1-named-refused-cleanup");
+            Assert.Equal("PASS", (string?)cleanup["data"]?["status"]);
+            return;
+        }
+
+        var input = Input(Evaluate(thread, frameName), Named("process.registry.count"),
+            Named("debug.stop", new JsonObject { ["mode"] = "graceful" }), Named("process.registry.count"));
+        var reply = await Call("run_runtime_smoke", input, "v1-named-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+        Assert.Equal(4, (int?)result["action_count"]);
+        var completed = Assert.IsType<JsonArray>(result["completed_steps"]);
+        Assert.Equal(new[] { "debug.evaluate", "process.registry.count", "debug.stop", "process.registry.count" },
+            completed.Select(step => (string?)step?["name"]));
+        Assert.All(completed, step => Assert.Equal("PASS", (string?)step?["status"]));
+        var evaluated = completed[0]?["result"];
+        Assert.Equal("42", (string?)evaluated?["value"]);
+        Assert.Equal("int", (string?)evaluated?["type"]);
+        Assert.Equal(0, (int?)evaluated?["result"]?["variablesReference"]);
+        Assert.Equal(thread, (int?)evaluated?["thread_id"]);
+        Assert.Equal(frame, (int?)evaluated?["frame_id"]);
+        Assert.Equal(thread, (int?)evaluated?["result"]?["thread_id"]);
+        Assert.Equal(frame, (int?)evaluated?["result"]?["frame_id"]);
+        var before = completed[1]?["result"];
+        Assert.True((int?)before?["count"] > 0);
+        Assert.Equal(1, (int?)before?["remaining_owners"]);
+        Assert.Contains(Assert.IsType<JsonArray>(before?["alive"]), entry => (bool?)entry?["alive"] == true &&
+            (OperatingSystem.IsWindows() ? (int?)entry?["pid"] == adapter.Id : (string?)entry?["role"] == "adapter_guardian"));
+        Assert.True((bool?)completed[2]?["result"]?["result"]?["success"]);
+        Assert.True(adapter.HasExited);
+        var after = completed[3]?["result"];
+        Assert.Equal(0, (int?)after?["count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(after?["alive"]));
+        Assert.Equal(0, (int?)after?["remaining_owners"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync())
+            .Where(entry => entry.Kind == "request" && entry.Command is "evaluate" or "disconnect").ToArray();
+        Assert.Equal(new[] { "evaluate", "disconnect" }, effects.Select(entry => entry.Command));
+        using var evaluation = JsonDocument.Parse(Assert.IsType<string>(effects[0].Arguments));
+        Assert.Equal(frame, evaluation.RootElement.GetProperty("frameId").GetInt32());
+        Assert.Equal("6 * 7", evaluation.RootElement.GetProperty("expression").GetString());
+        var selection = (await harness.Fixture.ReadTranscriptAsync())
+            .Where(entry => entry.Kind == "request" && entry.Command is "pause" or "stackTrace" or "continue").ToArray();
+        Assert.Equal(running ? new[] { "pause", "stackTrace", "continue", "pause", "stackTrace", "continue" }
+            : new[] { "stackTrace", "stackTrace" }, selection.Select(entry => entry.Command));
+        Assert.All(selection, entry =>
+        {
+            using var arguments = JsonDocument.Parse(Assert.IsType<string>(entry.Arguments));
+            Assert.Equal(thread, arguments.RootElement.GetProperty("threadId").GetInt32());
+        });
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke(bool expireOwner)

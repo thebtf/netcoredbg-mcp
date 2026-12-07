@@ -565,6 +565,7 @@ internal static partial class Program
         private string? _legacyInspectionContextId;
         private string? _legacyInspectionMuxId;
         private int? _legacyCurrentFrameId;
+        private int? _legacyInspectionThreadId;
         private long _legacyInspectionRevision;
         private readonly LegacyResourceOwner _legacyResources = new();
 
@@ -2818,6 +2819,8 @@ internal static partial class Program
                         _legacyInspectionContextId = stackContext;
                         _legacyInspectionMuxId = muxId;
                         _legacyCurrentFrameId = frames[0].GetProperty("id").GetInt32();
+                        _legacyInspectionThreadId = arguments.TryGetValue("thread_id", out var stackThread) &&
+                            JsonIntegerInput.TryRead(stackThread, out var threadNumber) ? (int)threadNumber : stackState.CurrentThreadId;
                         _legacyResources.SignalSession(sessionId, "state");
                     }
                     return content.TryGetProperty("source_context", out var sourceContext)
@@ -4211,18 +4214,18 @@ internal static partial class Program
 
             var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
             var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan)
-                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId) : null;
+                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId) : default;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
             {
-                V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup!.FinishV1!(teardown, fixtures)) : null,
+                V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup.Scope.FinishV1!(teardown, fixtures)) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
                 FixtureProjectRoot = fixtureProjectRoot,
                 DiagnosticProjectRoot = projectRoot,
-                PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
-                    ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry(), () => cleanup!.ClearTraceLog()) : null,
+                PlanCleanup = cleanup.Scope is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
+                    ? new(() => cleanup.Scope.Stop(), () => cleanup.Scope.ObserveRegistry(), () => cleanup.Scope.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
                     id => tracepoints?.HasHit(id) == true, probes => tracepoints!.Remove(probes),
                     id => tracepoints?.RemoveExact(id) ?? Task.FromResult(new LegacyRuntimeSmokeTracepointCleanup(0, "The plan has no original debug session for tracepoint cleanup.")),
@@ -4261,6 +4264,18 @@ internal static partial class Program
                     }
                     finally { _legacyGate.Release(); }
                 }
+                if (step is LegacySmokeV1StopStep)
+                {
+                    var stopError = await cleanup.StopV1!(token).ConfigureAwait(false);
+                    return stopError is null
+                        ? new JsonObject { ["status"] = "PASS", ["mode"] = "graceful", ["result"] = new JsonObject { ["success"] = true } }
+                        : new JsonObject { ["status"] = "FAIL", ["mode"] = "graceful", ["reason"] = stopError };
+                }
+                if (step is LegacySmokeV1RegistryCountStep)
+                    return await cleanup.CountV1!(token).ConfigureAwait(false);
+                if (step is LegacySmokeV1EvaluateStep evaluation)
+                    return await ObserveLegacySmokeEvaluationAsync(evaluation.Expression, null, generation, sessionId, owner,
+                        runEffect, token, evaluation).ConfigureAwait(false);
                 var launch = (LegacySmokeV1LaunchStep)step;
                 var (data, error) = await Launch(launch.Arguments, runEffect, token).ConfigureAwait(false);
                 return error is null
@@ -4321,7 +4336,7 @@ internal static partial class Program
                             if (sessionId is null && generation != _legacySessionGeneration)
                             {
                                 runEffect.BaselineCleanupUnconfirmed = _legacySessionId is not null || !LegacyIdleCleanupConfirmed();
-                                if (cleanup is not null && !runEffect.BaselineCleanupUnconfirmed)
+                                if (cleanup.Scope is not null && !runEffect.BaselineCleanupUnconfirmed)
                                     cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner, sequential: v1, requestId);
                             }
                         }
@@ -4343,7 +4358,7 @@ internal static partial class Program
             {
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
-                if (cleanup is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId);
+                if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId);
                 if (v1) return;
                 if (hasTracepoints) tracepoints = CreateLegacySmokeTracepointScope(generation, sessionId, owner);
                 lock (_lifetimeGate)
@@ -4363,7 +4378,7 @@ internal static partial class Program
             {
                 BaselineHygiene = hygiene,
                 FixtureProjectRoot = fixtureProjectRoot,
-                PlanCleanup = planCleanup ? CreateLegacySmokeCleanupScope(generation, sessionId, owner) : null,
+                PlanCleanup = planCleanup ? CreateLegacySmokeCleanupScope(generation, sessionId, owner).Scope : null,
                 Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner) : null,
                 ProcessMetric = processMetrics ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
             };
@@ -4642,24 +4657,32 @@ internal static partial class Program
             return cleared;
         }
 
-        private LegacyRuntimeSmokeCleanupScope CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false, RequestId requestId = default)
+        private (LegacyRuntimeSmokeCleanupScope Scope, Func<CancellationToken, Task<string?>>? StopV1, Func<CancellationToken, Task<JsonObject>>? CountV1)
+            CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false, RequestId requestId = default)
         {
             const string uncertain = "Debug session cleanup is unconfirmed.";
             const string changed = "Debug session changed before runtime smoke cleanup.";
+            string? stopFailure = null;
+            bool stoppedOriginal = false;
 
             bool HasScope() => generation == _legacySessionGeneration && sessionId == _legacySessionId &&
                 !_legacyStarting && !_legacySessionStopActive && !_legacyAttachClosing &&
                 (sessionId is null || _legacyHasOwner && _legacyOwner == owner);
 
-            async Task<string?> Stop()
+            async Task<string?> Stop(CancellationToken token)
             {
-                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                try { return await StopUnderGate().ConfigureAwait(false); }
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    return await StopUnderGate().ConfigureAwait(false);
+                }
                 finally { _legacyGate.Release(); }
             }
 
             async Task<string?> StopUnderGate()
             {
+                if (stopFailure is not null) return stopFailure;
                 if (!HasScope()) return changed;
                 if (_legacyBreakpointSessionId is not null) return "A breakpoint update is still settling.";
                 if (sessionId is null)
@@ -4672,11 +4695,24 @@ internal static partial class Program
                 if (_legacyAttachSession is not null) return "CLR detach is unconfirmed; use the explicit attached-session stop.";
                 RetireLegacyWpfScope();
                 if (_slots.TryGetValue(sessionId, out var slot)) _ = slot.RevokeStealthRestore();
-                var stopped = await StopLegacyLaunchUnderGateAsync(sessionId, LegacyRequest(StopDebug, sessionId, null)).ConfigureAwait(false);
+                CallToolResult stopped;
+                try
+                {
+                    stopped = await StopLegacyLaunchUnderGateAsync(sessionId, LegacyRequest(StopDebug, sessionId, null)).ConfigureAwait(false);
+                }
+                catch (Exception) when (sequential)
+                {
+                    return stopFailure = uncertain;
+                }
                 generation = _legacySessionGeneration;
                 if (stopped.IsError == true)
-                    return stopped.StructuredContent is { } failure && failure.TryGetProperty("error", out var error)
-                        ? error.GetString() ?? uncertain : uncertain;
+                {
+                    var error = stopped.StructuredContent is { } failure && failure.TryGetProperty("error", out var code)
+                        ? code.GetString() ?? uncertain : uncertain;
+                    if (sequential) stopFailure = error;
+                    return error;
+                }
+                stoppedOriginal = true;
                 sessionId = null;
                 return null;
             }
@@ -4690,7 +4726,7 @@ internal static partial class Program
                 {
                     string? scopeError = !HasScope() ? changed : sessionId is null && !LegacyIdleCleanupConfirmed() ? uncertain : null;
                     if (scopeError is not null)
-                        return new(teardown.Stop ? scopeError : null, teardown.Reset ? scopeError : null, scopeError, null, null, null);
+                        return new(stopFailure ?? (teardown.Stop ? scopeError : null), teardown.Reset ? scopeError : null, scopeError, null, null, null);
 
                     JsonObject[]? groupClears = null;
                     if (teardown.Groups is { } groups)
@@ -4702,7 +4738,7 @@ internal static partial class Program
                                 : new JsonObject { ["status"] = "FAIL", ["reason"] = changed, ["group"] = groups[index] };
                     }
                     var groupsBefore = _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray();
-                    var stopError = teardown.Stop ? await StopUnderGate().ConfigureAwait(false) : null;
+                    var stopError = teardown.Stop ? await StopUnderGate().ConfigureAwait(false) : stopFailure;
                     LegacyFixtureRestoreOutcome[]? restored = null;
                     if (fixtures is not null && teardown.Restores is { } requests)
                     {
@@ -4741,25 +4777,55 @@ internal static partial class Program
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 try
                 {
-                    if (!HasScope()) return (null, changed);
-                    if (sessionId is null)
-                        return LegacyIdleCleanupConfirmed() ? (0, null) : (null, uncertain);
-                    NetCoreDbgSession session;
-                    lock (_lifetimeGate)
-                    {
-                        if (_shutdownRequested || HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _buildActive || _starts != 0 ||
-                            !_ownedSlots.TryGetValue(sessionId, out var owned)) return (null, uncertain);
-                        session = owned.Session;
-                    }
-                    var observations = session.CaptureLegacyProcessObservations(out var complete);
-                    if (!complete || observations.Any(static process => process.Alive is null)) return (null, uncertain);
-                    int alive = observations.Count(static process => process.Alive == true);
-                    if (alive > 0) return (alive, null);
-                    lock (_lifetimeGate)
-                        return _ownedSlots.ContainsKey(sessionId) ? (null, uncertain) : (0, null);
+                    var (observations, owners, error) = ObserveRegistryUnderGate();
+                    if (error is not null) return (null, error);
+                    int alive = observations!.Count(static process => process.Alive == true);
+                    return alive == 0 && owners != 0 ? (null, uncertain) : (alive, null);
                 }
                 finally { _legacyGate.Release(); }
             }
+            async Task<JsonObject> Count(CancellationToken token)
+            {
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    // A completed retirement proves zero for the original owner, even if a successor is admitted.
+                    var (observations, owners, error) = stoppedOriginal ? (Array.Empty<LegacyObservedProcess>(), 0, (string?)null)
+                        : ObserveRegistryUnderGate();
+                    if (error is not null) return new JsonObject { ["status"] = "BLOCKED", ["reason"] = error };
+                    var alive = observations!.Where(process => process.Alive == true).Select(process =>
+                        new LegacyProcessEntry(process.Pid, process.Role, process.Program, sessionId, process.RegisteredAt, true)).ToArray();
+                    bool retained = alive.Length == 0 && owners != 0;
+                    var result = new JsonObject
+                    {
+                        ["status"] = retained ? "FAIL" : "PASS", ["count"] = alive.Length,
+                        ["alive"] = JsonSerializer.SerializeToNode(alive), ["remaining_owners"] = owners,
+                    };
+                    if (retained) result["reason"] = "No live observations, but trusted process owners remain registered";
+                    return result;
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            (LegacyObservedProcess[]? Observations, int Owners, string? Error) ObserveRegistryUnderGate()
+            {
+                if (!HasScope()) return (null, 0, changed);
+                if (sessionId is null)
+                    return LegacyIdleCleanupConfirmed() ? ([], 0, null) : (null, 0, uncertain);
+                NetCoreDbgSession session;
+                lock (_lifetimeGate)
+                {
+                    if (_shutdownRequested || HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _buildActive || _starts != 0 ||
+                        !_ownedSlots.TryGetValue(sessionId, out var owned)) return (null, 0, uncertain);
+                    session = owned.Session;
+                }
+                var observations = session.CaptureLegacyProcessObservations(out var complete);
+                if (!complete || observations.Any(static process => process.Alive is null)) return (null, 0, uncertain);
+                lock (_lifetimeGate)
+                    return (observations, _ownedSlots.ContainsKey(sessionId) ? 1 : 0, null);
+            }
+
             async Task<string?> ClearOwnedTraceLog()
             {
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -4773,7 +4839,11 @@ internal static partial class Program
                 finally { _legacyGate.Release(); }
             }
 
-            return new(Stop, ObserveRegistry, ClearOwnedTraceLog) { FinishV1 = sequential ? FinishV1 : null };
+            var scope = new LegacyRuntimeSmokeCleanupScope(() => Stop(CancellationToken.None), ObserveRegistry, ClearOwnedTraceLog)
+            {
+                FinishV1 = sequential ? FinishV1 : null,
+            };
+            return (scope, sequential ? Stop : null, sequential ? Count : null);
         }
 
         private async ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?> CaptureLegacySmokeProcessMetricAsync(
@@ -4803,7 +4873,8 @@ internal static partial class Program
                 "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
                     (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken),
                     token, effect?.DiagnosticLaunch),
-                "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe, generation, sessionId, owner, effect, token),
+                "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe["expression"]!.GetValue<string>(),
+                    probe["name"]?.GetValue<string>(), generation, sessionId, owner, effect, token),
                 _ => ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token),
             };
         }
@@ -4935,25 +5006,24 @@ internal static partial class Program
         }
 
 
-        private async Task<JsonObject> ObserveLegacySmokeEvaluationAsync(JsonObject probe, long generation,
-            string? sessionId, string? owner, LegacyRuntimeSmokeEffect effect, CancellationToken cancellationToken)
+        private async Task<JsonObject> ObserveLegacySmokeEvaluationAsync(string expression, string? name, long generation,
+            string? sessionId, string? owner, LegacyRuntimeSmokeEffect effect, CancellationToken cancellationToken,
+            LegacySmokeV1EvaluateStep? legacyStep = null)
         {
-            var expression = probe["expression"]!.GetValue<string>();
-            var name = probe["name"]?.GetValue<string>();
-            var observed = new JsonObject
+            var observed = new JsonObject { ["status"] = "BLOCKED", ["value"] = null };
+            if (legacyStep is null)
             {
-                ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate",
-                ["status"] = "BLOCKED",
-                ["value"] = null,
-            };
+                observed["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate";
+                observed["kind"] = "debug.evaluate";
+            }
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;
             var compositeHeld = false;
             try
             {
                 if (_legacySessionGeneration != generation || _legacySessionId != sessionId || sessionId is null ||
-                    _legacyStarting || _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != owner))
+                    _legacyStarting || _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != owner) ||
+                    (legacyStep is not null && (!_legacyHasOwner || _legacySessionStopActive)))
                 {
                     observed["reason"] = "No current owned debug session.";
                     return observed;
@@ -4972,12 +5042,12 @@ internal static partial class Program
                     _legacyGate.Release();
                     gateHeld = false;
                     var close = false;
-                    (DapEvaluateResult? Value, string? Error, bool Drain, bool Uncertain) evaluated;
+                    DapQuickEvaluationResult evaluated;
                     try
                     {
                         using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
-                        evaluated = await runningSession.QuickEvaluateAsync(expression, null, operation.Token,
-                            effect.MarkEvaluationDispatched).ConfigureAwait(false);
+                        evaluated = await runningSession.QuickEvaluateForSmokeAsync(expression, legacyStep?.ThreadId, legacyStep?.FrameName,
+                            operation.Token, effect.MarkEvaluationDispatched).ConfigureAwait(false);
                         close = evaluated.Drain;
                     }
                     catch (Exception exception)
@@ -4985,7 +5055,7 @@ internal static partial class Program
                         close = runningSession.RequiresInspectionDrain() || exception is DapPauseCanceledException { RequiresDrain: true }
                             or DapContinueCanceledException { RequiresDrain: true } || exception is not OperationCanceledException;
                         if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested) throw;
-                        evaluated = (null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close, true);
+                        evaluated = new(null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close, true);
                     }
                     finally
                     {
@@ -4997,38 +5067,125 @@ internal static partial class Program
                     gateHeld = true;
                     if (evaluated.Uncertain || _legacySessionGeneration != generation || _legacySessionId != sessionId ||
                         _legacyStarting || _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != owner) ||
+                        (legacyStep is not null && (!_legacyHasOwner || _legacySessionStopActive)) ||
                         !_sessions.TryGetValue(sessionId, out var currentRunning) || !ReferenceEquals(currentRunning, runningSession))
                     {
                         observed["status"] = "IMPASSE";
-                        observed["reason"] = "Evaluation outcome is unknown; it may have executed. Do not retry automatically.";
+                        observed["reason"] = legacyStep?.ThreadId is not null && !effect.EvaluationUnresolved
+                            ? evaluated.Error ?? "Debug session changed during thread selection. Do not retry automatically."
+                            : "Evaluation outcome is unknown; it may have executed. Do not retry automatically.";
                         observed["outcome_unknown"] = true;
                         return observed;
                     }
-                    if (pauseRevision == _legacyTracePauseRevision &&
-                        (evaluated.Error is null || evaluated.Error == NetCoreDbgSession.QuickEvaluationFailedAfterResume))
+                    if (pauseRevision == _legacyTracePauseRevision && evaluated.PauseSettled)
                         _legacyTracePauseVeto = false;
                     if (evaluated.Error is { } error)
                     {
-                        observed["reason"] = error;
+                        if (legacyStep?.ThreadId is not null && effect.EvaluationUnresolved)
+                        {
+                            observed["status"] = "IMPASSE";
+                            observed["reason"] = "Evaluation failed and may have executed. Do not retry automatically.";
+                            observed["outcome_unknown"] = true;
+                        }
+                        else observed["reason"] = error;
                         return observed;
                     }
-                    observed["status"] = "PASS";
-                    observed["value"] = evaluated.Value!.Result;
-                    return observed;
+                    var quickValue = evaluated.Value!;
+                    return Success(quickValue.Result!, quickValue.Type, quickValue.VariablesReference,
+                        legacyStep?.ThreadId is null ? null : evaluated.ThreadId, evaluated.FrameId);
                 }
-                if (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId is null || _legacyCurrentFrameId is null ||
-                    !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner) || !_sessions.TryGetValue(sessionId, out var session))
+                if (!_sessions.TryGetValue(sessionId, out var session))
                 {
-                    observed["reason"] = "Call get_call_stack for the current stopped context first.";
+                    observed["reason"] = "No current owned debug session.";
                     return observed;
                 }
-                var context = _legacyInspectionContextId;
-                var frame = _legacyCurrentFrameId.Value;
                 var revision = _legacyInspectionRevision;
-                if (session.CaptureInspectionState(context) is null)
+                int? observedThread = null;
+                string context;
+                int frame;
+                if (legacyStep is { ThreadId: { } thread, FrameName: { } frameName })
                 {
-                    observed["reason"] = "No current stopped frame.";
-                    return observed;
+                    if (session.CaptureStoppedContext() is not { } stopped ||
+                        !_slots.TryGetValue(sessionId, out var slot) || slot.TryAcquire() is not { } lease)
+                    {
+                        observed["reason"] = "No current stopped stack is available for evaluation.";
+                        return observed;
+                    }
+                    context = stopped.Context;
+                    _legacyCompositeEvaluations++;
+                    compositeHeld = true;
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    DapCallStackResult stack;
+                    var close = false;
+                    try
+                    {
+                        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
+                        var threads = await session.GetThreadsAsync(operation.Token).ConfigureAwait(false);
+                        if (threads.IsRefused || !threads.Threads.Any(candidate => candidate.Id == thread))
+                        {
+                            observed["reason"] = $"Thread {thread} was not observed by the adapter.";
+                            return observed;
+                        }
+                        if (session.CaptureInspectionState(context) is null)
+                        {
+                            observed["reason"] = "The stopped context changed before frame selection.";
+                            return observed;
+                        }
+                        stack = await session.GetCallStackAsync(thread, 0, DapCallStackResult.NamedEvaluationFrameLimit, true,
+                            operation.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception)
+                    {
+                        close = true;
+                        observed["reason"] = "The adapter did not return a usable stopped stack.";
+                        return observed;
+                    }
+                    finally
+                    {
+                        lease.Dispose();
+                        if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+                    }
+                    await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    gateHeld = true;
+                    if (!CurrentStoppedSession(context) || stack.IsRefused || stack.InspectionContextId != context)
+                    {
+                        observed["reason"] = "The requested thread has no current stopped stack or the context changed before frame selection.";
+                        return observed;
+                    }
+                    var (selectedFrame, selectionError) = stack.ResolveNamedEvaluationFrame(frameName, thread);
+                    if (selectedFrame is not { } selected)
+                    {
+                        observed["reason"] = selectionError;
+                        return observed;
+                    }
+                    frame = selected;
+                    observedThread = thread;
+                }
+                else
+                {
+                    if (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId is null || _legacyCurrentFrameId is null ||
+                        !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner))
+                    {
+                        observed["reason"] = "Call get_call_stack for the current stopped context first.";
+                        return observed;
+                    }
+                    context = _legacyInspectionContextId;
+                    frame = _legacyCurrentFrameId.Value;
+                    if (legacyStep?.ThreadId is { } requested && requested != _legacyInspectionThreadId)
+                    {
+                        observed["reason"] = "The requested thread does not match the current stopped stack.";
+                        return observed;
+                    }
+                    if (session.CaptureInspectionState(context) is null)
+                    {
+                        observed["reason"] = "No current stopped frame.";
+                        return observed;
+                    }
                 }
                 var request = LegacyRequest(EvaluateExpression, sessionId, new Dictionary<string, JsonElement>
                 {
@@ -5036,19 +5193,25 @@ internal static partial class Program
                     ["frameId"] = JsonSerializer.SerializeToElement(frame),
                     ["expression"] = JsonSerializer.SerializeToElement(expression),
                 });
-                _legacyCompositeEvaluations++;
-                compositeHeld = true;
+                if (!compositeHeld)
+                {
+                    _legacyCompositeEvaluations++;
+                    compositeHeld = true;
+                }
                 _legacyGate.Release();
                 gateHeld = false;
                 var result = await EvaluateExpressionCoreAsync(request, cancellationToken, effect).ConfigureAwait(false);
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 gateHeld = true;
-                if (_legacySessionGeneration != generation || _legacySessionId != sessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing ||
-                    (_legacyHasOwner && _legacyOwner != owner) || _legacyInspectionRevision != revision ||
-                    _legacyInspectionSessionId != sessionId || _legacyInspectionContextId != context || _legacyCurrentFrameId != frame ||
-                    !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner) || !_sessions.TryGetValue(sessionId, out var current) ||
-                    !ReferenceEquals(current, session) || session.CaptureInspectionState(context) is null)
+                if (!CurrentStoppedSession(context) || (observedThread is null &&
+                    (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId != context || _legacyCurrentFrameId != frame ||
+                     !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner))))
                 {
+                    if (observedThread is not null && !effect.EvaluationUnresolved)
+                    {
+                        observed["reason"] = "The stopped context changed before evaluation dispatch.";
+                        return observed;
+                    }
                     observed["status"] = "IMPASSE";
                     observed["reason"] = "Evaluation outcome is unknown; it may have executed. Do not retry automatically.";
                     observed["outcome_unknown"] = true;
@@ -5087,9 +5250,15 @@ internal static partial class Program
                     observed["outcome_unknown"] = true;
                     return observed;
                 }
-                observed["status"] = "PASS";
-                observed["value"] = value.GetString();
-                return observed;
+                return Success(value.GetString()!, content.GetProperty("type").GetString(),
+                    content.GetProperty("variablesReference").GetInt32(), observedThread, frame);
+
+                bool CurrentStoppedSession(string inspectionContext) =>
+                    _legacySessionGeneration == generation && _legacySessionId == sessionId && !_legacyStarting && !_legacyStopping &&
+                    !_legacyAttachClosing && (!_legacyHasOwner || _legacyOwner == owner) && _legacyInspectionRevision == revision &&
+                    (legacyStep is null || _legacyHasOwner && !_legacySessionStopActive) &&
+                    _sessions.TryGetValue(sessionId, out var current) && ReferenceEquals(current, session) &&
+                    session.CaptureInspectionState(inspectionContext) is not null;
             }
             finally
             {
@@ -5101,6 +5270,27 @@ internal static partial class Program
                         _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
                 _legacyGate.Release();
+            }
+
+            JsonObject Success(string result, string? type, int variablesReference, int? threadId, int? frameId)
+            {
+                observed["status"] = "PASS";
+                observed["value"] = result;
+                if (legacyStep is not null)
+                {
+                    effect.MarkEvaluationResolved();
+                    observed["type"] = type;
+                    var value = new JsonObject { ["result"] = result, ["type"] = type, ["variablesReference"] = variablesReference };
+                    if (threadId is > 0)
+                    {
+                        value["thread_id"] = threadId.Value;
+                        observed["thread_id"] = threadId.Value;
+                        if (frameId is { } selectedFrame) value["frame_id"] = selectedFrame;
+                        if (frameId is > 0) observed["frame_id"] = frameId.Value;
+                    }
+                    observed["result"] = value;
+                }
+                return observed;
             }
         }
 
