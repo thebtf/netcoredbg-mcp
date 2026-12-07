@@ -82,7 +82,7 @@ public static partial class GridCommands
             ["next_step"] = "Use a DataGrid that exposes the requested row through UIA row evidence, increase max_scrolls, or provide a visible setup step."
         };
 
-    internal sealed record RowMatch(AutomationElement Element, JsonObject Row);
+    internal sealed record RowMatch(AutomationElement Element, JsonObject Row, int[]? ObservedId = null);
 
     private sealed record RowSearchResult(
         RowMatch? Match,

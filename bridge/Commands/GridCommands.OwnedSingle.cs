@@ -79,7 +79,7 @@ public static partial class GridCommands
                     return ViewportText(lookup["status"]) is "AMBIGUOUS" or "UNSUPPORTED"
                         ? SingleRefusal(lookup, request) : Changed();
                 if (!SameOwnedVisibilityRow(state.ProjectedRow!, match!.Row) ||
-                    !SameOwnedSingle(range, NativeUiInvokeCommand.ReadRuntimeId(match.Element), match.Row))
+                    !SameOwnedSingle(range, match.ObservedId!, match.Row))
                     return Changed();
                 if (ViewportTrue(request["ensure_visible"]))
                 {
@@ -96,7 +96,7 @@ public static partial class GridCommands
                 if (lookup is not null)
                     return WithVisibility(SingleRefusal(lookup, request), skipped: true);
                 if (visibleRow is not { } shown ||
-                    !shown.Id.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(match!.Element)) ||
+                    !shown.Id.AsSpan().SequenceEqual(match!.ObservedId) ||
                     !SameOwnedVisibilityRow(shown.Row, match.Row) ||
                     !JsonNode.DeepEquals(visibility!["resolved_row"], resolved))
                     return Changed();
@@ -104,7 +104,7 @@ public static partial class GridCommands
                     return WithVisibility(SingleRefusal(refusal, request, resolved), skipped: true);
                 var rebound = ResolveOwnedVisibleRow(grid, newScope(), request, out var current);
                 if (rebound is not null || !SameOwnedVisibilityRow(match.Row, current!.Row) ||
-                    !SameOwnedSingle(range!, NativeUiInvokeCommand.ReadRuntimeId(current.Element), current.Row))
+                    !SameOwnedSingle(range!, current.ObservedId!, current.Row))
                     return Changed();
                 match = current;
             }
@@ -145,13 +145,13 @@ public static partial class GridCommands
     {
         range = null;
         var ordinal = match.Row["index"]!.GetValue<int>();
-        var id = NativeUiInvokeCommand.ReadRuntimeId(match.Element);
+        var id = match.ObservedId!;
         if (PrepareOwnedRange(grid, scope, ordinal, ordinal, out var binding) is { } refusal)
             return refusal;
         var (columns, _) = OwnedVisibilityColumns(request);
-        var current = BuildRow(match.Element, ordinal, columns, ColumnHeaders(grid, scope), scope);
-        if (!SameOwnedSingle(binding!, id, match.Row) || !SameOwnedVisibilityRow(match.Row, current) ||
-            !JsonNode.DeepEquals(match.Row["row_index"], current["row_index"]))
+        var current = ReadOwnedVisibilityRow(match.Element, ordinal, columns, ColumnHeaders(grid, scope), scope);
+        if (!SameOwnedSingle(binding!, id, match.Row) || !id.AsSpan().SequenceEqual(current.ObservedId) ||
+            !SameOwnedVisibilityRow(match.Row, current.Row) || !JsonNode.DeepEquals(match.Row["row_index"], current.Row["row_index"]))
             return OwnedRangeRefusal("BLOCKED", "grid or requested row changed before selection");
         range = binding;
         return null;

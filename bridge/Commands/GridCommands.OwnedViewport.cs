@@ -16,10 +16,8 @@ public static partial class GridCommands
         var column = ViewportText(identity?["column"]);
         var columns = OwnedIdentityColumns(identity);
         columns.RemoveAll(string.IsNullOrWhiteSpace);
-        var rows = ScopedGridRows(grid, scope);
-        var snapshot = VisibleRowsResult(grid, gridPattern.RowCount.Value, rows, columns, scope);
-        var observedRows = snapshot["visible_rows"]!.AsArray();
-        if (ViewportBounds(snapshot["grid_bounds"]) is not { } viewport)
+        var snapshot = ReadOwnedVisibilityView(grid, scope, gridPattern.RowCount.Value, columns);
+        if (ViewportBounds(snapshot.Bounds) is not { } viewport)
         {
             return new JsonObject
             {
@@ -36,10 +34,10 @@ public static partial class GridCommands
         var identityStrategy = column is null
             ? new JsonObject { ["kind"] = "row_evidence" }
             : new JsonObject { ["kind"] = "configured_column", ["column"] = column };
-        for (var indexInTree = 0; indexInTree < rows.Length; indexInTree++)
+        foreach (var match in snapshot.Rows)
         {
-            var row = observedRows[indexInTree]!.AsObject();
-            if (!IntersectsViewport(row, viewport) || ProviderReportsOffscreen(rows[indexInTree]))
+            var row = match.Row;
+            if (!IntersectsViewport(row, viewport) || ProviderReportsOffscreen(match.Element))
                 continue;
             var rowRef = ProjectViewportRow(row, column, out var index, out var derived);
             visibleRows.Add(rowRef);
@@ -59,8 +57,7 @@ public static partial class GridCommands
             try
             {
                 var gridId = ReadOwnedVisibilityRuntimeId(grid, "selection_grid_runtime_id_unavailable");
-                var projected = rows.Zip(observedRows, static (element, row) => new RowMatch(element, row!.AsObject()));
-                var selection = ReadOwnedVisibilitySelection(grid, scope, gridId, projected, retained: null)
+                var selection = ReadOwnedVisibilitySelection(grid, scope, gridId, snapshot.Rows, columns, retained: null)
                     ?? throw new OwnedVisibilityEvidenceException("selection_pattern_unavailable");
                 foreach (var selected in selection.Values)
                 {
@@ -72,6 +69,8 @@ public static partial class GridCommands
                     }
                     else
                     {
+                        if (column is not (null or "Name"))
+                            throw new OwnedVisibilityEvidenceException("selection_virtualized_configured_identity_unavailable");
                         selectedRows.Add(new JsonObject
                         {
                             ["index"] = null,
@@ -101,7 +100,7 @@ public static partial class GridCommands
                 ["last_visible_index"] = lastIndex,
                 ["visible_rows"] = visibleRows,
                 ["selected_rows"] = selectedRows,
-                ["row_count"] = snapshot["row_count"]?.DeepClone(),
+                ["row_count"] = snapshot.RowCount,
                 ["identity_strategy"] = identityStrategy,
             },
             ["phase"] = request["phase"]?.DeepClone(),

@@ -8,7 +8,12 @@ namespace FlaUIBridge.Commands;
 public static partial class GridCommands
 {
     internal sealed record OwnedRange(int Start, int End, int[] GridId, int RowCount, OwnedRangeRow[] Rows,
-        Dictionary<int, OwnedRangeRow>? OriginalExtras);
+        OwnedRangeExtras? OriginalExtras);
+
+    internal sealed record OwnedRangeExtras(Dictionary<int, OwnedRangeRow> Realized,
+        Dictionary<string, OwnedDetachedSelection> Detached);
+
+    internal sealed record OwnedDetachedSelection(AutomationElement Peer, string Name);
 
     internal sealed record OwnedRangeRow(int[] RuntimeId, int? LogicalIndex, ControlType ControlType,
         string? AutomationId, string? Name, OwnedRangeCell[] Cells)
@@ -47,6 +52,8 @@ public static partial class GridCommands
                     firstSelected = item!.IsSelected.TryGetValue(out var selected) && selected;
             }
             var extras = firstSelected ? CaptureOriginalRangeExtras(view!, scope, start, end) : null;
+            if (firstSelected && extras is null)
+                return UnboundRangeSelection();
             range = new OwnedRange(start, end, view!.GridId, view.RowCount, bindings, extras);
             return null;
         }
@@ -79,6 +86,11 @@ public static partial class GridCommands
                 if (!gridCurrent() || !CurrentOwnedRangeView(grid, scope, range, out var view) ||
                     !MatchesOwnedRangeRow(view!, scope, range, offset, out var item) || !gridCurrent())
                     return Changed();
+                if (offset == 0 && (!item!.IsSelected.TryGetValue(out var firstSelected) ||
+                    firstSelected != (range.OriginalExtras is not null) ||
+                    (firstSelected && (!OriginalRangeExtrasCurrent(view!, scope, range) ||
+                        !MatchesOwnedRangeRow(view!, scope, range, offset, out item))) || !gridCurrent()))
+                    return UnboundRangeSelection();
                 attempted = true;
                 if (offset == 0)
                     item!.Select();
@@ -134,6 +146,7 @@ public static partial class GridCommands
             return OwnedRangeUnsupported("SelectionItemPattern");
         if (!item.SelectionContainer.TryGetValue(out var container) || !MatchesOwnedGrid(container, view.GridId, scope))
             return OwnedRangeRefusal("BLOCKED", "row selection container is unavailable or outside the grid");
+        var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(row);
         int? logicalIndex = null;
         if (row.Patterns.GridItem.TryGetPattern(out var rowItem) && !ReadOwnedLogicalIndex(rowItem, view, scope, ref logicalIndex))
             return OwnedRangeRefusal("BLOCKED", "row GridItem evidence does not match the grid");
@@ -164,8 +177,10 @@ public static partial class GridCommands
             cells.All(cell => string.IsNullOrWhiteSpace(cell.Text)))
             return OwnedRangeRefusal("BLOCKED", "stable visible row identity is unavailable");
 
-        binding = new OwnedRangeRow(NativeUiInvokeCommand.ReadRuntimeId(row), logicalIndex, row.ControlType,
-            automationId, name, cells.ToArray());
+        var controlType = row.ControlType;
+        if (!runtimeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(row)))
+            return OwnedRangeRefusal("BLOCKED", "row identity changed during selection binding");
+        binding = new OwnedRangeRow(runtimeId, logicalIndex, controlType, automationId, name, cells.ToArray());
         return OwnedVisibilityIntersects(view.Grid, row) ? null :
             OwnedRangeRefusal("BLOCKED", "current grid row is outside the viewport or its bounds are unavailable");
     }
@@ -205,60 +220,98 @@ public static partial class GridCommands
         ReadOwnedRangeRow(view, scope, range.Start + offset, out var row, out item) is null &&
         range.Rows[offset].Matches(row!);
 
-    private static Dictionary<int, OwnedRangeRow>? CaptureOriginalRangeExtras(OwnedRangeView view, GridReadScope scope,
+    private static OwnedRangeExtras? CaptureOriginalRangeExtras(OwnedRangeView view, GridReadScope scope,
         int start, int end)
     {
-        if (!ObserveOwnedSelectedRows(view, scope, out var selected) || !selected.Any(row => row.Index == start))
+        var detached = new Dictionary<string, OwnedDetachedSelection>(StringComparer.Ordinal);
+        if (!ObserveOwnedSelectedRows(view, scope, out var selected, detached) || !selected.Any(row => row.Index == start))
             return null;
-        Dictionary<int, OwnedRangeRow>? extras = null;
+        var realized = new Dictionary<int, OwnedRangeRow>();
         foreach (var (index, id) in selected)
         {
             if (index >= start && index <= end) continue;
             if (ReadOwnedRangeRow(view, scope, index, out var row, out _) is not null ||
                 !id.AsSpan().SequenceEqual(row!.RuntimeId))
                 return null;
-            (extras ??= []).Add(index, row);
+            realized.Add(index, row);
         }
-        return extras;
+        return new OwnedRangeExtras(realized, detached);
+    }
+
+    private static bool OriginalRangeExtrasCurrent(OwnedRangeView view, GridReadScope scope, OwnedRange range)
+    {
+        var original = range.OriginalExtras!;
+        var current = CaptureOriginalRangeExtras(view, scope, range.Start, range.End);
+        return current is not null && current.Realized.Count == original.Realized.Count &&
+            current.Detached.Count == original.Detached.Count &&
+            current.Realized.All(row => original.Realized.TryGetValue(row.Key, out var previous) && previous.Matches(row.Value)) &&
+            current.Detached.All(row => original.Detached.TryGetValue(row.Key, out var previous) && previous.Name == row.Value.Name);
     }
 
     private static bool RemoveOwnedRangeExtras(AutomationElement grid, Func<GridReadScope> newScope,
         OwnedRange range, Func<bool> gridCurrent)
     {
-        if (range.OriginalExtras is not { } originals) return true;
-        var scope = newScope();
-        if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out var view) ||
-            !ObserveOwnedSelectedRows(view!, scope, out var selected))
-            return false;
-
-        // WPF Select can leave the extended set intact when SelectedItem was already primary.
-        // Only a remainder entirely accounted for by the prepared selection can be removed.
-        var extras = new List<int>();
-        foreach (var (index, id) in selected)
-        {
-            if (index >= range.Start && index <= range.End) continue;
-            if (!originals.TryGetValue(index, out var original) || !id.AsSpan().SequenceEqual(original.RuntimeId))
-                return true;
-            if (ReadOwnedRangeRow(view!, scope, index, out var row, out _) is not null || !original.Matches(row!))
-                return false;
-            extras.Add(index);
-        }
-        if (selected.Count - extras.Count != range.Rows.Length)
+        if (range.OriginalExtras is not { } originals || (originals.Realized.Count == 0 && originals.Detached.Count == 0))
             return true;
 
-        foreach (var index in extras)
+        // WPF Select can leave the extended set intact when SelectedItem was already primary.
+        var removed = new HashSet<string>(StringComparer.Ordinal);
+        while (true)
         {
-            scope = newScope();
-            if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out view) ||
-                ReadOwnedRangeRow(view!, scope, index, out var row, out var item) is not null ||
-                !originals[index].Matches(row!) || !item!.IsSelected.TryGetValue(out var wasSelected) ||
-                !wasSelected || !gridCurrent())
+            var scope = newScope();
+            var detached = new Dictionary<string, OwnedDetachedSelection>(StringComparer.Ordinal);
+            if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out var view) ||
+                !ObserveOwnedSelectedRows(view!, scope, out var selected, detached))
+                return false;
+
+            var extra = -1;
+            var countInRange = 0;
+            foreach (var (index, id) in selected)
+            {
+                if (index >= range.Start && index <= range.End)
+                {
+                    if (!id.AsSpan().SequenceEqual(range.Rows[index - range.Start].RuntimeId))
+                        return false;
+                    countInRange++;
+                }
+                else
+                {
+                    if (!originals.Realized.TryGetValue(index, out var original) || !id.AsSpan().SequenceEqual(original.RuntimeId))
+                        return true;
+                    if (ReadOwnedRangeRow(view!, scope, index, out var row, out _) is not null || !original.Matches(row!))
+                        return false;
+                    if (extra < 0) extra = index;
+                }
+            }
+            if (countInRange != range.Rows.Length || (extra < 0 && detached.Count == 0))
+                return true;
+            if (detached.Any(row => !originals.Detached.TryGetValue(row.Key, out var original) ||
+                original.Name != row.Value.Name))
+                return false;
+
+            ISelectionItemPattern? item;
+            if (extra >= 0)
+            {
+                if (ReadOwnedRangeRow(view!, scope, extra, out var row, out item) is not null ||
+                    !originals.Realized[extra].Matches(row!) || !removed.Add(string.Join(',', row!.RuntimeId)))
+                    return false;
+            }
+            else
+            {
+                var (id, row) = detached.First();
+                var original = originals.Detached[id];
+                if (!TryReadOwnedDetachedSelection(view!.Grid, original.Peer, scope, view.GridId, id, out var name, out item) ||
+                    name != row.Name || !removed.Add(id))
+                    return false;
+            }
+            if (!item!.IsSelected.TryGetValue(out var wasSelected) || !wasSelected || !gridCurrent())
                 return false;
             item.RemoveFromSelection();
-            if (!item.IsSelected.TryGetValue(out var stillSelected)) return false;
-            if (stillSelected) break;
+            if (!item.IsSelected.TryGetValue(out var stillSelected))
+                return false;
+            if (stillSelected)
+                return true;
         }
-        return true;
     }
 
     private static JsonObject? ConfirmOwnedRange(AutomationElement grid, Func<GridReadScope> newScope,
@@ -321,7 +374,7 @@ public static partial class GridCommands
     }
 
     private static bool ObserveOwnedSelectedRows(OwnedRangeView view, GridReadScope scope,
-        out List<(int Index, int[] RuntimeId)> observed)
+        out List<(int Index, int[] RuntimeId)> observed, Dictionary<string, OwnedDetachedSelection>? detached = null)
     {
         observed = [];
         var runtimeIds = new HashSet<string>(StringComparer.Ordinal);
@@ -343,16 +396,43 @@ public static partial class GridCommands
         }
 
         // A visible row scan alone does not see extra selected virtualized items.
-        if (!view.Selection.Selection.TryGetValue(out var aggregate) || aggregate is null || aggregate.Length != observed.Count)
+        if (!view.Selection.Selection.TryGetValue(out var aggregate) || aggregate is null)
             return false;
+        var aggregateIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var row in aggregate)
         {
             scope.Admit(row);
-            if (!runtimeIds.Remove(string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(row))))
+            var id = string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(row));
+            if (!aggregateIds.Add(id))
+                return false;
+            if (runtimeIds.Remove(id))
+                continue;
+            if (detached is null || !TryReadOwnedDetachedSelection(view.Grid, row, scope, view.GridId, id, out var name, out _) ||
+                !detached.TryAdd(id, new OwnedDetachedSelection(row, name!)))
                 return false;
         }
-        return true;
+        return runtimeIds.Count == 0;
     }
+
+    private static bool TryReadOwnedDetachedSelection(AutomationElement grid, AutomationElement row, GridReadScope scope,
+        int[] gridId, string id, out string? name, out ISelectionItemPattern? item)
+    {
+        name = null;
+        item = null;
+        // Stock WPF binds a virtualized SelectionItem to the data item, not a recyclable visual row.
+        if (grid.Properties.FrameworkId.ValueOrDefault != "WPF")
+            return false;
+        scope.Admit(row);
+        return row.Patterns.VirtualizedItem.TryGetPattern(out _) && row.Patterns.SelectionItem.TryGetPattern(out item) &&
+            item.IsSelected.TryGetValue(out var selected) && selected &&
+            item.SelectionContainer.TryGetValue(out var owner) && MatchesOwnedGrid(owner, gridId, scope) &&
+            row.Properties.Name.TryGetValue(out name) && !string.IsNullOrWhiteSpace(name) &&
+            !IsLikelyCellPlaceholder(name) && !IsLikelyClrTypeName(name) &&
+            id == string.Join(',', NativeUiInvokeCommand.ReadRuntimeId(row));
+    }
+
+    private static JsonObject UnboundRangeSelection() =>
+        OwnedRangeRefusal("BLOCKED", "current grid selection cannot be bound before replacement");
 
     private static JsonObject OwnedRangeRefusal(string status, string reason) => new()
     {

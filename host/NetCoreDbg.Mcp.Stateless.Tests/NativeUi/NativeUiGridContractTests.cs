@@ -16,6 +16,24 @@ public sealed class NativeUiGridContractTests
     private static readonly Type Registry = Host.GetType(HostName + ".Program+DebugSessionRegistry", throwOnError: true)!;
 
     [Fact]
+    public void BoundedGridScanSkipsSyntheticKeyButFindsTheSameRealAutomationId()
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var match = grid.GetNestedType("RowMatch", BindingFlags.NonPublic)!;
+        var view = grid.GetNestedType("OwnedVisibilityView", BindingFlags.NonPublic)!;
+        var anonymousRow = Parse("""{"row_index":7,"cells":{}}""");
+        var actualRow = Parse("""{"row_index":120,"automation_id":"row:7","cells":{}}""");
+        var rows = Array.CreateInstance(match, 2);
+        rows.SetValue(Activator.CreateInstance(match, [null, anonymousRow, null]), 0);
+        rows.SetValue(Activator.CreateInstance(match, [null, actualRow, null]), 1);
+        var snapshot = Activator.CreateInstance(view, 150, rows, new JsonObject());
+        var search = grid.GetMethod("MatchOwnedVisibilityRows", Static)!;
+        var matches = (System.Collections.IEnumerable)search.Invoke(null, [snapshot, null, "row:7", new List<string>(), true])!;
+        var found = Assert.Single(matches.Cast<object>());
+        Assert.Same(actualRow, match.GetProperty("Row")!.GetValue(found));
+    }
+
+    [Fact]
     public void ReleasedCatalogMatchesGridDescriptionSchemaAndAnnotations()
     {
         var catalog = Host.GetType(HostName + ".Program+ToolCatalog", throwOnError: true)!;
