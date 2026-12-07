@@ -734,6 +734,53 @@ def test_no_operator_confidence_detects_an_unreported_linux_read(tmp_path, monke
     assert bool(row["errors"]) is touch_marker
 
 
+@pytest.mark.parametrize("mutation, expected", [
+    (None, "MATCH"), ("native-refusal", "NATIVE_BLOCKED"), ("other-refusal", "NATIVE_UNPROVEN"),
+    ("validation-effect", "NATIVE_UNPROVEN"),
+    ("no-run", "NATIVE_UNPROVEN"), ("wrong-run", "NATIVE_UNPROVEN"),
+    ("wrong-action", "NATIVE_UNPROVEN"),
+    ("wrong-id", "NATIVE_UNPROVEN"), ("no-removal", "NATIVE_UNPROVEN"),
+    ("double-removal", "NATIVE_UNPROVEN"),
+])
+def test_root_trace_cleanup_grades_only_correlated_admission_and_exact_cleanup(mutation, expected):
+    trace_id = "tp-owned"
+    case_id = matrix.ROOT_TRACE_CLEANUP
+    readiness = {"status": "PASS", "can_run": True, "case_count": 1, "validation_errors": []}
+    action = {"status": "PASS", "route": "noop"}
+    transition = {"id": case_id, "status": "PASS", "actions": [action]}
+    case = {"id": case_id, "status": "PASS", "actions": [action], "transitions": [transition]}
+    cleanup = {"status": "PASS", "attempted": [f"debug.tracepoint.remove:{trace_id}"],
+               "failures": [], "tracepoints_removed": 1}
+    result = {"run_id": "original", "final": True, "status": "PASS", "action_count": 1,
+              "cases": [case], "cleanup": cleanup}
+    row = {"validation": readiness, "admission": {"run_id": "original", "validation": readiness},
+           "runId": "original", "durableResult": result,
+           "beforeValidation": [], "afterValidation": []}
+    if mutation in {"native-refusal", "other-refusal"}:
+        reason = matrix.ROOT_TRACE_REFUSAL if mutation == "native-refusal" else "unrelated refusal"
+        refusal = {"status": "BLOCKED", "can_run": False, "reason": reason}
+        row.update(validation=refusal, admission=refusal, runId=None)
+    elif mutation == "validation-effect":
+        row["afterValidation"] = [{"tracepoint_id": trace_id}]
+    elif mutation == "no-run":
+        row["admission"] = {"status": "BLOCKED"}
+    elif mutation == "wrong-run":
+        result["run_id"] = "other"
+    elif mutation == "wrong-action":
+        action["route"] = "wait"
+    elif mutation == "wrong-id":
+        cleanup["attempted"] = ["debug.tracepoint.remove:tp-caller"]
+    elif mutation == "no-removal":
+        cleanup["tracepoints_removed"] = 0
+    elif mutation == "double-removal":
+        cleanup["attempted"] *= 2
+        cleanup["tracepoints_removed"] = 2
+    error = matrix.root_trace_cleanup_error(row, trace_id)
+    row["observedRefusal"] = matrix.root_trace_cleanup_refused(row, "candidate")
+    row["errors"] = [error] if error else []
+    assert matrix.grade(row, {"errors": []}) == expected
+
+
 @pytest.mark.parametrize("platform, journey", [
     ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"),
     ("linux-x64", "transitions"), ("windows-x64", "file-oracle"), ("windows-x64", None),

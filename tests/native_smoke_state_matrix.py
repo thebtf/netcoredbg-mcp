@@ -1457,6 +1457,10 @@ async def exercise_relative_probe(peer: smoke.Peer, project: Path, evidence: Pat
     row["errors"] = relative_probe_errors(peer.frames or [], project, markers, reads)
 
 
+ROOT_TRACE_CLEANUP = "root-trace-cleanup"
+ROOT_TRACE_REMOVE = "debug.tracepoint.remove"
+ROOT_TRACE_REFUSAL = ("only plan cleanup with up to 16 debug.stop, process.registry.assert_empty, "
+                      "fixture.restore or debug.trace_log.clear steps is supported")
 SETTLE_JOURNEY = "settle-contract"
 SETTLE_HIT_JOURNEY = "owned-settle-hit"
 TRACEPOINT_SETTLE = "tracepoint-settle"
@@ -1659,13 +1663,16 @@ class SettleTraceWire:
         return envelope
 
 
-def settle_process_family(owned: smoke.Owned, server_pid: int) -> Family:
+def settle_process_family(owned: smoke.Owned, server_pid: int, *, wheel_launcher: bool = False) -> Family:
     if os.name != "nt":
         return Family(owner=server_pid)
     owned.capture()
     conhost = Path(os.environ["SystemRoot"]) / "System32" / "conhost.exe"
     helpers = {pid: birth for (pid, birth), row in owned.rows.items()
-               if row["parent"][0] == server_pid and smoke.same_path(row["executable"], conhost)}
+               if (row["parent"][0] == server_pid and smoke.same_path(row["executable"], conhost))
+               or (wheel_launcher and row["role"] == "descendant"
+                   and (Path(row["executable"]).name.casefold() == "python.exe"
+                        or smoke.same_path(row["executable"], conhost)))}
     lineage = platform_lineage()
 
     def fixture_children(pid):
@@ -1725,6 +1732,169 @@ async def exercise_owned_tracepoint_settle(peer: smoke.Peer, project: Path, evid
     finally:
         if fixture.generations:
             evidence.mkdir(exist_ok=True)
+            _, journal = fixture.generations[-1]
+            shutil.copyfile(journal, evidence / journal.name)
+            for release in journal.parent.glob(f"{journal.stem}.*.release"):
+                shutil.copyfile(release, evidence / release.name)
+
+
+def root_trace_cleanup_refused(row: dict, side: str) -> bool:
+    return side == "candidate" and all(
+        reply.get("status") == "BLOCKED" and reply.get("can_run") is False
+        and reply.get("reason") == ROOT_TRACE_REFUSAL and no_run(reply) and not reply.get("cases")
+        for reply in (row["validation"], row["admission"])
+    )
+
+
+def root_trace_cleanup_error(row: dict, trace_id: str) -> str | None:
+    validation, admission = row["validation"], row["admission"]
+    if row["afterValidation"] != row["beforeValidation"]:
+        return "validation changed live trace evidence"
+    validation_error = smoke.validation_error(validation, None)
+    if validation_error:
+        return validation_error
+    if (not row.get("runId") or row["runId"] != smoke.run_id_of(admission)
+            or smoke.validation_error(admission.get("validation", {}), None)):
+        return "run_plan did not admit the original plan"
+    result = row["durableResult"]
+    if (result.get("run_id") != row["runId"] or result.get("final") is not True
+            or result.get("stopped") is True or result.get("status") != "PASS"
+            or type(result.get("action_count")) is not int or result["action_count"] != 1):
+        return "the original durable run did not complete one action"
+    try:
+        (case,) = result["cases"]
+        (transition,) = case["transitions"]
+        (action,) = transition["actions"]
+        if (case["id"] != ROOT_TRACE_CLEANUP or transition["id"] != ROOT_TRACE_CLEANUP
+                or case["status"] != "PASS" or transition["status"] != "PASS"
+                or case["actions"] != [action]
+                or action["route"] != "noop" or action["status"] != "PASS"):
+            return "the result did not retain the single noop"
+        cleanup = result["cleanup"]
+        if (cleanup["status"] != "PASS"
+                or cleanup["attempted"] != [f"{ROOT_TRACE_REMOVE}:{trace_id}"]
+                or cleanup["failures"] != [] or type(cleanup["tracepoints_removed"]) is not int
+                or cleanup["tracepoints_removed"] != 1):
+            return "cleanup did not confirm exactly one removal of the submitted ID"
+    except (KeyError, TypeError, ValueError):
+        return "the result did not retain a complete case and cleanup receipt"
+    return None
+
+
+async def exercise_root_trace_cleanup(
+    peer: smoke.Peer, side: str, project: Path, evidence: Path, row: dict,
+    program: Path, owned: smoke.Owned, server_pid: int,
+) -> None:
+    evidence.mkdir()
+    source = project / instrumentation.FIXTURE / "Program.cs"
+    family = settle_process_family(owned, server_pid, wheel_launcher=side == "reference")
+    row["serverProcesses"] = owned.observe()
+    fixture = instrumentation.Journey(SettleTraceWire(peer), project, program, source, family, side)
+    checkpoint = instrumentation.marker(source, "CHECKPOINT")
+    sites = {"remove": (instrumentation.marker(source, "GROUP_POINT"), "sum"),
+             "caller": (instrumentation.marker(source, "TRACE"), "counter")}
+    trace = row["trace"] = {"checkpoint": checkpoint, "armed": {}, "stops": fixture.stops}
+
+    async def delta(label):
+        observed = await fixture.call("get_trace_delta", label, cursor=trace["cursor"])
+        smoke.require(observed.get("stale") is False and observed.get("truncated") is False,
+                      f"{label}: trace evidence was lost")
+        return observed
+
+    def verify_hits(observed, journal, phases):
+        entries = observed["entries"]
+        smoke.require(all(item["tracepoint_id"] in ids.values() for item in entries),
+                      "an unexpected owner produced a trace evaluation")
+        for role, (line, expression) in sites.items():
+            ident = ids[role]
+            expected = []
+            for phase in phases[role]:
+                if role == "remove":
+                    (hit,) = [item for item in journal if item["phase"] == phase
+                              and item["site"] == "before-group-point"]
+                    expected.append(hit["value"])
+                else:
+                    expected.extend(instrumentation.trace_values(journal, phase, group_trace=False))
+            hits = [item for item in entries if item["tracepoint_id"] == ident]
+            instrumentation.check_entries(hits, ident, source, line, expression, expected)
+
+    try:
+        point = trace["breakpoint"] = await fixture.call(
+            "add_breakpoint", file=str(source), line=checkpoint
+        )
+        smoke.require(point["line"] == checkpoint and smoke.same_path(point["file"], source),
+                      "could not set the caller's source checkpoint")
+        await fixture.start()
+        trace["target"], _ = fixture.generations[-1]
+        trace["initialProcesses"] = owned.observe()
+        trace["ready"] = fixture.rows()
+        ids = {}
+        for role, (line, expression) in sites.items():
+            armed = trace["armed"][role] = await fixture.call(
+                "add_tracepoint", role, file=str(source), line=line, expression=expression
+            )
+            ident = armed.get("id")
+            smoke.require(isinstance(ident, str) and bool(ident) and ident not in ids.values()
+                          and armed.get("breakpoint_verified") is True and armed.get("line") == line
+                          and smoke.same_path(armed["file"], source), f"could not arm {role}")
+            ids[role] = ident
+        trace["cursor"] = (await fixture.call("mark_trace_cursor"))["cursor"]
+        smoke.require(trace["cursor"].get("buffer_size") == 0, "initial trace cursor was not empty")
+        row["beforeValidation"] = (await delta("before-validation"))["entries"]
+        smoke.require(row["beforeValidation"] == [], "held fixture recorded a premature trace hit")
+        plan = {"schema": "netcoredbg.runtime_smoke.v2",
+                "cases": [{"id": ROOT_TRACE_CLEANUP, "transitions": [
+                    {"id": ROOT_TRACE_CLEANUP, "action": {"kind": "noop"}}]}],
+                "cleanup": {"steps": [{"kind": ROOT_TRACE_REMOVE, "id": ids["remove"]}]}}
+        pair.save(evidence / "plan.json", plan)
+        args = {"plan": plan}
+        row["validateRequestId"], row["validation"], _ = await smoke.call(
+            peer, smoke.VALIDATE, args
+        )
+        row["afterValidation"] = (await delta("after-validation"))["entries"]
+        smoke.require(
+            no_run(row["validation"]) and row["afterValidation"] == row["beforeValidation"]
+            and fixture.rows() == trace["ready"], "validation affected the live fixture or trace"
+        )
+        fixture.release("first")
+        first = await fixture.stop_at(
+            "first", "before-checkpoint", source, checkpoint, "RunPass"
+        )
+        trace["firstPass"] = await delta("first-pass-after-validation")
+        verify_hits(trace["firstPass"], first, dict.fromkeys(sites, ("first",)))
+
+        row["runRequestId"], row["admission"], _ = await smoke.call(peer, smoke.RUN, args)
+        row["runId"] = smoke.run_id_of(row["admission"])
+        if row["runId"]:
+            await smoke.durable(peer, row["runId"], row)
+        refused = root_trace_cleanup_refused(row, side)
+        receipt_error = (ROOT_TRACE_REFUSAL if refused else
+                         root_trace_cleanup_error(row, ids["remove"]))
+        row["afterRun"] = await delta("after-run")
+        smoke.require(row["afterRun"] == trace["firstPass"] and fixture.rows() == first,
+                      "the plan rewrote prior trace evidence or advanced the fixture")
+        await asyncio.sleep(0.11)
+        fixture.release("second")
+        second = await fixture.continue_to(
+            "second", "before-checkpoint", source, checkpoint, "RunPass"
+        )
+        assert second is not None
+        trace["secondPass"] = await delta("second-pass")
+        previous = trace["firstPass"]["entries"]
+        smoke.require(trace["secondPass"]["entries"][:len(previous)] == previous,
+                      "running the second pass changed previously observed trace history")
+        phases = {"remove": ("first", "second") if refused else ("first",),
+                  "caller": ("first", "second")}
+        verify_hits(trace["secondPass"], second, phases)
+        await fixture.finish()
+        trace["postExitState"] = await smoke.idle(peer)
+        if trace["postExitState"]["state"] != "idle":
+            trace["retirement"] = await fixture.call("stop_debug")
+        row["observedRefusal"] = refused
+        if receipt_error:
+            row["errors"].append(receipt_error)
+    finally:
+        if fixture.generations:
             _, journal = fixture.generations[-1]
             shutil.copyfile(journal, evidence / journal.name)
             for release in journal.parent.glob(f"{journal.stem}.*.release"):
@@ -1821,6 +1991,16 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                             except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError,
                                     psutil.Error) as error:
                                 row["errors"].append(f"{type(error).__name__}: {error}")
+                    elif journey == ROOT_TRACE_CLEANUP:
+                        row = record["rows"][journey] = {"errors": []}
+                        try:
+                            if program is None:
+                                raise RuntimeError("missing owned trace fixture build")
+                            await exercise_root_trace_cleanup(peer, side, project, evidence / journey, row,
+                                                              program, owned, process.pid)
+                        except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError,
+                                psutil.Error) as error:
+                            row["errors"].append(f"{type(error).__name__}: {error}")
                     elif journey == "file-oracle":
                         for mode in FILE_ORACLE_SCENARIOS:
                             row = record["rows"][mode] = {}
@@ -1854,7 +2034,8 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
         else:
             debuggees = [[item["pid"], item["create_time"]] for item in cleanup.get("observed", [])
                          if item["role"] == "debuggee"]
-            expected_target = record["rows"].get(OWNED_TRACEPOINT_SETTLE, {}).get("trace", {}).get("target")
+            owned_row = ROOT_TRACE_CLEANUP if journey == ROOT_TRACE_CLEANUP else OWNED_TRACEPOINT_SETTLE
+            expected_target = record["rows"].get(owned_row, {}).get("trace", {}).get("target")
             if expected_target is None or debuggees != [list(expected_target)] or "debugger" not in cleanup.get("roles", []):
                 record["issues"].append("the owned trace fixture process or its stock adapter was not confirmed")
         if any(record.get(key, {}).get("state") != "idle" for key in ("before", "after")):
@@ -1868,9 +2049,10 @@ def settle_expectations(journey: str) -> dict:
 
 
 async def observe_pair(candidate: Path, reference: Path | None, adapter: Path, scratch: Path, archive: Path,
-                       journey: str = "matrix", program: Path | None = None) -> dict:
+                       journey: str = "matrix", program: Path | None = None,
+                       *, reference_program: Path | None = None) -> dict:
     return {side: await observe(side, cli, adapter, scratch / side, archive / side, journey,
-                                program if side == "candidate" else None)
+                                program if side == "candidate" else reference_program)
             for side, cli in (("candidate", candidate), ("reference", reference)) if cli is not None}
 
 
@@ -1904,6 +2086,7 @@ def run(args: argparse.Namespace) -> int:
                                       "referenceReleaseCommit": smoke.RELEASE, "referenceEntrySha256": pair.sha256(reference)}
             adapter = pair.stock_adapter(args.platform, scratch)
             program = None
+            reference_program = None
             fixture_hashes = {}
             if args.journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
                 fixture_name = instrumentation.FIXTURE
@@ -1921,19 +2104,47 @@ def run(args: argparse.Namespace) -> int:
                     shutil.copyfile(fixture / name, sources / name)
                 fixture_hashes = {"fixtureSha256": pair.sha256(program),
                                   "fixturePdbSha256": pair.sha256(program.with_suffix(".pdb"))}
+            if args.journey == ROOT_TRACE_CLEANUP:
+                fixture_name = instrumentation.FIXTURE
+                sources = archive / "trace-fixture-source"
+                shutil.copytree(checkout / "tests" / "fixtures" / fixture_name, sources,
+                                ignore=shutil.ignore_patterns("bin", "obj"))
+                sdk = pair.dotnet_host()
+                if sdk is None:
+                    raise RuntimeError("the stock trace fixture requires the build SDK")
+                programs = {}
+                for side in ("candidate", "reference"):
+                    fixture = scratch / side / "project" / fixture_name
+                    shutil.copytree(sources, fixture)
+                    pair.command([str(sdk), "build", f"{fixture_name}.csproj", "-c", "Debug",
+                                  "--disable-build-servers"], fixture, timeout=120)
+                    bin_dir = fixture / "bin" / "Debug" / "net8.0"
+                    built = programs[side] = bin_dir / f"{fixture_name}.dll"
+                    fixture_hashes[f"{side}FixtureSha256"] = pair.sha256(built)
+                    fixture_hashes[f"{side}FixturePdbSha256"] = pair.sha256(
+                        built.with_suffix(".pdb")
+                    )
+                program, reference_program = programs["candidate"], programs["reference"]
             pair.save(archive / "identity.json", {
                 **stamp, "package": package.name, "packageSha256": pair.sha256(package), "hostSha256": host_hash,
                 **reference_identity,
                 "stockRelease": pair.STOCK_RELEASE, "stockAdapterSha256": pair.sha256(adapter), **fixture_hashes,
             })
             with smoke.consumer_family() as family:
-                observed = asyncio.run(observe_pair(candidate, reference, adapter, scratch, archive,
-                                                    args.journey, program))
+                observed = asyncio.run(observe_pair(
+                    candidate, reference, adapter, scratch, archive, args.journey, program,
+                    reference_program=reference_program,
+                ))
                 summary["processFamily"] = family()
             summary["issues"] = {side: record["issues"] for side, record in observed.items()}
             rows = (tuple(scenario.name for scenario in SCENARIOS) if args.journey == "matrix"
                     else tuple(ORDERED_SCENARIOS) if args.journey == "transitions"
                     else tuple(FILE_ORACLE_SCENARIOS) if args.journey == "file-oracle" else (args.journey,))
+            if args.journey == ROOT_TRACE_CLEANUP:
+                summary["rootTraceErrors"] = {
+                    side: record["rows"].get(ROOT_TRACE_CLEANUP, {}).get("errors")
+                    for side, record in observed.items()
+                }
             if args.journey == "phases":
                 summary["phaseErrors"] = {side: record["rows"].get("phases", {}).get("errors")
                                           for side, record in observed.items()}
@@ -1985,8 +2196,12 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy", "no-operator-confidence", SETTLE_JOURNEY, SETTLE_HIT_JOURNEY),
-                        default="matrix")
+    parser.add_argument(
+        "--journey", default="matrix",
+        choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe",
+                 "action-threshold", "headless-input-policy", "no-operator-confidence",
+                 SETTLE_JOURNEY, SETTLE_HIT_JOURNEY, ROOT_TRACE_CLEANUP),
+    )
     args = parser.parse_args()
     return run(args)
 
