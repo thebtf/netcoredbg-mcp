@@ -66,11 +66,12 @@ internal static class LegacySmokeAppDiagnostics
         return bound;
     }
 
-    internal sealed class LaunchSource(JsonObject contract, string? workingDirectory, (decimal Modified, string Name)? boundary)
+    internal sealed class LaunchSource(JsonObject contract, string? workingDirectory, (decimal Modified, string Name)? boundary,
+        (decimal Modified, string Name)? advertisedBoundary)
     {
         internal JsonObject Contract => contract;
-
-        internal JsonObject Apply(JsonObject probe, PinnedFrameSourceRoot? root, CancellationToken token)
+        internal (JsonObject Probe, (decimal Modified, string Name)? DirectBoundary) Apply(JsonObject probe,
+            PinnedFrameSourceRoot? root, CancellationToken token)
         {
             var evidence = contract["evidence"]!.AsObject();
             var since = boundary;
@@ -83,8 +84,8 @@ internal static class LegacySmokeAppDiagnostics
                     var fullFile = Path.GetFullPath(Text(evidence["path"])!, workingDirectory);
                     root.RequireDiagnosticPathWithinProject(fullDirectory);
                     root.RequireDiagnosticPathWithinProject(fullFile);
-                    var advertised = Inspect(root, fullFile, null, token);
-                    if (advertised is { } file && (since is null || Compare(file, since.Value) > 0)) since = file;
+                    var advertised = Inspect(root, fullFile, advertisedBoundary, token);
+                    if (advertised is { } file) since = file;
                     directoryFallback = advertised is null || Inspect(root, fullDirectory, since, token) is not null;
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -99,7 +100,7 @@ internal static class LegacySmokeAppDiagnostics
             var bound = probe.DeepClone().AsObject();
             bound.Remove(DeclaredLaunchField);
             bound[directoryFallback ? "poll" : "wait_json"] = source;
-            return bound;
+            return (bound, directoryFallback ? null : advertisedBoundary);
         }
 
         internal string? WorkingDirectory => workingDirectory;
@@ -121,6 +122,8 @@ internal static class LegacySmokeAppDiagnostics
         root.RequireDiagnosticPathWithinProject(directory);
         root.RequireDiagnosticPathWithinProject(file);
         var boundary = Inspect(root, directory, null, token);
+        // A declared file can be extensionless, so the directory's JSON cursor may not cover it.
+        var advertisedBoundary = Inspect(root, file, boundary, token) ?? boundary;
         var copy = contract.DeepClone().AsObject();
         if (boundary is { } cursor) copy["_launch_boundary_since"] = LaunchSource.Cursor(cursor);
         var environment = launch["env"] as JsonObject;
@@ -129,7 +132,7 @@ internal static class LegacySmokeAppDiagnostics
         environment[Text(names["directory"])!] = evidence["directory"]?.DeepClone();
         environment[Text(names["path"])!] = evidence["path"]?.DeepClone();
         environment[Text(names["schema"])!] = Schema;
-        return new(copy, cwd, boundary);
+        return new(copy, cwd, boundary, advertisedBoundary);
     }
 
     private static (decimal Modified, string Name)? Inspect(PinnedFrameSourceRoot? root, string path,
@@ -156,21 +159,22 @@ internal static class LegacySmokeAppDiagnostics
         LaunchSource? launch = null)
     {
         if (launch is null && probe[DeclaredLaunchField] is JsonObject declared)
-            launch = new(declared, Environment.CurrentDirectory, boundary: null);
+            launch = new(declared, Environment.CurrentDirectory, boundary: null, advertisedBoundary: null);
         var acquisition = FileSource(probe);
         using var root = project is not null && (acquisition is not null || launch is not null || probe["artifacts"] is not null)
             ? PinnedFrameSourceRoot.TryOpen(project) : null;
         string? launchDirectory = null;
+        (decimal Modified, string Name)? directBoundary = null;
         if (launch is not null && acquisition is null)
         {
-            probe = launch.Apply(probe, root, token);
+            (probe, directBoundary) = launch.Apply(probe, root, token);
             acquisition = FileSource(probe);
             launchDirectory = launch.WorkingDirectory;
         }
         string sourceId = $"{Kind}.{acquisition?.Field ?? "observations"}";
         JsonObject? payload = null, acquisitionEvidence = null;
         if (acquisition is not null)
-            (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, token).ConfigureAwait(false);
+            (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, directBoundary, token).ConfigureAwait(false);
         var declaration = payload is null ? probe : Merge(probe, payload);
         bool reported = acquisition is null || payload is not null;
         JsonObject? freshness = null;
@@ -319,7 +323,7 @@ internal static class LegacySmokeAppDiagnostics
     }
 
     private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(FileAcquisition acquisition, PinnedFrameSourceRoot? root,
-        string? launchDirectory, CancellationToken token)
+        string? launchDirectory, (decimal Modified, string Name)? directBoundary, CancellationToken token)
     {
         var wait = acquisition.Options;
         bool poll = acquisition.Kind == AcquisitionKind.Poll;
@@ -339,7 +343,8 @@ internal static class LegacySmokeAppDiagnostics
             evidence["since"] = new JsonObject { ["mtime_ns"] = supplied.DeepClone(), ["name"] = since.Value.Name };
         }
         var matcher = pattern is not null || poll ? DiagnosticPattern(pattern ?? "*.json") : null;
-        var missing = since is null ? "diagnostic JSON not observed" : "diagnostic JSON not observed after since cursor";
+        var missing = since is null && directBoundary is null
+            ? "diagnostic JSON not observed" : "diagnostic JSON not observed after since cursor";
         string path;
         try { path = launchDirectory is null ? Path.GetFullPath(raw) : Path.GetFullPath(raw, launchDirectory); }
         catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException)
@@ -363,14 +368,18 @@ internal static class LegacySmokeAppDiagnostics
                 if (file is null) throw new FileNotFoundException(missing);
                 string matchedPath = selected?.Path ?? path;
                 decimal modified = selected?.Modified ?? PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle);
+                string name = Path.GetFileName(matchedPath);
+                if (directBoundary is { } boundary && Compare((modified, name), boundary) <= 0)
+                    throw new FileNotFoundException(missing);
                 evidence["matched_path"] = matchedPath;
-                evidence["cursor"] = new JsonObject { ["name"] = Path.GetFileName(matchedPath), ["mtime_ns"] = modified };
+                evidence["cursor"] = new JsonObject { ["name"] = name, ["mtime_ns"] = modified };
                 long length = file.Length;
                 if (length > MaximumBytes) throw new IOException("Diagnostic JSON exceeds the read limit.");
                 var content = new byte[(int)length];
                 await file.ReadExactlyAsync(content, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                if (file.ReadByte() != -1 || selected is not null && PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle) != modified)
+                if (file.ReadByte() != -1 || (selected is not null || directBoundary is not null) &&
+                    PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle) != modified)
                     throw new IOException("Diagnostic JSON changed during the read.");
                 if (LegacySmokeJson.Read(content) is not JsonObject payload)
                     evidence["reason"] = "diagnostic JSON must be an object";
