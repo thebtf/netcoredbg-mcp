@@ -381,8 +381,9 @@ step_over()  # step through init one line at a time
 
 When the app is RUNNING (not stopped at breakpoint), you can interact with it.
 If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable
-access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,
-pywinauto is used as fallback — works for most controls.
+access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without the bridge,
+supported operations can use native Windows UI Automation. Tools that need the
+bridge refuse the request when it is unavailable.
 
 | Action | Tool |
 |--------|------|

@@ -703,6 +703,16 @@ def test_gui_virtualization_corrections_do_not_excuse_a_nearby_change():
     assert explained_body_changes(original, fixed.replace('value="row"', 'value="other"'), **args) is None
 
 
+def test_gui_fallback_correction_keeps_the_literal_open_and_other_prompts_unchanged():
+    old = "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\naccess to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,\npywinauto is used as fallback — works for most controls."
+    new = "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\naccess to WPF patterns (SelectionItem, ExpandCollapse, Value). Without the bridge,\nsupported operations can use native Windows UI Automation. Tools that need the\nbridge refuse the request when it is unavailable."
+    example = '\n| Complete file dialog | ui_file_dialog(path="C:/data/test.txt") — enters path and clicks Open |'
+    args = {"prompt_name": "debug-gui", "message_index": 0}
+    assert explained_body_changes(old + example, new + example, **args) == ["native-gui-fallback"]
+    assert explained_body_changes(old + example, new + example.replace("test.txt", "other.txt"), **args) is None
+    assert explained_body_changes(old, new, prompt_name="debug-visual", message_index=0) is None
+
+
 def test_exception_output_correction_does_not_excuse_a_nearby_change():
     original = (
         '```\nget_exception_context()\n```\n'

@@ -926,6 +926,18 @@ GUIDE_CORRECTIONS = (
 )
 
 
+GUI_FALLBACK_OLD = (
+    "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\n"
+    "access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,\n"
+    "pywinauto is used as fallback — works for most controls."
+)
+GUI_FALLBACK_NEW = (
+    "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\n"
+    "access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without the bridge,\n"
+    "supported operations can use native Windows UI Automation. Tools that need the\n"
+    "bridge refuse the request when it is unavailable."
+)
+
 EXCEPTION_OUTPUT_OLD = "\nReturns exception info + call stack + local variables + recent output in ONE call.\n"
 EXCEPTION_OUTPUT_NEW = (
     "\nReturns exception info + call stack + local variables in one call. "
@@ -995,6 +1007,9 @@ def explained_body_changes(released, candidate, *, prompt_name=None, message_ind
             return ["exception-output-tail"]
         return None
     applied = []
+    if prompt_name == "debug-gui" and message_index == 0 and released.count(GUI_FALLBACK_OLD) == 1:
+        released = released.replace(GUI_FALLBACK_OLD, GUI_FALLBACK_NEW)
+        applied.append("native-gui-fallback")
     if prompt_name == "investigate" and message_index == 0:
         if released.count(INVESTIGATE_QUERY_OLD) == 1:
             released = released.replace(INVESTIGATE_QUERY_OLD, INVESTIGATE_QUERY_NEW)

@@ -37,7 +37,7 @@ public sealed class PromptRenderingTests
         }, name switch
         {
             "debug-exception" => [ExceptionOutput],
-            "debug-gui" => [VariableArgument,
+            "debug-gui" => [VariableArgument, GuiFallback,
                 ("container_automation_id=\"VirtList\", property=", "container_automation_id=\"VirtList\", prop_name="),
                 ("container_automation_id=\"CueDataGrid\",\n    property=\"AutomationId\"", "container_automation_id=\"CueDataGrid\",\n    prop_name=\"AutomationId\"")],
             "debug-visual" => [VariableArgument],
@@ -145,6 +145,14 @@ public sealed class PromptRenderingTests
     internal static readonly (string Before, string After) ExceptionOutput = ("\nReturns exception info + call stack + local variables + recent output in ONE call.\n", CorrectedOutput);
     private static readonly (string Before, string After) InvestigationOutput =
         ("\nThis returns exception info + call stack + variables + recent output.\n", CorrectedOutput);
+    private static readonly (string Before, string After) GuiFallback = (
+        "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\n" +
+        "access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without it,\n" +
+        "pywinauto is used as fallback — works for most controls.",
+        "If FlaUIBridge.exe is available, interactions use FlaUI (UIA3) for reliable\n" +
+        "access to WPF patterns (SelectionItem, ExpandCollapse, Value). Without the bridge,\n" +
+        "supported operations can use native Windows UI Automation. Tools that need the\n" +
+        "bridge refuse the request when it is unavailable.");
     private static readonly (string Before, string After) VariableArgument =
         ("get_variables(ref=", "get_variables(variables_reference=");
 
