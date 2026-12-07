@@ -153,8 +153,9 @@ def replay(frames, samples, processes, retirement, program, oracle_dir):
             and all(exact_json(_grid(sample, realized=False), foreign_grid) for sample in foreign[1:]),
             "the independent decoy grid received an action")
     remote = [_receiver(sample, decoy) for sample in foreign]
-    require(all(packet["kind"] == "move" for packet in delta(remote[0], remote[1]) + delta(remote[1], remote[2])),
-            "the independent decoy received a button packet")
+    require(all(packet["kind"] == "move" and packet["signature"] != SIGNATURE
+                for packet in delta(remote[0], remote[1]) + delta(remote[1], remote[2])),
+            "the independent decoy received a signed or button packet")
 
     before, mid, after = [_grid(sample, realized=i != 0) for i, sample in enumerate(own)]
     row = mid["target"]

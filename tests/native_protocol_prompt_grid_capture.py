@@ -23,7 +23,8 @@ class GridOracle(Oracle):
     async def sample(self):
         path = self.directory / "observation.json"
         sequence = self.send(self.commands[0])
-        async with asyncio.timeout(10):
+
+        async def wait_for_sample():
             while True:
                 try:
                     observation = published_observation(path)
@@ -34,6 +35,8 @@ class GridOracle(Oracle):
                         require(not observation["rejections"], "fixture refused the literal grid sample")
                         return observation
                 await asyncio.sleep(0.05)
+
+        return await asyncio.wait_for(wait_for_sample(), timeout=10)
 
 
 async def capture_grid(source_sha, paths, workspace, output, proof):

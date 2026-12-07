@@ -242,6 +242,17 @@ def test_rejects_evidence_for_the_wrong_effect(recorded_grid, path, value, messa
         replay(*evidence)
 
 
+def test_rejects_signed_motion_on_the_decoy(recorded_grid):
+    last_sample = recorded_grid[1][-1]
+    click_packet = last_sample["observation"]["pointer"]["packets"][0]
+    last_sample["decoy"]["pointer"].update(
+        lastSequence=1, packets=[{**click_packet, "kind": "move", "left": False}]
+    )
+
+    with pytest.raises(ValueError, match="decoy received a signed or button packet"):
+        replay(*recorded_grid)
+
+
 def test_rejects_a_consistently_clicked_replacement_at_the_original_index(recorded_grid):
     samples = recorded_grid[1]
     for sample in samples[1:]:
