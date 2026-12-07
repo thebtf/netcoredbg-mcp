@@ -8,6 +8,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from .installed_python_reference import REFERENCE
 from .installed_reference_consumer import PROTOCOL, require
 from .native_protocol_subscriptions import NotificationWire
 
@@ -281,7 +282,82 @@ async def observe_roots_fallback(wire, workspace):
     return roots_fallback_summary(wire.frames, workspace)
 
 
-async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roots_only=False):
+PROMPT_PAGINATION = "prompt-pagination"
+PROMPT_CURSOR = "some-bogus-cursor-value"
+PROMPT_INIT = {**LEGACY_ROOTS_INIT, "capabilities": {}}
+PROMPT_META = {**META, "io.modelcontextprotocol/clientCapabilities": {}}
+
+
+def prompt_pagination_requests(modern):
+    base = {"_meta": PROMPT_META} if modern else {}
+    return (("prompts/list", base), ("prompts/list", {**base, "cursor": PROMPT_CURSOR}))
+
+
+def prompt_pagination_summary(record, *, modern):
+    """Verify the prompt pages and connection shutdown from the original evidence."""
+    require("observationError" not in record, record.get("observationError"))
+    frames = record["frames"]
+    if not modern:
+        initialized = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+        ready = [i for i, row in enumerate(frames)
+                 if row["direction"] == "sent" and json.loads(row["text"]) == initialized]
+        require(len(ready) == 1 and len(rpc_pairs(frames[:ready[0]])) == 1,
+                "legacy initialization notification did not follow its reply")
+        index = ready[0]
+        frames = frames[:index] + frames[index + 1:]
+    pairs = rpc_pairs(frames)
+    require(len(pairs) == 3, "expected handshake and two prompt-list exchanges")
+    (handshake, response), *pages = pairs
+    require((handshake["method"], handshake.get("params")) == (
+        ("server/discover", {"_meta": PROMPT_META}) if modern else ("initialize", PROMPT_INIT)),
+        "wrong prompt pagination handshake")
+    result = response.get("result")
+    require(isinstance(result, dict), f"prompt pagination handshake failed: {response.get('error')}")
+    require((modern and isinstance(result.get("supportedVersions"), list) and MODERN in result["supportedVersions"]
+             and isinstance(result.get("capabilities"), dict))
+            or (not modern and result.get("protocolVersion") == PROTOCOL),
+            "prompt pagination protocol version was not established")
+    frozen = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]
+    names = frozen["order"]["prompts"]
+    first = None
+    for (request, response), expected in zip(pages, prompt_pagination_requests(modern), strict=True):
+        require((request["method"], request.get("params")) == expected, "unexpected prompt-list request")
+        result = response.get("result")
+        require(isinstance(result, dict), f"prompt-list reply failed: {response.get('error')}")
+        require("nextCursor" not in result, "prompt-list reply invented nextCursor")
+        prompts = result.get("prompts")
+        require(isinstance(prompts, list) and all(isinstance(row, dict) for row in prompts)
+                and [row.get("name") for row in prompts] == names, "reply lacks the frozen prompt names")
+        for row in prompts:
+            name = row["name"]
+            descriptor = frozen["prompts"][name]
+            arguments = row.get("arguments", [])
+            require(row.get("description") == descriptor["description"] and isinstance(arguments, list)
+                    and all(isinstance(arg, dict) and type(arg.get("required", False)) is bool for arg in arguments)
+                    and [{"name": arg.get("name"), "required": arg.get("required", False)} for arg in arguments]
+                    == descriptor["arguments"], f"reply differs from the frozen prompt descriptor for {name}")
+        require(first is None or prompts == first, "wire descriptors changed after supplying the cursor")
+        first = prompts
+    close = record.get("afterClose") or {}
+    require(close.get("stdoutEof") is True and close.get("exitCode") == 0 and close.get("bytes") == 0
+            and record.get("forced") is False and not record.get("closeTimedOut"),
+            "prompt pagination connection lacks independent clean EOF")
+    return {"protocolVersion": MODERN if modern else PROTOCOL, "names": names,
+            "requestIds": [request["id"] for request, _ in pages], "cleanEof": True}
+
+
+async def observe_prompt_pagination(wire, modern):
+    if modern:
+        await wire.call("server/discover", {"_meta": PROMPT_META})
+    else:
+        await wire.call("initialize", PROMPT_INIT)
+        await wire.send(method="notifications/initialized", params={})
+    for method, params in prompt_pagination_requests(modern):
+        await wire.call(method, params)
+
+
+async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roots_only=False,
+                  prompt_pagination=False):
     """Exercise independent first-wire clients only on the disposable project runner."""
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "hosted project runner required")
@@ -298,7 +374,12 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
             "only the two installed MCP registration entries may be observed")
     workspace.mkdir(parents=True)
     markers = []
-    if roots_only:
+    if prompt_pagination:
+        require(not roots_only and encoding_fixture is None, "prompt pagination has no source fixture")
+        dialects = (("legacy", lambda wire, _: observe_prompt_pagination(wire, False)),)
+        if peer == native:
+            dialects += (("modern", lambda wire, _: observe_prompt_pagination(wire, True)),)
+    elif roots_only:
         require(encoding_fixture is None, "root fallback must not pin the project explicitly")
         for _, name, marker in ROOT_FALLBACK_CASES:
             (workspace / name).write_bytes((marker + "\n").encode("utf-8"))
@@ -328,6 +409,8 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
             result: dict = {"frames": wire.frames}
             if roots_only:
                 result["startupCwd"] = str(workspace)
+            if prompt_pagination:
+                result["peerPid"] = proc.pid
             try:
                 async with asyncio.timeout(60):
                     result["observation"] = await observe(wire, markers)

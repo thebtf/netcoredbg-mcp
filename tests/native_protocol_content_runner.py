@@ -539,7 +539,8 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     scratch = scratch_root(args.platform, args.run_id, args.attempt)
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
               if args.journey in (prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
-                                  prompt_exception.JOURNEY, prompt_console.JOURNEY, mux_active.JOURNEY)
+                                  prompt_exception.JOURNEY, prompt_console.JOURNEY, mux_active.JOURNEY,
+                                  negotiation.PROMPT_PAGINATION)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
@@ -573,14 +574,16 @@ def run_owned(args, checkout, scratch, output):
     require(reference.is_file(), "the reference install produced no released server")
 
     roots_only = args.journey == "roots-fallback"
-    adapter = work / "not-provisioned-debugger" if roots_only else pair.stock_adapter(args.platform, work)
+    pagination_only = args.journey == negotiation.PROMPT_PAGINATION
+    no_adapter = roots_only or pagination_only
+    adapter = work / "not-provisioned-debugger" if no_adapter else pair.stock_adapter(args.platform, work)
     fixture = work / "fixture"
     prompt_examples_only = args.journey == prompt_examples.JOURNEY
     prompt_exception_only = args.journey == prompt_exception.JOURNEY
     prompt_snapshot_only = args.journey == prompt_examples.SNAPSHOT_JOURNEY
     prompt_function_only = args.journey == prompt_examples.FUNCTION_JOURNEY
     prompt_only = prompt_examples_only or prompt_exception_only or prompt_snapshot_only or prompt_function_only
-    if not roots_only and args.journey != prompt_console.JOURNEY:
+    if not no_adapter and args.journey != prompt_console.JOURNEY:
         fixture.mkdir()
         if not prompt_only:
             (fixture / "Marker.cs").write_bytes(FIXTURE)
@@ -612,7 +615,7 @@ def run_owned(args, checkout, scratch, output):
         "hostName": host,
         "rid": pair.RIDS[args.platform],
         "referenceInterpreter": subprocess.check_output([str(python), "-I", "-c", "import platform; print(platform.python_version())"], text=True, timeout=20).strip(),
-        "stockAdapterSha256": None if roots_only else pair.sha256(adapter),
+        "stockAdapterSha256": None if no_adapter else pair.sha256(adapter),
         "activeFixtures": {side: row["sources"] for side, row in active.items()},
         "activeBreakpointLine": active.get("reference", {}).get("breakpointLine"),
         **({"liveBreakpointFixtures": {side: row["sources"] for side, row in breakpoint_active.items()}}
@@ -637,17 +640,20 @@ def run_owned(args, checkout, scratch, output):
                        "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", summary)
             return summary
-        if roots_only or args.journey == "encoding":
+        if no_adapter or args.journey == "encoding":
             records = {}
             for side, (peer, argv, workspace) in sides.items():
                 env = pair.environment(workspace, peer, adapter)
                 if side == "candidate":
                     pair.require_no_python(env)
                 records[side] = asyncio.run(negotiation.capture(
-                    peer, argv, workspace, env, encoding_fixture=None if roots_only else fixture,
-                    roots_only=roots_only))
+                    peer, argv, workspace, env, encoding_fixture=None if no_adapter else fixture,
+                    roots_only=roots_only, prompt_pagination=pagination_only))
                 pair.save(output / "raw" / f"{side}-{args.journey}.json", records[side])
-            if roots_only:
+            if pagination_only:
+                require(not adapter.exists(), "headless prompt pagination provisioned an unexpected debugger")
+                measured = {"promptPagination": prompt_pagination_observation(records)}
+            elif roots_only:
                 require(not adapter.exists(), "headless roots observation provisioned an unexpected debugger")
                 measured = {"rootsFallback": {side: fallback_observation(record["legacy"])
                                              for side, record in records.items()}}
@@ -871,6 +877,28 @@ def require_matching_roots_fallback(observations: dict[str, RootsFallbackObserva
         "the installed peers did not read both startup-CWD markers and close naturally")
 
 
+PROMPT_PAGINATION_CONNECTIONS = {"reference": ("legacy",), "candidate": ("legacy", "modern")}
+
+
+def prompt_pagination_observation(records):
+    observations = {}
+    for side, dialects in PROMPT_PAGINATION_CONNECTIONS.items():
+        captured = records.get(side, {})
+        observations[side] = {dialect: {"error": "unexpected dialect capture"}
+                              for dialect in captured.keys() - set(dialects)}
+        for dialect in dialects:
+            record = captured.get(dialect)
+            if record is None:
+                observations[side][dialect] = {"error": "missing dialect capture"}
+                continue
+            try:
+                observed = negotiation.prompt_pagination_summary(record, modern=dialect == "modern")
+                observations[side][dialect] = {**observed, "peerPid": record["peerPid"]}
+            except (KeyError, ValueError) as error:
+                observations[side][dialect] = {"error": str(error)}
+    return observations
+
+
 def breakpoint_observation(side: dict) -> dict:
     record = side["active"]
     row = record.get("breakpoints") or {}
@@ -1043,6 +1071,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
     parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
+                                              negotiation.PROMPT_PAGINATION,
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                               prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
     parser.add_argument("--console-case", action="append", choices=prompt_console.CONSOLE_CASES,
@@ -1078,6 +1107,7 @@ def main() -> None:
                         "encoding": len(SIDES) * NEGOTIATION_DIALECTS,
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
+                        negotiation.PROMPT_PAGINATION: sum(map(len, PROMPT_PAGINATION_CONNECTIONS.values())),
                         prompt_examples.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.FUNCTION_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
@@ -1106,6 +1136,12 @@ def main() -> None:
     if args.journey == prompt_exception.JOURNEY:
         print("NCD-043 PROMPT EXCEPTION CONSOLE " + json.dumps(summary["promptException"], separators=(",", ":")))
         prompt_exception.require_pair(summary["promptException"])
+        return
+    if args.journey == negotiation.PROMPT_PAGINATION:
+        observations = summary["promptPagination"]
+        print("NCD-043 PROMPT PAGINATION " + json.dumps(observations, separators=(",", ":")))
+        require(all(row.get("cleanEof") is True for side in observations.values() for row in side.values()),
+                "installed prompt pagination differs; see the retained original frames")
         return
     if args.journey == "roots-fallback":
         print("NCD-043 ROOTS FALLBACK " + json.dumps(summary["rootsFallback"], separators=(",", ":")))
