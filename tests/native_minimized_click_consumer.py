@@ -3,6 +3,11 @@
 import asyncio
 import json
 from ctypes import wintypes
+from zipfile import ZipFile
+
+from .installed_python_reference import DIGEST
+from .native_replacement_verify import sha256
+from .native_window_read_pair import drained
 
 from .native_physical_click_consumer import SIGNATURE, DesktopWitness, require_delivery, require_no_delivery
 from .native_pointer_witness_check import command, delta
@@ -10,7 +15,15 @@ from .native_provider_evidence import original_tool_pairs
 from .native_window_discovery_consumer import Call, DecoyOracle, Oracle, Recorder, call, require, wait_for_phase, witness_log
 
 CASE = 'minimized-click'
+CORRECTIVE_CASE = 'minimized-click-corrective'
 TOOL = 'ui_click_at'
+ORIGINAL_ARTIFACT = 16091914244
+ORIGINAL_SHA256 = 'ba61f06b7d363e9e752f0836966c8e5c8835464d2a9e2a593eb24f8a38c61c25'
+MODES = ('stealth', 'ordinary')
+
+
+def receipt_key(label):
+    return 'minimized-click/stealth' if label == 'stealth' else 'tool:' + TOOL
 
 
 def identity(row, handle):
@@ -93,6 +106,63 @@ def observe_click(target, decoy, calls, *, side, stealth):
     return {'outcome': 'restored-and-clicked', 'foregroundAfter': 'decoy' if stealth else 'target'}
 
 
+def replay(fixture, decoy, pairs, *, side):
+    def entry(rows, label):
+        hits = [row for row in rows if row['label'] == label]
+        require(len(hits) == 1, f'missing or duplicate {label} receiver observation')
+        return hits[0]['observation'], hits[0]['nextRequest']
+
+    clicks = {i: pair for i, pair in pairs.items() if pair['request']['params']['name'] == TOOL}
+    require(len(clicks) == len(MODES), 'extra or missing minimized coordinate click request')
+    verified = {}
+    for label in MODES:
+        normal, ident = entry(fixture, f'{label}/normal')
+        minimized, immediately_before = entry(fixture, f'{label}/minimized')
+        after, immediately_after = entry(fixture, f'{label}/after')
+        first, before_foreign = entry(decoy, f'{label}/before')
+        last, after_foreign = entry(decoy, f'{label}/after')
+        require(ident == immediately_before == before_foreign and immediately_after == after_foreign == ident + 1
+                and ident in clicks, 'receiver observations did not bracket the original click request')
+        pair = clicks.pop(ident)
+        facts = observe_click((normal, minimized, after), (first, last), [pair], side=side, stealth=label == 'stealth')
+        verified[receipt_key(label)] = {'calls': [pair], 'facts': facts}
+    return verified
+
+
+def retained_reference(archive, stamp):
+    require(sha256(archive) == ORIGINAL_SHA256, 'wrong original minimized-click archive digest')
+    with ZipFile(archive) as source:
+        require(source.testzip() is None, 'damaged original minimized click archive')
+        identity = json.loads(source.read('identity.json'))
+        expected = {'runId': 47891842974, 'attempt': 1, 'jobId': 146883902931, 'card': 'NCD-031',
+                    'journey': CASE, 'productStatus': 'NOT_QUALIFIED', 'wheelSha256': DIGEST,
+                    'requestedProfiles': ['primary'], 'requestedReferenceFrameworks': ['wpf'],
+                    'sourceSha': 'bd656030b7bf4c13008d06b5ea643c3725a12a53',
+                    'stockDebuggerSha256': stamp['stockDebuggerSha256']}
+        require(all(identity.get(key) == value for key, value in expected.items()), 'wrong original minimized-click run identity')
+        prefix = 'wpf-reference-'
+        require(drained(json.loads(source.read(prefix + 'processes.json'))), 'original wheel process cleanup was not confirmed')
+        fixture = list(map(json.loads, source.read(prefix + 'fixture-witnesses.jsonl').splitlines()))
+        decoy = list(map(json.loads, source.read(prefix + 'decoy-witnesses.jsonl').splitlines()))
+        pairs = original_tool_pairs(json.loads(source.read(prefix + 'wire.json')))
+        reference = replay(fixture, decoy, pairs, side='reference')
+        require([reference[receipt_key(label)]['calls'][0]['request']['id'] for label in MODES] == [5, 9] and
+                reference == json.loads(source.read(f'primary-{CASE}-reference.json')),
+                'original wheel requests and witness receipts differ')
+        return {'archiveId': ORIGINAL_ARTIFACT, 'archiveSha256': ORIGINAL_SHA256, 'identity': identity, 'modes': reference}
+
+
+def compare_correction(candidate, reference):
+    require(candidate.keys() == reference.keys() == {receipt_key(label) for label in MODES},
+            'missing corrective or original launch mode')
+    for key in candidate:
+        live, original = candidate[key], reference[key]
+        require(live['facts'] == original['facts'] and live['facts']['outcome'] == 'restored-and-clicked' and
+                live['calls'][0]['request']['params'] == original['calls'][0]['request']['params'],
+                f'{key}: candidate did not reproduce the original minimized click and foreground disposition')
+    return candidate
+
+
 async def journey(wire, fixture, directory, decoy_dir, framework, side):
     require(framework == 'wpf' and directory != decoy_dir, 'wrong minimized click fixture cell')
     recorder = Recorder(framework, side, 'primary')
@@ -159,7 +229,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
                      if tree.request['id'] < ident < wire.next_id]
             require(reply.request['id'] == dispatch, 'the click did not use the bracketed request ID')
             facts = observe_click((normal, minimized, after), (first, last), calls, side=side, stealth=stealth)
-            key = 'tool:' + TOOL if not stealth else 'minimized-click/stealth'
+            key = receipt_key(label)
             recorder.record(key, f'{label} minimized-window coordinate click with receiver evidence', facts, [reply])
             if stealth:
                 stopped = await call(wire, 'stop_debug', {})

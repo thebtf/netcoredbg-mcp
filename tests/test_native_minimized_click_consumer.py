@@ -2,7 +2,8 @@ from copy import deepcopy
 
 import pytest
 
-from .native_minimized_click_consumer import TOOL, observe_click
+from .native_minimized_click_consumer import CORRECTIVE_CASE, TOOL, compare_correction, observe_click, replay
+from .native_window_read_pair import candidate_reference_frameworks
 from .native_physical_click_consumer import SIGNATURE
 
 
@@ -43,6 +44,45 @@ def test_one_signed_click_restores_the_original_receiver(side, stealth):
     assert facts['foregroundAfter'] == ('decoy' if stealth else 'target')
 
 
+def test_corrective_selector_never_runs_a_second_wheel_or_uses_other_routes():
+    correct = ('NCD-031', (TOOL,), ('primary',), ('wpf',), CORRECTIVE_CASE)
+    assert candidate_reference_frameworks(*correct, None) == ()
+    for bad in (('NCD-032', *correct[1:]), (correct[0], ('ui_click',), *correct[2:]),
+                (*correct[:2], ('fallback',), *correct[3:]), (*correct[:3], ('winforms',), CORRECTIVE_CASE)):
+        with pytest.raises(ValueError):
+            candidate_reference_frameworks(*bad, None)
+    with pytest.raises(ValueError):
+        candidate_reference_frameworks(*correct, ('wpf',))
+
+
+def replay_evidence(*, refusal=False):
+    fixture, decoy, wire = [], [], {}
+    for label, ident in (('stealth', 5), ('ordinary', 9)):
+        target, foreign, calls = evidence(stealth=label == 'stealth', refusal=refusal)
+        for rows, labels, snapshots in ((fixture, ('normal', 'minimized', 'after'), target),
+                                        (decoy, ('before', 'after'), foreign)):
+            for name, observation in zip(labels, snapshots, strict=True):
+                rows.append({'label': f'{label}/{name}', 'observation': observation,
+                             'nextRequest': ident + (name == 'after')})
+        pair = calls[0]
+        pair['request']['id'] = pair['response']['id'] = ident
+        wire[ident] = pair
+    return fixture, decoy, wire
+
+
+def test_correction_replays_both_original_requests_and_rejects_the_original_native_refusals():
+    reference = replay(*replay_evidence(), side='reference')
+    assert compare_correction(replay(*replay_evidence(), side='candidate'), reference).keys() == reference.keys()
+    with pytest.raises(ValueError, match='did not reproduce'):
+        compare_correction(replay(*replay_evidence(refusal=True), side='candidate'), reference)
+    fixture, decoy, wire = replay_evidence()
+    forged = deepcopy(wire[5])
+    forged['request']['id'] = forged['response']['id'] = 8
+    wire[8] = forged
+    with pytest.raises(ValueError, match='extra or missing'):
+        replay(fixture, decoy, wire, side='reference')
+
+
 def test_native_refusal_is_retained_but_cannot_stand_in_for_the_frozen_success():
     original = evidence(refusal=True)
     assert observe_click(*original, side='candidate', stealth=False)['outcome'] == 'refused-without-input'
@@ -55,6 +95,8 @@ def test_native_refusal_is_retained_but_cannot_stand_in_for_the_frozen_success()
     (lambda t, d, c: t[1]['receiver'].update(windowState='Normal'), 'IsIconic'),
     (lambda t, d, c: t[2]['receiver'].update(hwnd='404'), 'lifetime'),
     (lambda t, d, c: t[2]['desktop'].update(window=[404, 11]), 'lifetime'),
+    (lambda t, d, c: t[2]['desktop'].update(hit=[202, 22]), 'geometry were not restored'),
+    (lambda t, d, c: t[2]['desktop'].update(foreground=[303, 33]), 'wrong foreground disposition'),
     (lambda t, d, c: t[2]['receiver'].update(processStartTicks='6789'), 'lifetime'),
     (lambda t, d, c: t[1]['desktop'].update(foreground=[303, 33]), 'did not own foreground'),
     (lambda t, d, c: t[2]['receiver']['packets'].pop(), 'history'),
