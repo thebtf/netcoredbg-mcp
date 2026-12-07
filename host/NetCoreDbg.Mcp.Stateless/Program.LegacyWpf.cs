@@ -126,10 +126,24 @@ internal static partial class Program
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
-                "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover";
+                "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
+                "ui_bring_to_front" or "ui_hover" or "ui_send_system_event";
+
+        private static string ThemeMode(Dictionary<string, JsonElement> args) =>
+            args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
+
+        private static CallToolResult? ThemeInputError(Dictionary<string, JsonElement> args, string state)
+        {
+            if (args["event"].GetString()!.Trim().ToLowerInvariant() != "theme_change")
+                return WindowStateReply(state, null, "Unsupported event. Supported events: theme_change");
+            return ThemeMode(args) is "toggle" or "light" or "dark" ? null :
+                WindowStateReply(state, null, "Unsupported mode. Supported modes: toggle, light, dark");
+        }
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
+            if (name == "ui_send_system_event")
+                return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
             if (name == "ui_clipboard_read") return args.Count == 0;
             if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
             if (name == "ui_text") return args.ContainsKey("action") && ValidTextArguments(args);
@@ -1099,6 +1113,14 @@ internal static partial class Program
                     await scope.WindowSample.WaitAsync(cancellation.Token).ConfigureAwait(false);
                     ownsWindowSample = true;
                     if (!Current()) return LegacyError("The selected window is no longer observable.", state);
+                }
+                if (name == "ui_send_system_event")
+                {
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.ChangeThemeAsync(ThemeMode(args), scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                    return (string?)reply["status"] == "complete" && reply["data"] is JsonObject data
+                        ? WindowStateReply(state, data)
+                        : WindowStateReply(state, null, (string?)reply["message"] ?? "Theme change could not be confirmed; do not automatically retry.");
                 }
                 if (IsLegacyActionTool(name))
                 {

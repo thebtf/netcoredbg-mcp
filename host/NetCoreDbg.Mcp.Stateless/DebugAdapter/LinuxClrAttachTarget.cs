@@ -11,8 +11,8 @@ internal sealed class LinuxClrAttachTarget : IDisposable
 {
     private const int PathOnly = 0x200000;
     private const int CloseOnExec = 0x80000;
-    private const int DirectoryOnly = 0x10000;
-    private const int NoFollow = 0x20000;
+    private static readonly int DirectoryOnly = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000 : 0x10000;
+    private static readonly int NoFollow = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x8000 : 0x20000;
     private const int Nonblock = 0x800;
     private const int EmptyPath = 0x1000;
     private const int SymlinkNoFollow = 0x100;
@@ -54,11 +54,14 @@ internal sealed class LinuxClrAttachTarget : IDisposable
     internal string ClrTempDirectory { get; }
     internal bool IsExited => HasExited(_pidfd);
 
+    internal static bool Supported => OperatingSystem.IsLinux() &&
+        RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64;
+
     internal static LinuxClrAttachTarget Open(int processId)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(processId);
-        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
-            throw new PlatformNotSupportedException("Linux CLR target attestation requires Linux x64.");
+        if (!Supported)
+            throw new PlatformNotSupportedException("Linux CLR target attestation requires Linux x64 or arm64.");
 
         SafeFileHandle? pidfd = null;
         SafeFileHandle? directory = null;
