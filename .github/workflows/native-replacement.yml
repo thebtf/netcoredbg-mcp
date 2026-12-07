@@ -180,7 +180,7 @@ on:
         options: [both, primary, fallback]
       pointer_case:
         type: choice
-        description: One NCD-031 pointer scenario (click-remaining skips the stealth cases; click and gesture cases require primary; decoy-exit requires preflight)
+        description: One NCD-031 pointer scenario (click-remaining starts at the ordinary compound selector; click and gesture cases require primary; decoy-exit requires preflight)
         default: scroll
         options:
           [

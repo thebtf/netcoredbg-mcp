@@ -1,5 +1,11 @@
+import asyncio
+import json
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 
+from . import native_pointer_scroll_consumer as consumer
 from .native_pointer_scroll_consumer import expected_scroll, require_click_effect, require_effect
 from .native_window_discovery_consumer import ObservationError
 from .native_window_read_pair import candidate_reference_frameworks
@@ -13,6 +19,47 @@ def test_selector_click_slice_is_native_primary_wpf_only(case):
         candidate_reference_frameworks(*args, ('wpf',))
     with pytest.raises(ValueError):
         candidate_reference_frameworks(*args[:2], ('fallback',), *args[3:], None)
+
+
+def test_remaining_click_starts_at_the_failed_compound_selector(tmp_path, monkeypatch):
+    class FirstClick(Exception):
+        pass
+
+    async def call(_, tool, args):
+        if tool == 'ui_click':
+            assert args == {'automation_id': 'PointerTarget', 'name': 'Pointer target'}
+            raise FirstClick
+        assert tool in ('start_debug', 'ui_bring_to_front')
+        if tool == 'start_debug':
+            assert args['stealth_mode'] is False
+        return SimpleNamespace(error=None, body={'success': True, 'activated': True})
+
+    async def wait_for_phase(*_, **__):
+        return {'windows': {'main': {'hwnd': '77'}}, 'pid': 42, 'started': '1500'}
+
+    async def bracket(_):
+        return None, {'pid': 43, 'processStartTicks': '1600', 'handle': '88',
+                      'pointer': {'pid': 43, 'processStartTicks': '1600', 'hwnd': '88'}}
+
+    def command(root, sequence, _):
+        (root / 'pointer.json').write_text(json.dumps({
+            'seq': sequence, 'pid': 42, 'processStartTicks': '1500', 'hwnd': '77',
+            'buttonPoint': {'x': 480, 'y': 340}, 'nonInvokePoint': {'x': 480, 'y': 368},
+        }), encoding='utf-8')
+
+    desktop = SimpleNamespace(foreground=lambda: 77, left_down=lambda: False,
+                              hit=lambda _: (77, 42), owner=lambda _: 43)
+    monkeypatch.setattr(consumer, 'DesktopWitness', lambda: nullcontext(desktop))
+    monkeypatch.setattr(consumer, 'call', call)
+    monkeypatch.setattr(consumer, 'command', command)
+    monkeypatch.setattr(consumer, 'wait_for_phase', wait_for_phase)
+    monkeypatch.setattr(consumer.DecoyOracle, 'bracket', bracket)
+    decoy = tmp_path / 'decoy'
+    decoy.mkdir()
+
+    with pytest.raises(FirstClick):
+        asyncio.run(consumer.owned_click_journey(SimpleNamespace(next_id=5), tmp_path / 'fixture.exe',
+                                                tmp_path, decoy, 'wpf', 'candidate', remaining_only=True))
 
 
 def test_page_displacement_stays_on_requested_axis_and_clamps_at_boundary():

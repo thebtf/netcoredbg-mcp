@@ -66,14 +66,14 @@ def require_click_effect(before, after, applied, *, foreground_restored=False):
     return rows
 
 
-async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, include_stealth=True):
+async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, remaining_only=False):
     require(framework == 'wpf' and side == 'candidate', 'wrong installed selector click cell')
     recorder = Recorder(framework, side, 'primary')
     decoy = DecoyOracle(decoy_dir)
     records, calls = [], []
     tool, receiver, scope = 'ui_click', 'PointerNonInvoke', 'PointerClickScope'
     with DesktopWitness() as desktop:
-        for stealth in ((True, False) if include_stealth else (False,)):
+        for stealth in ((False,) if remaining_only else (True, False)):
             root = directory / 'flash' if stealth else directory
             root.mkdir(exist_ok=True)
             env = {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_SELECTOR_CLICK': '1',
@@ -196,8 +196,9 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 require(not stopped.error, 'could not retire flash click fixture')
                 continue
 
-            await click('provider', {'automation_id': 'PointerTarget'}, route='invoke', counter='buttonClicks')
-            await click('exact', {'automation_id': receiver}, route='MouseClick')
+            if not remaining_only:
+                await click('provider', {'automation_id': 'PointerTarget'}, route='invoke', counter='buttonClicks')
+                await click('exact', {'automation_id': receiver}, route='MouseClick')
             await click('ordinary-with-secondary', {'automation_id': 'PointerTarget', 'name': 'Pointer target'},
                         route='element_search', counter='buttonClicks')
             by_name = {'automation_id': receiver, 'name': 'Pointer receiver', 'control_type': 'Edit', 'root_id': scope}
@@ -334,7 +335,7 @@ if __name__ == '__main__':
         run('NCD-031', TOOLS, element_gestures, candidate_slice='element-gestures')
     elif action in ('click', 'click-remaining'):
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'selector click requires the installed primary profile')
-        run('NCD-031', ('ui_click',), partial(owned_click_journey, include_stealth=action == 'click'), candidate_slice=action)
+        run('NCD-031', ('ui_click',), partial(owned_click_journey, remaining_only=action == 'click-remaining'), candidate_slice=action)
     else:
         run('NCD-031', (TOOL,), partial(journey, profile='primary', action=action),
             fallback=partial(journey, profile='fallback', action=action))
