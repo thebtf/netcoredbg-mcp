@@ -156,9 +156,9 @@ on:
         options: [both, primary, fallback]
       pointer_case:
         type: choice
-        description: One owned pointer action for NCD-031 (click cases require the primary profile)
+        description: One owned pointer scenario for NCD-031 (click and gesture cases require the primary profile)
         default: scroll
-        options: [scroll, click, physical-click]
+        options: [scroll, click, physical-click, element-gestures]
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
@@ -1888,13 +1888,13 @@ jobs:
         run: python -m tests.native_window_focus_consumer
 
       - name: Check physical click admission, partial results and lost replies without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'physical-click'
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["physical-click", "element-gestures"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~PhysicalClick'
 
       - name: Check provider commit, selection, and window identity
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case != 'physical-click'
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["physical-click", "element-gestures"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'

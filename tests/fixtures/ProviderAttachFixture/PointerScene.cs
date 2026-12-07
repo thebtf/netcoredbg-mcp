@@ -25,6 +25,9 @@ internal sealed class PointerScene
     };
     private long _last;
     private int _clicks;
+    private int _menusOpened;
+    private int _doubleClicks;
+    private ContextMenu? _menu;
     private IntPtr _hwnd;
 
     internal void AddControls(Panel panel)
@@ -37,6 +40,14 @@ internal sealed class PointerScene
             Text = string.Join('\n', Enumerable.Range(1, 24).Select(n => $"Row {n}")),
         };
         _button.Click += (_, _) => ++_clicks;
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1")
+        {
+            _menu = new ContextMenu();
+            _menu.Items.Add(new MenuItem { Header = "Original pointer menu action" });
+            _button.ContextMenu = _menu;
+            _menu.Opened += (_, _) => ++_menusOpened;
+            _button.MouseDoubleClick += (_, e) => { if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_doubleClicks; };
+        }
         panel.Children.Add(_button);
         panel.Children.Add(_scroll);
         for (var index = 0; index < 2; index++)
@@ -116,6 +127,10 @@ internal sealed class PointerScene
             ["dropped"] = _last - rows.Count,
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
+            ["menuOpens"] = _menusOpened,
+            ["menuOpen"] = _menu?.IsOpen == true,
+            ["menuOwnsButton"] = _menu?.PlacementTarget == _button,
+            ["doubleClicks"] = _doubleClicks,
             ["dpi"] = GetDpiForWindow(_hwnd),
             ["foregroundHwnd"] = DiscoveryContract.HandleText(GetForegroundWindow()),
             ["buttonPoint"] = _button.IsLoaded ? ButtonPoint() : null,

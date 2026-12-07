@@ -20,6 +20,7 @@
     <Compile Include="../../bridge/Commands/ProviderTextWire.cs" Link="NativeUi/ProviderTextWire.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
+    <Compile Include="../../bridge/Commands/NativeGestureObservation.cs" Link="NativeUi/NativeGestureObservation.cs" />
     <Compile Include="../../bridge/Commands/NativeTextObservation.cs" Link="NativeUi/NativeTextObservation.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
     <Compile Include="../../bridge/Commands/NativeUiPropertyContract.cs" Link="NativeUi/NativeUiPropertyContract.cs" />
