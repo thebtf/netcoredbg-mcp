@@ -43,7 +43,8 @@ def test_live_output_rejects_evidence_from_another_target(tmp_path, mismatch):
         mux_active.tagged_output(output({**facts, mismatch: other[mismatch]}), "this-launch", identity, program)
 
 
-@pytest.mark.parametrize("gap", [None, "substituted reply", "wrong reply id", "wrong birth", "new stop", "live residue"])
+@pytest.mark.parametrize("gap", [None, "substituted reply", "wrong reply id", "wrong birth", "new stop", "live residue",
+                                "out of order", "duplicate order"])
 def test_other_client_stop_replays_both_receivers(gap):
     from . import native_protocol_active as active
 
@@ -61,7 +62,7 @@ def test_other_client_stop_replays_both_receivers(gap):
         reply = {"jsonrpc": "2.0", "id": key, "result": result}
         calls[client][label] = {"request": request, "response": reply}
         for offset, (direction, message) in enumerate((("sent", request), ("received", reply))):
-            wire.append({"direction": direction, "text": json.dumps(message), "monotonicNs": stamp + offset})
+            wire.append({"direction": direction, "text": json.dumps(message), "observationOrder": stamp + offset})
 
     def state(client, label, value, stamp):
         exchange(client, label, "resources/read", {"uri": active.STATE},
@@ -88,11 +89,26 @@ def test_other_client_stop_replays_both_receivers(gap):
         reply["id"] = 7
         frames["b"][3]["text"] = json.dumps(reply)
 
+    if gap == "out of order":
+        frames["b"][2]["observationOrder"] = 50
+    if gap == "duplicate order":
+        frames["b"][2]["observationOrder"] = 21
+
     if gap is None:
         assert mux_active.verify_other_stop(frames, calls, birth, proof)["lastStopAt"] == 900
+        for wire in frames.values():
+            for row in wire:
+                row["monotonicNs"] = row.pop("observationOrder") // 30
+        with pytest.raises(ValueError, match="observation order"):
+            mux_active.verify_other_stop(frames, calls, birth, proof)
+        assert mux_active.verify_other_stop(frames, calls, birth, proof, retained_clock=True)["lastStopAt"] == 900
+        frames["b"][2]["monotonicNs"] = 100
+        with pytest.raises(ValueError, match="observation order"):
+            mux_active.verify_other_stop(frames, calls, birth, proof, retained_clock=True)
     else:
         reason = {"substituted reply": "exactly one wire frame", "wrong reply id": "response id",
                   "wrong birth": "PID and birth", "new stop": "selected stop",
-                  "live residue": "managed descendants did not all drain"}[gap]
+                  "live residue": "managed descendants did not all drain",
+                  "out of order": "observation order", "duplicate order": "observation order"}[gap]
         with pytest.raises(ValueError, match=reason):
             mux_active.verify_other_stop(frames, calls, birth, proof)

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from itertools import count
 from pathlib import Path
 from uuid import uuid4
 
@@ -107,7 +108,8 @@ def stop_ack(reply, *, owner):
             "stop_debug did not acknowledge idle completion")
 
 
-def verify_other_stop(frames, calls, identity, observation):
+def verify_other_stop(frames, calls, identity, observation, *, retained_clock=False):
+    order_field = "monotonicNs" if retained_clock else "observationOrder"
     timeline = []
 
     def exchange(client, label, method, params):
@@ -121,7 +123,7 @@ def verify_other_stop(frames, calls, identity, observation):
                 and request.get("jsonrpc") == reply.get("jsonrpc") == "2.0"
                 and ("result" in reply) != ("error" in reply),
                 f"{client}/{label} has the wrong raw response id or envelope")
-        timeline.extend(frames[client][index].get("monotonicNs") for index in indices)
+        timeline.extend(frames[client][index].get(order_field) for index in indices)
         return row
 
     def state(client, label):
@@ -137,8 +139,9 @@ def verify_other_stop(frames, calls, identity, observation):
     gone = max((label for label in calls["a"] if label.startswith("target-gone-")),
                key=lambda label: int(label.removeprefix("target-gone-")), default=None)
     require(gone is not None and idle_state(state("a", gone)), "a did not release its target after its own stop")
-    require(all(type(stamp) is int for stamp in timeline)
-            and all(left < right for left, right in zip(timeline, timeline[1:])),
+    require(all(type(stamp) is int and stamp >= 0 for stamp in timeline)
+            and all(left < right or (retained_clock and left == right)
+                    for left, right in zip(timeline, timeline[1:])),
             "the two original receivers do not bracket the stop in observation order")
     for client in CLIENTS:
         sent = [json.loads(row["text"]) for row in frames[client] if row["direction"] == "sent"]
@@ -162,21 +165,21 @@ def verify_other_stop(frames, calls, identity, observation):
 async def journey(wires, _markers, daemon, prepared, *, other_stop=None):
     require(set(wires) == set(CLIENTS) and wires["a"] is not wires["b"], "two independent receivers are required")
     calls = {client: {} for client in CLIENTS}
+    order = count(1) if other_stop is not None else None
 
     async def ask(client, label, method, params):
         wire = wires[client]
-        sent_at = time.monotonic_ns() if other_stop is not None else None
+        sent_order = next(order) if order is not None else None
         try:
             exchange = await wire.call(method, params)
         except (TimeoutError, OSError, ValueError) as error:
             if other_stop is not None and method == "tools/call" and params == STOP_REQUEST:
                 other_stop.setdefault("unconfirmedStops", {})[client] = f"{type(error).__name__}: {error}"
             raise
-        received_at = time.monotonic_ns() if other_stop is not None else None
         left, right = active.window(wire.frames, exchange)
-        if other_stop is not None:
-            wire.frames[left]["monotonicNs"] = sent_at
-            wire.frames[right]["monotonicNs"] = received_at
+        if order is not None:
+            wire.frames[left]["observationOrder"] = sent_order
+            wire.frames[right]["observationOrder"] = next(order)
         calls[client][label] = exchange
         return exchange
 
