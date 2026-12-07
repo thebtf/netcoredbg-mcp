@@ -1122,12 +1122,14 @@ jobs:
           name: smoke-compatibility-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/smoke-compatibility-controls/
           if-no-files-found: warn
-      - name: Verify declared diagnostic and trace ownership changes
+      - name: Verify the changed v1 trace and passive input controls
+        id: package-controls
         if: inputs.scope == 'smoke-package-profiles'
+        continue-on-error: true
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacySmokeHeadlessAppDiagnosticsTests|FullyQualifiedName~LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch|FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperations|FullyQualifiedName~LegacyRuntimeSmoke_PlanCleanupRemovesOnlyExactOwnedTracepoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopRetiresAcknowledgedArmBeforeDisconnect'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs|FullyQualifiedName~LegacyRuntimeSmokeV1InputMonitorTests'
           --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
           --logger 'trx;LogFileName=smoke-package-profiles-controls.trx'
       - name: Retain only the affected managed controls
@@ -1154,6 +1156,10 @@ jobs:
           name: diagnostic-NCD-044-profiles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
+      - name: Fail the diagnostic if the managed controls failed
+        if: ${{ !cancelled() && steps.package-controls.outcome == 'failure' }}
+        shell: bash
+        run: exit 1
 
   smoke-plan-files:
     name: ${{ inputs.scope == 'smoke-case-trace-cleanup' && 'Native case trace guard' || inputs.scope == 'smoke-root-trace-cleanup' && 'Exact-ID root trace cleanup' || inputs.scope == 'smoke-owned-settle-hit' && 'Owned settle hit' || inputs.scope == 'smoke-settle-contract' && 'Headless settle contract' || inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostics' || inputs.scope == 'smoke-no-operator-confidence' && 'No-operator confidence' || inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}

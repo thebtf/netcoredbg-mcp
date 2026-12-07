@@ -78,11 +78,21 @@ internal static class LegacyRuntimeSmokeV1
     private const string Tracepoint = "debug.tracepoint";
     private const string TraceRemove = "debug.tracepoint.remove";
     private const string TraceClear = "debug.trace_log.clear";
+    private const string InputMonitor = "runtime.input_monitor.check";
+    private const string BeforeAction = "before_action", AfterAction = "after_action";
     private static readonly string[] FreshnessFields = ["expected_process_id", "expected_process_name", "expected_workspace", "expected_sources", "expected_modules", "expected_artifacts", "require_active_process"];
     private static readonly string[] LaunchFields = ["program", "cwd", "args", "env", "stop_at_entry", "pre_build", "build_project", "build_configuration"];
     private static readonly (string Collection, string Phase)[] Phases =
         [("steps", "step"), ("actions", "action"), ("assertions", "assertion"), ("evidence", "evidence")];
     private static readonly string[] V2Only = ["baseline", "generate", "cases", "diagnostics", "metrics_thresholds", "input_policy", "run_confidence"];
+
+    private enum InputWindow { Before, After }
+
+    private readonly record struct InputKey(string CaseId, string Transition);
+
+    private sealed record InputCheck(string Phase, InputWindow Window, InputKey Key) : LegacySmokeV1Step(Phase, InputMonitor);
+
+    private sealed record InputRefusal(string Phase, string Window, string Reason) : LegacySmokeV1Step(Phase, InputMonitor);
 
     private sealed record Plan(List<LegacySmokeV1Step> Steps, LegacySmokeV1Teardown Teardown, bool StopOnFailure,
         int MaxActions, double MaxSeconds);
@@ -229,6 +239,11 @@ internal static class LegacyRuntimeSmokeV1
                 steps.Add(new LegacySmokeV1FreshnessStep(phase, freshnessArgs));
                 return null;
             }
+            if (name == InputMonitor)
+            {
+                steps.Add(ParseInputCheck(phase, args));
+                return null;
+            }
             if (name == GroupClear)
             {
                 if (Text(Argument("name", out _)) is not { } group)
@@ -342,6 +357,34 @@ internal static class LegacyRuntimeSmokeV1
         static bool Allowed(string key) => key is "checkpoint" or "required" or "forbidden" or "regex" or "max_matches";
     }
 
+    private static LegacySmokeV1Step ParseInputCheck(string phase, JsonObject? args)
+    {
+        string? window = Text(args?["window"])?.Trim();
+        if (window is not (BeforeAction or AfterAction))
+            return new InputRefusal(phase, window is { Length: > 0 and <= 64 } ? window : "unknown", "input monitor unsupported window");
+        if (Identity(args?["case_id"]) is not { } caseId || string.IsNullOrWhiteSpace(caseId) || !Truth(args?["case_id"]))
+            return new InputRefusal(phase, window, "input monitor missing case identity");
+
+        string? transition = args?["transition_id"] is { } id ? Identity(id)
+            : Identity(args?["transition_index"]) is { } index ? "index:" + index : null;
+        if (transition is null)
+            return new InputRefusal(phase, window, "input monitor missing transition identity");
+        return new InputCheck(phase, window == BeforeAction ? InputWindow.Before : InputWindow.After, new(caseId, transition));
+
+        static string? Identity(JsonNode? value)
+        {
+            if (Text(value) is { Length: <= 4096 } text) return text;
+            if (value is not JsonValue number || number.GetValueKind() != JsonValueKind.Number) return null;
+            var element = number.TryGetValue<JsonElement>(out var raw) ? raw : JsonSerializer.SerializeToElement(number);
+            return element.TryGetInt64(out long integer) ? integer.ToString(CultureInfo.InvariantCulture) : null;
+        }
+    }
+
+    private static JsonObject RefuseInput(string window, string reason) => new()
+    {
+        ["status"] = "BLOCKED", ["basis"] = "monitor_unavailable", ["window"] = window, ["reason"] = reason,
+    };
+
     private static LegacySmokeV1TraceLocation? TraceLocation(JsonObject? args) =>
         Text(args?["file"]) is { Length: > 0 and <= 4096 } file &&
         (JsonIntegerInput.TryRead(args?["line"], out long line) ||
@@ -447,6 +490,8 @@ internal static class LegacyRuntimeSmokeV1
         var scope = effect?.V1;
         var teardown = plan.Teardown with { Restores = null };
         LegacyFixtureRestoreExecution? fixtures = null;
+        LegacyRuntimeSmokeInputSession? input = null;
+        InputKey? currentInputWindow = null;
         try
         {
             foreach (var step in TryPrepareRestores(plan) ? plan.Steps : [])
@@ -457,11 +502,14 @@ internal static class LegacyRuntimeSmokeV1
                 JsonObject observed;
                 try
                 {
-                    observed = step is LegacySmokeV1RestoreStep restore
-                        ? await fixtures!.RestoreAsync(restore.Restore, execution.Token).ConfigureAwait(false)
-                        : scope is null
-                            ? new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke operation service unavailable" }
-                            : await scope.RunStep(step, effect!, execution.Token).ConfigureAwait(false);
+                    observed = step switch
+                    {
+                        InputCheck check => await CheckInputAsync(check, execution.Token).ConfigureAwait(false),
+                        InputRefusal refusal => RefuseInput(refusal.Window, refusal.Reason),
+                        LegacySmokeV1RestoreStep restore => await fixtures!.RestoreAsync(restore.Restore, execution.Token).ConfigureAwait(false),
+                        _ when scope is null => new JsonObject { ["status"] = "BLOCKED", ["reason"] = "owned runtime smoke operation service unavailable" },
+                        _ => await scope.RunStep(step, effect!, execution.Token).ConfigureAwait(false),
+                    };
                 }
                 catch (OperationCanceledException) when (execution.IsCancellationRequested) { throw; }
                 catch (LegacyFixtureParentMissingException exception)
@@ -541,7 +589,13 @@ internal static class LegacyRuntimeSmokeV1
             {
                 try
                 {
-                    var cleanup = await FinishAsync(teardown, scope, fixtures, effect).ConfigureAwait(false);
+                    string? inputReleaseError = null;
+                    if (input is not null)
+                    {
+                        try { await input.ReleaseAsync().ConfigureAwait(false); }
+                        catch (Exception exception) { inputReleaseError = exception.Message; }
+                    }
+                    var cleanup = await FinishAsync(teardown, scope, fixtures, effect, inputReleaseError).ConfigureAwait(false);
                     if (effect is not null) effect.PlanCleanupEvidence = cleanup;
                     result["cleanup"] = cleanup;
                 }
@@ -558,6 +612,36 @@ internal static class LegacyRuntimeSmokeV1
         result["compact"]!["cleanup"] = Compact(result["cleanup"]);
         result["cleanup_evidence_omitted"] = true;
         return result;
+
+        async Task<JsonObject> CheckInputAsync(InputCheck check, CancellationToken token)
+        {
+            bool after = check.Window == InputWindow.After;
+            string window = after ? AfterAction : BeforeAction;
+            if (after && currentInputWindow != check.Key)
+                return RefuseInput(window, "input monitor missing active window");
+
+            token.ThrowIfCancellationRequested();
+            currentInputWindow = null;
+            if (input is null)
+            {
+                if (effect?.InputWindow is { } supplied && effect.InputRelease is { } release)
+                    input = new(supplied, release);
+                else
+                {
+                    var opened = LegacyRuntimeSmokeInputObserver.TryOpen();
+                    if (opened.Session is not { } session)
+                        return RefuseInput(window, opened.Failure ?? "input monitor unavailable");
+                    input = session;
+                }
+            }
+
+            var observed = await input.Window(check.Key.CaseId, check.Key.Transition, after, token).ConfigureAwait(false);
+            string? observationStatus = Text(observed["status"]);
+            if (observationStatus is not ("PASS" or "DIRTY" or "BLOCKED"))
+                return RefuseInput(window, "input monitor did not report a window verdict");
+            if (!after && observationStatus == "PASS") currentInputWindow = check.Key;
+            return observed;
+        }
 
         bool TryPrepareRestores(Plan accepted)
         {
@@ -631,7 +715,7 @@ internal static class LegacyRuntimeSmokeV1
     }
 
     private static async Task<JsonObject> FinishAsync(LegacySmokeV1Teardown teardown, LegacySmokeV1Scope? scope,
-        LegacyFixtureRestoreExecution? fixtures, LegacyRuntimeSmokeEffect? effect)
+        LegacyFixtureRestoreExecution? fixtures, LegacyRuntimeSmokeEffect? effect, string? inputReleaseError)
     {
         LegacySmokeV1CleanupObservation observed;
         try
@@ -644,6 +728,11 @@ internal static class LegacyRuntimeSmokeV1
             observed = Unavailable(exception.Message);
         }
         var cleanup = CleanupResult(teardown, observed);
+        if (inputReleaseError is not null)
+        {
+            cleanup["status"] = "FAIL";
+            cleanup["failures"]!.AsArray().Add(new JsonObject { ["operation"] = InputMonitor, ["reason"] = inputReleaseError });
+        }
         if (effect?.EvaluationUnresolved == true)
         {
             cleanup["status"] = "FAIL";

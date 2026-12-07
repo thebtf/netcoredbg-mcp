@@ -2690,8 +2690,14 @@ public sealed class RegistryShutdownContractTests
         async Task<JsonArray> Run(params JsonObject[] steps)
         {
             var response = await Call("run_runtime_smoke", Input(steps));
-            Assert.True((string?)response["data"]?["status"] == "PASS", response.ToJsonString());
-            return Assert.IsType<JsonArray>(response["data"]?["completed_steps"]);
+            var result = Assert.IsType<JsonObject>(response["data"]);
+            Assert.True((string?)result["status"] == "FAIL", response.ToJsonString());
+            Assert.Equal("teardown failed", (string?)result["reason"]);
+            var failure = Assert.Single(Assert.IsType<JsonArray>(result["cleanup"]?["failures"]));
+            Assert.Equal("runtime_smoke_residue", (string?)failure?["operation"]);
+            Assert.Equal(new[] { "separate-group" },
+                failure?["remaining_runtime_smoke_state"]?["instrumentation_groups"]?.Deserialize<string[]>());
+            return Assert.IsType<JsonArray>(result["completed_steps"]);
         }
         static JsonObject ById(string id) => new() { ["tracepoint_id"] = id };
         JsonObject Removal(string id) => Named("debug.tracepoint.remove", selector switch
@@ -2756,8 +2762,9 @@ public sealed class RegistryShutdownContractTests
             Assert.False((bool?)steps[2]?["result"]?["removed"]);
             foreach (var protectedPoint in new[] { ById(foreignId), Location(3), ById(groupedId), ById($"{source}:8") })
             {
-                var rejected = await Call("run_runtime_smoke", Input(Named("debug.tracepoint.remove", protectedPoint)));
-                Assert.Equal("BLOCKED", (string?)rejected["data"]?["status"]);
+                var rejected = Assert.Single(await Run(Named("debug.tracepoint.remove", protectedPoint)));
+                Assert.Equal("BLOCKED", (string?)rejected?["status"]);
+                Assert.Equal("BLOCKED", (string?)rejected?["result"]?["status"]);
             }
             var afterRemoval = (await Call("get_trace_log", new JsonObject()))["data"]?["entries"];
             Assert.True(JsonNode.DeepEquals(before, afterRemoval));
