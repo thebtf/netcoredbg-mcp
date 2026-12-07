@@ -1,0 +1,146 @@
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from zipfile import ZipFile
+
+from .installed_python_reference import DIGEST
+from .native_raster_receipt import ANNOTATION, CASES, CLICK, PAIRED_NEGATIVES, PROFILE_CALLS, SCREEN, RasterReplay, _documents, assemble
+
+
+ARCHIVES = Path(os.environ["NCD036_RETAINED_RUNS"]) if "NCD036_RETAINED_RUNS" in os.environ else None
+
+
+@unittest.skipUnless(ARCHIVES, "retained NCD-036 diagnostic archive directory not supplied")
+class OriginalRasterReplayTests(unittest.TestCase):
+    def original(self, run, artifact, digest, media=None, *, transform=None):
+        assert ARCHIVES is not None
+        path = ARCHIVES / f"{run}-1" / f"{artifact}.zip"
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        archive = self.enterContext(ZipFile(path))
+        self.assertIsNone(archive.testzip())
+
+        def read(name):
+            data = archive.read(name)
+            return transform(name, data) if transform else data
+
+        return RasterReplay(read, archived_media=media)
+
+    def test_original_plain_formats_include_independently_decoded_jpeg_and_png(self):
+        replay = self.original("47770633279", "16038680528", "d570397b97a104e7661e08cccebf306010c50e80525a3b0de3c76b325cd8fe98")
+        for stage, codec, size in (("default", "WEBP", [640, 420]), ("narrow", "WEBP", [113, 74]),
+                                   ("jpeg", "JPEG", [320, 210]), ("png", "PNG", [640, 420])):
+            with self.subTest(stage=stage):
+                media = replay.image(stage, SCREEN)["media"]
+                self.assertEqual((media["hd"]["format"], media["preview"]["size"]), (codec, size))
+
+    def test_original_default_width_and_lossless_crop(self):
+        replay = self.original("47776881108", "16041046042", "5292812c308d1f5f0716948e3bccc0753bfee95d4d6ac87fccaad46cb68bf782", {
+            "omitted-width": {"hd": "default.webp"},
+            "raw-and-crop": {"hd": "cropped-capture.webp", "raw": "raw.png", "crop": "crop.png"},
+        })
+        self.assertEqual(replay.image("omitted-width", SCREEN)["media"]["preview"]["size"], [1568, 392])
+        self.assertEqual(replay.image("raw-and-crop", SCREEN)["media"]["crop"]["size"], [29, 19])
+        with self.assertRaisesRegex((KeyError, ValueError), "file inventory"):
+            replay.refusal("failed-cohort-publication", SCREEN, inventory=True)
+
+    def test_original_wrong_hwnd_has_no_pixels_but_size_mismatch_does(self):
+        replay = self.original("47779629391", "16040574308", "51c391115124c3f88488d62573e50f017dbde582d556685e0bccdd5173409fe7")
+        refused = replay.refusal("wrong-hwnd", SCREEN)
+        self.assertNotIn("media", refused)
+        preview = replay.image("size-only-mismatch-outside-crop", SCREEN, preview_only=True)
+        self.assertEqual(list(preview["media"]), ["preview"])
+        self.assertEqual(preview["media"]["preview"]["size"], [217, 142])
+
+    def test_numbered_annotation_signed_action_and_stale_no_delivery(self):
+        replay = self.original("47848644925", "16073960035", "d603bc1e6063092919cbe341b268e49282069f383c46dd1182c7e8a6e3c3c8aa", {
+            "button-index": {"hd": "button-index-hd.png"},
+        })
+        self.assertEqual(replay.image("button-index", ANNOTATION)["media"]["hd"]["format"], "PNG")
+        record = replay.click("click-published-mark", "button-index")
+        self.assertEqual(record["dpi"], 96)
+        self.assertEqual([(p["kind"], p["screenX"], p["clientX"]) for p in record["packets"]],
+                         [("left-down", 224, 320), ("left-up", 224, 320)])
+        self.assertIn("stale", replay.refusal("explicit-stale-generation", CLICK)["error"].lower())
+        with self.assertRaisesRegex((AssertionError, ValueError), "non-unit DPI"):
+            replay.click("click-published-mark", "button-index", non_unit_dpi=True)
+
+    def test_original_annotation_profiles_cover_compact_full_and_root_layouts(self):
+        replay = self.original("47833373472", "16064939117", "0edd535467d571f85a1ab8affad0526cb5185255f100879affc2096c57cbb6ab", {
+            "compact-default": {"hd": "compact-default-hd.webp"},
+            "full-reduced": {"hd": "full-reduced-hd.png"},
+            "root-only": {"hd": "root-only-hd.jpeg"},
+        })
+        for stage, codec in (("compact-default", "WEBP"), ("full-reduced", "PNG"), ("root-only", "JPEG")):
+            with self.subTest(stage=stage):
+                self.assertEqual(replay.image(stage, ANNOTATION)["media"]["hd"]["format"], codec)
+
+    def test_changed_retained_raster_cannot_be_substituted(self):
+        def transform(name, data):
+            return data[:-1] + bytes([data[-1] ^ 1]) if name == "png.png" else data
+
+        replay = self.original("47770633279", "16038680528", "d570397b97a104e7661e08cccebf306010c50e80525a3b0de3c76b325cd8fe98", transform=transform)
+        with self.assertRaisesRegex((AssertionError, ValueError), "raster digest"):
+            replay.image("png", SCREEN)
+
+
+class HostedRasterAdmissionTests(unittest.TestCase):
+    def test_frozen_index_only_credits_paired_calls_with_the_actual_option(self):
+        slots = {
+            SCREEN: set("format max_width evidence crop_x crop_y crop_width crop_height expected_hwnd "
+                        "expected_physical_width expected_physical_height".split()),
+            ANNOTATION: set("compact format interactive_only max_depth max_width".split()),
+            CLICK: {"element_id", "generation"},
+        }
+
+        def observation(stage, keys):
+            return {"request": {"params": {"arguments": {key: 1 for key in keys}}}, "witness": stage}
+
+        paired = {stage: observation(stage, slots[tool]) for tool, stages in PROFILE_CALLS.items() for stage in stages}
+        paired.update({stage: observation(stage, ()) for stage in PAIRED_NEGATIVES})
+        candidate = {**{stage: observation(stage, ()) for stage in CASES["AC-036-2"]}, **paired}
+        candidate["stock-compositor-frame"] = observation("stock-compositor-frame", {"compositor_fallback"})
+        header = {"sourceSha": "a" * 40, "packageSha256": "b" * 64, "card": "NCD-036", "platform": "windows-x64"}
+        stamp = {**header, "runId": 31, "attempt": 2, "jobId": 92}
+        docs, receipt = _documents(header, stamp, {"candidate": candidate, "reference": paired}, "candidate.zip")
+        ids = {row["id"] for row in docs["profiles.json"]["rows"]}
+        expected = {f"tool:{tool}{tail}" for tool, fields in slots.items() for tail in ("", *(f"/{k}" for k in fields))}
+        self.assertEqual(ids, expected)
+        self.assertEqual(len(ids), 20)
+        self.assertEqual({row["id"] for row in receipt["cases"]}, {"AC-036-1", "AC-036-2"})
+        for case in (*receipt["cases"], *docs["profiles.json"]["rows"]):
+            trace = docs[case["source"]]
+            self.assertEqual({key: trace[key] for key in header}, header)
+            self.assertEqual(trace["records"][0]["id"], case["id"])
+        for stage in PROFILE_CALLS[CLICK]:
+            paired[stage] = observation(stage, {"element_id"})
+        with self.assertRaisesRegex((AssertionError, ValueError), "missing observed frozen option ui_click_annotated/generation"):
+            _documents(header, stamp, {"candidate": candidate, "reference": paired}, "candidate.zip")
+
+    def test_relabelled_journey_is_rejected_even_with_current_package_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            package = output / "netcoredbg-mcp-native-windows-x64.zip"
+            with ZipFile(package, "w") as archive:
+                archive.writestr("NetCoreDbg.Mcp.Stateless.exe", b"package apphost")
+                archive.writestr("bridge/FlaUIBridge.exe", b"stock bridge")
+
+            def write(name, value):
+                (output / name).write_text(json.dumps(value), encoding="utf-8")
+
+            source = "a" * 40
+            host = hashlib.sha256(b"package apphost").hexdigest()
+            stamp = {"card": "NCD-036", "platform": "windows-x64", "sourceSha": source,
+                     "packageSha256": hashlib.sha256(package.read_bytes()).hexdigest(),
+                     "hostSha256": host, "runId": 31, "attempt": 2, "jobId": 92}
+            write("identity.json", {**stamp, "bridgeSha256": hashlib.sha256(b"stock bridge").hexdigest(), "wheelSha256": DIGEST})
+            write("journeys.json", {"candidate": {"copy": ["omitted-width"]}})
+            (output / "candidate/copy").mkdir(parents=True)
+            write("candidate/copy/captures.json", [])
+            write("candidate/copy/frames.json", [])
+            write("candidate/copy/summary.json", {"sha": source, "host_sha256": host, "runId": 30, "attempt": 2, "jobId": 92})
+            with self.assertRaisesRegex((AssertionError, ValueError), "historical capture"):
+                assemble(output, package, source=source, run=31, attempt=2, job=92, store=True)
+            self.assertFalse((output / "qualification.json").exists())

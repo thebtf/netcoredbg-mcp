@@ -1,0 +1,534 @@
+"""Replay NCD-036 raster witnesses and build the two-phase hosted receipt.
+
+The producer writes identity.json before launch and journeys.json with the
+candidate/reference journey directories and their stage names. Each directory
+keeps the original frames.json, captures.json, summary.json, and retained media.
+Media locators are archive basenames; the HD/crop paths in MCP replies are
+runner paths and must never be opened by replay.
+
+Capture mode creates trace indexes before upload. Receipt mode reconstructs
+those indexes and includes the two actual CI upload digests. Diagnostic ZIPs
+can be read by RasterReplay, but have no exact-run qualification identity.
+"""
+
+import argparse
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+from pathlib import Path, PurePosixPath
+from zipfile import ZipFile
+
+from PIL import Image
+
+from .installed_python_reference import DIGEST, REFERENCE
+from .installed_reference_consumer import require
+from .native_installed_pair import HOSTS, save, sha256, stream_sha256
+from .native_physical_click_consumer import button_packets, require_delivery, require_no_delivery
+from .native_wpf_journey_consumer import ACTION, INITIAL, envelope, verify_annotation_pixels, verify_pixels, verify_target_comparison
+
+CARD = "NCD-036"
+PLATFORM = "windows-x64"
+SCREEN = "ui_take_screenshot"
+ANNOTATION = "ui_take_annotated_screenshot"
+CLICK = "ui_click_annotated"
+PROFILE_CALLS = {
+    SCREEN: ("omitted-width", "narrow", "jpeg", "png", "raw-with-null-crop", "raw-and-crop", "matched-geometry"),
+    ANNOTATION: ("compact-default", "full-reduced", "root-only"),
+    CLICK: ("click-published-mark", "click-explicit-generation"),
+}
+CASES = {
+    "AC-036-1": tuple(stage for stages in PROFILE_CALLS.values() for stage in stages),
+    "AC-036-2": ("wrong-hwnd", "size-only-mismatch-outside-crop", "stale-root", "protected-affinity",
+                 "unknown-affinity", "failed-cohort-publication", "stock-compositor-frame",
+                 "prior-observation-typed-bitblt", "opt-in-compositor-never-bitblt", "opt-in-printwindow",
+                 "no-marks", "missing-number",
+                 "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark"),
+}
+PAIRED_NEGATIVES = ("wrong-hwnd", "size-only-mismatch-outside-crop", "missing-number")
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _dimensions(bounds):
+    return bounds["right"] - bounds["left"], bounds["bottom"] - bounds["top"]
+
+
+def _origin(report):
+    return int(report["hwnd"]), report["pid"], report["processStartTicks"]
+
+
+class RasterReplay:
+    def __init__(self, read_member, *, reference=False, archived_media=None):
+        self.read = read_member
+        self.reference = reference
+        self.archived_media = archived_media or {}
+        self.rows = {}
+        self.initial = {}
+        observed_ids = set()
+        for row in self.load("captures.json"):
+            stage = row.get("stage") or Path(row["file"]).stem
+            require(stage not in self.rows, f"duplicate observer stage: {stage}")
+            self.rows[stage] = row
+            if "requestId" in row:
+                require(type(row["requestId"]) is int and row["requestId"] not in observed_ids,
+                        f"{stage}: duplicated or invalid observed request ID")
+                observed_ids.add(row["requestId"])
+            if stage in ("initial", "wide-fixture"):
+                self.initial.update(row)
+        self.frames = {"sent": {}, "received": {}}
+        for line in self.load("frames.json"):
+            frame = json.loads(line["text"])
+            if "id" not in frame:
+                continue
+            direction = self.frames[line["direction"]]
+            request_id = frame["id"]
+            require(type(request_id) is int and request_id not in direction, "duplicate or invalid wire ID")
+            direction[request_id] = frame
+
+    def load(self, name):
+        return json.loads(self.read(name))
+
+    def call(self, stage, tool):
+        row = self.rows[stage]
+        request_id = row["requestId"]
+        request = self.frames["sent"][request_id]
+        reply = self.frames["received"][request_id]
+        args = request["params"]["arguments"]
+        require(request["method"] == "tools/call" and request["params"]["name"] == tool
+                and isinstance(args, dict) and "result" in reply and "error" not in reply,
+                f"{stage}: wrong original tools/call exchange")
+        for key in ("arguments", "settings"):
+            if key in row:
+                require(row[key] == args, f"{stage}: observer arguments differ from the wire")
+        return row, request, reply
+
+    def _raster(self, member, encoding, size, expected_digest):
+        path = PurePosixPath(member)
+        require(path.name == member and member not in (".", "..") and "\\" not in member, "unsafe media member")
+        data = self.read(member)
+        digest = _digest(data)
+        require(expected_digest is None or expected_digest == digest, f"{member}: raster digest differs")
+        with Image.open(io.BytesIO(data)) as image:
+            require(image.format == encoding and image.size == size, f"{member}: wrong decoded raster")
+            image.load()
+        return data, {"member": member, "format": encoding, "size": list(size), "sha256": digest}
+
+    def image(self, stage, tool, *, preview_only=False):
+        row, request, reply = self.call(stage, tool)
+        result = reply["result"]
+        image, text = result["content"]
+        require(not result.get("isError") and image["type"] == "image" and image["mimeType"] == "image/webp"
+                and text["type"] == "text", f"{stage}: expected inline WebP and metadata")
+        inline = base64.b64decode(image["data"], validate=True)
+        meta = json.loads(text["text"])
+        require(not meta.get("error") and result.get("structuredContent", meta) == meta,
+                f"{stage}: conflicting raster metadata")
+        args = request["params"]["arguments"]
+        report = row.get("window", self.initial.get("window"))
+        geometry = row.get("geometry", self.initial.get("geometry"))
+        bounds = geometry[0] if geometry else meta.get("window_bounds")
+        size = _dimensions(bounds) if geometry else tuple(row.get("windowSize", self.initial.get("windowSize")))
+        if bounds:
+            require(_dimensions(bounds) == size, "raster size differs from retained observation")
+        for key, expected in {"hwnd": int(report["hwnd"]), "process_id": report["pid"]}.items():
+            if not self.reference or key in meta:
+                require(meta[key] == expected, f"{stage}: {key} differs from observed window")
+        if geometry and "dpi" in meta:
+            require(meta["dpi"] == geometry[2], f"{stage}: DPI differs from observed window")
+        if bounds and "window_bounds" in meta:
+            require(all(meta["window_bounds"][key] == value for key, value in bounds.items()),
+                    f"{stage}: window bounds differ")
+        width = min(size[0], args.get("max_width", 1568))
+        dimensions = width, max(1, size[1] * width // size[0])
+        require((meta["width"], meta["height"], meta["preview_width"]) == (*dimensions, width)
+                and (self.reference or meta["preview_sha256"] == _digest(inline)), f"{stage}: preview size or digest differs")
+        media = {"preview": {"format": "WEBP", "size": list(dimensions), "sha256": _digest(inline)}}
+        hd = None
+        encoding = "WEBP"
+        retained = row.get("media", self.archived_media.get(stage, {"hd": row.get("file")}))
+        if preview_only:
+            require(tool == SCREEN and not any(k.startswith(("hd_", "raw_", "crop_")) or k == "sha256" for k in meta),
+                    "preview-only response claims persisted files")
+            if not self.reference:
+                verify_target_comparison(meta, report, size, (args["expected_physical_width"], args["expected_physical_height"]))
+        else:
+            encoding = ("WEBP" if args.get("format") not in ("png", "jpeg") else args["format"].upper())
+            require(meta["format"] == encoding.lower() and bool(meta["hd_path"]), f"{stage}: wrong HD result")
+            hd, media["hd"] = self._raster(retained["hd"], encoding, dimensions,
+                                           meta.get("sha256") if self.reference else meta["sha256"])
+        if tool == ANNOTATION:
+            marks = meta["elements"]
+            require(meta["element_count"] == len(marks) and type(meta["generation"]) is int, "wrong annotation index")
+            if args.get("compact", True):
+                require(any(isinstance(mark, str) and "Record fixture action" in mark for mark in marks),
+                        "compact index lacks the known receiver")
+            elif args.get("max_depth") == 0:
+                require([mark["type"] for mark in marks] == ["Window"], "depth zero must identify only the root")
+            else:
+                require(sum(mark.get("automationId") == ACTION for mark in marks) == 1, "receiver mark is missing or duplicated")
+            independent = report["annotationGeometry"]
+            boxes = []
+            for number, key in enumerate(("button", "text"), 1):
+                if key == "text" and (stage == "button-index" or (self.reference and args.get("interactive_only", True))):
+                    break
+                rect = independent[key]
+                box = tuple((rect[edge] - bounds[origin]) * dimensions[axis] // size[axis]
+                            for edge, origin, axis in (("left", "left", 0), ("top", "top", 1),
+                                                        ("right", "left", 0), ("bottom", "top", 1)))
+                boxes.append((number, box))
+            if hd is not None:
+                for data, codec in ((inline, "WEBP"), (hd, encoding)):
+                    verify_annotation_pixels(data, codec, dimensions, boxes, marked=stage != "root-only",
+                                             numbered=not self.reference)
+        elif stage == "stock-compositor-frame":
+            require(not self.reference and meta["method"] == "WindowsGraphicsCapture"
+                    and args["compositor_fallback"] is True and meta["fallback_reason"] == "probable_black_printwindow"
+                    and row["foregroundBefore"] == row["foregroundAfter"] and not row["foregroundEvents"],
+                    "stock black-primary WGC and preserved foreground were not observed")
+            with Image.open(io.BytesIO(inline)) as decoded:
+                require(decoded.format == "WEBP" and decoded.size == dimensions
+                        and max(abs(a - b) for a, b in zip(decoded.convert("RGB").getpixel(tuple(row["marker"])),
+                                                          row["markerRgb"], strict=True)) <= 24,
+                        "WGC preview lacks the calibration marker")
+        else:
+            verify_pixels(inline, "WEBP", dimensions, INITIAL)
+            if hd is not None:
+                verify_pixels(hd, encoding, dimensions, INITIAL)
+        if not preview_only and args.get("evidence") is True:
+            raw_size = meta["raw_width"], meta["raw_height"]
+            require(raw_size == size and meta["raw_mime"] == "image/png" and bool(meta["raw_path"]),
+                    "raw evidence differs from the physical window")
+            raw, media["raw"] = self._raster(retained["raw"], "PNG", raw_size, meta["raw_sha256"])
+            if stage == "stock-compositor-frame":
+                with Image.open(io.BytesIO(raw)) as decoded:
+                    require(decoded.convert("RGB").getpixel(tuple(row["marker"])) == tuple(row["markerRgb"]),
+                            "WGC raw marker differs from the fixture")
+                require(row["rawSha256"] == media["raw"]["sha256"] and int(row["frameTimeTicks"]) > 0,
+                        "WGC original frame was not witnessed")
+            else:
+                verify_pixels(raw, "PNG", raw_size, INITIAL)
+            crop = tuple(args.get("crop_" + key) for key in ("x", "y", "width", "height"))
+            if any(v is not None for v in crop):
+                x, y, w, h = crop
+                require(meta["crop_rect"] == dict(x=x, y=y, width=w, height=h) and bool(meta["crop_path"]),
+                        "crop metadata differs from the physical request")
+                cropped, media["crop"] = self._raster(retained["crop"], "PNG", (w, h), meta["crop_sha256"])
+                with Image.open(io.BytesIO(raw)) as original, Image.open(io.BytesIO(cropped)) as cut:
+                    require(original.convert("RGBA").crop((x, y, x + w, y + h)).tobytes() == cut.convert("RGBA").tobytes(),
+                            "decoded crop differs from the original physical pixels")
+            else:
+                require("crop_path" not in meta, "an unrequested crop was published")
+        if stage == "opt-in-printwindow":
+            require(args["compositor_fallback"] is True and meta["method"] == "PrintWindow"
+                    and meta["evidence_grade"] == "lossless_raster", "opt-in bypassed a usable PrintWindow")
+        if stage == "opt-in-compositor-never-bitblt":
+            require(args["compositor_fallback"] is True and meta["method"] == "WindowsGraphicsCapture"
+                    and row["nativeAttempts"] == ["primary-black-injected", "compositor"]
+                    and row["foregroundBefore"] == row["foregroundAfter"] and row["foregroundEvents"] == [],
+                    "opt-in selected typed BitBlt or changed foreground")
+        if stage == "matched-geometry" and not self.reference:
+            verify_target_comparison(meta, report, size, size)
+        if stage == "prior-observation-typed-bitblt":
+            require(meta["method"] == "BitBlt" and meta["evidence_grade"] == "typed_bitblt_fallback"
+                    and row["nativeAttempts"] == ["primary-black-injected", "alternate"]
+                    and row["foregroundBefore"] == row["foregroundAfter"] == int(row["witness"]["hwnd"])
+                    and [event[0] for event in row["foregroundEvents"]] == [int(report["hwnd"]), row["foregroundBefore"]],
+                    "controlled typed BitBlt or restoration was not observed")
+        return self._record(row, request, reply, media=media)
+
+    def _record(self, row, request, reply, **checked):
+        # The original base64 stays in frames.json, outside the per-trace JSON size limit.
+        return {"request": request, "reply": {"member": "frames.json", "id": reply["id"],
+                                               "sha256": _digest(json.dumps(reply, sort_keys=True).encode())},
+                "witness": row.get("stage", row.get("file")), **checked}
+
+    def click(self, stage, annotation_stage, *, non_unit_dpi=False):
+        row, request, reply = self.call(stage, CLICK)
+        annotation, annotation_request, annotation_reply = self.call(annotation_stage, ANNOTATION)
+        require(annotation_request["id"] < request["id"], "click did not use an earlier annotation")
+        meta = json.loads(annotation_reply["result"]["content"][-1]["text"])
+        args = request["params"]["arguments"]
+        marks = [mark for mark in meta["elements"] if mark.get("automationId") == ACTION]
+        require(len(marks) == 1 and args["element_id"] == marks[0]["id"], "click did not use the actual receiver mark")
+        require(args.get("generation") == (meta["generation"] if stage == "click-explicit-generation" else None),
+                "click generation does not describe the case")
+        before, after = row["before"], row["after"]
+        require(_origin(before) == _origin(after) == _origin(annotation["window"]), "annotated receiver lifetime changed")
+        foreign_before, foreign_after = row["foreignBefore"], row["foreignAfter"]
+        require(_origin(foreign_before) == _origin(foreign_after) != _origin(before), "decoy witness was substituted")
+        require_no_delivery(foreign_before["pointer"], foreign_after["pointer"])
+        require(foreign_before["invokeCount"] == foreign_after["invokeCount"] and
+                after["invokeCount"] == before["invokeCount"] + 1 and
+                before["annotationOverlayClicks"] == after["annotationOverlayClicks"] == 0,
+                "original receiver did not change exactly once with decoys unchanged")
+        rect = before["annotationGeometry"]["button"]
+        require(rect == annotation["window"]["annotationGeometry"]["button"], "published mark moved before click")
+        point = {"x": (rect["left"] + rect["right"]) // 2, "y": (rect["top"] + rect["bottom"]) // 2}
+        body = envelope(reply["result"])["data"]
+        require(body == {"clicked": True, "element": marks[0]["name"], "position": point}, "click reply differs from the original mark")
+        before_pointer, after_pointer = before["pointer"], after["pointer"]
+        require(_origin(before_pointer) == _origin(after_pointer) == _origin(before), "packet witness names a different window")
+        dpi = before_pointer["dpi"]
+        require(not non_unit_dpi or (dpi != 96 and dpi == annotation["geometry"][2]
+                                     and meta["width"] < _dimensions(annotation["geometry"][0])[0]),
+                "non-unit DPI and reduced preview were not measured")
+        origin = row.get("clientOrigin") or [meta["window_bounds"]["left"], meta["window_bounds"]["top"]]
+        client = point["x"] - origin[0], point["y"] - origin[1]
+        if self.reference:
+            packets = button_packets(before_pointer, after_pointer)
+            require([p["kind"] for p in packets] == ["left-down", "left-up"]
+                    and all(p["mapped"] and (p["screenX"], p["screenY"]) == (point["x"], point["y"])
+                            and (p["clientX"], p["clientY"]) == client and p["dpi"] == dpi for p in packets),
+                    "wheel did not deliver a physical button pair at the original mark")
+        else:
+            packets = require_delivery(before_pointer, after_pointer, point, client=client, dpi=dpi)
+            require(packets == row["signedPair"], "retained signed-pair summary differs from pointer witness")
+        return self._record(row, request, reply, annotationRequestId=annotation_request["id"], dpi=dpi, packets=packets)
+
+    def refusal(self, stage, tool, *, inventory=False):
+        row, request, reply = self.call(stage, tool)
+        error = envelope(reply["result"], refused=True)["error"]
+        require("unknown" not in error.lower() or stage == "unknown-affinity", "outcome uncertainty is not a refusal")
+        if inventory:
+            require("filesBefore" in row and "filesAfter" in row and row["filesBefore"] == row["filesAfter"],
+                    f"{stage}: refusal lacks unchanged file inventory")
+        if tool == CLICK:
+            for a, b in (("before", "after"), ("foreignBefore", "foreignAfter")):
+                require(_origin(row[a]) == _origin(row[b]) and row[a]["invokeCount"] == row[b]["invokeCount"],
+                        f"{stage}: refusal changed a receiver")
+                require_no_delivery(row[a]["pointer"], row[b]["pointer"])
+            require(row["foregroundBefore"] == row["foregroundAfter"], "refusal changed foreground")
+        return self._record(row, request, reply, error=error)
+
+    def cleanup(self):
+        row, request, reply = self.call("stop", "stop_debug")
+        require(envelope(reply["result"])["state"] == "idle" and self.load("summary.json")["natural_eof"] is True
+                and row["filesBefore"] and row["filesAfter"] == [] and row["survivors"] == [],
+                "natural EOF and observed file/process cleanup are required")
+        return self._record(row, request, reply)
+
+
+def _check_stage(replay, stage):
+    if stage in PROFILE_CALLS[CLICK]:
+        annotation = replay.rows[stage]["annotationStage"]
+        replay.image(annotation, ANNOTATION)
+        require(replay.rows[stage]["clientOrigin"], "independent physical client origin is required")
+        return replay.click(stage, annotation, non_unit_dpi=not replay.reference and stage == "click-explicit-generation")
+    if stage in PROFILE_CALLS[ANNOTATION]:
+        row = replay.rows[stage]
+        require(row.get("covered", replay.initial.get("covered")) is True, "annotated fixture was not independently covered")
+        return replay.image(stage, ANNOTATION)
+    if stage in (*PROFILE_CALLS[SCREEN], "stock-compositor-frame", "prior-observation-typed-bitblt",
+                 "opt-in-compositor-never-bitblt", "opt-in-printwindow", "size-only-mismatch-outside-crop"):
+        preview_only = stage == "size-only-mismatch-outside-crop"
+        record = replay.image(stage, SCREEN, preview_only=preview_only)
+        row = replay.rows[stage]
+        args = record["request"]["params"]["arguments"]
+        if stage in PROFILE_CALLS[SCREEN]:
+            require(row.get("covered", replay.initial.get("covered")) is True, "ordinary fixture was not independently covered")
+        if stage == "omitted-width":
+            require(args == {} and record["media"]["preview"]["size"][0] == 1568,
+                    "oversized fixture did not exercise the literal default width")
+        if stage in ("narrow", "jpeg", "png"):
+            codec = {"narrow": "webp", "jpeg": "jpeg", "png": "png"}[stage]
+            require(args.get("format") == codec and "max_width" in args and not args.get("evidence"),
+                    "ordinary format and explicit width were not exercised")
+        if stage == "raw-with-null-crop":
+            require("raw" in record["media"] and "crop" not in record["media"], "uncropped raw evidence was not observed")
+        if stage == "raw-and-crop":
+            require("crop" in record["media"], "lossless physical crop not observed")
+        if stage == "matched-geometry":
+            require("raw" in record["media"], "strict match did not retain evidence")
+            _strict_request(row, args, wrong=False)
+        if preview_only:
+            _strict_request(row, args, wrong=False, match=False)
+            require(row["filesBefore"] == row["filesAfter"], "size mismatch changed retained files")
+        return record
+    tool = (ANNOTATION if stage == "stale-root" else CLICK if stage in
+            ("no-marks", "missing-number", "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark")
+            else SCREEN)
+    record = replay.refusal(stage, tool, inventory=True)
+    row = replay.rows[stage]
+    if stage == "wrong-hwnd":
+        _strict_request(row, record["request"]["params"]["arguments"], wrong=True)
+    if stage == "stale-root":
+        original, replacement = _origin(row["window"]), _origin(row["replacement"])
+        require(original[0] != replacement[0] and original[1:] == replacement[1:],
+                "same-lifetime HWND replacement was not observed")
+    if stage == "protected-affinity":
+        require(row["affinity"] == 0x11 and row["foregroundBefore"] == row["foregroundAfter"]
+                and row["foregroundEvents"] == [], "protected window refusal lacks affinity or focus witness")
+    if stage == "unknown-affinity":
+        require(row["affinityReadSucceeded"] is False and row["nativeAttempts"] == [],
+                "unknown affinity was not separately observed before any capture attempt")
+    if stage == "failed-cohort-publication":
+        require(row["publicationFailureObserved"] is True, "publication failure was not independently observed")
+    if stage == "same-bounds-different-receiver":
+        before = row["before"]
+        require(before["annotationOverlay"] == before["annotationGeometry"]["button"]
+                and before["annotationOverlayReceivesCenter"] is True, "same-bounds decoy was not in the input path")
+    if stage in ("moved-mark", "explicit-stale-generation", "no-marks", "missing-number") and not replay.reference:
+        observed = replay.rows[row["annotationStage"]]
+        _, mark_request, mark_reply = replay.call(row["annotationStage"], ANNOTATION)
+        require(mark_request["id"] < record["request"]["id"], "refusal annotation occurred after the action")
+        marks = json.loads(mark_reply["result"]["content"][-1]["text"])
+        args = record["request"]["params"]["arguments"]
+        if stage == "moved-mark":
+            require(observed["window"]["annotationGeometry"]["button"] != row["before"]["annotationGeometry"]["button"],
+                    "annotated receiver geometry did not change")
+        elif stage == "explicit-stale-generation":
+            require(type(args["generation"]) is int and args["generation"] < marks["generation"],
+                    "request generation was not stale")
+        elif stage == "no-marks":
+            require(marks["elements"] == [], "annotation index was not empty")
+        else:
+            require(all(mark["id"] != args["element_id"] for mark in marks["elements"]), "requested mark was present")
+    return record
+
+
+def _strict_request(row, args, *, wrong, match=True):
+    require(args["evidence"] is True and (args["expected_hwnd"] != int(row["window"]["hwnd"])) == wrong
+            and ((args["expected_physical_width"], args["expected_physical_height"]) == _dimensions(row["geometry"][0])) == match,
+            "strict request does not match the intended physical HWND/size case")
+
+
+def _receipt_inputs(output, package, source, run, attempt, job):
+    require(re.fullmatch(r"[0-9a-f]{40}", source) is not None and all(type(n) is int and n > 0 for n in (run, attempt, job)),
+            "invalid exact hosted source/run/attempt/job identity")
+    package_hash = sha256(package)
+    with ZipFile(package) as bundle:
+        def digest_member(name):
+            with bundle.open(name) as data:
+                return stream_sha256(data)
+        host_hash = digest_member(HOSTS[PLATFORM])
+        bridge_hash = digest_member("bridge/FlaUIBridge.exe")
+    header = {"card": CARD, "platform": PLATFORM, "sourceSha": source, "packageSha256": package_hash}
+    stamp = {**header, "runId": run, "attempt": attempt, "jobId": job, "hostSha256": host_hash}
+    require(json.loads((output / "identity.json").read_bytes()) == {**stamp, "wheelSha256": DIGEST,
+                                                                     "bridgeSha256": bridge_hash},
+            "capture identity does not bind to the exact package, wheel, and hosted run")
+    return header, stamp, bridge_hash
+
+
+def _replay_journeys(output, header, stamp, bridge_hash):
+    label_map = json.loads((output / "journeys.json").read_bytes())
+    peers = {}
+    for side in ("candidate", "reference"):
+        observed = {}
+        plans = label_map[side]
+        require(isinstance(plans, dict) and bool(plans), f"missing {side} journey locators")
+        for journey, stages in plans.items():
+            require(re.fullmatch(r"[a-z][a-z0-9-]*", journey) is not None and isinstance(stages, list) and bool(stages),
+                    "invalid journey locator")
+            prefix = f"{side}/{journey}"
+            directory = output / prefix
+            replay = RasterReplay(lambda name: (directory / name).read_bytes(), reference=side == "reference")
+            summary = replay.load("summary.json")
+            require(all(summary.get(key) == stamp[key] for key in ("runId", "attempt", "jobId"))
+                    and summary["sha"] == header["sourceSha"], f"{prefix}: unrelated or historical capture")
+            if side == "candidate":
+                require(summary["packageSha256"] == header["packageSha256"] and summary["host_sha256"] == stamp["hostSha256"],
+                        f"{prefix}: host is not from the exact package")
+                if {"prior-observation-typed-bitblt", "opt-in-compositor-never-bitblt", "unknown-affinity"}.intersection(stages):
+                    require(summary["bridge_sha256"] != bridge_hash and summary["controlledTransport"] is True
+                            and "stock-compositor-frame" not in stages,
+                            "controlled capture was not kept separate from stock capture")
+                else:
+                    require(summary["bridge_sha256"] == bridge_hash, f"{prefix}: stock bridge is not from the exact package")
+            else:
+                require(summary["wheelSha256"] == DIGEST, f"{prefix}: reference is not the pinned wheel")
+            cleanup = replay.cleanup()
+            for stage in stages:
+                require(stage not in observed, f"duplicate {side} case: {stage}")
+                observed[stage] = {"directory": prefix, **_check_stage(replay, stage), "cleanup": cleanup}
+        required = set((*CASES["AC-036-1"], *(CASES["AC-036-2"] if side == "candidate" else PAIRED_NEGATIVES)))
+        require(set(observed) == required, f"{side}: incomplete or extra observation stages")
+        peers[side] = observed
+    for stage in (*CASES["AC-036-1"], *PAIRED_NEGATIVES):
+        actual = peers["candidate"][stage]["request"]["params"]["arguments"]
+        reference = peers["reference"][stage]["request"]["params"]["arguments"]
+        local_fields = {"expected_hwnd", "element_id", "generation"}
+        require(actual.keys() == reference.keys() and all(actual[k] == reference[k] for k in actual.keys() - local_fields),
+                f"{stage}: compared different public options")
+    return peers
+
+
+def assemble(output, package, *, source, run, attempt, job, store):
+    header, stamp, bridge_hash = _receipt_inputs(output, package, source, run, attempt, job)
+    peers = _replay_journeys(output, header, stamp, bridge_hash)
+    pending, receipt = _documents(header, stamp, peers, package.name)
+    if store:
+        (output / "traces").mkdir()
+    for path, value in pending.items():
+        if store:
+            save(output / path, value)
+        else:
+            require(json.loads((output / path).read_bytes()) == value, f"retained receipt differs from replay: {path}")
+    return receipt
+
+
+def _documents(header, stamp, peers, package_name):
+    catalog = json.loads((REFERENCE / "catalog.json").read_bytes())["catalog"]["tools"]
+    pending = {}
+
+    def emit(id, stages, reference_stages):
+        actual = {stage: peers["candidate"][stage] for stage in stages}
+        reference = {stage: peers["reference"][stage] for stage in reference_stages}
+        if id == "AC-036-2":
+            reference["intentionalSafetyDifference"] = {
+                "source": "0532ba3b77daf7b1604d86d54c91b7a05a0d7e50:src/netcoredbg_mcp/tools/ui.py:2505-2542",
+                "reason": "The wheel warns on a stale generation and can send input. This replay does not ask it to do so.",
+            }
+        source_name = f"traces/{id.replace(':', '-').replace('/', '-')}.json"
+        observed = ", ".join(stages)
+        pending[source_name] = {**header, "records": [{"id": id, "observed": observed, "actual": actual,
+                                                     "request": {s: row["request"] for s, row in actual.items()},
+                                                     "reference": reference}]}
+        return {"id": id, "observed": observed, "source": source_name, "status": "PRODUCT_WORKS"}
+
+    profiles = []
+    for tool, stages in PROFILE_CALLS.items():
+        profiles.append(emit(f"tool:{tool}", stages, stages))
+        for field in catalog[tool]["inputSchema"]["properties"]:
+            selected = tuple(stage for stage in stages if all(
+                field in peer[stage]["request"]["params"]["arguments"] for peer in peers.values()))
+            require(bool(selected), f"missing observed frozen option {tool}/{field}")
+            profiles.append(emit(f"tool:{tool}/{field}", selected, selected))
+    cases = [emit(id, stages, stages if id == "AC-036-1" else PAIRED_NEGATIVES) for id, stages in CASES.items()]
+    pending["profiles.json"] = {**header, "rows": profiles}
+    artifact = f"{CARD}-{PLATFORM}-{stamp['runId']}-{stamp['attempt']}"
+    receipt = {**stamp, "coverage": {"tools": list(PROFILE_CALLS), "prompts": [], "resources": []},
+               "ownedCleanup": True, "artifact": artifact, "packageArtifact": f"package-{artifact}",
+               "packageFile": package_name, "cases": cases}
+    pending["qualification.json"] = receipt
+    return pending, receipt
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("capture", "receipt"))
+    parser.add_argument("output", type=Path)
+    parser.add_argument("package", type=Path)
+    parser.add_argument("job", type=int)
+    args = parser.parse_args()
+    require(os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted" and os.environ.get("RUNNER_OS") == "Windows"
+            and os.environ.get("RUNNER_ARCH") == "X64" and args.package.name == "netcoredbg-mcp-native-windows-x64.zip",
+            "official raster receipts require the isolated hosted Windows x64 package")
+    store = args.mode == "capture"
+    receipt = assemble(args.output, args.package, source=os.environ["GITHUB_SHA"], run=int(os.environ["GITHUB_RUN_ID"]),
+                       attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]), job=args.job, store=store)
+    if not store:
+        for env, field in (("RASTER_ARCHIVE_DIGEST", "archiveSha256"), ("RASTER_PACKAGE_ARCHIVE_DIGEST", "packageArchiveSha256")):
+            digest = os.environ.get(env, "").removeprefix("sha256:")
+            require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, f"missing uploaded digest: {env}")
+            receipt[field] = digest
+        print("NATIVE_REPLACEMENT_EVIDENCE " + json.dumps(receipt, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()

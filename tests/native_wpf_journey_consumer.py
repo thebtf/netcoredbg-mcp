@@ -646,7 +646,7 @@ async def raster_geometry_journey(wire, original, cover, target, artifacts, size
     return sha
 
 
-def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
+def verify_annotation_pixels(data, encoding, size, boxes, *, marked, numbered=True):
     with Image.open(io.BytesIO(data)) as image:
         require(image.format == encoding and image.size == size, "wrong annotated image encoding or dimensions")
         rgb = image.convert("RGB")
@@ -672,7 +672,7 @@ def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
             for px, py in border:
                 require(any(red(px + dx, py + dy) for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)))
                         == marked, f"unexpected box pixels at the independently mapped coordinate {px, py}")
-            if not marked:
+            if not (marked and numbered):
                 continue
             plate_y = top - 14
             band = range(left - 1, min(right, left + len(numbers) * 18))
