@@ -1926,7 +1926,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
     command += ["--project", str(project)]
     eof, forced, failure, fixture = False, False, None, None
     eof_requested_at = None
-    configured_adapter = stock_phase_launcher(cwd, adapter) if diagnostic else adapter
+    trace_stock_protocol = diagnostic and journey == V1_LAUNCH
+    configured_adapter = stock_phase_launcher(cwd, adapter) if trace_stock_protocol else adapter
     with (out / "stderr.log").open("xb") as err:
         peer = await asyncio.create_subprocess_exec(
             *command,
@@ -1949,14 +1950,14 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             # NativeOutputApp exits on its own after 45 seconds without the first release.
             # Bound this journey from before launch so such an exit cannot pass as cleanup.
             owned_cleanup = journey in PRE_EOF_JOURNEYS
-            async with asyncio.timeout(60 if diagnostic else 35 if owned_cleanup else 20 if directory_poll else None):
+            async with asyncio.timeout(60 if trace_stock_protocol else 35 if owned_cleanup else 20 if directory_poll else None):
                 fixture = await exercise(wire, family, cwd, program, side, out, journey,
                                          adapter=adapter, environment=environment, mode=mode, diagnostic=diagnostic,
                                          neighbor_program=neighbor_program)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
-            protocol_before_eof = stock_launch_phase(cwd / "stock-engine.log") if diagnostic else None
+            protocol_before_eof = stock_launch_phase(cwd / "stock-engine.log") if trace_stock_protocol else None
             async with family.monitor_shutdown():
                 if journey in PRE_EOF_JOURNEYS:
                     eof_requested_at = monotonic()
