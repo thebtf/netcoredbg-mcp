@@ -494,6 +494,83 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Theory]
+    [InlineData("stop_debug")]
+    [InlineData("restart_debug")]
+    public async Task LegacyCompat_StateResource_CancelledRestartAnnouncementPreservesOwnerSession(string followUp)
+    {
+        const string owner = "restart-owner";
+        const string progressToken = "cancelled-restart";
+        using var caller = new CancellationTokenSource();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var heldWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var channel = new DuplexChannel();
+        var options = new McpServerOptions();
+        options.Filters.Message.OutgoingFilters.Add(next => async (context, token) =>
+        {
+            if (context.JsonRpcMessage is JsonRpcNotification { Method: NotificationMethods.ProgressNotification } report
+                && report.Params?["progressToken"]?.GetValue<string>() == progressToken
+                && report.Params?["message"]?.GetValue<string>() == "Restarting without rebuild...")
+            {
+                var pending = heldWrite.Task.WaitAsync(token);
+                caller.Cancel();
+                await pending;
+                return;
+            }
+            await next(context, token);
+        });
+        await using var server = McpServer.Create(channel.CreateServerTransport(), options);
+        _ = server.RunAsync(deadline.Token);
+        await using var client = await McpClient.CreateAsync(channel.CreateClientTransport(), new McpClientOptions
+        {
+            ProtocolVersion = "2025-11-25",
+        }, cancellationToken: deadline.Token);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+
+        Task<CallToolResult> CallAsync(string tool, JsonObject arguments, string id) =>
+            harness.CallLegacyWithMetaAsync(tool, arguments, id, owner, deadline.Token);
+        async Task<string?> ReadStateAsync()
+        {
+            var result = await harness.ReadResourceAsync("debug://state", deadline.Token);
+            var text = Assert.IsType<TextResourceContents>(Assert.Single(result.Contents));
+            return JsonNode.Parse(text.Text)?["state"]?.GetValue<string>();
+        }
+        async Task<string?[]> ReadLifecycleAsync() => (await harness.Fixture.ReadTranscriptAsync())
+            .Where(entry => entry.Kind == "startup" || entry.Kind == "request" && entry.Command is "launch" or "disconnect")
+            .Select(entry => entry.Kind == "startup" ? "startup" : entry.Command).ToArray();
+
+        Assert.True(Content(await CallAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, "start"))["data"]?["success"]?.GetValue<bool>());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await CallAsync("get_threads", new JsonObject(), "original-threads");
+        Assert.Equal("stopped", await ReadStateAsync());
+
+        var restartArgs = new JsonObject { ["rebuild"] = false };
+        try
+        {
+            var original = harness.CallLegacyWithMetaAsync("restart_debug", restartArgs, "original-restart", owner,
+                caller.Token, (server, progressToken));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => original.WaitAsync(ObservationTimeout));
+            Assert.True(caller.IsCancellationRequested, "The original caller must be cancelled inside the held announcement.");
+        }
+        finally { heldWrite.TrySetResult(); }
+        Assert.Equal(["startup", "launch"], await ReadLifecycleAsync());
+        Assert.Equal("stopped", await ReadStateAsync());
+
+        var restart = followUp == "restart_debug";
+        var result = Content(await CallAsync(followUp, restart ? restartArgs : new JsonObject(), "owner-follow-up"));
+        Assert.Null(result["error"]);
+        Assert.True(result["data"]?["success"]?.GetValue<bool>());
+        Assert.Equal(restart ? ["startup", "launch", "disconnect", "startup", "launch"]
+            : new[] { "startup", "launch", "disconnect" }, await ReadLifecycleAsync());
+        if (!restart) Assert.Equal("idle", await ReadStateAsync());
+    }
+
     [Fact]
     public async Task LegacyStartDebug_CancelledAfterAdapterStartup_LeavesNoEffectiveStealthSession()
     {
@@ -6338,11 +6415,12 @@ public sealed class RegistryShutdownContractTests
                 tool, arguments, id, callerCancellation);
 
         public Task<CallToolResult> CallLegacyWithMetaAsync(string tool, JsonObject arguments, string id, string muxId,
-            CancellationToken callerCancellation = default) =>
+            CancellationToken callerCancellation = default, (McpServer Server, string Token)? progress = null) =>
             CallCoreAsync(registry.GetType().GetMethod("CallLegacyAsync", BindingFlags.Instance | BindingFlags.NonPublic)!,
-                tool, arguments, id, callerCancellation, muxId);
+                tool, arguments, id, callerCancellation, muxId, progress);
 
-        private Task<CallToolResult> CallCoreAsync(MethodInfo method, string tool, JsonObject arguments, string id, CancellationToken callerCancellation, string? muxId = null)
+        private Task<CallToolResult> CallCoreAsync(MethodInfo method, string tool, JsonObject arguments, string id,
+            CancellationToken callerCancellation, string? muxId = null, (McpServer Server, string Token)? progress = null)
         {
             var parameters = new CallToolRequestParams
             {
@@ -6350,15 +6428,20 @@ public sealed class RegistryShutdownContractTests
                 Arguments = arguments.ToDictionary(static property => property.Key,
                     static property => JsonSerializer.SerializeToElement(property.Value)),
             };
+            if (muxId is not null) parameters.Meta = new JsonObject { ["muxSessionId"] = muxId };
+            if (progress is { } report)
+            {
+                parameters.Meta ??= new JsonObject();
+                parameters.Meta["progressToken"] = report.Token;
+            }
             var raw = JsonSerializer.SerializeToNode(parameters)!.AsObject();
-            if (muxId is not null) raw["_meta"] = new JsonObject { ["muxSessionId"] = muxId };
             var request = new JsonRpcRequest
             {
                 Id = new RequestId(id),
                 Method = "tools/call",
                 Params = raw,
             };
-            var context = new RequestContext<CallToolRequestParams>(server, request, parameters);
+            var context = new RequestContext<CallToolRequestParams>(progress?.Server ?? server, request, parameters);
             if (tool is "start_debug" or "attach_debug")
             {
                 Fixture.MarkAdapterStartAttempted();
