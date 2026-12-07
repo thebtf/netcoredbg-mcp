@@ -1,5 +1,3 @@
-"""Observe installed right and double clicks in the original WPF receiver."""
-
 import asyncio
 import json
 
