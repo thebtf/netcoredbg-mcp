@@ -2568,8 +2568,8 @@ public sealed class RegistryShutdownContractTests
             ambiguous["plan"]!["cleanup"]!["steps"]![0]!["tracepoint_id"] = direct;
             var rejected = await Call("runtime_smoke_validate_plan", ambiguous);
             Assert.False((bool?)rejected["data"]?["can_run"]);
-            Assert.Empty((await harness.Fixture.ReadTranscriptAsync()).Skip(baseline)
-                .Where(static item => item.Kind == "request" && item.Command == "setBreakpoints"));
+            Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(baseline),
+                static item => item.Kind == "request" && item.Command == "setBreakpoints");
 
             var cleaned = await Call("run_runtime_smoke", Input("id", selected));
             Assert.Equal("PASS", (string?)cleaned["data"]?["status"]);

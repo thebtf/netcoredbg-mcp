@@ -4224,7 +4224,9 @@ internal static partial class Program
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
                     ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry(), () => cleanup!.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
-                    id => tracepoints?.HasHit(id) == true, probes => tracepoints!.Remove(probes), () => tracepoints!.Cleanup()) : null,
+                    id => tracepoints?.HasHit(id) == true, probes => tracepoints!.Remove(probes),
+                    id => tracepoints?.RemoveExact(id) ?? Task.FromResult(new LegacyRuntimeSmokeTracepointCleanup(0, "The plan has no original debug session for tracepoint cleanup.")),
+                    () => tracepoints!.Cleanup()) : null,
                 ProcessMetric = v1 ? null : (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token),
             };
             return (effect, v1 ? null : Observe);
