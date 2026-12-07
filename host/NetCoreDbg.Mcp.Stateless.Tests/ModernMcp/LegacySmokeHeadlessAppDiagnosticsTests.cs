@@ -6,6 +6,7 @@ using Xunit;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
 
+[Collection(NetCoreDbgSessionProcessCollection.Name)]
 public sealed class LegacySmokeHeadlessAppDiagnosticsTests
 {
     [Fact]
