@@ -28,6 +28,9 @@ public partial class MainWindow : Window
     private Border? _marker;
     private Button? _annotationButton;
     private TextBlock? _annotationText;
+    private Button? _annotationOverlay;
+    private PointerScene? _annotationPointer;
+    private int _annotationOverlayClicks;
     private TextBox? _readOnlyWitness;
     private bool _replacing;
 
@@ -78,6 +81,11 @@ public partial class MainWindow : Window
         {
             if (Environment.GetEnvironmentVariable("PROVIDER_TEXT_FIELD_PROOF") == "read")
                 TargetBox.Select(1, 4);
+            if (Environment.GetEnvironmentVariable("NATIVE_WPF_JOURNEY_ANNOTATION_CLICK") == "1")
+            {
+                _annotationPointer = new PointerScene();
+                _annotationPointer.Bind(this, _annotationButton);
+            }
             _timer.Start();
         };
         Closed += (_, _) => { _timer.Stop(); _clipboard?.Dispose(); };
@@ -203,6 +211,14 @@ public partial class MainWindow : Window
         return new { left = topLeft.X, top = topLeft.Y, right = bottomRight.X, bottom = bottomRight.Y };
     }
 
+    private bool OverlayReceivesCenter(Button overlay)
+    {
+        var center = overlay.TranslatePoint(new Point(overlay.ActualWidth / 2, overlay.ActualHeight / 2), this);
+        for (var hit = InputHitTest(center) as DependencyObject; hit is Visual; hit = VisualTreeHelper.GetParent(hit))
+            if (ReferenceEquals(hit, overlay)) return true;
+        return false;
+    }
+
     private void Observe(object? sender, EventArgs e)
     {
         if (_role == "target" && !_replacementHandled && !_replacing &&
@@ -211,7 +227,36 @@ public partial class MainWindow : Window
             Replace();
             return;
         }
+        if (_annotationPointer is not null && _annotationButton is { Parent: Grid layout } action)
+        {
+            var showOverlay = File.Exists(Path.Combine(_root, "overlay.request"));
+            if (showOverlay && _annotationOverlay is null)
+            {
+                _annotationOverlay = new Button
+                {
+                    Content = "Same bounds decoy", Width = action.Width, Height = action.Height,
+                    HorizontalAlignment = action.HorizontalAlignment, VerticalAlignment = action.VerticalAlignment, Margin = action.Margin,
+                };
+                AutomationProperties.SetAutomationId(_annotationOverlay, "nativeAnnotationOverlay");
+                _annotationOverlay.Click += (_, _) => ++_annotationOverlayClicks;
+                layout.Children.Add(_annotationOverlay);
+                layout.UpdateLayout();
+            }
+            else if (!showOverlay && _annotationOverlay is { } overlay)
+            {
+                layout.Children.Remove(overlay);
+                _annotationOverlay = null;
+            }
+            if (File.Exists(Path.Combine(_root, "move-annotation.request")) && action.Margin.Bottom == 16)
+            {
+                action.Margin = new Thickness(0, 0, 0, 86);
+                layout.UpdateLayout();
+            }
+        }
         var exit = File.Exists(Path.Combine(_root, "exit.request"));
+        var sequence = ++_sequence;
+        var pointer = _annotationPointer?.Snapshot();
+        if (pointer is not null) pointer["seq"] = sequence;
         var receipt = JsonSerializer.Serialize(new
         {
             pid = Environment.ProcessId,
@@ -220,7 +265,11 @@ public partial class MainWindow : Window
             invokeCount = _invokeCount,
             annotationGeometry = _annotationButton is { } button && _annotationText is { } text
                 ? new { button = ScreenBounds(button), text = ScreenBounds(text) } : null,
-            sequence = ++_sequence,
+            sequence,
+            pointer,
+            annotationOverlay = _annotationOverlay is { } shown ? ScreenBounds(shown) : null,
+            annotationOverlayReceivesCenter = _annotationOverlay is { } decoy && OverlayReceivesCenter(decoy),
+            annotationOverlayClicks = _annotationOverlayClicks,
             target = _clipboard is null || TargetBox.Text == "initial target" ? TargetBox.Text : "[unexpected field]",
             selectionStart = TargetBox.SelectionStart,
             selectionLength = TargetBox.SelectionLength,
