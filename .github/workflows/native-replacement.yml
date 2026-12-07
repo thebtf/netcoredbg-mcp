@@ -71,6 +71,7 @@ run-name: >-
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-row-actions' && 'Installed owned row selection and visibility / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && 'Installed offscreen Grid viewport / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && inputs.provider_slice == 'grid-visibility-review' && 'Installed retained row and viewport evidence / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && 'Authenticated stale grid refusals / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-selection' && 'Installed owned grid selection / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-reads' && 'Installed read-only grid actions / NCD-034' ||
@@ -247,6 +248,7 @@ on:
             avalonia-selection,
             avalonia-reference-empty,
             duplicate-ids,
+            grid-visibility-review,
           ]
       snapshot_case:
         description: Run the normal monitor diagnostic, large capture, or late selection compatibility
@@ -1936,7 +1938,7 @@ jobs:
             dotnet publish tests/fixtures/AvaloniaSmokeApp/AvaloniaSmokeApp.csproj -c Debug -o (Join-Path $scratch 'AvaloniaSmokeApp')
             return
           }
-          if ($env:PARITY_MODE -ne 'grid-offscreen-viewport' -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
+          if ($env:PARITY_MODE -notin @('grid-offscreen-viewport','grid-stale') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -2192,8 +2194,12 @@ jobs:
         run: python -m tests.native_grid_offscreen_viewport_consumer
 
       - name: Reject a replaced grid through the authenticated packaged action pipe
-        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-stale'
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-stale' && inputs.provider_slice != 'grid-visibility-review'
         run: python -m tests.native_grid_stale_consumer --mcp-positive --scope-replacement
+
+      - name: Verify retained offscreen row binding and public viewport evidence
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-stale' && inputs.provider_slice == 'grid-visibility-review'
+        run: python -m tests.native_grid_stale_consumer --visibility-review
 
       - name: Retain the read diagnostic and original client frames
         if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)

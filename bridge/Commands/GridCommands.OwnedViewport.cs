@@ -19,6 +19,14 @@ public static partial class GridCommands
         var rows = ScopedGridRows(grid, scope);
         var snapshot = VisibleRowsResult(grid, gridPattern.RowCount.Value, rows, columns, scope);
         var observedRows = snapshot["visible_rows"]!.AsArray();
+        if (ViewportBounds(snapshot["grid_bounds"]) is not { } viewport)
+        {
+            return new JsonObject
+            {
+                ["status"] = "BLOCKED",
+                ["reason"] = "current grid viewport bounds are unavailable",
+            };
+        }
 
         var preserveSelection = ViewportTrue((request["expect"] as JsonObject)?["selected_payload_preserved"]);
         var visibleRows = new JsonArray();
@@ -28,8 +36,11 @@ public static partial class GridCommands
         var identityStrategy = column is null
             ? new JsonObject { ["kind"] = "row_evidence" }
             : new JsonObject { ["kind"] = "configured_column", ["column"] = column };
-        foreach (var row in RowsInsideOwnedViewport(observedRows, snapshot["grid_bounds"]))
+        for (var indexInTree = 0; indexInTree < rows.Length; indexInTree++)
         {
+            var row = observedRows[indexInTree]!.AsObject();
+            if (!IntersectsViewport(row, viewport) || ProviderReportsOffscreen(rows[indexInTree]))
+                continue;
             var rowRef = ProjectViewportRow(row, column, out var index, out var derived);
             visibleRows.Add(rowRef);
             if (!preserveSelection && ViewportTrue(row["selected"]))
@@ -96,24 +107,6 @@ public static partial class GridCommands
             ["phase"] = request["phase"]?.DeepClone(),
             ["probe_name"] = request["probe_name"]?.DeepClone(),
         };
-    }
-
-    private static IEnumerable<JsonObject> RowsInsideOwnedViewport(JsonArray rows, JsonNode? gridBounds)
-    {
-        var observed = rows.OfType<JsonObject>();
-        if (ViewportBounds(gridBounds) is not { } viewport)
-            return observed;
-
-        List<JsonObject>? intersecting = null;
-        foreach (var row in observed)
-        {
-            if (!IntersectsViewport(row, viewport))
-                continue;
-
-            (intersecting ??= new List<JsonObject>()).Add(row);
-        }
-        // The released projection retains observed rows when geometry yields no intersections.
-        return intersecting ?? observed;
     }
 
     private static bool IntersectsViewport(JsonObject row, (long Left, long Top, long Right, long Bottom) viewport) =>

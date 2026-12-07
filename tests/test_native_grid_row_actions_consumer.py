@@ -21,6 +21,18 @@ def test_replacement_requires_both_exact_receiver_selection_and_public_confirmat
             require_primary_selection({**grid, **grid_update}, {**result, **result_update}, range(1))
 
 
+@pytest.mark.parametrize("identity", ["Virtual row 2", "Virtual row 3", None])
+def test_selection_witness_requires_public_identity_to_match_receiver(identity):
+    grid = {"gridInstance": 1, "selectedRowNames": ["Virtual row 2"]}
+    resolved = {"index": 2, "row_index": 2, "identity": identity}
+    reply = {"resolved_row": resolved, "confirmed_selection": True}
+    if identity == "Virtual row 2":
+        assert witnessed(2, grid, reply, select=True) == resolved
+    else:
+        with pytest.raises(ValueError, match="different data row"):
+            witnessed(2, grid, reply, select=True)
+
+
 @pytest.mark.parametrize("after_rows", [
     [],
     [{"index": 4, "row_index": 120, "identity": "Replacement row 120"}],

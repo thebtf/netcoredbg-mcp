@@ -21,6 +21,7 @@ def witnessed(row, grid, reply, *, select):
     resolved = reply.get("resolved_row")
     require(isinstance(resolved, dict) and resolved.get("row_index") == row,
             "the public result resolved a different logical row")
+    require(resolved.get("identity") == expected, "the public result resolved a different data row")
     if select:
         require(reply.get("confirmed_selection") is True and names == [expected],
                 "the original grid did not select the requested data row")
@@ -28,7 +29,7 @@ def witnessed(row, grid, reply, *, select):
         delta = reply.get("viewport_delta")
         after = delta.get("after") if isinstance(delta, dict) else None
         rows = after.get("visible_rows") if isinstance(after, dict) else None
-        require(isinstance(rows, list) and resolved.get("identity") == expected and
+        require(isinstance(rows, list) and
                 [entry for entry in rows if isinstance(entry, dict) and entry.get("row_index") == row] == [resolved],
                 "the requested data row is not unique in the confirmed viewport")
         if "visibleIndices" in grid:

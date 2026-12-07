@@ -21,6 +21,8 @@ internal sealed class VirtualGridScene
 
     private readonly bool _observeViewport =
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS") == "1";
+    private readonly bool _retainRows =
+        Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_RETAIN_ROWS") == "1";
 
     private readonly Panel _host;
     private readonly ConditionalWeakTable<DataGridRow, ContainerIdentity> _containerIds = new();
@@ -55,7 +57,7 @@ internal sealed class VirtualGridScene
             ["scopeAutomationId"] = _scope is null ? null : AutomationProperties.GetAutomationId(_scope),
             ["rowCount"] = _grid.Items.Count,
             ["generatorStatus"] = _grid.ItemContainerGenerator.Status.ToString(),
-            ["target"] = ObserveRow(TargetIndex),
+            ["target"] = ObserveRow(ViewportTargetIndex),
             ["anchor"] = ObserveRow(0),
             ["rangeRows"] = new JsonArray(ObserveRow(1), ObserveRow(ViewportSelectionIndex)),
             ["selectionChanges"] = _selectionChanges,
@@ -87,8 +89,9 @@ internal sealed class VirtualGridScene
 
     internal bool ScrollViewport()
     {
-        if (!_observeViewport || !ReferenceEquals(_grid.SelectedItem, _rows[ViewportSelectionIndex])) return false;
-        _grid.ScrollIntoView(_rows[TargetIndex]);
+        if (!_observeViewport || (_retainRows ? _grid.SelectedItem is not null :
+            !ReferenceEquals(_grid.SelectedItem, _rows[ViewportSelectionIndex]))) return false;
+        _grid.ScrollIntoView(_rows[ViewportTargetIndex]);
         _grid.UpdateLayout();
         return true;
     }
@@ -98,10 +101,10 @@ internal sealed class VirtualGridScene
         if (!_observeViewport || _grid.SelectedItems.Count != 1 ||
             !ReferenceEquals(_grid.SelectedItem, _rows[ViewportSelectionIndex]) ||
             _grid.ItemContainerGenerator.ContainerFromItem(_rows[ViewportSelectionIndex]) is not null ||
-            _grid.ItemContainerGenerator.ContainerFromItem(_rows[TargetIndex]) is not DataGridRow target ||
-            !ReferenceEquals(target.Item, _rows[TargetIndex]) || !VisibleInViewport(target))
+            _grid.ItemContainerGenerator.ContainerFromItem(_rows[ViewportTargetIndex]) is not DataGridRow target ||
+            !ReferenceEquals(target.Item, _rows[ViewportTargetIndex]) || !VisibleInViewport(target))
             return false;
-        _grid.SelectedItems.Add(_rows[TargetIndex]);
+        _grid.SelectedItems.Add(_rows[ViewportTargetIndex]);
         _grid.UpdateLayout();
         return true;
     }
@@ -127,7 +130,7 @@ internal sealed class VirtualGridScene
         if (targetWasPresent)
         {
             // Preserve the target's eligibility by name while replacing its actual visual row.
-            _grid.ScrollIntoView(_rows[TargetIndex]);
+            _grid.ScrollIntoView(_rows[ViewportTargetIndex]);
             _grid.UpdateLayout();
         }
         Replacement = new JsonObject
@@ -256,10 +259,12 @@ internal sealed class VirtualGridScene
     private static JsonArray SelectedNames(DataGrid grid) => new(grid.SelectedItems.Cast<GridRow>()
         .Select(row => (JsonNode?)JsonValue.Create(row.Name)).ToArray());
 
+    private int ViewportTargetIndex => _retainRows ? 20 : TargetIndex;
+
     private (DataGrid Grid, ObservableCollection<GridRow> Rows) CreateGrid()
     {
         var largeEvidence = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_LARGE_EVIDENCE") == "1";
-        var rows = new ObservableCollection<GridRow>(Enumerable.Range(0, RowCount)
+        var rows = new ObservableCollection<GridRow>(Enumerable.Range(0, _retainRows ? 24 : RowCount)
             .Select(index => new GridRow(index, largeNote: largeEvidence && index is 1 or 2)));
         var grid = new DataGrid
         {
@@ -267,7 +272,7 @@ internal sealed class VirtualGridScene
             CanUserAddRows = false,
             CanUserSortColumns = false,
             IsReadOnly = true,
-            EnableRowVirtualization = true,
+            EnableRowVirtualization = !_retainRows,
             SelectionMode = DataGridSelectionMode.Extended,
             SelectionUnit = DataGridSelectionUnit.FullRow,
             RowHeight = 24,
@@ -281,7 +286,7 @@ internal sealed class VirtualGridScene
         };
         if (largeEvidence) grid.ColumnWidth = new DataGridLength(1, DataGridLengthUnitType.Star);
         ScrollViewer.SetCanContentScroll(grid, true);
-        VirtualizingPanel.SetIsVirtualizing(grid, true);
+        VirtualizingPanel.SetIsVirtualizing(grid, !_retainRows);
         VirtualizingPanel.SetVirtualizationMode(grid, VirtualizationMode.Recycling);
         AutomationProperties.SetAutomationId(grid, GridAutomationId);
         AutomationProperties.SetName(grid, GridAutomationId);

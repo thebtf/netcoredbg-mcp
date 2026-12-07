@@ -6,7 +6,7 @@ import pytest
 from . import native_grid_stale_consumer as stale
 from .native_grid_stale_consumer import (
     GRID, REFUSAL, SCOPE, commit_with_immediate_sample, scope_tree_ids, verify_commit, verify_later_row_identity,
-    verify_no_mutation, verify_scope_identity,
+    verify_no_mutation, verify_scope_identity, require_retained_row_refusal,
 )
 
 
@@ -123,6 +123,27 @@ def test_later_row_commit_requires_immediate_denial_and_zero_effect(reply, chang
     else:
         with pytest.raises(ValueError, match=message):
             verify_no_mutation(reply, before, after)
+
+
+@pytest.mark.parametrize("fault", [None, "generic-refusal", "missing-visibility-refusal", "moved-viewport", "selected-row"])
+def test_retained_row_review_requires_specific_refusal_without_either_effect(fault):
+    before = {"visibleIndices": [18, 19, 20], "selectionChanges": 0, "selectedRowNames": []}
+    immediate, settled = before.copy(), before.copy()
+    refusal = {"status": "succeeded", "result": {"status": "BLOCKED", "selection_mutated": False,
+        "action_skipped": True, "ensure_visible_result": {"reason": "current grid visibility evidence is unavailable"}}}
+    if fault == "generic-refusal":
+        refusal = REFUSAL
+    elif fault == "missing-visibility-refusal":
+        del refusal["result"]["ensure_visible_result"]
+    elif fault == "moved-viewport":
+        immediate["visibleIndices"] = [1, 2, 3]
+    elif fault == "selected-row":
+        settled.update(selectionChanges=1, selectedRowNames=["Virtual row 2 replacement"])
+    if fault is None:
+        require_retained_row_refusal(refusal, before, immediate, settled)
+    else:
+        with pytest.raises(ValueError, match="visibility refusal|changed the viewport or selection"):
+            require_retained_row_refusal(refusal, before, immediate, settled)
 
 
 @pytest.mark.parametrize(("new_scope", "new_grid", "message"), [

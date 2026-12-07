@@ -5,7 +5,7 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
-    internal sealed record OwnedSingle(OwnedRange? Range, JsonObject? ProjectedRow);
+    internal sealed record OwnedSingle(OwnedRange? Range, JsonObject? ProjectedRow, OwnedRowBinding? Offscreen);
 
     internal static JsonObject? PrepareOwnedSingle(AutomationElement grid, GridReadScope scope,
         JsonObject request, out OwnedSingle? state)
@@ -13,7 +13,8 @@ public static partial class GridCommands
         state = null;
         try
         {
-            if (request["row_index"] is not null && ReadOptionalInt(request, "row_index") is not >= 0)
+            var requestedIndex = ReadOptionalInt(request, "row_index");
+            if (request["row_index"] is not null && requestedIndex is not >= 0)
                 return SingleRefusal(OwnedRangeRefusal("BLOCKED", "row_index is outside the logical row range"), request);
             var lookup = ResolveOwnedVisibleRow(grid, scope, request, out var match);
             if (lookup is not null)
@@ -23,14 +24,16 @@ public static partial class GridCommands
                     return SingleRefusal(lookup, request);
                 if (!grid.Patterns.Selection.TryGetPattern(out _))
                     return SingleRefusal(OwnedRangeUnsupported("SelectionPattern"), request);
-                state = new OwnedSingle(null, null);
+                var offscreen = match is null ? null :
+                    PinOwnedRow(match, NativeUiInvokeCommand.ReadRuntimeId(grid), scope, requestedIndex);
+                state = new OwnedSingle(null, null, offscreen);
                 return null;
             }
 
             var resolved = CompactOwnedVisibilityRow(match!.Row, OwnedVisibilityColumns(request).Identity);
             if (BindOwnedSingle(grid, scope, request, match, out var range) is { } refusal)
                 return SingleRefusal(refusal, request, resolved);
-            state = new OwnedSingle(range, match.Row);
+            state = new OwnedSingle(range, match.Row, null);
             return null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -51,10 +54,10 @@ public static partial class GridCommands
                 return Changed();
 
             var range = state.Range;
-            // Only a prepare-time miss may scroll. A prepared row cannot be replaced by a new match.
+            // A prepared visible row must stay visible. An offscreen binding may scroll but cannot be replaced.
             if (range is null)
             {
-                visibility = EnsureOwnedVisible(grid, newScope, gridCurrent, request, out effectPossible, out visibleRow);
+                visibility = EnsureOwnedVisible(grid, newScope, gridCurrent, request, state.Offscreen, out effectPossible, out visibleRow);
                 if (visibility is null)
                     return null;
                 if (ViewportTrue(visibility["viewport_effect_unconfirmed"]))
@@ -67,7 +70,7 @@ public static partial class GridCommands
 
             var scope = newScope();
             var lookup = ResolveOwnedVisibleRow(grid, scope, request, out var match);
-            var resolved = match is null ? null : CompactOwnedVisibilityRow(match.Row, OwnedVisibilityColumns(request).Identity);
+            var resolved = lookup is null ? CompactOwnedVisibilityRow(match!.Row, OwnedVisibilityColumns(request).Identity) : null;
             if (!gridCurrent())
                 return Changed();
             if (range is not null)
@@ -107,7 +110,7 @@ public static partial class GridCommands
             }
 
             var selectionRequest = SingleSelectionRequest(request);
-            bool Current() => gridCurrent() && RowIntersectsGridBounds(grid, match!.Element);
+            bool Current() => gridCurrent() && OwnedVisibilityIntersects(grid, match!.Element);
             if (!Current())
                 return Changed();
             var selected = ApplyOwnedRange(grid, newScope, range!, Current, selectionRequest);

@@ -171,7 +171,8 @@ def incarnation(sample):
 
 class RangeOracle(Oracle):
     commands = ("virtual-grid-sample", "replace-virtual-grid", "replace-virtual-grid-later-row",
-                "restore-virtual-grid-later-row", "wrap-virtual-grid", "replace-virtual-grid-scope")
+                "restore-virtual-grid-later-row", "wrap-virtual-grid", "replace-virtual-grid-scope",
+                "scroll-virtual-grid-viewport")
 
     async def sample(self, bound, ledger, label, action="virtual-grid-sample"):
         sequence = self.send(action)
@@ -353,12 +354,97 @@ async def replace_scope(pipe, sample, target, prepare, case):
     case["status"] = "passed"
 
 
-async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, trace, positive, scope_replacement):
+def require_retained_row_refusal(response, before, immediate, settled):
+    result = response.get("result")
+    visibility = result.get("ensure_visible_result") if isinstance(result, dict) else None
+    require(response.get("status") == "succeeded" and isinstance(result, dict) and
+            result.get("status") == "BLOCKED" and result.get("selection_mutated") is False and
+            result.get("action_skipped") is True and isinstance(visibility, dict) and
+            visibility.get("reason") == "current grid visibility evidence is unavailable" and
+            visibility.get("viewport_effect_unconfirmed") is None,
+            "the prepared row did not return an explicit pre-effect visibility refusal")
+    require(before == immediate == settled, "stale single-row commit changed the viewport or selection")
+
+
+async def review_retained_visibility(wire, pipe, sample, prepare):
+    from .native_grid_row_actions_consumer import witnessed
+
+    args = {"automation_id": GRID, "columns": ["Name"], "identity": {"column": "Name"}, "max_scrolls": 0}
+    before = ready_grid(await sample("retainedOffscreen", "scroll-virtual-grid-viewport"))
+    old_row, target = before["rangeRows"][1], before["target"]
+    visible = before["visibleIndices"]
+    require(old_row["visibleInViewport"] is False and 2 not in visible and
+            target["visibleInViewport"] is True and target["rowIndex"] in visible,
+            "fixture did not keep row 2 realized outside the visible viewport")
+
+    async def require_provider_row(receiver):
+        row = receiver["rangeRows"][1]
+        raw = await call(wire, "ui_grid", {"automation_id": GRID, "columns": ["Name"], "action": "visible_rows"})
+        rows = action_body(raw, "visible_rows", "visible_rows")["visible_rows"]
+        matches = [item for item in rows if item.get("row_index") == row["rowIndex"]]
+        require(len(matches) == 1 and matches[0]["cells"].get("Name") == row["name"],
+                "UIA did not expose the realized offscreen data row")
+
+    await require_provider_row(before)
+    viewport = await call(wire, "ui_grid", {"automation_id": GRID, "identity": args["identity"], "action": "viewport",
+        "expect": {"selected_payload_preserved": True}})
+    snapshot = action_body(viewport, "viewport", "viewport")["snapshot"]
+    require([row["index"] for row in snapshot["visible_rows"]] == visible and
+            (snapshot["first_visible_index"], snapshot["last_visible_index"]) == (visible[0], visible[-1]) and
+            snapshot["selected_rows"] == [], "public viewport did not match the independently clipped grid")
+    shown = await call(wire, "ui_grid", {**args, "action": "ensure_visible", "row_index": target["rowIndex"]})
+    visibility = action_body(shown, "ensure_visible", "ensure_visible")
+    require(visibility.get("already_visible") is True, "the visible target did not take the no-scroll path")
+    witnessed(target["rowIndex"], before, visibility, select=False)
+    require(grid_sample(await sample("afterVisibleRead")) == before, "visibility reads changed the receiver")
+
+    selector = {**args, "row_index": 2, "ensure_visible": True}
+    prepare = {**prepare, "action": "grid_select_row", "selector": selector}
+    async with pipe("offscreen-row-old") as exchange:
+        old_id = prepared_id(await exchange("prepare", prepare))
+        require(grid_sample(await sample("afterPrepare")) == before, "offscreen prepare changed the receiver")
+        raw = await sample("replaced", "replace-virtual-grid-later-row")
+        replacement = ready_grid(raw, replaced_later=True)
+        change = raw["virtualGridLaterRowReplacement"]
+        require(change["seq"] == raw["seq"] and change["before"] == before and change["after"] == replacement and
+                change["laterItemRemoved"] is True and change["replacementAtSameIndex"] is True and
+                replacement["rangeRows"][1]["visibleInViewport"] is False and
+                replacement["visibleIndices"] == visible and replacement["gridInstance"] == before["gridInstance"],
+                "replacement did not leave a different realized offscreen row in the original slot and grid")
+        await require_provider_row(replacement)
+        async with pipe("offscreen-row-current") as fresh:
+            require(prepared_id(await fresh("prepare", prepare)) == old_id, "fresh prepare resolved a different Grid")
+        require(grid_sample(await sample("beforeCommit")) == replacement, "fresh prepare changed the receiver")
+        try:
+            response = await exchange("commit", {"operation": "action", "elementRuntimeId": old_id})
+        finally:
+            immediate = grid_sample(await sample("afterCommit"))
+            settled = grid_sample(await sample("settled"))
+        require_retained_row_refusal(response, replacement, immediate, settled)
+
+    selected = await call(wire, "ui_grid", {**selector, "action": "select_row"})
+    after = grid_sample(await sample("freshSelection"))
+    result = action_body(selected, "select_row", "select_row")
+    row = after["rangeRows"][1]
+    shown = result["ensure_visible_result"]
+    require(shown.get("status") == "PASS" and shown.get("already_visible") is False and
+            shown.get("resolved_row") == result.get("resolved_row") and
+            after["gridInstance"] == replacement["gridInstance"] and row["visibleInViewport"] is True and
+            after["selectedRowNames"] == [row["name"]] and after["selectionChanges"] == replacement["selectionChanges"] + 1 and
+            result.get("confirmed_selection") is True and result["resolved_row"]["row_index"] == row["rowIndex"] and
+            result["resolved_row"]["identity"] == row["name"],
+            "fresh selection did not scroll to and select the exact replacement row once")
+
+
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, trace, positive,
+                  scope_replacement, visibility_review):
     require((framework, side) == ("wpf", "candidate"), "stale transport proof requires the packaged WPF candidate")
     owned = RangeOracle(oracle_dir)
     decoy = DecoyOracle(decoy_dir)
+    owned_profile = {**PROFILE, "NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS": "1",
+                     "NATIVE_DISCOVERY_GRID_RETAIN_ROWS": "1"} if visibility_review else PROFILE
     started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
-        "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}, "pre_build": False, "stop_at_entry": False})
+        "env": {**owned_profile, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}, "pre_build": False, "stop_at_entry": False})
     require(not started.error and started.body.get("success") is True, "the installed host did not start its fixture")
     bound = await wait_for_phase(owned, "main", required=("main",))
     pid, birth, hwnd = incarnation(bound)
@@ -393,6 +479,14 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     prepare_realize = {**prepare, "action": "realize_virtualized_item",
                        "selector": {"container_automation_id": GRID, "property": "Name", "value": NAME}}
     pipe = partial(bridge_pipe, paths, oracle_dir.parent, output, pipes, target=target)
+    if visibility_review:
+        await review_retained_visibility(wire, pipe, partial(owned.sample, bound, samples), prepare)
+        observed = await sample_decoy("visibilityReview")
+        require_fresh_pair(witness, observed, bound)
+        require(grid_sample(witness[1]) == grid_sample(observed[1]), "visibility review changed the decoy Grid")
+        trace["visibilityReview"]["status"] = "passed"
+        return
+
     later = trace["laterRowReplacement"]
     await replace_later_row(pipe, partial(owned.sample, bound, later["owned"]), prepare, later)
     scope = trace["scopeReplacement"]
@@ -474,12 +568,14 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
         trace["ordinaryMcpSelected"] = True
 
 
-def run(positive, scope_replacement):
+def run(positive, scope_replacement, visibility_review=False):
     env = os.environ
     sha = env["GITHUB_SHA"]
     require_runner(sha)
     require(env["PARITY_CARD"] == "NCD-034" and env["PARITY_MODE"] in ("grid-stale", "grid-selection"),
             "wrong hosted grid scope")
+    require(not visibility_review or (env["PARITY_MODE"] == "grid-stale" and not positive and not scope_replacement),
+            "visibility review must run alone in the hosted grid-stale scope")
     run_id, attempt, job_id = (int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "PARITY_JOB_ID"))
     scratch = Path(env["PARITY_SCRATCH"]).resolve(strict=True)
     require(scratch == Path(env["RUNNER_TEMP"]).resolve(strict=True) / f"native-replacement-{run_id}-{attempt}", "unowned scratch")
@@ -502,6 +598,8 @@ def run(positive, scope_replacement):
              "realizeReplacement": {"status": "incomplete", "scope": "internal-packaged-action-transport"},
              "laterRowReplacement": {"status": "incomplete", "owned": {}},
              "scopeReplacement": {"status": "incomplete" if scope_replacement else "not-requested", "owned": {}}}
+    if visibility_review:
+        trace["visibilityReview"] = {"status": "incomplete"}
     try:
         host = unpack(package, root / "candidate")
         bridge = staged(host.parent / "bridge/FlaUIBridge.exe")
@@ -509,13 +607,14 @@ def run(positive, scope_replacement):
         save(output / "identity.json", {**stamp, "card": "NCD-034", "bridgeSha256": sha256(bridge),
              "debuggerSha256": sha256(debugger), "fixtureSha256": sha256(fixture),
              "fixtureAppHostSha256": sha256(fixture.with_suffix(".exe")), "ordinaryMcpControlRequested": positive,
-             "scopeReplacementRequested": scope_replacement})
+             "scopeReplacementRequested": scope_replacement, **({"visibilityReviewRequested": True} if visibility_review else {})})
         sdk = shutil.which("dotnet")
         if sdk is None:
             raise ValueError("missing hosted fixture runtime")
         runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
         paths = fixture, host, bridge, debugger, runtime
-        callback = partial(journey, paths=paths, output=output, trace=trace, positive=positive, scope_replacement=scope_replacement)
+        callback = partial(journey, paths=paths, output=output, trace=trace, positive=positive,
+                           scope_replacement=scope_replacement, visibility_review=visibility_review)
         asyncio.run(capture_side("candidate", "wpf", paths, root / "session", output, {}, journey=callback,
                                  tools=("ui_grid", "ui_get_window_tree"), decoy_environment=PROFILE))
         require(drained(load(output / "wpf-candidate-processes.json")), "installed peer or decoy cleanup unconfirmed")
@@ -531,5 +630,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mcp-positive", action="store_true", help="after refusal, select the same range through ordinary installed MCP")
     parser.add_argument("--scope-replacement", action="store_true", help="qualify a replaced root_id wrapper around the same Grid UIA element")
+    parser.add_argument("--visibility-review", action="store_true", help="prove retained offscreen row binding and viewport evidence")
     args = parser.parse_args()
-    run(args.mcp_positive, args.scope_replacement)
+    run(args.mcp_positive, args.scope_replacement, args.visibility_review)
