@@ -389,6 +389,53 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [WindowsPipeTheory]
+    [InlineData("lost-reply")]
+    [InlineData("altered-selector")]
+    [InlineData("switched-route")]
+    public async Task OwnedSelectorClick_DroppedInvokeReplyCannotFallBackToPointer(string scenario)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [key, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var selector = new JsonObject { ["automation_id"] = "OwnedButton" };
+        var request = new JsonObject { ["tool"] = "ui_click", ["operation"] = "prepare_owned_selector_click",
+            ["selectedWindow"] = Window(7), ["selector"] = selector.DeepClone(), ["stealth"] = false };
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) => Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["owned-click-nonce", request, authorize, helper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var prepared = await ReadFrameAsync(server, deadline.Token);
+        var permit = new JsonObject { ["selector"] = selector, ["scopeRuntimeId"] = new JsonArray(7),
+            ["elementRuntimeId"] = new JsonArray(20), ["route"] = "invoke", ["point"] = null };
+        if (scenario == "altered-selector") selector["automation_id"] = "OtherButton";
+        await SendFrameAsync(server, prepared, new JsonObject { ["status"] = "ready", ["window"] = Window(7),
+            ["ownedClick"] = permit.DeepClone() }, deadline.Token);
+        if (scenario == "altered-selector")
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.NotEqual("complete", (string?)(await exchange)["status"]);
+            return;
+        }
+        var commit = await ReadFrameAsync(server, deadline.Token);
+        Assert.True(JsonNode.DeepEquals(prepared["correlationId"], commit["correlationId"]));
+        Assert.True(JsonNode.DeepEquals(commit["request"], new JsonObject { ["operation"] = "commit_window_state",
+            ["window"] = Window(7), ["ownedClick"] = permit }));
+        if (scenario == "switched-route")
+        {
+            await SendFrameAsync(server, prepared, JsonNode.Parse("""{"status":"complete","data":{"clicked":true,"automationId":"OwnedButton","method":"MouseClick","x":-30,"y":20}}""")!.AsObject(), deadline.Token);
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+        }
+        else server.Dispose();
+        var outcome = await exchange.WaitAsync(deadline.Token);
+        Assert.Equal("unknown", (string?)outcome["status"]);
+        Assert.Contains("do not automatically retry", (string?)outcome["message"]);
+        Assert.Null(outcome["data"]);
+    }
+
+    [WindowsPipeTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task AuthenticatedObservationReturnsTheWindowFromItsOwnRoute(bool snapshot)

@@ -1304,6 +1304,25 @@ internal static partial class Program
                 if (name == "ui_click")
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (binding.ActionsUseConfiguredBridge)
+                    {
+                        var selector = new JsonObject();
+                        foreach (var pair in args)
+                            if (pair.Value.GetString() is { Length: > 0 } value) selector[pair.Key] = value;
+                        if (!FlaUIBridge.Commands.NativeSelectorClickWire.ValidSelector(selector))
+                            return LegacyError("Pass a control selector for the owned click.", state);
+                        await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                        var stealth = slot.LegacyStealthEffective;
+                        var click = await binding.ClickSelectorAsync(selector, scope.WindowExplicitlySelected ? scope.Window : null,
+                            scope.InitialStateWindow, stealth, Current, stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
+                        var message = (string?)click["message"];
+                        return (string?)click["status"] switch
+                        {
+                            "complete" when Current() && click["data"] is JsonObject clickData => LegacyResponse(clickData, state),
+                            "complete" or "unknown" => LegacyUncertainError(message ?? "The click outcome could not be confirmed; do not automatically retry.", state),
+                            _ => LegacyError(message ?? "The click was not dispatched.", state),
+                        };
+                    }
                     if (!args.TryGetValue("automation_id", out var rawId) || rawId.GetString() is not { } id || !IsValidUiInvokeAutomationId(id) ||
                         args.Any(p => p.Key != "automation_id" && !string.IsNullOrEmpty(p.Value.GetString())))
                         return LegacyError("This click route requires only an AutomationId and does not send physical pointer input.", state);

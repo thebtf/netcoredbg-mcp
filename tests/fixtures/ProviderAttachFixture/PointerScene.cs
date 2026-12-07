@@ -26,6 +26,8 @@ internal sealed class PointerScene
     private readonly DragScene? _drag = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_DRAG") == "1" ? new() : null;
     private long _last;
     private int _clicks;
+    private int _nonInvokeClicks;
+    private TextBox? _nonInvoke;
     private int _menusOpened;
     private int _doubleClicks;
     private ContextMenu? _menu;
@@ -58,7 +60,25 @@ internal sealed class PointerScene
             AutomationProperties.SetAutomationId(_hoverFocus, "PointerHoverFocus");
             panel.Children.Add(_hoverFocus);
         }
-        panel.Children.Add(_button);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SELECTOR_CLICK") == "1")
+        {
+            var scope = new GroupBox { Header = "Pointer click scope" };
+            AutomationProperties.SetAutomationId(scope, "PointerClickScope");
+            _nonInvoke = new TextBox { Text = "Pointer receiver", Width = 132, Height = 24 };
+            AutomationProperties.SetAutomationId(_nonInvoke, "PointerNonInvoke");
+            AutomationProperties.SetName(_nonInvoke, "Pointer receiver");
+            _nonInvoke.AddHandler(System.Windows.Input.Mouse.PreviewMouseUpEvent,
+                new System.Windows.Input.MouseButtonEventHandler((_, e) =>
+                {
+                    if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_nonInvokeClicks;
+                }), handledEventsToo: true);
+            var receivers = new StackPanel();
+            receivers.Children.Add(_button);
+            receivers.Children.Add(_nonInvoke);
+            scope.Content = receivers;
+            panel.Children.Add(scope);
+        }
+        else panel.Children.Add(_button);
         panel.Children.Add(_scroll);
         for (var index = 0; index < 2; index++)
         {
@@ -121,6 +141,15 @@ internal sealed class PointerScene
         return IntPtr.Zero;
     }
 
+    internal bool RenameReceiver()
+    {
+        if (_nonInvoke is null) return false;
+        AutomationProperties.SetName(_nonInvoke, "Renamed pointer receiver");
+        _nonInvoke.Margin = new Thickness(32, 0, 0, 0);
+        _nonInvoke.UpdateLayout();
+        return true;
+    }
+
     internal JsonObject Snapshot()
     {
         var rows = new JsonArray();
@@ -150,6 +179,9 @@ internal sealed class PointerScene
             ["dropped"] = _last - rows.Count,
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
+            ["nonInvokeClicks"] = _nonInvokeClicks,
+            ["nonInvokeName"] = _nonInvoke is null ? null : AutomationProperties.GetName(_nonInvoke),
+            ["nonInvokePoint"] = _nonInvoke is { IsLoaded: true } receiver ? ControlPoint(receiver) : null,
             ["drag"] = _drag?.Snapshot(),
             ["menuOpens"] = _menusOpened,
             ["menuOpen"] = _menu?.IsOpen == true,
@@ -171,9 +203,11 @@ internal sealed class PointerScene
         };
     }
 
-    private JsonObject ButtonPoint()
+    private JsonObject ButtonPoint() => ControlPoint(_button);
+
+    private static JsonObject ControlPoint(FrameworkElement control)
     {
-        var point = _button.PointToScreen(new Point(_button.ActualWidth / 2, _button.ActualHeight / 2));
+        var point = control.PointToScreen(new Point(control.ActualWidth / 2, control.ActualHeight / 2));
         return new JsonObject { ["x"] = (int)Math.Round(point.X), ["y"] = (int)Math.Round(point.Y) };
     }
 

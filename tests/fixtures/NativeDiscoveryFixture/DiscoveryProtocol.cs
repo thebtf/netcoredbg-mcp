@@ -87,6 +87,7 @@ public static class DiscoveryContract
     public const string FocusControlB = "focus-control-b";
     public const string FocusSample = "focus-sample";
     public const string PointerSample = "pointer-sample";
+    public const string RenamePointerReceiver = "rename-pointer-receiver";
     public const string DeferFocusField = "defer-control-a2";
     public const string ClipFocusField = "clip-control-a2";
 
@@ -605,6 +606,7 @@ public static class DiscoveryCommands
         DiscoveryContract.FocusControlB,
         DiscoveryContract.FocusSample,
         DiscoveryContract.PointerSample,
+        DiscoveryContract.RenamePointerReceiver,
         DiscoveryContract.DeferFocusField,
         DiscoveryContract.ClipFocusField,
 

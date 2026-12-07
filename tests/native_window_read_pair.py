@@ -65,13 +65,16 @@ def diagnostic_profiles(selection):
 
 def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
     require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
-                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click", "element-gestures",
+                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "click", "physical-click", "element-gestures",
                                 "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
         require(card == "NCD-030" and profiles == ("primary",) and frameworks == expected and tuple(tools) == ("ui_invoke",),
                 f"{candidate_slice} requires only native primary invoke on {', '.join(expected)}")
+    if candidate_slice == "click":
+        require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click",),
+                "selector click requires only the installed native primary WPF route")
     if candidate_slice == "physical-click":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click_at",),
                 "physical click requires only the installed native primary WPF route")
@@ -197,7 +200,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     assembled_diagnostic = {"wpf-assembled": "assembled-wpf-diagnostic", "avalonia-assembled": "assembled-avalonia-diagnostic"}
     stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
-                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click", "element-gestures",
+                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "click", "physical-click", "element-gestures",
                                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")

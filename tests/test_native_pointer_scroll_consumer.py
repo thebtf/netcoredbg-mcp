@@ -2,6 +2,16 @@ import pytest
 
 from .native_pointer_scroll_consumer import expected_scroll, require_click_effect, require_effect
 from .native_window_discovery_consumer import ObservationError
+from .native_window_read_pair import candidate_reference_frameworks
+
+
+def test_selector_click_slice_is_native_primary_wpf_only():
+    args = ('NCD-031', ('ui_click',), ('primary',), ('wpf',), 'click')
+    assert candidate_reference_frameworks(*args, None) == ()
+    with pytest.raises(ValueError):
+        candidate_reference_frameworks(*args, ('wpf',))
+    with pytest.raises(ValueError):
+        candidate_reference_frameworks(*args[:2], ('fallback',), *args[3:], None)
 
 
 def test_page_displacement_stays_on_requested_axis_and_clamps_at_boundary():

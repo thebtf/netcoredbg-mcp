@@ -200,6 +200,21 @@ public static class Program
                 return;
             }
 
+            if ((string?)request["operation"] == NativeSelectorClickWire.Prepare)
+            {
+                async Task<JsonObject?> ReadClickDecisionAsync()
+                {
+                    var frame = await ReadFrameAsync(pipe, maximumInvokeFrameBytes);
+                    return frame is not null && DiscoveryResponseJson.Parse(frame) is JsonObject decision && decision.Count == 3 &&
+                        (string?)decision["nonce"] == nonce && (string?)decision["correlationId"] == correlationId
+                        ? decision["request"] as JsonObject : null;
+                }
+                await NativeOwnedSelectorClick.ExchangeAsync(request, processId, JsonRpcHandler.Automation,
+                    result => WriteInvokeResponseAsync(pipe, nonce, correlationId, result), ReadClickDecisionAsync,
+                    () => NativeOwnedPointer.Connected(pipe.SafePipeHandle));
+                return;
+            }
+
             if ((string?)request["operation"] == "prepare_window_state")
             {
                 var first = NativeWindowStateCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var window);
