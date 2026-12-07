@@ -520,6 +520,11 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
         await monitor.observe(side, entry, adapter, work / side, archive / side, witness, desktop)
     elif scenario == state.named_monitor.REFUSAL_JOURNEY:
         await state.named_monitor.observe_pair(entry, None, adapter, work, archive)
+    elif scenario == state.PROBE_GUARD and identity.get("captureMode") in ("qualification", "guard-diagnostic"):
+        install.require(program is not None, "missing retained stock guard fixture")
+        launcher = Path(identity["guardStockLauncher"]) if identity["platform"] == "windows-x64" else None
+        await state.observe(side, entry, adapter, work / side, archive / side, scenario, program,
+                            guard_stock=(identity["stockAdapterSha256"], launcher))
     elif case and case.observer == "state":
         args = (side, entry, adapter, work / side, archive / side, case.journey)
         if side in case.trace_fixture_sides:
@@ -609,7 +614,7 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
 
 def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
     work, archive, cell, worker = _cell_locations(root, scenario, side)
-    report = {"error": None, "processFamily": None}
+    report: dict = {"error": None, "processFamily": None}
     try:
         program = None
         case = _ASSEMBLED_CASES.get(scenario)
@@ -626,10 +631,16 @@ def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
     except Exception as exc:
         report["error"] = error_text(exc)
     finally:
-        if identity.get("captureMode") == "qualification":
+        if identity.get("captureMode") in ("qualification", "guard-diagnostic"):
             from .native_smoke_qualification_receipt import binding, members
 
-            report.update(binding(identity), scenario=scenario, side=side, members=members(cell))
+            try:
+                if scenario == state.PROBE_GUARD and cell.is_dir() and (fixture_dir := archive / "fixtures" / side).is_dir():
+                    shutil.move(fixture_dir, cell / "fixture")
+                report["members"] = members(cell)
+            except OSError as exc:
+                report["error"] = report["error"] or error_text(exc)
+            report.update(binding(identity), scenario=scenario, side=side)
         pair.save(worker.with_suffix(".json"), report)
     return int(report["error"] is not None or not family_empty(identity["platform"], report["processFamily"]))
 
@@ -688,20 +699,22 @@ def assembled_row_status(case: AssembledCase, name: str, observations: dict) -> 
 
 
 def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], *, assembled: bool = False,
-            qualification: bool = False) -> int:
+            qualification: bool = False, guard_diagnostic: bool = False) -> int:
     from . import native_smoke_qualification_receipt as receipt
 
     install.require(not root.exists(), "this hosted attempt already has an install directory")
     evidence = root / "evidence"
     mode = ({"captureMode": "qualification"} if qualification else
+            {"captureMode": "guard-diagnostic"} if guard_diagnostic else
             {"captureMode": "assembled"} if assembled else {})
+    bound_worker = qualification or guard_diagnostic
     manifest = {**stamp, **mode, "scenarios": {}, "failures": []}
     if assembled:
         manifest["productStatus"] = "NOT_QUALIFIED"
     failures = manifest["failures"]
     try:
         fixture = (output.FIXTURE if _needs_output_fixture(scenarios)
-                   else values.FIXTURE if not assembled or "named-v1" in scenarios else None)
+                   else values.FIXTURE if (not assembled and not guard_diagnostic) or "named-v1" in scenarios else None)
         prepared, inputs = install.prepare(platform, fixture, qualification_zip=True)
         install.require(root == prepared and inputs["sourceSha"] == stamp["sourceSha"], "install identity changed")
         stock_dir = root / "stock-input"
@@ -718,6 +731,14 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
         install.require(install.archive_member(stock_archive, stock_member) == stock_digest,
                         "stock adapter is not the published archive member")
         fixtures = prepare_fixtures(root, inputs, scenarios)
+        if bound_worker and platform == "windows-x64" and state.PROBE_GUARD in scenarios:
+            name = "NativeStockGuardLauncher"
+            location = root / "fixtures" / name
+            shutil.copytree(install.TESTS / "fixtures" / name, location, ignore=shutil.ignore_patterns("bin", "obj"))
+            install.run(inputs["buildSdk"], "build", location / f"{name}.csproj", "-c", "Release",
+                        "--disable-build-servers", cwd=location)
+            launcher = location / "bin" / "Release" / "net8.0" / f"{name}.exe"
+            fixtures.update(guardStockLauncher=str(launcher), guardStockLauncherSha256=pair.sha256(launcher))
         identity = {**stamp, **inputs, **mode, "wheelSha256": wheel_digest, "referenceReleaseCommit": RELEASE,
                     "referenceVersion": "0.23.17", "referenceEntrySha256": pair.sha256(Path(inputs["reference"])),
                     "stockRelease": pair.STOCK_RELEASE, "stockAdapter": str(stock), "stockAdapterSha256": stock_digest,
@@ -771,6 +792,8 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     command = [sys.executable, "-B", "-m", MODULE, platform]
                     if qualification:
                         command.append("--qualification")
+                    elif guard_diagnostic:
+                        command.append("--probe-guard")
                     elif assembled:
                         command.append("--assembled")
                     command.extend(("--observe", scenario, side))
@@ -779,14 +802,14 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                         cell["familyEmpty"] = False
                         child = subprocess.run(command, cwd=install.REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
                     cell["workerExit"] = child.returncode
-                    if qualification:
+                    if bound_worker:
                         cell["worker"] = worker.with_suffix(".json").relative_to(evidence).as_posix()
                     report = load(worker.with_suffix(".json"))
                     install.require(isinstance(report, dict) and (report.get("error") is None
                                     or isinstance(report["error"], str)) and "error" in report, "invalid worker report")
                     family = report["processFamily"]
                     cell.update(error=report["error"], processFamily=family)
-                    if qualification:
+                    if bound_worker:
                         install.require(receipt.binding(report) == receipt.binding(identity)
                                         and report["scenario"] == scenario and report["side"] == side,
                                         "worker report belongs to a different cell")
@@ -819,6 +842,10 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                         cell["replayedRequests"] = replay_plan_files(path, platform)
                     elif scenario == "plan-file-supplement":
                         cell["replayedRequests"] = replay_extra_files(path, platform)
+                    elif guard_diagnostic:
+                        folder, original, _ = receipt.peer_cell(evidence, identity, manifest["scenarios"], scenario, side)
+                        cell["replayedRequests"] = receipt.replay_guard(folder, original, identity, side=side,
+                                                                        observer_pid=family["observerPid"])
                     elif not qualification and scenario in EVIDENCE_GUIDANCE_SCENARIOS:
                         cell["replayedRequests"] = receipt.replay_wrapper(path, observation, scenario, platform, side=side)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -862,6 +889,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
     mode.add_argument("--evidence-guidance", action="store_true", help="observe only probe admission evidence follow-ups")
+    mode.add_argument("--probe-guard", action="store_true", help="observe only the exact stock tracepoint guard")
     mode.add_argument("--assembled", action="store_true", help="capture installed headless witnesses using one package and wheel")
     mode.add_argument("--file-effects", action="store_true", help="capture only the file-backed build and nested evaluation")
     mode.add_argument("--qualification", action="store_true", help="verify all required installed evidence")
@@ -873,9 +901,10 @@ def main() -> int:
                            run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
                            owned_children=1)
     formal = args.qualification or args.receipt
-    if formal:
+    bound_worker = formal or args.probe_guard
+    if bound_worker:
         if args.platform not in ("windows-x64", "linux-x64"):
-            parser.error("qualification requires Windows x64 or Linux x64")
+            parser.error("qualification and guard diagnostics require Windows x64 or Linux x64")
         install.require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "requires a hosted dispatch")
         job_id = int(os.environ["NCD044_JOB_ID"])
         install.require(job_id > 0, "invalid hosted qualification job ID")
@@ -892,10 +921,13 @@ def main() -> int:
         identity = load(root / "evidence" / "identity.json")
         install.require(all(identity[key] == stamp[key] for key in ("sourceSha", "platform", "runId", "attempt")),
                         "worker identity differs from the installed capture")
-        install.require(identity.get("captureMode") == ("qualification" if formal else "assembled" if args.assembled else None),
-                        "worker mode differs from the installed capture")
-        if formal:
+        mode = ("qualification" if formal else "guard-diagnostic" if args.probe_guard
+                else "assembled" if args.assembled else None)
+        install.require(identity.get("captureMode") == mode, "worker mode differs from the installed capture")
+        if bound_worker:
             install.require(identity["jobId"] == stamp["jobId"], "worker belongs to a different hosted job")
+        if args.probe_guard and scenario != state.PROBE_GUARD:
+            parser.error("guard diagnostic worker accepts only probe-guard")
         if scenario in QUALIFICATION_CASES:
             _, platforms, sides = QUALIFICATION_CASES[scenario]
             if not formal or args.platform not in platforms or side not in sides:
@@ -907,6 +939,8 @@ def main() -> int:
         if (args.assembled or formal) and side == "reference" and historical_reference(args.platform, scenario):
             parser.error("the assembled reference observation is historical only")
         return observe_worker(root, identity, scenario, side)
+    if args.probe_guard:
+        return capture(args.platform, stamp, root, (state.PROBE_GUARD,), guard_diagnostic=True)
     scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled or formal,
                                    file_effects=args.file_effects, evidence_guidance=args.evidence_guidance)
     if formal:

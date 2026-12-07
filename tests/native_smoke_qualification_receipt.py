@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from zipfile import ZipFile
 
 from . import native_installed_pair as pair
+from . import native_smoke_guard_stock as stock_guard
 from . import native_smoke_probe_profiles as probe
 from . import native_smoke_qualification_capture as capture
 from .native_expression_family import family_empty
@@ -1261,6 +1262,266 @@ def replay_instrumentation(folder, observation, scenario, side, one, data, poll,
             "original instrumentation wire did not reach natural target exit")
 
 
+def guard_stock_birth(proof, observation, identity, target, path_type, observer_pid):
+    cleanup = observation["cleanup"]
+    require(cleanup["exitCode"] == 0 and cleanup["stdoutTail"] == "" and cleanup["remaining"] == 0
+            and cleanup["forced_terminations"] == 0 and cleanup["unowned_suspects"] == 0,
+            "stock guard did not complete with natural MCP EOF and no forced cleanup")
+    process = proof["process"]
+    birth = process["pid"], process["create_time"]
+    rows = {(row["pid"], row["create_time"]): row for row in cleanup["observed"]}
+    require(len(rows) == len(cleanup["observed"]), "stock guard process births are ambiguous")
+    require(birth in rows, "stock guard used a different image, log or process birth")
+    stock = rows[birth]
+    adapter = path_type(identity["stockAdapter"])
+    work = path_type(observation["cwd"])
+    log = work / stock_guard.LOG
+    require(adapter.is_absolute() and stock["role"] == "debugger" and path_type(stock["executable"]) == adapter
+            and path_type(process["image"]) == adapter and stock["parent"] == process["parent"]
+            and digest(process["imageSha256"]) == identity["stockAdapterSha256"] == identity["stockArchiveMemberSha256"]
+            and identity["stockRelease"] == pair.STOCK_RELEASE and proof["log"] == str(log)
+            and process["argv"] == [str(adapter), f"--engineLogging={log}", "--interpreter=vscode"],
+            "stock guard used a different image, log or process birth")
+    fixture = rows[tuple(target)]
+    require(fixture["role"] == "debuggee" and tuple(fixture["parent"]) == birth,
+            "fixture was not born under the original stock child")
+    parent = tuple(stock["parent"])
+    if path_type is PureWindowsPath:
+        require(proof["launcher"] == identity["guardStockLauncher"]
+                and path_type(rows[parent]["executable"]) == path_type(proof["launcher"])
+                and rows[parent]["role"] == "descendant" and process["pipes"] is None
+                and digest(process["launcherSha256"]) == identity["guardStockLauncherSha256"],
+                "stock adapter birth does not belong to the distinct Windows stdio launcher")
+        parent = tuple(rows[parent]["parent"])
+    else:
+        pipes = process["pipes"]
+        require(proof["launcher"] == str(work / "stock-phase-launch") and len(pipes) == 3
+                and all(re.fullmatch(r"pipe:\[\d+\]", pipe) for pipe in pipes[:2]) and pipes[0] != pipes[1],
+                "stock Linux adapter did not keep its original exec and DAP pipes")
+    peer = stdio_process(cleanup, observer_pid)
+    peer_birth = peer["pid"], peer["create_time"]
+    ancestry = set()
+    while parent != peer_birth and parent in rows and parent not in ancestry:
+        ancestry.add(parent)
+        parent = tuple(rows[parent]["parent"])
+    require(parent == peer_birth,
+            "stock adapter was not descended from the original installed MCP peer")
+    return birth
+
+
+def guard_stock_updates(messages, cuts, source, lines, path_type):
+    before, run, release, second = cuts
+    requests = stock_guard.breakpoint_requests(messages)
+    baseline_lines = {lines["checkpoint"], lines["caller"]}
+    source_key = None
+    before_run = []
+    changed = []
+    for index, request in requests:
+        arguments = request["arguments"]
+        raw_path = arguments["source"]["path"]
+        require(path_type(raw_path) == source and (source_key is None or raw_path == source_key),
+                "stock breakpoint replacements changed their exact source key")
+        source_key = raw_path
+        points = arguments["breakpoints"]
+        requested = {point["line"] for point in points}
+        require(len(points) == len(requested) and all(type(point["line"]) is int and not point.get("condition")
+                                                       for point in points), "stock breakpoint request was not an exact line set")
+        if index < before:
+            require(lines["checkpoint"] in requested and requested <= baseline_lines,
+                    "case was armed before the original guard")
+            before_run.append((index, request, requested))
+        elif run <= index < release:
+            changed.append((index, request, requested))
+        elif index < second:
+            raise ValueError("stock changed a breakpoint outside the guard run before the second checkpoint")
+        else:
+            require(lines["case"] not in requested, "stock rearmed the retired guard case")
+    require(bool(before_run) and len(changed) == 2, "stock breakpoint log must contain one arm and one removal")
+    baseline = before_run[-1]
+    arm, retire = changed
+    require(baseline[2] == retire[2] == baseline_lines and arm[2] == baseline_lines | {lines["case"]},
+            "stock arm/removal did not preserve the caller and checkpoint")
+
+    def confirmation(update, end):
+        index, request, requested = update
+        matches = [(i, response) for i, response in enumerate(messages) if response.get("type") == "response"
+                   and response.get("request_seq") == request["seq"]]
+        require(len(matches) == 1, "stock breakpoint update lacks a unique original response")
+        response_index, response = matches[0]
+        require(index < response_index < end and response.get("command") == "setBreakpoints"
+                and response.get("success") is True, "stock breakpoint response did not confirm the requested update in order")
+        points = response["body"]["breakpoints"]
+        require(len(points) == len(requested) and {point["line"] for point in points} == requested
+                and all(point["verified"] is True and type(point["id"]) is int and point["id"] > 0
+                        and ("source" not in point or path_type(point["source"]["path"]) == source) for point in points)
+                and len({point["id"] for point in points}) == len(points),
+                "stock did not verify every original breakpoint at its exact line with a distinct ID")
+        return {point["line"]: point["id"] for point in points}, response_index
+
+    original, base_reply = confirmation(baseline, before)
+    armed, arm_reply = confirmation(arm, retire[0])
+    remaining, removal_reply = confirmation(retire, release)
+    require(original == remaining == {line: armed[line] for line in baseline_lines},
+            "stock replaced rather than retained an original caller/checkpoint ID")
+    return {"baseline": base_reply, "arm": arm_reply, "removal": removal_reply, "caseId": armed[lines["case"]]}
+
+
+def replay_guard(folder, observation, identity, *, side, observer_pid):
+    scenario = capture.state.PROBE_GUARD
+    row = observation["rows"][scenario]
+    platform = identity["platform"]
+    path_type = PureWindowsPath if platform == "windows-x64" else PurePosixPath
+    require((folder / stock_guard.PROOF).is_file() and (folder / stock_guard.LOG).is_file(),
+            "missing current original stock guard witness")
+    proof = capture.load(folder / stock_guard.PROOF)
+    fixture = folder / "fixture"
+    retained = capture.load(fixture / "identity.json")
+    require(retained["files"] == {name: sha for name, sha in members(fixture).items() if name != "identity.json"},
+            "stock guard retained fixture files do not match their original build")
+    project = path_type(observation["project"])
+    name = probe.instrumentation.FIXTURE
+    source = project / name / "Program.cs"
+    csproj = source.with_name(f"{name}.csproj")
+    program = csproj.parent / "bin" / "Debug" / "net8.0" / f"{name}.dll"
+    work = path_type(identity["package"]).parent / "work" / scenario / side
+    require(project.is_absolute() and project == work / "project" and observation["cwd"] == str(work)
+            and observation["command"][0] == identity["host" if side == "candidate" else "reference"]
+            and retained["project"] == str(csproj) and retained["program"] == str(program)
+            and {f"source/{csproj.name}", "source/Program.cs", program.name, program.with_suffix(".pdb").name}
+            <= retained["files"].keys() and row["source"] == str(source),
+            "stock guard did not use the retained original source and program")
+    require(retained["files"]["source/Program.cs"] == pair.sha256(capture.install.TESTS / "fixtures" / name / "Program.cs"),
+            "retained guard source differs from this checkout's fixture")
+    lines = {key: probe.instrumentation.marker(fixture / "source" / "Program.cs", marker) for key, marker in
+             (("checkpoint", "CHECKPOINT"), ("case", "GROUP_POINT"), ("caller", "TRACE"))}
+    require(lines == row["lines"], "guard source markers differ from the retained fixture")
+    calls = row["calls"]
+    wire = Connection(capture.load(folder / "frames.json"))
+    guard = {"probe": {"kind": "debug.tracepoint", "name": "wrapper-guarded-sum", "file": str(source),
+                       "line": lines["case"], "expression": "sum", "expected_hit_count": 0},
+             "name": "wrapper-exact-removal", "phase": "before", "budgets": probe.BUDGETS,
+             "tracepoint_guard": {"cleanup": {"operations": [probe.REMOVE]}}, "agent_mode": True}
+
+    def take(label, tool, arguments):
+        args, body, _, locator = wire.take(calls[label], tool, arguments)
+        require(json.dumps(args, sort_keys=True) == json.dumps(arguments, sort_keys=True),
+                f"{label}: original argument types differ")
+        return body, locator
+
+    _, validation = take("guard-validate", probe.VALIDATE_PROBE, guard)
+    _, run = take("guard-run", probe.RUN_PROBE, guard)
+    terminal, result = take("guard-run-result", capture.plans.RESULT, {"run_id": row["runIds"]["guard-run"]})
+    require(terminal["final"] is True, "stock guard has no terminal original verdict")
+    launch_args = {"program": str(program), "cwd": str(csproj.parent), "stop_at_entry": False, "pre_build": False,
+                   "build_project": str(csproj), "env": {"NCD039_ORACLE_DIR": str(project),
+                                                         "NCD039_ORACLE_NONCE": row["nonce"]}}
+    launch_reply, launch = take("start_debug", "start_debug", launch_args)
+    checkpoint_reply, checkpoint_setup = take("caller-checkpoint", "add_breakpoint",
+                                                {"file": str(source), "line": lines["checkpoint"]})
+    caller_reply, caller_setup = take("caller-tracepoint", "add_tracepoint",
+                                     {"file": str(source), "line": lines["caller"], "expression": "counter"})
+    require(launch_reply["success"] is True and checkpoint_reply["line"] == lines["checkpoint"]
+            and caller_reply["id"] == row["callerId"] and caller_reply["breakpoint_verified"] is True,
+            "original launch or caller breakpoint setup was not admitted")
+    target = row["target"]
+    birth = guard_stock_birth(proof, observation, identity, target, path_type, observer_pid)
+    checkpoints = []
+    for label in calls:
+        if re.fullmatch(r"before-checkpoint-stack(?:-[2-9]\d*)?", label):
+            stack, locator = take(label, "get_call_stack", {"levels": 1})
+            frame = stack["frames"][0]
+            require(frame["name"] == f"{name}.Program.RunPass()" and frame["source"] == str(source)
+                    and frame["line"] == lines["checkpoint"], "guard stack did not witness the original checkpoint")
+            checkpoints.append((locator, frame))
+    checkpoints.sort(key=lambda stop: stop[0]["sent"])
+    require(len(checkpoints) == 3, "guard needs three original checkpoint stack exchanges")
+    states = []
+    for label in calls:
+        if re.fullmatch(r"before-checkpoint-state(?:-\d+)?", label):
+            state, locator = take(label, "get_debug_state", {})
+            states.append((locator, state))
+    for locator, _ in checkpoints:
+        prior = max(((candidate["received"], state) for candidate, state in states
+                     if candidate["received"] < locator["sent"]), default=(-2, {}), key=lambda item: item[0])
+        require(prior[0] + 1 == locator["sent"] and prior[1].get("state") == "stopped"
+                and prior[1].get("stopReason") == "breakpoint" and prior[1].get("debuggeePid") == target[0]
+                and prior[1].get("debuggeeAlive") is True, "original guard stack did not follow a breakpoint state in the same target")
+    first, held, second = [locator for locator, _ in checkpoints]
+    require(row["stops"] == [{"frame": frame, "site": "before-checkpoint", "phase": phase, "target": target}
+                            for (_, frame), phase in zip(checkpoints, ("first", "first", "second"))],
+            "original checkpoint locations were substituted")
+    _, continued = take("continue-before-checkpoint", "continue_execution", {})
+    final_reply, final = take("continue-through-natural-exit", "continue_execution", {})
+    require(capture.trace.terminal_continue_reply(final_reply, released=side == "reference")
+            and checkpoint_setup["received"] < launch["sent"] < launch["received"] < caller_setup["sent"]
+            < caller_setup["received"] < first["sent"] < validation["sent"] < validation["received"]
+            < run["sent"] < run["received"] < result["received"] < held["sent"] < continued["sent"]
+            < second["sent"] < final["sent"], "guard MCP checkpoints and terminal operations are out of order")
+    mutations = {"start_debug": [launch["sent"]], "continue_execution": [continued["sent"], final["sent"]],
+                 "add_breakpoint": [checkpoint_setup["sent"]], "add_tracepoint": [caller_setup["sent"]],
+                 probe.VALIDATE_PROBE: [validation["sent"]], probe.RUN_PROBE: [run["sent"]]}
+    forbidden = {"attach_debug", "restart_debug", "pause_execution", "step_into", "step_out", "step_over",
+                 "remove_breakpoint", "remove_tracepoint", "clear_breakpoints", "clear_tracepoints"}
+    for index, (direction, message) in enumerate(wire.frames):
+        if direction == "sent" and message.get("method") == "tools/call":
+            tool = message["params"]["name"]
+            if tool in mutations:
+                require(index in mutations[tool], f"guard replayed {tool} or used a different target")
+            require(tool not in forbidden and not (tool == "stop_debug" and index < final["received"]),
+                    "guard stopped, moved or modified the original target outside the guarded operation")
+
+    raw = (folder / stock_guard.LOG).read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == proof["completeSha256"],
+            "complete original stock engine log was changed after MCP EOF")
+    messages = stock_guard.stock_messages(raw)
+    cuts = proof["boundaries"]
+    require(set(cuts) == set(stock_guard.BOUNDARIES), "missing exact stock guard boundary")
+    limits = []
+    previous = 0
+    for boundary, frames in zip(stock_guard.BOUNDARIES,
+                                (validation["sent"], run["sent"], continued["sent"], second["received"] + 1)):
+        cut = cuts[boundary]
+        require(type(cut["bytes"]) is int and previous <= cut["bytes"] <= len(raw) and cut["frames"] == frames
+                and (cut["pid"], cut["create_time"]) == birth, "mixed stock log boundary, peer or process birth")
+        previous = cut["bytes"]
+        prefix = raw[:previous]
+        require(hashlib.sha256(prefix).hexdigest() == cut["sha256"] and prefix.endswith(b"\n")
+                and prefix.count(b"\n") == cut["entries"], "original stock guard prefix was replaced or truncated")
+        limits.append(cut["entries"])
+    updates = guard_stock_updates(messages, limits, source, lines, path_type)
+    launches = [message for message in messages if message.get("type") == "request"
+                and message.get("command") in ("launch", "attach")]
+    launch_event = [message["body"]["systemProcessId"] for message in messages[:limits[0]]
+                    if message.get("type") == "event" and message.get("event") == "process"]
+    require(len(launches) == 1 and launches[0]["command"] == "launch"
+            and path_type(launches[0]["arguments"]["program"]) == program and launch_event == [target[0]],
+            "original stock DAP log was not for the retained fixture birth")
+    guard_interval = messages[limits[0]:limits[2]]
+    require(not any(message.get("command") in ("continue", "stepIn", "stepOut", "next", "goto", "disconnect", "terminate")
+                    or message.get("event") in ("continued", "stopped", "process", "terminated", "exited")
+                    for message in guard_interval), "stock target changed state during the guard stop")
+    require([message.get("body", {}).get("exitCode") for message in messages[limits[-1]:]
+             if message.get("event") == "exited"] == [0], "stock did not observe natural fixture exit")
+
+    from .native_instrumentation_oracle import witness
+
+    journal = Path(row["journal"])
+    require(journal.name == str(journal), "stock guard fixture journal must be a member name")
+    release_files = {journal.with_suffix(f".{phase}.release").name for phase in ("first", "second", "exit")}
+    effect = folder / scenario
+    require(set(row["releaseFiles"]) == release_files == {file.name for file in effect.glob("*.release")}
+            and all((effect / file).read_bytes() == b"" for file in release_files), "missing original fixture release effects")
+    rows = witness((effect / journal).read_bytes(), row["nonce"], tuple(target), closed=True)
+    checkpoint_rows = [item for item in rows if item["site"] == "before-checkpoint"]
+    require([item["phase"] for item in checkpoint_rows] == ["first", "second"]
+            and set(row["checkpoints"].values()) == {checkpoint_rows[0]["ordinal"]},
+            "original guard fixture advanced outside its release or missed a checkpoint")
+    replay = replay_wrapper(folder, observation, scenario, platform, side=side)
+    replay["guard-run"]["stock"] = {"log": member(folder, stock_guard.LOG), "boundaries": member(folder, stock_guard.PROOF),
+                                   "source": member(folder, "fixture/source/Program.cs"), "updates": updates}
+    return replay
+
+
 def replay_wrapper(folder, observation, scenario, platform, *, side):
     return _replay_wrapper(folder, observation, scenario, platform, side=side, historical=False)
 
@@ -1435,8 +1696,13 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
             elif scenario in ("fixture-restore", "fixture-restore-v2"):
                 provenance["replay"] = replay_restore(folder, platform, version=2 if scenario.endswith("-v2") else 1)
             elif scenario in (capture.state.PROBE_PROFILES, capture.state.PROBE_GUARD):
-                wrappers[key] = _replay_wrapper(folder, observation, scenario, platform,
-                                                side=side, historical=historical_wrappers)
+                if scenario == capture.state.PROBE_GUARD and not historical_wrappers:
+                    worker = capture.load(evidence / provenance["worker"]["member"])
+                    wrappers[key] = replay_guard(folder, observation, identity, side=side,
+                                                 observer_pid=worker["processFamily"]["observerPid"])
+                else:
+                    wrappers[key] = _replay_wrapper(folder, observation, scenario, platform,
+                                                    side=side, historical=historical_wrappers)
                 if not historical_wrappers:
                     provenance["replay"] = wrappers[key]
             elif "rows" in observation:

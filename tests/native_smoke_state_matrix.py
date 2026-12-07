@@ -2171,14 +2171,21 @@ async def exercise_plan_source_retention(peer: smoke.Peer, project: Path, eviden
 
 
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
-                  journey: str = "matrix", program: Path | None = None) -> dict:
+                  journey: str = "matrix", program: Path | None = None,
+                  *, guard_stock: tuple[str, Path | None] | None = None) -> dict:
     project = project_root / "project"
     project.mkdir(parents=True, exist_ok=program is not None)
     evidence.mkdir()
     record = {"rows": {}, "cleanup": {}, "issues": []}
     frames = []
+    stock_observer = None
     try:
         env = pair.environment(project_root, executable, adapter)
+        if guard_stock is not None:
+            from .native_smoke_guard_stock import Observer
+
+            stock_observer = Observer(project_root, adapter, *guard_stock)
+            env.update(stock_observer.environment())
         command = [str(executable)]
         if side == "candidate":
             directories = pair.require_no_python(env)
@@ -2189,6 +2196,8 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
         command += ["--project", str(project)]
         record.update(command=command, cwd=str(project_root), project=str(project))
         owned = smoke.Owned(executable, adapter, program or project / "unused-debuggee.dll")
+        if stock_observer is not None:
+            stock_observer.owned = owned
         with (evidence / "stderr.txt").open("xb") as stderr:
             process = await asyncio.create_subprocess_exec(
                 *command, cwd=project_root, env=env, stdin=-1, stdout=-1, stderr=stderr,
@@ -2254,7 +2263,7 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                             source = project / instrumentation.FIXTURE / "Program.cs"
                             await profiles.exercise_tracepoint_guard(
                                 peer, settle_process_family(owned, process.pid, wheel_launcher=side == "reference"),
-                                project, evidence / journey, program, source, side, row,
+                                project, evidence / journey, program, source, side, row, stock=stock_observer,
                             )
                     elif journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
                         for mode, expected in settle_expectations(journey).items():
@@ -2315,6 +2324,11 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
         record["issues"].append(f"{type(error).__name__}: {error}")
     finally:
         pair.save(evidence / "frames.json", frames)
+        if stock_observer is not None:
+            try:
+                stock_observer.retain(evidence)
+            except (OSError, ValueError) as error:
+                record["issues"].append(f"{type(error).__name__}: {error}")
         cleanup = record["cleanup"]
         if (cleanup.get("exitCode") != 0 or cleanup.get("stdoutTail") != ""
                 or cleanup.get("remaining") != 0 or cleanup.get("forced_terminations") != 0

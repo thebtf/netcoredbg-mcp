@@ -445,7 +445,7 @@ def verify_guard_history(prior: list[dict], retained: list[dict], later: list[di
 
 
 async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory: Path, evidence: Path,
-                                    program: Path, source: Path, side: str, record: dict) -> None:
+                                    program: Path, source: Path, side: str, record: dict, *, stock=None) -> None:
     evidence.mkdir(exist_ok=True)
     record.update(calls={}, checkpoints={}, errors=[], differences=[], runIds={})
     wire = ProfileWire(peer, record["calls"])
@@ -483,6 +483,8 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
         prior = await trace_log("history-before-validation")
         instrumentation.check_entries(prior, caller_id, source, caller_line, "counter",
                                       instrumentation.trace_values(first, "first", group_trace=False))
+        if stock is not None:
+            await stock.mark("before-validation", peer.frames, record["target"])
         validation = await fixture.call(VALIDATE_PROBE, "guard-validate", **args)
         error = validation_error(validation, args)
         if error:
@@ -490,6 +492,8 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
         if await trace_log("history-after-validation") != prior or fixture.rows() != first:
             errors.append("guard validation changed the stopped fixture or caller history")
         record["checkpoints"]["afterValidation"] = fixture.rows()[-1]["ordinal"]
+        if stock is not None:
+            await stock.mark("before-run", peer.frames, record["target"])
         started = await fixture.call(RUN_PROBE, "guard-run", **args)
         run_id = smoke.run_id_of(started)
         if not run_id:
@@ -513,6 +517,8 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
         if after_guard != first:
             errors.append("guard run advanced the original fixture while it should have remained stopped")
         await asyncio.sleep(0.11)
+        if stock is not None:
+            await stock.mark("before-second-release", peer.frames, record["target"], updates=2)
         fixture.release("second")
         second = await fixture.continue_to("second", *at_checkpoint, known_wheel_stop=(
             ("second", "before-group-point", source, case_line, "RunPass") if side == "reference" else None
@@ -522,6 +528,8 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
             errors.append("wheel stopped at the guarded case source after cleanup")
             second = await fixture.continue_to("second", *at_checkpoint)
         assert second is not None
+        if stock is not None:
+            await stock.mark("second-checkpoint", peer.frames, record["target"])
         later = await trace_log("history-after-second-pass")
         try:
             verify_guard_history(prior, retained, later, first, second, source, caller_line, caller_id)

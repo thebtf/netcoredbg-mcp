@@ -557,6 +557,159 @@ def test_worker_reports_cannot_be_carried_to_another_job_or_bypass_natural_clean
         receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
 
 
+@pytest.mark.parametrize("platform,artifact,digest", [
+    ("windows-x64", 16099266554, "ec5a4bbb95661a5ce65cde9a7bb80c0f642eaab7dab04292618780a2bab67df9"),
+    ("linux-x64", 16097783097, "8a62c84c2e5ea4732ff9ccb14d07a970f6ecc6a7092a0f8836897e423f040666"),
+])
+@pytest.mark.parametrize("side", receipt.capture.SIDES)
+def test_historical_compact_guard_remains_replayable_but_cannot_qualify(tmp_path, platform, artifact, digest, side):
+    archives = os.environ.get("NCD044_HISTORICAL_GUARD_ARCHIVES")
+    if not archives:
+        pytest.skip("set NCD044_HISTORICAL_GUARD_ARCHIVES to the original compact evidence archives")
+    path = Path(archives) / f"{artifact}.zip"
+    assert receipt.pair.sha256(path) == digest
+    prefix = f"scenarios/probe-guard/{side}/"
+    with ZipFile(path) as archive:
+        for entry in archive.infolist():
+            if entry.filename.startswith(prefix) and not entry.is_dir():
+                relative = PurePosixPath(entry.filename.removeprefix(prefix))
+                assert not relative.is_absolute() and ".." not in relative.parts
+                destination = tmp_path.joinpath(*relative.parts)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(archive.read(entry))
+    observation = receipt.capture.load(tmp_path / "observations.json")
+    receipt.replay_wrapper(tmp_path, observation, "probe-guard", platform, side=side)
+    with pytest.raises(ValueError, match="missing current original stock guard witness"):
+        receipt.replay_guard(tmp_path, observation, {"platform": platform}, side=side, observer_pid=0)
+
+
+@pytest.mark.parametrize("change,error", [
+    (None, None), ("path", "wrong original arguments"), ("line", "wrong original arguments"),
+    ("expression", "wrong original arguments"), ("phase", "wrong original arguments"),
+    ("missing-stack", "ambiguous wire exchange"), ("different-stack", "guard stack did not witness"),
+    ("arm-missing", "one arm and one removal"), ("reply-missing", "lacks a unique original response"),
+    ("reversed", "in order"), ("caller-removed", "did not preserve"), ("case-left", "did not preserve"),
+    ("case-rearmed", "outside the guard run"), ("different-cell", "different image, log or process birth"),
+    ("different-birth", "mixed stock log boundary"), ("appended-after-eof", "changed after MCP EOF"),
+])
+@pytest.mark.parametrize("side", receipt.capture.SIDES)
+def test_current_guard_original(tmp_path, side, change, error):
+    import hashlib
+
+    original = os.environ.get("NCD044_GUARD_EVIDENCE")
+    if not original:
+        pytest.skip("requires a newly captured stock probe-guard on this platform")
+    evidence = Path(original)
+    identity = receipt.capture.load(evidence / "identity.json")
+    manifest = receipt.capture.load(evidence / "manifest.json")
+    assert identity["captureMode"] == "guard-diagnostic" and list(manifest["scenarios"]) == ["probe-guard"]
+    scenarios = manifest["scenarios"]
+    cell = scenarios["probe-guard"]["sides"][side]
+    stock = receipt.stock_guard
+    folder, observation, _ = receipt.peer_cell(evidence, identity, scenarios, "probe-guard", side)
+    worker = receipt.capture.load(evidence / cell["worker"])
+    observer_pid = worker["processFamily"]["observerPid"]
+    positive = receipt.replay_guard(folder, observation, identity, side=side, observer_pid=observer_pid)
+    if change is None:
+        assert positive == cell["replayedRequests"]
+        return
+
+    copied = tmp_path / "evidence"
+    target = copied / cell["evidence"]
+    shutil.copytree(folder, target)
+    wire = target / "frames.json"
+    frames = receipt.capture.load(wire)
+    calls = observation["rows"]["probe-guard"]["calls"]
+    if change in ("path", "line", "expression", "phase"):
+        frame, = [frame for frame in frames if frame["direction"] == "sent"
+                  and json.loads(frame["text"]).get("id") == calls["guard-run"]]
+        message = json.loads(frame["text"])
+        args = message["params"]["arguments"]
+        if change == "phase":
+            args["phase"] = "after"
+        else:
+            key = {"path": "file", "line": "line", "expression": "expression"}[change]
+            value = args["probe"][key]
+            args["probe"][key] = value + 1 if change == "line" else value + "-substituted"
+        frame["text"] = json.dumps(message)
+        receipt.pair.save(wire, frames)
+    elif change in ("missing-stack", "different-stack"):
+        frame, = [frame for frame in frames if frame["direction"] == "received"
+                  and json.loads(frame["text"]).get("id") == calls["before-checkpoint-stack-2"]]
+        if change == "missing-stack":
+            frames.remove(frame)
+        else:
+            message = json.loads(frame["text"])
+            content = message["result"]["content"]
+            data = json.loads(content[0]["text"])
+            data["data"]["frames"][0]["source"] += "-substituted"
+            content[0]["text"] = json.dumps(data)
+            frame["text"] = json.dumps(message)
+        receipt.pair.save(wire, frames)
+    else:
+        proof_path = target / stock.PROOF
+        proof = receipt.capture.load(proof_path)
+        log = target / stock.LOG
+        if change == "different-cell":
+            other = "candidate" if side == "reference" else "reference"
+            donor = evidence / scenarios["probe-guard"]["sides"][other]["evidence"]
+            shutil.copyfile(donor / stock.LOG, log)
+            shutil.copyfile(donor / stock.PROOF, proof_path)
+        elif change == "different-birth":
+            proof["boundaries"]["before-run"]["create_time"] += 1
+            receipt.pair.save(proof_path, proof)
+        elif change == "appended-after-eof":
+            raw = log.read_bytes()
+            log.write_bytes(raw + raw.splitlines(keepends=True)[-1])
+        else:
+            raw = log.read_bytes()
+            physical = [line + b"\n" for line in raw.split(b"\n")[:-1]]
+            messages = stock.stock_messages(raw)
+            updates = positive["guard-run"]["stock"]["updates"]
+            arm_reply = updates["arm"]
+            retire_reply = updates["removal"]
+            arm, = [index for index, request in stock.breakpoint_requests(messages)
+                    if request["seq"] == messages[arm_reply]["request_seq"]]
+            retire, = [index for index, request in stock.breakpoint_requests(messages)
+                       if request["seq"] == messages[retire_reply]["request_seq"]]
+            removed = set()
+            if change in ("arm-missing", "reply-missing"):
+                removed.add(arm_reply)
+                if change == "arm-missing":
+                    removed.add(arm)
+            elif change == "reversed":
+                physical[arm_reply], physical[retire_reply] = physical[retire_reply], physical[arm_reply]
+            elif change == "case-rearmed":
+                insert = proof["boundaries"]["before-second-release"]["entries"]
+                # A later arm with a distinct DAP sequence must still be refused.
+                messages[arm]["seq"] = 100000
+                physical.insert(insert, b"-> (C) " + json.dumps(messages[arm]).encode() + b"\n")
+                for cut in proof["boundaries"].values():
+                    cut["entries"] += int(cut["entries"] > insert)
+            else:
+                points = messages[retire]["arguments"]["breakpoints"]
+                lines = observation["rows"]["probe-guard"]["lines"]
+                if change == "caller-removed":
+                    points[:] = [point for point in points if point["line"] != lines["caller"]]
+                else:
+                    points.append({"line": lines["case"]})
+                physical[retire] = b"-> (C) " + json.dumps(messages[retire]).encode() + b"\n"
+            physical = [line for i, line in enumerate(physical) if i not in removed]
+            raw = b"".join(physical)
+            for cut in proof["boundaries"].values():
+                cut["entries"] -= sum(i < cut["entries"] for i in removed)
+                prefix = b"".join(physical[:cut["entries"]])
+                cut.update(bytes=len(prefix), sha256=hashlib.sha256(prefix).hexdigest())
+            proof["completeSha256"] = hashlib.sha256(raw).hexdigest()
+            receipt.pair.save(proof_path, proof)
+            log.write_bytes(raw)
+
+    receipt.pair.save(copied / cell["worker"], {**worker, "members": receipt.members(target)})
+    checked, changed_observation, _ = receipt.peer_cell(copied, identity, scenarios, "probe-guard", side)
+    with pytest.raises(ValueError, match=error):
+        receipt.replay_guard(checked, changed_observation, identity, side=side, observer_pid=observer_pid)
+
+
 def test_missing_comparison_or_original_subrow_cannot_qualify_cancel():
     original = {"rows": {"cancel": {"errors": []}}}
     receipt.require_subrows("cancel", "candidate", original, {"cancel": "MATCH"})

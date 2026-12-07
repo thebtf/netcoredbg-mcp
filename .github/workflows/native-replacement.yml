@@ -122,6 +122,7 @@ on:
             smoke-package-profiles,
             smoke-package-operations,
             smoke-evidence-guidance,
+            smoke-probe-guard,
             smoke-package-assembled,
             smoke-package-file-effects,
             smoke-fixture-restore,
@@ -1367,8 +1368,8 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-compatibility-controls:
-    name: ${{ inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || inputs.scope == 'smoke-evidence-guidance' && 'Installed smoke evidence guidance' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
+    name: ${{ inputs.scope == 'smoke-probe-guard' && 'Installed smoke guard' || inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || inputs.scope == 'smoke-evidence-guidance' && 'Installed smoke evidence guidance' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: ${{ (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls') && 8 || 20 }}
     strategy:
@@ -1419,17 +1420,39 @@ jobs:
           path: ${{ runner.temp }}/smoke-compatibility-controls/
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
+        if: inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
-        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
-        run: python -m pip install uv==0.13.5 psutil==7.2.2
+        if: inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 ${{ inputs.scope == 'smoke-probe-guard' && 'pytest==9.0.2' || '' }}
+      - name: Resolve the exact running guard diagnostic job
+        if: inputs.scope == 'smoke-probe-guard'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NCD044_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the hosted attempt' }
+          $exact = @($pages | ForEach-Object { $_.jobs } | Where-Object {
+            $_.name -ceq "Installed smoke guard / $env:NCD044_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT
+          })
+          if ($exact.Count -ne 1 -or $exact[0].id -le 0 -or $exact[0].status -cne 'in_progress') {
+            throw 'Expected exactly one matching running NCD-044 guard diagnostic job'
+          }
+          "NCD044_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
       - name: Capture only the selected installed smoke scenarios
-        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
-        run: python -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'smoke-package-operations' && '--operations' || inputs.scope == 'smoke-evidence-guidance' && '--evidence-guidance' || '' }}
+        if: inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
+        run: python -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'smoke-probe-guard' && '--probe-guard' || inputs.scope == 'smoke-package-operations' && '--operations' || inputs.scope == 'smoke-evidence-guidance' && '--evidence-guidance' || '' }}
+      - name: Replay guard controls on copies of the two original cells
+        if: inputs.scope == 'smoke-probe-guard'
+        env:
+          NCD044_GUARD_EVIDENCE: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+        run: python -m pytest -q tests/test_native_smoke_qualification_receipt.py -k current_guard_original
       - name: Retain profile observations without a qualification receipt
-        if: always() && (inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
+        if: always() && (inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-044-profiles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
