@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using ModelContextProtocol;
 using ModelContextProtocol.Protocol;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
@@ -239,6 +240,126 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
             Assert.False((bool?)value["wait_json"]?["observed"]);
             Assert.Null(value["wait_json"]?["matched_path"]);
             Assert.Empty(Assert.IsType<JsonArray>(value["observations"]));
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Theory]
+    [InlineData("app-diagnostics.json", null, 0, null)]
+    [InlineData("app-diagnostics.json", "app-diagnostics.json", 0, null)]
+    [InlineData("app-diagnostics.json", "app-diagnostics.json", 1, "wait_json")]
+    [InlineData("app-diagnostics.json", "z-fallback.json", 0, "poll")]
+    [InlineData("app-diagnostics.json", "a-fallback.json", 0, null)]
+    [InlineData("diagnostic", null, 0, null)]
+    [InlineData("diagnostic", "a-fallback.json", 0, "poll")]
+    [InlineData(null, null, 0, null)]
+    [InlineData(null, "app-diagnostics.json", 0, "wait_json")]
+    public async Task DeclaredOwnedLaunch_UsesOnlyFreshDiagnosticEvidence(
+        string? prelaunchFile, string? publishedFile, int minutesLater, string? observedSource)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        string scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            const string directory = "launch-reports";
+            string advertised = prelaunchFile ?? "app-diagnostics.json";
+            string reports = Directory.CreateDirectory(Path.Combine(scratch, directory)).FullName;
+            var before = DateTime.UnixEpoch.AddDays(20_000);
+            if (prelaunchFile is not null)
+            {
+                string stale = Path.Combine(reports, prelaunchFile);
+                await WriteReportAsync(stale, "prelaunch-marker");
+                File.SetLastWriteTimeUtc(stale, before);
+            }
+
+            await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+                ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"], StartupDirectory: scratch,
+                FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop"),
+                AdditionalEnvironment: new Dictionary<string, string?>
+                {
+                    ["NETCOREDBG_PROJECT_ROOT"] = scratch, ["MCP_PROJECT_ROOT"] = null,
+                    ["CONTROLLED_DAP_HOLD_LAUNCH_RESPONSE"] = "1",
+                }));
+            string program = Path.Combine(scratch, Path.GetFileName(driver.InertProgramPath));
+            File.Copy(driver.InertProgramPath, program);
+            var plan = Plan(Diagnostic());
+            plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+            {
+                ["kind"] = "isolated_profile.launch",
+                ["app_diagnostics"] = new JsonObject { ["evidence_dir"] = directory, ["file_name"] = advertised },
+                ["launch"] = new JsonObject { ["program"] = program, ["cwd"] = scratch, ["pre_build"] = false },
+            }) };
+            plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
+                new JsonObject { ["kind"] = "process.registry.assert_empty" }) };
+
+            string marker = Guid.NewGuid().ToString("N");
+            string? published = publishedFile is null ? null : Path.Combine(reports, publishedFile);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var execution = CallPlanAsync(driver, "run_runtime_smoke", plan, "observe-owned-launch");
+            try
+            {
+                var reached = driver.WaitForFixtureRecordAsync("launch-response-gated", deadline.Token);
+                if (await Task.WhenAny(execution, reached) == execution)
+                    Assert.Fail((await execution).ToJsonString());
+                await reached;
+                var launch = Assert.Single(await driver.ReadNativeActionsAsync(), entry => entry.Command == "launch");
+                var env = JsonNode.Parse(Assert.IsType<string>(launch.Detail))?["arguments"]?["env"];
+                Assert.Equal($"{directory}/{advertised}", (string?)env?["NETCOREDBG_MCP_APP_DIAGNOSTICS_PATH"]);
+                if (published is not null)
+                {
+                    await WriteReportAsync(published, marker);
+                    File.SetLastWriteTimeUtc(published, before.AddMinutes(minutesLater));
+                }
+            }
+            finally { driver.ReleaseThreadsResponse(); }
+
+            var body = await execution.WaitAsync(deadline.Token);
+            Assert.Equal("PASS", (string?)body["baseline"]?["status"]);
+            Assert.Equal("PASS", (string?)body["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)body["cleanup"]?["process_registry_after"]);
+            var result = Observation(body);
+            bool observed = observedSource is not null;
+            string field = observedSource ?? "poll";
+            string status = observed ? "PASS" : "BLOCKED";
+            Assert.Equal(status, (string?)body["status"]);
+            Assert.Equal(status, (string?)result["status"]);
+            var value = Assert.IsType<JsonObject>(result["value"]);
+            var acquisition = Assert.IsType<JsonObject>(value[field]);
+            Assert.Null(value[field == "poll" ? "wait_json" : "poll"]);
+            Assert.Equal(field == "poll" ? directory : $"{directory}/{advertised}", (string?)acquisition["path"]);
+            Assert.Equal(observed, (bool?)acquisition["observed"]);
+            Assert.Equal(1, (int?)acquisition["polls"]);
+            Assert.Equal(0, (int?)acquisition["timeout_ms"]);
+            Assert.Equal(observed ? published : null, (string?)acquisition["matched_path"]);
+            var manifest = Assert.IsType<JsonObject>(value["manifest"]?["sources"]?[0]);
+            Assert.Equal($"app_diagnostics.{field}", (string?)manifest["id"]);
+            bool hasDirectoryCursor = field == "poll" && prelaunchFile == "app-diagnostics.json";
+            long UnixNanoseconds(DateTime time) => (time - DateTime.UnixEpoch).Ticks * 100;
+            if (hasDirectoryCursor)
+            {
+                Assert.Equal(prelaunchFile, (string?)acquisition["since"]?["name"]);
+                Assert.Equal(UnixNanoseconds(before), (long?)acquisition["since"]?["mtime_ns"]);
+            }
+            else Assert.Null(acquisition["since"]);
+            var observations = Assert.IsType<JsonArray>(value["observations"]);
+            if (observed)
+            {
+                Assert.Equal("APP_DIAGNOSTICS_OBSERVED", (string?)manifest["classification"]);
+                Assert.Equal(publishedFile, (string?)manifest["artifact_path"]);
+                Assert.Equal(publishedFile, (string?)acquisition["cursor"]?["name"]);
+                Assert.Equal(UnixNanoseconds(before.AddMinutes(minutesLater)), (long?)acquisition["cursor"]?["mtime_ns"]);
+                Assert.Equal(marker, (string?)Assert.Single(observations)?["value"]?["marker"]);
+            }
+            else
+            {
+                string reason = hasDirectoryCursor ? "diagnostic JSON not observed after since cursor" : "diagnostic JSON not observed";
+                Assert.Equal(reason, (string?)result["reason"]);
+                Assert.Equal(reason, (string?)acquisition["reason"]);
+                Assert.Equal(hasDirectoryCursor ? "APP_DIAGNOSTICS_STALE" : "APP_DIAGNOSTICS_MISSING", (string?)manifest["classification"]);
+                Assert.Null(manifest["artifact_path"]);
+                Assert.Null(acquisition["cursor"]);
+                Assert.Empty(observations);
+            }
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
