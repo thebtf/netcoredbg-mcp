@@ -514,7 +514,7 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
                 """;
             var path = Path.Combine(files.FullName, "marker.json");
             File.WriteAllText(path, raw);
-            var peer = JsonNode.Parse(raw)!["payload"]!.AsObject();
+            var peer = JsonNode.Parse(raw)!["payload"]!.DeepClone().AsObject();
             if (disagree) peer["password"] = "synthetic-different";
             var originalPeer = peer.DeepClone();
             var pack = OraclePack("after", ("file", new JsonObject
