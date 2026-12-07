@@ -522,7 +522,10 @@ internal static partial class Program
             internal (long Generation, string? Owner)? LastOwnedHit { get; set; }
             internal double LastHit { get; set; } = double.NegativeInfinity;
         }
-        private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id);
+        private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id)
+        {
+            internal string? Caller { get; init; }
+        }
         private readonly List<LegacyTracepoint> _legacyTracepoints = [];
         private readonly Queue<LegacyTraceEntry> _legacyTraceLog = new();
         private long _legacyTraceCounter;
@@ -1238,6 +1241,7 @@ internal static partial class Program
                     {
                         if (!TryCreateLegacyGroup(groupName, arguments, out group))
                             return LegacyGroupFailure(groupName, "invalid or empty instrumentation group");
+                        foreach (var point in group.Tracepoints) point.Caller = muxId;
                         if (group.Breakpoints.Any(point => !LegacyOwnersCompatible(point.File, point.Line, group))
                             || group.Tracepoints.Any(point => !LegacyOwnersCompatible(point.File, point.Line, group)))
                             return LegacyGroupFailure(groupName, "unsupported overlapping breakpoint predicates or tracepoint");
@@ -3188,7 +3192,8 @@ internal static partial class Program
                         else value = result.Result ?? string.Empty;
                         if (Encoding.UTF8.GetByteCount(value) > 16 * 1024) value = "<result exceeds limit>";
                     }
-                    entries.Add(new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency, point.File, point.Line, point.Expression, value, threadId, point.Id));
+                    entries.Add(new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency,
+                        point.File, point.Line, point.Expression, value, threadId, point.Id) { Caller = point.Caller });
                 }
 
                 await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
@@ -4213,6 +4218,8 @@ internal static partial class Program
             }
 
             var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
+            var v1Points = LegacyRuntimeSmokeV1.UsesTrace(plan) ? AdmitLegacySmokeV1Tracepoints(owner) : null;
+            var runV1Trace = v1Points is null ? null : CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
             var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan)
                 ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId) : default;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
@@ -4276,6 +4283,8 @@ internal static partial class Program
                 if (step is LegacySmokeV1EvaluateStep evaluation)
                     return await ObserveLegacySmokeEvaluationAsync(evaluation.Expression, null, generation, sessionId, owner,
                         runEffect, token, evaluation).ConfigureAwait(false);
+                if (step is LegacySmokeV1TraceStep trace)
+                    return await runV1Trace!(trace, token).ConfigureAwait(false);
                 var launch = (LegacySmokeV1LaunchStep)step;
                 var (data, error) = await Launch(launch.Arguments, runEffect, token).ConfigureAwait(false);
                 return error is null
@@ -4359,8 +4368,13 @@ internal static partial class Program
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
                 if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId);
-                if (v1) return;
-                if (hasTracepoints) tracepoints = CreateLegacySmokeTracepointScope(generation, sessionId, owner);
+                if (v1)
+                {
+                    if (v1Points is not null)
+                        runV1Trace = CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
+                    return;
+                }
+                if (hasTracepoints) tracepoints = CreateLegacySmokeTracepointScope(generation, sessionId, owner).V2;
                 lock (_lifetimeGate)
                     if (_outputs.TryGetValue(publishedSessionId, out var output))
                         _legacyOutputEvidence.Checkpoint("default", output.Buffer);
@@ -4379,7 +4393,7 @@ internal static partial class Program
                 BaselineHygiene = hygiene,
                 FixtureProjectRoot = fixtureProjectRoot,
                 PlanCleanup = planCleanup ? CreateLegacySmokeCleanupScope(generation, sessionId, owner).Scope : null,
-                Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner) : null,
+                Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner).V2 : null,
                 ProcessMetric = processMetrics ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
             };
         }

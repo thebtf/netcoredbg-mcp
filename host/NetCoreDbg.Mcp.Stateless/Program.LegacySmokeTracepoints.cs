@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
@@ -12,7 +14,17 @@ internal static partial class Program
         private const string LegacySmokeTraceGroupPrefix = ":smoke-trace:";
         private const int MaximumSmokeTraceLogBytes = 32 * 1024;
 
-        private LegacyRuntimeSmokeTracepointScope CreateLegacySmokeTracepointScope(long generation, string? sessionId, string? owner)
+        private const string TracePathSegment = "[A-Za-z_][A-Za-z0-9_]*(?:\\[\\s*(?:\\d+|\"[^\"]*\"|'[^']*')\\s*\\])*";
+        private const string TraceAtom = "(?:(?:" + TracePathSegment + ")(?:\\." + TracePathSegment + ")*|(?:\\d+(?:\\.\\d+)?|true|false|null|None|\"[^\"]*\"|'[^']*'))";
+        private static readonly Regex LegacyV1TraceExpression = new(@"\A\s*[+-]?\s*" + TraceAtom + @"(?:\s*[+*/-]\s*" + TraceAtom + @")*\s*\z",
+            RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+        private HashSet<LegacyTracepoint> AdmitLegacySmokeV1Tracepoints(string? owner) => _legacyTracepoints
+            .Where(point => point.Caller == owner && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point)))
+            .ToHashSet();
+
+        private (LegacyRuntimeSmokeTracepointScope V2, Func<LegacySmokeV1TraceStep, CancellationToken, Task<JsonObject>> RunV1)
+            CreateLegacySmokeTracepointScope(long generation, string? sessionId, string? owner, HashSet<LegacyTracepoint>? v1Points = null)
         {
             var guardedGroups = new List<LegacyInstrumentationGroup>();
             var guardedBindings = new Dictionary<JsonObject, LegacyInstrumentationGroup>(ReferenceEqualityComparer.Instance);
@@ -53,11 +65,12 @@ internal static partial class Program
                 finally { _legacyGate.Release(); }
             }
 
-            async Task<JsonObject> ObserveAsync(JsonObject probe, bool guarded, bool after, CancellationToken cancellationToken)
+            async Task<JsonObject> ObserveAsync(JsonObject? probe, bool guarded, bool after, CancellationToken cancellationToken,
+                LegacySmokeV1TracepointStep? legacy = null)
             {
                 const string kind = "debug.tracepoint";
-                var name = probe["name"]?.GetValue<string>();
-                var result = new JsonObject
+                var name = probe?["name"]?.GetValue<string>();
+                var result = legacy is not null ? new JsonObject { ["status"] = "BLOCKED", ["operation"] = kind } : new JsonObject
                 {
                     ["name"] = string.IsNullOrEmpty(name) ? kind : name,
                     ["kind"] = kind,
@@ -69,12 +82,31 @@ internal static partial class Program
                     result["reason"] = reason;
                     return result;
                 }
-                if (probe["file"] is not JsonValue pathNode || !pathNode.TryGetValue<string>(out var path)
-                    || path.Length is 0 or > 4096 || !JsonIntegerInput.TryRead(probe["line"], out var rawLine)
-                    || rawLine is < 1 or > int.MaxValue)
-                    return Block("Tracepoint source or line is unavailable.");
-                var line = (int)rawLine;
-                var expression = probe["expression"]!.GetValue<string>();
+                string path, expression;
+                int line;
+                if (legacy is not null)
+                {
+                    (path, line) = legacy.Location;
+                    expression = legacy.Expression;
+                    if (!LegacyV1TraceExpression.IsMatch(expression))
+                    {
+                        result["status"] = "FAIL";
+                        result["classification"] = "UNSAFE_EXPRESSION";
+                        result["file"] = path;
+                        result["line"] = line;
+                        return Block("unsafe tracepoint expression");
+                    }
+                }
+                else
+                {
+                    if (probe!["file"] is not JsonValue pathNode || !pathNode.TryGetValue<string>(out var source)
+                        || source.Length is 0 or > 4096 || !JsonIntegerInput.TryRead(probe["line"], out var rawLine)
+                        || rawLine is < 1 or > int.MaxValue)
+                        return Block("Tracepoint source or line is unavailable.");
+                    path = source;
+                    line = (int)rawLine;
+                    expression = probe["expression"]!.GetValue<string>();
+                }
                 if (Encoding.UTF8.GetByteCount(expression) > 4096)
                     return Block("Tracepoint expression exceeds the retained size limit.");
                 cancellationToken.ThrowIfCancellationRequested();
@@ -85,7 +117,7 @@ internal static partial class Program
                 await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    if (!TryGetSession(out var session, out var slot))
+                    if (legacy is not null && _legacyStopping || !TryGetSession(out var session, out var slot))
                         return Block("No current owned debug session.");
                     if (guarded && !guardedSources.TryAdd(path, file)
                         && !_legacyBreakpointPathComparer.Equals(guardedSources[path], file))
@@ -95,12 +127,20 @@ internal static partial class Program
 
                     var matching = WithLegacyBreakpointState(() => _legacyTracepoints.Where(point =>
                         _legacyBreakpointPathComparer.Equals(point.File, file)
-                        && (point.Line == line || (guarded && LegacyTraceObservationCurrent(point) && point.DapLine == line))).ToArray());
+                        && (point.Line == line || ((guarded || legacy is not null) && LegacyTraceObservationCurrent(point) && point.DapLine == line))).ToArray());
                     if (guarded && matching.Any(point => !guardedGroups.Any(group => group.Tracepoints.Contains(point))))
                         return Block("The guarded location already has a caller-owned tracepoint.");
-                    if (matching.Any(point => point.Expression != expression))
+                    if (legacy is not null && matching.Any(point => !OwnsV1Point(point)))
+                        return Block("The tracepoint is not a direct point admitted for this caller.");
+                    if (matching.FirstOrDefault(point => point.Expression != expression) is { } conflicting)
                     {
                         result["classification"] = "TRACEPOINT_POLICY_CONFLICT";
+                        if (legacy is not null)
+                        {
+                            result["file"] = file;
+                            result["line"] = line;
+                            result["existing_tracepoint_id"] = conflicting.Id;
+                        }
                         return Block("existing tracepoint expression conflicts with requested expression");
                     }
                     if (matching.Length > 1)
@@ -120,12 +160,23 @@ internal static partial class Program
                             return Block("Breakpoint limit reached.");
                         var incarnation = ++_legacyBreakpointIncarnation;
                         var identity = LegacyPhysicalIdentity(file, line) ?? incarnation;
-                        point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", file, line, expression, incarnation, identity);
+                        point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", file, line, expression, incarnation, identity)
+                        { Caller = owner };
                         var group = new LegacyInstrumentationGroup(LegacySmokeTraceGroupPrefix + point.Id);
                         group.Tracepoints.Add(point);
                         var (failure, unknown) = await UpdateLegacySmokeTracepointAsync(session, slot, sessionId!, group, point,
                             remove: false, cancellationToken).ConfigureAwait(false);
-                        if (!unknown && failure is not null) return Block(failure);
+                        if (legacy is not null)
+                        {
+                            result["file"] = file;
+                            result["line"] = line;
+                            result["tracepoint_id"] = point.Id;
+                        }
+                        if (!unknown && failure is not null)
+                        {
+                            if (legacy is not null) result["retained"] = false;
+                            return Block(failure);
+                        }
                         if (unknown || !TryGetSession(out _, out _, allowDraining: true))
                         {
                             unresolvedWrite = "Tracepoint arming outcome is unknown. Do not retry automatically.";
@@ -136,19 +187,19 @@ internal static partial class Program
                         if (guarded) guardedGroups.Add(group);
                         else
                         {
-                            point.Caller = owner;
                             _legacyGroups.Remove(group.Name);
+                            v1Points?.Add(point);
                         }
                     }
                     if (guarded && guardedGroups.Find(group => group.Tracepoints.Contains(point)) is { } binding)
-                        guardedBindings.TryAdd(probe, binding);
+                        guardedBindings.TryAdd(probe!, binding);
                     if (!WithLegacyBreakpointState(() => LegacyTraceObservationCurrent(point)))
                         return Block("The debugger did not verify this tracepoint.");
                     if (guarded && point.DapLine is int boundLine && _legacyTracepoints.Any(other => !ReferenceEquals(other, point)
                         && _legacyBreakpointPathComparer.Equals(other.File, file) && LegacyTraceObservationCurrent(other)
                         && (other.DapLine ?? other.Line) == boundLine))
                         return Block("The debugger bound the guarded tracepoint to a location already owned by another tracepoint.");
-                    return ProjectLegacySmokeTracepoint(result, probe, point, after);
+                    return ProjectLegacySmokeTracepoint(result, probe, point, after, legacy);
                 }
                 finally { _legacyGate.Release(); }
             }
@@ -198,30 +249,127 @@ internal static partial class Program
                     if (_legacyTracepoints.Find(point => point.Id == id) is not { } point) return default;
                     if (point.Caller != owner || _legacyGroups.Values.Any(group => group.Tracepoints.Contains(point)))
                         return new(0, "The tracepoint is not a direct point owned by this caller.");
-                    return await RemovePointUnderGateAsync(point, null).ConfigureAwait(false);
+                    return (await RemovePointUnderGateAsync(point, null, CancellationToken.None).ConfigureAwait(false)).Cleanup;
                 }
                 finally { _legacyGate.Release(); }
             }
 
-            Task<LegacyRuntimeSmokeTracepointCleanup> RemoveUnderGateAsync(LegacyInstrumentationGroup group) =>
-                RemovePointUnderGateAsync(group.Tracepoints[0], group);
+            async Task<LegacyRuntimeSmokeTracepointCleanup> RemoveUnderGateAsync(LegacyInstrumentationGroup group) =>
+                (await RemovePointUnderGateAsync(group.Tracepoints[0], group, CancellationToken.None).ConfigureAwait(false)).Cleanup;
 
-            async Task<LegacyRuntimeSmokeTracepointCleanup> RemovePointUnderGateAsync(LegacyTracepoint point, LegacyInstrumentationGroup? group)
+            async Task<(LegacyRuntimeSmokeTracepointCleanup Cleanup, bool Unknown)> RemovePointUnderGateAsync(
+                LegacyTracepoint point, LegacyInstrumentationGroup? group, CancellationToken token)
             {
                 if (!TryGetSession(out var session, out var slot, allowDraining: true)
                     || (group is not null && (!_legacyGroups.TryGetValue(group.Name, out var current) || !ReferenceEquals(group, current)))
                     || !_legacyTracepoints.Contains(point))
-                    return new(0, $"Tracepoint {point.Id} removal was not confirmed in its original debug session.");
+                    return (new(0, $"Tracepoint {point.Id} removal was not confirmed in its original debug session."), false);
                 if (!IsLegacyTraceSourceConfirmed(point.File))
-                    return new(0, $"Tracepoint {point.Id} cannot be removed while its source has an unconfirmed breakpoint update.");
+                    return (new(0, $"Tracepoint {point.Id} cannot be removed while its source has an unconfirmed breakpoint update."), true);
                 var (error, unknown) = await UpdateLegacySmokeTracepointAsync(session, slot, sessionId!, group, point,
-                    remove: true, CancellationToken.None).ConfigureAwait(false);
+                    remove: true, token).ConfigureAwait(false);
                 if (unknown || !TryGetSession(out _, out _, allowDraining: true))
-                    return new(0, $"Tracepoint {point.Id} removal outcome is unknown. Do not retry automatically.");
-                return error is null ? new(1, null) : new(0, $"Tracepoint {point.Id} cleanup failed. {error}");
+                    return (new(0, $"Tracepoint {point.Id} removal outcome is unknown. Do not retry automatically."), true);
+                return error is null ? (new(1, null), false) : (new(0, $"Tracepoint {point.Id} cleanup failed. {error}"), false);
             }
 
-            return new LegacyRuntimeSmokeTracepointScope(ObserveAsync, HasHit, RemoveAsync, RemoveExactAsync, CleanupAsync);
+            bool OwnsV1Point(LegacyTracepoint point) => v1Points!.Contains(point) && point.Caller == owner &&
+                !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point));
+
+            async Task<JsonObject> RunV1Async(LegacySmokeV1TraceStep step, CancellationToken token)
+            {
+                if (step is LegacySmokeV1TracepointStep observe)
+                    return await ObserveAsync(null, guarded: false, after: false, token, observe).ConfigureAwait(false);
+
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    bool idle = sessionId is null && _legacySessionGeneration == generation && _legacySessionId is null &&
+                        !_legacyHasOwner && !_legacyStarting && !_legacySessionStopActive && !_legacyDrainingSmoke && !_legacyAttachClosing &&
+                        _legacyBreakpointSessionId is null && LegacyIdleCleanupConfirmed();
+                    if (_legacyStopping || !idle && !TryGetSession(out _, out _))
+                        return Block("No current owned debug session.");
+                    if (step is LegacySmokeV1TraceClearStep)
+                    {
+                        int cleared = 0, retained = _legacyTraceLog.Count;
+                        for (int i = 0; i < retained; i++)
+                        {
+                            var entry = _legacyTraceLog.Dequeue();
+                            if (entry.Caller == owner) cleared++;
+                            else _legacyTraceLog.Enqueue(entry);
+                        }
+                        _legacyTraceDropCount += cleared;
+                        return new JsonObject { ["status"] = "PASS", ["cleared"] = cleared };
+                    }
+
+                    var remove = (LegacySmokeV1TraceRemoveStep)step;
+                    LegacyTracepoint[] matches = FindRemovalTargets(remove);
+                    if (matches.Length == 0)
+                        return new JsonObject { ["status"] = "PASS", ["removed"] = false, ["tracepoint_id"] = remove.Id };
+                    if (matches.Length > 1) return Block("More than one tracepoint owns this location. Use an exact tracepoint ID.");
+                    var point = matches[0];
+                    if (!OwnsV1Point(point)) return Block("The tracepoint is not a direct point admitted for this caller.");
+                    if (idle)
+                    {
+                        if (!IsLegacyTraceSourceConfirmed(point.File))
+                            return Block("Breakpoint application is unconfirmed. Do not retry automatically.", "IMPASSE", unknown: true);
+                        _legacyTracepoints.Remove(point);
+                        _legacyTraceRevision++;
+                        _legacyResources.SignalBreakpoints();
+                    }
+                    else
+                    {
+                        var (removed, unknown) = await RemovePointUnderGateAsync(point, null, token).ConfigureAwait(false);
+                        if (removed.Failure is { } failure)
+                        {
+                            var unconfirmed = Block(failure, unknown ? "IMPASSE" : "BLOCKED", unknown);
+                            unconfirmed["tracepoint_id"] = point.Id;
+                            return unconfirmed;
+                        }
+                    }
+                    return new JsonObject
+                    {
+                        ["status"] = "PASS", ["removed"] = true, ["tracepoint_id"] = point.Id,
+                        ["file"] = point.File, ["line"] = point.Line, ["hit_count"] = point.HitCount,
+                    };
+                }
+                finally { _legacyGate.Release(); }
+
+                JsonObject Block(string reason, string status = "BLOCKED", bool unknown = false)
+                {
+                    var result = new JsonObject { ["status"] = status, ["operation"] = step.Name, ["reason"] = reason };
+                    if (unknown) result["outcome_unknown"] = true;
+                    return result;
+                }
+            }
+
+            LegacyTracepoint[] FindRemovalTargets(LegacySmokeV1TraceRemoveStep remove)
+            {
+                if (_legacyTracepoints.Find(point => point.Id == remove.Id) is { } exact) return [exact];
+                if (remove.Location is { } location && AtLocation(location) is { Length: > 0 } matches) return matches;
+                int separator = remove.Id.LastIndexOf(':');
+                return separator > 0 && int.TryParse(remove.Id.AsSpan(separator + 1), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out int line) && line > 0 ? AtLocation(new(remove.Id[..separator], line)) : [];
+            }
+
+            LegacyTracepoint[] AtLocation(LegacySmokeV1TraceLocation location)
+            {
+                if (!NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(location.File, out var file, requireExistingFile: false))
+                    return [];
+                return WithLegacyBreakpointState(() =>
+                {
+                    var atLine = _legacyTracepoints.Where(point => point.Line == location.Line ||
+                        point.DapLine == location.Line && LegacyTraceObservationCurrent(point)).ToArray();
+                    var exact = atLine.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
+                    if (exact.Length != 0 || location.File.AsSpan().IndexOfAny('\\', '/', ':') >= 0) return exact;
+                    var name = Path.GetFileName(file);
+                    return atLine.Where(point => _legacyBreakpointPathComparer.Equals(Path.GetFileName(point.File), name)).ToArray();
+                });
+            }
+
+            return (new((probe, guarded, after, token) => ObserveAsync(probe, guarded, after, token),
+                HasHit, RemoveAsync, RemoveExactAsync, CleanupAsync), RunV1Async);
         }
 
         private async Task<(string? Failure, bool Unknown)> UpdateLegacySmokeTracepointAsync(NetCoreDbgSession session,
@@ -302,7 +450,8 @@ internal static partial class Program
             }
         }
 
-        private JsonObject ProjectLegacySmokeTracepoint(JsonObject result, JsonObject probe, LegacyTracepoint point, bool after)
+        private JsonObject ProjectLegacySmokeTracepoint(JsonObject result, JsonObject? probe, LegacyTracepoint point, bool after,
+            LegacySmokeV1TracepointStep? legacy)
         {
             var entries = _legacyTraceLog.Where(entry => entry.tracepoint_id == point.Id).ToArray();
             var newestFirst = new List<JsonNode?>();
@@ -316,11 +465,23 @@ internal static partial class Program
             }
             var logs = new JsonArray();
             for (int index = newestFirst.Count - 1; index >= 0; index--) logs.Add(newestFirst[index]);
-            var value = new JsonObject { ["hit_count"] = point.HitCount, ["logs"] = logs };
-            result["value"] = value;
             result["evidence_ref"] = $"tracepoint:{point.Id}";
             if (logs.Count < entries.Length) result["logs_truncated"] = true;
             result["status"] = "PASS";
+            if (legacy is not null)
+            {
+                result.Remove("operation");
+                result["tracepoint_id"] = point.Id;
+                result["file"] = point.File;
+                result["line"] = point.Line;
+                result["expression"] = point.Expression;
+                result["phase"] = legacy.TracePhase;
+                result["hit_count"] = point.HitCount;
+                result["logs"] = logs;
+                return result;
+            }
+            var value = new JsonObject { ["hit_count"] = point.HitCount, ["logs"] = logs };
+            result["value"] = value;
             if (entries.Any(entry => entry.value.StartsWith("<error:", StringComparison.Ordinal) || entry.value == "<timeout>"))
             {
                 result["status"] = "BLOCKED";
@@ -333,7 +494,7 @@ internal static partial class Program
                 result["classification"] = "TRACEPOINT_RATE_LIMITED";
                 result["reason"] = "tracepoint rate limit prevented reliable route evidence";
             }
-            else if (probe.TryGetPropertyValue("expected_hit_count", out var count))
+            else if (probe!.TryGetPropertyValue("expected_hit_count", out var count))
             {
                 long expected;
                 bool numeric = count is JsonValue countValue && countValue.TryGetValue<string>(out var text)

@@ -36,6 +36,18 @@ internal sealed record LegacySmokeV1RegistryCountStep(string Phase) : LegacySmok
 internal sealed record LegacySmokeV1EvaluateStep(string Phase, string Expression, int? ThreadId, string? FrameName)
     : LegacySmokeV1Step(Phase, "debug.evaluate");
 
+internal abstract record LegacySmokeV1TraceStep(string Phase, string Name) : LegacySmokeV1Step(Phase, Name);
+
+internal readonly record struct LegacySmokeV1TraceLocation(string File, int Line);
+
+internal sealed record LegacySmokeV1TracepointStep(string Phase, LegacySmokeV1TraceLocation Location, string Expression, string TracePhase)
+    : LegacySmokeV1TraceStep(Phase, "debug.tracepoint");
+
+internal sealed record LegacySmokeV1TraceRemoveStep(string Phase, string Id, LegacySmokeV1TraceLocation? Location)
+    : LegacySmokeV1TraceStep(Phase, "debug.tracepoint.remove");
+
+internal sealed record LegacySmokeV1TraceClearStep(string Phase) : LegacySmokeV1TraceStep(Phase, "debug.trace_log.clear");
+
 internal readonly record struct LegacySmokeV1Teardown(bool Stop, bool Hygiene, bool Reset, LegacyFixtureRestoreRequest[]? Restores = null,
     string[]? Groups = null);
 
@@ -63,6 +75,9 @@ internal static class LegacyRuntimeSmokeV1
     private const string Restore = "fixture.restore";
     private const string GroupClear = "instrumentation_group_clear";
     private const string VerifyFreshness = "verify_debug_freshness";
+    private const string Tracepoint = "debug.tracepoint";
+    private const string TraceRemove = "debug.tracepoint.remove";
+    private const string TraceClear = "debug.trace_log.clear";
     private static readonly string[] FreshnessFields = ["expected_process_id", "expected_process_name", "expected_workspace", "expected_sources", "expected_modules", "expected_artifacts", "require_active_process"];
     private static readonly string[] LaunchFields = ["program", "cwd", "args", "env", "stop_at_entry", "pre_build", "build_project", "build_configuration"];
     private static readonly (string Collection, string Phase)[] Phases =
@@ -79,6 +94,12 @@ internal static class LegacyRuntimeSmokeV1
     internal static bool UsesFreshness(JsonNode? plan) => UsesOperation(plan, Freshness, VerifyFreshness);
     internal static bool UsesHygiene(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
         (Truth(root[Preflight]) || UsesOperation(plan, Preflight, Hygiene));
+
+    internal static bool UsesTrace(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
+        (IsTrace(root[Preflight]) || root[Preflight] is JsonArray setup && setup.Any(IsTrace) ||
+         Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(IsTrace)));
+
+    private static bool IsTrace(JsonNode? step) => step is JsonObject raw && OperationName(raw) is Tracepoint or TraceRemove or TraceClear;
 
     internal static bool UsesRestore(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
         (UsesOperation(plan, Restore, Restore) ||
@@ -231,7 +252,7 @@ internal static class LegacyRuntimeSmokeV1
                 steps.Add(new LegacySmokeV1RestoreStep(phase, new(location, path, text, file)));
                 return null;
             }
-            if (name is "debug.stop" or "process.registry.count" or "debug.evaluate")
+            if (name is "debug.stop" or "process.registry.count" or "debug.evaluate" or Tracepoint or TraceRemove or TraceClear)
             {
                 if (raw.Any(pair => pair.Key is not ("id" or "name" or "args")))
                 {
@@ -248,6 +269,15 @@ internal static class LegacyRuntimeSmokeV1
                         TryThreadId(args?["thread_id"], out var thread) &&
                         (args?["frame_name"] is null || thread is not null && !string.IsNullOrWhiteSpace(Text(args?["frame_name"]))) =>
                         new LegacySmokeV1EvaluateStep(phase, expression, thread, Text(args?["frame_name"])),
+                    Tracepoint when Only("file", "line", "expression", "phase") && TraceLocation(args) is { } traceLocation &&
+                        Text(args?["expression"]) is { Length: <= 4096 } traceExpression &&
+                        (args?["phase"] is null || Text(args["phase"]) is { Length: <= 4096 }) =>
+                        new LegacySmokeV1TracepointStep(phase, traceLocation, traceExpression, Text(args?["phase"]) ?? ""),
+                    TraceRemove when Only("tracepoint_id", "file", "line") &&
+                        (args?["tracepoint_id"] is null || Text(args["tracepoint_id"]) is { Length: <= 8192 }) &&
+                        (args?["file"] is null && args?["line"] is null || TraceLocation(args) is not null) =>
+                        new LegacySmokeV1TraceRemoveStep(phase, Text(args?["tracepoint_id"]) ?? "", TraceLocation(args)),
+                    TraceClear when args is null or { Count: 0 } => new LegacySmokeV1TraceClearStep(phase),
                     _ => null,
                 };
                 if (step is null)
@@ -311,6 +341,12 @@ internal static class LegacyRuntimeSmokeV1
 
         static bool Allowed(string key) => key is "checkpoint" or "required" or "forbidden" or "regex" or "max_matches";
     }
+
+    private static LegacySmokeV1TraceLocation? TraceLocation(JsonObject? args) =>
+        Text(args?["file"]) is { Length: > 0 and <= 4096 } file &&
+        (JsonIntegerInput.TryRead(args?["line"], out long line) ||
+         long.TryParse(Text(args?["line"]), NumberStyles.Integer, CultureInfo.InvariantCulture, out line)) &&
+        line is > 0 and <= int.MaxValue ? new(file, (int)line) : null;
 
     private static bool TryThreadId(JsonNode? value, out int? threadId)
     {

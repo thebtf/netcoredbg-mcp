@@ -2657,6 +2657,185 @@ public sealed class RegistryShutdownContractTests
         finally { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "guard-cleanup", owner); }
     }
 
+    [Theory]
+    [InlineData("id")]
+    [InlineData("file-line")]
+    [InlineData("location-id")]
+    [InlineData("basename-id")]
+    public async Task LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs(string selector)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", StopReason: "entry", NextResponseMode: "continue-trace-then-user-stop",
+            StackTraceResponseMode: "legacy-breakpoint-frame-hold-first-hit"));
+        harness.EnableLegacyCompat();
+        const string owner = "v1-trace-owner", foreign = "v1-trace-foreign";
+        const string sourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
+        var source = harness.ProgramPath;
+        var previous = Environment.GetEnvironmentVariable(sourceVariable);
+        Environment.SetEnvironmentVariable(sourceVariable, source);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        async Task<JsonObject> Call(string tool, JsonObject args, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, $"v1-trace-{Guid.NewGuid():N}", caller, deadline.Token));
+        JsonObject Location(int line) => new() { ["file"] = source, ["line"] = line };
+        JsonObject Trace(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        static JsonObject Named(string name, JsonObject? args = null) => new() { ["name"] = name, ["args"] = args ?? new JsonObject() };
+        static JsonObject Input(params JsonObject[] steps) => new()
+        {
+            ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v1", ["steps"] = new JsonArray(steps),
+                ["cleanup"] = new JsonObject { ["reset_runtime_smoke"] = false },
+            },
+        };
+        async Task<JsonArray> Run(params JsonObject[] steps)
+        {
+            var response = await Call("run_runtime_smoke", Input(steps));
+            Assert.True((string?)response["data"]?["status"] == "PASS", response.ToJsonString());
+            return Assert.IsType<JsonArray>(response["data"]?["completed_steps"]);
+        }
+        static JsonObject ById(string id) => new() { ["tracepoint_id"] = id };
+        JsonObject Removal(string id) => Named("debug.tracepoint.remove", selector switch
+        {
+            "file-line" => Location(2),
+            "location-id" => ById($"{source}:2"),
+            "basename-id" => ById($"{Path.GetFileName(source)}:2"),
+            _ => ById(id),
+        });
+        JsonObject Observe()
+        {
+            var args = Trace(2);
+            args["phase"] = "after";
+            return Named("debug.tracepoint", args);
+        }
+        try
+        {
+            var foreignId = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace(3), foreign))["data"]?["id"]);
+            Assert.Null((await Call("add_breakpoint", Location(3)))["error"]);
+            var created = await Call("instrumentation_group_create", new JsonObject
+            {
+                ["name"] = "separate-group", ["tracepoints"] = new JsonArray(Trace(8)),
+            });
+            var groupedId = Assert.IsType<string>((string?)created["data"]?["tracepoints"]?[0]?["id"]);
+            var launch = await Call("start_debug", new JsonObject
+                { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true });
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+            await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+            _ = await Call("get_threads", new JsonObject());
+            int baseline = (await harness.Fixture.ReadTranscriptAsync()).Count;
+
+            var validation = await Call("runtime_smoke_validate_plan", Input(Observe(), Removal("tp-missing"), Named("debug.trace_log.clear")));
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(baseline),
+                entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+            var armed = Assert.Single(await Run(Observe()))?["result"];
+            var id = Assert.IsType<string>((string?)armed?["tracepoint_id"]);
+            Assert.Equal($"tracepoint:{id}", (string?)armed?["evidence_ref"]);
+            Assert.Equal("after", (string?)armed?["phase"]);
+            Assert.Equal(0, (int?)armed?["hit_count"]);
+
+            var continuing = Call("continue_execution", new JsonObject());
+            await harness.Fixture.WaitForTranscriptKindAsync("hit-stack-held", deadline.Token);
+            harness.Fixture.ReleaseStackTraceResponse();
+            await continuing;
+            var before = Assert.IsType<JsonArray>((await Call("get_trace_log", new JsonObject()))["data"]?["entries"]);
+            Assert.Equal(new[] { id, foreignId }, before.Select(entry => (string?)entry?["tracepoint_id"]));
+            Assert.All(before, entry => Assert.Equal("42", (string?)entry?["value"]));
+
+            var wrongSource = Path.Combine(Path.GetDirectoryName(source)!, "other-source", Path.GetFileName(source));
+            var wrongPath = Assert.Single(await Run(Named("debug.tracepoint.remove", ById($"{wrongSource}:2"))));
+            Assert.False((bool?)wrongPath?["result"]?["removed"]);
+            var steps = await Run(Observe(), Removal(id), Removal(id));
+            Assert.Equal(new[] { "debug.tracepoint", "debug.tracepoint.remove", "debug.tracepoint.remove" },
+                steps.Select(step => (string?)step?["name"]));
+            Assert.Equal(id, (string?)steps[0]?["result"]?["tracepoint_id"]);
+            Assert.Equal(1, (int?)steps[0]?["result"]?["hit_count"]);
+            Assert.True(JsonNode.DeepEquals(before[0], Assert.Single(Assert.IsType<JsonArray>(steps[0]?["result"]?["logs"]))));
+            Assert.True((bool?)steps[1]?["result"]?["removed"]);
+            Assert.Equal(id, (string?)steps[1]?["result"]?["tracepoint_id"]);
+            Assert.Equal(1, (int?)steps[1]?["result"]?["hit_count"]);
+            Assert.False((bool?)steps[2]?["result"]?["removed"]);
+            foreach (var protectedPoint in new[] { ById(foreignId), Location(3), ById(groupedId), ById($"{source}:8") })
+            {
+                var rejected = await Call("run_runtime_smoke", Input(Named("debug.tracepoint.remove", protectedPoint)));
+                Assert.Equal("BLOCKED", (string?)rejected["data"]?["status"]);
+            }
+            var afterRemoval = (await Call("get_trace_log", new JsonObject()))["data"]?["entries"];
+            Assert.True(JsonNode.DeepEquals(before, afterRemoval));
+            var clears = await Run(Named("debug.trace_log.clear"), Named("debug.trace_log.clear"));
+            Assert.Equal(new int?[] { 1, 0 }, clears.Select(step => (int?)step?["result"]?["cleared"]));
+            var afterClear = Assert.IsType<JsonArray>((await Call("get_trace_log", new JsonObject()))["data"]?["entries"]);
+            Assert.True(JsonNode.DeepEquals(before[1], Assert.Single(afterClear)));
+            var createdAndRemoved = await Run(Named("debug.tracepoint", Trace(5)), Named("debug.tracepoint.remove", Location(5)));
+            var createdId = Assert.IsType<string>((string?)createdAndRemoved[0]?["result"]?["tracepoint_id"]);
+            Assert.Equal(createdId, (string?)createdAndRemoved[1]?["result"]?["tracepoint_id"]);
+            Assert.True((bool?)createdAndRemoved[1]?["result"]?["removed"]);
+
+            var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(baseline)
+                .Where(entry => entry.Kind == "request" && entry.Command is "setBreakpoints" or "evaluate" or "continue" or "disconnect").ToArray();
+            Assert.Equal(new[] { "setBreakpoints", "continue", "evaluate", "continue", "evaluate", "setBreakpoints", "setBreakpoints", "setBreakpoints" },
+                effects.Select(entry => entry.Command));
+            Assert.Equal(new[] { 2, 3, 8 }, ReplacementLines(effects[0].Arguments));
+            Assert.Equal(new[] { 3, 8 }, ReplacementLines(effects[5].Arguments));
+            Assert.Equal(new[] { 3, 5, 8 }, ReplacementLines(effects[6].Arguments));
+            Assert.Equal(new[] { 3, 8 }, ReplacementLines(effects[7].Arguments));
+        }
+        finally
+        {
+            harness.Fixture.ReleaseStackTraceResponse();
+            try { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "v1-trace-stop", owner); }
+            finally { Environment.SetEnvironmentVariable(sourceVariable, previous); }
+        }
+
+        int[] ReplacementLines(string? arguments)
+        {
+            using var json = JsonDocument.Parse(Assert.IsType<string>(arguments));
+            Assert.Equal(source, json.RootElement.GetProperty("source").GetProperty("path").GetString());
+            return json.RootElement.GetProperty("breakpoints").EnumerateArray()
+                .Select(point => point.GetProperty("line").GetInt32()).Order().ToArray();
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1TraceOperationsDoNotRetryLostRemoval()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", SetBreakpointsResponseMode: "reader-failure-first-runtime"));
+        harness.EnableLegacyCompat();
+        const string owner = "v1-lost-removal-owner";
+        var source = harness.ProgramPath;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject args) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, $"v1-lost-remove-{Guid.NewGuid():N}", owner, deadline.Token));
+        JsonObject Trace(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        var selected = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace(2)))["data"]?["id"]);
+        Assert.Null((await Call("add_tracepoint", Trace(8)))["error"]);
+        Assert.True((bool?)(await Call("start_debug", new JsonObject
+            { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true }))["data"]?["success"]);
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+        JsonObject Remove() => new()
+        {
+            ["name"] = "debug.tracepoint.remove", ["args"] = new JsonObject { ["tracepoint_id"] = selected },
+        };
+        var response = await Call("run_runtime_smoke", new JsonObject
+        {
+            ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v1", ["assertions"] = new JsonArray(Remove(), Remove()),
+                ["stop_on_first_failed_assertion"] = false,
+            },
+        });
+        Assert.Equal("IMPASSE", (string?)response["data"]?["status"]);
+        var removal = Assert.Single(Assert.IsType<JsonArray>(response["data"]?["completed_steps"]))?["result"];
+        Assert.True((bool?)removal?["outcome_unknown"]);
+        Assert.Equal(selected, (string?)removal?["tracepoint_id"]);
+        Assert.Null(removal?["removed"]);
+        var sent = Assert.Single((await harness.Fixture.ReadTranscriptAsync()).Skip(before),
+            entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+        using var payload = JsonDocument.Parse(Assert.IsType<string>(sent.Arguments));
+        Assert.Equal(8, Assert.Single(payload.RootElement.GetProperty("breakpoints").EnumerateArray()).GetProperty("line").GetInt32());
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_PlanCleanupRemovesOnlyExactOwnedTracepoint()
     {
