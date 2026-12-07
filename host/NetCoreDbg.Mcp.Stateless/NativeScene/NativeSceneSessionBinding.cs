@@ -31,7 +31,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     private const int MaximumPngBase64Length = 89_478_488;
     private const int MaximumObservedWindowPngBytes = 4 * 1024 * 1024;
     private const int MaximumObservedWindowPngBase64Length = 5_592_408;
-    private const int MaximumObservedWindowWidth = 4_096;
+    private const int MaximumObservedWindowWidth = ObservedWindowScreenshot.MaximumWidth;
     private static readonly TimeSpan BridgeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ArtifactRetention = TimeSpan.FromHours(4);
 
@@ -280,15 +280,19 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     internal bool TryGetCandidate(out JsonElement candidate)
         => TryGetCandidate(NativeSceneContractCatalog.LegacyContract, out candidate);
 
-    internal async Task<JsonObject?> CaptureObservedWindowPngAsync(
-        JsonObject expectation,
-        int maxWidth,
+    internal async Task<RetainedWindowScreenshot?> CaptureObservedWindowPngAsync(
+        InitialStateRoot? initial,
+        JsonObject? selected,
+        ScreenshotOptions options,
         bool rejectProbablyBlack,
         Func<bool> isSessionCurrent,
         StealthRestoreHandoff handoff,
-        CancellationToken cancellationToken)
+        int quality,
+        CancellationToken cancellationToken,
+        JsonObject? previouslyObservedWindow = null)
     {
-        if (!TryValidateObservedWindowRequest(expectation, maxWidth, out var validatedExpectation))
+        if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, options.MaxWidth, out var pinnedHwnd, out var runtimeId) ||
+            options.Target is { } assertion && assertion.Hwnd != pinnedHwnd)
             return null;
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -305,28 +309,41 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return null;
             }
 
-            var expectedHwnd = hwnd.ToString(CultureInfo.InvariantCulture);
-            if (NativeUiDiscoveryContract.Text(validatedExpectation, "processIdentity") != target.ProcessIdentity ||
-                NativeUiDiscoveryContract.Text(validatedExpectation, "hwnd") != expectedHwnd)
-            {
+            if (!initial.Target.Equals(target) || pinnedHwnd != hwnd)
                 return null;
-            }
 
             bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
                 session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
                 TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+
+            var compositor = options.Route == ScreenshotRoute.CompositorFallback;
+            var annotation = options.Annotation;
+            var typedBitBlt = options.Evidence && !compositor && !annotation.HasValue &&
+                (options.Target.HasValue || rejectProbablyBlack || previouslyObservedWindow is not null &&
+                    TryValidateObservedWindowRequest(previouslyObservedWindow, options.MaxWidth, out var observedHwnd, out var observedRoot) &&
+                    observedHwnd == hwnd && observedRoot.AsSpan().SequenceEqual(runtimeId));
+            var guardedReceipt = compositor || typedBitBlt;
+            var preparationOperation = compositor ? "prepare_observed_compositor_png" : typedBitBlt
+                ? "prepare_observed_bitblt_png" : "prepare_observed_window_png";
 
             if (_bridgeProcess is not null)
                 await DisposeBridgeAsync().ConfigureAwait(false);
 
             async Task<JsonObject?> Exchange(JsonObject frame, CancellationToken token)
             {
+                var mutatingCaptureDispatched = false;
                 try
                 {
                     token.ThrowIfCancellationRequested();
                     StartBridge(target.ProcessId);
                     if (!Current()) return null;
-                    var result = await _bridgeClient.SendAsync(AuthorizationNonce, frame, token).ConfigureAwait(false);
+                    mutatingCaptureDispatched = typedBitBlt &&
+                        NativeUiDiscoveryContract.Text(frame, "operation") == "capture_observed_bitblt_png";
+                    // The observer must finish its foreground restoration even if the caller cancels.
+                    var result = await _bridgeClient.SendAsync(AuthorizationNonce, frame,
+                        mutatingCaptureDispatched ? CancellationToken.None : token).ConfigureAwait(false);
+                    if (mutatingCaptureDispatched && !result.IsAvailable)
+                        throw new ObservedBitBltOutcomeUnknownException();
                     token.ThrowIfCancellationRequested();
                     return result.IsAvailable ? result.Payload : null;
                 }
@@ -334,31 +351,62 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (Exception)
+                catch (Exception error) when (error is not ObservedBitBltOutcomeUnknownException)
                 {
+                    if (mutatingCaptureDispatched) throw new ObservedBitBltOutcomeUnknownException();
                     return null;
                 }
                 finally
                 {
-                    await DisposeBridgeAsync().ConfigureAwait(false);
+                    try { await DisposeBridgeAsync(allowNaturalExit: mutatingCaptureDispatched).ConfigureAwait(false); }
+                    catch (NativeSceneObserverCleanupException) when (mutatingCaptureDispatched)
+                    {
+                        throw new ObservedBitBltOutcomeUnknownException();
+                    }
                 }
             }
-
             var request = new JsonObject
             {
-                ["operation"] = "prepare_observed_window_png",
+                ["operation"] = preparationOperation,
                 ["processId"] = target.ProcessId,
                 ["processIdentity"] = target.ProcessIdentity,
                 ["hwnd"] = hwnd,
-                ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
-                ["maxWidth"] = maxWidth,
+                ["rootRuntimeId"] = JsonSerializer.SerializeToNode(runtimeId),
+                ["maxWidth"] = MaximumObservedWindowWidth,
             };
-            if (rejectProbablyBlack) request["rejectProbablyBlack"] = true;
-            var payload = await ExchangeObservedWindowPngAsync(request, Exchange, Current, handoff, cancellationToken).ConfigureAwait(false);
+            if (!guardedReceipt && (rejectProbablyBlack || options.Evidence || annotation.HasValue)) request["rejectProbablyBlack"] = true;
+            if (annotation is { } markOptions)
+            {
+                request["operation"] = "capture_observed_window_png";
+                request["annotation"] = new JsonObject
+                {
+                    ["maxDepth"] = markOptions.MaxDepth,
+                    ["interactiveOnly"] = markOptions.InteractiveOnly,
+                };
+            }
+            async Task<JsonObject?> ExchangeCapture(JsonObject frame, CancellationToken token)
+            {
+                var reply = await Exchange(frame, token).ConfigureAwait(false);
+                if (compositor && reply is { Count: 1 } && TryGetString(reply, "refusal", out var refusal))
+                    throw new ObservedCompositorRefusalException($"Compositor capture was refused: {refusal}");
+                return reply;
+            }
+
+            var payload = annotation.HasValue
+                ? await ExchangeCapture(request, cancellationToken).ConfigureAwait(false)
+                : await ExchangeObservedWindowPngAsync(request, ExchangeCapture, Current, handoff, cancellationToken).ConfigureAwait(false);
+            if (payload is null && typedBitBlt && NativeUiDiscoveryContract.Text(request, "operation") == "capture_observed_bitblt_png")
+                throw new ObservedBitBltOutcomeUnknownException();
+            JsonNode? marks = null;
+            if (annotation.HasValue && payload is not null)
+            {
+                marks = payload["marks"];
+                payload.Remove("marks");
+            }
             if (payload is null ||
-                !IsWithinObservedWindowBounds(payload, hwnd, maxWidth) ||
-                !TryReadPng(payload, target, out var png) ||
-                !IsValidObservedWindowPng(png, payload, maxWidth))
+                !IsWithinObservedWindowBounds(payload, hwnd, MaximumObservedWindowWidth) ||
+                !TryReadPng(payload, target, out var png, observedWindow: true, guardedReceipt: guardedReceipt) ||
+                !IsValidObservedWindowPng(png, payload, MaximumObservedWindowWidth))
             {
                 return null;
             }
@@ -366,7 +414,91 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             if (cancellationToken.IsCancellationRequested || !Current())
                 return null;
 
-            return payload;
+            var provenance = (JsonObject)payload["provenance"]!;
+            var markProjection = annotation.HasValue ? ReadWindowAnnotation(marks, provenance, target, hwnd, runtimeId) : null;
+            if (annotation.HasValue && markProjection is null) return null;
+            var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(), provenance["height"]!.GetValue<int>())
+            {
+                Annotation = markProjection,
+            };
+            ScreenshotTargetComparison? comparison = options.Target is { } expected
+                ? new ScreenshotTargetComparison(expected, new ScreenshotPhysicalTarget(hwnd, raster.Width, raster.Height))
+                : null;
+            var previewOnly = comparison is { Matches: false };
+            if (!previewOnly && options.Crop is { } crop && !crop.Fits(raster.Width, raster.Height))
+                throw new ArgumentOutOfRangeException(nameof(options), "Crop rectangle must be within the original raster bounds.");
+
+            var formatted = ObservedWindowScreenshot.Format(raster, options, quality, previewOnly);
+            if (cancellationToken.IsCancellationRequested || !Current()) return null;
+            if (formatted is null)
+            {
+                if (comparison.HasValue) return null;
+                throw new IOException("The captured window could not be encoded.");
+            }
+            async Task<bool> VerifyGuardedRasterBeforePublicationAsync()
+            {
+                var expectedGeometry = request["geometry"];
+                request.Remove("geometry");
+                request["operation"] = preparationOperation;
+                var observed = await ExchangeCapture(request, cancellationToken).ConfigureAwait(false);
+                return IsPreparedWindow(observed, request, 5) &&
+                    JsonNode.DeepEquals(expectedGeometry, observed!["geometry"]) && Current();
+            }
+
+            var format = options.Format;
+            if (formatted.Hd is not { } hdBytes)
+            {
+                if (guardedReceipt && !await VerifyGuardedRasterBeforePublicationAsync().ConfigureAwait(false)) return null;
+                return new RetainedWindowScreenshot(formatted.Preview, format, formatted.Width, formatted.Height,
+                    provenance, null, null, null, comparison, Current);
+            }
+
+            var store = GetOrCreateArtifactStore();
+            var captureId = CreateOpaqueId();
+            Task<NativeSceneArtifactStaging> Stage(string mediaType, byte[] bytes) =>
+                store.StageRasterFileAsync(_debugSessionId, captureId, mediaType, ArtifactSchemaVersion, bytes, cancellationToken);
+
+            NativeSceneArtifactStaging? raw = null, cropped = null, hd = null;
+            var retained = false;
+            try
+            {
+                if (options.Evidence) raw = await Stage("image/png", raster.Bytes).ConfigureAwait(false);
+                if (formatted.Crop is { } cropPng) cropped = await Stage("image/png", cropPng).ConfigureAwait(false);
+                hd = await Stage("image/" + format, hdBytes).ConfigureAwait(false);
+
+                async Task<bool> Commit(NativeSceneArtifactStaging staged, string? expectedSha256 = null)
+                {
+                    var commit = await staged.CommitWhileCurrentAsync(Current, cancellationToken).ConfigureAwait(false);
+                    if (commit.Descriptor is { } descriptor &&
+                        (expectedSha256 is null || StringComparer.Ordinal.Equals(descriptor.Sha256, expectedSha256)))
+                        return true;
+                    if (!Current()) return false;
+                    throw new IOException("The captured window files could not be retained together.");
+                }
+
+                if ((raw is not null && !await Commit(raw, payload["sha256"]!.GetValue<string>()).ConfigureAwait(false)) ||
+                    (cropped is not null && !await Commit(cropped).ConfigureAwait(false)) ||
+                    !await Commit(hd).ConfigureAwait(false) || !Current() ||
+                    guardedReceipt && !await VerifyGuardedRasterBeforePublicationAsync().ConfigureAwait(false))
+                    return null;
+
+                var result = new RetainedWindowScreenshot(formatted.Preview, format,
+                    formatted.Width, formatted.Height, provenance, hd, raw, cropped, comparison, Current)
+                {
+                    Annotation = markProjection,
+                };
+                retained = true;
+                return result;
+            }
+            finally
+            {
+                if (!retained)
+                {
+                    if (raw is not null) await raw.DiscardRasterAsync().ConfigureAwait(false);
+                    if (cropped is not null) await cropped.DiscardRasterAsync().ConfigureAwait(false);
+                    if (hd is not null) await hd.DiscardRasterAsync().ConfigureAwait(false);
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -388,13 +520,28 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     {
         if (!current()) return null;
         var prepared = await exchange(request, cancellationToken).ConfigureAwait(false);
-        if (prepared is not { Count: 6 } ||
-            !JsonNode.DeepEquals(prepared["processId"], request["processId"]) ||
-            !JsonNode.DeepEquals(prepared["processIdentity"], request["processIdentity"]) ||
-            !JsonNode.DeepEquals(prepared["hwnd"], request["hwnd"]) ||
-            !JsonNode.DeepEquals(prepared["rootRuntimeId"], request["rootRuntimeId"]) ||
-            !TryGetInt32(prepared, "width", out var width) || width < 1 || width > request["maxWidth"]!.GetValue<int>() ||
-            !TryGetInt32(prepared, "height", out var height) || height is < 1 or > MaximumObservedWindowWidth)
+        var operation = NativeUiDiscoveryContract.Text(request, "operation");
+        var compositor = operation == "prepare_observed_compositor_png";
+        var guardedReceipt = compositor || operation == "prepare_observed_bitblt_png";
+        if (!IsPreparedWindow(prepared, request, guardedReceipt ? 5 : 6)) return null;
+        var maxWidth = request["maxWidth"]!.GetValue<int>();
+        var width = 0;
+        var height = 0;
+        JsonObject? geometry = null;
+        if (guardedReceipt)
+        {
+            geometry = prepared!["geometry"] as JsonObject;
+            if (geometry is not { Count: 5 } ||
+                !JsonNode.DeepEquals(geometry["hwnd"], request["hwnd"]) ||
+                !JsonNode.DeepEquals(geometry["process_id"], request["processId"]) ||
+                !TryGetInt32(geometry, "dpi", out var dpi) || dpi <= 0 ||
+                !TryReadCaptureBounds(geometry["window_bounds"], "screen", "GetWindowRect", out width, out height) ||
+                width > maxWidth || height > MaximumObservedWindowWidth ||
+                !TryReadCaptureBounds(geometry["client_rect"], "client", "GetClientRect", out _, out _))
+                return null;
+        }
+        else if (!TryGetInt32(prepared!, "width", out width) || width < 1 || width > maxWidth ||
+            !TryGetInt32(prepared!, "height", out height) || height is < 1 or > MaximumObservedWindowWidth)
             return null;
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -403,6 +550,16 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
         // The scene pipe serves one request per observer. The next authenticated exchange
         // must revalidate these exact bounds and the same window root before taking pixels.
+        if (geometry is not null)
+        {
+            request["operation"] = compositor ? "capture_observed_compositor_png" : "capture_observed_bitblt_png";
+            request["geometry"] = geometry.DeepClone();
+            var capture = await exchange(request, cancellationToken).ConfigureAwait(false);
+            if (capture?["provenance"] is JsonObject receipt &&
+                IsExpectedGuardedRasterReceipt(receipt, request, geometry, width, height, compositor)) return capture;
+            return null;
+        }
+
         request["operation"] = "capture_observed_window_png";
         request["width"] = width;
         request["height"] = height;
@@ -412,23 +569,175 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             TryGetInt32(provenance, "height", out var actualHeight) && actualHeight == height ? payload : null;
     }
 
-    internal static bool TryValidateObservedWindowRequest(
-        JsonObject expectation,
-        int maxWidth,
-        [NotNullWhen(true)] out JsonObject? validatedExpectation)
+    private static WindowAnnotation? ReadWindowAnnotation(JsonNode? node, JsonObject provenance,
+        NativeSceneTargetIdentity target, long hwnd, int[] rootRuntimeId)
     {
-        validatedExpectation = null;
-        if (maxWidth is < 1 or > MaximumObservedWindowWidth)
-            return false;
-        if (!NativeUiDiscoveryContract.TryReadExpectation(
-                JsonSerializer.SerializeToElement(expectation), out var parsed) ||
-            parsed is null)
+        if (node is not JsonArray { Count: <= 4096 } rows || provenance["windowBounds"] is not JsonObject window ||
+            !TryGetInt32(window, "left", out var left) || !TryGetInt32(window, "top", out var top) ||
+            !TryGetInt32(window, "right", out var right) || !TryGetInt32(window, "bottom", out var bottom) ||
+            !TryGetInt32(provenance, "dpi", out var dpi))
+            return null;
+
+        var marks = new WindowAnnotationMark[rows.Count];
+        for (var i = 0; i < marks.Length; i++)
         {
-            return false;
+            if (rows[i] is not JsonObject { Count: 5 } row || row["bounds"] is not JsonObject { Count: 4 } bounds ||
+                !Coordinate(bounds, "x", out var x) || !Coordinate(bounds, "y", out var y) ||
+                !Coordinate(bounds, "width", out var width) || !Coordinate(bounds, "height", out var height) ||
+                width <= 0 || height <= 0 || x >= right || y >= bottom || x + width <= left || y + height <= top ||
+                !ReadMarkLabel(row, "name", out var name) || !TryGetString(row, "type", out var type) ||
+                !ReadMarkLabel(row, "automationId", out var automationId))
+                return null;
+            var runtimeId = FlaUIBridge.Commands.NativeUiActionContract.ReadPreparedRuntimeId(row["runtimeId"]);
+            if (runtimeId.Length == 0) return null;
+            marks[i] = new WindowAnnotationMark(runtimeId, new PhysicalAnnotationBounds(x, y, x + width, y + height),
+                name, type, automationId);
         }
 
-        validatedExpectation = parsed;
+        return new WindowAnnotation(target, hwnd, rootRuntimeId, new PhysicalAnnotationBounds(left, top, right, bottom), dpi, marks);
+
+        static bool ReadMarkLabel(JsonObject row, string key, out string value)
+        {
+            value = string.Empty;
+            if (row[key] is not JsonValue item || !item.TryGetValue<string>(out var label) || label is null) return false;
+            value = label;
+            return true;
+        }
+
+        static bool Coordinate(JsonObject bounds, string key, out double result)
+        {
+            result = 0;
+            return bounds[key] is JsonValue value && value.TryGetValue(out result) &&
+                result >= int.MinValue && result <= int.MaxValue;
+        }
+    }
+
+    private static bool IsPreparedWindow(JsonObject? prepared, JsonObject request, int count) =>
+        prepared is not null && prepared.Count == count &&
+        JsonNode.DeepEquals(prepared["processId"], request["processId"]) &&
+        JsonNode.DeepEquals(prepared["processIdentity"], request["processIdentity"]) &&
+        JsonNode.DeepEquals(prepared["hwnd"], request["hwnd"]) &&
+        JsonNode.DeepEquals(prepared["rootRuntimeId"], request["rootRuntimeId"]);
+
+    private static bool TryReadCaptureBounds(JsonNode? value, string space, string api, out int width, out int height)
+    {
+        width = height = 0;
+        if (value is not JsonObject { Count: 7 } rect ||
+            NativeUiDiscoveryContract.Text(rect, "unit") != "physical_px" ||
+            NativeUiDiscoveryContract.Text(rect, "coordinate_space") != space ||
+            NativeUiDiscoveryContract.Text(rect, "source_api") != api ||
+            !TryGetInt32(rect, "left", out var left) || !TryGetInt32(rect, "top", out var top) ||
+            !TryGetInt32(rect, "right", out var right) || !TryGetInt32(rect, "bottom", out var bottom) ||
+            (long)right - left is <= 0 or > int.MaxValue || (long)bottom - top is <= 0 or > int.MaxValue)
+            return false;
+        width = right - left;
+        height = bottom - top;
         return true;
+    }
+
+    private static bool IsExpectedGuardedRasterReceipt(JsonObject receipt, JsonObject request, JsonObject geometry,
+        int windowWidth, int windowHeight, bool compositor)
+    {
+        if (!JsonNode.DeepEquals(receipt["processIdentity"], request["processIdentity"]) ||
+            !JsonNode.DeepEquals(receipt["process_id"], geometry["process_id"]) ||
+            !JsonNode.DeepEquals(receipt["hwnd"], geometry["hwnd"]) ||
+            !JsonNode.DeepEquals(receipt["dpi"], geometry["dpi"]) ||
+            !JsonNode.DeepEquals(receipt["window_bounds"], geometry["window_bounds"]) ||
+            !JsonNode.DeepEquals(receipt["client_rect"], geometry["client_rect"]) ||
+            receipt["capture_stability"] is not JsonObject { Count: 2 } stability ||
+            !JsonNode.DeepEquals(stability["before"], geometry) || !JsonNode.DeepEquals(stability["after"], geometry) ||
+            receipt["foreground"] is not JsonObject foreground ||
+            !AllowedPolicy(receipt["capture_policy"]) ||
+            receipt["bridge_assembly"] is not JsonObject { Count: 2 } bridge || !TryGetString(bridge, "path", out _) ||
+            !TryGetString(bridge, "sha256", out var sha) || sha.Length != 64 ||
+            sha.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
+            !TryGetInt32(receipt, "width", out var width) || !TryGetInt32(receipt, "height", out var height) ||
+            width < 1 || height < 1)
+            return false;
+
+        var method = NativeUiDiscoveryContract.Text(receipt, "method");
+        if (method == "PrintWindow")
+            return receipt.Count == 15 && foreground.Count == 1 && FalseValue(foreground["mutation_attempted"]) &&
+                TryGetInt32(receipt, "flags", out var flags) && flags == 2 &&
+                FiniteNumber(receipt["variance"]) && width == windowWidth && height == windowHeight;
+
+        if (!compositor)
+            return method == "BitBlt" && width == windowWidth && height == windowHeight &&
+                IsExpectedTypedBitBltReceipt(receipt, geometry, foreground);
+        if (foreground.Count != 1 || !FalseValue(foreground["mutation_attempted"])) return false;
+
+        if (NativeUiDiscoveryContract.Text(receipt, "method") != "WindowsGraphicsCapture" ||
+            NativeUiDiscoveryContract.Text(receipt, "source_api") != "GraphicsCaptureItem.CreateForWindow" ||
+            NativeUiDiscoveryContract.Text(receipt, "capture_authority") != "hwnd_compositor_frame" ||
+            NativeUiDiscoveryContract.Text(receipt, "evidence_grade") != "compositor_window_raster" ||
+            !TryGetInt32(receipt, "alternate_attempts", out var attempts) || attempts != 1 ||
+            receipt["compositor"] is not JsonObject { Count: 6 } frame ||
+            !TryGetInt64(frame, "frame_time_ticks", out var ticks) || ticks <= 0 || !FalseValue(frame["window_closed"]) ||
+            !AllowedPolicy(frame["policy"]) || !MatchesRaster(frame["item_size"]) || !MatchesRaster(frame["frame_content_size"]) ||
+            frame["process_identity"] is not JsonObject { Count: 3 } owner ||
+            NativeUiDiscoveryContract.Text(owner, "owner") != "retained_observed_process" ||
+            !JsonNode.DeepEquals(owner["process_id"], request["processId"]) ||
+            !JsonNode.DeepEquals(owner["connected_process_id"], request["processId"]))
+            return false;
+        return NativeUiDiscoveryContract.Text(receipt, "fallback_reason") switch
+        {
+            "printwindow_failed" => receipt.Count == 19,
+            "probable_black_printwindow" => receipt.Count == 22 &&
+                NativeUiDiscoveryContract.Text(receipt, "printwindow_classification") == "probable_black_discarded" &&
+                FiniteNumber(receipt["printwindow_variance"]) &&
+                receipt["printwindow_analysis"] is JsonObject { Count: 2 } analysis &&
+                NativeUiDiscoveryContract.Text(analysis, "classification") == "PROBABLE_BLACK_FRAME" &&
+                JsonNode.DeepEquals(receipt["printwindow_variance"], analysis["variance"]),
+            _ => false,
+        };
+
+        bool MatchesRaster(JsonNode? node) => node is JsonObject { Count: 2 } size &&
+            TryGetInt32(size, "width", out var itemWidth) && itemWidth == width &&
+            TryGetInt32(size, "height", out var itemHeight) && itemHeight == height;
+        static bool FalseValue(JsonNode? node) => node is JsonValue value && value.TryGetValue<bool>(out var flag) && !flag;
+        static bool FiniteNumber(JsonNode? node) => node is JsonValue value &&
+            value.TryGetValue<double>(out var number) && double.IsFinite(number);
+        static bool AllowedPolicy(JsonNode? node) => node is JsonObject { Count: 3 } policy &&
+            NativeUiDiscoveryContract.Text(policy, "status") == "ALLOWED" &&
+            NativeUiDiscoveryContract.Text(policy, "source_api") == "GetWindowDisplayAffinity" &&
+            TryGetInt32(policy, "affinity", out var affinity) && affinity == 0;
+    }
+
+    private static bool IsExpectedTypedBitBltReceipt(JsonObject receipt, JsonObject geometry, JsonObject foreground)
+    {
+        const string authority = "foreground_window_gdi_raster";
+        return receipt.Count == 24 &&
+            NativeUiDiscoveryContract.Text(receipt, "fallback") == "flash-focus" &&
+            NativeUiDiscoveryContract.Text(receipt, "fallback_reason") == "probable_black_printwindow" &&
+            NativeUiDiscoveryContract.Text(receipt, "authority") == authority &&
+            NativeUiDiscoveryContract.Text(receipt, "capture_authority") == authority &&
+            NativeUiDiscoveryContract.Text(receipt, "source_api") == "GetWindowDC" &&
+            NativeUiDiscoveryContract.Text(receipt, "rop") == "SRCCOPY" &&
+            NativeUiDiscoveryContract.Text(receipt, "evidence_grade") == "typed_bitblt_fallback" &&
+            TryGetInt32(receipt, "alternate_attempts", out var attempts) && attempts == 1 &&
+            NativeUiDiscoveryContract.Text(receipt, "printwindow_classification") == "probable_black_discarded" &&
+            receipt["printwindow_variance"] is JsonValue variance && variance.TryGetValue<double>(out var number) &&
+            double.IsFinite(number) && number >= 0 &&
+            receipt["printwindow_analysis"] is JsonObject { Count: 2 } analysis &&
+            NativeUiDiscoveryContract.Text(analysis, "classification") == "PROBABLE_BLACK_FRAME" &&
+            JsonNode.DeepEquals(variance, analysis["variance"]) &&
+            foreground.Count == 2 && foreground["activation"] is JsonObject { Count: 4 } activation &&
+            JsonNode.DeepEquals(activation["foreground_hwnd"], geometry["hwnd"]) && Verified(activation) &&
+            foreground["restoration"] is JsonObject { Count: 6 } restoration && Verified(restoration) &&
+            True(restoration["required"]) && TryGetInt64(restoration, "foreground_hwnd", out var saved) && saved != 0 &&
+            TryGetInt32(restoration, "process_id", out var savedOwner) && savedOwner > 0;
+
+        static bool Verified(JsonObject transition) => True(transition["attempted"]) &&
+            True(transition["set_foreground_returned"]) && True(transition["verified"]);
+        static bool True(JsonNode? node) => node is JsonValue value && value.TryGetValue<bool>(out var flag) && flag;
+    }
+
+    internal static bool TryValidateObservedWindowRequest(JsonObject window, int maxWidth, out long hwnd, out int[] runtimeId)
+    {
+        hwnd = 0;
+        runtimeId = [];
+        return maxWidth is >= 1 and <= MaximumObservedWindowWidth &&
+            NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out hwnd, out runtimeId);
     }
 
     private static bool IsWithinObservedWindowBounds(JsonObject payload, long hwnd, int maxWidth)
@@ -465,16 +774,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         if (declaredWidth is < 1 or > MaximumObservedWindowWidth || declaredHeight is < 1 or > MaximumObservedWindowWidth ||
             declaredWidth > maxWidth || !TryGetInt32(provenance, "width", out var width) || width != declaredWidth ||
             !TryGetInt32(provenance, "height", out var height) || height != declaredHeight) return false;
-        try
-        {
-            using var stream = new MemoryStream(png, writable: false);
-            using var image = System.Drawing.Image.FromStream(stream, useEmbeddedColorManagement: false, validateImageData: true);
-            return image.RawFormat.Guid == System.Drawing.Imaging.ImageFormat.Png.Guid && image.Width == width && image.Height == height;
-        }
-        catch (Exception ex) when (ex is ArgumentException or OutOfMemoryException or System.Runtime.InteropServices.ExternalException)
-        {
-            return false;
-        }
+        return true;
     }
 
     internal bool TryGetCandidate(NativeSceneContractContext contract, out JsonElement candidate)
@@ -948,7 +1248,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             MaximumBridgeResponseBytes);
     }
 
-    private async ValueTask DisposeBridgeAsync()
+    private async ValueTask DisposeBridgeAsync(bool allowNaturalExit = false)
     {
         var client = _bridgeClient;
         _bridgeClient = null;
@@ -962,6 +1262,12 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         if (process is null) return;
         try
         {
+            if (allowNaturalExit && !process.HasExited)
+            {
+                using var grace = new CancellationTokenSource(BridgeTimeout);
+                try { await process.WaitForExitAsync(grace.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (grace.IsCancellationRequested) { }
+            }
             if (!process.HasExited)
             {
                 try { _terminateBridge(process); }
@@ -1009,7 +1315,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         }
     }
 
-    private static bool TryReadPng(JsonObject payload, NativeSceneTargetIdentity targetIdentity, out byte[] png)
+    private static bool TryReadPng(JsonObject payload, NativeSceneTargetIdentity targetIdentity, out byte[] png,
+        bool observedWindow = false, bool guardedReceipt = false)
     {
         png = Array.Empty<byte>();
         if (payload.Count != 4 ||
@@ -1019,7 +1326,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             byteLength is < 1 or > MaximumPngBytes ||
             !TryGetString(payload, "sha256", out var sha256) ||
             payload["provenance"] is not JsonObject provenance ||
-            !IsExpectedProvenance(provenance, targetIdentity))
+            (!guardedReceipt && !IsExpectedProvenance(provenance, targetIdentity, observedWindow)))
         {
             return false;
         }
@@ -1040,9 +1347,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                StringComparer.Ordinal.Equals(sha256, actualSha256);
     }
 
-    private static bool IsExpectedProvenance(JsonObject provenance, NativeSceneTargetIdentity targetIdentity)
+    private static bool IsExpectedProvenance(JsonObject provenance, NativeSceneTargetIdentity targetIdentity, bool observedWindow)
     {
-        return provenance.Count == 9 &&
+        return provenance.Count == (observedWindow ? 10 : 9) &&
                TryGetInt32(provenance, "processId", out var observedProcessId) && observedProcessId == targetIdentity.ProcessId &&
                TryGetString(provenance, "processIdentity", out var observedProcessIdentity) &&
                StringComparer.Ordinal.Equals(observedProcessIdentity, targetIdentity.ProcessIdentity) &&
@@ -1058,7 +1365,11 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                TryGetInt32(provenance, "dpi", out var dpi) && dpi > 0 &&
                TryGetString(provenance, "captureMethod", out var captureMethod) &&
                StringComparer.Ordinal.Equals(captureMethod, "PrintWindow") &&
-               TryGetInt32(provenance, "printWindowFlags", out var printWindowFlags) && printWindowFlags == 2;
+               TryGetInt32(provenance, "printWindowFlags", out var printWindowFlags) && printWindowFlags == 2 &&
+               (!observedWindow || (provenance["windowBounds"] is JsonObject { Count: 4 } bounds &&
+                   TryGetInt32(bounds, "left", out var windowLeft) && TryGetInt32(bounds, "right", out var windowRight) &&
+                   TryGetInt32(bounds, "top", out var windowTop) && TryGetInt32(bounds, "bottom", out var windowBottom) &&
+                   (long)windowRight - windowLeft == width && (long)windowBottom - windowTop == height));
     }
 
     private static JsonObject CreateVisualEvidenceManifest(

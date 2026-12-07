@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -39,6 +40,7 @@ internal static partial class Program
             internal void Retire()
             {
                 _retired.Cancel();
+                InvalidateAnnotation();
                 Snapshots.Dispose();
             }
             internal JsonObject? Window;
@@ -49,6 +51,46 @@ internal static partial class Program
             internal JsonObject? TextWindow;
             internal bool WindowExplicitlySelected;
             internal NativeSceneSessionBinding.InitialStateRoot? InitialStateWindow;
+            private readonly object _annotationGate = new();
+            private long _annotationGeneration;
+            private NetCoreDbgSession? _annotationSession;
+            internal long NextAnnotationGeneration => _annotationGeneration + 1;
+            internal PublishedAnnotation? LatestAnnotation { get; private set; }
+
+            internal sealed record PublishedAnnotation(long Generation, WindowAnnotation Frame);
+
+            private void ClearAnnotation()
+            {
+                if (_annotationSession is { } session)
+                    session.NativeUiInvokeAuthorityRevoked -= OnAnnotationAuthorityRevoked;
+                _annotationSession = null;
+                LatestAnnotation = null;
+            }
+
+            private void OnAnnotationAuthorityRevoked(NetCoreDbgSession _) => InvalidateAnnotation();
+
+            internal void InvalidateAnnotation()
+            {
+                lock (_annotationGate) ClearAnnotation();
+            }
+
+            internal bool TryPublishAnnotation(long generation, WindowAnnotation annotation, NetCoreDbgSession session, Func<bool> current)
+            {
+                lock (_annotationGate)
+                {
+                    if (Retirement.IsCancellationRequested) return false;
+                    _annotationSession = session;
+                    session.NativeUiInvokeAuthorityRevoked += OnAnnotationAuthorityRevoked;
+                    if (!current())
+                    {
+                        ClearAnnotation();
+                        return false;
+                    }
+                    LatestAnnotation = new PublishedAnnotation(generation, annotation);
+                    _annotationGeneration = generation;
+                    return true;
+                }
+            }
             internal NativeUi.LegacyUiSnapshotStore Snapshots { get; } = new();
             internal NativeUi.LegacyUiEventBufferStore Events { get; } = new();
         }
@@ -84,8 +126,10 @@ internal static partial class Program
 
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
-            IsWindowStateTool(name) || name is FlaUIBridge.Commands.NativeUiGridContract.ToolGrid or "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
-                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or NativeProviderScroll.Tool or NativePhysicalClick.Tool;
+            IsWindowStateTool(name) || name is FlaUIBridge.Commands.NativeUiGridContract.ToolGrid or
+                "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or "ui_invoke" or "ui_take_screenshot" or
+                "ui_take_annotated_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover" or
+                "ui_send_system_event" or "ui_click" or NativeProviderScroll.Tool or NativePhysicalClick.Tool;
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -128,9 +172,9 @@ internal static partial class Program
             if (name == "ui_invoke")
                 return FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out _);
+            if (name == "ui_take_annotated_screenshot") return TryReadLegacyAnnotation(args, out _);
             if (name == "ui_take_screenshot")
-                return args.Keys.All(key => key is "format" or "max_width") && args.TryGetValue("format", out var format) &&
-                    format.ValueKind == JsonValueKind.String && format.GetString() == "png" && TryReadLegacyWpfWidth(args, out _);
+                return TryReadLegacyScreenshot(args, out _);
             if (name == "ui_diff")
                 return args.Count == 3 && args.TryGetValue("before", out var before) && before.ValueKind == JsonValueKind.String &&
                     args.TryGetValue("after", out var after) && after.ValueKind == JsonValueKind.String &&
@@ -235,12 +279,125 @@ internal static partial class Program
             });
         }
 
-        private static bool TryReadLegacyWpfWidth(Dictionary<string, JsonElement> args, out int width)
+        private static bool TryReadLegacyAnnotation(Dictionary<string, JsonElement> args, out ScreenshotOptions options)
         {
-            width = 1568;
-            if (!args.TryGetValue("max_width", out var raw)) return true;
-            if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > 1568) return false;
-            width = (int)exact;
+            options = default;
+            if (!args.Keys.All(key => key is "max_depth" or "interactive_only" or "max_width" or "format" or "compact") ||
+                !TryReadScreenshotEncodingAndWidth(args, out var encoding, out var width))
+                return false;
+            var depth = 3;
+            if (args.TryGetValue("max_depth", out var maxDepth))
+            {
+                if (!JsonIntegerInput.TryRead(maxDepth, out var exact) || exact is < 0 or > 32) return false;
+                depth = (int)exact;
+            }
+
+            bool ReadFlag(string name, out bool value)
+            {
+                value = true;
+                if (!args.TryGetValue(name, out var flag)) return true;
+                if (flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+                value = flag.GetBoolean();
+                return true;
+            }
+
+            if (!ReadFlag("interactive_only", out var interactiveOnly) || !ReadFlag("compact", out var compact)) return false;
+            options = new(width, encoding, false, null, null, ScreenshotRoute.PrintWindow)
+            {
+                Annotation = new ScreenshotAnnotationOptions(depth, interactiveOnly, compact),
+            };
+            return true;
+        }
+
+        private static bool TryReadScreenshotEncodingAndWidth(Dictionary<string, JsonElement> args,
+            out ScreenshotEncoding encoding, out int width)
+        {
+            width = ObservedWindowScreenshot.DefaultWidth;
+            encoding = ScreenshotEncoding.Webp;
+            if (args.TryGetValue("format", out var format))
+            {
+                if (format.ValueKind != JsonValueKind.String) return false;
+                encoding = format.GetString() switch
+                {
+                    "png" => ScreenshotEncoding.Png,
+                    "jpeg" => ScreenshotEncoding.Jpeg,
+                    _ => ScreenshotEncoding.Webp,
+                };
+            }
+            if (args.TryGetValue("max_width", out var raw))
+            {
+                if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > ObservedWindowScreenshot.MaximumWidth) return false;
+                width = (int)exact;
+            }
+            return true;
+        }
+
+        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out ScreenshotOptions options)
+        {
+            options = default;
+            var evidence = false;
+            if (!args.Keys.All(key => key is "format" or "max_width" or "evidence" or "crop_x" or "crop_y" or "crop_width" or "crop_height" or
+                "expected_hwnd" or "expected_physical_width" or "expected_physical_height" or "compositor_fallback") ||
+                !TryReadScreenshotEncodingAndWidth(args, out var encoding, out var width))
+                return false;
+            if (args.TryGetValue("evidence", out var evidenceValue))
+            {
+                if (evidenceValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+                evidence = evidenceValue.GetBoolean();
+            }
+            var route = ScreenshotRoute.PrintWindow;
+            if (args.TryGetValue("compositor_fallback", out var fallback))
+            {
+                if (fallback.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+                if (fallback.GetBoolean())
+                {
+                    if (!evidence) return false;
+                    route = ScreenshotRoute.CompositorFallback;
+                }
+            }
+
+            bool ReadCropValue(string key, int minimum, out int? value)
+            {
+                value = null;
+                if (!args.TryGetValue(key, out var node) || node.ValueKind == JsonValueKind.Null) return true;
+                if (!JsonIntegerInput.TryRead(node, out var exact) || exact < minimum || exact > int.MaxValue) return false;
+                value = (int)exact;
+                return true;
+            }
+
+            if (!ReadCropValue("crop_x", 0, out var x) || !ReadCropValue("crop_y", 0, out var y) ||
+                !ReadCropValue("crop_width", 1, out var cropWidth) || !ReadCropValue("crop_height", 1, out var cropHeight))
+                return false;
+            ScreenshotCrop? crop = null;
+            if (x.HasValue || y.HasValue || cropWidth.HasValue || cropHeight.HasValue)
+            {
+                if (!evidence || x is not { } left || y is not { } top || cropWidth is not { } w || cropHeight is not { } ht)
+                    return false;
+                crop = new ScreenshotCrop(left, top, w, ht);
+            }
+            bool ReadTargetValue(string key, out long? value)
+            {
+                value = null;
+                if (!args.TryGetValue(key, out var node) || node.ValueKind == JsonValueKind.Null) return true;
+                if (node.ValueKind != JsonValueKind.Number || !node.TryGetInt64(out var exact)) return false;
+                value = exact;
+                return true;
+            }
+
+            if (!ReadTargetValue("expected_hwnd", out var expectedHwnd) ||
+                !ReadTargetValue("expected_physical_width", out var expectedWidth) ||
+                !ReadTargetValue("expected_physical_height", out var expectedHeight))
+                return false;
+            ScreenshotPhysicalTarget? target = null;
+            if (expectedHwnd.HasValue || expectedWidth.HasValue || expectedHeight.HasValue)
+            {
+                if (!evidence || expectedHwnd is not { } hwnd || hwnd == 0 ||
+                    expectedWidth is not { } physicalWidth || physicalWidth <= 0 ||
+                    expectedHeight is not { } physicalHeight || physicalHeight <= 0)
+                    return false;
+                target = new ScreenshotPhysicalTarget(hwnd, physicalWidth, physicalHeight);
+            }
+            options = new ScreenshotOptions(width, encoding, evidence, crop, target, route);
             return true;
         }
 
@@ -677,6 +834,7 @@ internal static partial class Program
                 scope.Window = result["window"]!.DeepClone().AsObject();
             if (name == "ui_switch_window")
             {
+                scope.InvalidateAnnotation();
                 scope.WindowExplicitlySelected = true;
                 scope.FindRequested = false;
             }
@@ -809,6 +967,129 @@ internal static partial class Program
             payload["method"] = "InvokePattern";
             return RememberUiAction(LegacyResponse(payload, state));
         }
+
+        private static void AddScreenshotComparison(JsonObject metadata, JsonObject? capture, ScreenshotTargetComparison comparison,
+            bool compositorFrame)
+        {
+            const string unit = "physical_px";
+            var space = compositorFrame ? "raw_raster" : "window";
+            var boundsSource = compositorFrame ? "compositor_frame_content" : "GetWindowRect";
+            static JsonObject Geometry(ScreenshotPhysicalTarget target, string coordinateSpace) => new()
+            {
+                ["hwnd"] = target.Hwnd, ["width"] = target.Width, ["height"] = target.Height,
+                ["unit"] = unit, ["coordinate_space"] = coordinateSpace,
+            };
+            var fields = new JsonArray();
+            if (comparison.WidthDiffers) fields.Add("width");
+            if (comparison.HeightDiffers) fields.Add("height");
+            var actual = Geometry(comparison.Actual, space);
+            actual["bounds_source"] = boundsSource;
+            var receipt = new JsonObject
+            {
+                ["status"] = comparison.Matches ? "matched" : "mismatch",
+                ["expected"] = Geometry(comparison.Expected, "raw_raster"),
+                ["actual"] = actual,
+                ["mismatch_fields"] = fields,
+            };
+            if (!comparison.Matches) receipt["code"] = "PHYSICAL_CAPTURE_MISMATCH";
+            metadata["physical_target"] = receipt;
+            var comparability = (JsonObject)receipt.DeepClone();
+            comparability["status"] = comparison.Matches ? "MATCHED" : "MISMATCH";
+            metadata["target_comparability"] = comparability;
+            if (capture is not null)
+            {
+                capture["raw_raster"] = new JsonObject
+                {
+                    ["width"] = comparison.Actual.Width, ["height"] = comparison.Actual.Height,
+                    ["unit"] = unit, ["coordinate_space"] = space,
+                    ["raster_source"] = capture["method"]!.DeepClone(), ["bounds_source"] = boundsSource,
+                };
+            }
+        }
+
+        private static async Task<CallToolResult> CallLegacyAnnotatedScreenshotAsync(Dictionary<string, JsonElement> args,
+            string state, LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session,
+            Func<bool> current, NativeUi.StealthRestoreHandoff handoff, CancellationToken token)
+        {
+            scope.InvalidateAnnotation();
+            if (!TryReadLegacyAnnotation(args, out var options))
+                return LegacyError("Invalid annotated screenshot arguments.", state);
+            RetainedWindowScreenshot? image;
+            try
+            {
+                await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
+                image = await binding.CaptureObservedWindowPngAsync(scope.InitialStateWindow,
+                    scope.WindowExplicitlySelected ? scope.Window : null, options, rejectProbablyBlack: true,
+                    current, handoff, ObservedWindowScreenshot.ConfiguredQuality, token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException)
+            {
+                return LegacyError("Could not encode or retain the annotated window.", state);
+            }
+            if (image is null)
+                return LegacyError("No usable nonactivating raster and stable marks are available for the originally observed window.", state);
+
+            var delivered = false;
+            try
+            {
+                if (image.Annotation is not { } annotation || image.HdFile is not { } hd || !image.IsCurrent())
+                    return LegacyError("Window authority changed before annotation delivery.", state);
+                var compact = options.Annotation!.Value.Compact;
+                var elements = new JsonArray();
+                for (var index = 0; index < annotation.Marks.Length; index++)
+                {
+                    var mark = annotation.Marks[index];
+                    var id = index + 1;
+                    if (compact)
+                    {
+                        var label = mark.Name.Length != 0 ? mark.Name : mark.AutomationId.Length != 0 ? mark.AutomationId : mark.Type;
+                        elements.Add(id.ToString(CultureInfo.InvariantCulture) + ": " + label);
+                    }
+                    else
+                    {
+                        elements.Add(new JsonObject { ["id"] = id, ["name"] = mark.Name,
+                            ["type"] = mark.Type, ["automationId"] = mark.AutomationId });
+                    }
+                }
+                var generation = scope.NextAnnotationGeneration;
+                var metadata = new JsonObject
+                {
+                    ["width"] = image.Width,
+                    ["height"] = image.Height,
+                    ["preview_width"] = image.Width,
+                    ["format"] = image.Format,
+                    ["state"] = state,
+                    ["elements"] = elements,
+                    ["element_count"] = elements.Count,
+                    ["generation"] = generation,
+                    ["hd_path"] = hd.CommittedPath,
+                    ["sha256"] = hd.CommitResult!.Descriptor!.Sha256,
+                    ["preview_sha256"] = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
+                    ["method"] = image.Provenance["captureMethod"]!.DeepClone(),
+                    ["hwnd"] = annotation.Hwnd,
+                    ["process_id"] = annotation.Target.ProcessId,
+                    ["window_bounds"] = image.Provenance["windowBounds"]!.DeepClone(),
+                    ["dpi"] = annotation.Dpi,
+                };
+                var result = new CallToolResult
+                {
+                    ResultType = "complete",
+                    Content = [
+                        new ImageContentBlock { Data = Encoding.UTF8.GetBytes(Convert.ToBase64String(image.Preview)), MimeType = "image/webp" },
+                        new TextContentBlock { Text = metadata.ToJsonString() }],
+                };
+                delivered = scope.TryPublishAnnotation(generation, annotation, session, image.IsCurrent);
+                return delivered ? result : LegacyError("Window authority changed before annotation delivery.", state);
+            }
+            finally
+            {
+                if (!delivered) await image.DiscardAsync().ConfigureAwait(false);
+            }
+        }
+
+        private static CallToolResult LegacyBitBltOutcomeUnknown(ObservedBitBltOutcomeUnknownException error, string state) =>
+            RememberUiAction(LegacyUncertainError(error.Message, state), error.Message);
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken,
@@ -952,6 +1233,7 @@ internal static partial class Program
                 }
                 if (IsWindowStateTool(name))
                 {
+                    scope.InvalidateAnnotation();
                     var title = args.TryGetValue("window_title", out var raw) ? raw.GetString() : null;
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
@@ -974,36 +1256,189 @@ internal static partial class Program
                 if (name == "ui_snapshot")
                     return await CallLegacySnapshotAsync(LegacySnapshotArguments(args), state, scope, binding, Current,
                         cancellation.Token).ConfigureAwait(false);
-                if (scope.Selection is not { } selected || !Current())
-                    return LegacyError("Find the element in the original window first.", state);
-                if (!TryReadLegacyWpfWidth(args, out var maxWidth)) return LegacyError("Invalid screenshot width.", state);
-                var image = await binding.CaptureObservedWindowPngAsync(selected, maxWidth, slot.LegacyStealthEffective,
-                    Current, Handoff, cancellation.Token).ConfigureAwait(false);
-                if (!Current()) return LegacyError("Window authority changed before image delivery.", state);
-                if (image is null) return LegacyError(slot.LegacyStealthEffective
-                    ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."
-                    : "No PNG is available for the originally observed window.", state);
-                var source = image["provenance"]!;
-                var metadata = JsonSerializer.Serialize(new
+                if (name == "ui_take_annotated_screenshot")
                 {
-                    width = source["width"],
-                    height = source["height"],
-                    preview_width = source["width"],
-                    format = "png",
-                    evidence_grade = "preview_only",
-                    state,
-                    hwnd = source["hwnd"],
-                    process_id = source["processId"],
-                    sha256 = image["sha256"]
-                });
-                var resultImage = new CallToolResult
+                    await slot.WaitForStealthRestoreAsync(cancellation.Token).ConfigureAwait(false);
+                    return await CallLegacyAnnotatedScreenshotAsync(args, state, scope, binding, session, Current, Handoff, cancellation.Token).ConfigureAwait(false);
+                }
+                if (!TryReadLegacyScreenshot(args, out var options))
+                    return LegacyError("Invalid screenshot arguments.", state);
+                var compositorRoute = options.Route == ScreenshotRoute.CompositorFallback;
+                CallToolResult ProvenanceUnavailable(string error = "Physical capture provenance is unavailable for the selected window")
                 {
-                    ResultType = "complete",
-                    Content = [
-                    new ImageContentBlock { Data = Encoding.UTF8.GetBytes(image["pngBase64"]!.GetValue<string>()), MimeType = "image/png" },
-                    new TextContentBlock { Text = metadata }]
-                };
-                return Current() ? resultImage : LegacyError("Window authority changed before image delivery.", state);
+                    return Result(new
+                    {
+                        error, state, code = "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE",
+                        next_actions = LegacyActions(state),
+                        message = $"Error: {error}. Try one of the suggested next_actions.",
+                    }, false);
+                }
+                var quality = ObservedWindowScreenshot.ConfiguredQuality;
+                var previouslyObservedWindow = scope.Window;
+                RetainedWindowScreenshot? image;
+                try
+                {
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    image = await binding.CaptureObservedWindowPngAsync(scope.InitialStateWindow,
+                        scope.WindowExplicitlySelected ? scope.Window : null, options, slot.LegacyStealthEffective,
+                        Current, Handoff, quality, cancellation.Token, previouslyObservedWindow).ConfigureAwait(false);
+                }
+                catch (ObservedBitBltOutcomeUnknownException error)
+                {
+                    return LegacyBitBltOutcomeUnknown(error, state);
+                }
+                catch (ObservedCompositorRefusalException error)
+                {
+                    return ProvenanceUnavailable(error.Message);
+                }
+                catch (ArgumentOutOfRangeException error) when (error.ParamName == nameof(options))
+                {
+                    return LegacyError("Crop rectangle must be within the original raster bounds.", state);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                    DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException)
+                {
+                    return LegacyError("Could not encode or retain the captured window.", state);
+                }
+                if (image is null)
+                {
+                    if (options.Target.HasValue || compositorRoute) return ProvenanceUnavailable();
+                    if (!Current()) return LegacyError("Window authority changed before image delivery.", state);
+                    return LegacyError(slot.LegacyStealthEffective
+                        ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."
+                        : "No PNG is available for the originally observed window.", state);
+                }
+                var delivered = false;
+                try
+                {
+                    var source = image.Provenance;
+                    var guardedReceipt = source["method"] is not null;
+                    var method = (source["method"] ?? source["captureMethod"])!;
+                    var compositorFrame = compositorRoute && method.GetValue<string>() == "WindowsGraphicsCapture";
+                    var typedBitBltFrame = !compositorRoute && method.GetValue<string>() == "BitBlt";
+                    var grade = image.RawFile is null ? "preview_only" : typedBitBltFrame ? "typed_bitblt_fallback" :
+                        compositorFrame ? "compositor_window_raster" : "lossless_raster";
+                    var metadata = new JsonObject
+                    {
+                        ["width"] = image.Width,
+                        ["height"] = image.Height,
+                        ["preview_width"] = image.Width,
+                        ["format"] = image.Format,
+                        ["evidence_grade"] = grade,
+                        ["state"] = state,
+                        ["hwnd"] = source["hwnd"]!.DeepClone(),
+                        ["process_id"] = source[guardedReceipt ? "process_id" : "processId"]!.DeepClone(),
+                        ["preview_sha256"] = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
+                    };
+                    if (image.HdFile is { } hd)
+                    {
+                        metadata["hd_path"] = hd.CommittedPath;
+                        metadata["sha256"] = hd.CommitResult!.Descriptor!.Sha256;
+                    }
+                    if (options.Evidence)
+                    {
+                        var dpi = source["dpi"]!.GetValue<int>();
+                        metadata["method"] = method.DeepClone();
+                        if (typedBitBltFrame && slot.LegacyStealthEffective) metadata["mode"] = "flash-focus";
+                        if (source[guardedReceipt ? "flags" : "printWindowFlags"] is { } flags) metadata["flags"] = flags.DeepClone();
+                        var clientRect = source[guardedReceipt ? "client_rect" : "clientRect"]!;
+                        var windowBounds = source[guardedReceipt ? "window_bounds" : "windowBounds"]!;
+                        if (guardedReceipt && !typedBitBltFrame && !compositorRoute)
+                        {
+                            static JsonObject Edges(JsonNode bounds) => new()
+                            {
+                                ["left"] = bounds["left"]!.DeepClone(), ["top"] = bounds["top"]!.DeepClone(),
+                                ["right"] = bounds["right"]!.DeepClone(), ["bottom"] = bounds["bottom"]!.DeepClone(),
+                            };
+                            clientRect = Edges(clientRect);
+                            windowBounds = Edges(windowBounds);
+                        }
+                        metadata["client_rect"] = clientRect.DeepClone();
+                        metadata["window_bounds"] = windowBounds.DeepClone();
+                        metadata["dpi"] = dpi;
+                        JsonObject? captureMetadata = null;
+                        if (image.RawFile is { } raw)
+                        {
+                            var rawWidth = source["width"]!.GetValue<int>();
+                            var rawHeight = source["height"]!.GetValue<int>();
+                            var scale = dpi / 96.0;
+                            captureMetadata = new JsonObject
+                            {
+                                ["method"] = method.DeepClone(),
+                                ["hwnd"] = source["hwnd"]!.DeepClone(),
+                                ["client_rect"] = clientRect.DeepClone(),
+                                ["dpi"] = dpi,
+                                ["dpi_scale"] = scale,
+                                ["physical_width"] = rawWidth,
+                                ["physical_height"] = rawHeight,
+                                ["logical_width"] = rawWidth / scale,
+                                ["logical_height"] = rawHeight / scale,
+                            };
+                            metadata["capture_metadata"] = captureMetadata;
+                            metadata["retention"] = "stop_cleanup_or_stale_gc_after_4h";
+                            metadata["raw_path"] = raw.CommittedPath;
+                            metadata["raw_sha256"] = raw.CommitResult!.Descriptor!.Sha256;
+                            metadata["raw_mime"] = raw.MediaType;
+                            metadata["raw_width"] = rawWidth;
+                            metadata["raw_height"] = rawHeight;
+                        }
+                        if (compositorRoute || typedBitBltFrame)
+                        {
+                            foreach (var key in new[] { "fallback", "fallback_reason", "authority", "capture_authority", "source_api", "rop", "alternate_attempts",
+                                "printwindow_classification", "printwindow_variance", "printwindow_analysis", "variance",
+                                "capture_policy", "window_bounds", "capture_stability", "foreground", "bridge_assembly", "compositor" })
+                            {
+                                if (source[key] is not { } detail) continue;
+                                if (key != "window_bounds") metadata[key] = detail.DeepClone();
+                                if (captureMetadata is not null) captureMetadata[key] = detail.DeepClone();
+                            }
+                            if ((compositorFrame || typedBitBltFrame) && captureMetadata is not null)
+                                captureMetadata["evidence_grade"] = grade;
+                            if (typedBitBltFrame && captureMetadata is not null)
+                            {
+                                captureMetadata["process_id"] = source["process_id"]!.DeepClone();
+                                if (!image.Comparison.HasValue)
+                                    captureMetadata["raw_raster"] = new JsonObject
+                                    {
+                                        ["width"] = source["width"]!.DeepClone(), ["height"] = source["height"]!.DeepClone(),
+                                        ["unit"] = "physical_px", ["coordinate_space"] = "window", ["raster_source"] = "BitBlt",
+                                        ["bounds_source"] = "GetWindowRect",
+                                    };
+                            }
+                        }
+                        if (image.Comparison is { } comparison)
+                            AddScreenshotComparison(metadata, captureMetadata, comparison, compositorFrame);
+                        else
+                            metadata["target_comparability"] = new JsonObject { ["status"] = "UNASSERTED" };
+
+                        if (image.CropFile is { } cropped && options.Crop is { } crop)
+                        {
+                            metadata["crop_path"] = cropped.CommittedPath;
+                            metadata["crop_sha256"] = cropped.CommitResult!.Descriptor!.Sha256;
+                            metadata["crop_rect"] = new JsonObject
+                            {
+                                ["x"] = crop.X, ["y"] = crop.Y, ["width"] = crop.Width, ["height"] = crop.Height,
+                            };
+                            metadata["crop_width"] = crop.Width;
+                            metadata["crop_height"] = crop.Height;
+                        }
+                    }
+                    var result = new CallToolResult
+                    {
+                        ResultType = "complete",
+                        Content = [
+                            new ImageContentBlock { Data = Encoding.UTF8.GetBytes(Convert.ToBase64String(image.Preview)), MimeType = "image/webp" },
+                            new TextContentBlock { Text = metadata.ToJsonString() }]
+                    };
+                    if (!image.IsCurrent()) return options.Target.HasValue || compositorRoute ? ProvenanceUnavailable() :
+                        LegacyError("Window authority changed before image delivery.", state);
+                    delivered = true;
+                    return result;
+                }
+                finally
+                {
+                    if (!delivered) await image.DiscardAsync().ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (monitorRead && !cancellationToken.IsCancellationRequested && scope.Retirement.IsCancellationRequested)
             {

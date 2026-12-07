@@ -135,13 +135,13 @@ def png(color, target):
 
 def test_png_must_contain_target_marker_bound_to_original_bytes_and_hwnd():
     assert (
-        png_result(png(MARKER, TARGET), TARGET, candidate=True, expected_size=(390, 250))["status"]
+        png_result(png(MARKER, TARGET), TARGET, candidate=True, expected_size=(390, 250), archived_inline=True)["status"]
         == "marker-decoded"
     )
     with pytest.raises(ValueError, match="debuggee marker"):
-        png_result(png((184, 50, 108), TARGET), TARGET, candidate=True, expected_size=(390, 250))
+        png_result(png((184, 50, 108), TARGET), TARGET, candidate=True, expected_size=(390, 250), archived_inline=True)
     with pytest.raises(ValueError, match="admitted window"):
-        png_result(png(MARKER, ORIGINAL), TARGET, candidate=True, expected_size=(390, 250))
+        png_result(png(MARKER, ORIGINAL), TARGET, candidate=True, expected_size=(390, 250), archived_inline=True)
 
 
 def test_released_webp_preview_and_hd_png_are_distinct_original_artifacts(tmp_path):
