@@ -64,7 +64,8 @@ internal sealed class OutboundMcpFrameGate
                 return;
             }
             var send = next(context, CancellationToken.None);
-            if (!send.IsCompleted && context.JsonRpcMessage is JsonRpcNotification { Method: NotificationMethods.ProgressNotification })
+            if (!send.IsCompleted && context.JsonRpcMessage is JsonRpcNotification
+                { Method: NotificationMethods.ProgressNotification or LegacyBuildLog.LoggingMessageNotification })
             {
                 handedOff = true;
                 var failure = await FinishAndReleaseAsync(send).WaitAsync(cancellationToken).ConfigureAwait(false);

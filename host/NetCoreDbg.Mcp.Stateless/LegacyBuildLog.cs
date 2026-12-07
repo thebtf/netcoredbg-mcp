@@ -12,7 +12,7 @@ namespace NetCoreDbg.Mcp.Stateless;
 internal sealed class LegacyBuildLog
 {
     internal const int MaximumLines = 500;
-    private const string LoggingMessageNotification = "notifications/message";
+    internal const string LoggingMessageNotification = "notifications/message";
     private static readonly TimeSpan NotificationTimeout = TimeSpan.FromSeconds(2);
 
     private readonly McpServer? _server;
