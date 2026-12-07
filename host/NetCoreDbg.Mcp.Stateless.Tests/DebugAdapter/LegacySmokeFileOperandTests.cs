@@ -96,6 +96,47 @@ public sealed class LegacySmokeFileOperandTests
         Assert.Equal(("FAIL", alias, null), ((string?)observed["status"], (string?)observed["resolved_path"], (string?)observed["value"]));
     }
 
+    [Theory]
+    [InlineData("expected", true, "after", "PASS")]
+    [InlineData("expect", true, "after", "PASS")]
+    [InlineData("expected", false, "after", "FAIL")]
+    [InlineData("expected", true, "before", "FAIL")]
+    public async Task FileJson_AssertExpectedOnlyAfter(string expectationKey, bool beforeExists, string expected, string status)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        using var files = new FileFixture();
+        var beforePath = beforeExists
+            ? files.Write("before.json", """{"value":"before"}""")
+            : files.PathFor("before.json");
+        var afterPath = files.Write("after.json", """{"value":"after"}""");
+        var beforeProbe = Probe(beforePath);
+        beforeProbe["phase"] = "before";
+        beforeProbe[expectationKey] = expected;
+        var afterProbe = Probe(afterPath);
+        afterProbe[expectationKey] = expected;
+        var plan = Plan(beforeProbe);
+        var transition = plan["cases"]![0]!["transitions"]![0]!;
+        transition["probes"]!.AsArray().Add(afterProbe);
+        transition["action"] = new JsonObject { ["kind"] = "noop" };
+
+        var result = await Run(plan);
+
+        var observed = result["cases"]![0]!["transitions"]![0]!;
+        var before = Assert.Single(observed["probes"]!["before"]!.AsArray())!;
+        var after = Assert.Single(observed["probes"]!["after"]!.AsArray())!;
+        Assert.Equal(beforeExists ? "PASS" : "FAIL", (string?)before["status"]);
+        Assert.Equal(beforeExists ? "before" : null, (string?)before["value"]);
+        Assert.Equal(beforeExists ? null : "json file missing", (string?)before["reason"]);
+        if (beforeExists) Assert.Equal(expected, (string?)before["expected"]);
+        else Assert.Equal("file", (string?)before["missing_side"]);
+        Assert.Equal("noop", (string?)Assert.Single(observed["actions"]!.AsArray())!["route"]);
+        Assert.Equal(("after", expected), ((string?)after["value"], (string?)after["expected"]));
+        Assert.Equal(expected == "after" ? "PASS" : "FAIL", (string?)after["status"]);
+        Assert.Equal(expected == "after" ? null : "expected value did not match", (string?)after["reason"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]!["status"]);
+    }
+
     private static JsonObject Probe(string path, string? jsonPath = "$.value") => new()
     {
         ["kind"] = "file.json", ["phase"] = "after", ["path"] = path, ["jsonpath"] = jsonPath
