@@ -182,8 +182,8 @@ internal static partial class Program
                 "unknown" when NativeUiActionContract.IsGridGesture(kind) => UnknownGridGestureText(result["result"] as JsonObject),
                 "unknown" => UnknownActionText(kind),
                 "succeeded" => AcknowledgedUiAction,
-                "blocked" when NativeUiActionContract.IsGridGesture(kind) && result["result"]?["ensure_visible_result"] is JsonObject =>
-                    "The row gesture was skipped. See the viewport receipt before retrying.",
+                "blocked" when NativeUiActionContract.IsGridGesture(kind) && result["result"] is JsonObject gridReceipt =>
+                    BlockedGridGestureText(gridReceipt),
                 "blocked" or "refused" => "This request was refused without applying the action.",
                 "failed" => "The provider reported a failure on the original request. Do not automatically retry.",
                 _ => UnknownActionText(kind),
@@ -199,6 +199,16 @@ internal static partial class Program
 
         private static string RefusalText(JsonObject result) =>
             NativeUiActionRefusals.Describe(NativeUiActionContract.ReadCode(result));
+
+        private static string BlockedGridGestureText(JsonObject receipt)
+        {
+            if (receipt["cursor_moved"]?.GetValue<bool>() == true || receipt["cursor_effect_unconfirmed"]?.GetValue<bool>() == true ||
+                receipt["foreground_activation_requested"]?.GetValue<bool>() == true)
+                return "No row gesture buttons were dispatched. See the foreground, cursor, or viewport receipt before retrying.";
+            return receipt["ensure_visible_result"] is JsonObject
+                ? "The row gesture was skipped. See the viewport receipt before retrying."
+                : "This request was refused without applying the action.";
+        }
 
         private static string UnknownGridGestureText(JsonObject? receipt)
         {

@@ -62,17 +62,18 @@ internal sealed partial class NativeUiActionCommand
         if (_gridGesture is not { RevealAttempted: false, Target: null } prepared || !connected())
             return GestureSkipped("the reveal permit is no longer current");
         prepared.RevealAttempted = true;
+        var dispatched = false;
         var dpi = SetThreadDpiAwarenessContext(new nint(-4));
         if (dpi == 0) return GestureSkipped("physical screen coordinates are unavailable");
         try
         {
             if (!Current()) return GestureSkipped("the original grid scope changed before reveal");
-            var result = GridCommands.RevealGestureRow(prepared.Grid, NewScope, Current, _request.GridRequest!,
-                prepared.InitialRow, out var visible);
+            var result = GridCommands.RevealGestureRow(prepared.Grid, NewScope, Current, connected, _request.GridRequest!,
+                prepared.InitialRow, out dispatched, out var visible);
             prepared.Visibility = result;
-            if (result?["viewport_effect_unconfirmed"]?.GetValue<bool>() == true || result is null)
+            if (dispatched && (result is null || result["viewport_effect_unconfirmed"]?.GetValue<bool>() == true))
                 return GestureUnconfirmed(viewport: true);
-            if (visible is not { } confirmed || NativeUiActionContract.ReadStatus(result) != "PASS")
+            if (result is null || visible is not { } confirmed || NativeUiActionContract.ReadStatus(result) != "PASS")
                 return GestureSkipped("the requested row could not be revealed");
             if (!Current() || GridCommands.ResolveGestureRow(prepared.Grid, NewScope(), _request.GridRequest!, out var row) is not null ||
                 row is null || !GridCommands.MatchesRevealedGestureRow(row, confirmed))
@@ -81,7 +82,8 @@ internal sealed partial class NativeUiActionCommand
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            return prepared.Visibility is null ? GestureUnconfirmed(viewport: true) : GestureSkipped("the revealed row could not be bound");
+            return dispatched && prepared.Visibility is null ? GestureUnconfirmed(viewport: true) :
+                GestureSkipped("the revealed row could not be bound");
         }
         finally { _ = SetThreadDpiAwarenessContext(dpi); }
 
@@ -92,12 +94,14 @@ internal sealed partial class NativeUiActionCommand
     {
         if (Interlocked.Exchange(ref _commitStarted, 1) != 0 || _gridGesture?.Target is not { } target)
             return GestureSkipped("the pointer permit is no longer current");
+        var effects = new Effects();
         var dpi = SetThreadDpiAwarenessContext(new nint(-4));
         if (dpi == 0) return GestureSkipped("physical screen coordinates are unavailable");
         try
         {
             var args = _request.GridRequest!;
             var payload = GridCommands.ProjectGesture(target, Text(args, "action")!, args);
+            AttachVisibility(payload);
             var gesture = _kind switch
             {
                 UiActionKind.GridRightClick => Gesture.Right,
@@ -105,19 +109,19 @@ internal sealed partial class NativeUiActionCommand
                 _ => Gesture.Left,
             };
             var response = Apply(gesture, _hwnd, _process.Id, target.Screen, target.Receiver,
-                StillReceives, () => TryLiveGrid(out _), connected, () => payload);
+                StillReceives, () => TryLiveGrid(out _), connected, () => payload, effects: effects);
             switch (NativeUiActionContract.ReadStatus(response))
             {
                 case "complete":
-                    AttachVisibility(payload);
+                    response.Remove("data");
                     return Succeeded(payload);
                 case "unknown":
-                    var unknown = GestureUnconfirmed(viewport: false);
+                    var unknown = PointerOutcome(GestureUnconfirmed(viewport: false));
                     if (response["releaseAccepted"] is { } released)
                         unknown["result"]!["release_accepted"] = released.DeepClone();
                     return unknown;
                 default:
-                    return GestureSkipped(NativeUiActionContract.ReadMessage(response) ?? "the pointer target was not admitted");
+                    return PointerOutcome(GestureSkipped(NativeUiActionContract.ReadMessage(response) ?? "the pointer target was not admitted"));
             }
 
             bool StillReceives()
@@ -129,9 +133,20 @@ internal sealed partial class NativeUiActionCommand
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            return GestureUnconfirmed(viewport: false);
+            return PointerOutcome(effects.ButtonsSubmitted ? GestureUnconfirmed(viewport: false) :
+                GestureSkipped("the row gesture could not be prepared for button dispatch"));
         }
         finally { _ = SetThreadDpiAwarenessContext(dpi); }
+
+        JsonObject PointerOutcome(JsonObject reply)
+        {
+            var report = (JsonObject)reply["result"]!;
+            if (effects.ForegroundRequested) report["foreground_activation_requested"] = true;
+            if (effects.ForegroundChanged) report["foreground_changed"] = true;
+            if (effects.CursorMoved is true) report["cursor_moved"] = true;
+            if (effects.CursorMoved is null) report["cursor_effect_unconfirmed"] = true;
+            return reply;
+        }
     }
 
     private JsonObject PreparePointer(AutomationElement grid, GridCommands.OwnedRowBinding row, bool readVisible)

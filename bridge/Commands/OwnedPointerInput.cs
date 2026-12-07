@@ -57,6 +57,14 @@ internal static class OwnedPointerInput
 
     internal readonly record struct Receiver(nint Hwnd, Rect Bounds);
 
+    internal sealed class Effects
+    {
+        internal bool ForegroundRequested { get; set; }
+        internal bool ForegroundChanged { get; set; }
+        internal bool? CursorMoved { get; set; } = false;
+        internal bool ButtonsSubmitted { get; set; }
+    }
+
     internal static Receiver? Pin(nint hwnd, int pid, Point point)
     {
         if (MonitorFromPoint(point, 0) == 0 || !IsWindowVisible(hwnd) || IsIconic(hwnd) ||
@@ -67,26 +75,18 @@ internal static class OwnedPointerInput
 
     internal static JsonObject Apply(Gesture gesture, nint hwnd, int pid, Point point, Receiver receiver,
         Func<bool> stillReceives, Func<bool> prepareActivation, Func<bool> connected, Func<JsonObject> complete,
-        bool stealth = false, Func<nint, bool>? priorCurrent = null, Action? activationRequested = null,
-        bool requireBothButtons = true)
+        nint? pinnedForeground = null, Func<nint, bool>? priorCurrent = null, Action? activationRequested = null,
+        bool requireBothButtons = true, Effects? effects = null)
     {
         bool ButtonsFree() => GetAsyncKeyState(1) >= 0 && (!requireBothButtons || GetAsyncKeyState(2) >= 0);
         bool BeforeInput() => connected() && stillReceives() && Pin(hwnd, pid, point) == receiver && ButtonsFree();
-        if (!BeforeInput()) return Failed(Refused);
-        var foreground = GetForegroundWindow();
-        if (foreground != hwnd)
-        {
-            if (!prepareActivation() || !BeforeInput() || GetForegroundWindow() != foreground ||
-                priorCurrent?.Invoke(foreground) == false) return Failed(Refused);
-            if (!Activate(hwnd, foreground, attach: !stealth, () => GetForegroundWindow() == foreground &&
-                GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected())) return Failed(Refused);
-            activationRequested?.Invoke();
-            var settle = Stopwatch.StartNew();
-            while (GetForegroundWindow() != hwnd && BeforeInput() && settle.ElapsedMilliseconds < 750)
-                Thread.Sleep(10);
-        }
-        bool InFront() => GetForegroundWindow() == hwnd && GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
-        if (!BeforeInput() || !InFront() || !SetPhysicalCursorPos(point.X, point.Y)) return Failed(Refused);
+        if (!BeforeInput() || !PrepareForeground(hwnd, pinnedForeground, GetForegroundWindow, ActivateFrom)) return Failed(Refused);
+        if (!BeforeInput() || !InputUncaptured() || !InFront() || !ButtonsFree()) return Failed(Refused);
+        Point priorCursor = default;
+        if (effects is not null && !GetPhysicalCursorPos(out priorCursor)) return Failed(Refused);
+        if (!connected() || !SetPhysicalCursorPos(point.X, point.Y)) return Failed(Refused);
+        if (effects is not null)
+            effects.CursorMoved = GetPhysicalCursorPos(out var actual) ? priorCursor != actual : null;
         uint down = gesture == Gesture.Right ? 0x0008u : 0x0002u;
         uint up = gesture == Gesture.Right ? 0x0010u : 0x0004u;
         MouseInput[] input = gesture == Gesture.Double
@@ -95,12 +95,51 @@ internal static class OwnedPointerInput
         var size = Marshal.SizeOf<MouseInput>();
         return Dispatch(count, () =>
         {
-            if (!BeforeInput()) return false;
-            var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
-            return GetGUIThreadInfo(0, ref gui) && gui.Capture == 0 && (gui.Flags & 0x1e) == 0 &&
-                GetPhysicalCursorPos(out var current) && current == point && OwnedHit(hwnd, pid, point) == receiver.Hwnd &&
-                InFront() && ButtonsFree() && connected();
-        }, () => SendInput(count, input, size), () => SendInput(1, [Packet(up)], size) == 1, complete);
+            return BeforeInput() && InputUncaptured() && GetPhysicalCursorPos(out var current) && current == point &&
+                OwnedHit(hwnd, pid, point) == receiver.Hwnd && InFront() && ButtonsFree() && connected();
+        }, Submit, () => SendInput(1, [Packet(up)], size) == 1, complete);
+
+        bool ActivateFrom(nint foreground)
+        {
+            if (!prepareActivation() || !BeforeInput() || GetForegroundWindow() != foreground ||
+                priorCurrent?.Invoke(foreground) == false) return false;
+            if (!Activate(hwnd, foreground, attach: pinnedForeground is null, () => GetForegroundWindow() == foreground &&
+                GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected())) return false;
+            if (effects is not null) effects.ForegroundRequested = true;
+            activationRequested?.Invoke();
+            var settle = Stopwatch.StartNew();
+            while (!InFront() && BeforeInput() && settle.ElapsedMilliseconds < 750)
+                Thread.Sleep(10);
+            return true;
+        }
+
+        bool InFront()
+        {
+            if (GetForegroundWindow() != hwnd || GetWindowThreadProcessId(hwnd, out var owner) == 0 || owner != (uint)pid) return false;
+            if (effects is { ForegroundRequested: true }) effects.ForegroundChanged = true;
+            return true;
+        }
+
+        uint Submit()
+        {
+            if (effects is not null) effects.ButtonsSubmitted = true;
+            var accepted = SendInput(count, input, size);
+            if (effects is not null) effects.ButtonsSubmitted = accepted != 0;
+            return accepted;
+        }
+    }
+
+    private static bool PrepareForeground(nint hwnd, nint? pinnedForeground, Func<nint> readForeground, Func<nint, bool> activate)
+    {
+        var foreground = readForeground();
+        if (pinnedForeground is nint original && foreground != original) return false;
+        return foreground == hwnd || activate(foreground);
+    }
+
+    private static bool InputUncaptured()
+    {
+        var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        return GetGUIThreadInfo(0, ref gui) && gui.Capture == 0 && (gui.Flags & 0x1e) == 0;
     }
 
     internal static bool Activate(nint hwnd, nint foreground, bool attach, Func<bool> current)

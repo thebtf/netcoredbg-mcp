@@ -283,8 +283,8 @@ internal static partial class NativePhysicalClick
                 }, hwnd, pid, screen, receiver,
                     () => holds() && pinned?.StillReceives() != false, prepareActivation, connected,
                     () => gesture is null ? Completed(point) : Completed(gesture, point),
-                    stealth, prior is null ? null : prior.IsCurrentForeground, () => requested = true,
-                    requireBothButtons: gesture is not null);
+                    pinnedForeground: stealth ? foreground : null, priorCurrent: prior is null ? null : prior.IsCurrentForeground,
+                    activationRequested: () => requested = true, requireBothButtons: gesture is not null);
                 // Let the queued batch settle before voluntarily changing foreground. This is not a delivery receipt.
                 if (flash && (string?)result["status"] is "complete" or "unknown") Thread.Sleep(30);
             }

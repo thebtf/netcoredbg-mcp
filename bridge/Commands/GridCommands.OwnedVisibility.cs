@@ -23,7 +23,8 @@ public static partial class GridCommands
         Func<bool> gridCurrent, JsonObject request) => EnsureOwnedVisible(grid, newScope, gridCurrent, request, null, out _, out _);
 
     private static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
-        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow, bool allowMovement = true)
+        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow,
+        bool allowMovement = true, Func<bool>? connected = null)
     {
         dispatched = false;
         visibleRow = null;
@@ -222,11 +223,13 @@ public static partial class GridCommands
             void Dispatch(string effect, Action invoke)
             {
                 phase = "dispatch";
-                RequireCurrent();
-                attempted = true;
-                lastEffect = effect;
-                confirmationRead = 0;
-                invoke();
+                if (!TryDispatchOwnedViewport(gridCurrent, connected, () =>
+                {
+                    attempted = true;
+                    lastEffect = effect;
+                    confirmationRead = 0;
+                    invoke();
+                })) throw new OwnedVisibilityEvidenceException("grid_not_current");
                 if (settleMs > 0)
                     Thread.Sleep(settleMs);
             }
@@ -319,6 +322,13 @@ public static partial class GridCommands
         {
             dispatched = attempted;
         }
+    }
+
+    private static bool TryDispatchOwnedViewport(Func<bool> gridCurrent, Func<bool>? connected, Action invoke)
+    {
+        if (!gridCurrent() || connected?.Invoke() == false) return false;
+        invoke();
+        return true;
     }
 
     private static JsonObject? ResolveOwnedVisibleRow(AutomationElement grid, GridReadScope scope, JsonObject request,

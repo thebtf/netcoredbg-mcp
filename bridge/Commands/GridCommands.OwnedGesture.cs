@@ -25,8 +25,9 @@ public static partial class GridCommands
         refusal is not null && NativeUiGridContract.Text(refusal, "reason") == "grid row is not visible";
 
     internal static JsonObject? RevealGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
-        JsonObject request, OwnedRowBinding? original, out (int[] Id, JsonObject Row)? visible) =>
-        EnsureOwnedVisible(grid, newScope, current, request, original, out _, out visible);
+        Func<bool> connected, JsonObject request, OwnedRowBinding? original, out bool dispatched,
+        out (int[] Id, JsonObject Row)? visible) =>
+        EnsureOwnedVisible(grid, newScope, current, request, original, out dispatched, out visible, connected: connected);
 
     internal static JsonObject? ConfirmVisibleGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
         JsonObject request, OwnedRowBinding original, out (int[] Id, JsonObject Row)? visible) =>
@@ -49,8 +50,13 @@ public static partial class GridCommands
             foreach (var candidate in new GridRow(element.FrameworkAutomationElement).Cells)
             {
                 scope.Admit(candidate);
-                if (!candidate.Patterns.GridItem.TryGetPattern(out var item) ||
-                    !item.Column.TryGetValue(out var col) || col < 0 ||
+                if (!candidate.Patterns.GridItem.TryGetPattern(out var item))
+                {
+                    if (candidate.Properties.FrameworkId.ValueOrDefault == "WPF" &&
+                        candidate.Properties.ClassName.ValueOrDefault == "DataGridDetailsPresenter") continue;
+                    return null;
+                }
+                if (!item.Column.TryGetValue(out var col) || col < 0 ||
                     !item.Row.TryGetValue(out var index) || index < 0 || index != row.LogicalIndex ||
                     !item.ContainingGrid.TryGetValue(out var container) || container is null ||
                     !MatchesOwnedGrid(container, gridId, scope) || !OwnsGestureAncestry(candidate, element, scope, passive: false))
@@ -142,11 +148,13 @@ public static partial class GridCommands
         {
             case "right_click_row":
                 payload["click_kind"] = "right";
-                payload["right_clicked"] = result["rightClicked"] = true;
+                payload["right_clicked"] = true;
+                result["rightClicked"] = true;
                 break;
             case "double_click_row":
                 payload["click_kind"] = "double";
-                payload["double_clicked"] = result["doubleClicked"] = true;
+                payload["double_clicked"] = true;
+                result["doubleClicked"] = true;
                 break;
             default: result["clicked"] = true; break;
         }
