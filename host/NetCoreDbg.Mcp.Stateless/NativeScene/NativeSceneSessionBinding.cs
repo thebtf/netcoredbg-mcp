@@ -109,7 +109,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     private void OnUiInvokeAuthorityRevoked(NetCoreDbgSession _) => _uiInvoke.Retire();
 
     internal Task<JsonObject> InvokeAsync(string automationId, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
-        JsonObject? expectedTarget = null, bool observed = false, JsonObject? legacyNamedSelector = null)
+        JsonObject? expectedTarget = null, bool observed = false, JsonObject? legacySelector = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return Task.FromResult(NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observed));
@@ -130,9 +130,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
             session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
             TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
-        if (legacyNamedSelector is not null)
+        if (legacySelector is not null)
             return observed && expectedTarget is not null
-                ? _uiInvoke.InvokeLegacyNamedAsync(bridgePath, target, hwnd, automationId, legacyNamedSelector, expectedTarget, Current, cancellationToken)
+                ? _uiInvoke.InvokeLegacySelectorAsync(bridgePath, target, hwnd, automationId, legacySelector, expectedTarget, Current, cancellationToken)
                 : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", observed));
         return _uiInvoke.InvokeAsync(bridgePath, target, hwnd, automationId, Current, cancellationToken, expectedTarget, observed);
     }
@@ -217,6 +217,21 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
                 AnchorCurrent(), handoff, token);
+    }
+
+    internal Task<JsonObject> KeySequenceAsync(JsonObject sequence, JsonObject? selected, InitialStateRoot? initial, bool stealth,
+        Func<bool> current, CancellationToken token)
+    {
+        Task<JsonObject> Deny(string reason) => Task.FromResult(NativeKeySequence.Refused(reason));
+        if (_bridgePath is null) return Task.FromResult(NativeKeySequence.Unsupported());
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() ||
+            !TryGetBridgePath(out var bridge) || _session is not { } session || initial is not { Packaged: true } ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !target.Equals(initial.Target) || !TryGetBoundWindowHandle(out var hwnd))
+            return Deny("The original debuggee process and window could not be verified.");
+        return _uiInvoke.KeySequenceAsync(bridge, target, hwnd, sequence, selected ?? initial.Window, stealth,
+            () => Volatile.Read(ref _disposed) == 0 && current() &&
+                session.TryGetNativeUiInvokeTargetIdentity(out var live) && live.Equals(target) &&
+                TryGetBoundWindowHandle(out var bound) && hwnd == bound, token);
     }
 
     internal Task<JsonObject> ChangeThemeAsync(string mode, InitialStateRoot? initial, Func<bool> current, CancellationToken token)

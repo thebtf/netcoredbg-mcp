@@ -26,6 +26,7 @@ internal sealed class DiscoveryScene
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
     private readonly PointerScene? _pointer;
+    private readonly KeyboardScene? _keyboard;
     private readonly DiscoveryObservationWriter? _pointerWriter;
     private PatternScene? _patterns, _otherPatterns;
     private Button? _namedButton;
@@ -62,6 +63,7 @@ internal sealed class DiscoveryScene
     private DiscoveryScene(string directory, bool decoy, bool focus)
     {
         _directory = directory;
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS") == "1") _keyboard = new KeyboardScene();
         if (decoy)
         {
             _decoy = new DecoySceneState();
@@ -106,6 +108,8 @@ internal sealed class DiscoveryScene
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1") _main.ShowActivated = false;
             _main.Show();
             _main.UpdateLayout();
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY") == "1")
+                _keyboard?.ShowOwnedSibling(_main);
             _focus?.Start(_main);
             _theme?.Start(_main);
         }
@@ -134,6 +138,7 @@ internal sealed class DiscoveryScene
         }
         if (role == "main" && _pointer is not null)
             _pointer.AddControls(content);
+        if (role == "main") _keyboard?.AddControls(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             var heldInvoke = Guid.TryParseExact(Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_INVOKE"), "N", out var token)
@@ -211,7 +216,11 @@ internal sealed class DiscoveryScene
             window.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler((_, _) => ++_namedPointerDown), true);
             window.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, _) => ++_namedKeyDown), true);
         }
-        window.SourceInitialized += (_, _) => CaptureHandle(role, window);
+        window.SourceInitialized += (_, _) =>
+        {
+            CaptureHandle(role, window);
+            if (role == "main") _keyboard?.Bind(window);
+        };
         return window;
     }
 
@@ -341,7 +350,11 @@ internal sealed class DiscoveryScene
         };
         AutomationProperties.SetAutomationId(window, DiscoveryContract.DecoyWindowAutomationId);
         AutomationProperties.SetName(window, DiscoveryContract.DecoyTitle);
-        window.SourceInitialized += (_, _) => CaptureHandle("main", window);
+        window.SourceInitialized += (_, _) =>
+        {
+            CaptureHandle("main", window);
+            _keyboard?.Bind(window);
+        };
         window.Activated += (_, _) => Interlocked.Increment(ref state.ActivatedCount);
         window.PreviewKeyDown += (_, _) => Interlocked.Increment(ref state.KeyCount);
         window.AddHandler(Mouse.PreviewMouseDownEvent, new MouseButtonEventHandler((_, e) =>
@@ -727,6 +740,7 @@ internal sealed class DiscoveryScene
                 snapshot["pointer"] = witness;
                 snapshot["activationAllowed"] = _physicalActivationAllowed;
             }
+            if (_keyboard is not null) snapshot["keyboard"] = _keyboard.Snapshot();
             _writer.Write(snapshot, force);
             return;
         }
@@ -802,6 +816,7 @@ internal sealed class DiscoveryScene
             return;
         }
         if (_theme is not null) observation["theme"] = _theme.Observation();
+        if (_keyboard is not null) observation["keyboard"] = _keyboard.Snapshot();
         _writer.Write(observation, force);
     }
 }
