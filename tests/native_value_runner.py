@@ -611,6 +611,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             if witness.path.is_file():
                 shutil.copyfile(witness.path, out / "fixture.jsonl")
             save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
+                 "connection": {"pid": proc.pid, "observerPid": family.owner},
                  "calls": wire.calls, "target": witness.target, "nonce": nonce, "eof": eof, "forced": forced,
                  "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure,
                  evaluation_key: evaluation})

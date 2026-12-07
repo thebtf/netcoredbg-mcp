@@ -14,7 +14,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 
 import psutil
 
@@ -579,8 +579,8 @@ def worker_errors(row: dict, before: int, active_request: int, stop_reply: int, 
     return ["worker exit was not independently observed for the original PID and birth"]
 
 
-def cancel_errors(frames: list[dict], row: dict, marker: Path, recovery: Path, *, candidate: bool = False,
-                  after_marker: Path | None = None) -> list[str]:
+def cancel_errors(frames: list[dict], row: dict, marker: PurePath, recovery: PurePath, *, candidate: bool = False,
+                  after_marker: PurePath | None = None) -> list[str]:
     errors = []
     try:
         start, active, stop, terminal, restart, *results = cancel_wire(frames)
@@ -1031,27 +1031,32 @@ async def exercise_headless_input_policy(peer: smoke.Peer, project: Path, eviden
         run_id, result, envelope = await smoke.call(peer, DIRECT, {"plan": plan})
         row["scopes"][name] = {"validateRequestId": validation_id, "runRequestId": run_id, "value": nonce}
         try:
-            smoke.require(envelope["state"] == "idle" and result["status"] == "PASS" and result["action_count"] == 1
-                          and result["cleanup"]["status"] == "PASS" and "run_confidence" not in result,
-                          "Headless result was not successful or claimed unobserved operator confidence")
-            step, = result["baseline"]["steps"]
-            case, = result["cases"]
-            transition, = case["transitions"]
-            action, = transition["actions"]
-            probe, = transition["probes"]["after"]
-            smoke.require(case["id"] == "policy" and transition["id"] == "sample" and not transition["probes"]["before"]
-                          and probe["kind"] == "file.json" and probe["status"] == "PASS" and probe["value"] == nonce,
-                          "Wrong after observation from the independently written marker")
-            fields = {"input_policy": {"no_global_input": True}, "operator_isolated": True}
-            applied = {**fields, "input_classification": "BACKGROUND_SAFE", "physical_fallback_attempted": False}
-            smoke.require(all(result.get(k) == (v if plan_policy else None) for k, v in fields.items())
-                          and step["result"]["route"] == "noop"
-                          and all(step["result"].get(k) == (v if plan_policy else None) for k, v in applied.items())
-                          and action["route"] == "wait" and action["idle_ms"] == 1
-                          and all(action.get(k) == v for k, v in applied.items()),
-                          "Input policy was lost or applied outside its declared scope")
+            require_headless_policy(validation, result, envelope, plan_policy, nonce)
         except (KeyError, TypeError, ValueError) as exc:
             row["errors"].append(f"{name}: {exc}")
+
+
+def require_headless_policy(validation, result, envelope, plan_policy, nonce):
+    smoke.require(validation.get("can_run") is True and no_run(validation), "headless validation did not remain read-only")
+    smoke.require(envelope["state"] == "idle" and result["status"] == "PASS" and result["action_count"] == 1
+                  and result["cleanup"]["status"] == "PASS" and "run_confidence" not in result,
+                  "Headless result was not successful or claimed unobserved operator confidence")
+    step, = result["baseline"]["steps"]
+    case, = result["cases"]
+    transition, = case["transitions"]
+    action, = transition["actions"]
+    probe, = transition["probes"]["after"]
+    smoke.require(case["id"] == "policy" and transition["id"] == "sample" and not transition["probes"]["before"]
+                  and probe["kind"] == "file.json" and probe["status"] == "PASS" and probe["value"] == nonce,
+                  "Wrong after observation from the independently written marker")
+    fields = {"input_policy": {"no_global_input": True}, "operator_isolated": True}
+    applied = {**fields, "input_classification": "BACKGROUND_SAFE", "physical_fallback_attempted": False}
+    smoke.require(all(result.get(k) == (v if plan_policy else None) for k, v in fields.items())
+                  and step["result"]["route"] == "noop"
+                  and all(step["result"].get(k) == (v if plan_policy else None) for k, v in applied.items())
+                  and action["route"] == "wait" and action["idle_ms"] == 1
+                  and all(action.get(k) == v for k, v in applied.items()),
+                  "Input policy was lost or applied outside its declared scope")
 
 
 CONFIDENCE_WAIT_MS = 1
@@ -1364,7 +1369,7 @@ def relative_probe_errors(frames: list[dict], project: Path, markers: dict, read
             if generated:
                 original, = plan["generate"]["matrix"]
                 marker = project / RELATIVE_MARKER.format(group="enter_commit", route="enter")
-                resolved_marker = os.path.realpath(marker)
+                resolved_marker = os.path.realpath(marker) if isinstance(project, Path) else str(marker)
                 action, = transition["actions"]
                 smoke.require(case["id"] == "enter_commit.enter" and case["rendered_from"] == original
                               and result["generated_case_count"] == 1 and case["actions"] == [action]

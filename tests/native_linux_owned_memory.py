@@ -438,8 +438,7 @@ async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence
                     handoff = {"hostPid": process.pid, "owners": owners, "hostFds": descriptor_links(process.pid)}
                     require_handoff(handoff, adapter)
                     record["stdoutHandoff"] = handoff
-                if profile != "explicit":
-                    record["births"]["peer"] = identity(process.pid)
+                record["births"]["peer"] = identity(process.pid)
                 active = rendezvous_entries() - previous
                 require(len(active) == 1, "No unique owned one-use rendezvous was observed during launch")
                 rendezvous, = active

@@ -187,6 +187,10 @@ async def exercise_output_phases(call, project, evidence, nonce):
     validation = data(await call("runtime_smoke_validate_plan", "output-phases-validate", plan=plan))
     require(validation.get("can_run") is True and not validation.get("run_id"), "output phase plan was not admitted without executing")
     result = data(await call("run_runtime_smoke", "output-phases-run", plan=plan))
+    require_output_phases(result, nonce)
+
+
+def require_output_phases(result, nonce):
     require(result["status"] == "FAIL" and result["action_count"] == 0, "the deliberate after-only mismatch was lost")
     (case,) = result["cases"]
     (transition,) = case["transitions"]
@@ -2016,6 +2020,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
                     "command": command,
                     "adapter": {"path": str(adapter.resolve()), "sha256": sha256(adapter)},
                     "calls": wire.calls,
+                    "connection": {"pid": peer.pid, "observerPid": family.owner},
                     "fixture": fixture,
                     "exit": peer.returncode,
                     "forced": forced,

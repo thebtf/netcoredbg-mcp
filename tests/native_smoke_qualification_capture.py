@@ -569,10 +569,18 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
         await trace.observe(side, entry, adapter, env, directory, out,
                             Path(fixture["program"]), Path(fixture["project"]).with_name("Program.cs"), case.journey)
     elif case and case.observer == "attached-memory":
-        await memory.observe(side, entry, adapter, work / side, archive / side,
+        out = archive / side
+        qualification = identity.get("captureMode") == "qualification"
+        await memory.observe(side, entry, adapter, work / side, out,
                              Path(identity["attachFixture"]["program"]), identity["platform"],
-                             identity["sourceSha"], case.journey,
-                             qualification=identity.get("captureMode") == "qualification")
+                             identity["sourceSha"], case.journey, qualification=qualification)
+        if qualification and case.journey == memory.ATTACH_CASE_MEMORY:
+            record = load(out / "observation.json")["attach"]["caseMemory"]
+            marker, = record["plan"]["cases"][0]["transitions"][0]["probes"]
+            source = Path(marker["path"])
+            install.require(source.name == "case-memory-baseline.json" and source.resolve().is_relative_to((work / side).resolve())
+                            and not source.is_symlink(), "attached case used a different baseline file")
+            shutil.copyfile(source, out / source.name)
     elif scenario == "debug-preflight":
         cwd = work / side
         cwd.mkdir()

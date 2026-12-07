@@ -15,13 +15,14 @@ def read_json(path: Path) -> dict:
 
 
 class PlanWire:
-    def __init__(self, evidence: Path, platform: str):
+    def __init__(self, evidence: Path, platform: str, *, consumer_inside_project: bool = False):
         self.observation = read_json(evidence / 'observations.json')
         self.rows = self.observation['rows']
         path = PureWindowsPath if platform == 'windows-x64' else PurePosixPath
         self.cwd = path(self.observation['cwd'])
         self.project = path(self.observation['project'])
-        require(self.cwd.is_absolute() and self.project == self.cwd / 'project', 'wrong captured project scope')
+        scoped = self.cwd == self.project / 'consumer' if consumer_inside_project else self.project == self.cwd / 'project'
+        require(self.cwd.is_absolute() and scoped, 'wrong captured project scope')
         calls = transactions(read_json(evidence / 'frames.json'), single_session=True)
         ids = [call['request']['id'] for call in calls]
         require(bool(ids) and sorted(set(ids)) == ids, 'reused or unordered MCP call ID')

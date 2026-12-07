@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+from zipfile import ZipFile
+
 
 import pytest
 
@@ -51,6 +55,39 @@ def test_probe_profile_reads_the_same_run_and_original_file(tmp_path):
     marker.write_text(json.dumps({"run_id": "copied-file-value"}), encoding="utf-8")
     with pytest.raises(ValueError, match="original file value"):
         replay("actual-run")
+
+
+@pytest.mark.parametrize("platform,artifact", [("windows-x64", 16032152434), ("linux-x64", 16032425689)])
+@pytest.mark.parametrize("side", receipt.capture.SIDES)
+def test_cancellation_replays_original_watch_and_wire(tmp_path, platform, artifact, side):
+    archives = os.environ.get("NCD044_CANCEL_ARCHIVES")
+    if not archives:
+        pytest.skip("set NCD044_CANCEL_ARCHIVES to the original assembled diagnostic archives")
+    prefix = f"scenarios/cancel/{side}/"
+    with ZipFile(Path(archives) / f"{artifact}.zip") as archive:
+        for name in archive.namelist():
+            if name.startswith(prefix) and name.endswith(".json"):
+                path = tmp_path / name.removeprefix(prefix)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(archive.read(name))
+    observation = receipt.capture.load(tmp_path / "observations.json")
+    receipt.replay_cancel(tmp_path, observation, platform, side)
+    row = observation["rows"]["cancel"]
+    for key, value in (("afterBreakNs", 1),) if platform == "windows-x64" else (("reads", []),):
+        receiver = row["fileReceiver"]
+        with pytest.raises(ValueError):
+            receipt.replay_cancel(tmp_path, {"project": observation["project"], "rows": {"cancel": {
+                **row, "fileReceiver": {**receiver, key: value}}}}, platform, side)
+    frames = receipt.capture.load(tmp_path / "frames.json")
+    for frame in frames:
+        message = json.loads(frame["text"])
+        if frame["direction"] == "sent" and message.get("params", {}).get("name") == receipt.capture.state.STOP:
+            message["params"]["arguments"]["run_id"] = "substituted-run"
+            frame["text"] = json.dumps(message)
+            break
+    (tmp_path / "frames.json").write_text(json.dumps(frames), encoding="utf-8")
+    with pytest.raises(ValueError, match="wrong cancellation arguments"):
+        receipt.replay_cancel(tmp_path, observation, platform, side)
 
 
 def test_frozen_reference_rejects_a_substituted_archive_before_reading_it(tmp_path):
@@ -136,24 +173,72 @@ def test_explicit_default_control_cannot_stand_in_for_the_active_or_private_arm(
 def test_worker_reports_cannot_be_carried_to_another_job_or_bypass_natural_cleanup(tmp_path):
     identity = {"card": "NCD-044", "sourceSha": "a" * 40, "platform": "linux-x64", "jobId": 19, "runId": 4,
                 "attempt": 2, "packageSha256": "a" * 64, "hostSha256": "b" * 64}
-    folder = tmp_path / "candidate"
-    receipt.pair.save(folder / "observations.json", {"issues": []})
-    receipt.pair.save(folder / "frames.json", wire_pair(5, receipt.probe.VALIDATE_PROBE, {}, {"can_run": True}))
+    evidence = tmp_path / "evidence"
+    _, _, folder, worker = receipt.capture._cell_locations(tmp_path, "probe", "candidate")
+    worker = worker.with_suffix(".json")
+    entry = tmp_path / "host"
+    entry.write_bytes(b"installed apphost")
+    identity["host"] = str(entry)
+    process = {"pid": 34, "create_time": 5.2, "parent": [33, 4.0], "role": "server", "executable": str(entry)}
+    observation = {"issues": [], "cleanup": {"observed": [process], "exitCode": 0, "stdoutTail": "",
+                                                "remaining": 0, "forced_terminations": 0}}
+    receipt.pair.save(folder / "observations.json", observation)
+    hello = {"id": 1, "jsonrpc": "2.0"}
+    frames = [{**hello, "direction": "sent", "method": "initialize"},
+              {**hello, "direction": "received", "result": {"protocolVersion": receipt.capture.plans.PROTOCOL}},
+              {"direction": "sent", "jsonrpc": "2.0", "method": "notifications/initialized"},
+              *wire_pair(5, receipt.probe.VALIDATE_PROBE, {}, {"can_run": True})]
+    receipt.pair.save(folder / "frames.json", frames)
     report = {**identity, "scenario": "probe", "side": "candidate", "error": None, "members": receipt.members(folder),
               "processFamily": {"observerPid": 33, "kind": "child-subreaper", "waitStatus": "ECHILD"}}
     scenarios = {"probe": {"sides": {"candidate": {"workerExit": 0, "issues": [], "rowErrors": {},
-                 "evidence": "candidate", "worker": "worker.json"}}}}
-    receipt.pair.save(tmp_path / "worker.json", report)
-    assert receipt.peer_cell(tmp_path, identity, scenarios, "probe", "candidate")[0] == folder
+                 "evidence": folder.relative_to(evidence).as_posix(), "worker": worker.relative_to(evidence).as_posix()}}}}
+    receipt.pair.save(worker, report)
+    _, _, artifacts = receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
+    assert artifacts["connections"]["frames.json"]["pid"] == 34
+    profile = {"artifacts": artifacts, "call": {"id": 5, "sent": 3, "received": 4}, "arguments": {}}
+    rows = [{"request": {"tool": receipt.probe.VALIDATE_PROBE}, "actual": profile, "reference": profile}]
+    receipt.verify_trace_members(evidence, rows)
+    with pytest.raises(ValueError, match="frame locator"):
+        receipt.verify_trace_members(evidence, [{**rows[0], "actual": {**profile,
+                                     "call": {**profile["call"], "received": 3}}}])
+    stream = folder / "frames.json"
+    stream.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="frame or effect member digest"):
+        receipt.verify_trace_members(evidence, rows)
+    stream.write_text(json.dumps(frames), encoding="utf-8")
+    report["members"] = receipt.members(folder)
+    worker.write_text(json.dumps(report), encoding="utf-8")
     for key, value in {"card": "NCD-045", "sourceSha": "b" * 40, "platform": "windows-x64", "jobId": 22,
-                       "attempt": 3, "runId": 5, "packageSha256": "c" * 64}.items():
+                       "attempt": 3, "runId": 5, "packageSha256": "c" * 64, "hostSha256": "d" * 64}.items():
         with pytest.raises(ValueError, match="identity"):
-            receipt.peer_cell(tmp_path, {**identity, key: value}, scenarios, "probe", "candidate")
-    (tmp_path / "worker.json").write_text(json.dumps({**report, "processFamily": {
+            receipt.peer_cell(evidence, {**identity, key: value}, scenarios, "probe", "candidate")
+    worker.write_text(json.dumps({**report, "processFamily": {
         **report["processFamily"], "waitStatus": "child-live"}}), encoding="utf-8")
     with pytest.raises(ValueError, match="cleanup"):
-        receipt.peer_cell(tmp_path, identity, scenarios, "probe", "candidate")
-    (tmp_path / "worker.json").write_text(json.dumps(report), encoding="utf-8")
-    (folder / "observations.json").write_text(json.dumps({"issues": [], "substitute": "copied from another process"}), encoding="utf-8")
+        receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
+    worker.write_text(json.dumps(report), encoding="utf-8")
+    observations = folder / "observations.json"
+    observations.write_text(json.dumps({"issues": [], "substitute": "copied from another process"}), encoding="utf-8")
     with pytest.raises(ValueError, match="original members"):
-        receipt.peer_cell(tmp_path, identity, scenarios, "probe", "candidate")
+        receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
+    for change in ({"parent": [99, 4.0]}, {"executable": str(worker)}, {"create_time": 0}):
+        observations.write_text(json.dumps({**observation, "cleanup": {**observation["cleanup"],
+                                "observed": [{**process, **change}]}}), encoding="utf-8")
+        worker.write_text(json.dumps({**report, "members": receipt.members(folder)}), encoding="utf-8")
+        with pytest.raises(ValueError, match="image, birth or observer parent"):
+            receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
+    observations.write_text(json.dumps(observation), encoding="utf-8")
+    receipt.pair.save(folder / "copied" / "frames.json", [])
+    worker.write_text(json.dumps({**report, "members": receipt.members(folder)}), encoding="utf-8")
+    with pytest.raises(ValueError, match="own installed peer birth"):
+        receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
+
+
+def test_missing_comparison_or_original_subrow_cannot_qualify_cancel():
+    original = {"rows": {"cancel": {"errors": []}}}
+    receipt.require_subrows("cancel", "candidate", original, {"cancel": "MATCH"})
+    with pytest.raises(ValueError, match="comparison subrows"):
+        receipt.require_subrows("cancel", "candidate", original, {})
+    with pytest.raises(ValueError, match="incomplete original subrows"):
+        receipt.require_subrows("cancel", "candidate", {"rows": {}}, {"cancel": "MATCH"})
