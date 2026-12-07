@@ -315,6 +315,8 @@ internal sealed class DiscoveryScene
         var stack = new StackPanel();
         stack.Children.Add(marker);
         stack.Children.Add(action);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1")
+            _pointer?.AddControls(stack);
 
         var root = new GroupBox
         {

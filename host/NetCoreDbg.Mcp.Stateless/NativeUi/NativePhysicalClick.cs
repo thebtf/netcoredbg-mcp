@@ -12,7 +12,41 @@ internal static class NativePhysicalClick
     internal const string Schema = """{"properties":{"x":{"title":"X","type":"integer"},"y":{"title":"Y","type":"integer"}},"required":["x","y"],"title":"ui_click_atArguments","type":"object"}""";
     internal const string Uncertain = "The physical click outcome is unknown; do not automatically retry.";
     internal const string Refused = "The physical click was not dispatched.";
-    private const uint LeftDown = 0x0002, LeftUp = 0x0004;
+    internal const string RightTool = "ui_right_click", DoubleTool = "ui_double_click";
+    private const uint LeftDown = 0x0002, LeftUp = 0x0004, RightDown = 0x0008, RightUp = 0x0010;
+
+    internal enum Gesture { Right, Double }
+    internal abstract record Intent;
+    internal sealed record CoordinateLeft(PhysicalClick Point, bool Stealth) : Intent;
+    internal sealed record ElementGesture(Gesture Kind, Selector Criteria, CachePin? Cache) : Intent;
+    internal sealed record CachePin(NativeGestureObservation.Bounds Bounds, int[] RuntimeId);
+    internal sealed record Selector(string? AutomationId, string? Name, string? ControlType, string? RootId, string? XPath);
+    internal sealed record PinnedElement(PhysicalClick Point, int[] RuntimeId, Func<bool> StillReceives);
+
+    internal static bool IsTool(string? tool) => tool is Tool or RightTool or DoubleTool;
+    internal static bool IsGesture(string? tool) => tool is RightTool or DoubleTool;
+    internal static string RequestKey(string? tool) => tool == Tool ? "physicalClick" : "gestureSelector";
+    internal static string GestureSchema(string tool) => $$$"""{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"{{{tool}}}Arguments","type":"object"}""";
+
+    internal static Intent? ReadIntent(string? tool, JsonObject args)
+    {
+        if (tool == Tool) return TryReadPermit(args, out var point, out var stealth) ? new CoordinateLeft(point, stealth) : null;
+        if (!IsGesture(tool) || args.Count != 2 || args["selector"] is not JsonObject selector ||
+            !args.ContainsKey("cache") || !NativeControlFocus.Fits(selector)) return null;
+        string? Read(string key) => (string?)selector[key] is { Length: > 0 } text ? text : null;
+        var criteria = new Selector(Read("automation_id"), Read("name"), Read("control_type"), Read("root_id"), Read("xpath"));
+        CachePin? cache = null;
+        if (args["cache"] is { } entry)
+        {
+            if (criteria is not { AutomationId: not null, Name: null, ControlType: null, RootId: null, XPath: null } ||
+                !NativeGestureObservation.TryRead(entry, out var bounds, out var ids)) return null;
+            cache = new CachePin(bounds, ids);
+        }
+        return new ElementGesture(tool == RightTool ? Gesture.Right : Gesture.Double, criteria, cache);
+    }
+
+    internal static string StealthRefusal(string tool) =>
+        $"{tool[3..]} is not available in stealth mode because it requires coordinate mouse input. Use ui_click with automationId or ui_bring_to_front first.";
 
     [StructLayout(LayoutKind.Sequential)]
     internal readonly record struct PhysicalClick(int X, int Y);
@@ -90,24 +124,56 @@ internal static class NativePhysicalClick
 
     private static JsonObject Position(PhysicalClick point) => new() { ["x"] = point.X, ["y"] = point.Y };
     internal static JsonObject Completed(PhysicalClick point) => new() { ["clicked"] = true, ["position"] = Position(point) };
-    internal static bool IsReport(JsonObject request, JsonObject data) => TryReadPermit(request["physicalClick"], out var point, out _) &&
-        JsonNode.DeepEquals(Completed(point), data);
+    private static JsonObject Completed(ElementGesture gesture, PhysicalClick point)
+    {
+        var data = new JsonObject
+        {
+            [gesture.Kind == Gesture.Right ? "right_clicked" : "double_clicked"] = true,
+            ["method"] = gesture.Cache is null ? "element_search" : "cache",
+        };
+        if (gesture.Cache is not null) data["position"] = Position(point);
+        return data;
+    }
 
-    internal static JsonObject Dispatch(PhysicalClick point, Func<bool> admit, Func<uint> batch, Func<bool> release)
+    internal static bool MatchesPrepared(JsonObject request, JsonObject ready)
+    {
+        var tool = (string?)request["tool"];
+        if (tool == Tool) return JsonNode.DeepEquals(request["physicalClick"], ready["physicalClick"]);
+        if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture ||
+            ready["physicalGesture"] is not JsonObject { Count: 5 } target || (string?)target["tool"] != tool ||
+            target["x"] is not JsonValue x || !x.TryGetValue<int>(out var sx) || target["y"] is not JsonValue y || !y.TryGetValue<int>(out var sy) ||
+            target["receiver"] is not JsonValue receiver || !receiver.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
+            target["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
+            ids.Any(id => id is not JsonValue value || !value.TryGetValue<int>(out _))) return false;
+        return gesture.Cache is not { } cache || cache.Bounds.CacheCenter == (sx, sy) &&
+            NativeUiActionContract.MatchesPreparedRuntimeId(target["elementRuntimeId"], cache.RuntimeId);
+    }
+
+    internal static string PreparedKey(string? tool) => tool == Tool ? "physicalClick" : "physicalGesture";
+
+    internal static bool IsReport(JsonObject request, JsonObject data)
+    {
+        var tool = (string?)request["tool"];
+        if (tool == Tool) return TryReadPermit(request["physicalClick"], out var point, out _) && JsonNode.DeepEquals(Completed(point), data);
+        if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture) return false;
+        var (x, y) = gesture.Cache?.Bounds.CacheCenter ?? default;
+        return JsonNode.DeepEquals(Completed(gesture, new PhysicalClick(x, y)), data);
+    }
+
+    internal static JsonObject Dispatch(uint count, Func<bool> admit, Func<uint> batch, Func<bool> release, Func<JsonObject> complete)
     {
         if (!admit()) return Failed(Refused);
-        return batch() switch
-        {
-            0 => Failed("Windows did not accept any physical click packets."),
-            2 => new JsonObject { ["status"] = "complete", ["data"] = Completed(point) },
-            1 => new JsonObject { ["status"] = "unknown", ["releaseAccepted"] = release() },
-            _ => new JsonObject { ["status"] = "unknown" },
-        };
+        var accepted = batch();
+        if (accepted == 0) return Failed("Windows did not accept any physical click packets.");
+        if (accepted == count) return new JsonObject { ["status"] = "complete", ["data"] = complete() };
+        var result = new JsonObject { ["status"] = "unknown" };
+        if (accepted < count && (accepted & 1) != 0) result["releaseAccepted"] = release();
+        return result;
     }
 
     private static JsonObject Failed(string reason) => new() { ["status"] = "failed", ["message"] = reason };
 
-    internal static int Exchange(PhysicalClick point, bool stealth, nint hwnd, int pid, JsonObject window,
+    internal static int Exchange(Intent intent, Func<ElementGesture, PinnedElement?> pinElement, nint hwnd, int pid, JsonObject window,
         Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit, Func<bool> connected)
     {
         int Fail(string reason) { send(Failed(reason)); return 0; }
@@ -115,6 +181,11 @@ internal static class NativePhysicalClick
         if (oldDpi == 0) return Fail("Physical screen coordinates could not be established; no click was dispatched.");
         try
         {
+            var gesture = intent as ElementGesture;
+            var pinned = gesture is null ? null : pinElement(gesture);
+            if (gesture is not null && pinned is null) return 0;
+            var point = intent is CoordinateLeft coordinate ? coordinate.Point : pinned!.Point;
+            var stealth = intent is CoordinateLeft { Stealth: true };
             nint Hit()
             {
                 var hit = WindowFromPoint(point);
@@ -135,15 +206,22 @@ internal static class NativePhysicalClick
                 return above == hwnd;
             }
             var receiver = Hit();
-            if (receiver == 0 || !bounds.Contains(point) || !Uncovered())
+            if (receiver == 0 || !bounds.Contains(point) || !Uncovered() || pinned?.StillReceives() == false)
                 return Fail("The physical point does not identify a visible receiver in the original window.");
-            var permit = Permit(point, stealth);
-            send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["physicalClick"] = permit.DeepClone() });
+            var tool = gesture is null ? Tool : gesture.Kind == Gesture.Right ? RightTool : DoubleTool;
+            var key = PreparedKey(tool);
+            var permit = pinned is null ? Permit(point, stealth) : new JsonObject
+            {
+                ["tool"] = tool, ["x"] = point.X, ["y"] = point.Y, ["receiver"] = (long)receiver,
+                ["elementRuntimeId"] = JsonSerializer.SerializeToNode(pinned.RuntimeId),
+            };
+            send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), [key] = permit.DeepClone() });
             if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
-                !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit["physicalClick"], permit)) return 1;
+                !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit[key], permit)) return 1;
 
-            bool BeforeInput() => connected() && holds() && GetWindowRect(hwnd, out var live) && live == bounds &&
-                Uncovered() && Hit() == receiver && GetAsyncKeyState(1) >= 0;
+            bool ButtonsFree() => GetAsyncKeyState(1) >= 0 && (gesture is null || GetAsyncKeyState(2) >= 0);
+            bool BeforeInput() => connected() && holds() && pinned?.StillReceives() != false &&
+                GetWindowRect(hwnd, out var live) && live == bounds && Uncovered() && Hit() == receiver && ButtonsFree();
             if (!BeforeInput()) return Fail(Refused);
             var foreground = GetForegroundWindow();
             bool flash = stealth && foreground != hwnd;
@@ -166,18 +244,22 @@ internal static class NativePhysicalClick
                 }
                 bool InFront() => GetForegroundWindow() == hwnd && GetWindowThreadProcessId(hwnd, out var owned) != 0 && owned == (uint)pid;
                 if (!BeforeInput() || !InFront() || !SetPhysicalCursorPos(point.X, point.Y)) return Failed(Refused);
-                var input = new[] { Packet(LeftDown), Packet(LeftUp) };
-                var release = new[] { Packet(LeftUp) };
+                var down = gesture?.Kind == Gesture.Right ? RightDown : LeftDown;
+                var up = gesture?.Kind == Gesture.Right ? RightUp : LeftUp;
+                MouseInput[] input = gesture?.Kind == Gesture.Double
+                    ? [Packet(down), Packet(up), Packet(down), Packet(up)] : [Packet(down), Packet(up)];
+                var count = (uint)input.Length;
                 var size = Marshal.SizeOf<MouseInput>();
-                return Dispatch(point, () =>
+                return Dispatch(count, () =>
                 {
                     if (!BeforeInput()) return false;
                     var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
                     // Foreground alone does not rule out mouse capture or a system menu.
                     return GetGUIThreadInfo(0, ref gui) && gui.Capture == 0 && (gui.Flags & 0x1e) == 0 &&
                         GetPhysicalCursorPos(out var current) && current == point && Hit() == receiver && InFront() &&
-                        GetAsyncKeyState(1) >= 0 && connected();
-                }, () => SendInput(2, input, size), () => SendInput(1, release, size) == 1);
+                        ButtonsFree() && connected();
+                }, () => SendInput(count, input, size), () => SendInput(1, [Packet(up)], size) == 1,
+                    () => gesture is null ? Completed(point) : Completed(gesture, point));
             }
             JsonObject result;
             try
