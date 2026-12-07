@@ -1125,10 +1125,14 @@ internal static partial class Program
                         return pureEvent;
                     if (InvalidResize(name, arguments, state) is { } invalidSize) return invalidSize;
                     if (name == "ui_send_system_event" && ThemeInputError(arguments, state) is { } invalidTheme) return invalidTheme;
+                    JsonObject? scopedKeys = null;
+                    if (name == NativeKeySequence.Tool && !NativeKeySequence.TryRead(arguments, out scopedKeys, out var invalidKeys))
+                        return LegacyResponse(invalidKeys, state);
                     if (state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                     {
                         const string noSession = "No debug session is active. Start debugging first.";
-                        if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem || NativePhysicalClick.IsTool(name))
+                        if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem or NativeKeySequence.Tool ||
+                            NativePhysicalClick.IsTool(name))
                             return LegacyError(noSession, state);
                         if (IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front" or "ui_send_system_event" or NativeProviderScroll.Tool)
                             return WindowStateReply(state, null, noSession);
@@ -1163,7 +1167,7 @@ internal static partial class Program
                     try
                     {
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug, wpfSlot,
-                            context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
+                            context.JsonRpcRequest.Id, cancellationToken, scopedKeys).ConfigureAwait(false);
                     }
                     finally { if (!monitorRead) scope.Exit(); }
                 }
@@ -10269,6 +10273,7 @@ internal static partial class Program
                 Tool("ui_focus", "Read bounded focus evidence for a selector without moving focus.", """{"properties":{"action":{"title":"Action","type":"string"},"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["action"],"title":"ui_focusArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_get_focused_element", "Get information about the currently focused UI element.\n\n        Returns the focused element's automationId, name, controlType, and value.\n        Useful for verifying focus state after ui_set_focus or tab navigation.\n\n        Note: Returns focus within the app window, not always OS-level dialogs.\n        ", """{"properties":{},"title":"ui_get_focused_elementArguments","type":"object"}""", new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool("ui_click", "Click an owned control by AutomationId via InvokePattern. Coordinate and physical pointer routes are unavailable here.", """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"ui_clickArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
+                Tool(NativeKeySequence.Tool, "Send scoped keys while holding modifiers and report cleanup evidence. NUMPADENTER and ordinary ENTER use distinct scan-code flags.", NativeKeySequence.Schema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(NativePhysicalClick.Tool, "Physically left-click the verified owned window at signed absolute screen coordinates.", NativePhysicalClick.Schema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(NativePhysicalClick.AnnotatedTool, "Physically left-click a numbered mark from the last annotated screenshot. A stale generation or a changed receiver is refused before clicking.", NativePhysicalClick.AnnotatedSchema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(NativePhysicalClick.RightTool, "Physically right-click the verified control in the owned window.", NativePhysicalClick.GestureSchema(NativePhysicalClick.RightTool), new ToolAnnotations { OpenWorldHint = false }),
