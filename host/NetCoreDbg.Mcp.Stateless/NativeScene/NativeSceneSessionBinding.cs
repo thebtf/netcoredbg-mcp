@@ -106,6 +106,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
     internal void RetireUiInvoke() => _uiInvoke.Retire();
 
+    internal bool TryClearRetainedUiHelper() => _uiInvoke.TryClearRetainedHelper();
+
     private void OnUiInvokeAuthorityRevoked(NetCoreDbgSession _) => _uiInvoke.Retire();
 
     internal Task<JsonObject> InvokeAsync(string automationId, Func<bool> isSessionCurrent, CancellationToken cancellationToken,

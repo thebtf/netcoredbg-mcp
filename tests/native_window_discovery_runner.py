@@ -263,7 +263,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
-                      archive_held_invoke=False, reference_command=None):
+                      archive_held_invoke=False, reference_command=None, decoy_environment=None):
     require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
@@ -282,7 +282,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
-        if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
+        if os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions") or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]
@@ -300,6 +300,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 workspace,
                 {
                     **env,
+                    **(decoy_environment or {}),
                     "NATIVE_DISCOVERY_ROLE": "decoy",
                     **({"NATIVE_DISCOVERY_SCOPED_KEYS": "1"} if mode in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary", "owned-text-keys", "owned-text-long-batch", "fallback-text-shortcut") else {}),
                     **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),

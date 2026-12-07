@@ -26,6 +26,6 @@ internal sealed partial class NativeUiInvokeSession
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedInvalidArguments));
         return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken,
-            action: true);
+            action: true, callerOwnsDeadline: selector.GridRequest is { } grid && NativeUiGridContract.RowActionBudget(grid).HasValue);
     }
 }
