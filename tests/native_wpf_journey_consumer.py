@@ -34,8 +34,8 @@ COVER = (221, 40, 156)
 FRAME = (243, 226, 193)
 
 
-async def tool_call(wire: Wire, name: str, **args) -> dict:
-    return await wire.request("tools/call", {"name": name, "arguments": args})
+async def tool_call(wire: Wire, tool: str, **args) -> dict:
+    return await wire.request("tools/call", {"name": tool, "arguments": args})
 
 
 def envelope(result: dict, *, refused: bool = False) -> dict:
@@ -280,6 +280,11 @@ async def fixture_journey(
             and fresh["invokeCount"] == replacement["invokeCount"],
             "stale invocation changed replacement window",
         )
+        envelope(await tool_call(wire, "ui_find_element", **selector), refused=True)
+        title = "Provider attach fixture"
+        switched = envelope(await tool_call(wire, "ui_switch_window", name=title))["data"]
+        require(switched.get("switched") is True and switched.get("title") == title,
+                "the replacement window was not explicitly selected")
         rebound = envelope(await tool_call(wire, "ui_find_element", **selector))["data"]
         require(
             rebound.get("found") is True and rebound["automationId"] == ACTION,
