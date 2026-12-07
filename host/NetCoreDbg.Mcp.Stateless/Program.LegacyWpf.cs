@@ -51,6 +51,7 @@ internal static partial class Program
             internal bool FindRequested;
             internal JsonObject? TextWindow;
             internal bool WindowExplicitlySelected;
+            internal (JsonObject Window, JsonObject Entries)? GestureCache;
             internal NativeSceneSessionBinding.InitialStateRoot? InitialStateWindow;
             private readonly object _annotationGate = new();
             private long _annotationGeneration;
@@ -128,9 +129,10 @@ internal static partial class Program
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
             IsWindowStateTool(name) || name is FlaUIBridge.Commands.NativeUiGridContract.ToolGrid or
-                "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or "ui_invoke" or "ui_take_screenshot" or
-                "ui_take_annotated_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover" or
-                "ui_send_system_event" or "ui_click" or NativeProviderScroll.Tool or NativePhysicalClick.Tool;
+                "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
+                "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
+                "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or
+                NativeProviderScroll.Tool || NativePhysicalClick.IsTool(name);
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -160,7 +162,7 @@ internal static partial class Program
                 "timeout_ms" => JsonIntegerInput.TryRead(pair.Value, out _),
                 _ => false,
             });
-            if (name is "ui_set_focus" or "ui_click") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
+            if (name is "ui_set_focus" or "ui_click" || NativePhysicalClick.IsGesture(name)) return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
                 p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
             if (IsWindowStateTool(name))
             {
@@ -835,6 +837,7 @@ internal static partial class Program
                 scope.Window = result["window"]!.DeepClone().AsObject();
             if (name == "ui_switch_window")
             {
+                scope.GestureCache = null;
                 scope.InvalidateAnnotation();
                 scope.WindowExplicitlySelected = true;
                 scope.FindRequested = false;
@@ -849,7 +852,10 @@ internal static partial class Program
                     scope.Selection = target;
             }
             if (name == "ui_focus") return LegacyResponse(FocusResponse(data, args), state);
-            return name == "ui_get_window_tree" ? LegacyTreeResponse(data, state) : LegacyResponse(data, state);
+            if (name != "ui_get_window_tree") return LegacyResponse(data, state);
+            scope.GestureCache = result[FlaUIBridge.Commands.NativeGestureObservation.Key] is JsonObject entries
+                ? (result["window"]!.AsObject(), entries) : null;
+            return LegacyTreeResponse(data, state);
         }
 
         private static CallToolResult RefuseLegacyDiscovery(LegacyWpfScope scope, string state, JsonObject result)
@@ -1163,13 +1169,29 @@ internal static partial class Program
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
-                if (name == NativePhysicalClick.Tool)
+                if (NativePhysicalClick.IsTool(name))
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
-                    if (!NativePhysicalClick.TryReadArguments(args, out var point)) return LegacyError("Invalid physical screen coordinates.", state);
-                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var stealth = slot.LegacyStealthEffective;
-                    var reply = await binding.ChangeControlAsync(name, NativePhysicalClick.Permit(point, stealth),
+                    JsonObject input;
+                    if (name == NativePhysicalClick.Tool)
+                    {
+                        if (!NativePhysicalClick.TryReadArguments(args, out var point)) return LegacyError("Invalid physical screen coordinates.", state);
+                        input = NativePhysicalClick.Permit(point, stealth);
+                    }
+                    else
+                    {
+                        if (stealth) return LegacyError(NativePhysicalClick.StealthRefusal(name), state);
+                        input = new JsonObject { ["selector"] = JsonSerializer.SerializeToNode(args), ["cache"] = null };
+                    }
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var chosen = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
+                    if (NativePhysicalClick.IsGesture(name) && scope.GestureCache is { } cached && JsonNode.DeepEquals(chosen, cached.Window) &&
+                        args.TryGetValue("automation_id", out var idValue) && idValue.GetString() is { Length: > 0 } id &&
+                        args.All(p => p.Key == "automation_id" || string.IsNullOrEmpty(p.Value.GetString())) &&
+                        FlaUIBridge.Commands.NativeGestureObservation.TryRead(cached.Entries[id], out _, out _))
+                        input["cache"] = cached.Entries[id]!.DeepClone();
+                    var reply = await binding.ChangeControlAsync(name, input,
                         scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
                         stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
                     var message = (string?)reply["message"];

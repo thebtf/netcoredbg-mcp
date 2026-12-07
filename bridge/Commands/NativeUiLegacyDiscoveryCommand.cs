@@ -158,6 +158,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             response["target"] = target;
         if (outcome.NamedObservation is { } comparison)
             response["namedObservation"] = comparison;
+        if (outcome.GestureCache is { Count: > 0 } cache)
+            response[NativeGestureObservation.Key] = cache;
         return response;
     }
 
@@ -417,13 +419,14 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             return ToolOutcome.Refused(RefusedUnreadable);
 
         var array = new JsonArray();
+        var cache = new JsonObject();
         try
         {
             var walk = DiscoveryWalk.For(windows.Count);
             foreach (var window in windows)
             {
                 array.Add(BoundTree(window, maxDepth, maxChildren, 0, pid,
-                    new NativeRootBoundary(windows, window), walk));
+                    new NativeRootBoundary(windows, window), walk, ElementCommands.SafeHandle(window).ToInt64() == scope.Hwnd ? cache : null));
             }
         }
         catch (Exception error)
@@ -440,7 +443,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             ["count"] = array.Count,
             ["primary"] = primary,
         }, null, null) with
-        { Window = scope };
+        { Window = scope, GestureCache = cache };
     }
 
     /// <summary>
@@ -454,7 +457,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
     /// </summary>
     private static JsonObject BoundTree(
         AutomationElement element, int maxDepth, int maxChildren, int depth, int pid, NativeRootBoundary boundary,
-        DiscoveryWalk walk)
+        DiscoveryWalk walk, JsonObject? cache)
     {
         if (!walk.TryAdmit())
             throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
@@ -462,6 +465,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             throw new InvalidOperationException("An element outside the bound process was observed.");
 
         var node = ElementCommands.BuildElementInfo(element, includePatterns: depth == 0);
+        if (cache is not null) NativeGestureObservation.Observe(cache, node, () => ReadRuntimeIdOrNull(element));
         if (depth >= maxDepth)
             return node;
 
@@ -485,7 +489,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             }
 
             if (++contentCount <= maxChildren)
-                childArray.Add(BoundTree(child, maxDepth, maxChildren, depth + 1, pid, boundary, walk));
+                childArray.Add(BoundTree(child, maxDepth, maxChildren, depth + 1, pid, boundary, walk, cache));
             else if (!walk.TryInspect())
                 throw new NativeWindowReadException(WindowReadStage.TreeNodeLimit);
         }
@@ -1645,6 +1649,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         string? Refusal)
     {
         internal JsonObject? NamedObservation { get; init; }
+        internal JsonObject? GestureCache { get; init; }
 
         internal static ToolOutcome Success(JsonObject data, JsonObject? target, WindowScope? window) =>
             new(data, target, null, window, null);

@@ -65,6 +65,11 @@ internal static class NativeUiFallbackHelper
                            parsed.Identity == launch.ProcessIdentity && parsed.Hwnd == launch.RootHwnd
                 ? NativeUiFallbackReader.Observe(parsed, launch)
                 : NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
+            if (response.ContainsKey(FlaUIBridge.Commands.NativeGestureObservation.Key))
+            {
+                WriteFrame(pipe, FlaUIBridge.Commands.DiscoveryResponseJson.SerializeObservation(launch.Nonce, correlationId, response, snapshot: false));
+                return 0;
+            }
             WriteFrame(pipe, new JsonObject
             {
                 ["nonce"] = launch.Nonce,
@@ -105,9 +110,11 @@ internal static class NativeUiFallbackHelper
         return true;
     }
 
-    internal static void WriteFrame(Stream stream, JsonObject envelope)
+    internal static void WriteFrame(Stream stream, JsonObject envelope) =>
+        WriteFrame(stream, FlaUIBridge.Commands.DiscoveryResponseJson.SerializeToUtf8Bytes(envelope));
+
+    private static void WriteFrame(Stream stream, byte[] payload)
     {
-        var payload = FlaUIBridge.Commands.DiscoveryResponseJson.SerializeToUtf8Bytes(envelope);
         var header = new byte[sizeof(int)];
         BinaryPrimitives.WriteInt32LittleEndian(header, payload.Length);
         stream.Write(header, 0, header.Length);
