@@ -379,7 +379,7 @@ internal static partial class Program
         }
         finally
         {
-            UnixProcessGroup.ReleaseInheritedStandardOutput();
+            if (adapterOutputHandle is not null) UnixProcessGroup.ReleaseInheritedStandardOutput();
         }
     }
 
