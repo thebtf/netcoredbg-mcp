@@ -177,6 +177,22 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return reply;
     }
 
+    internal Task<JsonObject> ClickAnnotationAsync(WindowAnnotation frame, long generation, WindowAnnotationMark mark, bool stealth,
+        Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+    {
+        bool AnnotationCurrent() => current() && _session is { } session &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var actual) && frame.Target.Equals(actual) &&
+            TryGetBoundWindowHandle(out var hwnd) && hwnd == frame.Hwnd;
+        if (!AnnotationCurrent() || NativePhysicalClick.AnnotationClickPermit.Create(frame, generation, mark) is not { } permit)
+            return Task.FromResult(new JsonObject { ["message"] = "The annotated window or mark is no longer available." });
+        var selected = new JsonObject
+        {
+            ["hwnd"] = frame.Hwnd.ToString(CultureInfo.InvariantCulture),
+            ["runtimeId"] = JsonSerializer.SerializeToNode(frame.RootRuntimeId),
+        };
+        return ChangeControlAsync(NativePhysicalClick.Tool, permit.ToWire(stealth), selected, null, AnnotationCurrent, handoff, token);
+    }
+
     internal Task<JsonObject> ChangeControlAsync(string tool, JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
         Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
     {

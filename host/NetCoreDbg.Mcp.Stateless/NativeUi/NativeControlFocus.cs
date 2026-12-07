@@ -27,6 +27,7 @@ internal static class NativeControlFocus
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
@@ -190,10 +191,38 @@ internal static class NativeControlFocus
             }
             if (physical)
             {
-                if (!NativePhysicalClick.TryReadPermit(args, out var point, out var stealth)) return 1;
+                if (!NativePhysicalClick.TryReadPermit(args, out var point, out var stealth, out var annotation)) return 1;
+                if (annotation is not null && (annotation.Hwnd != handle || annotation.ProcessId != launch.ProcessId))
+                    return Fail("The annotation refers to a different process or window.");
                 bool HoldsClick() => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd);
+                bool HoldsAnnotation()
+                {
+                    if (annotation is null || GetDpiForWindow(hwnd) != annotation.Dpi) return false;
+                    try
+                    {
+                        var element = automation.ElementFromPoint(new tagPOINT { x = point.X, y = point.Y });
+                        var walker = automation.RawViewWalker;
+                        for (var depth = 0; depth < 64 && element is not null; depth++, element = walker.GetParentElement(element))
+                        {
+                            if (element.CurrentProcessId != launch.ProcessId) return false;
+                            var native = new IntPtr(element.CurrentNativeWindowHandle);
+                            if (native != IntPtr.Zero && GetAncestor(native, 2) != hwnd) return false;
+                            var runtimeId = element.GetRuntimeId();
+                            if (annotation.RuntimeId.AsSpan().SequenceEqual(runtimeId))
+                            {
+                                var box = element.CurrentBoundingRectangle;
+                                return annotation.Bounds == new NativePhysicalClick.WindowRect(box.left, box.top, box.right, box.bottom) &&
+                                    element.CurrentIsEnabled != 0 && element.CurrentIsOffscreen == 0 && InPinnedRoot(element);
+                            }
+                            if (rootId.AsSpan().SequenceEqual(runtimeId)) return false;
+                        }
+                        return false;
+                    }
+                    catch (COMException) { return false; }
+                }
                 return NativePhysicalClick.Exchange(point, stealth, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
-                    () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+                    () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero),
+                    annotation is null ? null : args, annotation?.WindowBounds, annotation is null ? null : HoldsAnnotation);
             }
             var minimized = primary && IsIconic(hwnd);
             var element = minimized ? null : Resolve(root);

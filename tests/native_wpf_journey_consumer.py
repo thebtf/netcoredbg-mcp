@@ -21,6 +21,7 @@ import psutil
 from PIL import Image
 
 from tests.installed_reference_consumer import PROTOCOL, Wire, require
+from tests.native_physical_click_consumer import DesktopWitness, require_delivery, require_no_delivery
 from tests.native_target_binding_consumer import (
     ACTION,
     bundle_processes,
@@ -282,7 +283,8 @@ async def fixture_journey(
     require(screenshot_schema["format"]["default"] == "webp"
             and screenshot_schema["max_width"]["default"] == 1568,
             "the installed screenshot defaults differ from the ordinary tool contract")
-    if args.raster_annotations:
+    annotations = args.raster_annotations or args.raster_annotated_click
+    if annotations:
         annotation_schema = tools["ui_take_annotated_screenshot"]["inputSchema"]["properties"]
         require({key: item["default"] for key, item in annotation_schema.items()}
                 == dict(max_depth=3, interactive_only=True, max_width=1568, format="webp", compact=True),
@@ -309,7 +311,9 @@ async def fixture_journey(
             cwd=str(args.fixture.parent),
             env={"PROVIDER_ATTACH_ORACLE_DIR": str(app), "NATIVE_WPF_JOURNEY_ROLE": "target",
                  **({"NATIVE_WPF_JOURNEY_WIDE": "1"} if args.raster_evidence else {}),
-                 **({"NATIVE_WPF_JOURNEY_ANNOTATIONS": "1"} if args.raster_annotations else {})},
+                 **({"NATIVE_WPF_JOURNEY_ANNOTATIONS": "1"} if annotations else {}),
+                 **({"NATIVE_WPF_JOURNEY_ANNOTATION_CLICK": "1"} if args.raster_annotated_click else {})},
+            **({"stealth_mode": False} if args.raster_annotated_click else {}),
             pre_build=False,
             stop_at_entry=False,
         )
@@ -326,7 +330,7 @@ async def fixture_journey(
     seen.update(children)
     require(original["invokeCount"] == 0, "fixture did not start at zero")
     selector = {"automation_id": ACTION}
-    if not (args.raster_admission or args.raster_evidence or args.raster_geometry or args.raster_annotations):
+    if not (args.raster_admission or args.raster_evidence or args.raster_geometry or annotations):
         found = envelope(await tool_call(wire, "ui_find_element", **selector))["data"]
         require(
             found.get("found") is True
@@ -334,7 +338,8 @@ async def fixture_journey(
             and found["controlType"] == "Button",
             str(found),
         )
-    async with unbound_witness(args.fixture, root / "cover", role="cover") as other:
+    click_env = {"NATIVE_WPF_JOURNEY_ANNOTATION_CLICK": "1"} if args.raster_annotated_click else None
+    async with unbound_witness(args.fixture, root / "cover", role="cover", env=click_env) as other:
         require(
             other["pid"] != target.pid and other["hwnd"] != original["hwnd"],
             "cover is not independent",
@@ -383,6 +388,8 @@ async def fixture_journey(
             return await raster_evidence_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
         if args.raster_geometry:
             return await raster_geometry_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
+        if args.raster_annotated_click:
+            return await raster_annotated_click_journey(wire, app, root / "cover", original, other, target, artifacts, args.evidence, captures)
         if args.raster_annotations:
             return await raster_annotations_journey(wire, app, original, other, target, artifacts, args.evidence, captures)
         raster_digests = {}
@@ -687,6 +694,123 @@ def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
                     (number == 1 and max(map(len, ink[-2:])) <= 2) or
                     (number == 2 and len(ink[-1]) >= 3)
                 ), f"badge above {left, top} does not show element number {number}")
+
+
+async def raster_annotated_click_journey(wire, app, cover_root, original, cover, target, artifacts, evidence, captures):
+    tool = "ui_click_annotated"
+    hwnd, cover_hwnd = int(original["hwnd"]), int(cover["hwnd"])
+    files = {}
+
+    def receipt(report):
+        pointer = report["pointer"]
+        require((pointer["pid"], pointer["processStartTicks"], pointer["hwnd"]) ==
+                (report["pid"], report["processStartTicks"], report["hwnd"]), "pointer witness names a different window")
+        return pointer
+
+    def inventory():
+        return {p: digest(p) for p in artifacts.rglob("*") if p.is_file()}
+
+    async def capture(stage, **options):
+        row = {"stage": stage, "requestId": wire.next_id}
+        captures.append(row)
+        result = await tool_call(wire, "ui_take_annotated_screenshot", compact=False, format="png", **options)
+        require(not result.get("isError") and [b["type"] for b in result["content"]] == ["image", "text"], str(result))
+        preview, text = result["content"]
+        meta = json.loads(text["text"])
+        inline = base64.b64decode(preview["data"], validate=True)
+        path, hd = retained_raster(meta["hd_path"], artifacts, "PNG")
+        require(meta["hwnd"] == hwnd and meta["process_id"] == original["pid"] and path not in files
+                and hashlib.sha256(hd).hexdigest() == meta["sha256"]
+                and hashlib.sha256(inline).hexdigest() == meta["preview_sha256"], "wrong annotation origin or digest")
+        files[path] = meta["sha256"]
+        row.update(metadata=meta, window=original, cover=cover)
+        if evidence is not None:
+            (evidence / f"{stage}-hd.png").write_bytes(hd)
+            (evidence / f"{stage}-inline.webp").write_bytes(inline)
+        window = meta["window_bounds"]
+        size = meta["width"], meta["height"]
+        bounds = original["annotationGeometry"]["button"]
+        width, height = window["right"] - window["left"], window["bottom"] - window["top"]
+        box = tuple(int((bounds[key] - window[origin]) * size[axis] / dimension)
+                    for key, origin, axis, dimension in (("left", "left", 0, width), ("top", "top", 1, height),
+                                                        ("right", "left", 0, width), ("bottom", "top", 1, height)))
+        marks = [(mark["id"], box) for mark in meta["elements"] if mark["automationId"] == ACTION]
+        verify_annotation_pixels(hd, "PNG", size, marks, marked=bool(marks))
+        verify_annotation_pixels(inline, "WEBP", size, marks, marked=bool(marks))
+        return meta
+
+    with DesktopWitness() as desktop:
+        async def attempt(stage, args, error=None):
+            before, foreign = await asyncio.gather(observation(app), observation(cover_root))
+            foreground = desktop.foreground()
+            require(not desktop.left_down(), "the left button was already held")
+            row = {"stage": stage, "requestId": wire.next_id, "before": before, "foreignBefore": foreign, "arguments": args,
+                   "foregroundBefore": foreground}
+            captures.append(row)
+            response = envelope(await tool_call(wire, tool, **args), refused=error is not None)
+            # Read a fresh report after observing the end of the request, then wait one more tick for queued input.
+            current, other = await asyncio.gather(observation(app, before["sequence"]), observation(cover_root, foreign["sequence"]))
+            current, other = await asyncio.gather(observation(app, current["sequence"]), observation(cover_root, other["sequence"]))
+            row.update(after=current, foreignAfter=other, foregroundAfter=desktop.foreground())
+            require_no_delivery(receipt(foreign), receipt(other))
+            require(current["annotationOverlayClicks"] == before["annotationOverlayClicks"] == 0
+                    and other["invokeCount"] == foreign["invokeCount"] == 0 and not desktop.left_down(),
+                    "a decoy changed or the click left a button held")
+            require(inventory() == files, "annotated click retook the screenshot or modified evidence")
+            if error is not None:
+                require(error in response["error"].lower() and "unknown" not in response["error"].lower(), str(response))
+                require_no_delivery(receipt(before), receipt(current))
+                require(current["invokeCount"] == before["invokeCount"] and desktop.foreground() == foreground,
+                        "a refused mark changed the target or foreground")
+            else:
+                client, dpi = desktop.local(hwnd, point)
+                require(response["data"] == {"clicked": True, "element": "Record fixture action", "position": point}, str(response))
+                row["signedPair"] = require_delivery(receipt(before), receipt(current), point, client=client, dpi=dpi)
+                require(current["invokeCount"] == before["invokeCount"] + 1, "the target action did not run exactly once")
+
+        await attempt("no-published-annotation", {"element_id": 1}, "no annotation data")
+        empty = await capture("empty-index", max_depth=0)
+        require(empty["element_count"] == 0 and empty["elements"] == [], "expected an empty interactive index")
+        await attempt("no-marks", {"element_id": 1}, "not found")
+        full = await capture("button-index")
+        matches = [mark for mark in full["elements"] if mark["automationId"] == ACTION]
+        require(len(matches) == 1 and matches[0]["name"] == "Record fixture action" and full["generation"] > empty["generation"],
+                "the new annotation did not publish the target mark")
+        mark = matches[0]["id"]
+        bounds = original["annotationGeometry"]["button"]
+        point = {axis: int(bounds[near]) + (int(bounds[far]) - int(bounds[near])) // 2
+                 for axis, near, far in (("x", "left", "right"), ("y", "top", "bottom"))}
+        await attempt("explicit-stale-generation", {"element_id": mark, "generation": empty["generation"]}, "stale")
+        await attempt("missing-number", {"element_id": max(row["id"] for row in full["elements"]) + 1}, "not found")
+        cover_origin = desktop.location(cover_hwnd)
+        desktop.place(cover_hwnd, cover["pid"], point["x"] - 35, point["y"] - 35, -1)
+        require(desktop.hit(point) == (cover_hwnd, cover["pid"]), "foreign cover did not occupy the marked point")
+        await attempt("wrong-window-overlay", {"element_id": mark}, "visible receiver")
+        desktop.place(cover_hwnd, cover["pid"], max(point["x"] + 35, cover_origin[0]), cover_origin[1], -1)
+        require(desktop.hit(point) == (hwnd, original["pid"]), "target point is still covered")
+
+        overlay_request = app / "overlay.request"
+        overlay_request.touch()
+        overlay_report = await next_report(app, lambda row: row["annotationOverlay"] is not None)
+        require(overlay_report["annotationOverlay"] == overlay_report["annotationGeometry"]["button"] == bounds
+                and overlay_report["annotationOverlayReceivesCenter"],
+                "same-window decoy does not receive input at the real button's original center")
+        await attempt("same-bounds-different-receiver", {"element_id": mark, "generation": full["generation"]}, "receiver changed")
+        overlay_request.unlink()
+        await next_report(app, lambda row: row["annotationOverlay"] is None)
+        await attempt("click-published-mark", {"element_id": mark})
+
+        (app / "move-annotation.request").touch()
+        moved = await next_report(app, lambda row: row["annotationGeometry"]["button"] != bounds)
+        require(moved["hwnd"] == original["hwnd"] and desktop.hit(point) == (hwnd, original["pid"]),
+                "move case lost the original HWND or made the point foreign")
+        await attempt("moved-mark", {"element_id": mark, "generation": full["generation"]}, "receiver changed")
+
+    captures.append({"stage": "stop", "requestId": wire.next_id})
+    stopped = envelope(await tool_call(wire, "stop_debug"))
+    require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left annotation files")
+    await asyncio.to_thread(target.wait, 10)
+    return full["sha256"]
 
 
 async def raster_annotations_journey(wire, app, original, cover, target, artifacts, evidence, captures):
@@ -1340,13 +1464,16 @@ async def qualify(args: argparse.Namespace) -> dict:
         **({"printwindow_grade_preserved": True} if args.raster_compositor == "full" else {}),
         **({"original_window_annotation_pixels": True, "compact_and_full_index": True,
             "stale_annotation_capture_refused": True, "stop_removed_hd_files": True} if args.raster_annotations else {}),
+        **({"annotated_click_signed_pair": True, "stale_and_wrong_receiver_refused": True,
+            "stop_removed_hd_files": True} if args.raster_annotated_click else {}),
         **({"stale_capture_refused": True, "decoy_unchanged": True}
-           if not (args.raster_evidence or args.raster_geometry or args.raster_compositor or args.raster_annotations or args.raster_bitblt_diagnostic) else {}),
+           if not (args.raster_evidence or args.raster_geometry or args.raster_compositor or args.raster_annotations
+                   or args.raster_annotated_click or args.raster_bitblt_diagnostic) else {}),
         **({"capture_before_lookup": True, "explicit_recovery": True, "stop_removed_hd_files": True}
            if args.raster_admission else {}),
         **({"found": True, "invoked_once": True, "post_action_window_pixels": True, "stale_action_refused": True}
            if not (args.raster_admission or args.raster_evidence or args.raster_geometry or args.raster_compositor
-                   or args.raster_annotations or args.raster_bitblt_diagnostic) else {}),
+                   or args.raster_annotations or args.raster_annotated_click or args.raster_bitblt_diagnostic) else {}),
         "clean": True,
         "natural_eof": True,
         "image_sha256": sha,
@@ -1369,6 +1496,7 @@ if __name__ == "__main__":
     branch.add_argument("--raster-evidence", action="store_true")
     branch.add_argument("--raster-geometry", action="store_true")
     branch.add_argument("--raster-annotations", action="store_true")
+    branch.add_argument("--raster-annotated-click", action="store_true")
     branch.add_argument("--raster-compositor", dest="raster_compositor", action="store_const", const="full")
     branch.add_argument("--raster-compositor-retry", dest="raster_compositor", action="store_const", const="retry",
                         help="run only the protected-affinity and guarded WGC cases")

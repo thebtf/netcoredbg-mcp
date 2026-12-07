@@ -295,9 +295,13 @@ public sealed class LegacyWindowStateContractTests
 
     [WindowsPipeTheory]
     [InlineData("altered-point")]
+    [InlineData("altered-mark")]
+    [InlineData("missing-mark")]
     [InlineData("cancel-before-commit")]
     [InlineData("no-reply-after-commit")]
-    public async Task PhysicalClick_OnlyTheSamePointCanCommitAndLostRepliesNeverReplay(string scenario)
+    [InlineData("annotation-no-reply-after-commit")]
+    [InlineData("annotation-complete")]
+    public async Task PhysicalClick_OnlyTheSamePermitCanCommitAndLostRepliesNeverReplay(string scenario)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var aborted = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
@@ -307,6 +311,8 @@ public sealed class LegacyWindowStateContractTests
             null, [key, TimeSpan.FromSeconds(4)], null)!;
         using var helper = System.Diagnostics.Process.GetCurrentProcess();
         var permit = new JsonObject { ["x"] = -300, ["y"] = 29, ["stealth"] = true };
+        if (scenario is "altered-mark" or "missing-mark" or "annotation-no-reply-after-commit" or "annotation-complete")
+            permit["annotation"] = JsonNode.Parse("""{"Generation":2,"ProcessId":41,"Hwnd":42,"RuntimeId":[42,7],"Bounds":{"Left":-310,"Top":20,"Right":-289,"Bottom":38},"WindowBounds":{"Left":-500,"Top":10,"Right":50,"Bottom":60},"Dpi":96}""");
         var request = new JsonObject { ["tool"] = "ui_click_at", ["operation"] = "prepare_window_state",
             ["selectedWindow"] = Window(7), ["physicalClick"] = permit.DeepClone() };
         Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) =>
@@ -319,14 +325,23 @@ public sealed class LegacyWindowStateContractTests
         await server.WaitForConnectionAsync(deadline.Token);
         var prepared = await ReadFrameAsync(server, deadline.Token);
         if (scenario == "altered-point") permit["x"] = 300;
+        if (scenario == "altered-mark") permit["annotation"]!["RuntimeId"]![1] = 8;
+        if (scenario == "missing-mark") permit.Remove("annotation");
         await SendFrameAsync(server, prepared, new JsonObject { ["status"] = "ready", ["window"] = Window(7),
             ["physicalClick"] = permit.DeepClone() }, deadline.Token);
-        if (scenario == "no-reply-after-commit")
+        if (scenario is "no-reply-after-commit" or "annotation-no-reply-after-commit" or "annotation-complete")
         {
             var received = await ReadFrameAsync(server, deadline.Token);
             Assert.True(JsonNode.DeepEquals(prepared["correlationId"], received["correlationId"]));
             Assert.True(JsonNode.DeepEquals(received["request"], new JsonObject { ["operation"] = "commit_window_state",
                 ["window"] = Window(7), ["physicalClick"] = permit }));
+            if (scenario == "annotation-complete")
+            {
+                var completed = (JsonObject)JsonNode.Parse("""{"status":"complete","data":{"clicked":true,"position":{"x":-300,"y":29}}}""")!;
+                await SendFrameAsync(server, received, completed, deadline.Token);
+                Assert.True(JsonNode.DeepEquals(completed, await exchange.WaitAsync(deadline.Token)));
+                return;
+            }
             server.Dispose();
             var unknown = await exchange.WaitAsync(deadline.Token);
             Assert.Equal("unknown", (string?)unknown["status"]);

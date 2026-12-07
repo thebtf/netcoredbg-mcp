@@ -55,7 +55,7 @@ internal static partial class Program
             private long _annotationGeneration;
             private NetCoreDbgSession? _annotationSession;
             internal long NextAnnotationGeneration => _annotationGeneration + 1;
-            internal PublishedAnnotation? LatestAnnotation { get; private set; }
+            internal volatile PublishedAnnotation? LatestAnnotation;
 
             internal sealed record PublishedAnnotation(long Generation, WindowAnnotation Frame);
 
@@ -129,7 +129,7 @@ internal static partial class Program
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
                 "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or
-                NativeProviderScroll.Tool or NativePhysicalClick.Tool;
+                NativeProviderScroll.Tool or NativePhysicalClick.Tool or NativePhysicalClick.AnnotatedTool;
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -147,6 +147,7 @@ internal static partial class Program
             if (name == "ui_send_system_event")
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
+            if (name == NativePhysicalClick.AnnotatedTool) return NativePhysicalClick.TryReadAnnotatedArguments(args, out _, out _);
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_clipboard_read") return args.Count == 0;
             if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
@@ -1159,19 +1160,43 @@ internal static partial class Program
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
-                if (name == NativePhysicalClick.Tool)
+                if (name is NativePhysicalClick.Tool or NativePhysicalClick.AnnotatedTool)
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
-                    if (!NativePhysicalClick.TryReadArguments(args, out var point)) return LegacyError("Invalid physical screen coordinates.", state);
-                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var stealth = slot.LegacyStealthEffective;
-                    var reply = await binding.ChangeControlAsync(name, NativePhysicalClick.Permit(point, stealth),
-                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
-                        stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
+                    JsonObject reply;
+                    WindowAnnotationMark? mark = null;
+                    if (name == NativePhysicalClick.AnnotatedTool)
+                    {
+                        if (!NativePhysicalClick.TryReadAnnotatedArguments(args, out var elementId, out var generation))
+                            return LegacyError("Invalid annotated click arguments.", state);
+                        if (scope.LatestAnnotation is not { } published)
+                            return LegacyError("No annotation data. Call ui_take_annotated_screenshot first.", state);
+                        if (generation is { } explicitGeneration && explicitGeneration != published.Generation)
+                            return LegacyError($"Annotation generation {explicitGeneration} is stale; current is {published.Generation}. Take a new annotated screenshot before clicking.", state);
+                        if (elementId < 1 || elementId > published.Frame.Marks.Length)
+                            return LegacyError($"Element {elementId} not found in the current annotation.", state);
+                        mark = published.Frame.Marks[(int)elementId - 1];
+                        reply = await binding.ClickAnnotationAsync(published.Frame, published.Generation, mark, stealth,
+                            () => Current() && ReferenceEquals(scope.LatestAnnotation, published),
+                            stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        if (!NativePhysicalClick.TryReadArguments(args, out var point)) return LegacyError("Invalid physical screen coordinates.", state);
+                        await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                        reply = await binding.ChangeControlAsync(name, NativePhysicalClick.Permit(point, stealth),
+                            scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                            stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
+                    }
                     var message = (string?)reply["message"];
+                    if ((string?)reply["status"] == "complete" && Current() && reply["data"] is JsonObject clicked)
+                    {
+                        if (mark is not null) clicked["element"] = mark.Name;
+                        return LegacyResponse(clicked, state);
+                    }
                     return (string?)reply["status"] switch
                     {
-                        "complete" when Current() && reply["data"] is JsonObject clicked => LegacyResponse(clicked, state),
                         "complete" or "unknown" => LegacyUncertainError(message ?? NativePhysicalClick.Uncertain, state),
                         _ => LegacyError(message ?? NativePhysicalClick.Refused, state),
                     };

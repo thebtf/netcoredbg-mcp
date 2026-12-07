@@ -48,8 +48,9 @@ internal sealed class PointerScene
         }
     }
 
-    internal void Bind(Window window)
+    internal void Bind(Window window, Button? observedButton = null)
     {
+        if (observedButton is not null) observedButton.Click += (_, _) => ++_clicks;
         _hwnd = new WindowInteropHelper(window).Handle;
         var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
         source.AddHook(Receive);
