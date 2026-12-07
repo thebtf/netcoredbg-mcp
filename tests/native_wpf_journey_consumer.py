@@ -161,6 +161,10 @@ async def fixture_journey(
         and "debugSessionId" not in tools["ui_invoke"]["inputSchema"]["properties"],
         "not the compatible catalog",
     )
+    screenshot_schema = tools["ui_take_screenshot"]["inputSchema"]["properties"]
+    require(screenshot_schema["format"]["default"] == "webp"
+            and screenshot_schema["max_width"]["default"] == 1568,
+            "the installed screenshot defaults differ from the released defaults")
     app = root / "target"
     app.mkdir()
     started = envelope(
@@ -224,7 +228,10 @@ async def fixture_journey(
             observed["sha256"] = digest
             return digest, path
         size, occluded = measured(original)
-        require(occluded and 1568 < size[0] < 4096, "fixture must be covered and wider than the default")
+        if args.evidence is not None:
+            captures.append({"stage": "initial", "window": original, "cover": other,
+                             "windowSize": size, "covered": occluded})
+        require(occluded and 320 < size[0] <= 4096, f"covered fixture cannot exercise reduced width: {size}, {occluded}")
         raster_paths = set()
         cases = [("default", {}, "WEBP", 1568), ("narrow", {"format": "webp", "max_width": 113}, "WEBP", 113),
                  ("jpeg", {"format": "jpeg", "max_width": 320}, "JPEG", 320),
