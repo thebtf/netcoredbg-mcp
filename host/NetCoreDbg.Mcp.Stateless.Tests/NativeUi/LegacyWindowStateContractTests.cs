@@ -419,6 +419,29 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
+    [InlineData(true, true, true, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, false)]
+    public void OwnedSelectorClick_OnlyAdmittedButtonCanPinAnExactInteriorHit(bool button, bool centerMiss, bool exactHit, bool accepted)
+    {
+        var policy = Client.Assembly.GetType("FlaUIBridge.Commands.NativeOwnedPointer")!;
+        var select = policy.GetMethod("PinSelectorPoint", BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(typeof(string));
+        var bounds = new System.Drawing.Rectangle(-120, 300, 120, 32);
+        var center = new System.Drawing.Point(-60, 316);
+        (string?, bool) Observe(System.Drawing.Point point)
+        {
+            Assert.True(bounds.Contains(point));
+            if (point == center) return (null, centerMiss);
+            return (point.X <= -100 && exactHit ? $"{point.X},{point.Y}" : null, true);
+        }
+        var selected = (string?)select.Invoke(null, [bounds, center, button,
+            (Func<System.Drawing.Point, (string?, bool)>)Observe]);
+        if (accepted) Assert.Equal("-105,316", selected);
+        else Assert.Null(selected);
+    }
+
+    [Theory]
     [InlineData(70, 21)]
     [InlineData(71, 20)]
     public void OwnedSelectorClick_CommitRefusesReceiverDriftAtTheSamePoint(int liveWindow, int liveId)

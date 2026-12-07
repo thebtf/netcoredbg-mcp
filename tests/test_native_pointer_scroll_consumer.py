@@ -62,6 +62,25 @@ def test_remaining_click_starts_at_the_failed_compound_selector(tmp_path, monkey
                                                 tmp_path, decoy, 'wpf', 'candidate', remaining_only=True))
 
 
+@pytest.mark.parametrize('change', [None, {'screenX': -121}, {'clientY': 84}, {'signature': 0}],
+                         ids=['interior', 'outside-receiver', 'wrong-client', 'unsigned'])
+def test_compound_button_witness_requires_signed_delivery_inside_independent_bounds(change):
+    bounds = {'left': -120, 'top': 300, 'right': 0, 'bottom': 332}
+    before = {'buttonBounds': bounds, 'dpi': 96}
+    after = dict(before)
+    down = {'kind': 'left-down', 'screenX': -105, 'screenY': 316, 'clientX': 20, 'clientY': 85,
+            'mapped': True, 'dpi': 96, 'signature': 0x4E434442, 'left': True, 'right': False}
+    down.update(change or {})
+    packets = [down, {**down, 'kind': 'left-up', 'left': False}]
+    desktop = SimpleNamespace(hit=lambda _: (77, 42), local=lambda *_: ((20, 85), 96))
+    if change is None:
+        assert consumer.require_button_delivery(before, after, packets, desktop, 77, 42) == (
+            {'x': -105, 'y': 316}, {'x': 15, 'y': 16}, {'x': 20, 'y': 85})
+    else:
+        with pytest.raises(ObservationError):
+            consumer.require_button_delivery(before, after, packets, desktop, 77, 42)
+
+
 def test_page_displacement_stays_on_requested_axis_and_clamps_at_boundary():
     report = {'scrollOffset': 28, 'scrollExtent': 270, 'scrollViewport': 57,
               'horizontalOffset': 13, 'horizontalExtent': 240, 'horizontalViewport': 108}

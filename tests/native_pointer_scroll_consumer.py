@@ -66,6 +66,30 @@ def require_click_effect(before, after, applied, *, foreground_restored=False):
     return rows
 
 
+def require_signed_packets(before, after, packets, desktop, hwnd, point):
+    client, dpi = desktop.local(hwnd, point)
+    require([p['kind'] for p in packets] == ['left-down', 'left-up'], 'wrong button packet count')
+    for row, down in zip(packets, (True, False), strict=True):
+        require(row['mapped'] and (row['screenX'], row['screenY']) == (point['x'], point['y']) and
+                (row['clientX'], row['clientY']) == client and row['dpi'] == dpi == before['dpi'] == after['dpi'] and
+                row['signature'] == SIGNATURE and row['left'] is down and not row['right'], 'wrong signed delivery')
+    return {'x': packets[0]['clientX'], 'y': packets[0]['clientY']}
+
+
+def require_button_delivery(before, after, packets, desktop, hwnd, pid):
+    bounds = before.get('buttonBounds')
+    require(bounds is not None and bounds == after.get('buttonBounds'), 'receiver bounds were missing or changed')
+    require(packets and all(type(packets[0].get(axis)) is int for axis in ('screenX', 'screenY')),
+            'missing signed receiver point')
+    x, y = packets[0]['screenX'], packets[0]['screenY']
+    require(bounds['left'] < x < bounds['right'] and bounds['top'] < y < bounds['bottom'],
+            'signed point is outside the independent receiver interior')
+    point = {'x': x, 'y': y}
+    require(desktop.hit(point) == (hwnd, pid), 'signed point has the wrong native recipient')
+    client = require_signed_packets(before, after, packets, desktop, hwnd, point)
+    return point, {'x': x - bounds['left'], 'y': y - bounds['top']}, client
+
+
 async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, remaining_only=False):
     require(framework == 'wpf' and side == 'candidate', 'wrong installed selector click cell')
     recorder = Recorder(framework, side, 'primary')
@@ -153,6 +177,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                         'the foreign recipient observed an action')
                 for key in ('buttonClicks', 'nonInvokeClicks', 'independentChildClicks'):
                     require(after[key] == before[key] + int(route is not None and key == counter), f'{label}: wrong activation count')
+                receiver_evidence = {}
                 if route == 'invoke':
                     expected = {'clicked': True, 'automationId': 'PointerTarget', 'method': 'InvokePattern'}
                     if stealth:
@@ -172,13 +197,13 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                                     'flash click did not report stealth and elapsed time')
                         point = {key: reply.body.get(key) for key in ('x', 'y')}
                         require(all(type(value) is int for value in point.values()), 'no signed physical point in exact click reply')
-                    client, dpi = desktop.local(hwnd, point)
                     packets = [row for row in rows if row['kind'] != 'move']
-                    require([p['kind'] for p in packets] == ['left-down', 'left-up'], f'{label}: wrong button packet count')
-                    for row, down in zip(packets, (True, False), strict=True):
-                        require(row['mapped'] and (row['screenX'], row['screenY']) == (point['x'], point['y']) and
-                                (row['clientX'], row['clientY']) == client and row['dpi'] == dpi == before['dpi'] == after['dpi'] and
-                                row['signature'] == SIGNATURE and row['left'] is down and not row['right'], f'{label}: wrong signed delivery')
+                    if route == 'element_search' and counter == 'buttonClicks':
+                        point, receiver_offset, client = require_button_delivery(before, after, packets, desktop, hwnd, pid)
+                        receiver_evidence = {'receiverBounds': before['buttonBounds'], 'receiverOffset': receiver_offset,
+                                             'clientOffset': client}
+                    else:
+                        require_signed_packets(before, after, packets, desktop, hwnd, point)
                 else:
                     rows = delta(before, after)
                     require(not rows, f'{label}: refusal generated pointer input')
@@ -187,7 +212,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                         f'{label}: wrong final foreground or button state')
                 records.append({'case': label, 'route': route, 'point': point, 'dpi': after['dpi'],
                                 'receiverOrigin': desktop.location(hwnd), 'foregroundBefore': foreground,
-                                'foregroundAfter': expected_front, 'packets': rows})
+                                'foregroundAfter': expected_front, 'packets': rows, **receiver_evidence})
 
             if stealth:
                 await click('flash', {'automation_id': receiver}, route='flash-focus')

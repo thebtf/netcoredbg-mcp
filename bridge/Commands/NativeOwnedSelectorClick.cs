@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
 using Interop.UIAutomationClient;
 using static FlaUIBridge.Commands.NativeOwnedPointer.InvokeCapability;
@@ -62,7 +63,7 @@ internal static class NativeOwnedSelectorClick
             if (!invoke)
             {
                 if (!dpi.Established) return Failed("The physical click could not establish a per-monitor DPI context.");
-                var admission = PinPhysical(prepared.Target, prepared.Root, describeAlternate: exact is null);
+                var admission = PinPhysical(prepared.Target, prepared.Root);
                 if (admission.Pin is null) return Failed(admission.Reason!);
                 physical = admission.Pin;
             }
@@ -106,7 +107,8 @@ internal static class NativeOwnedSelectorClick
             }
 
             bool RevalidatePoint() => Recheck() is { } live &&
-                (exact is null || ReadInvoke(live.Target, out _) == Absent) && PinPhysical(live.Target, live.Root).Pin is { } fresh && physical!.Matches(fresh);
+                (exact is null || ReadInvoke(live.Target, out _) == Absent) &&
+                PinPhysical(live.Target, live.Root, physical).Pin is { } fresh && physical!.Matches(fresh);
             var clock = Stopwatch.StartNew();
             var dispatched = physical!.Dispatch(stealth, exact is null, RevalidatePoint, Holds, connected, () => mayHaveDispatched = true);
             if ((string?)dispatched["status"] != "complete") return dispatched;
@@ -117,37 +119,46 @@ internal static class NativeOwnedSelectorClick
                 targetId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Target)) &&
                 scopeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Scope)) ? live : null;
 
-            (NativeOwnedPointer.Pin? Pin, string? Reason) PinPhysical(AutomationElement element, AutomationElement root, bool describeAlternate = false)
+            (NativeOwnedPointer.Pin? Pin, string? Reason) PinPhysical(AutomationElement element, AutomationElement root,
+                NativeOwnedPointer.Pin? preparedPin = null)
             {
                 if (!element.Properties.IsEnabled.TryGetValue(out var enabled) || !enabled ||
                     !element.Properties.IsOffscreen.TryGetValue(out var offscreen) || offscreen)
                     return (null, "The physical click target is disabled, offscreen, or its visibility could not be verified.");
                 var rect = element.BoundingRectangle;
                 if (rect.Width <= 0 || rect.Height <= 0) return (null, "The physical click target has no usable UI Automation bounds.");
-                var point = exact is not null && element.TryGetClickablePoint(out var clickable) ? clickable :
+                var point = exact is null && preparedPin is not null ? new Point(preparedPin.Point.X, preparedPin.Point.Y) :
+                    exact is not null && element.TryGetClickablePoint(out var clickable) ? clickable :
                     new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
-                var admission = CheckPoint(point);
-                if (!describeAlternate || admission.Pin is not null) return admission;
+                var allowInterior = preparedPin is null && exact is null;
+                string? reason = null;
+                var pin = NativeOwnedPointer.PinSelectorPoint<NativeOwnedPointer.Pin>(rect, point, allowInterior, CheckPoint);
+                return (pin, pin is null ? reason : null);
 
-                // Observe an alternate point without authorizing input there.
-                if (!element.TryGetClickablePoint(out var alternate)) return (null, $"{admission.Reason} No clickable point was available.");
-                if (alternate == point) return (null, $"{admission.Reason} The clickable point is the same.");
-                var probe = CheckPoint(alternate);
-                var outcome = probe.Reason ?? "passed UI Automation and native receiver validation.";
-                return (null, $"{admission.Reason} Clickable point ({alternate.X}, {alternate.Y}): {outcome}");
-
-                (NativeOwnedPointer.Pin? Pin, string? Reason) CheckPoint(Point candidate)
+                (NativeOwnedPointer.Pin? Pin, bool DifferentHit) CheckPoint(Point candidate)
                 {
-                    if (!rect.Contains(candidate)) return (null, "The physical point is outside the selected element's bounds.");
+                    if (!rect.Contains(candidate)) return Refuse("The physical point is outside the selected element's bounds.");
                     if (automation.FromPoint(candidate) is not { } hit)
-                        return (null, $"UI Automation found no element at the physical point ({candidate.X}, {candidate.Y}).");
+                        return Refuse("UI Automation found no element at the physical point.");
                     if (!hit.Equals(element))
-                        return (null, $"UI Automation hit a different element at the physical point ({candidate.X}, {candidate.Y}).");
-                    if (!InRoot(hit, root)) return (null, "The UI Automation hit is outside the original window scope.");
+                    {
+                        // The center must still be native-owned and uncovered. A different UIA element never authorizes a point.
+                        var tryInterior = allowInterior && candidate == point &&
+                            element.Properties.ControlType.TryGetValue(out var control) && control == ControlType.Button &&
+                            InRoot(hit, root) && NativeOwnedPointer.Pin.TryCreate(hwnd, pid, candidate, rect, targetId) is not null;
+                        return Refuse("UI Automation hit a different element at the physical point.", tryInterior);
+                    }
+                    if (!InRoot(hit, root)) return Refuse("The UI Automation hit is outside the original window scope.");
                     var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
-                    if (!targetId.AsSpan().SequenceEqual(hitId)) return (null, "The UI Automation hit has a different runtime ID.");
-                    var pin = NativeOwnedPointer.Pin.TryCreate(hwnd, pid, candidate, rect, hitId);
-                    return pin is null ? (null, "The physical point failed native receiver validation in the original window.") : (pin, null);
+                    if (!targetId.AsSpan().SequenceEqual(hitId)) return Refuse("The UI Automation hit has a different runtime ID.");
+                    var fresh = NativeOwnedPointer.Pin.TryCreate(hwnd, pid, candidate, rect, hitId);
+                    return fresh is null ? Refuse("The physical point failed native receiver validation in the original window.") : (fresh, false);
+                }
+
+                (NativeOwnedPointer.Pin?, bool) Refuse(string message, bool tryInterior = false)
+                {
+                    reason ??= message;
+                    return (null, tryInterior);
                 }
             }
         }

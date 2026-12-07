@@ -2110,11 +2110,11 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~NativePhysicalHoverContractTests'
 
-      - name: Check selector click authorization and dropped invoke replies without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'click'
+      - name: Check selector click authorization without a desktop
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["click", "click-remaining"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~OwnedSelectorClick'
+          --filter 'FullyQualifiedName~${{ inputs.pointer_case == 'click-remaining' && 'OwnedSelectorClick_OnlyAdmittedButton' || 'OwnedSelectorClick' }}'
 
       - name: Check provider commit, selection, and window identity
         if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "click-remaining", "physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
