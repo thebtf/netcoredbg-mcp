@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import array
 import asyncio
+import errno
 import hashlib
 import json
 import os
+import select
+import shutil
 import socket
 import stat
 import struct
@@ -41,7 +44,7 @@ from .native_lifecycle_launch import (
     state_body,
 )
 from .native_linux_clr_attach import fifo_info, pin_child, pipe_names, private_dir, reap
-from .native_linux_exec_launch import Wire, exited, group_members, identity, pidfd_matches
+from .native_linux_exec_launch import Wire, exited, group_members, identity, pidfd_matches, send_exec_recipe
 from .stock_dap_client import StockDapClient
 
 LABEL = "044-owned-rss"
@@ -80,18 +83,27 @@ def verify_helper(package: Path, install: Path, platform: str) -> dict:
 
 
 def exercise_helper(helper: Path, root: Path) -> dict:
-    """Cancel before commit, reject a wrong broker, and lose the reply after commit."""
+    """Observe admitted images, refused packets and commit outcomes on the installed helper."""
     path = root / "protocol"
     receipts = {}
+    denied = root / "non-executable-image"
+    shutil.copyfile("/usr/bin/touch", denied)
+    denied.chmod(0o600)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         listener.settimeout(4)
         listener.bind(str(path))
         listener.listen(1)
-        for case in ("wrong-server", "no-manifest", "truncated-manifest", "no-commit", "lost-reply"):
+        for case in ("wrong-server", "no-manifest", "truncated-manifest", "missing-rights", "extra-rights",
+                     "truncated-rights", "no-commit", "permission-denied", "lost-reply", "descriptor-identity"):
             marker = root / case
+            identity_case = case == "descriptor-identity"
+            executable = "/usr/bin/cat" if identity_case else "/usr/bin/touch"
+            argv0 = str(root / "descriptor-only-argv0") if identity_case else executable
             pid = os.getpid() + (1 if case == "wrong-server" else 0)
-            with subprocess.Popen([str(helper), f"{pid}:{path}", str(marker)],
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            tail = [] if identity_case else [str(marker)]
+            with subprocess.Popen([str(helper), f"{pid}:{path}", *tail],
+                                  stdin=subprocess.PIPE if identity_case else subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE if identity_case else subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL) as child:
                 try:
                     peer, _ = listener.accept()
@@ -113,20 +125,52 @@ def exercise_helper(helper: Path, root: Path) -> dict:
                             if case == "truncated-manifest":
                                 peer.sendall(b"M")
                             elif case != "no-manifest":
-                                peer.sendall(b"M1/usr/bin/touch")
-                                require(peer.recv(2) == b"R", "The helper did not prepare the complete recipe")
-                                require(not marker.exists(), "A prepared helper executed before commit")
-                                if case == "lost-reply":
-                                    peer.sendall(b"C")
+                                image = os.open(denied if case == "permission-denied" else executable,
+                                                os.O_RDONLY | os.O_CLOEXEC)
+                                resources.callback(os.close, image)
+                                rights_count = {"missing-rights": 0, "extra-rights": 2, "truncated-rights": 3}.get(case, 1)
+                                send_exec_recipe(peer, argv0, *((image,) * rights_count))
+                                if rights_count != 1:
+                                    require(peer.recv(2) == b"", "The helper accepted malformed executable rights")
+                                else:
+                                    require(peer.recv(2) == b"R", "The helper did not prepare the complete recipe")
+                                    require(not marker.exists(), "A prepared helper executed before commit")
+                                    if case in ("permission-denied", "lost-reply", "descriptor-identity"):
+                                        peer.sendall(b"C")
+                                    if case == "permission-denied":
+                                        require(peer.recv(6) == b"E" + struct.pack("<I", errno.EACCES),
+                                                "The kernel did not refuse an image without execute permission")
+                                    if identity_case:
+                                        require(peer.recv(5) == b"", "The descriptor launch did not exec")
+                                        assert child.stdin is not None and child.stdout is not None
+                                        message = b"descriptor fixture\n"
+                                        child.stdin.write(message)
+                                        child.stdin.flush()
+                                        ready, _, _ = select.select([child.stdout], [], [], 4)
+                                        require(bool(ready) and os.read(child.stdout.fileno(), len(message)) == message,
+                                                "The retained executable did not echo its benign input")
+                                        proc = Path(f"/proc/{child.pid}")
+                                        original_image = os.fstat(image)
+                                        require(os.path.samestat((proc / "exe").stat(), original_image)
+                                                and (proc / "cmdline").read_bytes() == os.fsencode(argv0) + b"\0"
+                                                and pidfd_matches(fd, child.pid),
+                                                "The original PID did not exec the passed image with the exact argv[0]")
+                                        require(not any(os.path.samestat(entry.stat(), original_image)
+                                                        for entry in (proc / "fd").iterdir()),
+                                                "The executed image inherited the launch descriptor")
+                    if identity_case:
+                        child.communicate(timeout=4)
                     code = child.wait(timeout=4)
-                    require((code == 0 and marker.is_file()) if case == "lost-reply" else
-                            (code != 0 and not marker.exists()), f"Unexpected exec effect in {case}")
-                    receipts[case] = {"exit": code, "executed": marker.exists()}
+                    executed = identity_case or marker.is_file()
+                    require((code == 0 and executed) if case in ("lost-reply", "descriptor-identity") else
+                            (code != 0 and not executed), f"Unexpected exec effect in {case}")
+                    receipts[case] = {"exit": code, "executed": executed}
                 finally:
                     if child.poll() is None:
                         child.kill()
                         child.wait(timeout=4)
     path.unlink()
+    denied.unlink()
     return receipts
 
 

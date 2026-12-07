@@ -117,6 +117,12 @@ async def until_recvmsg(peer: socket.socket):
             await asyncio.sleep(0.01)
 
 
+def send_exec_recipe(peer: socket.socket, argv0: str, *descriptors: int) -> None:
+    packet = b"M2" + os.fsencode(argv0)
+    rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", descriptors))] if descriptors else []
+    require(peer.sendmsg([packet], rights) == len(packet), "Incomplete executable recipe")
+
+
 class Wire:
     def __init__(self, client: StockDapClient, record: dict):
         self.client = client

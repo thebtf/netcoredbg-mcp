@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -34,6 +36,48 @@ static int send_pin(int connection, int pidfd)
     return sendmsg(connection, &message, MSG_NOSIGNAL) == 2;
 }
 
+static int receive_recipe(int connection, char *manifest, size_t capacity)
+{
+    struct iovec data = { .iov_base = manifest, .iov_len = capacity - 1 };
+    union {
+        struct cmsghdr alignment;
+        char bytes[CMSG_SPACE(sizeof(int))];
+    } control = { 0 };
+    struct msghdr message = {
+        .msg_iov = &data, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    ssize_t received = recvmsg(connection, &message, MSG_CMSG_CLOEXEC);
+    if (received < 3 || (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
+        memcmp(manifest, "M2", 2) != 0 || memchr(manifest + 2, '\0', (size_t)received - 2) != NULL) return -1;
+
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (header == NULL || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+        header->cmsg_len != CMSG_LEN(sizeof(int)) || CMSG_NXTHDR(&message, header) != NULL) return -1;
+    int descriptor;
+    memcpy(&descriptor, CMSG_DATA(header), sizeof(descriptor));
+    manifest[received] = '\0';
+    return descriptor;
+}
+
+static int admitted_image(int descriptor)
+{
+    struct stat file;
+    unsigned char header[20];
+#if defined(__x86_64__)
+    const unsigned int machine = EM_X86_64;
+#elif defined(__aarch64__)
+    const unsigned int machine = EM_AARCH64;
+#else
+#error Unsupported Linux launch helper architecture
+#endif
+    return fcntl(descriptor, F_GETFD) == FD_CLOEXEC &&
+        fstat(descriptor, &file) == 0 && S_ISREG(file.st_mode) && (file.st_mode & (S_ISUID | S_ISGID)) == 0 &&
+        pread(descriptor, header, sizeof(header), 0) == (ssize_t)sizeof(header) &&
+        memcmp(header, ELFMAG "\2\1", SELFMAG + 2) == 0 && header[18] == machine && header[19] == 0 &&
+        fgetxattr(descriptor, "security.capability", NULL, 0) < 0 && (errno == ENODATA || errno == ENOTSUP);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2 || argv[1][0] < '1' || argv[1][0] > '9') return 2;
@@ -59,21 +103,20 @@ int main(int argc, char **argv)
     close(pidfd);
 
     char manifest[4097];
-    ssize_t received = recv(connection, manifest, sizeof(manifest) - 1, MSG_TRUNC);
-    if (received < 3 || (size_t)received >= sizeof(manifest) || memcmp(manifest, "M1", 2) != 0 ||
-        memchr(manifest + 2, '\0', (size_t)received - 2) != NULL) return 5;
-    manifest[received] = '\0';
-    struct stat target;
-    if (stat(manifest + 2, &target) != 0 || !S_ISREG(target.st_mode) ||
-        (target.st_mode & (S_ISUID | S_ISGID)) != 0 || access(manifest + 2, X_OK) != 0) return 5;
-    if (getxattr(manifest + 2, "security.capability", NULL, 0) >= 0 || (errno != ENODATA && errno != ENOTSUP)) return 5;
-    if (send(connection, "R", 1, MSG_NOSIGNAL) != 1) return 5;
+    int target = receive_recipe(connection, manifest, sizeof(manifest));
+    if (target < 0 || !admitted_image(target) || send(connection, "R", 1, MSG_NOSIGNAL) != 1) return 5;
     char commit;
-    if (recv(connection, &commit, 1, MSG_TRUNC) != 1 || commit != 'C') return 6;
+    struct iovec command = { .iov_base = &commit, .iov_len = 1 };
+    struct msghdr packet = { .msg_iov = &command, .msg_iovlen = 1 };
+    if (recvmsg(connection, &packet, 0) != 1 || (packet.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 || commit != 'C') return 6;
 
     argv[1] = manifest + 2;
-    execve(argv[1], argv + 1, environ);
-    uint32_t failure = (uint32_t)errno;
+    uint32_t failure = EACCES;
+    if (admitted_image(target)) {
+        (void)syscall(SYS_execveat, target, "", argv + 1, environ, AT_EMPTY_PATH);
+        failure = (uint32_t)errno;
+    }
+    close(target);
     unsigned char report[] = { 'E', (unsigned char)failure, (unsigned char)(failure >> 8),
         (unsigned char)(failure >> 16), (unsigned char)(failure >> 24) };
     (void)send(connection, report, sizeof(report), MSG_NOSIGNAL);

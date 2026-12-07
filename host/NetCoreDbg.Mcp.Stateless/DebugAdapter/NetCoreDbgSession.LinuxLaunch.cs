@@ -39,7 +39,7 @@ internal sealed partial class NetCoreDbgSession
             .GetCustomAttributes<AssemblyMetadataAttribute>().SingleOrDefault(attribute => attribute.Key == "LinuxLaunchHelperSha256")?.Value;
 
         private enum Phase { AwaitingHandoff, PinnedBeforeExec, Committed, Confirmed, Closing }
-        private sealed record LaunchRecipe(string Executable, string PublicName, string? ImplicitAssembly);
+        private sealed record LaunchRecipe(string Argv0, string PublicName, string? ImplicitAssembly, SafeFileHandle Descriptor);
         private readonly record struct Birth(int Parent, int Group, ulong Ticks);
 
         private sealed record ProcessPin(int Pid, SafeFileHandle Descriptor, SafeFileHandle Directory, ulong Mount, Birth Birth) : IDisposable
@@ -117,6 +117,7 @@ internal sealed partial class NetCoreDbgSession
             SafeFileHandle? proc = null, helper = null, tmp = null;
             SafeSocketHandle? listener = null;
             ProcessPin? guardian = null, adapter = null;
+            LaunchRecipe? recipe = null;
             bool selected = false;
             try
             {
@@ -150,7 +151,7 @@ internal sealed partial class NetCoreDbgSession
                 }
                 if (LinuxClrAttachTarget.HasExited(adapter.Descriptor) || LinuxClrAttachTarget.HasExited(guardian.Descriptor)) return null;
                 trace.Advance(LinuxLaunchStage.SelectRecipe);
-                var recipe = SelectRecipe(adapterPath, original, inheritedPathRemoved);
+                recipe = SelectRecipe(adapterPath, original, inheritedPathRemoved);
                 if (recipe is null) return null;
 
                 trace.Advance(LinuxLaunchStage.OpenRendezvous);
@@ -172,7 +173,7 @@ internal sealed partial class NetCoreDbgSession
                     throw new IOException("The installed Linux launch helper mode or ownership is invalid.");
                 using (var input = new FileStream(helper, FileAccess.Read))
                 {
-                    if (!IsNativeElf(input) || !Convert.ToHexString(SHA256.HashData(input)).Equals(HelperDigest, StringComparison.OrdinalIgnoreCase))
+                    if (!IsNativeElf(helper) || !Convert.ToHexString(SHA256.HashData(input)).Equals(HelperDigest, StringComparison.OrdinalIgnoreCase))
                         throw new IOException("The installed Linux launch helper does not match the packaged executable.");
                     helper = RequireDescriptor(OpenNative(helperPath, PathOnly | CloseOnExec | NoFollow));
                     if (ReadIdentity(helper, RegularMode) != image)
@@ -181,6 +182,7 @@ internal sealed partial class NetCoreDbgSession
 
                 var result = new LinuxLaunchCustody(proc, mount, scope, uid, gid, guardian, adapter, helper, image, helperPath, recipe, tmp, listener, trace);
                 guardian = adapter = null;
+                recipe = null;
                 proc = helper = tmp = null;
                 listener = null;
                 return result;
@@ -193,6 +195,7 @@ internal sealed partial class NetCoreDbgSession
             finally
             {
                 listener?.Dispose();
+                recipe?.Descriptor.Dispose();
                 tmp?.Dispose();
                 helper?.Dispose();
                 adapter?.Dispose();
@@ -236,12 +239,17 @@ internal sealed partial class NetCoreDbgSession
                 executable.EndsWith('\\') || Utf8.GetByteCount(executable) > MaximumManifest - 2) return null;
             string fullPath = AtCwd(cwd, executable);
             if (Access(fullPath, 1) != 0) return null;
-            using var target = RequireDescriptor(OpenNative(fullPath, CloseOnExec | 0x800));
-            var (mode, _) = ReadModeOwner(target);
-            if ((mode & 0xFC00) != RegularMode || !HasNoLinuxFileCapabilities(target)) return null;
-            using var input = new FileStream(target, FileAccess.Read);
-            return IsNativeElf(input) ? new LaunchRecipe(executable, implicitDotnet ? "dotnet" : original.Program,
-                implicitDotnet ? original.Program : null) : null;
+            SafeFileHandle? target = RequireDescriptor(OpenNative(fullPath, CloseOnExec | 0x800));
+            try
+            {
+                var (mode, _) = ReadModeOwner(target);
+                if ((mode & 0xFC00) != RegularMode || !HasNoLinuxFileCapabilities(target) || !IsNativeElf(target)) return null;
+                var recipe = new LaunchRecipe(executable, implicitDotnet ? "dotnet" : original.Program,
+                    implicitDotnet ? original.Program : null, target);
+                target = null;
+                return recipe;
+            }
+            finally { target?.Dispose(); }
         }
 
         private static string AtCwd(string cwd, string path) => path[0] == '/' ? path : cwd + "/" + path;
@@ -265,12 +273,10 @@ internal sealed partial class NetCoreDbgSession
             return size < 0 && Marshal.GetLastPInvokeError() is 61 or 95; // ENODATA or ENOTSUP
         }
 
-        private static bool IsNativeElf(Stream stream)
+        private static bool IsNativeElf(SafeFileHandle file)
         {
             Span<byte> header = stackalloc byte[20];
-            if (stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) != header.Length) return false;
-            stream.Position = 0;
-            return header[..6].SequenceEqual(new byte[] { 0x7F, (byte)'E', (byte)'L', (byte)'F', 2, 1 }) &&
+            return RandomAccess.Read(file, header, 0) == header.Length && header[..6].SequenceEqual("\u007fELF\u0002\u0001"u8) &&
                 BinaryPrimitives.ReadUInt16LittleEndian(header[18..]) == (RuntimeInformation.ProcessArchitecture == Architecture.X64 ? 62 : 183);
         }
 
@@ -336,6 +342,7 @@ internal sealed partial class NetCoreDbgSession
 
         private async Task AcceptHandoffAsync(TimeSpan timeout, CancellationToken cancellationToken)
         {
+            using var executable = _recipe.Descriptor;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
             deadline.CancelAfter(timeout);
             var token = deadline.Token;
@@ -389,10 +396,11 @@ internal sealed partial class NetCoreDbgSession
             }
 
             _trace.Advance(LinuxLaunchStage.SendManifest);
-            byte[] manifest = new byte[2 + Utf8.GetByteCount(_recipe.Executable)];
-            "M1"u8.CopyTo(manifest);
-            Utf8.GetBytes(_recipe.Executable, manifest.AsSpan(2));
-            await SendPacketAsync(peer, manifest, token).ConfigureAwait(false);
+            byte[] manifest = new byte[2 + Utf8.GetByteCount(_recipe.Argv0)];
+            "M2"u8.CopyTo(manifest);
+            Utf8.GetBytes(_recipe.Argv0, manifest.AsSpan(2));
+            await SendManifestAsync(peer.SafeHandle, manifest, executable, token).ConfigureAwait(false);
+            executable.Dispose();
             _trace.Advance(LinuxLaunchStage.AwaitManifestReceipt);
             byte[] receipt = new byte[6];
             if (await peer.ReceiveAsync(receipt.AsMemory(), SocketFlags.None, token).ConfigureAwait(false) != 1 || receipt[0] != (byte)'R')
@@ -435,6 +443,33 @@ internal sealed partial class NetCoreDbgSession
                 if (error == Interrupted) continue;
                 if (error != TryAgain) throw Failure("accept the original Linux launch peer");
                 await Task.Delay(PollInterval, token).ConfigureAwait(false);
+            }
+        }
+
+        private static async Task SendManifestAsync(SafeSocketHandle peer, byte[] packet, SafeFileHandle executable, CancellationToken token)
+        {
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                nint sent = SendDescriptorPacket(peer, packet, executable);
+                if (sent == packet.Length) return;
+                if (sent >= 0) throw new IOException("Incomplete Linux executable manifest.");
+                int error = Marshal.GetLastPInvokeError();
+                if (error == Interrupted) continue;
+                if (error != TryAgain) throw Failure("send the original Linux executable manifest");
+                await Task.Delay(PollInterval, token).ConfigureAwait(false);
+            }
+        }
+
+        private static unsafe nint SendDescriptorPacket(SafeSocketHandle peer, byte[] packet, SafeFileHandle executable)
+        {
+            // Linux x64/arm64 cmsghdr plus one int, rounded up to native alignment.
+            var control = new DescriptorControl { Length = 20, Level = 1, Type = 1, Descriptor = (int)executable.DangerousGetHandle() };
+            fixed (byte* bytes = packet)
+            {
+                var data = new Iovec { Base = bytes, Length = (nuint)packet.Length };
+                var message = new Message { Iovec = &data, IovecCount = 1, Control = &control, ControlLength = (nuint)sizeof(DescriptorControl) };
+                return SendMessage(peer, &message, 0x4000 | 0x40 /* MSG_NOSIGNAL | MSG_DONTWAIT */);
             }
         }
 
@@ -604,6 +639,7 @@ internal sealed partial class NetCoreDbgSession
                 _adapter.Dispose();
                 _guardian.Dispose();
                 _helper.Dispose();
+                _recipe.Descriptor.Dispose();
                 _proc.Dispose();
                 _closing.Dispose();
             }
@@ -709,6 +745,8 @@ internal sealed partial class NetCoreDbgSession
 
         [StructLayout(LayoutKind.Sequential)]
         private struct Credentials { internal int Pid; internal uint Uid, Gid; }
+        [StructLayout(LayoutKind.Sequential, Size = 24)]
+        private struct DescriptorControl { internal nuint Length; internal int Level, Type, Descriptor; }
         [StructLayout(LayoutKind.Sequential)]
         private unsafe struct Iovec { internal void* Base; internal nuint Length; }
         [StructLayout(LayoutKind.Sequential)]
@@ -728,6 +766,7 @@ internal sealed partial class NetCoreDbgSession
         [DllImport("libc", EntryPoint = "listen", SetLastError = true)] private static extern int Listen(SafeSocketHandle socket, int backlog);
         [DllImport("libc", EntryPoint = "accept4", SetLastError = true)] private static extern int Accept(SafeSocketHandle socket, nint address, nint length, int flags);
         [DllImport("libc", EntryPoint = "getsockopt", SetLastError = true)] private static extern int GetPeerCredentials(SafeSocketHandle socket, int level, int name, out Credentials value, ref uint length);
+        [DllImport("libc", EntryPoint = "sendmsg", SetLastError = true)] private static extern unsafe nint SendMessage(SafeSocketHandle socket, Message* message, int flags);
         [DllImport("libc", EntryPoint = "recvmsg", SetLastError = true)] private static extern unsafe nint ReceiveMessage(SafeSocketHandle socket, Message* message, int flags);
         [DllImport("libc", EntryPoint = "fcntl", SetLastError = true)] private static extern int GetDescriptorFlags(SafeFileHandle fd, int operation);
         [DllImport("libc", EntryPoint = "getegid")] private static extern uint GetEffectiveGid();
