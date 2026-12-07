@@ -49,6 +49,17 @@ def test_hover_scope_admits_only_native_primary_wpf_hover():
         candidate_reference_frameworks("NCD-031", tools, profiles, frameworks, "owned-hover", frameworks)
 
 
+def test_fallback_scoped_click_replays_only_the_installed_native_wpf_clicks():
+    scope = "fallback-scoped-click"
+    args = ("NCD-031", ("ui_click",), ("fallback",), ("wpf",), scope)
+    assert candidate_reference_frameworks(*args, None) == ()
+    with pytest.raises(ValueError, match="wrong reference fixture set"):
+        candidate_reference_frameworks(*args, ("wpf",))
+    for tools, profiles in ((args[1], ("primary",)), (("ui_click", "ui_right_click"), args[2])):
+        with pytest.raises(ValueError, match="only the installed native fallback WPF route"):
+            candidate_reference_frameworks(args[0], tools, profiles, *args[3:], None)
+
+
 def test_only_the_requested_backend_runs_in_a_diagnostic():
     assert diagnostic_profiles("primary") == ("primary",)
     assert diagnostic_profiles("fallback") == ("fallback",)
