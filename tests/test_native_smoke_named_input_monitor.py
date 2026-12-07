@@ -115,7 +115,7 @@ def test_wheel_events_can_prove_the_interval_without_claiming_native_registratio
         monitor.require_terminal(wire, PLAN, side="candidate", canary=CANARY)
 
 
-@pytest.mark.parametrize("changed", ["none", "no-step", "monitor", "wrong-reason", "extra-step"])
+@pytest.mark.parametrize("changed", ["none", "no-step", "monitor", "wrong-reason", "extra-step", "transport"])
 def test_non_input_refusal_must_reach_the_real_before_step_only(changed):
     receipt = result(blocked=True)
     if changed == "no-step":
@@ -129,6 +129,8 @@ def test_non_input_refusal_must_reach_the_real_before_step_only(changed):
         receipt["completed_steps"].append(result()["completed_steps"][1])
         receipt["action_count"] += 1
     wire = exchange(monitor.DIRECT, PLAN, receipt)
+    if changed == "transport":
+        wire["response"] = {"id": 3, "jsonrpc": "2.0", "error": {"code": -32603, "message": monitor.REFUSAL}}
     if changed == "none":
         monitor.require_terminal(wire, PLAN, side="candidate", canary=CANARY, blocked=True)
     else:
@@ -158,41 +160,57 @@ def test_non_input_desktop_observation_must_belong_to_original_peer_and_owned_de
 
 
 PRIVATE_DESKTOP = {"name": "ncd044-private", "receivesInput": False}
-PRIVATE_OBSERVER = {"station": "WinSta0", "tid": 20, "outsideTid": 21, "attached": True,
-                    "desktop": PRIVATE_DESKTOP}
-PRIVATE_PEER = {"pid": 12, "create_time": 2.0}
+INSTALL = r"D:\install\native.exe"
+PRIVATE_TARGET = r"WinSta0\ncd044-private"
+LAUNCH = {"desktop": PRIVATE_TARGET, "inheritedHandles": ["stdin", "stdout", "stderr"],
+          "pid": 12, "creationFileTime": 134409352400000001, "image": INSTALL}
+LIVE = {"pid": 12, "creationFileTime": 134409352400000001, "image": INSTALL, "live": True}
 
 
 @pytest.mark.parametrize("change", [
-    {"attached": False, "attachWinError": 5}, {"station": "Service-0x0-3e7$"}, {"tid": 21}, {"outsideTid": None},
-    {"desktop": {"name": "Default", "receivesInput": True}},
-    {"desktop": {"name": "ncd044-private", "receivesInput": True}}, {"desktop": None},
+    {"desktop": None}, {"desktop": r"WinSta0\Default"}, {"desktop": r"WinSta0\ncd044-other"},
+    {"inheritedHandles": ["stdin", "stdout", "stderr", "desktop"]},
+    {"creationFileTime": float(LAUNCH["creationFileTime"])}, {"pid": 14}, {"image": r"D:\other\native.exe"},
 ])
-def test_private_inspector_requires_attachment_and_its_own_non_input_desktop(change):
-    assert monitor.private_inspector_admitted(PRIVATE_OBSERVER, PRIVATE_DESKTOP)
-    assert not monitor.private_inspector_admitted({**PRIVATE_OBSERVER, **change}, PRIVATE_DESKTOP)
+def test_private_launch_must_pin_target_stdio_and_installed_image(change):
+    monitor.require_launch(LAUNCH, 12, Path(INSTALL), PRIVATE_TARGET)
+    with pytest.raises(ValueError, match="explicit desktop launch"):
+        monitor.require_launch({**LAUNCH, **change}, 12, Path(INSTALL), PRIVATE_TARGET)
 
 
 @pytest.mark.parametrize("change", [
-    ({"observer": {**PRIVATE_OBSERVER, "attached": False}}, "inspector"),
-    ({"pid": 13}, "original installed peer"),
-    ({"createTime": 3.0}, "original installed peer"),
-    ({"createTimeAfter": 3.0}, "original installed peer"),
-    ({"liveBefore": False}, "original installed peer"),
-    ({"liveAfter": False}, "original installed peer"),
-    ({"targetQueryError": {"type": "PermissionError"}}, "could not finish querying"),
-    ({"threads": {}, "unavailableThreads": {"7": 5}}, "independent target desktop binding"),
-    ({"threads": {"20": PRIVATE_DESKTOP}}, "independent target desktop binding"),
-    ({"threads": {"7": PRIVATE_DESKTOP, "8": {"name": "Default", "receivesInput": True}}}, "different desktop"),
+    {"pid": 13}, {"creationFileTime": LAUNCH["creationFileTime"] + 1}, {"image": r"D:\other\native.exe"},
+    {"live": False},
 ])
-def test_private_desktop_proof_rejects_unknown_or_wrong_original_target(change):
-    altered, message = change
-    observation = {"observer": PRIVATE_OBSERVER, "pid": 12, "createTime": 2.0, "createTimeAfter": 2.0,
-                   "threads": {"7": PRIVATE_DESKTOP}, "unavailableThreads": {},
-                   "liveBefore": True, "liveAfter": True}
-    monitor.require_private_desktop(observation, PRIVATE_PEER, PRIVATE_DESKTOP)
-    with pytest.raises(ValueError, match=message):
-        monitor.require_private_desktop({**observation, **altered}, PRIVATE_PEER, PRIVATE_DESKTOP)
+def test_named_exchange_must_have_the_original_live_handle_identity(change):
+    monitor.require_launch_peer(LIVE, LAUNCH)
+    with pytest.raises(ValueError, match="original installed peer"):
+        monitor.require_launch_peer({**LIVE, **change}, LAUNCH)
+
+
+def test_refusal_witness_rejects_a_control_that_did_not_signal():
+    seed = {"path": str(CANARY.path), "bytesHex": CANARY.original.encode("ascii").hex(),
+            "fileId": [1, 2], "lastWriteNs": 1, "notified": False}
+    monitor.require_watch_control({**seed, "notified": True}, seed)
+    with pytest.raises(ValueError, match="post-EOF control"):
+        monitor.require_watch_control(seed, seed)
+
+
+@pytest.mark.parametrize("change", ["default-refused", "same-peer", "desktop-still-open"])
+def test_refusal_pair_rejects_a_failed_control_or_incomplete_retirement(change):
+    private = {"issues": [], "launch": LAUNCH, "privateDesktop": {"closed": True}}
+    control = {"issues": [], "launch": {**LAUNCH, "desktop": r"WinSta0\Default", "pid": 23,
+                                        "creationFileTime": LAUNCH["creationFileTime"] + 1}}
+    private["defaultLauncherControl"] = control
+    monitor.require_refusal_pair(private)
+    if change == "default-refused":
+        control["issues"].append("missing direct v1 accounting or cleanup")
+    elif change == "same-peer":
+        control["launch"].update(pid=LAUNCH["pid"], creationFileTime=LAUNCH["creationFileTime"])
+    else:
+        private["privateDesktop"]["closed"] = False
+    with pytest.raises(ValueError):
+        monitor.require_refusal_pair(private)
 
 
 @pytest.mark.parametrize("change", [None, "lookalike", "unknown", "foreign-parent", "duplicate-pid", "live", "forced"])
@@ -221,8 +239,8 @@ def test_native_cleanup_allows_only_retired_system_console_host(change):
 
 
 @pytest.mark.parametrize("moves_after_validation", [False, True])
-@pytest.mark.parametrize("unavailable", [False, True])
-def test_wrong_or_unknown_desktop_prevents_named_run(tmp_path, monkeypatch, moves_after_validation, unavailable):
+@pytest.mark.parametrize("substitution", [{"live": False}, {"creationFileTime": 1}])
+def test_wrong_or_retired_handle_prevents_named_run(tmp_path, monkeypatch, moves_after_validation, substitution):
     import asyncio
     from contextlib import asynccontextmanager, contextmanager
     from types import SimpleNamespace
@@ -239,8 +257,9 @@ def test_wrong_or_unknown_desktop_prevents_named_run(tmp_path, monkeypatch, move
                                  "fileId": [1, 2], "lastWriteNs": path.stat().st_mtime_ns, "notified": False}
 
     @asynccontextmanager
-    async def private_peer(*args):
-        yield SimpleNamespace(pid=12)
+    async def desktop_peer(*args):
+        launch = {**LAUNCH, "image": str(executable)}
+        yield SimpleNamespace(pid=12, launch=launch, observe_identity=observe_identity)
 
     class Peer:
         def __init__(self, *args):
@@ -264,15 +283,12 @@ def test_wrong_or_unknown_desktop_prevents_named_run(tmp_path, monkeypatch, move
                         "remaining_identities": [], "forced_terminations": 0, "exitCode": 0, "stdoutTail": "",
                         "unowned_suspects": 0, "lookalike_scan": {"performed": True, "error": None, "suspects": []}})
 
-    def inspect(peer):
-        initial = moves_after_validation and not calls
-        current = PRIVATE_DESKTOP if initial else desktop["input"]
-        unknown = unavailable and not initial
-        return {"observer": PRIVATE_OBSERVER, "pid": peer.pid, "createTime": 2.0, "createTimeAfter": 2.0,
-                "liveBefore": True, "liveAfter": True, "threads": {} if unknown else {"7": current},
-                "unavailableThreads": {"7": 5} if unknown else {}}
+    samples = iter([{}, *([{}] if moves_after_validation else []), substitution])
 
-    windows = SimpleNamespace(watch_canary=watch, input_state=lambda: desktop, start_private_peer=private_peer,
+    def observe_identity():
+        return {**LIVE, "image": str(executable), **next(samples)}
+
+    windows = SimpleNamespace(watch_canary=watch, input_state=lambda: desktop, start_desktop_peer=desktop_peer,
                               system_directory=lambda: r"C:\Windows\System32")
     monkeypatch.setattr(monitor.pair, "environment", lambda *args: {})
     monkeypatch.setattr(monitor.pair, "require_no_python", lambda env: [])
@@ -282,9 +298,8 @@ def test_wrong_or_unknown_desktop_prevents_named_run(tmp_path, monkeypatch, move
     monkeypatch.setattr(monitor.smoke, "close_peer", close)
     row = asyncio.run(monitor.observe("candidate", executable, tmp_path / "adapter.exe", tmp_path / "workspace",
                                        tmp_path / "evidence", windows, desktop,
-                                       private=monitor.PrivateDesktop(PRIVATE_DESKTOP, inspect)))
+                                       private=monitor.PrivateDesktop(PRIVATE_DESKTOP, {}, lambda: PRIVATE_DESKTOP)))
     assert calls == ([monitor.smoke.VALIDATE] if moves_after_validation else [])
     assert row["canary"]["eof"] == row["canary"]["seed"]
-    message = ("no independent target desktop binding" if unavailable else "observed on a different desktop")
     (issue,) = row["issues"]
-    assert message in issue
+    assert "original installed peer" in issue

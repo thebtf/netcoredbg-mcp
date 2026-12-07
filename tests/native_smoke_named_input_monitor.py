@@ -15,12 +15,7 @@ import psutil
 
 from . import native_installed_pair as pair
 from . import native_smoke_plan_files as smoke
-from .native_smoke_windows_monitor_fixture import (
-    PrivateDesktop,
-    PrivatePeer,
-    WindowsWitness,
-    private_inspector_admitted,
-)
+from .native_smoke_windows_monitor_fixture import DesktopPeer, PrivateDesktop, WindowsWitness
 
 JOURNEY = "v1-named-input-monitor"
 REFUSAL_JOURNEY = "v1-named-input-monitor-refusal"
@@ -149,21 +144,36 @@ def require_desktop(snapshot: dict, identity: dict, expected: dict) -> None:
                   "the original installed peer was not observed on the expected desktop")
 
 
-def require_private_desktop(snapshot: dict, identity: dict, expected: dict) -> None:
-    observer = snapshot["observer"]
-    smoke.require(private_inspector_admitted(observer, expected),
-                  "the private desktop inspector did not independently observe its own non-input desktop")
-    smoke.require("targetQueryError" not in snapshot,
-                  "the admitted inspector could not finish querying the original installed peer")
-    smoke.require(snapshot.get("pid") == identity["pid"]
-                  and snapshot.get("liveBefore") is True and snapshot.get("liveAfter") is True
-                  and snapshot.get("createTime") == snapshot.get("createTimeAfter") == identity["create_time"],
-                  "the original installed peer PID, birth, or lifetime was not confirmed during the private query")
-    threads = snapshot["threads"]
-    smoke.require(bool(threads) and str(observer["tid"]) not in threads,
-                  "the admitted inspector has no independent target desktop binding for the original installed peer")
-    smoke.require(all(desktop == expected for desktop in threads.values()),
-                  "the original installed peer was observed on a different desktop")
+def require_launch(launch: dict, pid: int, installed: Path, desktop_target: str) -> None:
+    birth, image = launch.get("creationFileTime"), launch.get("image")
+    smoke.require(launch.get("desktop") == desktop_target and launch.get("pid") == pid
+                  and launch.get("inheritedHandles") == ["stdin", "stdout", "stderr"]
+                  and type(birth) is int and birth > 0 and isinstance(image, str) and smoke.same_path(image, installed),
+                  "explicit desktop launch does not bind the intended desktop, installed peer, and stdio only")
+
+
+def require_launch_peer(snapshot: dict, launch: dict) -> None:
+    smoke.require(snapshot.get("live") is True and type(snapshot.get("pid")) is int
+                  and type(snapshot.get("creationFileTime")) is int
+                  and all(snapshot.get(key) == launch[key] for key in ("pid", "creationFileTime", "image")),
+                  "the original installed peer PID, exact FILETIME, image, or lifetime changed")
+
+
+def require_watch_control(snapshot: dict, seed: dict) -> None:
+    smoke.require(snapshot == {**seed, "notified": True},
+                  "the still-armed negative write witness did not report its post-EOF control")
+
+
+def require_refusal_pair(private: dict) -> None:
+    control = private["defaultLauncherControl"]
+    smoke.require(not control["issues"], "the explicit Default launcher control did not pass")
+    smoke.require(private["privateDesktop"].get("closed") is True, "the owned non-input desktop did not close")
+    private_launch, default_launch = private.get("launch", {}), control.get("launch", {})
+    if not private["issues"]:
+        smoke.require((private_launch["pid"], private_launch["creationFileTime"])
+                      != (default_launch["pid"], default_launch["creationFileTime"])
+                      and private_launch["image"] == default_launch["image"],
+                      "the explicit desktop arms did not use fresh peers from the same installed image")
 
 
 def cleanup_confirmed(cleanup: dict, peer: dict | None, *, system_directory: str | None = None) -> bool:
@@ -194,7 +204,8 @@ def cleanup_confirmed(cleanup: dict, peer: dict | None, *, system_directory: str
 
 
 async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Path,
-                  windows: WindowsWitness, desktop: dict, *, private: PrivateDesktop | None = None) -> dict:
+                  windows: WindowsWitness, desktop: dict, *, default_launcher: bool = False,
+                  private: PrivateDesktop | None = None) -> dict:
     out.mkdir()
     project = workspace / "project"
     project.mkdir(parents=True)
@@ -202,13 +213,17 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
     case, transition = uuid4().hex, uuid4().hex
     named = plan(case, transition, canary)
     blocked = private is not None
+    explicit_desktop = blocked or default_launcher
     control = canary.path.with_name("notification-control.txt")
     if blocked:
         control.write_bytes(b"seed")
-    mutant = None if blocked else op_mutation(named)
-    second = plan(case, uuid4().hex) if side == "candidate" and not blocked else None
+    mutant = None if explicit_desktop else op_mutation(named)
+    second = plan(case, uuid4().hex) if side == "candidate" and not explicit_desktop else None
     expected_desktop = private.expected if private is not None else desktop["input"]
+    target = f"{desktop['station']}\\{expected_desktop['name']}"
     row = {"issues": [], "cleanup": {}, "canary": {}, "command": [], "desktop": {}, "wire": []}
+    if private is not None:
+        row["privateDesktop"] = private.evidence
     frames = []
     pair.save(out / "plans.json", {"named": named, "opMutation": mutant, "reacquire": second})
     try:
@@ -228,12 +243,13 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
             observations = row["canary"]
             observations["seed"] = snapshot()
             require_canary(observations["seed"], canary, restored=False)
-            if private is not None:
+            explicit_peer = None
+            if explicit_desktop:
                 # The wire and drain helpers only need pid, stdin, stdout and wait().
-                process = cast(asyncio.subprocess.Process, await resources.enter_async_context(
-                    windows.start_private_peer(command, workspace, env, stderr,
-                                               f"{desktop['station']}\\{expected_desktop['name']}"),
-                ))
+                explicit_peer = await resources.enter_async_context(
+                    windows.start_desktop_peer(command, workspace, env, stderr, target),
+                )
+                process = cast(asyncio.subprocess.Process, explicit_peer)
             else:
                 process = await asyncio.create_subprocess_exec(
                     *command, cwd=workspace, env=env, stdin=-1, stdout=-1, stderr=stderr,
@@ -251,18 +267,32 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
                 frames = peer.frames
                 row["wire"] = peer.exchanges
 
-                def check_private_desktop(key: str, inspector: PrivateDesktop) -> None:
-                    observation = inspector.inspect(cast(PrivatePeer, process))
+                def check_explicit_peer(key: str, launched: DesktopPeer) -> None:
+                    observation = launched.observe_identity()
                     row["desktop"][key] = observation
-                    require_private_desktop(observation, identity, expected_desktop)
+                    require_launch_peer(observation, row["launch"])
+
+                def check_owned_desktop(key: str, owned_desktop: PrivateDesktop) -> None:
+                    sample = owned_desktop.snapshot()
+                    owned_desktop.evidence[key] = sample
+                    smoke.require(sample == expected_desktop, "the owned desktop changed its name or input state")
+
+                if explicit_peer is not None:
+                    row["launch"] = dict(explicit_peer.launch)
+                    original = explicit_peer.observe_identity()
+                    row["launch"].update(image=original["image"], creationFileTime=original["creationFileTime"])
+                    require_launch(row["launch"], identity["pid"], cli, target)
+                    require_launch_peer(original, row["launch"])
 
                 async with asyncio.timeout(60):
                     init = await peer.initialize()
                     smoke.require(init.get("protocolVersion") == smoke.PROTOCOL, "protocol negotiation failed")
                     smoke.require({smoke.VALIDATE, DIRECT} <= set(await peer.load_tools()), "missing public v1 tools")
-                    if private is not None:
-                        check_private_desktop("preValidationPeer", private)
+                    if explicit_peer is not None:
+                        check_explicit_peer("preValidationPeer", explicit_peer)
                         smoke.require(windows.input_state() == desktop, "the active input desktop changed before validation")
+                    if private is not None:
+                        check_owned_desktop("preValidation", private)
                     require_validation(await peer.call_raw(smoke.VALIDATE, {"plan": named}), named)
                     observations["validated"] = snapshot()
                     require_canary(observations["validated"], canary, restored=False, original=observations["seed"])
@@ -270,21 +300,25 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
                         require_validation(await peer.call_raw(smoke.VALIDATE, {"plan": mutant}), mutant, mutant=True)
                         observations["opRefused"] = snapshot()
                         require_canary(observations["opRefused"], canary, restored=False, original=observations["seed"])
+                    if explicit_peer is not None:
+                        check_explicit_peer("preRunPeer", explicit_peer)
                     if private is not None:
-                        check_private_desktop("preRunPeer", private)
+                        check_owned_desktop("before", private)
                     row["desktop"]["before"] = windows.input_state()
                     smoke.require(row["desktop"]["before"] == desktop, "the active input desktop changed before the call")
                     exchange = await peer.call_raw(DIRECT, {"plan": named})
+                    if explicit_peer is not None:
+                        check_explicit_peer("peer", explicit_peer)
+                    if private is not None:
+                        check_owned_desktop("terminal", private)
                     observations["terminal"] = snapshot(1500 if not blocked else 0)
                     row["desktop"]["terminal"] = windows.input_state()
-                    if private is not None:
-                        check_private_desktop("peer", private)
-                    elif side == "candidate":
+                    if explicit_peer is None and side == "candidate":
                         row["desktop"]["peer"] = windows.peer_desktops(process.pid)
                     require_canary(observations["terminal"], canary, restored=not blocked, original=observations["seed"])
                     require_terminal(exchange, named, side=side, canary=canary, blocked=blocked)
                     smoke.require(row["desktop"]["terminal"] == desktop, "the active input desktop changed during the call")
-                    if side == "candidate" and private is None:
+                    if side == "candidate" and explicit_peer is None:
                         require_desktop(row["desktop"]["peer"], identity, expected_desktop)
                     if second is not None:
                         require_validation(await peer.call_raw(smoke.VALIDATE, {"plan": second}), second)
@@ -314,8 +348,7 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
                     stream.flush()
                     os.fsync(stream.fileno())
                 observations["watchControl"] = snapshot(1500)
-                smoke.require(observations["watchControl"] == {**observations["seed"], "notified": True},
-                              "the still-armed negative write witness did not report its post-EOF control")
+                require_watch_control(observations["watchControl"], observations["seed"])
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, psutil.Error) as error:
         row["issues"].append(f"{type(error).__name__}: {error}")
     finally:
@@ -341,20 +374,30 @@ async def observe_pair(candidate: Path, reference: Path | None, adapter: Path, s
             results[side] = await observe(side, exe, adapter, scratch / side, archive / side, windows, desktop)
     smoke.require(desktop["input"]["name"].casefold() == "default", "the hosted input desktop is not Default")
     private = {}
+    private_out = archive / "candidate-non-input"
     try:
-        with windows.private_desktop(private) as inspector:
+        with windows.private_desktop(private) as owned_desktop:
             smoke.require(windows.input_state() == desktop, "creating the fixture changed the active desktop")
-            results["candidateNonInput"] = await observe(
-                "candidate", candidate, adapter, scratch / "candidate-non-input", archive / "candidate-non-input",
-                windows, desktop, private=inspector,
+            refusal = await observe(
+                "candidate", candidate, adapter, scratch / "candidate-non-input", private_out,
+                windows, desktop, private=owned_desktop,
             )
-            if reference is not None:
-                first = results["candidate"].get("peer")
-                fresh = results["candidateNonInput"].get("peer")
-                smoke.require(first is not None and fresh is not None
-                              and (first["pid"], first["create_time"]) != (fresh["pid"], fresh["create_time"]),
-                              "the refusal did not run in a fresh installed native process")
     finally:
         pair.save(archive / "private-desktop.json", private)
-    smoke.require(windows.input_state() == desktop, "the active input desktop changed after fixture cleanup")
+    refusal["defaultLauncherControl"] = await observe(
+        "candidate", candidate, adapter, scratch / "default-launcher-control", private_out / "default-launcher-control",
+        windows, desktop, default_launcher=True,
+    )
+    try:
+        require_refusal_pair(refusal)
+        if reference is not None and not refusal["issues"]:
+            active, fresh = results["candidate"].get("peer"), refusal.get("peer")
+            smoke.require(active is not None and fresh is not None
+                          and (active["pid"], active["create_time"]) != (fresh["pid"], fresh["create_time"]),
+                          "the refusal did not run in a fresh installed native process")
+        smoke.require(windows.input_state() == desktop, "the active input desktop changed after fixture cleanup")
+    except ValueError as error:
+        refusal["issues"].append(str(error))
+    pair.save(private_out / "observations.json", refusal)
+    results["candidateNonInput"] = refusal
     return results

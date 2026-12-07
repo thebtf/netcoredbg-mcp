@@ -55,15 +55,8 @@ class ProcessInformation(ctypes.Structure):
 @dataclass(frozen=True)
 class PrivateDesktop:
     expected: dict
-    inspect: Callable[[PrivatePeer], dict]
-
-
-def private_inspector_admitted(observer: dict, expected: dict) -> bool:
-    return (observer.get("attached") is True and observer.get("station", "").casefold() == "winsta0"
-            and type(observer.get("tid")) is int and observer["tid"] > 0
-            and type(observer.get("outsideTid")) is int and observer["outsideTid"] > 0
-            and observer["tid"] != observer["outsideTid"]
-            and expected.get("receivesInput") is False and observer.get("desktop") == expected)
+    evidence: dict
+    snapshot: Callable[[], dict]
 
 
 class WindowsWitness:
@@ -78,7 +71,6 @@ class WindowsWitness:
 
         self.window_station = api(user, "GetProcessWindowStation", w.HANDLE)
         self.thread_desktop = api(user, "GetThreadDesktop", w.HANDLE, w.DWORD)
-        self.set_thread_desktop = api(user, "SetThreadDesktop", w.BOOL, w.HANDLE)
         self.input_desktop = api(user, "OpenInputDesktop", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
         self.information = api(user, "GetUserObjectInformationW", w.BOOL, w.HANDLE, ctypes.c_int,
                                w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD))
@@ -94,6 +86,10 @@ class WindowsWitness:
         self.create_process = api(kernel, "CreateProcessW", w.BOOL, w.LPCWSTR, w.LPWSTR, w.LPVOID, w.LPVOID,
                                   w.BOOL, w.DWORD, w.LPVOID, w.LPCWSTR, ctypes.POINTER(StartupInfoEx),
                                   ctypes.POINTER(ProcessInformation))
+        self.get_process_id = api(kernel, "GetProcessId", w.DWORD, w.HANDLE)
+        self.get_process_times = api(kernel, "GetProcessTimes", w.BOOL, w.HANDLE, *([ctypes.POINTER(w.FILETIME)] * 4))
+        self.query_process_image = api(kernel, "QueryFullProcessImageNameW", w.BOOL, w.HANDLE, w.DWORD,
+                                       w.LPWSTR, ctypes.POINTER(w.DWORD))
         self.get_exit_code = api(kernel, "GetExitCodeProcess", w.BOOL, w.HANDLE, ctypes.POINTER(w.DWORD))
         self.watch = api(kernel, "FindFirstChangeNotificationW", w.HANDLE, w.LPCWSTR, w.BOOL, w.DWORD)
         self.wait = api(kernel, "WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
@@ -153,12 +149,15 @@ class WindowsWitness:
             if not self.create_process(command[0], cmdline, None, None, True, flags, environment,
                                        str(cwd), ctypes.byref(startup), ctypes.byref(process)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            return process
+            stdio_roles = {startup.startup.hStdInput: "stdin", startup.startup.hStdOutput: "stdout",
+                           startup.startup.hStdError: "stderr"}
+            return process, {"desktop": startup.startup.lpDesktop, "pid": process.pid,
+                             "inheritedHandles": [stdio_roles.get(handle, "unexpected") for handle in handles]}
         finally:
             self.delete_attributes(storage)
 
     @asynccontextmanager
-    async def start_private_peer(self, command, cwd, env, stderr, desktop):
+    async def start_desktop_peer(self, command, cwd, env, stderr, desktop):
         from asyncio.windows_utils import PipeHandle, pipe
         from msvcrt import get_osfhandle
 
@@ -176,7 +175,7 @@ class WindowsWitness:
                 handles = (w.HANDLE * 3)(child_in, child_out, get_osfhandle(error_fd))
                 for handle in handles:
                     os.set_handle_inheritable(handle, True)
-                process = self._launch(command, cwd, env, desktop, handles)
+                process, launch = self._launch(command, cwd, env, desktop, handles)
                 resources.enter_context(PipeHandle(process.process))
                 child_ends.enter_context(PipeHandle(process.thread))
             reader = asyncio.StreamReader(limit=4 * 1024 * 1024)
@@ -184,7 +183,7 @@ class WindowsWitness:
             resources.callback(output.close)
             writer, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin, input_pipe)
             resources.callback(writer.close)
-            yield PrivatePeer(self, process, asyncio.StreamWriter(writer, protocol, None, loop), reader)
+            yield DesktopPeer(self, process, launch, asyncio.StreamWriter(writer, protocol, None, loop), reader)
 
     @contextmanager
     def private_desktop(self, evidence: dict):
@@ -203,51 +202,11 @@ class WindowsWitness:
             evidence["created"] = self.desktop(handle)
             require(evidence["created"] == {"name": name, "receivesInput": False},
                     "the owned desktop is not a distinct non-input desktop")
-            outside_tid = threading.get_native_id()
-
-            def attach():
-                observer = {"tid": threading.get_native_id(), "outsideTid": outside_tid}
-                try:
-                    observer["station"] = self._name(self.window_station())
-                    if observer["station"].casefold() == "winsta0":
-                        observer["attached"] = bool(self.set_thread_desktop(handle))
-                        if not observer["attached"]:
-                            observer["attachWinError"] = ctypes.get_last_error()
-                except OSError as error:
-                    observer["stationWinError"] = getattr(error, "winerror", None)
-                return observer
-
-            def inspect(peer: PrivatePeer):
-                observer = dict(evidence["inspector"])
-                snapshot = {"observer": observer, "pid": peer.pid}
-                if observer.get("attached") is True:
-                    try:
-                        observer["desktop"] = self.desktop(self.thread_desktop(threading.get_native_id()))
-                    except OSError as error:
-                        observer["desktopWinError"] = getattr(error, "winerror", None)
-                if not private_inspector_admitted(observer, evidence["created"]):
-                    return snapshot
-                try:
-                    snapshot["liveBefore"] = peer.returncode is None
-                    if snapshot["liveBefore"]:
-                        self._sample_peer_desktops(peer.pid, snapshot)
-                        snapshot["createTimeAfter"] = psutil.Process(peer.pid).create_time()
-                    snapshot["liveAfter"] = peer.returncode is None
-                except (OSError, psutil.Error) as error:
-                    snapshot["targetQueryError"] = {"type": type(error).__name__, "detail": str(error)}
-                return snapshot
-
-            # Only the fresh executor thread attaches. Its shutdown releases the thread before CloseDesktop.
-            try:
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    evidence["inspector"] = executor.submit(attach).result()
-                    yield PrivateDesktop(evidence["created"], lambda peer: executor.submit(inspect, peer).result())
-            finally:
-                evidence["inspectorJoined"] = True
+            yield PrivateDesktop(evidence["created"], evidence, lambda: self.desktop(handle))
         finally:
             evidence["closed"] = bool(self.close_desktop(handle))
             if not evidence["closed"]:
-                raise ctypes.WinError(ctypes.get_last_error())
+                evidence["closeWinError"] = ctypes.get_last_error()
 
     def peer_desktops(self, pid: int) -> dict:
         snapshot = {"pid": pid}
@@ -287,14 +246,31 @@ class WindowsWitness:
                 raise ctypes.WinError(ctypes.get_last_error())
 
 
-class PrivatePeer:
-    def __init__(self, windows: WindowsWitness, process: ProcessInformation, stdin: asyncio.StreamWriter,
-                 stdout: asyncio.StreamReader):
+class DesktopPeer:
+    def __init__(self, windows: WindowsWitness, process: ProcessInformation, launch: dict,
+                 stdin: asyncio.StreamWriter, stdout: asyncio.StreamReader):
         self._windows = windows
         self._handle = process.process
         self.pid = process.pid
+        self.launch = launch
         self.stdin = stdin
         self.stdout = stdout
+
+    def observe_identity(self) -> dict:
+        windows, handle = self._windows, self._handle
+        live_before = self.returncode is None
+        pid = windows.get_process_id(handle)
+        if not pid:
+            raise ctypes.WinError(ctypes.get_last_error())
+        created, exit_time, kernel_time, user_time = (w.FILETIME() for _ in range(4))
+        if not windows.get_process_times(handle, *(ctypes.byref(t) for t in (created, exit_time, kernel_time, user_time))):
+            raise ctypes.WinError(ctypes.get_last_error())
+        image = ctypes.create_unicode_buffer(32768)
+        length = w.DWORD(len(image))
+        if not windows.query_process_image(handle, 0, image, ctypes.byref(length)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return {"pid": pid, "creationFileTime": (created.dwHighDateTime << 32) | created.dwLowDateTime,
+                "image": image.value, "live": live_before and self.returncode is None}
 
     @property
     def returncode(self) -> int | None:
