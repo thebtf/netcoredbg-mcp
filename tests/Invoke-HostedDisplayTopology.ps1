@@ -1,3 +1,5 @@
+param([ValidateSet('probe', 'preflight')] [string] $Mode = 'probe')
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -11,12 +13,14 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
 $evidencePath = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
 $evidence = [ordered]@{
     status = 'NO_TOPOLOGY'
-    reason = 'Probe did not complete.'
+    reason = 'Diagnostic did not complete; see the last recorded stage.'
+    mode = $Mode
+    stages = [Collections.Generic.List[object]]::new()
     runner = [ordered]@{
         name = $env:RUNNER_NAME; environment = $env:NCD031_RUNNER_ENVIRONMENT; image = $env:ImageOS
         imageVersion = $env:ImageVersion; os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
-        session = (Get-Process -Id $PID).SessionId; sha = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
+        session = $null; sha = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
         attempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB
     }
     archive = [ordered]@{ version = '26.12.3'; assetId = 825458097; sha256 = $null; signatures = @() }
@@ -32,39 +36,148 @@ $evidence = [ordered]@{
 
 function Save-Evidence
 {
-    $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $evidencePath -Encoding utf8
+    # Step cancellation must leave the last complete JSON checkpoint readable.
+    $pendingPath = "$evidencePath.pending"
+    $evidence | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pendingPath -Encoding utf8
+    [IO.File]::Move($pendingPath, $evidencePath, $true)
 }
 
-function Invoke-Pnp([string[]] $Arguments, [switch] $Bounded)
+function Write-Stage([string] $Name, [string] $State, $Detail)
 {
-    $stdout = [Text.StringBuilder]::new()
-    $stderr = [Text.StringBuilder]::new()
-    $truncated = @{ stdout = $false; stderr = $false }
-    & $pnputil @Arguments 2>&1 | ForEach-Object {
-        $stream = if ($_ -is [Management.Automation.ErrorRecord]) { 'stderr' } else { 'stdout' }
-        $buffer = if ($stream -eq 'stderr') { $stderr } else { $stdout }
-        $line = $_.ToString() + "`n"
-        if ($Bounded -and $buffer.Length + $line.Length -gt 8192) {
-            $null = $buffer.Append($line, 0, 8192 - $buffer.Length)
-            $truncated[$stream] = $true
-        } else {
-            $null = $buffer.Append($line)
+    $entry = [ordered]@{ name = $Name; state = $State; utc = [DateTime]::UtcNow.ToString('o'); detail = $Detail }
+    $evidence.stages.Add($entry)
+    Write-Host ('display-{0} {1}' -f $Mode, ($entry | ConvertTo-Json -Depth 5 -Compress))
+    Save-Evidence
+}
+
+function Invoke-Stage([string] $Name, [scriptblock] $Action)
+{
+    Write-Stage $Name 'start'
+    try {
+        & $Action
+        Write-Stage $Name 'completed'
+    } catch {
+        Write-Stage $Name 'failed' $_.Exception.Message
+        throw
+    }
+}
+
+function Invoke-BoundedCommand([string] $Stage, [string] $Command, [string[]] $Arguments,
+    [int] $TimeoutMs, [int] $OutputLimit, [switch] $Inventory)
+{
+    $start = [Diagnostics.ProcessStartInfo]::new($Command)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+
+    $result = [ordered]@{
+        state = 'unknown'; exitCode = $null; pid = $null; processExited = $false; deadlineExceeded = $false
+        stdout = ''; stderr = ''; stdoutTruncated = $false; stderrTruncated = $false
+    }
+    Write-Stage $Stage 'start' @{ arguments = $Arguments; timeoutMs = $TimeoutMs }
+    $child = $null
+    $streams = @{}
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $child = [Diagnostics.Process]::Start($start)
+        $result.pid = $child.Id
+        $streams = @{
+            stdout = @{ reader = $child.StandardOutput; buffer = [char[]]::new(4096); text = [Text.StringBuilder]::new() }
+            stderr = @{ reader = $child.StandardError; buffer = [char[]]::new(4096); text = [Text.StringBuilder]::new() }
+        }
+        foreach ($stream in $streams.Values) {
+            $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length)
+        }
+        while ($clock.ElapsedMilliseconds -lt $TimeoutMs) {
+            foreach ($name in $streams.Keys) {
+                $stream = $streams[$name]
+                if (!$stream.read -or !$stream.read.IsCompleted) { continue }
+                $count = $stream.read.GetAwaiter().GetResult()
+                $stream.read = $null
+                if ($count -eq 0) { continue }
+                $kept = [Math]::Min($count, $OutputLimit - $stream.text.Length)
+                $null = $stream.text.Append($stream.buffer, 0, $kept)
+                if ($kept -lt $count) { $result["$($name)Truncated"] = $true }
+                $stream.read = $stream.reader.ReadAsync($stream.buffer, 0, $stream.buffer.Length)
+            }
+            if ($child.HasExited -and !$streams.stdout.read -and !$streams.stderr.read) {
+                $result.state = 'exited'
+                $result.exitCode = $child.ExitCode
+                $result.processExited = $true
+                break
+            }
+            if (!$streams.stdout.read.IsCompleted -and !$streams.stderr.read.IsCompleted) {
+                Start-Sleep -Milliseconds 15
+            }
+        }
+        $result.deadlineExceeded = $result.state -eq 'unknown'
+    } catch {
+        $result.error = $_.Exception.Message
+    } finally {
+        foreach ($name in $streams.Keys) { $result[$name] = $streams[$name].text.ToString().TrimEnd() }
+        $receipt = [ordered]@{} + $result
+        if ($Inventory) {
+            # Ownership checks use the complete inventory, but logs disclose only MttVDD entries.
+            $ownedEntries = ($result.stdout -split '\r?\n\s*\r?\n') | Where-Object { $_ -match '(?im):[ \t]*MttVDD\.inf[ \t]*\r?$' }
+            $ownedOutput = $ownedEntries -join ([Environment]::NewLine * 2)
+            $receipt.stdout = $ownedOutput.Substring(0, [Math]::Min($ownedOutput.Length, 8192))
+            $receipt.stdoutTruncated = $result.stdoutTruncated -or $ownedOutput.Length -gt 8192
+            if ($receipt.stderr.Length -gt 8192) {
+                $receipt.stderr = $receipt.stderr.Substring(0, 8192)
+                $receipt.stderrTruncated = $true
+            }
+        }
+        try {
+            Write-Stage $Stage $result.state $receipt
+        } finally {
+            if ($child) {
+                try {
+                    if (!$child.HasExited) {
+                        try { Write-Stage "$Stage.owned-process-cleanup" 'start' @{ pid = $result.pid } }
+                        finally {
+                            try { $child.Kill() }
+                            catch { if (!$child.HasExited) { throw } }
+                            $result.processExited = $child.WaitForExit(2000)
+                        }
+                        Write-Stage "$Stage.owned-process-cleanup" $(if ($result.processExited) { 'completed' } else { 'unknown' }) @{ pid = $result.pid }
+                    } else {
+                        $result.processExited = $true
+                    }
+                } catch {
+                    Write-Stage "$Stage.owned-process-cleanup" 'unknown' @{ pid = $result.pid; error = $_.Exception.Message }
+                } finally {
+                    $child.Dispose()
+                }
+            }
         }
     }
-    return [ordered]@{
-        exitCode = $LASTEXITCODE; stdout = $stdout.ToString().TrimEnd(); stderr = $stderr.ToString().TrimEnd()
-        stdoutTruncated = $truncated.stdout; stderrTruncated = $truncated.stderr
+    return $result
+}
+
+function Invoke-Pnp([string] $Stage, [string[]] $Arguments, [int] $TimeoutMs = 8000, [switch] $Inventory)
+{
+    $key = ConvertTo-Json -InputObject $Arguments -Compress
+    if ($unknownPnp.Contains($key)) {
+        Write-Stage $Stage 'blocked' 'An identical command has an unknown outcome and will not be replayed.'
+        throw "PnP command not replayed ($Stage); see stages."
     }
+    $limit = if ($Inventory) { 256KB } else { 8192 }
+    $result = Invoke-BoundedCommand $Stage $pnputil $Arguments $TimeoutMs $limit -Inventory:$Inventory
+    if ($result.state -eq 'unknown') { $null = $unknownPnp.Add($key) }
+    return $result
 }
 
 function Add-PnpSnapshot([string] $InstanceId, [string] $Phase)
 {
     $arguments = @('/enum-devices', '/instanceid', $InstanceId)
     if ($Phase -eq 'connected') { $arguments += '/connected' }
-    $result = Invoke-Pnp $arguments -Bounded
+    $result = Invoke-Pnp "device.$Phase" $arguments
     $evidence.pnp.snapshots.Add([ordered]@{
         phase = $Phase; utc = [DateTime]::UtcNow.ToString('o'); result = $result
     })
+    if ($result.state -eq 'unknown') { throw "PnP device $Phase outcome is unknown; see stages." }
     return $result
 }
 
@@ -120,12 +233,12 @@ function Read-OwnedSetupApi([IO.FileStream] $Log, [string[]] $OwnedIdentifiers)
     }
 }
 
-function Find-VddPackage
+function Find-VddPackage([string] $Phase)
 {
-    $result = Invoke-Pnp @('/enum-drivers')
-    if ($result.exitCode -ne 0)
+    $result = Invoke-Pnp "driver.inventory.$Phase" @('/enum-drivers') -Inventory
+    if ($result.exitCode -ne 0 -or $result.stdoutTruncated)
     {
-        throw "PnP driver inventory failed with exit $($result.exitCode)."
+        throw "Complete PnP driver inventory unavailable ($Phase); see stages."
     }
     foreach ($entry in ($result.stdout -split '\r?\n\s*\r?\n'))
     {
@@ -143,7 +256,7 @@ function Find-VddPackage
 
 function Observe-Layout
 {
-    $inventory = [HostedDisplayTopology]::Observe()
+    $inventory = Invoke-Stage 'topology.observe' { [HostedDisplayTopology]::Observe() }
     foreach ($monitor in $inventory) {
         if ($null -ne $monitor.ObserverCloseError) {
             $evidence.cleanup.errors += "DestroyWindow failed for $($monitor.Name): $($monitor.ObserverCloseError)."
@@ -189,90 +302,104 @@ $infHash = $null
 $device = $null
 $setupLog = $null
 $probeStatus = 'NO_TOPOLOGY'
+$unknownPnp = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
 try
 {
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    try
-    {
-        $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    }
-    finally
-    {
-        $identity.Dispose()
-    }
-    $evidence.runner.prerequisites = [ordered]@{
-        elevated = $admin
-        interactiveX64 = $evidence.runner.session -ne 0 -and $evidence.runner.architecture -eq 'X64'
-        pnpUtilPresent = Test-Path -LiteralPath $pnputil -PathType Leaf
-    }
-    $unavailable = @($evidence.runner.prerequisites.Keys | Where-Object { !$evidence.runner.prerequisites[$_] })
-    if ($unavailable.Count -ne 0) {
-        throw "Hosted runner prerequisite unavailable: $($unavailable -join ', ')."
+    Invoke-Stage 'runner.prerequisites' {
+        $evidence.runner.session = (Get-Process -Id $PID).SessionId
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        } finally {
+            $identity.Dispose()
+        }
+        $evidence.runner.prerequisites = [ordered]@{
+            elevated = $admin
+            interactiveX64 = $evidence.runner.session -ne 0 -and $evidence.runner.architecture -eq 'X64'
+            pnpUtilPresent = Test-Path -LiteralPath $pnputil -PathType Leaf
+        }
+        $unavailable = @($evidence.runner.prerequisites.Keys | Where-Object { !$evidence.runner.prerequisites[$_] })
+        if ($unavailable.Count -ne 0) { throw "Hosted runner prerequisite unavailable: $($unavailable -join ', ')." }
     }
 
-    Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/HostedDisplayTopology.cs')
-    $evidence.before = @(Observe-Layout)
-    if ($evidence.before.Count -ne 1 -or !$evidence.before[0].Primary -or
-        $evidence.before[0].Left -ne 0 -or $evidence.before[0].Top -ne 0 -or
-        $evidence.before[0].Right -le 0 -or $evidence.before[0].Bottom -le 0)
-    {
-        throw 'Expected the original single-primary hosted desktop at (0,0).'
+    if ($Mode -eq 'probe') {
+        Invoke-Stage 'topology.load-observer' { Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/HostedDisplayTopology.cs') }
+        $evidence.before = @(Observe-Layout)
+        if ($evidence.before.Count -ne 1 -or !$evidence.before[0].Primary -or
+            $evidence.before[0].Left -ne 0 -or $evidence.before[0].Top -ne 0 -or
+            $evidence.before[0].Right -le 0 -or $evidence.before[0].Bottom -le 0)
+        {
+            throw 'Expected the original single-primary hosted desktop at (0,0).'
+        }
     }
-    if (@(Find-VddPackage).Count -ne 0 -or (Test-Path -LiteralPath $config) -or
-        (Test-Path -LiteralPath 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver'))
-    {
-        throw 'A pre-existing VDD package or configuration is not owned by this probe.'
+    if (@(Find-VddPackage 'baseline').Count -ne 0) {
+        throw 'A pre-existing VDD package is not owned by this probe.'
     }
-    Save-Evidence
+    Invoke-Stage 'driver.configuration-baseline' {
+        if ((Test-Path -LiteralPath $config) -or (Test-Path -LiteralPath 'HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver')) {
+            throw 'A pre-existing VDD configuration is not owned by this probe.'
+        }
+    }
 
-    $null = New-Item -Path $scratch -ItemType Directory
+    $null = Invoke-Stage 'scratch.create' { New-Item -Path $scratch -ItemType Directory }
     $scratchOwned = $true
     $zip = Join-Path $scratch 'driver.zip'
     $contents = Join-Path $scratch 'driver'
     $uri = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip'
-    Invoke-WebRequest -Uri $uri -OutFile $zip -TimeoutSec 30 -MaximumRedirection 5
-    $evidence.archive.sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-    if ($evidence.archive.sha256 -ne '9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066') {
-        throw 'The VDD ZIP does not match the pinned SHA-256.'
+    Invoke-Stage 'archive.download' { Invoke-WebRequest -Uri $uri -OutFile $zip -TimeoutSec 30 -MaximumRedirection 5 }
+    Invoke-Stage 'archive.verify-sha256' {
+        $evidence.archive.sha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        if ($evidence.archive.sha256 -ne '9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066') {
+            throw 'The VDD ZIP does not match the pinned SHA-256.'
+        }
     }
-    Expand-Archive -LiteralPath $zip -DestinationPath $contents
-    $files = @(Get-ChildItem -LiteralPath $contents -File -Recurse)
+    Invoke-Stage 'archive.expand' { Expand-Archive -LiteralPath $zip -DestinationPath $contents }
+    $files = @(Invoke-Stage 'archive.inventory' { Get-ChildItem -LiteralPath $contents -File -Recurse })
     $expected = @('MttVDD.cat', 'MttVDD.dll', 'MttVDD.inf', 'vdd_settings.xml')
     if (Compare-Object -ReferenceObject $expected -DifferenceObject @($files.Name)) {
         throw 'The pinned VDD ZIP does not contain the four expected files.'
     }
     foreach ($file in ($files | Where-Object Extension -in '.cat', '.dll')) {
-        $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
-        $thumbprint = $signature.SignerCertificate.Thumbprint
-        $evidence.archive.signatures += @{
-            file = $file.Name; status = $signature.Status.ToString(); message = $signature.StatusMessage
-            signer = $signature.SignerCertificate.Subject; thumbprint = $thumbprint
-        }
-        if ($signature.Status -ne 'Valid' -or $thumbprint -ne '3CF8CF26D8BA266C3A483AB7D26D4A818E317D76') {
-            throw "Existing runner trust did not validate $($file.Name) against the pinned signer."
+        Invoke-Stage "signature.$($file.Name)" {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            $thumbprint = $signature.SignerCertificate.Thumbprint
+            $evidence.archive.signatures += @{
+                file = $file.Name; status = $signature.Status.ToString(); message = $signature.StatusMessage
+                signer = $signature.SignerCertificate.Subject; thumbprint = $thumbprint
+            }
+            if ($signature.Status -ne 'Valid' -or $thumbprint -ne '3CF8CF26D8BA266C3A483AB7D26D4A818E317D76') {
+                throw "Existing runner trust did not validate $($file.Name) against the pinned signer."
+            }
         }
     }
     $inf = ($files | Where-Object Name -eq 'MttVDD.inf').FullName
-    $infHash = (Get-FileHash -LiteralPath $inf -Algorithm SHA256).Hash
-    $null = New-Item -Path $config -ItemType Directory
-    $configOwned = $true
-    Copy-Item -LiteralPath ($files | Where-Object Name -eq 'vdd_settings.xml').FullName -Destination $config
+    $infHash = Invoke-Stage 'driver.source-inf-hash' { (Get-FileHash -LiteralPath $inf -Algorithm SHA256).Hash }
+    if ($Mode -eq 'probe') {
+        $null = Invoke-Stage 'device.create-configuration' { New-Item -Path $config -ItemType Directory }
+        $configOwned = $true
+        Invoke-Stage 'device.copy-configuration' {
+            Copy-Item -LiteralPath ($files | Where-Object Name -eq 'vdd_settings.xml').FullName -Destination $config
+        }
+    }
 
     try {
-        $setupLog = [IO.File]::Open((Join-Path $env:SystemRoot 'INF\setupapi.dev.log'),
-            [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-        $evidence.pnp.setupApi.beforeByteOffset = $setupLog.Length
+        $setupLog = Invoke-Stage 'setupapi.open-baseline' {
+            [IO.File]::Open((Join-Path $env:SystemRoot 'INF\setupapi.dev.log'),
+                [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        }
+        $evidence.pnp.setupApi.beforeByteOffset = Invoke-Stage 'setupapi.anchor-baseline' { $setupLog.Length }
     } catch {
         $evidence.pnp.setupApi.reason = "Could not anchor SetupAPI.dev.log ($($_.Exception.GetBaseException().GetType().Name))."
     }
     $stagingAttempted = $true
-    $evidence.pnp.stage = Invoke-Pnp @('/add-driver', $inf) -Bounded
+    $evidence.pnp.stage = Invoke-Pnp 'driver.stage' @('/add-driver', $inf) -TimeoutMs 25000
+    if ($evidence.pnp.stage.state -eq 'unknown') { throw 'The staging outcome is unknown; the command was not replayed.' }
     if ($evidence.pnp.stage.exitCode -ne 0) { throw 'PnPUtil refused staging; see pnp.stage.' }
-    $packages = @(Find-VddPackage)
+    $packages = @(Find-VddPackage 'staged')
     if ($packages.Count -ne 1) { throw 'The staged driver could not be identified uniquely.' }
     $published = Join-Path $env:SystemRoot "INF\$($packages[0])"
-    $stagedInfHash = (Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash
+    $stagedInfHash = Invoke-Stage 'driver.staged-inf-hash' { (Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash }
     if ($stagedInfHash -ne $infHash) {
         throw 'The staged INF does not match the verified package.'
     }
@@ -280,51 +407,57 @@ try
     $evidence.pnp.stagedInfSha256 = $stagedInfHash
     Save-Evidence
 
-    $device = [HostedDisplayDevice]::new()
-    $device.Create($nonce)
-    if ($device.CreateResult -lt 0) { throw 'SwDeviceCreate failed; see pnp.createHresult.' }
-    if (!$device.WaitForCallback(15000)) { throw 'SwDeviceCreate did not report enumeration within 15 seconds.' }
-    if ($device.CallbackResult -lt 0 -or $device.InstanceId -notlike 'SWD\*') {
-        throw 'Software-device enumeration failed; see pnp.callbackHresult and pnp.instanceId.'
-    }
-
-    $selectedInf = [regex]::Escape($evidence.pnp.publishedInf)
-    $instance = [regex]::Escape($device.InstanceId)
-    $deadline = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        $null = Add-PnpSnapshot $device.InstanceId 'poll'
-        $connected = Add-PnpSnapshot $device.InstanceId 'connected'
-        $started = $connected.exitCode -eq 0 -and
-            $connected.stdout -match "(?im)^Instance ID:[ \t]*$instance[ \t]*\r?$" -and
-            $connected.stdout -match "(?im)^Driver Name:[ \t]*$selectedInf[ \t]*\r?$" -and
-            $connected.stdout -match '(?im)^Status:[ \t]*Started[ \t]*\r?$'
-        if (!$started) { Start-Sleep -Milliseconds 500 }
-    } until ($started -or $deadline.Elapsed.TotalSeconds -ge 12 -or $evidence.pnp.snapshots.Count -ge 48)
-    if (!$started) { throw 'The owned device did not start with the staged INF; see pnp.snapshots.' }
-
-    $evidence.during = @(Observe-Layout)
-    $pair = @(Find-ExtendedPair $evidence.during)
-    if ($pair.Count -ne 2) {
-        $evidence.extendWin32 = [HostedDisplayTopology]::Extend()
-        $deadline.Restart()
-        do {
-            $evidence.during = @(Observe-Layout)
-            $pair = @(Find-ExtendedPair $evidence.during)
-            if ($pair.Count -eq 2 -or $evidence.extendWin32 -ne 0) { break }
-            Start-Sleep -Milliseconds 500
-        } until ($deadline.Elapsed.TotalSeconds -ge 12)
-    }
-
-    if ($pair.Count -ne 2) { throw 'No active extended monitor with a distinct physical offset; see during and extendWin32.' }
-    if ($null -eq $pair[0].Dpi -or $null -eq $pair[1].Dpi) {
-        $probeStatus = 'PARTIAL_TOPOLOGY'
-        $evidence.reason = 'The extended physical offset was observed, but DPI was unavailable for at least one observer HWND.'
-    } elseif ($pair[0].Dpi -eq $pair[1].Dpi) {
-        $probeStatus = 'PARTIAL_TOPOLOGY'
-        $evidence.reason = 'The extended offset is real, but both observer HWNDs report the same DPI.'
+    if ($Mode -eq 'preflight') {
+        $probeStatus = 'STAGING_READY'
+        $evidence.reason = 'The pinned package was admitted to the driver store. No device or display topology was exercised.'
     } else {
-        $probeStatus = 'TOPOLOGY_ADMITTED'
-        $evidence.reason = 'A distinct extended physical offset and unequal per-monitor HWND DPI were observed.'
+        $device = [HostedDisplayDevice]::new()
+        Invoke-Stage 'device.create' { $device.Create($nonce) }
+        if ($device.CreateResult -lt 0) { throw 'SwDeviceCreate failed; see pnp.createHresult.' }
+        $callback = Invoke-Stage 'device.wait-for-callback' { $device.WaitForCallback(15000) }
+        if (!$callback) { throw 'SwDeviceCreate did not report enumeration within 15 seconds.' }
+        if ($device.CallbackResult -lt 0 -or $device.InstanceId -notlike 'SWD\*') {
+            throw 'Software-device enumeration failed; see pnp.callbackHresult and pnp.instanceId.'
+        }
+
+        $selectedInf = [regex]::Escape($evidence.pnp.publishedInf)
+        $instance = [regex]::Escape($device.InstanceId)
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $null = Add-PnpSnapshot $device.InstanceId 'poll'
+            $connected = Add-PnpSnapshot $device.InstanceId 'connected'
+            $started = $connected.exitCode -eq 0 -and
+                $connected.stdout -match "(?im)^Instance ID:[ \t]*$instance[ \t]*\r?$" -and
+                $connected.stdout -match "(?im)^Driver Name:[ \t]*$selectedInf[ \t]*\r?$" -and
+                $connected.stdout -match '(?im)^Status:[ \t]*Started[ \t]*\r?$'
+            if (!$started) { Start-Sleep -Milliseconds 500 }
+        } until ($started -or $deadline.Elapsed.TotalSeconds -ge 12 -or $evidence.pnp.snapshots.Count -ge 48)
+        if (!$started) { throw 'The owned device did not start with the staged INF; see pnp.snapshots.' }
+
+        $evidence.during = @(Observe-Layout)
+        $pair = @(Find-ExtendedPair $evidence.during)
+        if ($pair.Count -ne 2) {
+            $evidence.extendWin32 = Invoke-Stage 'topology.extend' { [HostedDisplayTopology]::Extend() }
+            $deadline.Restart()
+            do {
+                $evidence.during = @(Observe-Layout)
+                $pair = @(Find-ExtendedPair $evidence.during)
+                if ($pair.Count -eq 2 -or $evidence.extendWin32 -ne 0) { break }
+                Start-Sleep -Milliseconds 500
+            } until ($deadline.Elapsed.TotalSeconds -ge 12)
+        }
+
+        if ($pair.Count -ne 2) { throw 'No active extended monitor with a distinct physical offset; see during and extendWin32.' }
+        if ($null -eq $pair[0].Dpi -or $null -eq $pair[1].Dpi) {
+            $probeStatus = 'PARTIAL_TOPOLOGY'
+            $evidence.reason = 'The extended physical offset was observed, but DPI was unavailable for at least one observer HWND.'
+        } elseif ($pair[0].Dpi -eq $pair[1].Dpi) {
+            $probeStatus = 'PARTIAL_TOPOLOGY'
+            $evidence.reason = 'The extended offset is real, but both observer HWNDs report the same DPI.'
+        } else {
+            $probeStatus = 'TOPOLOGY_ADMITTED'
+            $evidence.reason = 'A distinct extended physical offset and unequal per-monitor HWND DPI were observed.'
+        }
     }
 } catch {
     $evidence.reason = $_.Exception.Message
@@ -350,27 +483,29 @@ try
                 if ($evidence.pnp.publishedInf) {
                     $owned += @($evidence.pnp.publishedInf, $published)
                 }
-                Read-OwnedSetupApi $setupLog $owned
+                Invoke-Stage 'setupapi.read-owned' { Read-OwnedSetupApi $setupLog $owned }
             }
         } catch {
             $evidence.pnp.setupApi.reason = "Could not read appended SetupAPI.dev.log ($($_.Exception.GetBaseException().GetType().Name))."
-        } finally { $setupLog.Dispose() }
+        } finally { Invoke-Stage 'setupapi.close' { $setupLog.Dispose() } }
     }
     try { Save-Evidence } catch { $evidence.cleanup.errors += $_.Exception.Message }
 
     if ($device) {
         try {
-            $device.Dispose()
+            Invoke-Stage 'device.close' { $device.Dispose() }
             $evidence.cleanup.handleClosed = $device.HandleClosed
             $evidence.pnp.createHresult = $device.CreateResult
             $evidence.pnp.callbackHresult = $device.CallbackResult
             $evidence.pnp.instanceId = $device.InstanceId
             if ($device.InstanceId -like 'SWD\*') {
-                $evidence.cleanup.removeDevice = Invoke-Pnp @('/remove-device', $device.InstanceId) -Bounded
+                $evidence.cleanup.removeDevice = Invoke-Pnp 'device.remove' @('/remove-device', $device.InstanceId)
+                if ($evidence.cleanup.removeDevice.state -eq 'unknown') { throw 'The owned device removal outcome is unknown.' }
                 $deadline = [Diagnostics.Stopwatch]::StartNew()
                 do {
-                    $remaining = Invoke-Pnp @('/enum-devices', '/instanceid', $device.InstanceId) -Bounded
+                    $remaining = Invoke-Pnp 'device.verify-absent' @('/enum-devices', '/instanceid', $device.InstanceId)
                     $evidence.cleanup.deviceAfter = $remaining
+                    if ($remaining.state -eq 'unknown') { throw 'The owned device inventory outcome is unknown.' }
                     $absent = $remaining.exitCode -eq 0 -and
                         !$remaining.stdoutTruncated -and
                         !$remaining.stdout.Contains($device.InstanceId, [StringComparison]::OrdinalIgnoreCase)
@@ -386,17 +521,26 @@ try
     }
     if ($stagingAttempted) {
         try {
-            $packages = @(Find-VddPackage)
+            $stage = $evidence.pnp.stage
+            if (!$stage -or ($stage.state -eq 'unknown' -and !$stage.processExited)) {
+                throw 'Driver store cleanup cannot be established while the staging process may still run.'
+            }
+            $packages = @(Find-VddPackage 'before-cleanup')
             if ($packages.Count -gt 1) { throw 'Refusing deletion of ambiguous MttVDD packages.' }
             if ($packages.Count -eq 1) {
                 $published = Join-Path $env:SystemRoot "INF\$($packages[0])"
-                if ((Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash -ne $infHash) {
-                    throw 'Refusing deletion of an INF that does not match the owned package.'
+                Invoke-Stage 'driver.cleanup-inf-hash' {
+                    if ((Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash -ne $infHash) {
+                        throw 'Refusing deletion of an INF that does not match the owned package.'
+                    }
                 }
-                $evidence.cleanup.deleteDriver = Invoke-Pnp @('/delete-driver', $packages[0]) -Bounded
-                if ($evidence.cleanup.deleteDriver.exitCode -ne 0 -or @(Find-VddPackage).Count -ne 0) {
-                    throw 'The owned driver package was not removed.'
+                $evidence.cleanup.deleteDriver = Invoke-Pnp 'driver.delete' @('/delete-driver', $packages[0])
+                if ($evidence.cleanup.deleteDriver.exitCode -ne 0 -or @(Find-VddPackage 'after-cleanup').Count -ne 0) {
+                    throw 'The owned driver package was not proven removed.'
                 }
+            }
+            if ($stage.state -eq 'unknown') {
+                throw 'The staging command had an unknown outcome; this inventory cannot establish final absence.'
             }
             $evidence.cleanup.packageAbsent = $true
         } catch { $evidence.cleanup.errors += $_.Exception.Message }
@@ -406,7 +550,7 @@ try
             $baseline = Get-LayoutKey $evidence.before
             $evidence.after = @(Observe-Layout)
             if ($device -and $device.HandleClosed -and (Get-LayoutKey $evidence.after) -ne $baseline) {
-                $evidence.cleanup.restoreWin32 = [HostedDisplayTopology]::Restore()
+                $evidence.cleanup.restoreWin32 = Invoke-Stage 'topology.restore' { [HostedDisplayTopology]::Restore() }
                 $deadline = [Diagnostics.Stopwatch]::StartNew()
                 do {
                     $evidence.after = @(Observe-Layout)
@@ -421,9 +565,12 @@ try
     foreach ($owned in @(@{ path = $config; remove = $configOwned }, @{ path = $scratch; remove = $scratchOwned })) {
         if (!$owned.remove) { continue }
         try {
-            Remove-Item -LiteralPath $owned.path -Recurse
-            if (Test-Path -LiteralPath $owned.path) { throw "Owned path remains: $($owned.path)" }
-            $evidence.cleanup["removed $($owned.path)"] = $true
+            $phase = if ($owned.path -eq $scratch) { 'scratch.remove' } else { 'device.remove-configuration' }
+            Invoke-Stage $phase {
+                Remove-Item -LiteralPath $owned.path -Recurse
+                if (Test-Path -LiteralPath $owned.path) { throw "Owned path remains: $($owned.path)" }
+                $evidence.cleanup["removed $($owned.path)"] = $true
+            }
         } catch { $evidence.cleanup.errors += $_.Exception.Message }
     }
     if ($evidence.cleanup.errors.Count -eq 0) {
@@ -436,4 +583,6 @@ try
 }
 
 Write-Host "$($evidence.status): $($evidence.reason)"
-if ($evidence.status -ne 'TOPOLOGY_ADMITTED') { exit 1 }
+if ($Mode -eq 'preflight') {
+    if ($evidence.status -ne 'STAGING_READY') { exit 1 }
+} elseif ($evidence.status -ne 'TOPOLOGY_ADMITTED') { exit 1 }
