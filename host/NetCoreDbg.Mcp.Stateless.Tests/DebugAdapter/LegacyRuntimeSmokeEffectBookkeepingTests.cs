@@ -343,6 +343,208 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal(3d, (double?)after?[1]?["value"]?["working_set_delta_mb"]);
     }
 
+    [Theory]
+    [InlineData("stop")]
+    [InlineData("caller")]
+    [InlineData("deadline")]
+    [InlineData("failed-rollback")]
+    public async Task BaselineInterruptionRollsBackOnlyAcknowledgedRestores(string interruption)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        var files = Directory.CreateTempSubdirectory("ncd-044-baseline-");
+        try
+        {
+            string Write(string name, string text)
+            {
+                var path = Path.Combine(files.FullName, name);
+                File.WriteAllText(path, text);
+                return path;
+            }
+            var first = Write("first.txt", "first baseline");
+            var second = Write("second.txt", "second baseline");
+            var target = Write("target.txt", "starting bytes");
+            var untouched = Write("untouched.txt", "untouched bytes");
+            JsonObject Restore(string id, string path, string source) => new()
+            {
+                ["id"] = id, ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = source,
+            };
+            var plan = Plan(Output("must-not-run"));
+            plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(
+                Restore("first", target, first), Restore("second", target, second),
+                new JsonObject { ["id"] = "wait-for-interruption", ["kind"] = "debug_hygiene_preflight" },
+                Restore("must-not-run", untouched, second)) };
+            if (interruption == "deadline") plan["budgets"] = new JsonObject { ["max_elapsed_seconds"] = 3 };
+            var effect = NewEffect();
+            Effect.GetProperty("FixtureProjectRoot", Any)!.SetValue(effect, files.FullName);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var hygiene = Effect.GetProperty("BaselineHygiene", Any)!;
+            hygiene.SetValue(effect, typeof(LegacyRuntimeSmokeEffectBookkeepingTests).GetMethod(nameof(BaselineGate), Any)!
+                .MakeGenericMethod(hygiene.PropertyType.GenericTypeArguments[0]).Invoke(null, [entered]));
+            var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+            int probeCalls = 0;
+            Func<JsonObject, CancellationToken, Task<JsonObject>> observer = (_, _) =>
+            {
+                probeCalls++;
+                return Task.FromResult(new JsonObject { ["status"] = "PASS" });
+            };
+            using var caller = new CancellationTokenSource();
+            var direct = (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+                .Invoke(registry, [plan, observer, "owner", effect, caller.Token])!;
+            try
+            {
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal("second baseline", File.ReadAllText(target));
+                if (interruption == "failed-rollback") File.Delete(first);
+                if (interruption is "stop" or "failed-rollback")
+                    await (Task<(JsonObject? Result, bool HasPlanCleanup)>)Runs.GetMethod("StopActiveAsync", Any)!
+                        .Invoke(registry, ["owner", CancellationToken.None])!;
+                else if (interruption == "caller") caller.Cancel();
+
+                JsonObject cleanup;
+                var expectedAttempt = $"fixture.restore:{target}";
+                if (interruption == "caller")
+                {
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => direct);
+                    cleanup = Assert.IsType<JsonObject>(Effect.GetProperty("PlanCleanupEvidence", Any)!.GetValue(effect));
+                }
+                else
+                {
+                    var response = await direct.WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.Equal("IMPASSE", Text(response["status"]));
+                    Assert.Empty(Assert.IsType<JsonArray>(response["cases"]));
+                    cleanup = Assert.IsType<JsonObject>(response["cleanup"]);
+                    if (interruption == "deadline")
+                    {
+                        Assert.Equal("elapsed time budget exhausted", Text(response["reason"]));
+                        Assert.Equal("IMPASSE", Text(response["baseline"]?["status"]));
+                        Assert.Equal(new[] { "first", "second" }, response["baseline"]!["steps"]!.AsArray().Select(step => Text(step?["id"])));
+                        Assert.Equal(new[] { expectedAttempt, expectedAttempt }, response["baseline"]!["cleanup"]!["attempted"]!.AsArray().Select(Text));
+                    }
+                    else Assert.True((bool?)response["stopped"]);
+                }
+                Assert.Equal(new[] { expectedAttempt, expectedAttempt }, cleanup["attempted"]!.AsArray().Select(Text));
+                Assert.Equal(0, probeCalls);
+                Assert.Equal("untouched bytes", File.ReadAllText(untouched));
+                Assert.Equal("second baseline", File.ReadAllText(second));
+                if (interruption == "failed-rollback")
+                {
+                    Assert.Equal("second baseline", File.ReadAllText(target));
+                    Assert.Equal("FAIL", Text(cleanup["status"]));
+                    var failure = Assert.Single(cleanup["failures"]!.AsArray());
+                    Assert.Equal("baseline.cleanup", Text(failure?["kind"]));
+                    Assert.Contains("fixture baseline read failed", Text(failure?["failures"]?[0]?["reason"]), StringComparison.Ordinal);
+                }
+                else
+                {
+                    Assert.Equal("first baseline", File.ReadAllText(target));
+                    Assert.Equal("PASS", Text(cleanup["status"]));
+                    Assert.Equal("first baseline", File.ReadAllText(first));
+                }
+            }
+            finally
+            {
+                caller.Cancel();
+                try { await direct.WaitAsync(TimeSpan.FromSeconds(10)); }
+                catch (OperationCanceledException) { }
+            }
+        }
+        finally { files.Delete(recursive: true); }
+    }
+
+    private static Func<T, CancellationToken, Task<JsonObject>> BaselineGate<T>(TaskCompletionSource entered) => async (_, token) =>
+    {
+        entered.TrySetResult();
+        await Task.Delay(Timeout.Infinite, token);
+        throw new InvalidOperationException("The baseline gate must be interrupted.");
+    };
+
+    [Fact]
+    public async Task UnknownEvaluationOverrulesOtherFailuresWithoutLosingPartialEvidence()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        var missing = Path.Combine(Path.GetTempPath(), $"ncd-044-{Guid.NewGuid():N}.json");
+        var plan = Plan(new JsonObject
+        {
+            ["kind"] = "file.json", ["phase"] = "before", ["name"] = "missing", ["path"] = missing, ["jsonpath"] = "$.value",
+        }, Output("captured"), Evaluate("synthetic effect"), Output("must-not-run"));
+        var effect = NewEffect();
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var calls = new List<string?>();
+        const string reason = "Evaluation may have executed. Do not retry automatically.";
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observer = (probe, _) =>
+        {
+            calls.Add(Text(probe["name"]));
+            if (Text(probe["kind"]) == "debug.evaluate")
+            {
+                Invoke("MarkEvaluationDispatched", effect);
+                return Task.FromResult(new JsonObject { ["status"] = "IMPASSE", ["reason"] = reason, ["outcome_unknown"] = true });
+            }
+            return Task.FromResult(new JsonObject { ["status"] = "PASS", ["value"] = "prior marker" });
+        };
+        var response = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, observer, "owner", effect, CancellationToken.None])!;
+        var item = Assert.Single(response["cases"]!.AsArray());
+        var transition = Assert.Single(item!["transitions"]!.AsArray());
+        foreach (var row in new[] { response, item, transition })
+            Assert.Equal(("IMPASSE", reason), (Text(row?["status"]), Text(row?["reason"])));
+        Assert.Equal(new[] { "captured", "evaluation" }, calls);
+        var before = Assert.Single(transition!["probes"]!["before"]!.AsArray());
+        Assert.Equal(("FAIL", "json file missing"), (Text(before?["status"]), Text(before?["reason"])));
+        Assert.Equal("prior marker", Text(transition["after"]?["output.since.captured"]));
+        Assert.True((bool?)transition["probes"]?["after"]?[1]?["outcome_unknown"]);
+        Assert.Equal("FAIL", Text(response["cleanup"]?["status"]));
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["owner", null])!;
+        Assert.True((bool?)cleanup["contaminated"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OraclePackRedactsObservedValuesAfterSelectingAndComparing(bool disagree)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        var files = Directory.CreateTempSubdirectory("ncd-044-oracle-");
+        try
+        {
+            const string raw = """
+                {"payload":{"password":"synthetic-one","rows":[{"access_token":"synthetic-two",
+                "api_key":"synthetic-three","secret":"synthetic-four","screenshot_base64":"synthetic-five",
+                "raw_tree":"synthetic-six","ui_tree":"synthetic-seven","window_tree":"synthetic-eight",
+                "password_hint":"public marker"}]}}
+                """;
+            var path = Path.Combine(files.FullName, "marker.json");
+            File.WriteAllText(path, raw);
+            var peer = JsonNode.Parse(raw)!["payload"]!.AsObject();
+            if (disagree) peer["password"] = "synthetic-different";
+            var originalPeer = peer.DeepClone();
+            var pack = OraclePack("after", ("file", new JsonObject
+            {
+                ["kind"] = "file.json", ["phase"] = "after", ["path"] = path, ["jsonpath"] = "$.payload",
+            }), ("peer", Evaluate("synthetic oracle")));
+            var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+            var observedPeer = new JsonObject { ["status"] = "PASS", ["value"] = peer };
+            Func<JsonObject, CancellationToken, Task<JsonObject>> observer = (_, _) => Task.FromResult(observedPeer);
+            var response = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+                .Invoke(registry, [Plan(pack), observer, "owner", NewEffect(), CancellationToken.None])!;
+            Assert.Equal(disagree ? "BLOCKED" : "PASS", Text(response["status"]));
+            var oracle = response["cases"]![0]!["transitions"]![0]!["probes"]!["after"]![0]!;
+            string? Hint(JsonNode? value) => Text(value?["rows"]?[0]?["password_hint"]);
+            var sources = oracle["value"]!["sources"]!.AsArray();
+            Assert.Equal(new[] { "file", "peer" }, sources.Select(source => Text(source?["id"])));
+            Assert.All(sources, source => Assert.Equal("public marker", Hint(source?["value"])));
+            if (disagree)
+            {
+                Assert.Equal("DISAGREEING_SOURCES", Text(oracle["classification"]));
+                Assert.Equal("public marker", Hint(oracle["value"]?["source_values"]?["file"]));
+                Assert.Equal("public marker", Hint(oracle["requested"]?["source_values"]?["peer"]));
+            }
+            Assert.DoesNotContain("synthetic-", response.ToJsonString(), StringComparison.Ordinal);
+            Assert.Equal(raw, File.ReadAllText(path));
+            Assert.True(JsonNode.DeepEquals(originalPeer, observedPeer["value"]));
+        }
+        finally { files.Delete(recursive: true); }
+    }
+
     private static JsonObject OraclePack(string phase, params (string Id, JsonObject Probe)[] sources) => new()
     {
         ["kind"] = "oracle_pack", ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["id"] = "pack",
