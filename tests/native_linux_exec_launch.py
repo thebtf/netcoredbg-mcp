@@ -9,6 +9,7 @@ import os
 import select
 import signal
 import socket
+import stat
 import struct
 import sys
 import uuid
@@ -22,7 +23,7 @@ import psutil
 from . import native_installed_pair as pair
 from .installed_reference_consumer import require
 from .native_lifecycle_driver import build_fixture
-from .native_linux_clr_attach import RUNTIME, proc_birth
+from .native_linux_clr_attach import RUNTIME, fifo_info, pipe_names, private_dir, proc_birth
 from .stock_dap_client import StockDapClient
 
 PLATFORM = "linux-x64"
@@ -196,25 +197,52 @@ def observe_image(pid: int, image: Path) -> dict | None:
         return None
 
 
+def retire_proxy_fifos(temp: Path, directory: int, original: dict, cleanup: dict) -> None:
+    scratch = os.fstat(directory)
+    require(os.path.samestat(scratch, temp.lstat()) and scratch.st_uid == os.geteuid()
+            and scratch.st_mode == stat.S_IFDIR | 0o700, "The original private TMPDIR changed")
+    entries = cleanup["tempEntriesBeforeProxyFifoCleanup"] = sorted(os.listdir(directory))
+    if not entries:
+        return
+    names = pipe_names(original)
+    require(set(entries) == set(names), "Private TMPDIR contains more or less than the exact proxy FIFO pair")
+    evidence = cleanup["proxyFifos"] = {}
+    for name in names:
+        info = os.lstat(name, dir_fd=directory)
+        evidence[name] = fifo_info(info, name, scratch.st_dev) | {"links": info.st_nlink}
+        require(stat.S_IMODE(info.st_mode) in (0o600, 0o700) and info.st_nlink == 1,
+                f"Not a private single-link FIFO: {name}")
+    require(evidence[names[0]]["inode"] != evidence[names[1]]["inode"],
+            "The two proxy FIFO names do not have independent identities")
+    removed = cleanup["removedProxyFifos"] = []
+    for name in names:
+        os.unlink(name, dir_fd=directory)
+        removed.append(name)
+
+
 async def close_arm(process, control: int, wire: Wire, reader: asyncio.Task, proxy_fd, target_fd, adapter_fd,
-                    temp: Path, record: dict) -> None:
-    cleanup = record["cleanup"] = {"forced": False}
+                    temp: Path, directory: int, record: dict) -> None:
+    cleanup: dict = {"forced": False}
+    record["cleanup"] = cleanup
     try:
         async with asyncio.timeout(8):
             await wire.call("disconnect", terminateDebuggee=True)
             wire.client.sink.close()
+            require(target_fd is not None and adapter_fd is not None and proxy_fd is not None
+                    and "proxy" in record and ("atEntry" in record or record.get("sameProcessExec") is True),
+                    "Cannot confirm the original processes before proxy control")
+            await until(lambda: exited(target_fd) and exited(adapter_fd) and group_members(process.pid) == [process.pid])
+            require(pidfd_matches(proxy_fd, process.pid), "The original proxy exited before control")
+            require(not reader.done(), "Stock DAP ended before normal proxy control")
+            cleanup.update(targetExitedBeforeProxyControl=True, adapterExitedBeforeProxyControl=True,
+                           groupBeforeProxyControl=[process.pid])
+            # The proxy holds DAP stdout until the normal byte makes it SIGKILL its group.
+            require(os.write(control, b"\x01") == 1, "The proxy did not receive the complete control byte")
+            await process.wait()
+            require(process.returncode == -signal.SIGKILL and exited(proxy_fd), "The original proxy did not exit on control")
             await asyncio.shield(reader)
             require(record.get("dapEof") is True and "wireError" not in record,
                     "Stock DAP did not end on a complete frame boundary")
-            await until(lambda: group_members(process.pid) == [process.pid])
-            cleanup["targetExitedBeforeProxyControl"] = target_fd is not None and exited(target_fd)
-            cleanup["adapterExitedBeforeProxyControl"] = adapter_fd is not None and exited(adapter_fd)
-            # The unchanged proxy deliberately SIGKILLs its own group on control. Only the
-            # proxy may remain when it receives the normal graceful-shutdown byte.
-            os.write(control, b"\x01")
-            await process.wait()
-            require(cleanup["targetExitedBeforeProxyControl"] and cleanup["adapterExitedBeforeProxyControl"]
-                    and process.returncode == -signal.SIGKILL, "Original processes did not exit in order")
     except Exception as error:
         cleanup["error"] = describe(error)
         cleanup["forced"] = True
@@ -252,9 +280,17 @@ async def close_arm(process, control: int, wire: Wire, reader: asyncio.Task, pro
             except TimeoutError:
                 cleanup["proxyStillLive"] = True
         cleanup.update(proxyExit=process.returncode, remaining=group_members(process.pid),
-                       tempEntries=sorted(item.name for item in temp.iterdir()),
                        targetExited=target_fd is not None and exited(target_fd),
                        adapterExited=adapter_fd is not None and exited(adapter_fd))
+        try:
+            if not cleanup["forced"] and not cleanup["remaining"]:
+                # SIGKILL cannot run the original proxy's CLR shutdown handlers.
+                retire_proxy_fifos(temp, directory, record["proxy"], cleanup)
+        except Exception as error:
+            cleanup["error"] = describe(error)
+            raise
+        finally:
+            cleanup["tempEntries"] = sorted(os.listdir(directory))
         require(not cleanup["forced"] and not cleanup["remaining"] and not cleanup["tempEntries"],
                 "Non-natural teardown or residual CLR/rendezvous endpoints")
 
@@ -283,7 +319,9 @@ async def arm(name: str, proxy: Path, adapter: Path, dotnet: Path, program: Path
         stderr, sent, received = (resources.enter_context((output / file).open("xb"))
                                   for file in ("stderr.log", "sent.dap", "received.dap"))
         try:
-            require(safe and not any(temp.iterdir()) and not receipt.exists(), "The preceding arm left launch residue")
+            require(safe, "The preceding arm did not leave safe private scratch")
+            directory = resources.enter_context(private_dir(temp))
+            require(not os.listdir(directory) and not receipt.exists(), "The preceding arm left launch residue")
             if is_bootstrap:
                 listener = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
                 listener.setblocking(False)
@@ -321,7 +359,10 @@ async def arm(name: str, proxy: Path, adapter: Path, dotnet: Path, program: Path
                     require(pidfd_matches(adapter_fd, owned_adapter["pid"])
                             and identity(owned_adapter["pid"]) == owned_adapter and os.getpgid(process.pid) == process.pid,
                             "Stock adapter and proxy ownership was not established")
-                    record.update(adapter=owned_adapter, proxy=identity(process.pid))
+                    owned_proxy = identity(process.pid)
+                    require(owned_proxy["parent"] == os.getpid() and owned_proxy["image"] == str(proxy)
+                            and pidfd_matches(proxy_fd, process.pid), "Original proxy ownership was not established")
+                    record.update(adapter=owned_adapter, proxy=owned_proxy)
                     stage = "configure"
                     await wire.call("initialize", adapterID="coreclr", linesStartAt1=True, columnsStartAt1=True,
                                     pathFormat="path")
@@ -400,7 +441,8 @@ async def arm(name: str, proxy: Path, adapter: Path, dotnet: Path, program: Path
                     listener.close()
                     socket_path.unlink(missing_ok=True)
                 try:
-                    await close_arm(process, control_write, wire, reader, proxy_fd, target_fd, adapter_fd, temp, record)
+                    await close_arm(process, control_write, wire, reader, proxy_fd, target_fd, adapter_fd,
+                                    temp, directory, record)
                 except Exception as error:
                     record.setdefault("firstFailure", {"stage": "cleanup", "error": describe(error)})
         except Exception as error:
@@ -429,7 +471,8 @@ async def compare(proxy, adapter, dotnet, program, bootstrap, cwd, temp, archive
     nonce = uuid.uuid4().hex
     direct = await arm("direct", proxy, adapter, dotnet, program, bootstrap, cwd, temp, archive, nonce)
     cleanup = direct.get("cleanup", {})
-    safe = not cleanup.get("remaining") and not cleanup.get("proxyStillLive")
+    safe = (cleanup.get("forced") is False and not cleanup.get("error")
+            and cleanup.get("tempEntries") == [] and not cleanup.get("remaining"))
     result = await arm("bootstrap", proxy, adapter, dotnet, program, bootstrap, cwd, temp, archive, nonce, safe=safe)
     summary["verdict"] = verdict(direct, result)
     summary["firstFailures"] = {"direct": direct.get("firstFailure"), "bootstrap": result.get("firstFailure")}
