@@ -44,12 +44,13 @@ internal static partial class Program
         }
 
         if (!OperatingSystem.IsWindows()
-            && arguments.Length == 3
+            && arguments.Length == (OperatingSystem.IsLinux() ? 4 : 3)
             && string.Equals(arguments[0], UnixProcessGroupProxy, StringComparison.Ordinal)
             && !string.IsNullOrWhiteSpace(arguments[1])
             && !string.IsNullOrWhiteSpace(arguments[2]))
         {
-            await RunUnixProcessGroupProxyAsync(arguments[1], arguments[2]).ConfigureAwait(false);
+            await RunUnixProcessGroupProxyAsync(arguments[1], arguments[2],
+                OperatingSystem.IsLinux() ? arguments[3] : null).ConfigureAwait(false);
             return;
         }
         if (!OperatingSystem.IsWindows()
@@ -334,21 +335,14 @@ internal static partial class Program
         return false;
     }
 
-    private static async Task RunUnixProcessGroupProxyAsync(string debuggerPath, string terminationControlHandle)
+    private static async Task RunUnixProcessGroupProxyAsync(
+        string debuggerPath, string terminationControlHandle, string? adapterOutputHandle)
     {
         UnixProcessGroup.BecomeOwnProcessGroup();
         using var terminationControl = new System.IO.Pipes.AnonymousPipeClientStream(
             System.IO.Pipes.PipeDirection.In,
             terminationControlHandle);
-        using var debugger = Process.Start(new ProcessStartInfo
-        {
-            FileName = debuggerPath,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            ArgumentList = { "--interpreter=vscode" },
-        }) ?? throw new InvalidOperationException($"Could not start debugger '{debuggerPath}'.");
-        // The adapter owns DAP stdout. The guardian must not keep its writer open while waiting for cleanup.
-        UnixProcessGroup.ReleaseInheritedStandardOutput();
+        using var debugger = StartUnixGroupDebugger(debuggerPath, adapterOutputHandle);
         var debuggerExit = debugger.WaitForExitAsync();
         var terminationControlBuffer = new byte[1];
         var terminationRequested = terminationControl.ReadAsync(terminationControlBuffer).AsTask();
@@ -368,6 +362,26 @@ internal static partial class Program
         UnixProcessGroup.TerminateOwnProcessGroup();
     }
 
+    private static Process StartUnixGroupDebugger(string debuggerPath, string? adapterOutputHandle)
+    {
+        var start = new ProcessStartInfo
+        {
+            FileName = debuggerPath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            ArgumentList = { "--interpreter=vscode" },
+        };
+        if (adapterOutputHandle is not null)
+            UnixProcessGroup.AdoptAdapterStandardOutput(adapterOutputHandle);
+        try
+        {
+            return Process.Start(start) ?? throw new InvalidOperationException($"Could not start debugger '{debuggerPath}'.");
+        }
+        finally
+        {
+            UnixProcessGroup.ReleaseInheritedStandardOutput();
+        }
+    }
 
     private sealed partial class DebugSessionRegistry : IAsyncDisposable
     {

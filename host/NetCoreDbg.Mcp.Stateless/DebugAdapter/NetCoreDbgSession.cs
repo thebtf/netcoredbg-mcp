@@ -5878,6 +5878,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         debuggerPath = DapLaunchEnvironment.FindExecutable(debuggerPath)
                             ?? throw new InvalidOperationException("The debugger executable is unavailable.");
                 }
+                if (OperatingSystem.IsLinux())
+                {
+                    var guardianExecutable = startInfo.FileName;
+                    if (!Path.IsPathFullyQualified(guardianExecutable))
+                        guardianExecutable = DapLaunchEnvironment.FindExecutable(guardianExecutable)
+                            ?? throw new InvalidOperationException("The .NET host executable is unavailable.");
+                    startInfo.FileName = Path.Combine(Path.GetDirectoryName(proxyAssemblyPath)!, "netcoredbg-adapter-stdout");
+                    startInfo.ArgumentList.Add(guardianExecutable);
+                }
                 if (!useAppHost)
                 {
                     startInfo.ArgumentList.Add(proxyAssemblyPath);
@@ -5886,6 +5895,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 startInfo.ArgumentList.Add("--unix-process-group-proxy");
                 startInfo.ArgumentList.Add(debuggerPath);
                 startInfo.ArgumentList.Add(terminationControl.GetClientHandleAsString());
+                // The Linux launcher replaces this slot with the inherited stdout pipe descriptor.
+                if (OperatingSystem.IsLinux()) startInfo.ArgumentList.Add(string.Empty);
                 var process = Process.Start(startInfo)
                     ?? throw new InvalidOperationException($"Could not start debugger '{debuggerPath}'.");
                 terminationControl.DisposeLocalCopyOfClientHandle();

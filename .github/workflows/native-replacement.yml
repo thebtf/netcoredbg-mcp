@@ -303,12 +303,12 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --no-build --filter FullyQualifiedName~LegacyTheme_ValidatesBeforeRefusingIdle
-      - name: Verify Linux state subscription on adapter EOF
+      - name: Verify Linux state subscription on adapter EOF and guardian cleanup
         if: inputs.scope == 'console-qualification-continue' && runner.os == 'Linux'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.ModernProtocolContractTests.LegacyCompat_StateResource_ReaderFailureNotifiesSubscriberWithoutTerminalEvent&DisplayName~eof'
+          --filter '(FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.ModernProtocolContractTests.LegacyCompat_StateResource_ReaderFailureNotifiesSubscriberWithoutTerminalEvent&DisplayName~eof)|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter.NetCoreDbgSessionTests.StopAsync_AndDisposeAsync_KeepUnixGuardianAliveUntilDescendantCleanup'
           -- RunConfiguration.TreatNoTestsAsError=true
       - name: Verify installed negotiation, guidance and breakpoint subscription lifecycle
         if: inputs.scope == 'console-qualification'
