@@ -82,7 +82,7 @@ jobs:
             $bridge = Join-Path $bundle 'bridge/FlaUIBridge.exe'
             if ($env:JOURNEY -eq 'raster-compositor-diagnostic') {
               $controlled = Join-Path $scratch 'controlled'
-              dotnet publish tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj -c Release -o $controlled
+              dotnet build tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj -c Release -p:BridgeTestHost=true -o $controlled
               $bridge = Join-Path $controlled 'TypedBitBltFallbackBridgeHost.exe'
             }
             $inputs = @(
