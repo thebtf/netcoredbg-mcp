@@ -216,13 +216,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
             await asyncio.sleep(0.08)
 
     monitor = asyncio.create_task(watch())
-    forced = False
-    try:
-        yield proc, seen
-    except BaseException as failure:
-        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
-        raise
-    finally:
+
+    async def retire():
+        forced = False
         try:
             observe()
             if not is_peer and proc.returncode is None:
@@ -270,6 +266,21 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                     images=sorted(images),
                     pid=owner.pid,
                 )
+
+    failed = False
+    try:
+        yield proc, seen
+    except BaseException as failure:
+        failed = True
+        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+        raise
+    finally:
+        try:
+            await retire()
+        except Exception as failure:
+            proof["retirementFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+            if not failed:
+                raise
 
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,

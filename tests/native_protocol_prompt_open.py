@@ -7,6 +7,7 @@ import math
 import os
 import re
 import secrets
+import stat
 from pathlib import Path, PureWindowsPath
 
 import psutil
@@ -98,8 +99,7 @@ def replay_effect(answer, before, after, fixture, *, nonce=None):
         digest = hashlib.sha256(marker.encode("utf-8")).hexdigest()
         require(re.fullmatch(r"[0-9a-f]{8}:[0-9a-f]{16}", identity or "") is not None
                 and closed.get("literalFileIdentity") == identity
-                and type(opened.get("literalParentCreated")) is bool
-                and closed.get("literalParentCreated") is opened["literalParentCreated"]
+                and opened.get("literalParentCreated") is True and closed.get("literalParentCreated") is True
                 and opened.get("literalReadSha256") is None and closed.get("literalReadSha256") == digest,
                 "the original file identity or receiver byte digest did not match")
         result.update(fileIdentity=identity, markerSha256=digest, parentCreated=opened["literalParentCreated"])
@@ -200,6 +200,7 @@ def replay_original(path):
 def require_literal_runner(source_sha):
     require_runner(source_sha)
     require(re.fullmatch(r"[0-9a-f]{40}", source_sha) is not None and os.environ.get("RUNNER_OS") == "Windows"
+            and os.environ.get("PARITY_POINTER_CASE") != "decoy-exit"
             and all(os.environ.get(key) == value for key, value in ROUTE.items()),
             "literal Open requires the exact public hosted primary Windows scope")
 
@@ -213,9 +214,9 @@ def path_status(path):
 
 
 def require_cleanup(cleanup, facts):
-    parent = cleanup["parentBefore"]
-    require(cleanup["fileAfter"] is None and cleanup["parentAfter"] == (None if facts["parentCreated"] else parent)
-            and facts["parentCreated"] == (parent is None), "literal Open did not retire only its own file and parent")
+    require(facts["parentCreated"] is True and not cleanup.get("readbackError")
+            and all(key in cleanup and cleanup[key] is None for key in ("parentBefore", "parentAfter", "fileAfter")),
+            "literal Open did not retire only its own file and parent")
 
 
 async def capture_open(source_sha, paths, workspace, output, proof):
@@ -231,40 +232,62 @@ async def capture_open(source_sha, paths, workspace, output, proof):
             "literal Open capture paths must belong to the exact hosted run")
     require(bridge.is_file(), "literal Open requires the installed primary provider")
     target_path = Path(LITERAL_PATH)
-    parent = path_status(target_path.parent)
-    require(parent is None or parent["attributes"] & 0x410 == 0x10, "literal Open parent is not an ordinary directory")
-    require(path_status(target_path) is None, "literal Open refuses a preexisting input")
+    require(path_status(target_path.parent) is None, "literal Open refuses a preexisting parent")
     nonce = secrets.token_hex(16)
     program_hash = sha256(fixture)
     oracle = workspace / "fixture"
     launch = {"program": str(fixture), "cwd": str(fixture.parent), "pre_build": False, "stop_at_entry": False,
               "env": {**PROFILE, **ROUTE, **runner_env, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}
     label = "wpf-candidate"
+    launch_attempted = False
+    cleanup = {"pid": None, "stopResponseFrameCount": None, "parentBefore": None}
 
     async def journey(wire, program, directory, _decoy, _framework, _side):
+        nonlocal launch_attempted
         require(program == fixture and directory == oracle and sha256(program) == program_hash,
                 "literal Open receiver bytes changed before launch")
+        launch_attempted = True
         started = await call(wire, "start_debug", launch)
         require(not started.error and started.body.get("success") is True, "the original WPF receiver did not start")
         bound = await wait_for_phase(Oracle(directory), "main", required=("main",), next_request=wire.next_id)
+        cleanup["pid"] = bound["pid"]
         own = DialogOracle(directory, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
         own.birth = bound["started"]
-        facts = await open_from_prompt(wire, own, bound, nonce)
-        return psutil.Process(bound["pid"]), facts
+        await open_from_prompt(wire, own, bound, nonce)
+        return psutil.Process(bound["pid"])
 
-    async def after_stop(wire, observations):
-        target, facts = observations
+    async def after_stop(wire, target):
+        cleanup["stopResponseFrameCount"] = len(wire.frames)
         while target.is_running() and wire.process.returncode is None:
             await asyncio.sleep(0.05)
         require(not target.is_running() and wire.process.returncode is None and not wire.process.stdin.is_closing(),
                 "stop did not retire the original receiver before the MCP peer closed")
-        cleanup = {"pid": target.pid, "stopResponseFrameCount": len(wire.frames), "parentBefore": parent,
-                   "parentAfter": path_status(target_path.parent), "fileAfter": path_status(target_path)}
-        save(output / "literal-open-cleanup.json", cleanup)
-        require_cleanup(cleanup, facts)
 
-    await capture_side("candidate", "wpf", paths, workspace, output, proof, journey=journey,
-                       tools=TOOLS, after_stop=after_stop)
+    capture_failure = None
+    try:
+        await capture_side("candidate", "wpf", paths, workspace, output, proof, journey=journey,
+                           tools=TOOLS, after_stop=after_stop)
+    except BaseException as error:
+        capture_failure = error
+        raise
+    finally:
+        if launch_attempted:
+            # capture_side has finished process teardown and retained the wire, even on refusal.
+            try:
+                parent_after = cleanup["parentAfter"] = path_status(target_path.parent)
+                flags = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY
+                if parent_after is not None and parent_after["attributes"] & flags != stat.FILE_ATTRIBUTE_DIRECTORY:
+                    cleanup["readbackError"] = "refused to traverse a non-ordinary parent after retirement"
+                else:
+                    cleanup["fileAfter"] = path_status(target_path)
+            except OSError as error:
+                cleanup["readbackError"] = f"{type(error).__name__}: {error}"
+            try:
+                save(output / "literal-open-cleanup.json", cleanup)
+            except OSError as error:
+                if capture_failure is None:
+                    raise
+                capture_failure.add_note(f"Could not retain literal Open cleanup readback: {error}")
     stamp = load(output / "identity.json")
     processes = load(output / f"{label}-processes.json")
     frames = load(output / f"{label}-wire.json")

@@ -21,22 +21,19 @@ internal sealed class LiteralPromptOpenFile : IDisposable
     private const uint NonDirectoryFile = 0x40;
     private const uint DeleteOnClose = 0x1000;
     private const uint OpenReparsePoint = 0x00200000;
-    private const uint FileOpen = 1;
     private const uint FileCreate = 2;
-    private const int ObjectNameNotFound = unchecked((int)0xC0000034);
 
     private readonly SafeFileHandle _directory;
     private readonly FileStream _file;
     private readonly byte[] _expected;
-    internal bool ParentCreated { get; }
+    internal bool ParentCreated => true;
     internal string Identity { get; }
 
-    private LiteralPromptOpenFile(SafeFileHandle directory, FileStream file, byte[] expected, bool parentCreated)
+    private LiteralPromptOpenFile(SafeFileHandle directory, FileStream file, byte[] expected)
     {
         _directory = directory;
         _file = file;
         _expected = expected;
-        ParentCreated = parentCreated;
         Identity = ReadIdentity(file.SafeFileHandle, directory: false);
         ValidatePath(Path);
     }
@@ -61,20 +58,14 @@ internal sealed class LiteralPromptOpenFile : IDisposable
         using var root = CreateFileW(@"C:\", ReadAttributes | FileTraverse, FileShare.Read | FileShare.Write,
             IntPtr.Zero, 3, DirectoryHandleFlags, IntPtr.Zero);
         _ = ReadIdentity(root, directory: true);
-        const uint parentAccess = ReadAttributes | FileTraverse | Synchronize;
-        var status = OpenRelative(root, "data", parentAccess, FileOpen, DirectoryFile, out var directory);
-        var created = status == ObjectNameNotFound;
-        if (created)
-        {
-            directory.Dispose();
-            status = OpenRelative(root, "data", parentAccess | Delete, FileCreate, DirectoryFile | DeleteOnClose, out directory);
-        }
+        var status = OpenRelative(root, "data", ReadAttributes | FileTraverse | Synchronize | Delete,
+            FileCreate, DirectoryFile | DeleteOnClose, out var directory);
 
         FileStream? file = null;
         try
         {
             if (status != 0)
-                throw new IOException($"Cannot pin the literal Open parent: 0x{status:x8}.");
+                throw new IOException($"Cannot exclusively create the literal Open parent: 0x{status:x8}.");
             var parentIdentity = ReadIdentity(directory, directory: true);
             using var byPath = CreateFileW(DirectoryPath, ReadAttributes, FileShare.Read | FileShare.Write | FileShare.Delete,
                 IntPtr.Zero, 3, DirectoryHandleFlags, IntPtr.Zero);
@@ -94,7 +85,7 @@ internal sealed class LiteralPromptOpenFile : IDisposable
             var expected = Encoding.UTF8.GetBytes($"ncd-043-literal-open:{nonce}");
             file.Write(expected);
             file.Flush();
-            return new LiteralPromptOpenFile(directory, file, expected, created);
+            return new LiteralPromptOpenFile(directory, file, expected);
         }
         catch
         {

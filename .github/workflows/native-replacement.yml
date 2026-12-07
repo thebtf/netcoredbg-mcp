@@ -1773,7 +1773,7 @@ jobs:
       (!contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) || (inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && inputs.pointer_case != 'decoy-exit') ||
-       (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary') ||
+       (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && inputs.pointer_case != 'decoy-exit') ||
        (!contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) &&
         ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
@@ -2423,6 +2423,7 @@ jobs:
         env:
           PARITY_INSTALL_PLATFORM: ${{ inputs.install_platform }}
           PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case }}
         run: python -m tests.native_protocol_prompt_open
 
       - name: Retain the original Open diagnostic and fixture bytes

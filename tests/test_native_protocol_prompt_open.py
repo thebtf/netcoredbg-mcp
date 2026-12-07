@@ -1,12 +1,16 @@
+import asyncio
 import hashlib
 import json
 from io import BytesIO
 from pathlib import PureWindowsPath
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
 
+from . import native_protocol_prompt_open as literal_open
 from .native_protocol_prompt_open import CELL, NONCE, ROUTE, TOOLS, replay, replay_archives, require_cleanup, require_literal_runner
+from . import native_window_discovery_runner as runner
 from .native_window_read_pair import candidate_reference_frameworks
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES
 
@@ -92,6 +96,7 @@ def test_rejects_changed_public_render_or_action(staged_open, frame, change, rea
     (2, "markerRead", "ncd-034-open-input", "read the independent marker"),
     (2, "fileOkCount", 2, "exactly one acceptance"),
     (2, "literalFileIdentity", "12345678:0123456789abcdee", "file identity or receiver byte digest"),
+    (2, "literalParentCreated", False, "file identity or receiver byte digest"),
     (2, "literalReadSha256", "0" * 64, "file identity or receiver byte digest"),
 ])
 def test_rejects_absent_or_misdirected_receiver_effect(staged_open, sample, field, change, reason):
@@ -103,7 +108,7 @@ def test_rejects_absent_or_misdirected_receiver_effect(staged_open, sample, fiel
 @pytest.mark.parametrize(("key", "value"), [
     ("RUNNER_ENVIRONMENT", "self-hosted"), ("GITHUB_EVENT_NAME", "push"), ("GITHUB_JOB", "another-job"),
     ("PARITY_INSTALL_PLATFORM", "all"), ("PARITY_READ_PROFILE", "both"), ("PARITY_MODE", "qualification"),
-    ("PARITY_CARD", "NCD-034"), ("GITHUB_ACTIONS", "false"),
+    ("PARITY_CARD", "NCD-034"), ("GITHUB_ACTIONS", "false"), ("PARITY_POINTER_CASE", "decoy-exit"),
 ])
 def test_literal_open_refuses_nearby_hosted_scopes(monkeypatch, key, value):
     for name, expected in {**ROUTE, "RUNNER_OS": "Windows", "GITHUB_SHA": "a" * 40}.items():
@@ -122,15 +127,156 @@ def test_literal_open_cannot_select_a_reference_or_fallback_peer():
 
 def test_open_retires_only_its_own_input_and_parent():
     previous = {"volume": 1, "fileId": 52, "attributes": 16}
-    kept = {"parentBefore": previous, "parentAfter": previous, "fileAfter": None}
-    require_cleanup(kept, {"parentCreated": False})
     created = {"parentBefore": None, "parentAfter": None, "fileAfter": None}
     require_cleanup(created, {"parentCreated": True})
-    for proof, created_here in (({**kept, "parentAfter": None}, False),
-                                ({**kept, "fileAfter": {"fileId": 67}}, False),
+    for proof, created_here in ((created, False),
+                                ({**created, "parentBefore": previous, "parentAfter": previous}, False),
+                                ({**created, "fileAfter": {"fileId": 67}}, True),
                                 ({**created, "parentAfter": previous}, True)):
         with pytest.raises(ValueError, match="retire only its own"):
             require_cleanup(proof, {"parentCreated": created_here})
+
+
+@pytest.fixture
+def local_capture(monkeypatch, tmp_path):
+    for name, value in {**ROUTE, "RUNNER_OS": "Windows", "GITHUB_SHA": "a" * 40,
+                        "RUNNER_TEMP": str(tmp_path), "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "2"}.items():
+        monkeypatch.setenv(name, value)
+    root = tmp_path / "native-replacement-41-2"
+    output = root / "output"
+    output.mkdir(parents=True)
+    paths = tuple(root / name for name in ("fixture.dll", "host.exe", "bridge.exe", "debugger.exe", "runtime.exe"))
+    for path in paths:
+        path.touch()
+    target = tmp_path / "data" / "test.txt"
+    monkeypatch.setattr(literal_open, "LITERAL_PATH", str(target))
+    monkeypatch.setattr(literal_open, "path_status", lambda path: {"attributes": 16} if path.exists() else None)
+    return target, output, ("a" * 40, paths, root / "workspace", output, {})
+
+
+@pytest.mark.parametrize("attributes", [0x10, 0x410])
+def test_preexisting_parent_is_untouched_without_launch(local_capture, monkeypatch, attributes):
+    target, output, args = local_capture
+    target.parent.mkdir()
+    sentinel = target.parent / "existing.txt"
+    sentinel.write_bytes(b"keep this")
+    original = target.parent.stat()
+
+    async def unexpected_launch(*args, **kwargs):
+        pytest.fail("started an MCP peer despite the preexisting parent")
+
+    def inspect_parent(path):
+        assert path == target.parent and path.is_dir()
+        return {"attributes": attributes}
+
+    monkeypatch.setattr(literal_open, "path_status", inspect_parent)
+    monkeypatch.setattr(literal_open, "capture_side", unexpected_launch)
+    with pytest.raises(ValueError, match="refuses a preexisting parent"):
+        asyncio.run(literal_open.capture_open(*args))
+    assert list(target.parent.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"keep this"
+    assert target.parent.stat().st_mtime_ns == original.st_mtime_ns
+    assert not (output / "literal-open-cleanup.json").exists()
+
+
+@pytest.mark.parametrize("parent_removed", [True, False])
+def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatch, parent_removed):
+    target, output, args = local_capture
+    refusal = ValueError("Open submission unconfirmed")
+
+    async def launched(_wire, tool, _args):
+        assert tool == "start_debug"
+        target.parent.mkdir()
+        target.write_bytes(b"owned marker")
+        return SimpleNamespace(error=None, body={"success": True})
+
+    async def ready(*args, **kwargs):
+        return {"pid": 21, "started": "1234", "windows": {"main": {"hwnd": "22"}}}
+
+    async def refused(*args):
+        raise refusal
+
+    async def capture(_side, _framework, paths, workspace, output, _proof, *, journey, **_kwargs):
+        try:
+            await journey(SimpleNamespace(next_id=1), paths[0], workspace / "fixture", None, "wpf", "candidate")
+        finally:
+            target.unlink()
+            if parent_removed:
+                target.parent.rmdir()
+            (output / "wpf-candidate-wire.json").write_text("[]", encoding="utf-8")
+
+    monkeypatch.setattr(literal_open, "capture_side", capture)
+    monkeypatch.setattr(literal_open, "call", launched)
+    monkeypatch.setattr(literal_open, "wait_for_phase", ready)
+    monkeypatch.setattr(literal_open, "open_from_prompt", refused)
+    with pytest.raises(ValueError) as raised:
+        asyncio.run(literal_open.capture_open(*args))
+    assert raised.value is refusal
+    cleanup = json.loads((output / "literal-open-cleanup.json").read_text(encoding="utf-8"))
+    assert cleanup["fileAfter"] is None
+    assert (cleanup["parentAfter"] is None) is parent_removed
+    assert cleanup["pid"] == 21
+    assert (output / "wpf-candidate-wire.json").is_file()
+    assert not (output / "literal-open-replay.json").exists()
+
+
+def test_process_retirement_keeps_the_journey_failure(monkeypatch, tmp_path):
+    refusal = ValueError("Open submission unconfirmed")
+    proof = {}
+
+    class Peer:
+        pid = 21
+        returncode = None
+        stdin = None
+
+        async def communicate(self):
+            raise RuntimeError("EOF failed")
+
+        async def wait(self):
+            return self.returncode
+
+    class Owner:
+        pid = 21
+
+        def is_running(self):
+            return peer.returncode is None
+
+        def children(self, *, recursive):
+            return []
+
+        def exe(self):
+            return "peer.exe"
+
+        def create_time(self):
+            return 123
+
+        def ppid(self):
+            return 1
+
+        def kill(self):
+            peer.returncode = 1
+
+    peer = Peer()
+
+    async def spawn(*args, **kwargs):
+        return peer
+
+    monkeypatch.setattr(runner.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(runner.psutil, "Process", lambda pid: Owner())
+    monkeypatch.setattr(runner.psutil, "wait_procs", lambda processes, timeout: (processes, []))
+
+    async def capture():
+        async with runner.managed(["peer.exe"], tmp_path, {}, None, proof):
+            raise refusal
+
+    with pytest.raises(ValueError) as raised:
+        asyncio.run(capture())
+    assert raised.value is refusal
+    assert proof["journeyFailure"] == "ValueError: Open submission unconfirmed"
+    assert proof["retirementFailure"] == "RuntimeError: EOF failed"
+    assert proof["forced"] and proof["remaining_observed_processes"] == 0
+
 
 def test_archived_open_binds_package_attempt_and_original_receiver(staged_open, tmp_path):
     frames, before, after, receiver = staged_open
