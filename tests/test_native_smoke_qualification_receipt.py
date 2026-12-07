@@ -52,6 +52,13 @@ def test_probe_profile_reads_the_same_run_and_original_file(tmp_path):
         replay("actual-run")
 
 
+def test_frozen_reference_rejects_a_substituted_archive_before_reading_it(tmp_path):
+    archive = tmp_path / "16027952377.zip"
+    archive.write_bytes(b"different content under the original artifact name")
+    with pytest.raises(ValueError, match="frozen preflight archive digest differs"):
+        receipt.frozen_preflight(archive, tmp_path, {}, {})
+
+
 def test_original_exchange_rejects_a_fresh_connection_or_duplicate_request():
     request, reply = wire_pair(5, receipt.probe.VALIDATE_PROBE, {"probe": {}}, {"can_run": True})
     for raw in ([request, request, reply], [request, {"direction": "sent", "method": "initialize"}, reply],

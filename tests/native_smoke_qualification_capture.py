@@ -740,8 +740,9 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                 worker.parent.mkdir(parents=True, exist_ok=True)
                 cell: dict = {"evidence": path.relative_to(evidence).as_posix()}
                 sides[side] = cell
+                use_frozen = qualification and platform == "windows-x64" and scenario == "debug-preflight"
                 historical = (historical_reference(platform, scenario)
-                              if assembled and not qualification and side == "reference" else None)
+                              if assembled and (not qualification or use_frozen) and side == "reference" else None)
                 if historical is not None:
                     cell.update(status="REFERENCE_DIVERGENCE", historicalReference=historical)
                     pair.save(path / "historical-reference.json", historical)
@@ -875,7 +876,8 @@ def main() -> int:
             parser.error("assembled worker cell requires --assembled")
         if (case := _ASSEMBLED_CASES.get(scenario)) and (side not in case.sides or args.platform not in case.platforms):
             parser.error("observer not applicable to this platform or installed peer")
-        if args.assembled and side == "reference" and historical_reference(args.platform, scenario):
+        use_frozen = formal and args.platform == "windows-x64" and scenario == "debug-preflight"
+        if (args.assembled or use_frozen) and side == "reference" and historical_reference(args.platform, scenario):
             parser.error("the assembled reference observation is historical only")
         return observe_worker(root, identity, scenario, side)
     scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled or formal, file_effects=args.file_effects)

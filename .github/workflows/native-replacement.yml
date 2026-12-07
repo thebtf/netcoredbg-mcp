@@ -1536,6 +1536,17 @@ jobs:
             throw 'Expected exactly one matching running NCD-044 job'
           }
           "NCD044_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Retain the frozen Windows preflight comparison
+        if: inputs.scope == 'qualification' && matrix.platform == 'windows-x64'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "ncd044-frozen-preflight-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.zip"
+          python -B -c 'import subprocess, sys; out = open(sys.argv[1], "xb"); subprocess.run(["gh", "api", sys.argv[2]], stdout=out, check=True, timeout=45)' $archive "repos/$env:GITHUB_REPOSITORY/actions/artifacts/16027952377/zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot retrieve the frozen reference archive' }
+          "NCD044_FROZEN_PREFLIGHT=$archive" >> $env:GITHUB_ENV
       - name: Observe the installed smoke journeys from one package
         run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'qualification' && '--qualification' || inputs.scope == 'smoke-package-file-effects' && '--file-effects' || '--assembled' }}
       - name: Upload the qualification package

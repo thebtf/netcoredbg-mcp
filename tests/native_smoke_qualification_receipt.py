@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
 from pathlib import Path
+from zipfile import ZipFile
 
 from . import native_installed_pair as pair
 from . import native_smoke_probe_profiles as probe
@@ -206,6 +209,10 @@ def exact_profile(folder, observation, scenario, label, tool):
         require(args == capture.load(folder / "v2-preflight-request.json") and args.get("debug_preflight") is True
                 and body.get("generated_plan", {}).get("debug_preflight") is True, "preflight request was substituted")
         proof = capture.load(folder / "v2-preflight-observations.json")
+        launch, _, _, _ = wire.take(observation["calls"]["start_debug"], "start_debug")
+        require(set(launch["env"]) == {"NCD042_OUTPUT_DIR", "NCD042_OUTPUT_NONCE", "NCD042_SMOKE_ORACLE"}
+                and launch["env"]["NCD042_SMOKE_ORACLE"] == "1" and launch["pre_build"] is launch["stop_at_entry"] is False,
+                "current preflight used different fixture inputs")
         if tool == probe.RUN_PROBE:
             run_id = capture.plans.run_id_of(body)
             require(run_id and run_id == proof["runId"], "preflight did not admit the original run")
@@ -231,6 +238,65 @@ def exact_profile(folder, observation, scenario, label, tool):
         require(args == {"plan": capture.load(folder / label / "plan.json")} and body == row["runReply"]
                 and bool(row["terminalFiles"]), "direct terminal evidence did not bind to the original plan and files")
     return {"call": locator, "arguments": args}
+
+
+def frozen_preflight(path, fixture_path, identity, candidate_arguments):
+    pin = capture.historical_reference("windows-x64", "debug-preflight")
+    require(pin is not None and path.stat().st_size <= 2 * 1024 * 1024 and pair.sha256(path) == pin["artifactSha256"],
+            "frozen preflight archive digest differs")
+    prefix = "scenarios/debug-preflight/reference/"
+    with ZipFile(path) as archive:
+        require(len(set(archive.namelist())) == len(archive.namelist()), "ambiguous frozen preflight members")
+
+        def read(name):
+            require(archive.getinfo(name).file_size <= 4 * 1024 * 1024, "oversized frozen preflight member")
+            return archive.read(name)
+
+        original = json.loads(read("identity.json"))
+        require(all(original[key] == value for key, value in pin.items() if key in ("sourceSha", "runId", "attempt"))
+                and all(original[key] == identity[key] for key in ("platform", "wheelSha256", "stockAdapterSha256",
+                                                                    "runnerOs", "runnerArch")),
+                "frozen preflight wheel, host or adapter inputs differ")
+        for name in ("NativeOutputApp.csproj", "Program.cs"):
+            source = f"source/{name}"
+            old, current = read(f"output-fixture/{source}"), (fixture_path / name).read_bytes()
+            require(hashlib.sha256(old).hexdigest() == original["outputFixture"]["files"][source]
+                    and hashlib.sha256(current).hexdigest() == identity["outputFixture"]["files"][source],
+                    "preflight fixture bytes differ from their observed sources")
+            if name == "Program.cs":
+                # Only the diagnostic publication function is excluded. Neither preflight launch enables it.
+                def exercised_source(data):
+                    head, rest = data.replace(b"\r\n", b"\n").split(b"void WriteDiagnostic(bool ready, int pid)\n", 1)
+                    _, tail = rest.split(b"bool Released(string phase)\n", 1)
+                    return head, tail
+
+                require(exercised_source(old) == exercised_source(current), "executed preflight fixture input changed")
+            else:
+                require(old == current, "preflight project inputs changed")
+        frames = read(f"{prefix}frames.json")
+        wire = Connection(json.loads(frames))
+        starts = [msg["id"] for direction, msg in wire.frames
+                  if direction == "sent" and msg.get("params", {}).get("name") == "start_debug"]
+        start, = starts
+        launch, _, _, _ = wire.take(start, "start_debug")
+        require(set(launch["env"]) == {"NCD042_OUTPUT_DIR", "NCD042_OUTPUT_NONCE", "NCD042_SMOKE_ORACLE"}
+                and launch["env"]["NCD042_SMOKE_ORACLE"] == "1" and launch["pre_build"] is launch["stop_at_entry"] is False,
+                "frozen reference used a different preflight route")
+        for call, tool in ((21, probe.VALIDATE_PROBE), (23, probe.RUN_PROBE)):
+            _, body, _, _ = wire.take(call, tool, candidate_arguments)
+            require(body["generated_plan"]["debug_preflight"] is True and body["run_created"] is (call == 23),
+                    "frozen preflight did not validate then admit the same generated probe")
+        run_id = body["run_id"]
+        _, terminal, _, _ = wire.take(25, capture.plans.RESULT, {"run_id": run_id})
+        proof = json.loads(read(f"{prefix}v2-preflight-observations.json"))
+        capture.output.require_v2_preflight_result(terminal, run_id, proof["nonce"])
+        _, listed, _, _ = wire.take(26, "list_breakpoints", {})
+        _, _, stopped, _ = wire.take(29, "continue_execution", {})
+        require(listed == {} and stopped.get("state") == "stopped" and stopped.get("reason") == "breakpoint",
+                "frozen reference discrepancy no longer matches")
+        return {"status": "REFERENCE_PREFIX_ONLY", "artifactId": pin["artifactId"], "archiveSha256": pin["artifactSha256"],
+                "member": f"{prefix}frames.json", "memberSha256": hashlib.sha256(frames).hexdigest(),
+                "requests": [21, 23, 25, 26, 29], "wholeJourney": "OPEN_UNDISPOSED_REFERENCE_RESTOP"}
 
 
 def profile_inputs():
@@ -408,6 +474,20 @@ def prepare(evidence, manifest):
     def profile_row(scenario, label, tool, key):
         sides = {}
         for side in capture.SIDES:
+            if side == "reference" and platform == "windows-x64" and scenario == "debug-preflight":
+                archive = Path(os.environ["NCD044_FROZEN_PREFLIGHT"])
+                fixture = evidence / "output-fixture" / "source"
+                candidate = sides["candidate"]
+                sides[side] = frozen_preflight(archive, fixture, identity, candidate["arguments"])
+                retained = evidence / "frozen-reference" / f"{sides[side]['artifactId']}.zip"
+                if not retained.exists():
+                    retained.parent.mkdir(exist_ok=True)
+                    shutil.copyfile(archive, retained)
+                sides[side]["retainedArchive"] = member(evidence, retained.relative_to(evidence).as_posix())
+                require(sides[side]["retainedArchive"]["sha256"] == sides[side]["archiveSha256"],
+                        "copied preflight archive bytes changed")
+                manifest["frozenPreflightComparison"] = sides[side]
+                continue
             folder, observation, artifacts = get(scenario, side)
             original = exact_profile(folder, observation, scenario, label, tool)
             require(not key or key in original["arguments"], "required profile argument omitted")
@@ -434,6 +514,9 @@ def prepare(evidence, manifest):
                 case = capture._ASSEMBLED_CASES.get(scenario)
                 sides = case.sides if case else capture.SIDES
             for side in sides:
+                if side == "reference" and platform == "windows-x64" and scenario == "debug-preflight":
+                    errors.append(f"{ident}/{scenario}: the frozen reference whole journey lacks a disposition")
+                    continue
                 result = record_errors(f"{ident}/{scenario}/{side}", lambda: get(scenario, side))
                 if result:
                     (actual if side == "candidate" else reference)[scenario] = result[2]
