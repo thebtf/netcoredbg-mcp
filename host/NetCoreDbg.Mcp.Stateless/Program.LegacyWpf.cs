@@ -56,7 +56,7 @@ internal static partial class Program
             private long _annotationGeneration;
             private NetCoreDbgSession? _annotationSession;
             internal long NextAnnotationGeneration => _annotationGeneration + 1;
-            internal PublishedAnnotation? LatestAnnotation { get; private set; }
+            internal volatile PublishedAnnotation? LatestAnnotation;
 
             internal sealed record PublishedAnnotation(long Generation, WindowAnnotation Frame);
 
@@ -149,6 +149,7 @@ internal static partial class Program
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
             if (name == NativePhysicalClick.DragTool) return NativePhysicalClick.ValidDragArguments(args);
+            if (name == NativePhysicalClick.AnnotatedTool) return NativePhysicalClick.TryReadAnnotatedArguments(args, out _, out _);
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_clipboard_read") return args.Count == 0;
             if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
@@ -1167,48 +1168,83 @@ internal static partial class Program
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
+                if (name == NativePhysicalClick.DragTool)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (slot.LegacyStealthEffective) return LegacyError(NativePhysicalClick.StealthRefusal(name), state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var chosen = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
+                    var cache = scope.GestureCache is { } dragCache && JsonNode.DeepEquals(chosen, dragCache.Window)
+                        ? dragCache.Entries : null;
+                    if (NativePhysicalClick.PrepareDragArguments(args, cache) is not { } prepared)
+                        return LegacyError("Drag endpoints are not verified. For AutomationIds, refresh the selected window tree first.", state);
+                    var reply = await binding.ChangeControlAsync(name, prepared,
+                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                        handoff: null, cancellation.Token).ConfigureAwait(false);
+                    var message = (string?)reply["message"];
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when Current() && reply["data"] is JsonObject dragged => RememberUiAction(LegacyResponse(dragged, state)),
+                        "complete" or "unknown" => RememberUiAction(
+                            LegacyUncertainError(message ?? NativePhysicalClick.DragUnknown, state), message ?? NativePhysicalClick.DragUnknown),
+                        _ => LegacyError(message ?? NativePhysicalClick.DragRefused, state),
+                    };
+                }
                 if (NativePhysicalClick.IsTool(name))
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
                     var stealth = slot.LegacyStealthEffective;
-                    if (stealth && name != NativePhysicalClick.Tool) return LegacyError(NativePhysicalClick.StealthRefusal(name), state);
-                    JsonObject input;
-                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                    var chosen = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
-                    if (name == NativePhysicalClick.DragTool)
+                    JsonObject reply;
+                    WindowAnnotationMark? mark = null;
+                    if (name == NativePhysicalClick.AnnotatedTool)
                     {
-                        var cache = scope.GestureCache is { } dragCache && JsonNode.DeepEquals(chosen, dragCache.Window)
-                            ? dragCache.Entries : null;
-                        if (NativePhysicalClick.PrepareDragArguments(args, cache) is not { } prepared)
-                            return LegacyError("Drag endpoints are not verified. For AutomationIds, refresh the selected window tree first.", state);
-                        input = prepared;
-                    }
-                    else if (name == NativePhysicalClick.Tool)
-                    {
-                        if (!NativePhysicalClick.TryReadArguments(args, out var point)) return LegacyError("Invalid physical screen coordinates.", state);
-                        input = NativePhysicalClick.Permit(point, stealth);
+                        if (!NativePhysicalClick.TryReadAnnotatedArguments(args, out var elementId, out var generation))
+                            return LegacyError("Invalid annotated click arguments.", state);
+                        if (scope.LatestAnnotation is not { } published)
+                            return LegacyError("No annotation data. Call ui_take_annotated_screenshot first.", state);
+                        if (generation is { } explicitGeneration && explicitGeneration != published.Generation)
+                            return LegacyError($"Annotation generation {explicitGeneration} is stale; current is {published.Generation}. Take a new annotated screenshot before clicking.", state);
+                        if (elementId < 1 || elementId > published.Frame.Marks.Length)
+                            return LegacyError($"Element {elementId} not found in the current annotation.", state);
+                        mark = published.Frame.Marks[(int)elementId - 1];
+                        reply = await binding.ClickAnnotationAsync(published.Frame, published.Generation, mark, stealth,
+                            () => Current() && ReferenceEquals(scope.LatestAnnotation, published),
+                            stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
                     }
                     else
                     {
-                        input = new JsonObject { ["selector"] = JsonSerializer.SerializeToNode(args), ["cache"] = null };
+                        JsonObject input;
+                        if (name == NativePhysicalClick.Tool)
+                        {
+                            if (!NativePhysicalClick.TryReadArguments(args, out var point)) return LegacyError("Invalid physical screen coordinates.", state);
+                            input = NativePhysicalClick.Permit(point, stealth);
+                        }
+                        else
+                        {
+                            if (stealth) return LegacyError(NativePhysicalClick.StealthRefusal(name), state);
+                            input = new JsonObject { ["selector"] = JsonSerializer.SerializeToNode(args), ["cache"] = null };
+                        }
+                        await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                        var chosen = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
+                        if (NativePhysicalClick.IsGesture(name) && scope.GestureCache is { } cached && JsonNode.DeepEquals(chosen, cached.Window) &&
+                            args.TryGetValue("automation_id", out var idValue) && idValue.GetString() is { Length: > 0 } id &&
+                            args.All(p => p.Key == "automation_id" || string.IsNullOrEmpty(p.Value.GetString())) &&
+                            FlaUIBridge.Commands.NativeGestureObservation.TryRead(cached.Entries[id], out _, out _))
+                            input["cache"] = cached.Entries[id]!.DeepClone();
+                        reply = await binding.ChangeControlAsync(name, input,
+                            scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                            stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
                     }
-                    if (NativePhysicalClick.IsGesture(name) && scope.GestureCache is { } cached && JsonNode.DeepEquals(chosen, cached.Window) &&
-                        args.TryGetValue("automation_id", out var idValue) && idValue.GetString() is { Length: > 0 } id &&
-                        args.All(p => p.Key == "automation_id" || string.IsNullOrEmpty(p.Value.GetString())) &&
-                        FlaUIBridge.Commands.NativeGestureObservation.TryRead(cached.Entries[id], out _, out _))
-                        input["cache"] = cached.Entries[id]!.DeepClone();
-                    var reply = await binding.ChangeControlAsync(name, input,
-                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
-                        stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
                     var message = (string?)reply["message"];
+                    if ((string?)reply["status"] == "complete" && Current() && reply["data"] is JsonObject clicked)
+                    {
+                        if (mark is not null) clicked["element"] = mark.Name;
+                        return LegacyResponse(clicked, state);
+                    }
                     return (string?)reply["status"] switch
                     {
-                        "complete" when Current() && reply["data"] is JsonObject clicked => name == NativePhysicalClick.DragTool
-                            ? RememberUiAction(LegacyResponse(clicked, state)) : LegacyResponse(clicked, state),
-                        "complete" or "unknown" when name == NativePhysicalClick.DragTool => RememberUiAction(
-                            LegacyUncertainError(message ?? NativePhysicalClick.DragUnknown, state), message ?? NativePhysicalClick.DragUnknown),
                         "complete" or "unknown" => LegacyUncertainError(message ?? NativePhysicalClick.Uncertain, state),
-                        _ => LegacyError(message ?? (name == NativePhysicalClick.DragTool ? NativePhysicalClick.DragRefused : NativePhysicalClick.Refused), state),
+                        _ => LegacyError(message ?? NativePhysicalClick.Refused, state),
                     };
                 }
                 if (name == NativeProviderScroll.Tool)

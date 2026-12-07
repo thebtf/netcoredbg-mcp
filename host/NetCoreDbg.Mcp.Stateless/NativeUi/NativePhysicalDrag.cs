@@ -215,14 +215,14 @@ internal static partial class NativePhysicalClick
         }
     }
 
-    private static int ExchangeDrag(Drag drag, Func<Selector, CachePin?, PinnedElement?> pinElement, nint hwnd, int pid,
+    private static int ExchangeDrag(Drag drag, Func<string?, CachePin?, PinnedElement?> pinElement, nint hwnd, int pid,
         JsonObject window, Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit, Func<bool> connected)
     {
         int Fail(string reason = DragRefused) { send(Failed(reason)); return 0; }
         var route = DragRoute(drag);
         if (Distance(route[0], route[^1]) < 5) return Fail("Drag distance is below the WPF drag threshold; use ui_click for a short action.");
         PinnedElement? Pin(DragEndpoint endpoint) => endpoint.Observation is { } observed
-            ? pinElement(new(observed.Id, null, null, null, null), observed.Cache) : null;
+            ? pinElement(observed.Id, observed.Cache) : null;
         var from = Pin(drag.From);
         if (drag.From.Observation is not null && from is null) return 0;
         var to = Pin(drag.To);

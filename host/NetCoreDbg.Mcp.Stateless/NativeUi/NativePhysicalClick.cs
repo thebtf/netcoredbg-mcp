@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
+using NetCoreDbg.Mcp.Stateless.DebugAdapter;
+using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
@@ -10,6 +12,8 @@ internal static partial class NativePhysicalClick
 {
     internal const string Tool = "ui_click_at";
     internal const string Schema = """{"properties":{"x":{"title":"X","type":"integer"},"y":{"title":"Y","type":"integer"}},"required":["x","y"],"title":"ui_click_atArguments","type":"object"}""";
+    internal const string AnnotatedTool = "ui_click_annotated";
+    internal const string AnnotatedSchema = """{"properties":{"element_id":{"title":"Element Id","type":"integer"},"generation":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Generation"}},"required":["element_id"],"title":"ui_click_annotatedArguments","type":"object"}""";
     internal const string Uncertain = "The physical click outcome is unknown; do not automatically retry.";
     internal const string Refused = "The physical click was not dispatched.";
     internal const string RightTool = "ui_right_click", DoubleTool = "ui_double_click";
@@ -18,19 +22,25 @@ internal static partial class NativePhysicalClick
     internal enum Gesture { Right, Double }
     internal abstract record Intent;
     internal sealed record CoordinateLeft(PhysicalClick Point, bool Stealth) : Intent;
+    internal sealed record AnnotatedLeft(AnnotationClickPermit Mark, bool Stealth, JsonObject Wire) : Intent;
     internal sealed record ElementGesture(Gesture Kind, Selector Criteria, CachePin? Cache) : Intent;
     internal sealed record CachePin(NativeGestureObservation.Bounds Bounds, int[] RuntimeId);
     internal sealed record Selector(string? AutomationId, string? Name, string? ControlType, string? RootId, string? XPath);
     internal sealed record PinnedElement(PhysicalClick Point, int[] RuntimeId, Func<bool> StillReceives);
 
-    internal static bool IsTool(string? tool) => tool is Tool or RightTool or DoubleTool or DragTool;
+    internal static bool IsTool(string? tool) => tool is Tool or AnnotatedTool or DragTool || IsGesture(tool);
     internal static bool IsGesture(string? tool) => tool is RightTool or DoubleTool;
-    internal static string RequestKey(string? tool) => tool switch { Tool => "physicalClick", DragTool => "dragRequest", _ => "gestureSelector" };
+    internal static string RequestKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "dragRequest", _ => "gestureSelector" };
     internal static string GestureSchema(string tool) => $$$"""{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"{{{tool}}}Arguments","type":"object"}""";
 
     internal static Intent? ReadIntent(string? tool, JsonObject args)
     {
-        if (tool == Tool) return TryReadPermit(args, out var point, out var stealth) ? new CoordinateLeft(point, stealth) : null;
+        if (tool is Tool or AnnotatedTool)
+        {
+            if (!TryReadPermit(args, out var point, out var stealth, out var annotation)) return null;
+            if (tool == Tool) return annotation is null ? new CoordinateLeft(point, stealth) : null;
+            return annotation is null ? null : new AnnotatedLeft(annotation, stealth, args);
+        }
         if (tool == DragTool) return ReadDrag(args);
         if (!IsGesture(tool) || args.Count != 2 || args["selector"] is not JsonObject selector ||
             !args.ContainsKey("cache") || !NativeControlFocus.Fits(selector)) return null;
@@ -68,9 +78,35 @@ internal static partial class NativePhysicalClick
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private readonly record struct WindowRect(int Left, int Top, int Right, int Bottom)
+    internal readonly record struct WindowRect(int Left, int Top, int Right, int Bottom)
     {
+        internal PhysicalClick Center => new((int)(Left + ((long)Right - Left) / 2), (int)(Top + ((long)Bottom - Top) / 2));
         internal bool Contains(PhysicalClick p) => p.X >= Left && p.X < Right && p.Y >= Top && p.Y < Bottom;
+    }
+
+    internal sealed record AnnotationClickPermit(long Generation, int ProcessId, long Hwnd, int[] RuntimeId,
+        WindowRect Bounds, WindowRect WindowBounds, int Dpi)
+    {
+        internal static AnnotationClickPermit? Create(WindowAnnotation frame, long generation, WindowAnnotationMark mark) =>
+            TryConvert(mark.PhysicalBounds, out var bounds) && TryConvert(frame.WindowBounds, out var window)
+                ? new(generation, frame.Target.ProcessId, frame.Hwnd, mark.RuntimeId, bounds, window, frame.Dpi) : null;
+
+        internal JsonObject ToWire(bool stealth)
+        {
+            var permit = Permit(Bounds.Center, stealth);
+            permit["annotation"] = JsonSerializer.SerializeToNode(this);
+            return permit;
+        }
+
+        private static bool TryConvert(PhysicalAnnotationBounds source, out WindowRect bounds)
+        {
+            bounds = default;
+            static bool ExactInt(double value) => value is >= int.MinValue and <= int.MaxValue && value == Math.Truncate(value);
+            if (!ExactInt(source.Left) || !ExactInt(source.Top) || !ExactInt(source.Right) || !ExactInt(source.Bottom) ||
+                source.Left >= source.Right || source.Top >= source.Bottom) return false;
+            bounds = new((int)source.Left, (int)source.Top, (int)source.Right, (int)source.Bottom);
+            return true;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -110,17 +146,35 @@ internal static partial class NativePhysicalClick
         return true;
     }
 
+    internal static bool TryReadAnnotatedArguments(Dictionary<string, JsonElement> args, out long id, out long? generation)
+    {
+        id = 0;
+        generation = null;
+        if (args.Keys.Any(key => key is not ("element_id" or "generation")) ||
+            !args.TryGetValue("element_id", out var rawId) || !JsonIntegerInput.TryRead(rawId, out id)) return false;
+        if (!args.TryGetValue("generation", out var rawGeneration) || rawGeneration.ValueKind == JsonValueKind.Null) return true;
+        if (!JsonIntegerInput.TryRead(rawGeneration, out var value)) return false;
+        generation = value;
+        return true;
+    }
+
     internal static JsonObject Permit(PhysicalClick click, bool stealth) => new() { ["x"] = click.X, ["y"] = click.Y, ["stealth"] = stealth };
 
-    internal static bool TryReadPermit(JsonNode? node, out PhysicalClick point, out bool stealth)
+    private static bool TryReadPermit(JsonNode? node, out PhysicalClick point, out bool stealth, out AnnotationClickPermit? annotation)
     {
         point = default;
         stealth = false;
-        if (node is not JsonObject { Count: 3 } value || value["x"] is not JsonValue x || value["y"] is not JsonValue y ||
+        annotation = null;
+        if (node is not JsonObject { Count: 3 or 4 } value || value["x"] is not JsonValue x || value["y"] is not JsonValue y ||
             value["stealth"] is not JsonValue mode || !x.TryGetValue<int>(out var sx) || !y.TryGetValue<int>(out var sy) ||
             !mode.TryGetValue(out stealth)) return false;
         point = new(sx, sy);
-        return true;
+        if (value.Count == 3) return true;
+        if (value["annotation"] is not JsonObject { Count: 7 } payload) return false;
+        try { annotation = payload.Deserialize<AnnotationClickPermit>(); }
+        catch (JsonException) { return false; }
+        return annotation is { Generation: > 0, ProcessId: > 0, Hwnd: > 0, Dpi: > 0, RuntimeId.Length: > 0 and <= 64 } &&
+            annotation.Bounds.Center == point && annotation.Bounds.Contains(point) && annotation.WindowBounds.Contains(point);
     }
 
     private static JsonObject Position(PhysicalClick point) => new() { ["x"] = point.X, ["y"] = point.Y };
@@ -139,7 +193,9 @@ internal static partial class NativePhysicalClick
     internal static bool MatchesPrepared(JsonObject request, JsonObject ready)
     {
         var tool = (string?)request["tool"];
-        if (tool == Tool) return JsonNode.DeepEquals(request["physicalClick"], ready["physicalClick"]);
+        if (tool is Tool or AnnotatedTool)
+            return request["physicalClick"] is JsonObject permit && ReadIntent(tool, permit) is not null &&
+                JsonNode.DeepEquals(permit, ready["physicalClick"]);
         if (tool == DragTool) return MatchesDragPrepared(request, ready);
         if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture ||
             ready["physicalGesture"] is not JsonObject { Count: 5 } target || (string?)target["tool"] != tool ||
@@ -151,12 +207,18 @@ internal static partial class NativePhysicalClick
             NativeUiActionContract.MatchesPreparedRuntimeId(target["elementRuntimeId"], cache.RuntimeId);
     }
 
-    internal static string PreparedKey(string? tool) => tool switch { Tool => "physicalClick", DragTool => "physicalDrag", _ => "physicalGesture" };
+    internal static string PreparedKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "physicalDrag", _ => "physicalGesture" };
 
     internal static bool IsReport(JsonObject request, JsonObject data)
     {
         var tool = (string?)request["tool"];
-        if (tool == Tool) return TryReadPermit(request["physicalClick"], out var point, out _) && JsonNode.DeepEquals(Completed(point), data);
+        if (tool is Tool or AnnotatedTool)
+            return request["physicalClick"] is JsonObject permit && (ReadIntent(tool, permit) switch
+            {
+                CoordinateLeft coordinate => JsonNode.DeepEquals(Completed(coordinate.Point), data),
+                AnnotatedLeft annotation => JsonNode.DeepEquals(Completed(annotation.Mark.Bounds.Center), data),
+                _ => false,
+            });
         if (tool == DragTool) return IsDragReport(request, data);
         if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture) return false;
         var (x, y) = gesture.Cache?.Bounds.CacheCenter ?? default;
@@ -176,7 +238,8 @@ internal static partial class NativePhysicalClick
 
     private static JsonObject Failed(string reason) => new() { ["status"] = "failed", ["message"] = reason };
 
-    internal static int Exchange(Intent intent, Func<Selector, CachePin?, PinnedElement?> pinElement, nint hwnd, int pid, JsonObject window,
+    internal static int Exchange(Intent intent, Func<string?, CachePin?, PinnedElement?> pinElement,
+        Func<AnnotatedLeft, PinnedElement?> pinAnnotation, nint hwnd, int pid, JsonObject window,
         Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit, Func<bool> connected)
     {
         int Fail(string reason) { send(Failed(reason)); return 0; }
@@ -186,24 +249,41 @@ internal static partial class NativePhysicalClick
         {
             if (intent is Drag drag) return ExchangeDrag(drag, pinElement, hwnd, pid, window, holds, prepareActivation, send, readCommit, connected);
             var gesture = intent as ElementGesture;
-            var pinned = gesture is null ? null : pinElement(gesture.Criteria, gesture.Cache);
+            var annotation = intent as AnnotatedLeft;
+            var pinned = gesture is null ? null : pinElement(null, gesture.Cache);
             if (gesture is not null && pinned is null) return 0;
-            var point = intent is CoordinateLeft coordinate ? coordinate.Point : pinned!.Point;
-            var stealth = intent is CoordinateLeft { Stealth: true };
+            var point = intent switch
+            {
+                CoordinateLeft coordinate => coordinate.Point,
+                AnnotatedLeft marked => marked.Mark.Bounds.Center,
+                _ => pinned!.Point,
+            };
+            var stealth = intent is CoordinateLeft { Stealth: true } or AnnotatedLeft { Stealth: true };
             nint Hit() => OwnedHit(hwnd, pid, point);
             if (MonitorFromPoint(point, 0) == 0 || !holds() || !GetWindowRect(hwnd, out var bounds))
                 return Fail("The physical point does not identify a visible receiver in the original window.");
             bool PointUncovered() => Uncovered(hwnd, point);
             var receiver = Hit();
-            if (receiver == 0 || !bounds.Contains(point) || !PointUncovered() || pinned?.StillReceives() == false)
+            if (receiver == 0 || !bounds.Contains(point) || !PointUncovered())
                 return Fail("The physical point does not identify a visible receiver in the original window.");
-            var tool = gesture is null ? Tool : gesture.Kind == Gesture.Right ? RightTool : DoubleTool;
+            if (annotation is not null)
+            {
+                if (annotation.Mark.WindowBounds != bounds)
+                    return Fail("The annotated mark or its receiver changed; no click was dispatched.");
+                pinned = pinAnnotation(annotation);
+                if (pinned is null) return 0;
+                if (!pinned.StillReceives())
+                    return Fail("The annotated mark or its receiver changed; no click was dispatched.");
+            }
+            if (gesture is not null && !pinned!.StillReceives())
+                return Fail("The physical point does not identify a visible receiver in the original window.");
+            var tool = gesture is null ? (annotation is null ? Tool : AnnotatedTool) : gesture.Kind == Gesture.Right ? RightTool : DoubleTool;
             var key = PreparedKey(tool);
-            var permit = pinned is null ? Permit(point, stealth) : new JsonObject
+            var permit = annotation?.Wire ?? (gesture is null ? Permit(point, stealth) : new JsonObject
             {
                 ["tool"] = tool, ["x"] = point.X, ["y"] = point.Y, ["receiver"] = (long)receiver,
-                ["elementRuntimeId"] = JsonSerializer.SerializeToNode(pinned.RuntimeId),
-            };
+                ["elementRuntimeId"] = JsonSerializer.SerializeToNode(pinned!.RuntimeId),
+            });
             send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), [key] = permit.DeepClone() });
             if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
                 !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit[key], permit)) return 1;
