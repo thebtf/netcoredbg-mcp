@@ -184,8 +184,11 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
         var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
-        var physical = NativePhysicalClick.IsTool(NativeUiDiscoveryContract.Text(request, "tool"));
-        var textKeys = NativeTextKeys.IsTool(NativeUiDiscoveryContract.Text(request, "tool"));
+        var tool = NativeUiDiscoveryContract.Text(request, "tool");
+        var physical = NativePhysicalClick.IsTool(tool);
+        var textKeys = NativeTextKeys.IsTool(tool);
+        var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"]?["arguments"] is JsonObject drag
+            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag)) : OperationTimeout;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
@@ -223,7 +226,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             if (!TryFinishRetainedCleanup())
                 return Refused("CLEANUP_UNCONFIRMED");
             operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            operation.CancelAfter(OperationTimeout);
+            operation.CancelAfter(operationTimeout);
             completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _activeCancellation = operation;
             _activeCompletion = completion;
@@ -267,7 +270,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
-                await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
+                await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
@@ -313,12 +316,20 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             result = Refused("UNAVAILABLE");
         }
 
+        bool? dragExitedNaturally = null;
         if ((physical || keys || textKeys) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-            try { await launch.Process.WaitForExitAsync(grace.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
+            try
+            {
+                await launch.Process.WaitForExitAsync(grace.Token).ConfigureAwait(false);
+                if (tool == NativePhysicalClick.DragTool) dragExitedNaturally = launch.Process.ExitCode == 0;
+            }
+            catch (OperationCanceledException)
+            {
+                if (tool == NativePhysicalClick.DragTool) dragExitedNaturally = false;
+            }
         }
         var cleaned = launch is null || await CleanupHelperAsync(launch, drains).ConfigureAwait(false);
         lock (_gate)
@@ -334,7 +345,9 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         operation.Dispose();
         completion.TrySetResult(cleaned);
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
-            return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? NativePhysicalClick.Uncertain) + " Window helper cleanup was not confirmed." };
+            return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? (tool == NativePhysicalClick.DragTool ? NativePhysicalClick.DragUnknown : NativePhysicalClick.Uncertain)) + " Window helper cleanup was not confirmed." };
+        if (dragExitedNaturally == false && (string?)result["status"] is "complete" or "unknown")
+            return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " The helper did not exit cleanly after dispatch." };
         if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
         if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
         if (!cleaned && windowState)
