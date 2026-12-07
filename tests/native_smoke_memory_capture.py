@@ -17,11 +17,11 @@ ATTACHED_RSS_OBSERVED = "ATTACHED_RSS_OBSERVED"
 NATIVE_THRESHOLD_ENFORCED = "NATIVE_THRESHOLD_ENFORCED"
 
 
-def _peer(side: str, platform: str, journey: str) -> str:
+def _peer(side: str, platform: str, journey: str, *, qualification: bool = False) -> str:
     peers = {"candidate": "native", "reference": "python"}
     require(side in peers and (
         (journey == ATTACH_METRIC and platform == "linux-x64") or
-        (journey == ATTACH_CASE_MEMORY and platform in lifecycle.PLATFORMS and side == "candidate")
+        (journey == ATTACH_CASE_MEMORY and platform in lifecycle.PLATFORMS and (side == "candidate" or qualification))
     ), f"Unsupported attached memory cell: {platform}/{journey}/{side}")
     return peers[side]
 
@@ -59,8 +59,9 @@ def _replay(frames: list[dict], expected: list[tuple[str, dict | None, dict]]) -
     return result
 
 
-def require_observation(out: Path, side: str, platform: str, source_sha: str, journey: str) -> dict:
-    peer = _peer(side, platform, journey)
+def require_observation(out: Path, side: str, platform: str, source_sha: str, journey: str, *,
+                        qualification: bool = False) -> dict:
+    peer = _peer(side, platform, journey, qualification=qualification)
     native = peer == "native"
     linux = platform == "linux-x64"
     observed = _read(out / "observation.json")
@@ -150,8 +151,9 @@ def require_observation(out: Path, side: str, platform: str, source_sha: str, jo
                 abs(allocation["startedUnixMs"] - target["birth"] * 1000) <= lifecycle.BIRTH_TOLERANCE_MS and
                 ((type(kernel_birth) is int and kernel_birth > 0) if linux else kernel_birth is None),
                 "Allocation was not independently witnessed on the original target")
-        verdict = lifecycle.classify_case_memory(measurement, released=False, linux=linux)
-        require(measurement.get("metricDisposition") == verdict == NATIVE_THRESHOLD_ENFORCED,
+        verdict = lifecycle.classify_case_memory(measurement, released=not native, linux=linux)
+        expected_verdict = NATIVE_THRESHOLD_ENFORCED if native else "REFERENCE_TARGET_UNOBSERVED"
+        require(measurement.get("metricDisposition") == verdict == expected_verdict,
                 "Missing or contradicted case threshold disposition")
         return {"verdict": verdict, "requests": {"validate": validated[0], "run": run[0]}}
 
@@ -179,8 +181,8 @@ def require_observation(out: Path, side: str, platform: str, source_sha: str, jo
 
 
 async def observe(side: str, entry: Path, adapter: Path, directory: Path, out: Path, program: Path,
-                  platform: str, source_sha: str, journey: str) -> dict:
-    peer = _peer(side, platform, journey)
+                  platform: str, source_sha: str, journey: str, *, qualification: bool = False) -> dict:
+    peer = _peer(side, platform, journey, qualification=qualification)
     lifecycle.admit(platform, source_sha)
     entry, adapter, program = (path.resolve(strict=True) for path in (entry, adapter, program))
     require(all(path.is_file() for path in (entry, adapter, program)) and program.name == f"{FIXTURE}.dll" and
@@ -210,6 +212,6 @@ async def observe(side: str, entry: Path, adapter: Path, directory: Path, out: P
         "Observed bytes differ from the supplied installed peer, stock adapter or prebuilt fixture")
     anchor = _read(out / "cleanup.json")["peerIdentity"]
     require(Path(anchor["image"]) == entry, "Observed peer image differs from the installed entry")
-    verdict = require_observation(out, side, platform, source_sha, journey)
+    verdict = require_observation(out, side, platform, source_sha, journey, qualification=qualification)
     lifecycle.write_evidence(out, VERDICT_FILE, verdict)
     return verdict

@@ -40,6 +40,13 @@ SCENARIOS = ("plan-files", "plan-file-supplement", state.PROBE_PROFILES, state.P
 OPERATION_SCENARIOS = ("declared-diagnostics", "named-v1")
 FILE_EFFECT_SCENARIOS = (f"{output.BASELINE_BUILD}/plan-file", "smoke-evaluation/nested-plan-file")
 TOOLS = (plans.VALIDATE, plans.RUN, state.DIRECT, VALIDATE_PROBE, RUN_PROBE)
+WINDOWS_MONITOR = state.named_monitor.JOURNEY
+LINUX_MEMORY = "linux-original-memory"
+QUALIFICATION_CASES = {
+    WINDOWS_MONITOR: ("named-monitor", WINDOWS, SIDES),
+    state.named_monitor.REFUSAL_JOURNEY: ("named-monitor", WINDOWS, ("candidate",)),
+    LINUX_MEMORY: ("linux-memory", ("linux-x64",), ("candidate",)),
+}
 
 
 @dataclass(frozen=True)
@@ -103,8 +110,8 @@ _WINDOWS_PREFLIGHT_REFERENCE = {
     "artifactSha256": "49d2826b10c89a793a5f0fc586daf8a7da9e6d432fef1e93b67febd1e5c1d061",
     "observation": "Request 29 stopped again at a breakpoint after request 26 listed no point. "
                    "There was no post-line output or normal fixture exit.",
-    "limitation": "Historical provenance only. This attempt has no authenticated reference frames for this cell. "
-                  "The unchanged wheel continuation was not repeated.",
+    "limitation": "No current reference frames. The original archive contains authenticated frames; "
+                  "its whole journey remains red.",
 }
 
 
@@ -154,7 +161,8 @@ def _cell_locations(root: Path, scenario: str, side: str) -> tuple[Path, Path, P
     work, archive = root / "work" / journey, root / "evidence" / "scenarios" / journey
     if case and case.mode:
         return work, archive, archive / side / case.mode, archive / side / f"{case.mode}-worker"
-    return work, archive, archive / side, archive / f"{side}-worker"
+    directory = "candidate-non-input" if scenario == state.named_monitor.REFUSAL_JOURNEY else side
+    return work, archive, archive / directory, archive / f"{side}-worker"
 
 
 def load(path: Path):
@@ -478,7 +486,33 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
         install.require(pair.sha256(Path(identity["server"])) == identity["serverSha256"], "installed server changed")
     sdk = Path(identity["buildSdk"])
     case = _ASSEMBLED_CASES.get(scenario)
-    if case and case.observer == "state":
+    if scenario == LINUX_MEMORY:
+        from . import native_linux_owned_memory as linux_memory
+
+        directory, out = work / side, archive / side
+        directory.mkdir(parents=True)
+        out.mkdir(parents=True)
+        record = {"explicit": {}}
+        try:
+            explicit, original = directory / "explicit", out / "explicit"
+            explicit.mkdir()
+            original.mkdir()
+            fixture = Path(identity["attachFixture"]["program"])
+            await linux_memory.observe(entry, adapter, fixture, explicit, original, record["explicit"], attest_stdout=True)
+            await linux_memory.observe_remaining(entry, adapter, fixture, directory, out, record)
+        finally:
+            pair.save(out / "observations.json", record)
+    elif scenario == WINDOWS_MONITOR:
+        monitor = state.named_monitor
+        witness = monitor.WindowsWitness()
+        desktop = witness.input_state()
+        pair.save(archive / f"{side}-input-desktop.json", desktop)
+        install.require(desktop["station"].casefold() == "winsta0" and desktop["input"]["receivesInput"]
+                        and desktop["observer"] == desktop["input"], "no active hosted Windows input desktop")
+        await monitor.observe(side, entry, adapter, work / side, archive / side, witness, desktop)
+    elif scenario == state.named_monitor.REFUSAL_JOURNEY:
+        await state.named_monitor.observe_pair(entry, None, adapter, work, archive)
+    elif case and case.observer == "state":
         args = (side, entry, adapter, work / side, archive / side, case.journey)
         if side in case.trace_fixture_sides:
             install.require(program is not None, "missing owned trace fixture")
@@ -537,7 +571,8 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
     elif case and case.observer == "attached-memory":
         await memory.observe(side, entry, adapter, work / side, archive / side,
                              Path(identity["attachFixture"]["program"]), identity["platform"],
-                             identity["sourceSha"], case.journey)
+                             identity["sourceSha"], case.journey,
+                             qualification=identity.get("captureMode") == "qualification")
     elif scenario == "debug-preflight":
         cwd = work / side
         cwd.mkdir()
@@ -557,7 +592,7 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
 
 
 def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
-    work, archive, _, worker = _cell_locations(root, scenario, side)
+    work, archive, cell, worker = _cell_locations(root, scenario, side)
     report = {"error": None, "processFamily": None}
     try:
         program = None
@@ -575,6 +610,10 @@ def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
     except Exception as exc:
         report["error"] = error_text(exc)
     finally:
+        if identity.get("captureMode") == "qualification" and cell.is_dir():
+            from .native_smoke_qualification_receipt import binding, members
+
+            report.update(binding(identity), scenario=scenario, side=side, members=members(cell))
         pair.save(worker.with_suffix(".json"), report)
     return int(report["error"] is not None or not family_empty(identity["platform"], report["processFamily"]))
 
@@ -601,7 +640,7 @@ def prepare_fixtures(root: Path, inputs: dict, scenarios: tuple[str, ...]) -> di
         ("named-v1" in scenarios or needs_observer(scenarios, "values"),
          "valueFixture", values.FIXTURE, "value-fixture"),
         (needs_observer(scenarios, "instrumentation"), "traceFixture", trace.FIXTURE, "trace-fixture"),
-        (needs_observer(scenarios, "attached-memory"),
+        (needs_observer(scenarios, "attached-memory") or LINUX_MEMORY in scenarios,
          "attachFixture", memory.FIXTURE, "attach-fixture"),
     ) if needed]
     evidence: dict = {}
@@ -632,10 +671,14 @@ def assembled_row_status(case: AssembledCase, name: str, observations: dict) -> 
     return plans.compare_row(native, released) if case.observer == "restore" else state.grade(native, released)
 
 
-def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], *, assembled: bool = False) -> int:
+def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], *, assembled: bool = False,
+            qualification: bool = False) -> int:
+    from . import native_smoke_qualification_receipt as receipt
+
     install.require(not root.exists(), "this hosted attempt already has an install directory")
     evidence = root / "evidence"
-    mode = {"captureMode": "assembled"} if assembled else {}
+    mode = ({"captureMode": "qualification"} if qualification else
+            {"captureMode": "assembled"} if assembled else {})
     manifest = {**stamp, **mode, "scenarios": {}, "failures": []}
     if assembled:
         manifest["productStatus"] = "NOT_QUALIFIED"
@@ -672,6 +715,15 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
             sides = {}
             comparison: dict = {"sides": sides}
             manifest["scenarios"][scenario] = comparison
+            qualification_case = QUALIFICATION_CASES.get(scenario) if qualification else None
+            if qualification_case:
+                observer, platforms, applicable_sides = qualification_case
+                comparison.update(observer=observer, journey=scenario)
+                if platform not in platforms:
+                    comparison["status"] = "NOT_APPLICABLE"
+                    continue
+            else:
+                applicable_sides = case.sides if case else SIDES
             if case:
                 comparison.update(observer=case.observer, journey=case.journey)
                 if platform not in case.platforms:
@@ -682,13 +734,14 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                 if case.restore_version is not None:
                     comparison["restoreVersion"] = case.restore_version
             observed_rows = {}
-            for side in (case.sides if case else SIDES):
+            for side in applicable_sides:
                 work, _, path, worker = _cell_locations(root, scenario, side)
                 work.mkdir(parents=True, exist_ok=True)
                 worker.parent.mkdir(parents=True, exist_ok=True)
                 cell: dict = {"evidence": path.relative_to(evidence).as_posix()}
                 sides[side] = cell
-                historical = historical_reference(platform, scenario) if assembled and side == "reference" else None
+                historical = (historical_reference(platform, scenario)
+                              if assembled and not qualification and side == "reference" else None)
                 if historical is not None:
                     cell.update(status="REFERENCE_DIVERGENCE", historicalReference=historical)
                     pair.save(path / "historical-reference.json", historical)
@@ -699,7 +752,9 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     continue
                 try:
                     command = [sys.executable, "-B", "-m", MODULE, platform]
-                    if assembled:
+                    if qualification:
+                        command.append("--qualification")
+                    elif assembled:
                         command.append("--assembled")
                     command.extend(("--observe", scenario, side))
                     with worker.with_suffix(".log").open("xb") as log:
@@ -707,6 +762,8 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     cell["workerExit"] = child.returncode
                     report = load(worker.with_suffix(".json"))
                     cell.update(report)
+                    if qualification:
+                        cell["worker"] = worker.with_suffix(".json").relative_to(evidence).as_posix()
                     family = report["processFamily"]
                     cell["familyEmpty"] = family_empty(platform, family)
                     if assembled and isinstance(family, dict) and (
@@ -758,7 +815,16 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     }
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 failures.append(f"profile indexing: {error_text(exc)}")
+            if qualification:
+                try:
+                    receipt.prepare(evidence, manifest)
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                    manifest["qualificationError"] = error_text(exc)
+                else:
+                    manifest["productStatus"] = "PRODUCT_WORKS"
             pair.save(evidence / "manifest.json", manifest)
+    if qualification:
+        return int(manifest["productStatus"] != "PRODUCT_WORKS")
     return int(bool(failures or manifest.get("missingResponses")))
 
 
@@ -769,30 +835,54 @@ def main() -> int:
     mode.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
     mode.add_argument("--assembled", action="store_true", help="capture installed headless witnesses using one package and wheel")
     mode.add_argument("--file-effects", action="store_true", help="capture only the file-backed build and nested evaluation")
+    mode.add_argument("--qualification", action="store_true", help="verify all required installed evidence")
+    mode.add_argument("--receipt", action="store_true", help="emit the receipt after both hosted uploads")
     parser.add_argument("--observe", nargs=2, metavar=("SCENARIO", "SIDE"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = install.admit(args.platform)
     stamp = pair.admission(CARD, args.platform, install.REPO, os.environ["GITHUB_SHA"],
                            run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
                            owned_children=1)
+    formal = args.qualification or args.receipt
+    if formal:
+        if args.platform not in ("windows-x64", "linux-x64"):
+            parser.error("qualification requires Windows x64 or Linux x64")
+        install.require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "requires a hosted dispatch")
+        job_id = int(os.environ["NCD044_JOB_ID"])
+        install.require(job_id > 0, "invalid hosted qualification job ID")
+        stamp["jobId"] = job_id
+    if args.receipt:
+        from .native_smoke_qualification_receipt import emit
+
+        emit(root, stamp, os.environ["NCD044_EVIDENCE_DIGEST"], os.environ["NCD044_PACKAGE_DIGEST"])
+        return 0
     if args.observe:
         scenario, side = args.observe
-        if scenario not in selected_scenarios(assembled=True) or side not in SIDES:
+        if scenario not in (*selected_scenarios(assembled=True), *QUALIFICATION_CASES) or side not in SIDES:
             parser.error("unknown capture worker cell")
         identity = load(root / "evidence" / "identity.json")
         install.require(all(identity[key] == stamp[key] for key in ("sourceSha", "platform", "runId", "attempt")),
                         "worker identity differs from the installed capture")
-        install.require(identity.get("captureMode") == ("assembled" if args.assembled else None),
+        install.require(identity.get("captureMode") == ("qualification" if formal else "assembled" if args.assembled else None),
                         "worker mode differs from the installed capture")
-        if not args.assembled and scenario in _ASSEMBLED_CASES:
+        if formal:
+            install.require(identity["jobId"] == stamp["jobId"], "worker belongs to a different hosted job")
+        if scenario in QUALIFICATION_CASES:
+            _, platforms, sides = QUALIFICATION_CASES[scenario]
+            if not formal or args.platform not in platforms or side not in sides:
+                parser.error("observer not applicable to this qualification job")
+        if not (args.assembled or formal) and scenario in _ASSEMBLED_CASES:
             parser.error("assembled worker cell requires --assembled")
         if (case := _ASSEMBLED_CASES.get(scenario)) and (side not in case.sides or args.platform not in case.platforms):
             parser.error("observer not applicable to this platform or installed peer")
         if args.assembled and side == "reference" and historical_reference(args.platform, scenario):
             parser.error("the assembled reference observation is historical only")
         return observe_worker(root, identity, scenario, side)
-    scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled, file_effects=args.file_effects)
-    return capture(args.platform, stamp, root, scenarios, assembled=args.assembled or args.file_effects)
+    scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled or formal, file_effects=args.file_effects)
+    if formal:
+        scenarios = (*scenarios, *QUALIFICATION_CASES)
+    return capture(args.platform, stamp, root, scenarios, assembled=args.assembled or args.file_effects or formal,
+                   qualification=args.qualification)
 
 
 if __name__ == "__main__":

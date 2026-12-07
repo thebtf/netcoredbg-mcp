@@ -71,9 +71,9 @@ class ProfileWire:
 def generated_plan(arguments: dict) -> dict:
     probe = arguments["probe"]
     expected = {
-        "schema": SCHEMA, "plan_name": arguments["name"], "case_count": 1,
+        "schema": SCHEMA, "plan_name": arguments.get("name", f"run-probe-{probe['name']}"), "case_count": 1,
         "transition_count": 1, "action_kind": "ui.noop", "probe_kind": probe["kind"],
-        "probe_name": probe["name"], "probe_phase": arguments["phase"],
+        "probe_name": probe["name"], "probe_phase": arguments.get("phase", "after"),
     }
     if "tracepoint_guard" in arguments:
         expected["tracepoint_guard"] = {"cleanup_operations": [REMOVE]}
@@ -118,7 +118,11 @@ def validation_error(reply: dict, arguments: dict, *, malformed: bool = False) -
         return error
     if reply.get("run_created") is not False or reply.get("cases"):
         return "validate-only or refused probe did not report a no-run outcome"
-    return guidance_error(reply, VALIDATE_PROBE if malformed else RUN_PROBE, arguments)
+    if arguments.get("agent_mode"):
+        return guidance_error(reply, VALIDATE_PROBE if malformed else RUN_PROBE, arguments)
+    if "agent_mode" in reply:
+        return "omitted agent_mode unexpectedly added validation guidance"
+    return None
 
 
 def admission_error(reply: dict, run_id: str, *, agent_mode: bool) -> str | None:
@@ -208,7 +212,9 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
                "budgets": {**BUDGETS, "max_actions": "not-an-integer"}}
     from .native_smoke_state_matrix import watch_relative_payloads
 
-    paths = {"valid": marker, "invalid": malformed_marker}
+    default_marker = project / "wrapper-default-marker.json"
+    defaults = {"probe": {**probe, "path": str(default_marker)}}
+    paths = {"valid": marker, "invalid": malformed_marker, "default": default_marker}
     originals = {name: stage_marker(path, evidence) for name, path in paths.items()}
     observations = record["validationFileObservations"] = {}
     with watch_relative_payloads(paths, observations) as poll:
@@ -221,6 +227,7 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
         try:
             for label, tool, supplied, key, malformed in (
                 ("probe-validate", VALIDATE_PROBE, arguments, "valid", False),
+                ("default-validate", VALIDATE_PROBE, defaults, "default", False),
                 ("malformed-validate", VALIDATE_PROBE, invalid, "invalid", True),
                 ("malformed-run", RUN_PROBE, invalid, "invalid", True),
             ):
@@ -249,19 +256,23 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
 
     for label, path, agent_mode in (
         ("probe-run", marker, True),
+        ("default-run", default_marker, False),
         ("plan-run-agent", project / "wrapper-plan-agent-marker.json", True),
         ("plan-run-omitted", project / "wrapper-plan-omitted-marker.json", False),
     ):
-        archived, value = originals["valid"] if label == "probe-run" else stage_marker(path, evidence)
-        record["markers"][label] = {"path": str(path), "artifact": archived.name, "value": value}
-        if label == "probe-run":
-            case_id, transition_id, phase, name = "run_probe", "probe", "before", probe["name"]
-            envelope = await wire.tool(label, RUN_PROBE, **arguments)
+        if label in ("probe-run", "default-run"):
+            explicit = label == "probe-run"
+            supplied = arguments if explicit else defaults
+            archived, value = originals["valid" if explicit else "default"]
+            case_id, transition_id = "run_probe", "probe"
+            phase, name = supplied.get("phase", "after"), supplied["probe"]["name"]
+            envelope = await wire.tool(label, RUN_PROBE, **supplied)
             started = application_data(envelope)
-            error = wrapper_error(started, arguments)
+            error = wrapper_error(started, supplied)
             if error or started.get("run_created") is not True:
                 errors.append(f"{label}: {error or 'probe did not report run creation'}")
         else:
+            archived, value = stage_marker(path, evidence)
             case_id, transition_id, phase, name = "observe-file", "observe", "after", "plan-file"
             plan = {"schema": SCHEMA, "name": "wrapper-direct-plan", "budgets": BUDGETS,
                     "cases": [{"id": case_id, "transitions": [{"id": transition_id,
@@ -285,6 +296,9 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
         try:
             verify_file_effect(result, run_id, path, archived, value, name, phase,
                                case_id=case_id, transition_id=transition_id)
+            if label == "default-run":
+                smoke.require(not result.get("baseline") and not result["cleanup"].get("attempted"),
+                              "omitted preflight or guard performed work")
         except (ValueError, KeyError, TypeError) as exc:
             errors.append(f"{label}: {exc}")
     await checkpoint("data-after-runs")

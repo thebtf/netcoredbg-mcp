@@ -595,6 +595,15 @@ async def observe(side: str, executable: Path, adapter: Path, workspace: Path, e
                     else:
                         value = f"ncd044-{stamp['runId']}-{stamp['attempt']}-{side}"
                         await exercise(peer, owned, inputs, marker, safe_marker, record, value)
+                        if side == "candidate" and stamp.get("captureMode") == "qualification":
+                            observed = psutil.Process(process.pid)
+                            require(same_path(observed.exe(), executable) and same_path(observed.cwd(), workspace),
+                                    "installed process image or consumer cwd changed")
+                            record["installedProcess"] = {
+                                "pid": observed.pid, "birth": observed.create_time(), "parentPid": observed.ppid(),
+                                "image": observed.exe(), "cwd": observed.cwd(),
+                                "mapped": sorted({row.path for row in observed.memory_maps()}),
+                            }
                     require(not peer.late_replies, "uncorrelated late public replies")
             finally:
                 try:

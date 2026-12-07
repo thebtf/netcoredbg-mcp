@@ -378,7 +378,8 @@ async def observe_nested_memory(peer: Peer, owned: Owned, program: Path, entry: 
 
 
 async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence: Path, record: dict,
-                  *, profile: Literal["explicit", "threshold-only", "nested-oracle"] = "explicit") -> None:
+                  *, profile: Literal["explicit", "threshold-only", "nested-oracle"] = "explicit",
+                  attest_stdout: bool = False) -> None:
     project = program.parents[3]
     cwd = project / ("launch cwd" if profile == "explicit" else profile)
     allocation, temp = root / "allocation", root / "t"
@@ -424,6 +425,19 @@ async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence
                 require(identity(pid) == target and identity(adapter_birth["pid"]) == adapter_birth and
                         identity(guardian["pid"]) == guardian, "Owned birth changed before verification")
                 record["births"] = {"target": target, "adapter": adapter_birth, "guardian": guardian}
+                if attest_stdout:
+                    from .native_protocol_stock_guardian import descriptor_links, require_handoff
+
+                    owners = {"target": target}
+                    for role, owner in (("adapter", adapter_birth), ("guardian", guardian)):
+                        owner_pid = owner["pid"]
+                        argv = Path(f"/proc/{owner_pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                        owners[role] = {**owner, "argv": [os.fsdecode(arg) for arg in argv],
+                                        "fds": descriptor_links(owner_pid)}
+                        require(identity(owner_pid) == owner, f"The original {role} birth changed during stdout observation")
+                    handoff = {"hostPid": process.pid, "owners": owners, "hostFds": descriptor_links(process.pid)}
+                    require_handoff(handoff, adapter)
+                    record["stdoutHandoff"] = handoff
                 if profile != "explicit":
                     record["births"]["peer"] = identity(process.pid)
                 active = rendezvous_entries() - previous

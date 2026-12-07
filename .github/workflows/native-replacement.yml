@@ -87,6 +87,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-transitions' && 'Installed ordered smoke transitions / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-operations' && 'Installed smoke operations / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'qualification' && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-assembled' && 'Assembled installed smoke diagnostic / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-assertions' && 'Smoke file assertions / NCD-044' ||
@@ -1493,8 +1494,8 @@ jobs:
         run: exit 1
 
   smoke-assembled-diagnostic:
-    name: ${{ inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-package-assembled' || inputs.scope == 'smoke-package-file-effects')
+    name: ${{ inputs.scope == 'qualification' && 'NCD-044' || inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-package-assembled' || inputs.scope == 'smoke-package-file-effects' || (inputs.scope == 'qualification' && inputs.mode == 'qualification' && (inputs.install_platform == 'all' || !inputs.install_platform)))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 35
     strategy:
@@ -1517,8 +1518,56 @@ jobs:
           python-version: "3.12"
       - name: Install external observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2
-      - name: Observe the installed headless smoke journeys from one package
-        run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'smoke-package-file-effects' && '--file-effects' || '--assembled' }}
+      - name: Resolve the exact running qualification job
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NCD044_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the hosted attempt' }
+          $jobs = @($pages | ForEach-Object { $_.jobs })
+          $exact = @($jobs | Where-Object {
+            $_.name -ceq "NCD-044 / $env:NCD044_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT
+          })
+          if ($exact.Count -ne 1 -or $exact[0].id -le 0 -or $exact[0].status -cne 'in_progress') {
+            throw 'Expected exactly one matching running NCD-044 job'
+          }
+          "NCD044_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Observe the installed smoke journeys from one package
+        run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'qualification' && '--qualification' || inputs.scope == 'smoke-package-file-effects' && '--file-effects' || '--assembled' }}
+      - name: Upload the qualification package
+        id: smoke-package
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload the verified qualification observations
+        id: smoke-evidence
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Emit the receipt for both exact uploads
+        if: inputs.scope == 'qualification'
+        env:
+          NCD044_EVIDENCE_DIGEST: ${{ steps.smoke-evidence.outputs.artifact-digest }}
+          NCD044_PACKAGE_DIGEST: ${{ steps.smoke-package.outputs.artifact-digest }}
+        run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} --receipt
+      - name: Retain the failed attempt package for diagnosis
+        if: failure() && inputs.scope == 'qualification' && steps.smoke-package.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: warn
       - name: Retain the exact package installed by the observer
         if: always() && inputs.scope == 'smoke-package-assembled'
         uses: actions/upload-artifact@v7
@@ -1527,7 +1576,7 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
           if-no-files-found: warn
       - name: Retain raw diagnostic observations without a qualification receipt
-        if: always()
+        if: always() && (inputs.scope != 'qualification' || steps.smoke-evidence.outcome != 'success')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-assembled-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
