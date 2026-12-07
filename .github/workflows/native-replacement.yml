@@ -1,30 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-admission' && 'Windows mux namespace inspection / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux' && 'MCP mux diagnostic / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-active' && 'MCP live receiver isolation / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-other-client-stop' && 'MCP cross-client stop isolation / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'encoding' && 'MCP encoding without a target / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'breakpoints' && 'MCP live breakpoint resource / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-pagination' && 'MCP prompt pagination without a target / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'catalog-guidance' && 'MCP catalog and rendered guidance without a target / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging' && 'MCP build logging without a target / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress' && 'MCP request-scoped execution progress / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'installed-execution-progress' && 'MCP installed execution progress / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-examples-console' && 'MCP rendered Debug prompt on an owned console / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-snapshot-console' && 'MCP rendered Debug snapshot comparison / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-function-console' && 'MCP rendered Debug function breakpoint / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-step-console' && 'MCP rendered Debug target selection / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-remaining-console' && 'MCP remaining console examples / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-exception-console' && 'MCP rendered Exception prompt on an owned throw / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && 'MCP rendered Debug Mistakes on an owned WPF dispatcher / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-winforms-navigation' && 'MCP rendered Debug GUI on an owned WinForms window / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-wpf-invoke' && 'MCP rendered Debug GUI InvokePattern on an owned WPF window / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-wpf-provider' && 'MCP rendered Debug GUI provider actions on an owned WPF window / NCD-043' ||
-      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-clipboard' && 'MCP rendered Debug GUI clipboard / NCD-043' ||
-      inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
+  ${{ inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
+      inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
       inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-reply-loss' && 'Installed WPF invoke reply timeout / NCD-030' ||
@@ -69,6 +47,11 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -99,8 +82,10 @@ on:
             NCD-027,
             NCD-028,
             NCD-008,
-            NCD-029,
+            NCD-010,
             NCD-035,
+            NCD-029,
+            NCD-032,
             NCD-030,
             NCD-037,
             NCD-033,
@@ -109,7 +94,6 @@ on:
             NCD-040,
             NCD-041,
             NCD-042,
-            NCD-043,
             NCD-046,
           ]
         default: NCD-027
@@ -125,6 +109,7 @@ on:
             owned-reads,
             monitor-lifetime,
             owned-window-states,
+            theme-effects,
             provider-fields,
             provider-reads,
             provider-read-close,
@@ -148,49 +133,14 @@ on:
             values-buffer,
             values-controls,
             intel-shim-diagnostic,
+            reference-attach,
+            linux-arm64-attach,
+            darwin-clr-custody,
+            posix-provision-choice,
+            posix-native-path,
           ]
         default: qualification
         required: true
-      mcp_journey:
-        description: Combined or isolated NCD-043 MCP diagnostic
-        type: choice
-        options:
-          [
-            full,
-            mux,
-            mux-active,
-            mux-other-client-stop,
-            encoding,
-            breakpoints,
-            roots-fallback,
-            prompt-pagination,
-            catalog-guidance,
-            mux-admission,
-            build-logging,
-            execution-progress,
-            installed-execution-progress,
-            prompt-examples-console,
-            prompt-snapshot-console,
-            prompt-function-console,
-            prompt-step-console,
-            prompt-exception-console,
-            prompt-remaining-console,
-            prompt-gui,
-            prompt-winforms-navigation,
-            prompt-wpf-invoke,
-            prompt-wpf-provider,
-            prompt-clipboard,
-          ]
-        default: full
-      mcp_console_cases:
-        description: Comma-separated cases for a scoped prompt-remaining-console diagnostic (empty runs all)
-        type: string
-        required: false
-      mcp_platform:
-        description: Run both systems or only the affected MCP consumer
-        type: choice
-        options: [all, windows-x64, linux-x64]
-        default: all
       install_platform:
         description: One install platform for diagnosis, or all five for acceptance
         type: choice
@@ -708,8 +658,8 @@ jobs:
           if-no-files-found: warn
 
   console-inspection:
-    name: ${{ inputs.card == 'NCD-043' && 'NCD-043 prompt target selection' || inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.card == 'NCD-038' || (inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-step-console' && inputs.scope == 'inspection-adapter'))
+    name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038'
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -756,11 +706,8 @@ jobs:
         if: inputs.scope == 'qualification' || inputs.scope == 'inspection-adapter'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe advertised capabilities and held-step cancellation on the installed peers
-        if: inputs.card == 'NCD-038' && inputs.scope == 'inspection-adapter'
+        if: inputs.scope == 'inspection-adapter'
         run: python -m tests.native_inspection_runner ${{ matrix.platform }} --controlled-only
-      - name: Follow target selection from the rendered Debug guide on installed peers
-        if: inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-step-console'
-        run: python -m tests.native_inspection_runner ${{ matrix.platform }} --prompt-step
       - name: Observe two installed console peers and their owned debuggee lifetimes
         if: inputs.scope == 'qualification'
         run: python -m tests.native_inspection_runner ${{ matrix.platform }}
@@ -798,8 +745,143 @@ jobs:
         if: always() && (inputs.scope == 'inspection-adapter' || (inputs.scope == 'qualification' && steps.inspection-archive.outcome != 'success'))
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-038-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  reference-posix-attach:
+    name: ${{ inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody' || 'NCD-010 frozen reference attach' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && (inputs.scope == 'reference-attach' || inputs.scope == 'darwin-clr-custody')
+    runs-on: ${{ fromJSON('{"linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'darwin-clr-custody' && '["macos-x64","macos-arm64"]' || '["linux-arm64","macos-x64","macos-arm64"]') }}
+    env:
+      ATTACH_PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the reference driver dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Attach through the installed frozen MCP reference
+        if: inputs.scope == 'reference-attach'
+        run: python -m tests.native_posix_reference_attach "$ATTACH_PLATFORM"
+      - name: Compare empty and linked private CLR endpoint directories
+        if: inputs.scope == 'darwin-clr-custody'
+        run: python -m tests.native_darwin_clr_custody "$ATTACH_PLATFORM"
+      - name: Retain original stock output, MCP frames and CLR witness samples
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-${{ inputs.scope }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-010-${{ inputs.scope }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+  installed-linux-arm64-attach:
+    name: NCD-010 installed attach / linux-arm64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Fetch the exact frozen ARM64 observation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15966476266/zip" > "$RUNNER_TEMP/ncd010-frozen-arm64.zip"
+      - name: Exercise the installed native MCP attach route
+        run: python -m tests.native_linux_arm64_attach "$RUNNER_TEMP/ncd010-frozen-arm64.zip"
+      - name: Retain the received candidate package
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-010-linux-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.tar.gz
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Retain raw candidate and frozen reference evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-linux-arm64-attach-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+            ${{ runner.temp }}/ncd010-frozen-arm64.zip
+          if-no-files-found: error
+          overwrite: false
+
+  posix-provision-choice:
+    name: NCD-010 provisioning choice / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && (inputs.scope == 'posix-provision-choice' || inputs.scope == 'posix-native-path')
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64, macos-x64, macos-arm64]
+    env:
+      POSIX_PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install isolated observer dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe installed setup debugger selection
+        run: >-
+          python -m tests.native_posix_provision_choice "$POSIX_PLATFORM"
+          ${{ inputs.scope == 'posix-native-path' && '--native-path-only' || '' }}
+      - name: Retain original setup outputs and selected adapter identities
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-provision-choice-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-010-provision-choice-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
 
   verify-stock-metadata:
@@ -955,13 +1037,7 @@ jobs:
           if-no-files-found: warn
 
   invalid-window-scope:
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      ((inputs.mcp_journey == 'prompt-clipboard' && (inputs.card != 'NCD-043' || inputs.scope != 'provider-clipboard' || inputs.mcp_platform != 'windows-x64')) ||
-      (inputs.card == 'NCD-043' && inputs.scope == 'provider-clipboard' && inputs.mcp_journey != 'prompt-clipboard') ||
-      (inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey) && (inputs.scope != 'owned-reads' || inputs.mcp_platform != 'windows-x64')) ||
-      (contains(fromJSON('["prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey) && inputs.card != 'NCD-043') ||
-      (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card) && !(inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey))) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1272,6 +1348,24 @@ jobs:
           print(f"Removed {owned}")
           PY
 
+  theme-recovery:
+    name: Theme recovery / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && (inputs.scope == 'preflight' || inputs.scope == 'theme-effects')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Exercise theme recovery without a desktop
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~ThemeRecoveryTests'
+
   clipboard-preflight:
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'
     runs-on: windows-2025
@@ -1381,13 +1475,12 @@ jobs:
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
-      (inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-clipboard' && inputs.scope == 'provider-clipboard' && inputs.mcp_platform == 'windows-x64') ||
+      (inputs.card == 'NCD-032' && inputs.scope == 'theme-effects') ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
-      (inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey) && inputs.scope == 'owned-reads' && inputs.mcp_platform == 'windows-x64') ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
       (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
-    runs-on: ${{ ((inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-clipboard') || (inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope))) && 'windows-2025' || 'windows-latest' }}
+    runs-on: ${{ inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope) && 'windows-2025' || 'windows-latest' }}
     timeout-minutes: ${{ inputs.snapshot_case == 'large' && 15 || (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
       - name: Check out the exact run source
@@ -1407,8 +1500,7 @@ jobs:
             throw 'NCD-030 qualification requires all provider profiles.'
           }
           $providerDiagnostic = $env:PARITY_MODE -in @('provider-fields','provider-reads','provider-read-close','provider-clipboard')
-          $promptClipboard = $env:PARITY_CARD -eq 'NCD-043' -and $env:PARITY_MODE -eq 'provider-clipboard'
-          if (($providerDiagnostic -and $env:PARITY_CARD -ne 'NCD-033' -and !$promptClipboard) -or
+          if (($providerDiagnostic -and $env:PARITY_CARD -ne 'NCD-033') -or
               ($env:PARITY_CARD -eq 'NCD-033' -and !$providerDiagnostic -and $env:PARITY_MODE -ne 'qualification')) {
             throw 'Invalid provider or clipboard qualification scope.'
           }
@@ -1418,8 +1510,11 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -notin @('owned-reads','qualification')) {
             throw 'Invalid provider qualification scope.'
           }
-          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-035','NCD-043')) {
+          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-035')) {
             throw 'Invalid scope for window qualification.'
+          }
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -eq 'theme-effects')) {
+            throw 'Theme effects require the dedicated NCD-032 scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
             throw 'Invalid scope for window qualification.'
@@ -1593,9 +1688,8 @@ jobs:
 
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
-          MCP_JOURNEY: ${{ inputs.mcp_journey }}
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states'
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1622,7 +1716,7 @@ jobs:
             dotnet publish (Join-Path $priorSource 'bridge/FlaUIBridge.csproj') -c Release -o (Join-Path $scratch 'prior-bridge')
             if ($LASTEXITCODE -ne 0) { throw 'Cannot build the prior compatible bridge' }
           }
-          $fixtures = if ($env:PARITY_CARD -eq 'NCD-043' -and $env:MCP_JOURNEY -eq 'prompt-winforms-navigation') { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('all','pattern-edges','edge-repair','first-named')) { @('ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-controls','action-repair','selection-removal','sibling-window')) { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('avalonia-selection', 'avalonia-assembled')) { @('AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins','provider-read-gaps','provider-read-repair')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
+          $fixtures = if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('all','pattern-edges','edge-repair','first-named')) { @('ProviderAttachFixture', 'SmokeTestApp', 'AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-controls','action-repair','selection-removal','sibling-window')) { @('SmokeTestApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('avalonia-selection', 'avalonia-assembled')) { @('AvaloniaSmokeApp') } elseif ($env:PARITY_CARD -eq 'NCD-030' -and $env:PROVIDER_SLICE -in @('winforms-avalonia','invoke','invoke-pins','provider-read-gaps','provider-read-repair')) { @('SmokeTestApp', 'AvaloniaSmokeApp') } else { @('ProviderAttachFixture') }
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'qualification') {
             dotnet publish tests/fixtures/SmokeTestApp/SmokeTestApp.csproj -c Debug -p:SelectionRemovalFixture=true -o (Join-Path $scratch 'WinFormsSelectionTen')
           }
@@ -1691,10 +1785,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if (-not [Environment]::UserInteractive) {
-            if ($env:PARITY_CARD -eq 'NCD-043') { throw 'BLOCKED: an interactive hosted desktop was not identified.' }
-            throw 'Provider fields require the hosted interactive desktop.'
-          }
+          if (-not [Environment]::UserInteractive) { throw 'Provider fields require the hosted interactive desktop.' }
           $scratch = $env:PARITY_SCRATCH
           function Install-ProviderReference([string]$Root, [bool]$Maintained) {
             $env:PROVIDER_REFERENCE_SHA = if ($Maintained) { '67d1a515a6c2cee5b89f1798de95542d86b7558c' } else { '0532ba3b77daf7b1604d86d54c91b7a05a0d7e50' }
@@ -1747,7 +1838,7 @@ jobs:
         if: always() && startsWith(env.PARITY_MODE, 'provider-')
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.PARITY_CARD == 'NCD-043' && 'diagnostic-NCD-043-prompt-clipboard' || env.PARITY_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.PARITY_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.PARITY_SCRATCH }}/provider-fields
           if-no-files-found: warn
 
@@ -1779,34 +1870,18 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter
           python -m tests.native_window_state_consumer
 
+      - name: Compare both installed theme routes and verify account restoration
+        if: env.PARITY_CARD == 'NCD-032' && env.PARITY_MODE == 'theme-effects'
+        run: python -m tests.native_theme_consumer
+
       - name: Run the selected installed monitor diagnostic
         if: env.PARITY_CARD == 'NCD-035' && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime')
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_snapshot_consumer
 
-      - name: Check the rendered GUI prompt on the installed WPF dispatcher
-        if: env.PARITY_CARD == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && env.PARITY_MODE == 'owned-reads'
-        run: python -m tests.native_protocol_prompt_gui
-
-      - name: Check the rendered GUI prompt on the installed WinForms window
-        if: env.PARITY_CARD == 'NCD-043' && inputs.mcp_journey == 'prompt-winforms-navigation' && env.PARITY_MODE == 'owned-reads'
-        run: python -m tests.native_protocol_prompt_gui --winforms-navigation
-
-      - name: Check the rendered preferred Save action on the installed WPF window
-        if: env.PARITY_CARD == 'NCD-043' && inputs.mcp_journey == 'prompt-wpf-invoke' && env.PARITY_MODE == 'owned-reads'
-        env:
-          PARITY_STATE_CASE: prompt-wpf-invoke
-        run: python -m tests.native_protocol_prompt_gui --wpf-invoke
-
-      - name: Check the rendered provider actions on the installed WPF window
-        if: env.PARITY_CARD == 'NCD-043' && inputs.mcp_journey == 'prompt-wpf-provider' && env.PARITY_MODE == 'owned-reads'
-        env:
-          PARITY_STATE_CASE: prompt-wpf-provider
-        run: python -m tests.native_protocol_prompt_gui --wpf-provider
-
       - name: Retain the read diagnostic and original client frames
-        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
+        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1917,298 +1992,6 @@ jobs:
           }
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
-
-  mux-admission:
-    name: NCD-043 / Windows namespace inspection
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'mux-admission'
-    runs-on: windows-latest
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/checkout@v6
-        with:
-          repository: thebtf/mcp-mux
-          ref: 094bc5655fcffb2a2558651824da2ac58fe12927
-          path: .work/mux-release-source
-          persist-credentials: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version: 1.25.x
-          cache: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Allocate the ordinary private namespace and read its original maintenance authority
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install psutil==7.2.2 pywin32==311
-          $out = Join-Path $env:RUNNER_TEMP "mux-admission-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          New-Item -ItemType Directory -Path $out | Out-Null
-          $env:NCD043_OBSERVATION = Join-Path $out 'namespace.json'
-          $layout = @'
-          import json, os
-          from pathlib import Path
-          from tests.native_protocol_mux import ambient_temp, layout, private_namespace
-          from tests.native_protocol_content_runner import allocate_mux_root
-          root = allocate_mux_root("windows-x64", os.environ)
-          where = layout(root, "reference")
-          for name in ("private", "temp", "home", "evidence"):
-              where[name].mkdir(parents=True)
-          space = private_namespace("windows-x64", where["temp"], root, Path(ambient_temp("windows-x64")))
-          print(json.dumps({"root": str(root), "control": space["control"]}))
-          '@ | python - | ConvertFrom-Json
-          $env:NCD043_NAMESPACE_ROOT = $layout.root
-          $env:NCD043_CONTROL = $layout.control
-          $mux = Join-Path $env:GITHUB_WORKSPACE '.work/mux-release-source'
-          if ((git -C $mux rev-parse HEAD) -ne '094bc5655fcffb2a2558651824da2ac58fe12927') { throw 'Wrong mux source.' }
-          $probe = Join-Path $mux 'muxcore/daemon/ncd043_admission_windows_test.go'
-          if (Test-Path -LiteralPath $probe) { throw 'Existing probe would be overwritten.' }
-          Copy-Item tests/fixtures/MuxMaintenanceAdmission/maintenance_admission_windows_test.go -Destination $probe
-          Push-Location (Join-Path $mux 'muxcore')
-          try { go test -count=1 -run '^TestNCD043AllocatedNamespaceAdmission$' -v ./daemon } finally { Pop-Location }
-          if (!(Test-Path -LiteralPath $env:NCD043_OBSERVATION -PathType Leaf)) { throw 'No namespace observations.' }
-          $result = Get-Content -LiteralPath $env:NCD043_OBSERVATION -Raw | ConvertFrom-Json
-          if ($result.firstRejected -eq 'owned-root') {
-            # Inspect only the directory created by this fixture. Do not serialize account IDs, names, or an ACL dump.
-            $item = Get-Item -LiteralPath $env:NCD043_NAMESPACE_ROOT -Force
-            $acl = Get-Acl -LiteralPath $item.FullName
-            $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
-            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-            try { $user = $identity.User.Value } finally { $identity.Dispose() }
-            function Trustee($sid) {
-              switch ($sid) {
-                $user { return 'current-user' }
-                'S-1-5-18' { return 'system' }
-                'S-1-5-32-544' { return 'administrators' }
-                'S-1-3-0' { return 'creator-owner' }
-                'S-1-3-4' { return 'owner-rights' }
-                default { return 'other' }
-              }
-            }
-            $rows = @(foreach ($ace in $raw.DiscretionaryAcl) {
-              $ordinary = $ace -is [Security.AccessControl.KnownAce]
-              $trustee = if ($ordinary) { Trustee $ace.SecurityIdentifier.Value } else { 'unknown-type' }
-              [ordered]@{ type=[string]$ace.AceType; inheritOnly=(($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0);
-                inherited=$ace.IsInherited; trustee=$trustee; sameAsOwner=($ordinary -and $ace.SecurityIdentifier.Value -eq $raw.Owner.Value);
-                grantsWriteOrControl=($ordinary -and ($ace.AccessMask -band 0x500D0152) -ne 0) }
-            })
-            $facts = [ordered]@{ sourceSha=$env:GITHUB_SHA; component='owned-root'; reparse=[bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint);
-              owner=(Trustee $raw.Owner.Value); daclPresent=($null -ne $raw.DiscretionaryAcl); accessEntries=$rows }
-            $facts | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out 'owned-root-facts.json')
-          }
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: mux-admission-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/namespace.json
-            ${{ runner.temp }}/mux-admission-${{ github.run_id }}-${{ github.run_attempt }}/owned-root-facts.json
-          if-no-files-found: error
-
-  build-logging:
-    name: NCD-043 build logging / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging'
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: 8.0.x
-      - name: Check pre-build notification delivery without launching an application
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyBuildLogRelayTests'
-
-  execution-progress:
-    name: NCD-043 ${{ inputs.mcp_journey == 'execution-progress' && 'execution progress' || 'trace reset preflight' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && (inputs.mcp_journey == 'execution-progress' || (inputs.scope == 'preflight' && inputs.mcp_journey == 'prompt-remaining-console' && inputs.mcp_console_cases == 'trace'))
-    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON((!inputs.mcp_platform || inputs.mcp_platform == 'all') && '["windows-x64","linux-x64"]' || format('[{0}]', toJSON(inputs.mcp_platform))) }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: 8.0.x
-      - name: Check execution progress and adjacent motion contracts on the controlled DAP transport
-        if: inputs.mcp_journey == 'execution-progress'
-        run: >-
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyExecutionProgressTests|FullyQualifiedName~ImplicitThread_ContinuedAndRestopCannotOvertakeAdmittedWrite|FullyQualifiedName~StepIntoTarget_ContinuedAndRestopCannotOvertakeAdmittedWrite|FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrame|FullyQualifiedName~LegacyLaunchProgressTests'
-
-      - name: Check scoped trace reset without reinstalling the product
-        if: inputs.mcp_journey == 'prompt-remaining-console'
-        run: >-
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_DisarmsDirectTracesAndPreservesCoincidentGroup'
-
-  content:
-    name: NCD-043 / ${{ matrix.platform }}
-    env:
-      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'prompt-remaining-console' || inputs.mcp_journey == 'mux-active' || inputs.mcp_journey == 'mux-other-client-stop' || inputs.mcp_journey == 'prompt-pagination' || inputs.mcp_journey == 'catalog-guidance' || inputs.mcp_journey == 'installed-execution-progress') && format('043-{0}', inputs.mcp_journey) || '043' }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-wpf-provider' && inputs.mcp_journey != 'prompt-clipboard' && inputs.scope != 'provider-clipboard' && inputs.mcp_journey != 'prompt-step-console' && !(inputs.scope == 'preflight' && inputs.mcp_journey == 'prompt-remaining-console' && inputs.mcp_console_cases == 'trace')
-    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON((!inputs.mcp_platform || inputs.mcp_platform == 'all') && '["windows-x64","linux-x64"]' || format('[{0}]', toJSON(inputs.mcp_platform))) }}
-    steps:
-      - name: Check out the exact run source
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Set up the .NET SDKs
-        uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: |
-            8.0.x
-            10.0.x
-
-      - name: Set up Python for the external proof driver
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-
-      - name: Install the repository Python runner
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install uv==0.13.5 psutil==7.2.2
-
-      - name: Install the pinned Windows private-directory API for mux
-        if: runner.os == 'Windows' && (inputs.mcp_journey == 'full' || inputs.mcp_journey == 'mux' || inputs.mcp_journey == 'mux-active' || inputs.mcp_journey == 'mux-other-client-stop')
-        run: python -m pip install pywin32==311
-
-      - name: Verify the affected resource consumers on isolated Windows
-        if: runner.os == 'Windows' && inputs.mcp_journey == 'full'
-        shell: pwsh
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_BreakpointInspection_IdleListClearAndSubscription|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList|FullyQualifiedName~LegacyCompat_StateResource_ExitedThreadEventPrunesRetainedList|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources|FullyQualifiedName~LegacyLaunchProgressTests|FullyQualifiedName~LegacyBuildLogRelayTests|FullyQualifiedName~NetCoreDbgSessionTests.BuildRunner_'
-
-      - name: Check released completion accounting without opening a target
-        if: runner.os == 'Windows' && inputs.mcp_journey == 'encoding'
-        shell: pwsh
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~LegacyResultEncodingTests'
-
-      - name: Verify breakpoint observation and adjacent resource behavior
-        if: runner.os == 'Windows' && inputs.mcp_journey == 'breakpoints'
-        shell: pwsh
-        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyCompat_BreakpointInspection|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_StateResource_ReportsEmptyThreadsBeforeFirstReadThenObservedList'
-
-      - name: Verify rendered prompt evidence reconstruction
-        if: inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-snapshot-console'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install pytest==9.0.2
-          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_examples.py
-
-      - name: Verify rendered function breakpoint evidence reconstruction
-        if: inputs.mcp_journey == 'prompt-function-console'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install pytest==9.0.2
-          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_examples.py -k rendered_function
-
-      - name: Verify rendered Exception prompt evidence reconstruction
-        if: inputs.mcp_journey == 'prompt-exception-console'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install pytest==9.0.2
-          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_exception.py
-
-      - name: Verify target-free catalog and prompt evidence reconstruction
-        if: inputs.mcp_journey == 'prompt-pagination' || inputs.mcp_journey == 'catalog-guidance'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          python -m pip install pytest==9.0.2
-          python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_pagination.py
-
-      - name: Run the installed content diagnostic
-        shell: pwsh
-        env:
-          NCD_043_CONSOLE_CASES: ${{ inputs.mcp_console_cases }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $consoleArgs = @()
-          if (-not [string]::IsNullOrWhiteSpace($env:NCD_043_CONSOLE_CASES)) {
-            foreach ($case in $env:NCD_043_CONSOLE_CASES.Split(',')) {
-              $consoleArgs += '--console-case', $case.Trim()
-            }
-          }
-          python -m tests.native_protocol_content_runner --journey ${{ inputs.mcp_journey }} --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT @consoleArgs
-
-      - name: Read the archive this run wrote
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $owned = Join-Path $env:RUNNER_TEMP "ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          if (-not (Test-Path -LiteralPath $owned -PathType Container)) {
-            throw "This run wrote no archive: $owned"
-          }
-          Write-Host "Archive for this run is $owned"
-
-      - name: Retain the diagnostic archive
-        if: success()
-        uses: actions/upload-artifact@v7
-        with:
-          name: diagnostic-NCD-${{ env.NCD_043_ARCHIVE_LABEL }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: error
-          overwrite: false
-
-      - name: Read back the archived summary
-        if: success()
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $owned = Join-Path $env:RUNNER_TEMP "ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          Get-ChildItem -LiteralPath $owned -File | Select-Object -ExpandProperty Name
-          Get-Content -LiteralPath (Join-Path $owned 'summary.json') -Raw
-
-      - name: Retain the partial archive of a failed run
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: incomplete-NCD-${{ env.NCD_043_ARCHIVE_LABEL }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-${{ env.NCD_043_ARCHIVE_LABEL }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: ignore
-          overwrite: false
-
-      - name: Verify direct trace reset, retained ownership and uncertain writes
-        if: ${{ !cancelled() && inputs.mcp_journey == 'prompt-remaining-console' && (!inputs.mcp_console_cases || contains(inputs.mcp_console_cases, 'trace')) }}
-        run: >-
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear|FullyQualifiedName~LegacyCompat_Hygiene_ScopedCleanupRemovesDirectPointsOnlyInTargetFile|FullyQualifiedName~LegacyCompat_Hygiene_DisabledBreakpointCleanupReportsRemainingWithoutEffects'
 
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
