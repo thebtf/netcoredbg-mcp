@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PurePath
 
 import psutil
 
@@ -51,7 +51,7 @@ RESTORE_V2_SEEDS = {
 }
 
 
-def plan_source(path: Path, kind: str) -> dict:
+def plan_source(path: PurePath, kind: str) -> dict:
     return {"kind": "file", "path": str(path), "format": kind}
 
 
@@ -77,7 +77,7 @@ def validation_error(data: dict, source: dict | None, refusal: str | None = None
     return None
 
 
-def result_error(data: dict, run_id: str, marker: Path, value: str) -> str | None:
+def result_error(data: dict, run_id: str, marker: PurePath, value: str) -> str | None:
     if data.get("final") is not True or data.get("run_id") != run_id or data.get("status") != "PASS":
         return "durable result did not finish successfully for the returned run ID"
     try:

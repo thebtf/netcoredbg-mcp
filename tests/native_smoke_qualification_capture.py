@@ -24,6 +24,7 @@ from .installed_python_reference import DIGEST, REFERENCE, RELEASE
 from .native_expression_family import consumer_family, family_empty
 from .native_install_journey import private_env
 from .native_instrumentation_runner import FIXTURE as TRACE_FIXTURE
+from .native_smoke_plan_replay import replay_extra_files, replay_plan_files
 from .native_smoke_probe_profiles import RUN_PROBE, VALIDATE_PROBE
 
 CARD = "NCD-044"
@@ -381,7 +382,8 @@ def capture(platform: str, stamp: dict, root: Path) -> int:
             manifest["scenarios"][scenario] = {"sides": sides}
             for side in SIDES:
                 path = archive / side
-                cell = sides[side] = {"evidence": path.relative_to(evidence).as_posix()}
+                cell: dict = {"evidence": path.relative_to(evidence).as_posix()}
+                sides[side] = cell
                 try:
                     with (archive / f"{side}-worker.log").open("xb") as log:
                         child = subprocess.run([sys.executable, "-B", "-m", MODULE, platform, "--observe", scenario, side],
@@ -399,6 +401,10 @@ def capture(platform: str, stamp: dict, root: Path) -> int:
                         cell["issues"].append(observation["failure"])
                     if child.returncode or cell["issues"] or any(cell["rowErrors"].values()):
                         failures.append(f"{scenario}/{side}: see the worker, observation and raw frames")
+                    elif scenario == "plan-files":
+                        cell["replayedRequests"] = replay_plan_files(path, platform)
+                    elif scenario == "plan-file-supplement":
+                        cell["replayedRequests"] = replay_extra_files(path, platform)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     cell["captureError"] = error_text(exc)
                     failures.append(f"{scenario}/{side}: {cell['captureError']}")
