@@ -105,7 +105,7 @@ public sealed class NativeTextKeysTests
             var key = Expression.Parameter(raw[0], "key");
             var encoding = Expression.Call(Expression.Convert(Expression.Property(key, "Encoding"), typeof(object)), nameof(ToString), Type.EmptyTypes);
             var code = Expression.Property(key, "Value");
-            return raw.Length == 2 ? Expression.Lambda(type, Expression.Invoke(Expression.Constant(callback), encoding, code), key).Compile() :
+            return type.GetGenericTypeDefinition() == typeof(Func<,>) ? Expression.Lambda(type, Expression.Invoke(Expression.Constant(callback), encoding, code), key).Compile() :
                 Expression.Lambda(type, Expression.Invoke(Expression.Constant(callback), encoding, code, Up), key, Up).Compile();
         }
         try
