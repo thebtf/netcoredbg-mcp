@@ -846,7 +846,8 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
     settings = {"evidence": True, "format": "png", "compositor_fallback": True}
     diagnostic = args.raster_compositor == "diagnostic"
     stock = args.raster_compositor == "stock"
-    bridge_sha = digest(args.bridge.with_name("FlaUIBridge.dll"))
+    bridge_image = args.bridge.with_name("FlaUIBridge.dll") if diagnostic else args.bridge
+    bridge_sha = digest(bridge_image)
 
     async def launch(fixture, env):
         started = envelope(await tool_call(wire, "start_debug", program=str(fixture), cwd=str(fixture.parent),
