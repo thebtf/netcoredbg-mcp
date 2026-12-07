@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
+  ${{ inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
       inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
       inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
@@ -110,6 +111,7 @@ on:
             qualification,
             preflight,
             console-qualification,
+            console-qualification-continue,
             winforms-modal,
             owned-reads,
             monitor-lifetime,
@@ -259,8 +261,8 @@ permissions:
 
 jobs:
   console-qualification:
-    name: NCD-043 console qualification / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'console-qualification'
+    name: NCD-043 console ${{ inputs.scope == 'console-qualification' && 'qualification' || 'qualification continuation' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && (inputs.scope == 'console-qualification' || inputs.scope == 'console-qualification-continue')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 25
     strategy:
@@ -271,6 +273,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
+          # The installed Python reference reads dependency files from its pinned historical commit.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
@@ -283,19 +287,30 @@ jobs:
       - name: Install proof tools and the direct Python prompt reference
         run: python -m pip install uv==0.13.5 psutil==7.2.2 .
       - name: Verify exact prompt rendering and refusals
+        if: inputs.scope == 'console-qualification'
         run: >-
           dotnet test tests/dotnet/NetCoreDbg.Mcp.Host.PromptTests/NetCoreDbg.Mcp.Host.PromptTests.csproj
           --filter 'FullyQualifiedName~PromptRenderingTests|FullyQualifiedName~PromptLineEndingTests|FullyQualifiedName~PromptErrorParityTests'
       - name: Verify affected wire, progress and resource contracts
+        if: inputs.scope == 'console-qualification'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~LegacyResultEncodingTests|FullyQualifiedName~LegacyBuildLogRelayTests|FullyQualifiedName~LegacyExecutionProgressTests|FullyQualifiedName~LegacyLaunchProgressTests|FullyQualifiedName~LegacyCompat_BreakpointInspection|FullyQualifiedName~LegacyCompat_BreakpointClear_|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_StateResource_|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources'
       - name: Verify theme argument validation and idle refusal without a target
-        if: runner.os == 'Windows'
+        if: inputs.scope == 'console-qualification' && runner.os == 'Windows'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --no-build --filter FullyQualifiedName~LegacyTheme_ValidatesBeforeRefusingIdle
+      - name: Verify Linux state subscription on adapter EOF
+        id: linux-eof
+        if: inputs.scope == 'console-qualification-continue' && runner.os == 'Linux'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.ModernProtocolContractTests.LegacyCompat_StateResource_ReaderFailureNotifiesSubscriberWithoutTerminalEvent&DisplayName~eof'
+          -- RunConfiguration.TreatNoTestsAsError=true
       - name: Verify installed negotiation, guidance and breakpoint subscription lifecycle
+        if: ${{ !cancelled() && (success() || steps.linux-eof.outcome == 'failure') }}
         shell: pwsh
         run: >-
           python -m tests.native_protocol_content_runner --journey console-qualification
