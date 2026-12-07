@@ -389,11 +389,14 @@ public static partial class GridCommands
     }
 
     private static List<RowMatch> MatchOwnedVisibilityRows(OwnedVisibilityView view, int? rowIndex, string? rowKey,
-        List<string> identity, bool includeKey = false) => view.Rows.Where(match =>
-            (rowIndex is int index && IntValue(match.Row["row_index"]) == index) ||
-            ((rowIndex is null || includeKey) && !string.IsNullOrEmpty(rowKey) &&
-             (RowMatchesKey(match.Row, rowKey) || (!includeKey && OwnedVisibilityIdentity(match.Row, identity) == rowKey))))
-        .ToList();
+        List<string> identity, bool includeKey = false) => view.Rows
+        .Where(match => MatchesOwnedVisibilityRow(match.Row, rowIndex, rowKey, identity, includeKey)).ToList();
+
+    private static bool MatchesOwnedVisibilityRow(JsonObject row, int? rowIndex, string? rowKey,
+        List<string> identity, bool includeKey) =>
+        (rowIndex is int index && IntValue(row["row_index"]) == index) ||
+        ((rowIndex is null || includeKey) && !string.IsNullOrEmpty(rowKey) &&
+         (RowMatchesKey(row, rowKey) || (!includeKey && OwnedVisibilityIdentity(row, identity) == rowKey)));
 
     private static bool SameOwnedVisibilityRow(JsonObject before, JsonObject after) =>
         JsonNode.DeepEquals(before["automation_id"], after["automation_id"]) &&

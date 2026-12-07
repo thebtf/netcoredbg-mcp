@@ -19,18 +19,14 @@ public sealed class NativeUiGridContractTests
     public void BoundedGridScanSkipsSyntheticKeyButFindsTheSameRealAutomationId()
     {
         var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
-        var match = grid.GetNestedType("RowMatch", BindingFlags.NonPublic)!;
-        var view = grid.GetNestedType("OwnedVisibilityView", BindingFlags.NonPublic)!;
+        var matches = grid.GetMethod("MatchesOwnedVisibilityRow", Static)!;
         var anonymousRow = Parse("""{"row_index":7,"cells":{}}""");
         var actualRow = Parse("""{"row_index":120,"automation_id":"row:7","cells":{}}""");
-        var rows = Array.CreateInstance(match, 2);
-        rows.SetValue(Activator.CreateInstance(match, [null, anonymousRow, null]), 0);
-        rows.SetValue(Activator.CreateInstance(match, [null, actualRow, null]), 1);
-        var snapshot = Activator.CreateInstance(view, 150, rows, new JsonObject());
-        var search = grid.GetMethod("MatchOwnedVisibilityRows", Static)!;
-        var matches = (System.Collections.IEnumerable)search.Invoke(null, [snapshot, null, "row:7", new List<string>(), true])!;
-        var found = Assert.Single(matches.Cast<object>());
-        Assert.Same(actualRow, match.GetProperty("Row")!.GetValue(found));
+        var identityColumns = new List<string>();
+
+        Assert.False((bool)matches.Invoke(null, [anonymousRow, null, "row:7", identityColumns, true])!);
+        Assert.True((bool)matches.Invoke(null, [actualRow, null, "row:7", identityColumns, true])!);
+        Assert.True((bool)matches.Invoke(null, [anonymousRow, null, "row:7", identityColumns, false])!);
     }
 
     [Fact]
