@@ -13,7 +13,7 @@ internal sealed class PointerScene
 {
     private const int Capacity = 256;
     private readonly record struct Packet(long Sequence, string Kind, int ClientX, int ClientY,
-        int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta);
+        int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta, long Signature);
     private readonly Queue<Packet> _packets = new(Capacity);
     private readonly Button _button = new() { Content = "Pointer target", Width = 120, Height = 32 };
     private readonly ScrollViewer _scroll = new()
@@ -83,7 +83,8 @@ internal sealed class PointerScene
         var screen = wheel ? original : other;
         if (_packets.Count == Capacity) _packets.Dequeue();
         _packets.Enqueue(new Packet(++_last, kind, client.X, client.Y, screen.X, screen.Y, mapped,
-            GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0));
+            GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0,
+            GetMessageExtraInfo().ToInt64()));
         return IntPtr.Zero;
     }
 
@@ -103,7 +104,8 @@ internal sealed class PointerScene
                 ["dpi"] = p.Dpi,
                 ["left"] = p.Left,
                 ["right"] = p.Right,
-                ["delta"] = p.Delta
+                ["delta"] = p.Delta,
+                ["signature"] = p.Signature
             });
         return new JsonObject
         {
@@ -114,6 +116,9 @@ internal sealed class PointerScene
             ["dropped"] = _last - rows.Count,
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
+            ["dpi"] = GetDpiForWindow(_hwnd),
+            ["foregroundHwnd"] = DiscoveryContract.HandleText(GetForegroundWindow()),
+            ["buttonPoint"] = _button.IsLoaded ? ButtonPoint() : null,
             ["scrollOffset"] = _scroll.VerticalOffset,
             ["scrollExtent"] = _scroll.ScrollableHeight,
             ["scrollViewport"] = _scroll.ViewportHeight,
@@ -123,9 +128,21 @@ internal sealed class PointerScene
         };
     }
 
+    private JsonObject ButtonPoint()
+    {
+        var point = _button.PointToScreen(new Point(_button.ActualWidth / 2, _button.ActualHeight / 2));
+        return new JsonObject { ["x"] = (int)Math.Round(point.X), ["y"] = (int)Math.Round(point.Y) };
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct PixelPoint { internal int X, Y; }
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
+
+    // The disposable receiver grants the next helper ordinary activation only while it owns foreground.
+    internal bool AllowFlashActivation() => GetForegroundWindow() == _hwnd && AllowSetForegroundWindow(uint.MaxValue);
 }

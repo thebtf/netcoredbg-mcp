@@ -35,6 +35,7 @@ internal sealed class DiscoveryScene
     private int _namedInvocations, _replacementInvocations, _duplicateInvocations, _namedPointerDown, _namedKeyDown;
     private bool _replacedNamedButton;
     private int _decoyStateChanges;
+    private bool? _physicalActivationAllowed;
     private HostedForegroundGuard? _foregroundGuard;
 
     private string _rejectionReason = string.Empty;
@@ -62,7 +63,10 @@ internal sealed class DiscoveryScene
     {
         _directory = directory;
         if (decoy)
+        {
             _decoy = new DecoySceneState();
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS") == "1") _pointer = new PointerScene();
+        }
         else if (focus)
             _focus = new FocusSceneState();
         else if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_POINTER") == "1")
@@ -99,6 +103,7 @@ internal sealed class DiscoveryScene
         {
             _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, 320);
             if (HostedForegroundGuard.Enabled("background-target")) _main.ShowActivated = false;
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1") _main.ShowActivated = false;
             _main.Show();
             _main.UpdateLayout();
             _focus?.Start(_main);
@@ -392,6 +397,7 @@ internal sealed class DiscoveryScene
             if (command.Action == DiscoveryContract.Sample)
             {
                 _decoy.AcknowledgeSample(command.Sequence);
+                _physicalActivationAllowed = _pointer?.AllowFlashActivation();
                 Publish(force: true);
                 return true;
             }
@@ -711,6 +717,13 @@ internal sealed class DiscoveryScene
                 snapshot["dpi"] = FocusSceneState.DpiOf(window);
             }
             if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
+            if (_pointer is not null)
+            {
+                var witness = _pointer.Snapshot();
+                witness["seq"] = snapshot["seq"]!.DeepClone();
+                snapshot["pointer"] = witness;
+                snapshot["activationAllowed"] = _physicalActivationAllowed;
+            }
             _writer.Write(snapshot, force);
             return;
         }
