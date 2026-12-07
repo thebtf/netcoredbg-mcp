@@ -67,6 +67,54 @@ public sealed class RegistryShutdownContractTests
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateOwnedWitness(SafeProcessHandle process, uint exitCode);
 
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true)]
+    private static extern nint OpenPidfd(nint syscall, int pid, uint flags);
+
+    [DllImport("libc", EntryPoint = "poll", SetLastError = true)]
+    private static extern int Poll(ref PollDescriptor descriptor, nuint count, int timeoutMs);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PollDescriptor
+    {
+        public int FileDescriptor;
+        public short Events;
+        public short ReturnedEvents;
+    }
+
+    private static SafeFileHandle OpenLinuxControlledWitness(int pid, long? expectedStartTicks)
+    {
+        const int pidfdOpenSyscall = 434;
+        var descriptor = OpenPidfd(pidfdOpenSyscall, pid, 0);
+        Assert.True(descriptor >= 0, $"pidfd_open failed: {Marshal.GetLastWin32Error()}");
+        var handle = new SafeFileHandle(descriptor, ownsHandle: true);
+        try
+        {
+            // The pidfd must still be live after the stat read so that PID reuse cannot swap the witness.
+            Assert.Equal(Assert.IsType<long>(expectedStartTicks), ControlledLinuxBirth.Read(pid));
+            Assert.False(PollLinuxExit(handle, 0));
+            return handle;
+        }
+        catch
+        {
+            handle.Dispose();
+            throw;
+        }
+    }
+
+    private static bool PollLinuxExit(SafeFileHandle handle, int timeoutMs)
+    {
+        const short pollIn = 1;
+        const short pollHangup = 16;
+        const short exitEvents = pollIn | pollHangup;
+        var descriptor = new PollDescriptor { FileDescriptor = handle.DangerousGetHandle().ToInt32(), Events = pollIn };
+        var result = Poll(ref descriptor, 1, timeoutMs);
+        Assert.True(result >= 0, $"pidfd poll failed: {Marshal.GetLastWin32Error()}");
+        if (result == 0) return false;
+        Assert.True(descriptor.ReturnedEvents != 0 && (descriptor.ReturnedEvents & ~exitEvents) == 0,
+            $"Unexpected pidfd events: {descriptor.ReturnedEvents}");
+        return true;
+    }
+
     private static SafeProcessHandle OpenControlledWitness(int pid, long? expectedStartTicks)
     {
         var handle = OpenProcess(0x00101000, false, checked((uint)pid));
@@ -5470,12 +5518,15 @@ public sealed class RegistryShutdownContractTests
         using (var deadline = new CancellationTokenSource(ObservationTimeout))
             await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
         var birth = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "startup");
-        using var adapter = Process.GetProcessById(Assert.IsType<int>(birth.ProcessId));
-        Assert.Equal(birth.ProcessStartTimeUtcTicks, adapter.StartTime.ToUniversalTime().Ticks);
+        var adapterPid = Assert.IsType<int>(birth.ProcessId);
+        using var adapter = OperatingSystem.IsWindows() ? Process.GetProcessById(adapterPid) : null;
+        using var adapterPidfd = OperatingSystem.IsLinux() ? OpenLinuxControlledWitness(adapterPid, birth.LinuxStartTicks) : null;
+        if (adapter is not null)
+            Assert.Equal(birth.ProcessStartTimeUtcTicks, adapter.StartTime.ToUniversalTime().Ticks);
         var before = await Call("cleanup_processes", new JsonObject(), "inventory-before");
         Assert.True((bool?)before["data"]?["observations_complete"], before.ToJsonString());
         Assert.Contains(Assert.IsType<JsonArray>(before["data"]?["processes"]), entry =>
-            (int?)entry?["pid"] == adapter.Id && (string?)entry?["session_id"] == originalSession && (bool?)entry?["alive"] == true);
+            (int?)entry?["pid"] == adapterPid && (string?)entry?["session_id"] == originalSession && (bool?)entry?["alive"] == true);
 
         var result = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", new JsonObject { ["plan"] = plan }, "start");
         if (durable)
@@ -5494,12 +5545,15 @@ public sealed class RegistryShutdownContractTests
         Assert.True((int?)assertion?["result"]?["count"] > 0, result.ToJsonString());
         Assert.Equal(mixedFailure ? 2 : 1, failures.Count);
         if (mixedFailure) Assert.Contains(failures, failure => (string?)failure?["kind"] == "fixture.restore");
-        Assert.False(adapter.HasExited);
+        Assert.False(adapterPidfd is not null ? PollLinuxExit(adapterPidfd, 0) : adapter!.HasExited);
         Assert.Equal(originalSession, harness.LegacySessionId);
 
         var stopped = await Call("stop_debug", new JsonObject(), "stop-original");
         Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
-        await adapter.WaitForExitAsync().WaitAsync(ObservationTimeout);
+        if (adapterPidfd is not null)
+            Assert.True(PollLinuxExit(adapterPidfd, (int)ObservationTimeout.TotalMilliseconds), "The original Linux adapter did not exit.");
+        else
+            await adapter!.WaitForExitAsync().WaitAsync(ObservationTimeout);
         Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "request" && entry.Command == "disconnect");
         var after = await Call("cleanup_processes", new JsonObject(), "inventory-after");
         Assert.True((bool?)after["data"]?["observations_complete"], after.ToJsonString());
