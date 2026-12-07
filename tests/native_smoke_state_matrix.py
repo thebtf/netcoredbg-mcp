@@ -285,7 +285,7 @@ PHASE_WAIT_MS = 4000
 PHASE_FIELDS = ("generation", "tag")
 
 
-def make_phase_plan(marker: Path) -> dict:
+def make_phase_plan(marker: Path, expected_generation: str) -> dict:
     return {
         "schema": "netcoredbg.runtime_smoke.v2",
         "name": "Headless smoke file phases",
@@ -294,7 +294,8 @@ def make_phase_plan(marker: Path) -> dict:
             "action": {"kind": "wait", "idle_ms": PHASE_WAIT_MS},
             "settle": {"idle_ms": 0},
             "probes": [{"kind": "file.json", "name": key, "jsonpath": f"$.{key}",
-                        "phase": "both", "path": str(marker)} for key in PHASE_FIELDS],
+                        "phase": "both", "path": str(marker),
+                        **({"expected": expected_generation} if key == "generation" else {})} for key in PHASE_FIELDS],
         }]}],
     }
 
@@ -363,6 +364,9 @@ def phase_errors(frames: list[dict], row: dict, marker: Path, plan_path: Path) -
                 or not all(isinstance(value, str) and value for state in (before, after) for value in state.values())
                 or len(set((*before.values(), *after.values()))) != 4):
             return errors + ["disk observations did not contain distinct generation and tag values"]
+        expected_generation = row["expectedGeneration"]
+        if expected_generation != after["generation"]:
+            errors.append("the final on-disk generation did not match the declared expectation")
         if row["publishedFile"] != after:
             errors.append("the terminal file differed from the independently published replacement")
         (case,) = result["cases"]
@@ -398,6 +402,8 @@ def phase_errors(frames: list[dict], row: dict, marker: Path, plan_path: Path) -
                         or probe["path"] != f"file.json.{key}" or probe["jsonpath"] != f"$.{key}"
                         or not smoke.same_path(probe["resolved_path"], marker) or probe["value"] != state[key]):
                     errors.append(f"{phase} {key} did not observe the independently recorded value of the same file")
+                if key == "generation" and probe.get("expected") != expected_generation:
+                    errors.append(f"{phase} generation did not retain the declared final expectation")
         maps["diff"] = {key: {"from": value, "to": maps["after"][key]} for key, value in maps["before"].items()}
         for name, projection in (("transition", transition), ("case", case)):
             if any(projection.get(key) != value for key, value in maps.items()):
@@ -411,7 +417,8 @@ async def exercise_phases(peer: smoke.Peer, project: Path, evidence: Path, row: 
     evidence.mkdir()
     marker = project / "phase-state.json"
     plan_path = project / "phase-plan.json"
-    pair.save(plan_path, make_phase_plan(marker))
+    expected_generation = row["expectedGeneration"] = uuid.uuid4().hex
+    pair.save(plan_path, make_phase_plan(marker, expected_generation))
     shutil.copyfile(plan_path, evidence / "plan.json")
     pair.save(marker, {key: uuid.uuid4().hex for key in PHASE_FIELDS})
     shutil.copyfile(marker, evidence / "before.json")
@@ -428,7 +435,7 @@ async def exercise_phases(peer: smoke.Peer, project: Path, evidence: Path, row: 
     if run_id:
         await asyncio.sleep(max(0, row["dispatchAt"] + 1.35 - time.monotonic()))
         staged = marker.with_suffix(".staged")
-        pair.save(staged, {key: uuid.uuid4().hex for key in PHASE_FIELDS})
+        pair.save(staged, {"generation": expected_generation, "tag": uuid.uuid4().hex})
         shutil.copyfile(staged, evidence / "published.json")
         row["publishedFile"] = json.loads((evidence / "published.json").read_bytes())
         row["replaceStartedAt"] = time.monotonic()

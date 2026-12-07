@@ -276,7 +276,8 @@ def phase_evidence():
                   "generated_case_count": 0, "plan_source": source}
     admission = {"run_id": "one-run", "final": False, "validation": validation}
     probes = {phase: [{"name": key, "kind": "file.json", "status": "PASS", "path": f"file.json.{key}",
-                       "jsonpath": f"$.{key}", "resolved_path": str(marker), "value": value}
+                       "jsonpath": f"$.{key}", "resolved_path": str(marker), "value": value,
+                       **({"expected": final[key]} if key == "generation" else {})}
                       for key, value in state.items()]
               for phase, state in (("before", initial), ("after", final))}
     snapshots = {"before": {"file.json.generation": "first-generation", "file.json.tag": "first-tag"},
@@ -299,7 +300,7 @@ def phase_evidence():
             {"direction": "received", "text": json.dumps({"jsonrpc": "2.0", "id": id_,
                                                            "result": {"structuredContent": {"data": data}}}) + "\n"},
         ]
-    row = {"beforeValidation": initial, "afterValidation": initial,
+    row = {"beforeValidation": initial, "afterValidation": initial, "expectedGeneration": final["generation"],
            "validationElapsed": 0.01, "terminalFile": final, "publishedFile": final, "dispatchAt": 10.0, "admittedAt": 10.1,
            "replaceStartedAt": 11.4, "replaceEndedAt": 11.41, "resultDispatchAt": 14.6, "terminalAt": 14.7}
     return frames, row, marker, plan_path
@@ -307,12 +308,12 @@ def phase_evidence():
 
 def test_phase_journey_plan_and_matching_public_evidence(phase_evidence):
     _, row, marker, _ = phase_evidence
-    plan = matrix.make_phase_plan(marker)
-    probes = plan["cases"][0]["transitions"][0]["probes"]
-    assert [probe["phase"] for probe in probes] == ["both", "both"]
-    assert {probe["path"] for probe in probes} == {str(marker)}
-    assert not any(value in json.dumps(plan) for key in ("beforeValidation", "terminalFile")
-                   for value in row[key].values())
+    plan = matrix.make_phase_plan(marker, row["expectedGeneration"])
+    generation, tag = plan["cases"][0]["transitions"][0]["probes"]
+    assert generation["expected"] == row["terminalFile"]["generation"] != row["beforeValidation"]["generation"]
+    assert "expected" not in tag and {generation["phase"], tag["phase"]} == {"both"}
+    assert {generation["path"], tag["path"]} == {str(marker)}
+    assert row["terminalFile"]["tag"] not in json.dumps(plan)
     assert matrix.phase_errors(*phase_evidence) == []
 
 
@@ -325,7 +326,8 @@ def test_phase_journey_allows_wire_order_with_same_tick_receipts(phase_evidence)
     assert matrix.phase_errors(frames, row, marker, plan_path)
 
 
-@pytest.mark.parametrize("change", ["same-sample", "reversed", "phase-label", "foreign-path", "missing-diff",
+@pytest.mark.parametrize("change", ["same-sample", "reversed", "phase-label", "early-expectation-failure",
+                                    "missing-expectation", "foreign-path", "missing-diff",
                                     "case-diff-elided", "foreign-run", "validator-action", "validator-run",
                                     "reordered-replies", "duplicate-reply", "missing-inbound", "extra-result",
                                     "early-publication", "late-publication", "validation-mutated-file",
@@ -343,6 +345,10 @@ def test_phase_journey_rejects_false_evidence(phase_evidence, change):
         probes["before"], probes["after"] = probes["after"], probes["before"]
     elif change == "phase-label":
         probes["after"][0]["phase"] = "before"
+    elif change == "early-expectation-failure":
+        probes["before"][0]["status"] = "FAIL"
+    elif change == "missing-expectation":
+        del probes["before"][0]["expected"]
     elif change == "foreign-path":
         probes["after"][0]["resolved_path"] = str(marker.with_name("other.json"))
     elif change == "missing-diff":
