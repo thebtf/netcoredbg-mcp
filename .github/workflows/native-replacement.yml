@@ -74,6 +74,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-operations' && 'Installed smoke operations / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-assembled' && 'Assembled installed smoke diagnostic / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-assertions' && 'Smoke file assertions / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-compatibility-controls' && 'Smoke compatibility controls / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-case-trace-cleanup' && 'Installed native case trace guard / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-root-trace-cleanup' && 'Installed exact-ID root trace cleanup / NCD-044' ||
@@ -165,6 +166,7 @@ on:
             values-controls,
             smoke-plan-files,
             smoke-compatibility-controls,
+            smoke-file-assertions,
             smoke-package-profiles,
             smoke-package-operations,
             smoke-package-assembled,
@@ -1097,9 +1099,9 @@ jobs:
 
   smoke-compatibility-controls:
     name: ${{ inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
-    timeout-minutes: ${{ inputs.scope == 'smoke-compatibility-controls' && 8 || 20 }}
+    timeout-minutes: ${{ (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls') && 8 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1108,7 +1110,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: ${{ inputs.scope == 'smoke-compatibility-controls' && '1' || '0' }}
+          fetch-depth: ${{ (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls') && '1' || '0' }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
@@ -1116,15 +1118,15 @@ jobs:
             8.0.x
             10.0.x
       - name: Verify the changed v1 and v2 plan behavior and shared consumers
-        if: inputs.scope == 'smoke-compatibility-controls'
+        if: (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls')
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacySmokeFileOperandTests|FullyQualifiedName~LegacySmokeHeadlessAppDiagnosticsTests|FullyQualifiedName~LegacyRuntimeSmoke_V1NamedOperationsObserveAndStopOriginalDebugger|FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateUsesCurrentFrameAndReportsCancelledOutcomeUnknown|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateBudgetExpiryDoesNotClaimCleanOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LinuxFileObservationWorkerTests'
+          --filter '${{ inputs.scope == 'smoke-file-assertions' && 'FullyQualifiedName~LegacySmokeFileOperandTests.FileJson_AssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence' || 'FullyQualifiedName~LegacySmokeFileOperandTests|FullyQualifiedName~LegacySmokeHeadlessAppDiagnosticsTests|FullyQualifiedName~LegacyRuntimeSmoke_V1NamedOperationsObserveAndStopOriginalDebugger|FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateUsesCurrentFrameAndReportsCancelledOutcomeUnknown|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateBudgetExpiryDoesNotClaimCleanOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LinuxFileObservationWorkerTests' }}'
           --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
           --logger 'trx;LogFileName=smoke-compatibility-controls.trx'
       - name: Retain the exact scoped test result
-        if: always() && inputs.scope == 'smoke-compatibility-controls'
+        if: always() && (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls')
         uses: actions/upload-artifact@v7
         with:
           name: smoke-compatibility-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
