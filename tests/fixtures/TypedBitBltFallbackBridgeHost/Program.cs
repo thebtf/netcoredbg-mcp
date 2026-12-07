@@ -199,15 +199,17 @@ internal static class Program
             IntPtr hwnd,
             uint expectedProcessId,
             IntPtr requiredForeground,
-            uint requiredForegroundProcessId) =>
+            uint requiredForegroundProcessId,
+            ForegroundActivationPolicy policy) =>
             ObserveNative("ActivateForegroundVerified", new
             {
                 hwnd = hwnd.ToInt64(),
                 expectedProcessId,
                 requiredForeground = requiredForeground.ToInt64(),
                 requiredForegroundProcessId,
+                policy = policy.ToString(),
             }, () => _native.ActivateForegroundVerified(
-                hwnd, expectedProcessId, requiredForeground, requiredForegroundProcessId));
+                hwnd, expectedProcessId, requiredForeground, requiredForegroundProcessId, policy));
 
         public bool SetForegroundWindow(IntPtr hwnd) => _native.SetForegroundWindow(hwnd);
 

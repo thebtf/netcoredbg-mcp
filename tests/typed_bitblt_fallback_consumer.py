@@ -445,6 +445,7 @@ async def _run_case(
                             "expected_physical_height": expected_height,
                         }
                     )
+                screenshot = None
                 if compositor_case:
                     evidence["compositor_result"] = await _exercise_compositor(
                         session,
@@ -456,7 +457,8 @@ async def _run_case(
                     )
                     response = {}
                 else:
-                    response = await _call(session, "ui_take_screenshot", screenshot_arguments)
+                    screenshot = await session.call_tool("ui_take_screenshot", screenshot_arguments)
+                    response = _payload(screenshot)
 
                 if expected in {"control", "fallback", "ordinary_fallback"}:
                     _assert_bridge_artifact_identity(
@@ -541,6 +543,31 @@ async def _run_case(
                     ), response
                     assert response.get("physical_target", {}).get("status") == "mismatch", response
                     _assert_no_persistence(case_root, response)
+                    if expected == "dimension_mismatch":
+                        _assert_bridge_artifact_identity(
+                            response.get("bridge_assembly"),
+                            bridge_identity_path,
+                            bridge_identity_sha256,
+                            response=response,
+                        )
+                        assert response.get("method") == "BitBlt", response
+                        assert response.get("evidence_grade") == "preview_only", response
+                        foreground = response["foreground"]
+                        assert foreground["activation"]["verified"] is True, foreground
+                        assert foreground["restoration"]["verified"] is True, foreground
+                        assert foreground["restoration"]["foreground_hwnd"] == foreground_before
+                        assert _foreground_hwnd() == foreground_before, foreground
+                        assert screenshot is not None
+                        images = [
+                            part for part in screenshot.content if isinstance(part, ImageContent)
+                        ]
+                        assert len(images) == 1 and images[0].mimeType == "image/webp", response
+                        preview_bytes = base64.b64decode(images[0].data, validate=True)
+                        with Image.open(io.BytesIO(preview_bytes)) as preview:
+                            preview.load()
+                            assert preview.format == "WEBP", response
+                            assert preview.width == response["preview_width"], response
+                            assert preview.width > 0 and preview.height > 0, response
                 elif expected in {"final_black", "ordinary_final_black"}:
                     assert response.get("classification") == "PROBABLE_BLACK_FRAME", response
                     _assert_no_persistence(case_root, response)

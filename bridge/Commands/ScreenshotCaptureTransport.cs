@@ -20,6 +20,12 @@ internal readonly record struct CaptureSnapshot(
     internal int RasterHeight => WindowBottom - WindowTop;
 }
 
+internal enum ForegroundActivationPolicy
+{
+    GuardedNative,
+    LegacyBridge,
+}
+
 internal readonly record struct ForegroundTransition(bool Attempted, bool SetForegroundReturned, bool Verified);
 
 internal sealed record CompositorCapture(
@@ -45,7 +51,8 @@ internal interface IScreenshotCaptureTransport
         IntPtr hwnd,
         uint expectedProcessId,
         IntPtr requiredForeground,
-        uint requiredForegroundProcessId);
+        uint requiredForegroundProcessId,
+        ForegroundActivationPolicy policy);
     bool SetForegroundWindow(IntPtr hwnd);
 
     // Test transports without a policy observation fail closed for guarded capture.
@@ -281,7 +288,8 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
         IntPtr hwnd,
         uint expectedProcessId,
         IntPtr requiredForeground,
-        uint requiredForegroundProcessId)
+        uint requiredForegroundProcessId,
+        ForegroundActivationPolicy policy)
     {
         if (expectedProcessId == 0 ||
             !TryGetWindowIdentity(hwnd, out var targetThread, out var targetProcessId) ||
@@ -326,6 +334,20 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
                 if (!AttachThreadInput(currentThread, targetThread, true))
                     return default;
                 targetAttached = true;
+            }
+
+            if (policy == ForegroundActivationPolicy.LegacyBridge)
+            {
+                RestoreWindow(hwnd);
+                BringWindowToTop(hwnd);
+                var firstSetForegroundReturned = NativeSetForegroundWindow(hwnd);
+                if (!WaitForForeground(hwnd))
+                {
+                    RestoreWindow(hwnd);
+                    BringWindowToTop(hwnd);
+                    NativeSetForegroundWindow(hwnd);
+                }
+                return new ForegroundTransition(true, firstSetForegroundReturned, WaitForForeground(hwnd));
             }
 
             if (NativeGetForegroundWindow() != foreground ||

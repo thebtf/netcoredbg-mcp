@@ -582,8 +582,10 @@ public static class ScreenshotCommands
         Action? requireAdmittedWindow,
         Func<bool>? originalOwnerAlive)
     {
+        var guarded = requireAdmittedWindow is not null;
+        var activationPolicy = guarded ? ForegroundActivationPolicy.GuardedNative : ForegroundActivationPolicy.LegacyBridge;
         var savedForeground = CaptureTransport.GetForegroundWindow();
-        if (requireAdmittedWindow is not null && savedForeground == IntPtr.Zero)
+        if (guarded && savedForeground == IntPtr.Zero)
             throw new InvalidOperationException("Typed BitBlt fallback has no restorable foreground window.");
         CaptureSnapshot? savedForegroundSnapshot = savedForeground == IntPtr.Zero
             ? null
@@ -603,7 +605,7 @@ public static class ScreenshotCommands
             ["foreground_hwnd"] = savedForeground.ToInt64(),
             ["verified"] = false,
         };
-        using var savedOwner = requireAdmittedWindow is not null && savedForegroundSnapshot is { } savedIdentity
+        using var savedOwner = guarded && savedForegroundSnapshot is { } savedIdentity
             ? JsonRpcHandler.CaptureConnectedProcess(checked((int)savedIdentity.ProcessId)) : null;
         if (savedForegroundSnapshot is CaptureSnapshot savedForegroundIdentity)
             restoration["process_id"] = checked((int)savedForegroundIdentity.ProcessId);
@@ -617,10 +619,11 @@ public static class ScreenshotCommands
             activationTransition = CaptureTransport.ActivateForegroundVerified(
                 hwnd,
                 strictCaptureTarget.ExpectedProcessId,
-                savedForeground,
-                savedForegroundSnapshot?.ProcessId ?? 0);
+                guarded ? savedForeground : IntPtr.Zero,
+                guarded ? savedForegroundSnapshot?.ProcessId ?? 0 : 0,
+                activationPolicy);
             activation["set_foreground_returned"] = activationTransition.SetForegroundReturned;
-            if (!activationTransition.Verified || !activationTransition.SetForegroundReturned)
+            if (!activationTransition.Verified || (guarded && !activationTransition.SetForegroundReturned))
                 throw new InvalidOperationException("Typed BitBlt fallback could not activate the capture target safely.");
             activation["verified"] = true;
 
@@ -639,8 +642,8 @@ public static class ScreenshotCommands
             EnsureStrictCaptureProcess(fallbackAfter, strictCaptureTarget.ExpectedProcessId);
 
             requireAdmittedWindow?.Invoke();
-            if (fallbackBitmap.Width != fallbackBefore.RasterWidth || fallbackBitmap.Height != fallbackBefore.RasterHeight ||
-                IsProbablyBlackFrame(fallbackBitmap))
+            if (guarded && (fallbackBitmap.Width != fallbackBefore.RasterWidth ||
+                fallbackBitmap.Height != fallbackBefore.RasterHeight || IsProbablyBlackFrame(fallbackBitmap)))
                 throw new InvalidOperationException("Typed BitBlt fallback did not produce a trustworthy window raster.");
 
             var result = new JsonObject { ["width"] = fallbackBitmap.Width, ["height"] = fallbackBitmap.Height };
@@ -671,7 +674,7 @@ public static class ScreenshotCommands
                 ["activation"] = activation,
                 ["restoration"] = restoration,
             };
-            if (requireAdmittedWindow is not null) AddCapturePolicy(result, 0);
+            if (guarded) AddCapturePolicy(result, 0);
             return assemble(EncodePng(fallbackBitmap), AddCaptureProvenance(result, hwnd, fallbackAfter));
         }
         finally
@@ -680,7 +683,7 @@ public static class ScreenshotCommands
             {
                 restoration["verified"] = true;
             }
-            else if (activationTransition.Verified ||
+            else if (!guarded || activationTransition.Verified ||
                 (activationTransition.Attempted && savedForeground != hwnd && CaptureTransport.GetForegroundWindow() == hwnd))
             {
                 if (savedForegroundSnapshot is not CaptureSnapshot restoredForegroundIdentity ||
@@ -697,12 +700,13 @@ public static class ScreenshotCommands
                     savedForeground,
                     restoredForegroundIdentity.ProcessId,
                     hwnd,
-                    printWindowAfter.ProcessId);
+                    printWindowAfter.ProcessId,
+                    activationPolicy);
                 restoration["set_foreground_returned"] = restorationTransition.SetForegroundReturned;
-                if (!restorationTransition.Verified || !restorationTransition.SetForegroundReturned)
+                if (!restorationTransition.Verified || (guarded && !restorationTransition.SetForegroundReturned))
                     throw new InvalidOperationException("Typed BitBlt fallback could not restore foreground safely.");
-                if (CaptureTransport.GetForegroundWindow() != savedForeground ||
-                    (savedOwner is not null && JsonRpcHandler.HasProcessExited(savedOwner)))
+                if (guarded && (CaptureTransport.GetForegroundWindow() != savedForeground ||
+                    (savedOwner is not null && JsonRpcHandler.HasProcessExited(savedOwner))))
                     throw new InvalidOperationException("Typed BitBlt fallback could not verify the restored foreground owner.");
                 restoration["verified"] = true;
             }

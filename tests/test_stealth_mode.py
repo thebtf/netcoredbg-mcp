@@ -446,7 +446,7 @@ def test_bridge_typed_bitblt_fallback_requires_verified_transition_and_safe_rest
     )
     assert (
         activation
-        < fallback_capture.index("if (!activationTransition.Verified || !activationTransition.SetForegroundReturned)")
+        < fallback_capture.index("if (!activationTransition.Verified || (guarded && !activationTransition.SetForegroundReturned))")
         < bitblt
     )
 
@@ -457,7 +457,7 @@ def test_bridge_typed_bitblt_fallback_requires_verified_transition_and_safe_rest
     assert (
         restoration_guard
         < restoration
-        < fallback_capture.index("if (!restorationTransition.Verified || !restorationTransition.SetForegroundReturned)")
+        < fallback_capture.index("if (!restorationTransition.Verified || (guarded && !restorationTransition.SetForegroundReturned))")
     )
     assert (
         "savedForegroundSnapshot is not CaptureSnapshot restoredForegroundIdentity"
@@ -474,7 +474,6 @@ def test_bridge_typed_bitblt_fallback_requires_verified_transition_and_safe_rest
     assert "BringWindowToTop(hwnd);" in transport
     assert "NativeSetForegroundWindow(hwnd)" in transport
     assert "WaitForForeground(hwnd)" in transport
-    assert "if (!WaitForForeground(hwnd))" not in transport
     assert 'result["method"] = "BitBlt";' in fallback_capture
     assert 'result["fallback"] = "flash-focus";' in fallback_capture
     assert 'result["fallback_reason"] = "probable_black_printwindow";' in fallback_capture
@@ -729,9 +728,13 @@ using System.Text.Json;
 using FlaUIBridge;
 using FlaUIBridge.Commands;
 
+var strictTargetType = typeof(ScreenshotCommands).GetNestedType(
+    "StrictCaptureTarget", BindingFlags.NonPublic)
+    ?? throw new InvalidOperationException("Strict capture target type was not found.");
 var capture = typeof(ScreenshotCommands).GetMethod(
     "CaptureEvidenceWithPrintWindow",
-    BindingFlags.NonPublic | BindingFlags.Static)
+    BindingFlags.NonPublic | BindingFlags.Static,
+    new[] { typeof(IntPtr), typeof(bool), typeof(Nullable<>).MakeGenericType(strictTargetType) })
     ?? throw new InvalidOperationException("Evidence capture method was not found.");
 
 var transport = new ForeignProcessCaptureTransport();
@@ -802,11 +805,12 @@ internal sealed class ForeignProcessCaptureTransport : IScreenshotCaptureTranspo
         IntPtr hwnd,
         uint expectedProcessId,
         IntPtr requiredForeground,
-        uint requiredForegroundProcessId)
+        uint requiredForegroundProcessId,
+        ForegroundActivationPolicy policy)
     {
         ActivationCalls++;
         _foreground = hwnd;
-        return new ForegroundTransition(true, true);
+        return new ForegroundTransition(true, true, true);
     }
 
     public bool SetForegroundWindow(IntPtr hwnd) => true;
@@ -863,13 +867,14 @@ using System.Text.Json;
 using FlaUIBridge;
 using FlaUIBridge.Commands;
 
-var capture = typeof(ScreenshotCommands).GetMethod(
-    "CaptureEvidenceWithPrintWindow",
-    BindingFlags.NonPublic | BindingFlags.Static)
-    ?? throw new InvalidOperationException("Evidence capture method was not found.");
 var strictTargetType = typeof(ScreenshotCommands).GetNestedType(
     "StrictCaptureTarget", BindingFlags.NonPublic)
     ?? throw new InvalidOperationException("Strict capture target type was not found.");
+var capture = typeof(ScreenshotCommands).GetMethod(
+    "CaptureEvidenceWithPrintWindow",
+    BindingFlags.NonPublic | BindingFlags.Static,
+    new[] { typeof(IntPtr), typeof(bool), typeof(Nullable<>).MakeGenericType(strictTargetType) })
+    ?? throw new InvalidOperationException("Evidence capture method was not found.");
 var strictTarget = Activator.CreateInstance(
     strictTargetType,
     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
@@ -955,10 +960,11 @@ internal sealed class SameProcessWrongHwndCaptureTransport : IScreenshotCaptureT
         IntPtr hwnd,
         uint expectedProcessId,
         IntPtr requiredForeground,
-        uint requiredForegroundProcessId)
+        uint requiredForegroundProcessId,
+        ForegroundActivationPolicy policy)
     {
         ActivationCalls++;
-        return new ForegroundTransition(true, true);
+        return new ForegroundTransition(true, true, true);
     }
 
     public bool SetForegroundWindow(IntPtr hwnd)
