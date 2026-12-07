@@ -1975,7 +1975,12 @@ jobs:
 
       - name: Verify installed grid deadlines, cancellation, and large selection evidence
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-actions'
-        run: python -m tests.native_grid_row_actions_consumer --review-regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
+          python -m tests.native_grid_row_actions_consumer --review-regressions
 
       - name: Verify offscreen and mixed selection in the installed native viewport
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport'

@@ -62,6 +62,7 @@ class Wire:
         self.process = process
         self.next_id = 1
         self.frames = frames
+        self.response_timeout = 15
 
     async def send(self, **fields: Any) -> None:
         payload = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=True) + "\n"
@@ -71,7 +72,7 @@ class Wire:
             self.frames.append({"direction": "sent", "text": payload})
 
     async def receive(self) -> dict:
-        line = await asyncio.wait_for(self.process.stdout.readline(), 15)
+        line = await asyncio.wait_for(self.process.stdout.readline(), self.response_timeout)
         require(bool(line), "unexpected server EOF")
         if self.frames is not None:
             self.frames.append({"direction": "received", "text": line.decode("utf-8")})

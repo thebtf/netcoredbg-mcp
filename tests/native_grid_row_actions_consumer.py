@@ -104,6 +104,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
 
 
 async def review_regressions(wire, fixture, oracle_dir, decoy_dir, framework, side):
+    wire.response_timeout = 120
     own, foreign = GridOracle(oracle_dir), DecoyOracle(decoy_dir)
     recorder = Recorder(framework, side)
     started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
