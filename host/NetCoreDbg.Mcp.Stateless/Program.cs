@@ -2231,18 +2231,21 @@ internal static partial class Program
                 if (LegacyRuntimeSmokeFacade.IsTool(name))
                 {
                     JsonObject data;
-                    if (name is "runtime_smoke_validate_probe" or "runtime_smoke_run_probe" or "runtime_smoke_run_plan" or "runtime_smoke_start")
+                    if (name is RuntimeSmokeValidatePlan or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe" or "runtime_smoke_run_plan" or "runtime_smoke_start")
                     {
                         var generation = _legacySessionGeneration;
                         _legacyGate.Release();
                         gateHeld = false;
-                        var prepared = await Task.Run(() => _legacySmoke.Prepare(name, arguments), cancellationToken).ConfigureAwait(false);
+                        var prepared = await Task.Run(() => _legacySmoke.PrepareAsync(name, arguments,
+                            token => ProjectRootResolver.ResolveAsync(context.Server, token, context.Params.InputResponses,
+                                context.JsonRpcRequest.Context?.ProtocolVersion), cancellationToken), cancellationToken).ConfigureAwait(false);
                         await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                         gateHeld = true;
-                        if (name != "runtime_smoke_validate_probe" &&
+                        var readOnly = name is RuntimeSmokeValidatePlan or "runtime_smoke_validate_probe";
+                        if (!readOnly &&
                             (generation != _legacySessionGeneration || _legacyStarting || _legacyStopping || (_legacyHasOwner && _legacyOwner != muxId)))
                             return LegacyError("Debug session changed before runtime smoke admission.");
-                        if (name == "runtime_smoke_validate_probe") data = prepared.Data;
+                        if (readOnly) data = prepared.Data;
                         else
                         {
                             var effect = LegacyRuntimeSmokeFileRunner.UsesEvaluation(prepared.Plan) ? new LegacyRuntimeSmokeEffect() : null;
@@ -2276,6 +2279,14 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     var next = data["next_actions"] is JsonArray proposed
                         ? proposed.Select(static item => item!.GetValue<string>()).ToArray()
+                        : name == RuntimeSmokeValidatePlan
+                            ? data["can_run"]?.GetValue<bool>() != true
+                                ? new[] { RuntimeSmokeValidatePlan }
+                                : data["plan_source"]?["kind"]?.GetValue<string>() == "file"
+                                    ? new[] { "runtime_smoke_run_plan" }
+                                    : new[] { "runtime_smoke_run_plan", "runtime_smoke_start", "run_runtime_smoke" }
+                        : name == "runtime_smoke_run_plan" && data["run_id"] is null
+                            ? new[] { "runtime_smoke_validate_plan", "runtime_smoke_run_plan" }
                         : name == "runtime_smoke_validate_probe" && data["can_run"]?.GetValue<bool>() == true
                             ? new[] { "runtime_smoke_run_probe", "runtime_smoke_validate_plan" }
                             : data["run_id"] is not null
@@ -2285,40 +2296,27 @@ internal static partial class Program
                     return response.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                         ? response : LegacyError("Runtime smoke result exceeds 256 KiB.", state);
                 }
-                if (name is RuntimeSmokeValidatePlan or RunRuntimeSmoke)
+                if (name == RunRuntimeSmoke)
                 {
-                    var hasPlan = arguments.TryGetValue("plan", out var planValue) && planValue.ValueKind != JsonValueKind.Null;
-                    var hasPath = arguments.TryGetValue("plan_path", out var pathValue) && pathValue.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(pathValue.GetString());
-                    if ((hasPlan && planValue.ValueKind != JsonValueKind.Object) ||
-                        (arguments.ContainsKey("plan_path") && pathValue.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)))
+                    if (arguments.TryGetValue("plan", out var value) && value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Object))
                         return LegacyError("Unsupported or invalid argument.");
                     JsonObject data;
-                    if ((name == RuntimeSmokeValidatePlan && hasPlan == hasPath) || (name == RunRuntimeSmoke && !hasPlan))
+                    if (value.ValueKind != JsonValueKind.Object)
                     {
                         data = LegacyRuntimeSmokeValidation.ValidateNative(null);
-                        data["validation_errors"] = new JsonArray("provide exactly one runtime smoke plan input: plan or plan_path");
-                        data["accepted_input"] = new JsonObject { ["plan"] = "inline JSON object", ["plan_path"] = "path to a UTF-8 JSON or YAML object plan file" };
-                    }
-                    else if (hasPath)
-                    {
-                        data = LegacyRuntimeSmokeValidation.ValidateNative(null);
-                        data["status"] = "BLOCKED";
-                        data["can_run"] = false;
-                        data["validation_errors"] = new JsonArray("Native plan_path loading is not supported; provide an inline plan.");
+                        data["validation_errors"] = new JsonArray("provide an inline runtime smoke plan object in plan");
+                        data["accepted_input"] = new JsonObject { ["plan"] = "inline JSON object" };
                     }
                     else
                     {
-                        var plan = JsonNode.Parse(planValue.GetRawText());
-                        var effect = name == RunRuntimeSmoke && LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
-                        var observer = name == RunRuntimeSmoke
-                            ? CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect) : null;
+                        var plan = JsonNode.Parse(value.GetRawText());
+                        var effect = LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
+                        var observer = CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect);
                         _legacyGate.Release();
                         gateHeld = false;
                         try
                         {
-                            data = name == RuntimeSmokeValidatePlan
-                                ? LegacyRuntimeSmokeFileRunner.Validate(plan)
-                                : await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                            data = await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
                         }
                         catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
                         {
@@ -2331,9 +2329,7 @@ internal static partial class Program
                     }
                     cancellationToken.ThrowIfCancellationRequested();
                     var state = LegacySnapshot().State;
-                    var next = name == RuntimeSmokeValidatePlan && data["can_run"]?.GetValue<bool>() == true
-                        ? new[] { "run_runtime_smoke" } : new[] { "runtime_smoke_validate_plan" };
-                    var response = Result(new { state, next_actions = next, message = "Native runtime smoke result.", data }, false);
+                    var response = Result(new { state, next_actions = new[] { RuntimeSmokeValidatePlan }, message = "Native runtime smoke result.", data }, false);
                     return response.StructuredContent is { } body && Encoding.UTF8.GetByteCount(body.GetRawText()) <= MaximumSerializedInspectionBytes
                         ? response : LegacyError("Runtime smoke result exceeds 256 KiB.", state);
                 }
@@ -4715,7 +4711,6 @@ internal static partial class Program
                 {
                     StartDebug => key is not ("program" or "cwd" or "args" or "env" or "launch_profile" or "stop_at_entry" or "pre_build" or "build_project" or "build_configuration" or "stealth_mode"),
                     InspectLaunchCompatibility => key != "program",
-                    RuntimeSmokeValidatePlan => key is not ("plan" or "plan_path"),
                     RunRuntimeSmoke => key != "plan",
                     AttachDebug => key != "process_id",
                     CleanupProcesses => key != "force",
@@ -10292,12 +10287,12 @@ internal static partial class Program
                 Tool("ui_take_screenshot", "Return a full-window inline WebP preview and a session-owned HD file of the original main window or the explicitly selected main window. Both honor max_width without upscaling (default 1568). Unrecognized format names use WebP. NETCOREDBG_SCREENSHOT_QUALITY sets lossy HD quality (default 80); preview quality is always 80. Eligible evidence capture may briefly activate the original owned window for one verified BitBlt after a probable-black PrintWindow and restore the previous foreground window.", ObservedWindowScreenshot.InputSchema, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_plan", "Validate an inline native file.json or output.since or output.field or debug.evaluate after-probe plan. Other plans and plan_path loading are blocked; Python remains the full implementation.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_plan", "Validate a supported native after-probe plan without running it. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("run_runtime_smoke", "Run an admitted native file.json or output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("ui_send_system_event", "Send a supported system event through the active UI backend.", """{"properties":{"event":{"title":"Event","type":"string"},"mode":{"default":"toggle","title":"Mode","type":"string"}},"required":["event"],"title":"ui_send_system_eventArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_probe", "Validate a file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_run_probe", "Start a durable file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_plan", "Start an admitted native file.json or output.since or output.field or debug.evaluate plan; plan_path and agent_mode are blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_plan", "Start a durable native after-probe plan using file.json, output.since, output.field, or debug.evaluate. Evaluation can execute code. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. agent_mode is blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_result", "Get a retained native runtime-smoke result owned by this mux client.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned native runtime-smoke result; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_stop", "Cancel or join an owned native runtime-smoke run; an undrained run stays nonfinal.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
