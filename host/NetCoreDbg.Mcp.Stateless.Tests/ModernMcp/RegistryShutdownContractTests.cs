@@ -4733,13 +4733,13 @@ public sealed class RegistryShutdownContractTests
         Assert.True((bool?)admitted["data"]?["can_run"]);
         Assert.Null(admitted["data"]?["run_id"]);
 
-        async Task<JsonNode?> Observe(bool ready)
+        async Task<JsonNode?> Observe(bool ready, int maxListItems = 1)
         {
             await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
             {
                 schema, app = new { name = "ReportingFixture" }, status = "PASS",
                 observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { ready, marker, items = new[] { "retained", "omitted" } } } },
-                limits = new { max_text_length = 240, max_list_items = 1, max_json_bytes = 32_768 },
+                limits = new { max_text_length = 240, max_list_items = maxListItems, max_json_bytes = 32_768 },
             }));
             var response = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), ready ? "diagnostics-ready" : "diagnostics-unready"));
             return response["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
@@ -4771,7 +4771,7 @@ public sealed class RegistryShutdownContractTests
         var outsideArtifact = Path.Combine(scratch, "outside-artifact.bin");
         File.WriteAllText(outsideArtifact, "existing outside the configured project");
         probe["artifacts"] = new JsonArray(missingArtifact, outsideArtifact);
-        var absentArtifacts = await Observe(true);
+        var absentArtifacts = await Observe(true, maxListItems: 2);
         Assert.Equal("FAIL", (string?)absentArtifacts?["status"]);
         Assert.Equal(new[] { missingArtifact, outsideArtifact },
             Assert.IsType<JsonArray>(absentArtifacts?["value"]?["freshness"]?["artifacts"]?["missing"]).Select(item => (string?)item));
