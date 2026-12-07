@@ -44,7 +44,10 @@ def envelope(result: dict, *, refused: bool = False) -> dict:
         all(block["type"] == "text" for block in result["content"]),
         "unexpected pixels in non-image result",
     )
-    body = result["structuredContent"]
+    (block,) = result["content"]
+    body = json.loads(block["text"])
+    require(isinstance(body, dict) and result.get("structuredContent", body) == body,
+            "invalid or conflicting WPF tool response")
     require(bool(body.get("error")) == refused and (not refused or "data" not in body), str(body))
     return body
 
@@ -71,7 +74,7 @@ def verify_pixels(data, encoding, size, marker):
             require(histogram.get(COVER, 0) == 0, "covering window leaked into the screenshot")
 
 
-def verify_screenshot(result, report, marker, size, artifact_root, encoding, max_width=1568):
+def verify_screenshot(result, report, marker, size, artifact_root, encoding, max_width=1568, *, retain_to=None):
     require(not result.get("isError"), "screenshot returned a tool error")
     blocks = result["content"]
     if [block["type"] for block in blocks] != ["image", "text"]:
@@ -87,6 +90,8 @@ def verify_screenshot(result, report, marker, size, artifact_root, encoding, max
     require(path.is_relative_to(artifact_root) and path.suffix == "." + encoding.lower(),
             "HD file is not retained in the session's artifact root in the requested format")
     hd = path.read_bytes()
+    if retain_to is not None:
+        retain_to.write_bytes(hd)
     sha = hashlib.sha256(hd).hexdigest()
     require(
         meta["sha256"] == sha
@@ -204,16 +209,19 @@ async def fixture_journey(
         artifacts = root / "artifacts"
 
         async def capture(label, report, marker, measured_size, encoding, limit, **kwargs):
+            name = f"{label}.{encoding.lower()}"
             request_id = wire.next_id
+            before = measured(report)
+            observed = {"requestId": request_id, "file": name, "window": report, "cover": other,
+                        "windowSize": before[0], "covered": before[1]}
+            captures.append(observed)
+            require(before == (measured_size, True), "window state changed before screenshot")
             result = await tool_call(wire, "ui_take_screenshot", **kwargs)
-            digest, path = verify_screenshot(result, report, marker, measured_size, artifacts, encoding, limit)
-            require(measured(report) == (measured_size, True), "window state changed during screenshot")
-            if args.evidence is not None:
-                name = f"{label}.{encoding.lower()}"
-                shutil.copyfile(path, args.evidence / name)
-                captures.append({"requestId": request_id, "file": name, "sha256": digest,
-                                 "window": report, "cover": other, "windowSize": measured_size,
-                                 "covered": True})
+            retain_to = args.evidence / name if args.evidence is not None else None
+            digest, path = verify_screenshot(result, report, marker, measured_size, artifacts, encoding, limit,
+                                             retain_to=retain_to)
+            require(measured(report) == before, "window state changed during screenshot")
+            observed["sha256"] = digest
             return digest, path
         size, occluded = measured(original)
         require(occluded and 1568 < size[0] < 4096, "fixture must be covered and wider than the default")

@@ -74,6 +74,13 @@ class WindowPixelOracleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not describe"):
             self.verify(self.reply(), (640, 420))
 
+    def test_launch_accepts_legacy_text_only_reply_but_not_conflicting_data(self):
+        body = {"state": "running", "data": {"success": True}}
+        reply = {"content": [{"type": "text", "text": json.dumps(body)}], "isError": False}
+        self.assertEqual(envelope(reply), body)
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            envelope({**reply, "structuredContent": {"state": "idle"}})
+
     def test_error_with_pixels_does_not_count_as_refusal(self):
         reply = self.reply()
         reply["structuredContent"] = {"error": "stale"}
