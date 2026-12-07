@@ -104,7 +104,8 @@ internal static class OwnedPointerInput
             if (!prepareActivation() || !BeforeInput() || GetForegroundWindow() != foreground ||
                 priorCurrent?.Invoke(foreground) == false) return false;
             if (!Activate(hwnd, foreground, attach: pinnedForeground is null, () => GetForegroundWindow() == foreground &&
-                GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected())) return false;
+                GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected() &&
+                priorCurrent?.Invoke(foreground) != false)) return false;
             if (effects is not null) effects.ForegroundRequested = true;
             activationRequested?.Invoke();
             var settle = Stopwatch.StartNew();

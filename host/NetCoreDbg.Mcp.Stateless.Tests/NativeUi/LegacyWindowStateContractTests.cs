@@ -349,6 +349,98 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [WindowsPipeTheory]
+    [InlineData("wrong-point")]
+    [InlineData("wrong-root")]
+    [InlineData("nonprimary")]
+    [InlineData("stale-before-restore")]
+    [InlineData("stale-after-restore")]
+    [InlineData("wrong-final-root")]
+    [InlineData("wrong-final-point")]
+    [InlineData("cancel-before-click")]
+    [InlineData("restore-reply-lost")]
+    [InlineData("click-reply-lost")]
+    [InlineData("foreground-unconfirmed")]
+    [InlineData("complete")]
+    public async Task PhysicalClick_MinimizedRestoreAndClickRequireIndependentPermission(string scenario)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [key, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var click = new JsonObject { ["x"] = -300, ["y"] = 29, ["stealth"] = true };
+        var request = new JsonObject { ["tool"] = "ui_click_at", ["primary"] = scenario != "nonprimary",
+            ["operation"] = "prepare_window_state", ["selectedWindow"] = Window(7), ["physicalClick"] = click.DeepClone() };
+        var admissions = 0;
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (_, _) =>
+        {
+            if (++admissions == 1) return Task.FromResult(scenario != "stale-before-restore");
+            if (scenario == "cancel-before-click") canceled.Cancel();
+            return Task.FromResult(scenario != "stale-after-restore");
+        };
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["minimized-click-nonce", request, authorize, helper, canceled.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var frame = await ReadFrameAsync(server, deadline.Token);
+        var prepare = new JsonObject { ["status"] = "click_restore_required", ["window"] = Window(scenario == "wrong-root" ? 8 : 7),
+            ["physicalClick"] = click.DeepClone() };
+        if (scenario == "wrong-point") prepare["physicalClick"]!["x"] = 300;
+        await SendFrameAsync(server, frame, prepare, deadline.Token);
+        if (scenario is "wrong-point" or "wrong-root" or "nonprimary" or "stale-before-restore")
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.Equal(scenario == "stale-before-restore" ? 1 : 0, admissions);
+            Assert.DoesNotContain("may already", (string?)(await exchange)["message"]);
+            return;
+        }
+        var restore = await ReadFrameAsync(server, deadline.Token);
+        Assert.True(JsonNode.DeepEquals(restore["request"], new JsonObject { ["operation"] = "prepare_click_restore",
+            ["window"] = Window(7), ["physicalClick"] = click.DeepClone() }));
+        if (scenario != "restore-reply-lost")
+        {
+            var ready = new JsonObject { ["status"] = "ready",
+                ["window"] = Window(scenario == "wrong-final-root" ? 8 : 7), ["physicalClick"] = click.DeepClone() };
+            if (scenario == "wrong-final-point") ready["physicalClick"]!["x"] = 300;
+            await SendFrameAsync(server, frame, ready, deadline.Token);
+            if (scenario is "stale-after-restore" or "wrong-final-root" or "wrong-final-point" or "cancel-before-click")
+                Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            else
+            {
+                var commit = await ReadFrameAsync(server, deadline.Token);
+                Assert.True(JsonNode.DeepEquals(commit["request"], new JsonObject { ["operation"] = "commit_window_state",
+                    ["window"] = Window(7), ["physicalClick"] = click.DeepClone() }));
+                if (scenario is "complete" or "foreground-unconfirmed")
+                {
+                    var result = scenario == "complete"
+                        ? (JsonObject)JsonNode.Parse("""{"status":"complete","data":{"clicked":true,"position":{"x":-300,"y":29}}}""")!
+                        : new JsonObject { ["status"] = "unknown", ["message"] = "The click was submitted, but return to the prior foreground was not confirmed; do not automatically retry." };
+                    await SendFrameAsync(server, commit, result, deadline.Token);
+                    Assert.True(JsonNode.DeepEquals(result, await exchange));
+                    return;
+                }
+            }
+        }
+        server.Dispose();
+        var reply = await exchange;
+        Assert.Equal(scenario is "restore-reply-lost" or "wrong-final-root" or "wrong-final-point" ? 1 : 2, admissions);
+        var message = (string?)reply["message"];
+        Assert.Contains("may already have been restored", message);
+        if (scenario == "click-reply-lost")
+        {
+            Assert.Equal("unknown", (string?)reply["status"]);
+            Assert.Contains("click outcome is unknown", message);
+        }
+        else
+        {
+            Assert.Equal("failed", (string?)reply["status"]);
+            Assert.Contains("No click was authorized", message);
+        }
+        Assert.Contains("do not automatically retry", message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [WindowsPipeTheory]
     [InlineData("altered-point")]
     [InlineData("altered-mark")]
     [InlineData("missing-mark")]
