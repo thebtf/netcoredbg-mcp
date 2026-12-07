@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+from dataclasses import asdict
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from zipfile import ZipFile
 
@@ -14,6 +15,7 @@ from . import native_installed_pair as pair
 from . import native_smoke_probe_profiles as probe
 from . import native_smoke_qualification_capture as capture
 from .native_expression_family import family_empty
+from .native_smoke_frozen_comparison import Disposition, FrozenComparison, classify_frozen_reference
 from .native_smoke_plan_replay import PlanWire, replay_extra_files, replay_plan_files
 
 IDENTITY = ("card", "sourceSha", "platform", "runId", "attempt", "jobId", "packageSha256", "hostSha256")
@@ -309,63 +311,41 @@ def exact_profile(folder, observation, scenario, label, tool):
     return {"call": locator, "arguments": args}
 
 
-def frozen_preflight(path, fixture_path, identity, candidate_arguments):
-    pin = capture.historical_reference("windows-x64", "debug-preflight")
-    require(pin is not None and path.stat().st_size <= 2 * 1024 * 1024 and pair.sha256(path) == pin["artifactSha256"],
-            "frozen preflight archive digest differs")
-    prefix = "scenarios/debug-preflight/reference/"
-    with ZipFile(path) as archive:
-        require(len(set(archive.namelist())) == len(archive.namelist()), "ambiguous frozen preflight members")
+FROZEN_ROUTES = {
+    "debug-preflight": ("output-fixture", Disposition.WINDOWS_PREFLIGHT_RESTOP, "PASS"),
+    "smoke-evaluation/running": ("value-fixture", Disposition.RUNNING_EVALUATE_TIMEOUT, "BLOCKED"),
+    capture.memory.ATTACH_CASE_MEMORY: ("attach-fixture", Disposition.IMPLICIT_CASE_MEMORY_PID_UNAVAILABLE, "PASS"),
+}
+FROZEN_PREFLIGHT_CALLS = {"v2-preflight-validate": 21, "v2-preflight-run": 23}
 
-        def read(name):
-            require(archive.getinfo(name).file_size <= 4 * 1024 * 1024, "oversized frozen preflight member")
-            return archive.read(name)
 
-        original = json.loads(read("identity.json"))
-        require(all(original[key] == value for key, value in pin.items() if key in ("sourceSha", "runId", "attempt"))
-                and all(original[key] == identity[key] for key in ("platform", "wheelSha256", "stockAdapterSha256",
-                                                                    "runnerOs", "runnerArch")),
-                "frozen preflight wheel, host or adapter inputs differ")
-        for name in ("NativeOutputApp.csproj", "Program.cs"):
-            source = f"source/{name}"
-            old, current = read(f"output-fixture/{source}"), (fixture_path / name).read_bytes()
-            require(hashlib.sha256(old).hexdigest() == original["outputFixture"]["files"][source]
-                    and hashlib.sha256(current).hexdigest() == identity["outputFixture"]["files"][source],
-                    "preflight fixture bytes differ from their observed sources")
-            if name == "Program.cs":
-                # Only the diagnostic publication function is excluded. Neither preflight launch enables it.
-                def exercised_source(data):
-                    head, rest = data.replace(b"\r\n", b"\n").split(b"void WriteDiagnostic(bool ready, int pid)\n", 1)
-                    _, tail = rest.split(b"bool Released(string phase)\n", 1)
-                    return head, tail
+def frozen_archive_name(artifact_id):
+    return f"frozen-reference/{artifact_id}.zip"
 
-                require(exercised_source(old) == exercised_source(current), "executed preflight fixture input changed")
-            else:
-                require(old == current, "preflight project inputs changed")
-        frames = read(f"{prefix}frames.json")
-        wire = Connection(json.loads(frames))
-        starts = [msg["id"] for direction, msg in wire.frames
-                  if direction == "sent" and msg.get("params", {}).get("name") == "start_debug"]
-        start, = starts
-        launch, _, _, _ = wire.take(start, "start_debug")
-        require(set(launch["env"]) == {"NCD042_OUTPUT_DIR", "NCD042_OUTPUT_NONCE", "NCD042_SMOKE_ORACLE"}
-                and launch["env"]["NCD042_SMOKE_ORACLE"] == "1" and launch["pre_build"] is launch["stop_at_entry"] is False,
-                "frozen reference used a different preflight route")
-        for call, tool in ((21, probe.VALIDATE_PROBE), (23, probe.RUN_PROBE)):
-            _, body, _, _ = wire.take(call, tool, candidate_arguments)
-            require(body["generated_plan"]["debug_preflight"] is True and body["run_created"] is (call == 23),
-                    "frozen preflight did not validate then admit the same generated probe")
-        run_id = body["run_id"]
-        _, terminal, _, _ = wire.take(25, capture.plans.RESULT, {"run_id": run_id})
-        proof = json.loads(read(f"{prefix}v2-preflight-observations.json"))
-        capture.output.require_v2_preflight_result(terminal, run_id, proof["nonce"])
-        _, listed, _, _ = wire.take(26, "list_breakpoints", {})
-        _, _, stopped, _ = wire.take(29, "continue_execution", {})
-        require(listed == {} and stopped.get("state") == "stopped" and stopped.get("reason") == "breakpoint",
-                "frozen reference discrepancy no longer matches")
-        return {"status": "REFERENCE_PREFIX_ONLY", "artifactId": pin["artifactId"], "archiveSha256": pin["artifactSha256"],
-                "member": f"{prefix}frames.json", "memberSha256": hashlib.sha256(frames).hexdigest(),
-                "requests": [21, 23, 25, 26, 29], "wholeJourney": "OPEN_UNDISPOSED_REFERENCE_RESTOP"}
+
+def prepare_frozen_reference(evidence, identity, scenarios, scenario, candidate) -> FrozenComparison:
+    pin = capture.historical_reference(identity["platform"], scenario)
+    require(pin is not None, "scenario has no pinned historical reference")
+    _, _, folder, worker = capture._cell_locations(evidence.parent, scenario, "reference")
+    require(scenarios[scenario]["sides"]["reference"] == {
+        "evidence": folder.relative_to(evidence).as_posix(), "historicalReference": pin,
+        "status": capture.PENDING_HISTORICAL_COMPARISON,
+    } and not any(worker.with_suffix(suffix).exists() for suffix in (".json", ".log"))
+      and not (folder / "frames.json").exists() and capture.load(folder / "historical-reference.json") == pin,
+        "expected the exact pending historical reference cell without a live worker")
+    require("comparatorInputs" in candidate, "missing fresh native comparator inputs")
+    source = Path(os.environ["NCD044_FROZEN_REFERENCE_DIR"]) / f"{pin['artifactId']}.zip"
+    fixture_name, disposition, status = FROZEN_ROUTES[scenario]
+    comparison = classify_frozen_reference(source, scenario=scenario, pin=pin, identity=identity,
+                                           fixture_dir=evidence / fixture_name / "source", **candidate["comparatorInputs"])
+    require((comparison.disposition, comparison.status, comparison.member) == (disposition, status, pin["member"]),
+            "comparison does not identify the pinned historical negative outcome")
+    name = frozen_archive_name(comparison.artifactId)
+    retained = evidence / name
+    retained.parent.mkdir(exist_ok=True)
+    shutil.copyfile(source, retained)
+    require(member(evidence, name)["sha256"] == comparison.archiveSha256, "copied reference archive bytes changed")
+    return comparison
 
 
 def profile_inputs():
@@ -1399,22 +1379,24 @@ def prepare(evidence, manifest):
             errors.append(f"{name}: {capture.error_text(exc)}")
             return None
 
+    historical = {scenario for scenario in capture.HISTORICAL_SCENARIOS if capture.historical_reference(platform, scenario)}
+    comparisons: dict[str, FrozenComparison] = {}
+    for scenario in capture.HISTORICAL_SCENARIOS:
+        if scenario not in historical:
+            continue
+        comparison = record_errors(f"{scenario}/reference", lambda: prepare_frozen_reference(
+            evidence, identity, scenarios, scenario, get(scenario, "candidate")[2]))
+        if comparison is not None:
+            comparisons[scenario] = comparison
+    frozen = {scenario: {**asdict(comparison), "retainedArchive": {
+        "member": frozen_archive_name(comparison.artifactId), "sha256": comparison.archiveSha256,
+    }} for scenario, comparison in comparisons.items()}
+
     def profile_row(scenario, label, tool, key):
         sides = {}
         for side in capture.SIDES:
-            if side == "reference" and platform == "windows-x64" and scenario == "debug-preflight":
-                archive = Path(os.environ["NCD044_FROZEN_PREFLIGHT"])
-                fixture = evidence / "output-fixture" / "source"
-                candidate = sides["candidate"]
-                sides[side] = frozen_preflight(archive, fixture, identity, candidate["arguments"])
-                retained = evidence / "frozen-reference" / f"{sides[side]['artifactId']}.zip"
-                if not retained.exists():
-                    retained.parent.mkdir(exist_ok=True)
-                    shutil.copyfile(archive, retained)
-                sides[side]["retainedArchive"] = member(evidence, retained.relative_to(evidence).as_posix())
-                require(sides[side]["retainedArchive"]["sha256"] == sides[side]["archiveSha256"],
-                        "copied preflight archive bytes changed")
-                manifest["frozenPreflightComparison"] = sides[side]
+            if side == "reference" and scenario in historical:
+                sides[side] = {**frozen[scenario], "call": {"id": FROZEN_PREFLIGHT_CALLS[label]}}
                 continue
             folder, observation, artifacts = get(scenario, side)
             original = (wrappers[scenario, side][label] if scenario == capture.state.PROBE_PROFILES
@@ -1442,8 +1424,9 @@ def prepare(evidence, manifest):
                 case = capture._ASSEMBLED_CASES.get(scenario)
                 sides = case.sides if case else capture.SIDES
             for side in sides:
-                if side == "reference" and platform == "windows-x64" and scenario == "debug-preflight":
-                    errors.append(f"{ident}/{scenario}: the frozen reference whole journey lacks a disposition")
+                if side == "reference" and scenario in historical:
+                    if scenario in frozen:
+                        reference[scenario] = frozen[scenario]
                     continue
                 result = record_errors(f"{ident}/{scenario}/{side}", lambda: get(scenario, side))
                 if result:
@@ -1475,6 +1458,9 @@ def prepare(evidence, manifest):
     pair.save(evidence / "qualification.json", {**stamp, "ownedCleanup": True,
               "packageMembers": identity["packageMembers"], "cases": traces["criteria"],
               "coverage": {"tools": list(capture.TOOLS), "prompts": [], "resources": []}})
+    for scenario, comparison in comparisons.items():
+        scenarios[scenario]["sides"]["reference"].update(status="HISTORICAL_REFERENCE_VERIFIED",
+                                                          disposition=comparison.disposition)
 
 
 def verify_trace_members(evidence, rows):
@@ -1505,9 +1491,7 @@ def verify_trace_members(evidence, rows):
             check(original)
             if "tool" not in row["request"]:
                 continue
-            if "retainedArchive" in original:
-                archived = original["retainedArchive"]
-                require(member(evidence, archived["member"]) == archived, "frozen comparator archive locator differs")
+            if side == "reference" and "retainedArchive" in original:
                 continue
             directory = original["artifacts"]["directory"]
             if directory not in streams:
@@ -1516,6 +1500,51 @@ def verify_trace_members(evidence, rows):
             _, _, _, measured = streams[directory].take(where["id"], row["request"]["tool"], original["arguments"])
             require(where == measured, "profile frame locator does not identify its original exchange")
     require(bool(directories), "trace does not identify any original cell members")
+
+
+def verify_frozen_trace_members(evidence, platform, name, rows):
+    def check(scenario, original):
+        pin = capture.historical_reference(platform, scenario)
+        require(pin is not None, "unexpected frozen reference locator")
+        _, disposition, status = FROZEN_ROUTES[scenario]
+        require(original.get("disposition") == disposition and original["status"] == status
+                and original["version"] == "0.23.17" and all(
+                    type(original[key]) is type(pin[key]) and original[key] == pin[key]
+                    for key in ("sourceSha", "runId", "attempt", "jobId", "artifactId", "member")),
+                "frozen reference locator does not identify the pinned historical cell")
+        name = frozen_archive_name(pin["artifactId"])
+        require(original["retainedArchive"] == member(evidence, name)
+                and original["retainedArchive"]["sha256"] == original["archiveSha256"] == pin["artifactSha256"],
+                "frozen comparator archive locator differs")
+        with ZipFile(evidence / name) as archive:
+            frames = archive.read(pin["member"])
+        require(hashlib.sha256(frames).hexdigest() == original["memberSha256"], "frozen comparator wire member differs")
+        return frames
+
+    if name == "criteria":
+        for row in rows:
+            expected = {scenario for scenario in CRITERIA[row["id"]] if capture.historical_reference(platform, scenario)}
+            require(expected <= row["reference"].keys(), "criterion lacks the pinned frozen reference")
+            for scenario, original in row["reference"].items():
+                if scenario in expected:
+                    check(scenario, original)
+                else:
+                    require("retainedArchive" not in original, "unexpected frozen criterion reference")
+        return
+
+    expected = profile_inputs()
+    for row in rows:
+        tool, key, scenario, label = expected[row["id"]]
+        original = row["reference"]
+        if capture.historical_reference(platform, scenario) is None:
+            require("retainedArchive" not in original, "unexpected frozen profile reference")
+            continue
+        require(row["request"] == {"tool": tool, "profile": key, "case": scenario, "call": label}
+                and original.get("call") == {"id": FROZEN_PREFLIGHT_CALLS[label]},
+                "frozen profile locator does not identify its original request")
+        wire = Connection(json.loads(check(scenario, original)))
+        wire.take(original["call"]["id"], tool, original["arguments"])
+        require(not key or key in original["arguments"], "frozen profile omitted the required argument")
 
 
 def emit(root, stamp, archive_digest, package_digest):
@@ -1535,6 +1564,7 @@ def emit(root, stamp, archive_digest, package_digest):
         require(binding(trace) == binding(receipt), "wrong trace job identity")
         row_sets(trace["records"], expected)
         verify_trace_members(evidence, trace["records"])
+        verify_frozen_trace_members(evidence, identity["platform"], name, trace["records"])
         require(rows == [{"id": row["id"], "observed": row["observed"], "status": "PRODUCT_WORKS", "source": source}
                          for row in trace["records"]], "index does not bind the exact trace rows")
     artifact = f"{receipt['card']}-{receipt['platform']}-{receipt['runId']}-{receipt['attempt']}"

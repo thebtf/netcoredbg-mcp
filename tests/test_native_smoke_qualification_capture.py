@@ -216,11 +216,15 @@ def test_case_owned_cleanup_is_not_inferred_from_a_successful_reference():
     assert capture.assembled_row_status(case, name, {"candidate": row}) == "NATIVE_VERIFIED"
 
 
-@pytest.mark.parametrize("platform, active, assembled", [
-    ("windows-x64", 1, False), ("windows-x64", 1, True), ("windows-x64", 2, True),
-    ("linux-x64", 1, True), ("linux-x64", 2, True),
+@pytest.mark.parametrize("platform, active, assembled, qualification", [
+    ("windows-x64", 1, False, False), ("windows-x64", 1, True, False), ("windows-x64", 2, True, False),
+    ("linux-x64", 1, True, False), ("linux-x64", 2, True, False),
+    ("windows-x64", 1, True, True), ("linux-x64", 1, True, True),
 ])
-def test_capture_retains_reference_divergence_and_stops_on_process_residue(tmp_path, monkeypatch, platform, active, assembled):
+def test_capture_retains_reference_divergence_and_stops_on_process_residue(
+    tmp_path, monkeypatch, platform, active, assembled, qualification,
+):
+    from tests import native_smoke_qualification_receipt as receipt
     root = tmp_path / "hosted"
     stamp = {"sourceSha": "source"}
     prepared = []
@@ -244,18 +248,15 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(tmp_p
     def child(command, **_):
         scenario, side = command[-2:]
         invoked.append((scenario, side))
-        assert ("--assembled" in command) is assembled
+        assert ("--assembled" in command) is (assembled and not qualification)
+        assert ("--qualification" in command) is qualification
         family = ({"observerPid": 5, "kind": "private-self-job", "activeProcesses": active, "totalProcesses": 3}
                   if platform == "windows-x64" else {"observerPid": 5, "kind": "child-subreaper",
                                                      "waitStatus": "ECHILD" if active == 1 else "child-live"})
-        if scenario == "debug-preflight":
-            archive = evidence / "scenarios" / scenario
-            worker, path = archive / f"{side}-worker.json", archive / side
-        else:
-            assert scenario == "smoke-v1-output/durable"
-            worker = evidence / "scenarios" / "smoke-v1-output" / side / "durable-worker.json"
-            path = worker.parent / "durable"
-        capture.pair.save(worker, {"error": None, "processFamily": family})
+        _, _, path, worker = capture._cell_locations(root, scenario, side)
+        capture.pair.save(worker.with_suffix(".json"), {"error": None, "processFamily": family})
+        if scenario in (capture.memory.ATTACH_CASE_MEMORY, capture.memory.ATTACH_METRIC):
+            capture.pair.save(path / capture.memory.VERDICT_FILE, {"verdict": "observed"})
         capture.pair.save(path / "observation.json", {"calls": {"launch": 1}, "failure": None})
         capture.pair.save(path / "frames.json", [
             frame("sent", id=1, method="tools/call", params={"name": tool, "arguments": {"plan": {}}}),
@@ -271,9 +272,36 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(tmp_p
     monkeypatch.setattr(capture.subprocess, "run", child)
     scenarios = ("debug-preflight", "smoke-v1-output/durable") if assembled else ("debug-preflight",)
 
-    result = capture.capture(platform, stamp, root, scenarios, assembled=assembled)
+    if qualification:
+        scenarios = ("debug-preflight", "smoke-evaluation/running", capture.memory.ATTACH_CASE_MEMORY,
+                     "smoke-evaluation/stopped", capture.memory.ATTACH_METRIC)
+
+        def require_pending(_, manifest):
+            assert manifest["failures"] == []
+            assert manifest["productStatus"] == "NOT_QUALIFIED"
+            cells = manifest["scenarios"]
+            for scenario in scenarios[:3]:
+                pin = capture.historical_reference(platform, scenario)
+                reference = cells[scenario]["sides"]["reference"]
+                if pin is None:
+                    assert reference["workerExit"] == 0
+                else:
+                    assert reference["status"] == "PENDING_HISTORICAL_COMPARISON"
+                    assert not {"worker", "workerExit"} & reference.keys()
+                    assert (scenario, "reference") not in invoked
+            assert ("smoke-evaluation/stopped", "reference") in invoked
+            assert ((capture.memory.ATTACH_METRIC, "reference") in invoked) is (platform == "linux-x64")
+            raise ValueError("missing archive")
+
+        monkeypatch.setattr(receipt, "prepare", require_pending)
+
+    result = capture.capture(platform, stamp, root, scenarios, assembled=assembled, qualification=qualification)
 
     manifest = capture.load(evidence / "manifest.json")
+    if qualification:
+        assert result == 1 and manifest["qualificationError"] == "ValueError: missing archive"
+        assert manifest["productStatus"] == "NOT_QUALIFIED"
+        return
     assert prepared == [(platform, "NativeOutputApp")]
     assert capture.load(evidence / "identity.json")["packageMembers"] == {"YamlDotNet.dll": "test-package-member"}
     assert manifest.get("productStatus") == ("NOT_QUALIFIED" if assembled else None)

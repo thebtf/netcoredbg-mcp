@@ -1536,17 +1536,39 @@ jobs:
             throw 'Expected exactly one matching running NCD-044 job'
           }
           "NCD044_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
-      - name: Retain the frozen Windows preflight comparison
-        if: inputs.scope == 'qualification' && matrix.platform == 'windows-x64'
-        continue-on-error: true
+      - name: Download the pinned historical wheel observations
+        if: inputs.scope == 'qualification'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          NCD044_PLATFORM: ${{ matrix.platform }}
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP "ncd044-frozen-preflight-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.zip"
-          python -B -c 'import subprocess, sys; out = open(sys.argv[1], "xb"); subprocess.run(["gh", "api", sys.argv[2]], stdout=out, check=True, timeout=45)' $archive "repos/$env:GITHUB_REPOSITORY/actions/artifacts/16027952377/zip"
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot retrieve the frozen reference archive' }
-          "NCD044_FROZEN_PREFLIGHT=$archive" >> $env:GITHUB_ENV
+          $archiveRoot = Join-Path $env:RUNNER_TEMP "ncd044-frozen-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          @'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          from tests.native_installed_pair import sha256
+          from tests.native_smoke_qualification_capture import HISTORICAL_SCENARIOS, historical_reference
+
+          root = Path(sys.argv[1])
+          root.mkdir()
+          repo = os.environ['GITHUB_REPOSITORY']
+          for scenario in HISTORICAL_SCENARIOS:
+              pin = historical_reference(sys.argv[2], scenario)
+              if pin is None:
+                  continue
+              artifact = pin['artifactId']
+              target = root / f'{artifact}.zip'
+              with target.open('xb') as archive:
+                  subprocess.run(['gh', 'api', f'repos/{repo}/actions/artifacts/{artifact}/zip'],
+                                 stdout=archive, check=True, timeout=45)
+              if sha256(target) != pin['artifactSha256']:
+                  raise ValueError(f'Historical observation upload digest changed: {artifact}')
+          '@ | python -B - $archiveRoot $env:NCD044_PLATFORM
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the pinned historical wheel observations' }
+          "NCD044_FROZEN_REFERENCE_DIR=$archiveRoot" >> $env:GITHUB_ENV
       - name: Observe the installed smoke journeys from one package
         run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'qualification' && '--qualification' || inputs.scope == 'smoke-package-file-effects' && '--file-effects' || '--assembled' }}
       - name: Upload the qualification package

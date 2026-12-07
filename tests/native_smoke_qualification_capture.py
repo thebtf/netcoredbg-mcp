@@ -102,45 +102,49 @@ _ASSEMBLED_CASES = {case.key: case for case in (
     AssembledCase("attached-memory", memory.ATTACH_CASE_MEMORY),
 )}
 
+HISTORICAL_SCENARIOS = ("debug-preflight", "smoke-evaluation/running", memory.ATTACH_CASE_MEMORY)
+PENDING_HISTORICAL_COMPARISON = "PENDING_HISTORICAL_COMPARISON"
+
 _WINDOWS_PREFLIGHT_REFERENCE = {
     "sourceSha": "db18dde2f55420c6075c9bd553da0c11cefcd2e5",
     "runId": 47746226274,
     "attempt": 1,
+    "jobId": 146388548191,
     "artifactId": 16027952377,
+    "member": "scenarios/debug-preflight/reference/frames.json",
     "artifactSha256": "49d2826b10c89a793a5f0fc586daf8a7da9e6d432fef1e93b67febd1e5c1d061",
     "observation": "Request 29 stopped again at a breakpoint after request 26 listed no point. "
                    "There was no post-line output or normal fixture exit.",
-    "limitation": "No current reference frames. The original archive contains authenticated frames; "
-                  "its whole journey remains red.",
+    "limitation": "No current reference frames. The unchanged wheel operation was not repeated.",
 }
 
 
 _RUNNING_EVALUATION_REFERENCE = {
-    "linux-x64": (16007608338, "c5de170fb39514ba8e51d0550173c8b566c1940bf96638401bf92c23b2b01fe8"),
-    "windows-x64": (16008067512, "d77775f84caa1240e8a66bf36b4f1ebe94a02d22d313d8dca6edae940845d828"),
+    "linux-x64": (146237507436, 16007608338, "c5de170fb39514ba8e51d0550173c8b566c1940bf96638401bf92c23b2b01fe8"),
+    "windows-x64": (146237507109, 16008067512, "d77775f84caa1240e8a66bf36b4f1ebe94a02d22d313d8dca6edae940845d828"),
 }
 
 
 _CASE_MEMORY_REFERENCE = {
-    "windows-x64": (16013122744, "d034a1f206405af88386c564e6d70f0764be0a7511b0ed98b0f3202a789f5ecc"),
-    "linux-x64": (16013253066, "2a3bccbe760db7b0a838a4ea6557e7c4640df2900adc6fa17ed0fcb269618e8c"),
+    "windows-x64": (146278606925, 16013122744, "d034a1f206405af88386c564e6d70f0764be0a7511b0ed98b0f3202a789f5ecc"),
+    "linux-x64": (146278606725, 16013253066, "2a3bccbe760db7b0a838a4ea6557e7c4640df2900adc6fa17ed0fcb269618e8c"),
 }
 
 
 def historical_reference(platform: str, scenario: str) -> dict | None:
     if (platform, scenario) == ("windows-x64", "debug-preflight"):
         return _WINDOWS_PREFLIGHT_REFERENCE
-    if scenario == "smoke-evaluation/running":
-        artifact, digest = _RUNNING_EVALUATION_REFERENCE[platform]
+    if scenario == "smoke-evaluation/running" and platform in _RUNNING_EVALUATION_REFERENCE:
+        job, artifact, digest = _RUNNING_EVALUATION_REFERENCE[platform]
         return {"sourceSha": "918a7f969cebb5840cc8d0c0f99e3d2daaafeca8", "runId": 47698696775,
-                "attempt": 1, "artifactId": artifact, "artifactSha256": digest,
+                "attempt": 1, "jobId": job, "artifactId": artifact, "artifactSha256": digest, "member": "reference/frames.json",
                 "observation": "The released wheel admitted the plan, then request 5 returned BLOCKED: "
                                "Program did not pause within 5 seconds. No value was reported.",
                 "limitation": "Historical provenance only. The unchanged wheel operation was not repeated."}
-    if scenario == memory.ATTACH_CASE_MEMORY:
-        artifact, digest = _CASE_MEMORY_REFERENCE[platform]
+    if scenario == memory.ATTACH_CASE_MEMORY and platform in _CASE_MEMORY_REFERENCE:
+        job, artifact, digest = _CASE_MEMORY_REFERENCE[platform]
         return {"sourceSha": "6bdcf65d1014a01d2f9416e3f4608390468ab1a1", "runId": 47711686381,
-                "attempt": 1, "artifactId": artifact, "artifactSha256": digest,
+                "attempt": 1, "jobId": job, "artifactId": artifact, "artifactSha256": digest, "member": "raw/reference/frames.json",
                 "observation": "The released wheel completed request 5 with PASS but both memory fields were "
                                "blocked: target process id unavailable. It did not assert the observed growth.",
                 "limitation": "Historical provenance only. The unchanged wheel operation was not repeated."}
@@ -748,13 +752,13 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                 worker.parent.mkdir(parents=True, exist_ok=True)
                 cell: dict = {"evidence": path.relative_to(evidence).as_posix()}
                 sides[side] = cell
-                use_frozen = qualification and platform == "windows-x64" and scenario == "debug-preflight"
-                historical = (historical_reference(platform, scenario)
-                              if assembled and (not qualification or use_frozen) and side == "reference" else None)
+                historical = historical_reference(platform, scenario) if assembled and side == "reference" else None
                 if historical is not None:
-                    cell.update(status="REFERENCE_DIVERGENCE", historicalReference=historical)
+                    cell.update(status=PENDING_HISTORICAL_COMPARISON if qualification else "REFERENCE_DIVERGENCE",
+                                historicalReference=historical)
                     pair.save(path / "historical-reference.json", historical)
-                    failures.append(f"{scenario}/{side}: historical frozen wheel divergence; no current reference observation")
+                    if not qualification:
+                        failures.append(f"{scenario}/{side}: historical comparison missing; no current reference observation")
                     continue
                 if residue is not None:
                     cell.update(status="NOT_RUN_PROCESS_RESIDUE", residueFrom=residue)
@@ -884,8 +888,7 @@ def main() -> int:
             parser.error("assembled worker cell requires --assembled")
         if (case := _ASSEMBLED_CASES.get(scenario)) and (side not in case.sides or args.platform not in case.platforms):
             parser.error("observer not applicable to this platform or installed peer")
-        use_frozen = formal and args.platform == "windows-x64" and scenario == "debug-preflight"
-        if (args.assembled or use_frozen) and side == "reference" and historical_reference(args.platform, scenario):
+        if (args.assembled or formal) and side == "reference" and historical_reference(args.platform, scenario):
             parser.error("the assembled reference observation is historical only")
         return observe_worker(root, identity, scenario, side)
     scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled or formal, file_effects=args.file_effects)

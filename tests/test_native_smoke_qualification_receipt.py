@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+from dataclasses import asdict
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -9,6 +11,7 @@ from zipfile import ZipFile
 import pytest
 
 from tests import native_smoke_qualification_receipt as receipt
+from tests.test_native_smoke_frozen_comparison import CASES as FROZEN_CASES, original as frozen_original
 from tests.test_native_smoke_named_input_monitor import CANARY, PLAN, result as monitor_result
 
 
@@ -90,11 +93,79 @@ def test_cancellation_replays_original_watch_and_wire(tmp_path, platform, artifa
         receipt.replay_cancel(tmp_path, observation, platform, side)
 
 
-def test_frozen_reference_rejects_a_substituted_archive_before_reading_it(tmp_path):
-    archive = tmp_path / "16027952377.zip"
-    archive.write_bytes(b"different content under the original artifact name")
-    with pytest.raises(ValueError, match="frozen preflight archive digest differs"):
-        receipt.frozen_preflight(archive, tmp_path, {}, {})
+@pytest.mark.parametrize("platform", ["windows-x64", "linux-x64"])
+def test_frozen_receipt_binds_only_pending_cells_to_original_artifacts(tmp_path, monkeypatch, platform):
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    monkeypatch.setenv("NCD044_FROZEN_REFERENCE_DIR", str(downloads))
+    evidence = tmp_path / "evidence"
+    references = {}
+    for case in (case for case in FROZEN_CASES if case[1] == platform):
+        inputs = frozen_original(case)
+        scenario = inputs.pop("scenario")
+        identity = inputs.pop("identity")
+        assert identity["platform"] == platform
+        fixture_key = {"debug-preflight": "output", "smoke-evaluation/running": "value",
+                       receipt.capture.memory.ATTACH_CASE_MEMORY: "attach"}[scenario]
+        fixture = evidence / f"{fixture_key}-fixture" / "source"
+        sources = inputs.pop("fixture_dir")
+        shutil.copytree(sources, fixture, ignore=shutil.ignore_patterns("bin", "obj"))
+        archived = inputs.pop("archive")
+        shutil.copyfile(archived, downloads / archived.name)
+        pin = receipt.capture.historical_reference(platform, scenario)
+        assert all(pin[key] == value for key, value in inputs.pop("pin").items())
+        _, _, folder, worker = receipt.capture._cell_locations(tmp_path, scenario, "reference")
+        pending = {"evidence": folder.relative_to(evidence).as_posix(), "historicalReference": pin,
+                   "status": receipt.capture.PENDING_HISTORICAL_COMPARISON}
+        receipt.pair.save(folder / "historical-reference.json", pin)
+        scenarios = {scenario: {"sides": {"reference": pending}}}
+        candidate = {"comparatorInputs": inputs}
+        with pytest.raises(ValueError, match="missing fresh native"):
+            receipt.prepare_frozen_reference(evidence, identity, scenarios, scenario, {})
+        pending["status"] = "REFERENCE_DIVERGENCE"
+        with pytest.raises(ValueError, match="exact pending historical reference cell"):
+            receipt.prepare_frozen_reference(evidence, identity, scenarios, scenario, candidate)
+        pending["status"] = receipt.capture.PENDING_HISTORICAL_COMPARISON
+        worker.with_suffix(".json").write_bytes(b"{}")
+        with pytest.raises(ValueError, match="exact pending historical reference cell"):
+            receipt.prepare_frozen_reference(evidence, identity, scenarios, scenario, candidate)
+        worker.with_suffix(".json").unlink()
+        comparison = receipt.prepare_frozen_reference(evidence, identity, scenarios, scenario, candidate)
+        retained = receipt.frozen_archive_name(comparison.artifactId)
+        assert (evidence / retained).read_bytes() == archived.read_bytes()
+        references[scenario] = {**asdict(comparison), "retainedArchive": receipt.member(evidence, retained)}
+
+    rows = [{"id": "AC-044-1", "reference": references}]
+    receipt.verify_frozen_trace_members(evidence, platform, "criteria", rows)
+    memory = references.pop(receipt.capture.memory.ATTACH_CASE_MEMORY)
+    with pytest.raises(ValueError, match="criterion lacks the pinned frozen reference"):
+        receipt.verify_frozen_trace_members(evidence, platform, "criteria", rows)
+    references[receipt.capture.memory.ATTACH_CASE_MEMORY] = memory
+    running = references["smoke-evaluation/running"]
+    references["smoke-evaluation/running"] = {**running, "member": "candidate/frames.json"}
+    with pytest.raises(ValueError, match="pinned historical cell"):
+        receipt.verify_frozen_trace_members(evidence, platform, "criteria", rows)
+
+    if platform == "windows-x64":
+        profiles = []
+        for tool, label, request_id in ((receipt.probe.VALIDATE_PROBE, "v2-preflight-validate", 21),
+                                         (receipt.probe.RUN_PROBE, "v2-preflight-run", 23)):
+            profiles.append({"id": f"tool:{tool}/debug_preflight", "request": {"tool": tool, "profile": "debug_preflight",
+                             "case": "debug-preflight", "call": label}, "reference": {
+                                 **references["debug-preflight"], "call": {"id": request_id}}})
+        receipt.verify_frozen_trace_members(evidence, platform, "profiles", profiles)
+        reference = profiles[0]["reference"]
+        profiles[0]["reference"] = {**reference, "call": {"id": 23}}
+        with pytest.raises(ValueError, match="original request"):
+            receipt.verify_frozen_trace_members(evidence, platform, "profiles", profiles)
+        profiles[0]["reference"] = {**reference, "memberSha256": "0" * 64}
+        with pytest.raises(ValueError, match="wire member differs"):
+            receipt.verify_frozen_trace_members(evidence, platform, "profiles", profiles)
+
+    (evidence / memory["retainedArchive"]["member"]).write_bytes(b"substituted upload bytes")
+    references["smoke-evaluation/running"] = running
+    with pytest.raises(ValueError, match="archive locator differs"):
+        receipt.verify_frozen_trace_members(evidence, platform, "criteria", rows)
 
 
 def test_original_exchange_rejects_a_fresh_connection_or_duplicate_request():
