@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import secrets
+from contextlib import AsyncExitStack
 from functools import partial
 from pathlib import Path
 from time import monotonic_ns
@@ -307,7 +308,44 @@ def require_replacement(case, initial, replacement, old, fresh, index, column):
                 "the same root_id did not resolve a replacement scope around the original Grid")
 
 
-async def stale_controls(paths, workspace, output, trace, bound, sample, foreign, nonce):
+def require_reveal_scope(response, prepared):
+    witness = response.get("reveal_witness")
+    require(response.get("status") == "reveal_ready" and isinstance(witness, dict) and
+            all(witness[key] == prepared[key] for key in ("selectedHwnd", "rootRuntimeId", "searchRootRuntimeId", "gridRuntimeId")) and
+            witness["gesture"] == "double_click_row", "offscreen permit did not bind the original nested Grid scope")
+    return witness
+
+
+async def covered_control(pipe, prepare, target, trace, sample, foreign, nonce):
+    from .native_physical_click_consumer import DesktopWitness
+
+    async with pipe("covered") as exchange:
+        witness = ready(await exchange("prepare", prepare), target, "Note")
+        before = await sample("covered/before")
+        foreign_before = await foreign("covered/decoy-before")
+        decoy = foreign_before[1]
+        point = witness["point"]
+        hwnd, pid = int(decoy["handle"]), decoy["pid"]
+        with DesktopWitness() as desktop:
+            origin = desktop.location(hwnd)
+            require(desktop.hit(point) == (target["hwnd"], target["processId"]), "permit point was already covered")
+            try:
+                desktop.place(hwnd, pid, point["x"] - 80, point["y"] - 80, -1)
+                covered = desktop.hit(point)
+                require(covered == (hwnd, pid), "foreign window did not cover the original permitted point")
+                result = await exchange("commit", {"operation": "action", "row_witness": witness})
+                still_covered = desktop.hit(point)
+                require(still_covered == covered, "cover changed during the action")
+                require_refusal(result, "covered")
+            finally:
+                desktop.place(hwnd, pid, *origin, -2)
+        after = await sample("covered/after")
+        await foreign("covered/decoy-after", foreign_before)
+        require_no_effect(before, after, nonce)
+        trace["controls"]["covered"] = {"point": point, "beforeHit": list(covered), "afterHit": list(still_covered)}
+
+
+async def stale_controls(paths, workspace, output, trace, bound, sample, foreign, nonce, *, remaining):
     pid, birth, hwnd = incarnation(bound)
     target = {"processId": pid, "processIdentity": f"process_{pid}_start_{birth}", "hwnd": int(hwnd)}
     pipe = partial(bridge_pipe, paths, workspace, output, trace["pipes"], target=target)
@@ -331,10 +369,28 @@ async def stale_controls(paths, workspace, output, trace, bound, sample, foreign
                    "expectedTarget": expected}
         initial = await sample(prefix + "/before")
         old_foreign = await foreign(prefix + "/decoy-before")
-        async with pipe(prefix + "-original") as exchange:
+        async with AsyncExitStack() as stack:
+            exchange = await stack.enter_async_context(pipe(prefix + "-original"))
             old = ready(await exchange("prepare", prepare), target, "Note")
+            stale_reveal = None
+            if remaining and case == "scope":
+                reveal = await stack.enter_async_context(pipe("stale-reveal"))
+                reveal_request = {**prepare, "action": "grid_double_click_row", "selector": {
+                    **SELECTOR, **REVEAL, "action": "double_click_row", "row_index": 120, "column": "Name", "root_id": SCOPE}}
+                require(row(initial, 120)["containerId"] is None, "stale reveal did not start offscreen")
+                permit = require_reveal_scope(await reveal("prepare", reveal_request), old)
+                stale_reveal = (reveal, permit)
             require_no_effect(initial, await sample(prefix + "/prepared"), nonce)
             replaced = await sample(prefix + "/replacement", command)
+            if stale_reveal is not None:
+                reveal, permit = stale_reveal
+                try:
+                    refused = await reveal("reveal", {"operation": "reveal_grid_row", "reveal_witness": permit})
+                finally:
+                    reveal_after = await sample("stale-reveal/after")
+                require_refusal(refused, "stale-reveal")
+                require_no_effect(replaced, reveal_after, nonce)
+                trace["controls"]["stale-reveal"] = "refused-without-effect"
             async with pipe(prefix + "-current") as get_fresh:
                 fresh = ready(await get_fresh("prepare", prepare), target, "Note")
             require_replacement(case, initial, replaced, old, fresh, index, "Note")
@@ -351,6 +407,10 @@ async def stale_controls(paths, workspace, output, trace, bound, sample, foreign
         await foreign(prefix + "/decoy-settled", immediate_foreign)
         require_no_effect(immediate, settled, nonce)
         trace["controls"][prefix] = "refused-without-effect"
+    if remaining:
+        selector = {**SELECTOR, "action": "right_click_row", "column": "Note", "row_index": 1, "root_id": SCOPE}
+        await covered_control(pipe, {**target, "operation": "prepare_action", "action": "grid_right_click_row",
+                           "selector": selector, "expectedTarget": expected}, target, trace, sample, foreign, nonce)
 
 
 def cancel_arguments():
@@ -403,21 +463,25 @@ def original_gesture(wire, request_id, *, cancelled=False):
     return Call(TOOL, sent[0]["params"]["arguments"], sent[0], replies[0])
 
 
-async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, nonce):
-    require(framework == "wpf", "the Grid gesture receiver is WPF")
-    trace = {"schema": "grid-row-gestures/v2", "side": side, "nonce": nonce, "pipes": {}, "controls": {}, "public": {}}
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, nonce, remaining):
+    require(framework == "wpf" and (not remaining or side == "candidate"), "wrong installed Grid gesture receiver")
+    schema = "grid-row-gestures/reveal-v1" if remaining else "grid-row-gestures/v2"
+    trace = {"schema": schema, "side": side, "nonce": nonce, "pipes": {}, "controls": {}, "public": {}}
     try:
-        return await exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace)
+        return await exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace, remaining)
     finally:
         save(output / f"wpf-{side}-grid-gestures.json", trace)
 
 
-async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace):
+async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace, remaining):
     wire.response_timeout = 100
     own, decoy = GestureOracle(oracle_dir), DecoyOracle(decoy_dir)
     recorder = Recorder(framework, side)
+    environment = {**SCENE, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}
+    if remaining:
+        environment["NATIVE_DISCOVERY_GRID_GESTURE_PRESELECT"] = "1"
     started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
-        "env": {**SCENE, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)},
+        "env": environment,
         "pre_build": False, "stop_at_entry": False, "stealth_mode": False})
     require(not started.error and started.body.get("success") is True, f"{side} did not launch the owned receiver")
     bound = await wait_for_phase(own, "main", required=("main",))
@@ -444,9 +508,12 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
             require(grid(before) == grid(after) and not pointer_effects(before, after, nonce, decoy=True), "foreign receiver changed")
         return observed
 
-    for action, index, column, options in GESTURES:
+    for action, index, column, options in GESTURES[1:] if remaining else GESTURES:
         before = await sample(action + "/before")
         foreign_before = await foreign(action + "/decoy-before")
+        if remaining:
+            require(grid(before)["selectedRowNames"] == ["Virtual row 2"] and grid(before)["gestures"]["offset"] == 0,
+                    "fresh fixture did not reproduce the original reveal precondition")
         initial = row(before, index)
         require(not grid(before)["gestures"]["menuOpen"] and
                 (initial["containerId"] is None and not initial["visibleInViewport"] if index == 120 else initial["visibleInViewport"]),
@@ -474,7 +541,9 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
                     for row in trace["public"].values()), "candidate gesture proof incomplete; no additional writes authorized")
         await cancel_reveal(wire, sample, foreign, trace, nonce)
         original_gesture(wire.frames, trace["cancelRequestId"], cancelled=True)
-        await stale_controls(paths, oracle_dir.parent, output, trace, bound, sample, foreign, nonce)
+        await stale_controls(paths, oracle_dir.parent, output, trace, bound, sample, foreign, nonce, remaining=remaining)
+        if remaining:
+            return recorder
         for label, args in (("bad-column", {"row_index": 1, "column": "Missing named cell"}),
                             ("wrong-root", {"row_index": 1, "column": "Note", "root_id": MARKER_ID}),
                             ("no-opt-in", {"row_index": 120, "column": "Name", "ensure_visible": False})):
@@ -520,16 +589,21 @@ def replay_decoy(receiver, decoy, nonce):
                 "replay detected a foreign Grid or pointer effect")
 
 
-def replay_public(wire, receiver, trace):
+def replay_public(wire, receiver, trace, *, remaining=False):
     nonce = trace["nonce"]
     native = trace["side"] == "candidate"
     allowed = []
-    for action, number, column, options in GESTURES:
+    cases = GESTURES[1:] if remaining else GESTURES
+    require(set(trace["public"]) == {case[0] for case in cases}, "wrong public Grid gesture set")
+    for action, number, column, options in cases:
         i = trace["public"][action]["requestId"]
         actual = original_gesture(wire, i)
         args = {**SELECTOR, **options, "action": action, **({"column": column} if column else {})}
         require(actual.arguments == args, "raw MCP request does not match the original gesture")
         before, after = bracket(receiver, action, i)
+        if remaining:
+            require(grid(before)["selectedRowNames"] == ["Virtual row 2"] and grid(before)["gestures"]["offset"] == 0,
+                    "the corrective reveal did not start from the original viewport and selection")
         assert_observed = observed_case(actual, number, column, before, after, nonce, native=native)
         require(assert_observed == trace["public"][action], "replayed gesture differs from its original MCP and WPF observations")
         if native:
@@ -540,8 +614,12 @@ def replay_public(wire, receiver, trace):
     attempts = [json.loads(frame["text"]) for frame in wire if frame["direction"] == "sent"]
     actions = [msg["params"]["arguments"]["action"] for msg in attempts if msg.get("method") == "tools/call"
                and msg["params"].get("name") == TOOL]
-    require(actions == ([case[0] for case in GESTURES] + ["double_click_row"] + ["right_click_row"] * 3 if native
-                        else [case[0] for case in GESTURES]), "a gesture was missing, replayed or added to the installed journey")
+    expected = [case[0] for case in cases]
+    if native:
+        expected += ["double_click_row"]
+        if not remaining:
+            expected += ["right_click_row"] * 3
+    require(actions == expected, "a gesture was missing, replayed or added to the installed journey")
     if native:
         pending = original_gesture(wire, trace["cancelRequestId"], cancelled=True)
         require(pending == cancel_arguments(), "the original cancellation did not target the bounded rewind")
@@ -565,12 +643,17 @@ def pipe_messages(trace):
     return rows
 
 
-def replay_controls(wire, receiver, trace):
+def replay_controls(wire, receiver, trace, *, decoy=(), remaining=False):
     nonce = trace["nonce"]
     samples = {entry["label"]: entry["observation"] for entry in receiver if entry["label"] != "cancel-reveal/waiting"}
     pipes = {label: pipe_messages(pipe) for label, pipe in trace["pipes"].items()}
-    require(set(pipes) == {"grid-root", *(f"stale-{case}-{version}" for case in ("row", "cell", "scope")
-                                          for version in ("original", "current"))}, "missing or extra packaged action exchange")
+    cases = {"grid-root", *(f"stale-{case}-{version}" for case in ("row", "cell", "scope")
+                           for version in ("original", "current"))}
+    if remaining:
+        cases.update(("stale-reveal", "covered"))
+        require(set(trace["controls"]) == {"stale-row", "stale-cell", "stale-scope", "stale-reveal", "covered", "cancel-reveal"},
+                "wrong corrective refusal set")
+    require(set(pipes) == cases, "missing or extra packaged action exchange")
     for case, index in (("row", 2), ("cell", 1), ("scope", 1)):
         prefix = "stale-" + case
         original, current = (pipes[f"{prefix}-{version}"] for version in ("original", "current"))
@@ -586,11 +669,33 @@ def replay_controls(wire, receiver, trace):
                             ("commit-before", "immediate"), ("immediate", "settled")):
             require_no_effect(samples[prefix + "/" + name], samples[prefix + "/" + later], nonce)
         require_refusal(original[3][2]["response"], prefix)
-    for label in ("bad-column", "wrong-root", "no-opt-in"):
-        ident = trace["controls"][label]["requestId"]
-        reply = original_gesture(wire, ident)
-        require_public_refusal(label, reply)
-        require_no_effect(samples[label + "/before"], samples[label + "/after"], nonce)
+    if remaining:
+        reveal, cover = (pipes[label] for label in ("stale-reveal", "covered"))
+        start = [("prepare", "sent"), ("prepare", "received")]
+        require([frame[:2] for frame in reveal] == [*start, ("reveal", "sent"), ("reveal", "received")] and
+                [frame[:2] for frame in cover] == [*start, ("commit", "sent"), ("commit", "received")],
+                "missing or repeated stale reveal or covered pointer phase")
+        stale = pipes["stale-scope-original"][1][2]["response"]["row_witness"]
+        permit = require_reveal_scope(reveal[1][2]["response"], stale)
+        require(reveal[2][2]["request"] == {"operation": "reveal_grid_row", "reveal_witness": permit} and
+                row(samples["stale-scope/before"], 120)["containerId"] is None,
+                "stale reveal did not exercise the original offscreen permit")
+        require_refusal(reveal[3][2]["response"], "stale-reveal")
+        require_no_effect(samples["stale-scope/replacement"], samples["stale-reveal/after"], nonce)
+        witness = ready(cover[1][2]["response"], trace["pipes"]["covered"]["target"], "Note")
+        other, = (entry["observation"] for entry in decoy if entry["label"] == "covered/decoy-before")
+        covered = [int(other["handle"]), other["pid"]]
+        require(trace["controls"]["covered"] == {"point": witness["point"], "beforeHit": covered, "afterHit": covered} and
+                cover[2][2]["request"] == {"operation": "action", "row_witness": witness},
+                "foreign cover did not bracket the original physical point")
+        require_refusal(cover[3][2]["response"], "covered")
+        require_no_effect(samples["covered/before"], samples["covered/after"], nonce)
+    else:
+        for label in ("bad-column", "wrong-root", "no-opt-in"):
+            ident = trace["controls"][label]["requestId"]
+            reply = original_gesture(wire, ident)
+            require_public_refusal(label, reply)
+            require_no_effect(samples[label + "/before"], samples[label + "/after"], nonce)
     before = samples["cancel-reveal/before"]
     moved = [row["observation"] for row in receiver if row["label"] == "cancel-reveal/waiting"][-1]
     require(grid(before)["anchor"]["containerId"] is None and grid(moved)["anchor"]["visibleInViewport"] and
@@ -606,20 +711,23 @@ def replay_controls(wire, receiver, trace):
 
 def replay_archive(output):
     stamp = load(output / "identity.json")
+    references = stamp["requestedReferenceFrameworks"]
     require(stamp["scope"] == "grid-row-gestures" and stamp["card"] == "NCD-034" and stamp["productStatus"] == "NOT_QUALIFIED" and
-            stamp["requestedReferenceFrameworks"] == ["wpf"], "not original paired Grid gesture evidence")
-    for side in ("reference", "candidate"):
+            references in ([], ["wpf"]), "not original Grid gesture evidence")
+    remaining = not references
+    schema = "grid-row-gestures/reveal-v1" if remaining else "grid-row-gestures/v2"
+    for side in (("candidate",) if remaining else ("reference", "candidate")):
         label = "wpf-" + side
         trace = load(output / f"{label}-grid-gestures.json")
-        require(trace["schema"] == "grid-row-gestures/v2" and trace["side"] == side and
+        require(trace["schema"] == schema and trace["side"] == side and
                 drained(load(output / f"{label}-processes.json")),
-                "wrong paired installation or unnatural cleanup")
+                "wrong installation or unnatural cleanup")
         wire = load(output / f"{label}-wire.json")
         receiver = journal(output / f"{label}-fixture-witnesses.jsonl")
         decoy = journal(output / f"{label}-decoy-witnesses.jsonl")
-        replay_public(wire, receiver, trace)
+        replay_public(wire, receiver, trace, remaining=remaining)
         if side == "candidate":
-            replay_controls(wire, receiver, trace)
+            replay_controls(wire, receiver, trace, decoy=decoy, remaining=remaining)
         replay_decoy(receiver, decoy, trace["nonce"])
 
 
@@ -664,18 +772,66 @@ def replay_original_right(path):
             return result
 
 
+def replay_original_reveal(path):
+    with path.open("rb") as source:
+        require(hashlib.file_digest(source, "sha256").hexdigest() ==
+                "6ca90fdf21ec50df4393b09f34543159ce007b046bb4f35f3ede720f30f1ea75", "wrong original hosted reveal archive")
+        source.seek(0)
+        with ZipFile(source) as archive:
+            require(archive.testzip() is None, "damaged original hosted reveal archive")
+            stamp = json.loads(archive.read("identity.json"))
+            evidence = {"sourceSha": stamp["sourceSha"], "runId": stamp["runId"], "attempt": stamp["attempt"], "sides": {}}
+            for side in ("reference", "candidate"):
+                label = "wpf-" + side
+                trace = json.loads(archive.read(f"{label}-grid-gestures.json"))
+                wire = json.loads(archive.read(f"{label}-wire.json"))
+                receiver, decoy = ([json.loads(line) for line in archive.read(f"{label}-{name}-witnesses.jsonl").splitlines()]
+                                   for name in ("fixture", "decoy"))
+                require(drained(json.loads(archive.read(f"{label}-processes.json"))), "original peers did not drain")
+                nonce = trace["nonce"]
+                allowed = []
+                results = evidence["sides"][side] = {}
+                for request_id, (action, index, column, options) in enumerate(GESTURES, 5):
+                    before, after = bracket(receiver, action, request_id)
+                    reply = original_gesture(wire, request_id)
+                    require(reply.arguments == {**SELECTOR, **options, "action": action, **({"column": column} if column else {})},
+                            "wrong original gesture request")
+                    if side == "candidate" and column:
+                        offsets = [grid(sample)["gestures"]["offset"] for sample in (before, after)]
+                        require(offsets[0] == 0 < offsets[1] and not row(after, index)["visibleInViewport"] and
+                                "viewport may have moved" in (reply.error or "").lower() and
+                                "do not automatically retry" in (reply.error or "").lower() and
+                                not pointer_effects(before, after, nonce), "original attempt was not a genuine partial reveal")
+                        require_selection_same(before, after)
+                        results[action] = {"requestId": request_id, "offsets": offsets, "pointerDispatched": False,
+                                           "outcome": "viewport-effect-unconfirmed"}
+                    else:
+                        delivery = verified_delivery(action, index, column, before, after, nonce, signed=True)
+                        require_reply(reply, delivery, native=side == "candidate")
+                        allowed.extend(pointer_effects(before, after, nonce))
+                        results[action] = {**delivery, "requestId": request_id}
+                require_no_extra_input(receiver, nonce, allowed)
+                replay_decoy(receiver, decoy, nonce)
+            return evidence
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     replay = parser.add_mutually_exclusive_group()
-    replay.add_argument("--replay", type=Path, help="verify extracted remaining-only diagnostics without opening any window")
+    replay.add_argument("--remaining", action="store_true", help="run only the native reveal and outstanding refusal controls")
+    replay.add_argument("--replay", type=Path, help="verify extracted diagnostics without opening any window")
     replay.add_argument("--replay-original-right", type=Path, help="verify the right-click effect in the unchanged hosted RED ZIP")
+    replay.add_argument("--replay-original-reveal", type=Path, help="verify retained left clicks, frozen double click and the partial native reveal")
     args = parser.parse_args()
     if args.replay_original_right:
         print(json.dumps(replay_original_right(args.replay_original_right)))
+    elif args.replay_original_reveal:
+        print(json.dumps(replay_original_reveal(args.replay_original_reveal)))
     elif args.replay:
         replay_archive(args.replay)
     else:
         nonce = secrets.token_hex(16)
-        run("NCD-034", (TOOL,), partial(journey, nonce=nonce), profiles=("primary",), scope="grid-row-gestures",
+        run("NCD-034", (TOOL,), partial(journey, nonce=nonce, remaining=args.remaining), profiles=("primary",),
+            reference_frameworks=() if args.remaining else None, scope="grid-row-gestures",
             decoy_environment={**SCENE, NONCE: nonce}, compare_observations=compare_gestures)
         replay_archive(Path(os.environ["PARITY_SCRATCH"]) / "grid-row-gestures-raw")

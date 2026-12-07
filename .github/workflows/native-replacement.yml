@@ -1991,7 +1991,7 @@ jobs:
             dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
             return
           }
-          if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-offscreen-viewport','grid-stale') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
+          if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-row-gestures','grid-offscreen-viewport','grid-stale') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -2277,14 +2277,14 @@ jobs:
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
           python -m tests.native_grid_row_actions_consumer --primary-replacement
 
-      - name: Witness physical Grid gestures and bounded refusals on installed peers
+      - name: Witness native Grid reveal and remaining bounded refusals
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-gestures'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridGestureRequiresItsOwnWriteKindAndCannotCrossObservationPipe|FullyQualifiedName~PointerPermitRejectsAnUnboundWindowRowColumnOrPoint|FullyQualifiedName~AGridWriteNeverDropsXPathAndMutatesTheFirstGrid|FullyQualifiedName~PhysicalClick_OnlyAcceptedDownOwnsASingleRelease|FullyQualifiedName~GridGestureReturnsBothReleasedClickFlags|FullyQualifiedName~GridViewportDoesNotSubmitAfterDisconnectDuringScopeValidation|FullyQualifiedName~PhysicalClick_ActivatesOnlyFromTheStealthRestorationSource|FullyQualifiedName~PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation'
-          python -m tests.native_grid_gesture_consumer
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridViewportStopsAtTheFirstStaleScopeOrDisconnectedEffect'
+          python -m tests.native_grid_gesture_consumer --remaining
 
       - name: Retain original Grid gesture observations and wires
         if: always() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-gestures'

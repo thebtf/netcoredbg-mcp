@@ -59,6 +59,8 @@ internal sealed partial class VirtualGridScene
             RecordGesture("down", fact);
         }), handledEventsToo: true);
         grid.SelectionChanged += (_, _) => RecordGesture("selection");
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_GESTURE_PRESELECT") == "1")
+            grid.SelectedItem = rows[2];
         grid.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, e) =>
         {
             if (e.VerticalChange == 0) return;

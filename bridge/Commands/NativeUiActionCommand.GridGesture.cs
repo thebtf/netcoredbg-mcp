@@ -67,18 +67,27 @@ internal sealed partial class NativeUiActionCommand
         if (dpi == 0) return GestureSkipped("physical screen coordinates are unavailable");
         try
         {
-            if (!Current()) return GestureSkipped("the original grid scope changed before reveal");
-            var result = GridCommands.RevealGestureRow(prepared.Grid, NewScope, Current, connected, _request.GridRequest!,
+            if (!TryResolveLiveGrid(out var grid, out var scope, out var selected))
+                return GestureSkipped("the original grid scope changed before reveal");
+            // Reveal checks the pinned ancestry at each effect. Pointer preparation resolves the unique selector again.
+            bool Current()
+            {
+                if (!connected()) return false;
+                _process.Refresh();
+                return !_process.HasExited && prepared.Windows.Matches(_process.MainWindowHandle) && selected!();
+            }
+            GridCommands.GridReadScope NewRead() => scope!.Fresh();
+            var result = GridCommands.RevealGestureRow(grid!, NewRead, Current, connected, _request.GridRequest!,
                 prepared.InitialRow, out dispatched, out var visible);
             prepared.Visibility = result;
             if (dispatched && (result is null || result["viewport_effect_unconfirmed"]?.GetValue<bool>() == true))
                 return GestureUnconfirmed(viewport: true);
             if (result is null || visible is not { } confirmed || NativeUiActionContract.ReadStatus(result) != "PASS")
                 return GestureSkipped("the requested row could not be revealed");
-            if (!Current() || GridCommands.ResolveGestureRow(prepared.Grid, NewScope(), _request.GridRequest!, out var row) is not null ||
-                row is null || !GridCommands.MatchesRevealedGestureRow(row, confirmed))
+            if (!Current() || GridCommands.ResolveGestureRow(grid!, NewRead(), _request.GridRequest!, out var row) is not null ||
+                row is null || !GridCommands.MatchesRevealedGestureRow(row, confirmed) || !Current())
                 return GestureSkipped("the revealed row changed before pointer preparation");
-            return PreparePointer(prepared.Grid, row, readVisible: false);
+            return PreparePointer(grid!, row, readVisible: false);
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
@@ -87,7 +96,6 @@ internal sealed partial class NativeUiActionCommand
         }
         finally { _ = SetThreadDpiAwarenessContext(dpi); }
 
-        bool Current() => connected() && TryLiveGrid(out _);
     }
 
     internal JsonObject CommitGridGesture(Func<bool> connected)
@@ -188,9 +196,14 @@ internal sealed partial class NativeUiActionCommand
     private GridCommands.GridReadScope NewScope() => TryLiveGrid(out var scope) ? scope! :
         throw new InvalidOperationException("The original grid scope is no longer current.");
 
-    private bool TryLiveGrid(out GridCommands.GridReadScope? scope)
+    private bool TryLiveGrid(out GridCommands.GridReadScope? scope) =>
+        TryResolveLiveGrid(out _, out scope, out var selected) && selected!();
+
+    private bool TryResolveLiveGrid(out AutomationElement? grid, out GridCommands.GridReadScope? scope, out Func<bool>? selected)
     {
+        grid = null;
         scope = null;
+        selected = null;
         var state = _gridGesture!;
         var pid = _process.Id;
         var windows = ElementCommands.GetProcessTopLevelWindows(_automation, pid);
@@ -199,10 +212,10 @@ internal sealed partial class NativeUiActionCommand
         if (_process.HasExited || root is null || !state.Windows.Matches(_process.MainWindowHandle) ||
             !NativeUiInvokeCommand.IsRootBound(root, pid, _hwnd) ||
             !_rootRuntimeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(root))) return false;
-        var grid = ResolveGridForMutation(root, _hwnd, _rootRuntimeId, pid, windows, _request.GridRequest!,
-            out var current, out scope, out var search, out _);
+        grid = ResolveGridForMutation(root, _hwnd, _rootRuntimeId, pid, windows, _request.GridRequest!,
+            out selected, out scope, out var search, out _);
         return grid is not null && state.Grid.Equals(grid) && _gridMutation!.SearchRootId.AsSpan().SequenceEqual(search) &&
-            _elementRuntimeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(grid)) && current!();
+            _elementRuntimeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(grid));
     }
 
     private JsonObject GestureScope() => new()

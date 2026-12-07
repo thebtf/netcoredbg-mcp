@@ -276,28 +276,35 @@ public sealed class NativeUiGridContractTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void GridViewportDoesNotSubmitAfterDisconnectDuringScopeValidation(bool alreadyScrolled)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void GridViewportStopsAtTheFirstStaleScopeOrDisconnectedEffect(bool alreadyScrolled, bool scopeReplaced)
     {
         var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
         var dispatch = grid.GetMethod("TryDispatchOwnedViewport", Static)!
             .CreateDelegate<Func<Func<bool>, Func<bool>?, Action, bool>>();
         using var connection = new CancellationTokenSource();
-        var scrolls = 0;
+        var offsets = new List<int>();
+        var nestedScope = new object();
+        var attachedScope = nestedScope;
         bool Connected() => !connection.IsCancellationRequested;
-        void Scroll() => scrolls++;
+        bool OwnsGrid() => ReferenceEquals(attachedScope, nestedScope);
         if (alreadyScrolled)
-            Assert.True(dispatch(() => true, Connected, Scroll));
+            Assert.True(dispatch(OwnsGrid, Connected, () => offsets.Add(4)));
 
+        if (scopeReplaced)
+            attachedScope = new object();
         var submitted = dispatch(() =>
         {
-            connection.Cancel();
-            return true;
-        }, Connected, Scroll);
+            if (!scopeReplaced) connection.Cancel();
+            return OwnsGrid();
+        }, Connected, () => offsets.Add(8));
 
         Assert.False(submitted);
-        Assert.Equal(alreadyScrolled ? 1 : 0, scrolls);
+        int[] expected = alreadyScrolled ? [4] : [];
+        Assert.Equal(expected, offsets);
     }
 
     [Theory]
