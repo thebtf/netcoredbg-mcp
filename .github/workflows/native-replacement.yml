@@ -1101,6 +1101,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
+          fetch-depth: ${{ inputs.scope == 'smoke-package-profiles' && '0' || '1' }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
@@ -1122,14 +1123,14 @@ jobs:
           name: smoke-compatibility-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/smoke-compatibility-controls/
           if-no-files-found: warn
-      - name: Verify the changed v1 trace and passive input controls
+      - name: Verify the corrected v1 trace ownership controls
         id: package-controls
         if: inputs.scope == 'smoke-package-profiles'
         continue-on-error: true
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs|FullyQualifiedName~LegacyRuntimeSmokeV1InputMonitorTests'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs'
           --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
           --logger 'trx;LogFileName=smoke-package-profiles-controls.trx'
       - name: Retain only the affected managed controls

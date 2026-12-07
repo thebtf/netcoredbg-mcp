@@ -2689,14 +2689,9 @@ public sealed class RegistryShutdownContractTests
         };
         async Task<JsonArray> Run(params JsonObject[] steps)
         {
-            var response = await Call("run_runtime_smoke", Input(steps));
-            var result = Assert.IsType<JsonObject>(response["data"]);
-            Assert.True((string?)result["status"] == "FAIL", response.ToJsonString());
-            Assert.Equal("teardown failed", (string?)result["reason"]);
-            var failure = Assert.Single(Assert.IsType<JsonArray>(result["cleanup"]?["failures"]));
-            Assert.Equal("runtime_smoke_residue", (string?)failure?["operation"]);
-            Assert.Equal(new[] { "separate-group" },
-                failure?["remaining_runtime_smoke_state"]?["instrumentation_groups"]?.Deserialize<string[]>());
+            var result = Assert.IsType<JsonObject>((await Call("run_runtime_smoke", Input(steps)))["data"]);
+            Assert.True((string?)result["status"] == "PASS", result.ToJsonString());
+            Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
             return Assert.IsType<JsonArray>(result["completed_steps"]);
         }
         static JsonObject ById(string id) => new() { ["tracepoint_id"] = id };
@@ -2717,11 +2712,6 @@ public sealed class RegistryShutdownContractTests
         {
             var foreignId = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace(3), foreign))["data"]?["id"]);
             Assert.Null((await Call("add_breakpoint", Location(3)))["error"]);
-            var created = await Call("instrumentation_group_create", new JsonObject
-            {
-                ["name"] = "separate-group", ["tracepoints"] = new JsonArray(Trace(8)),
-            });
-            var groupedId = Assert.IsType<string>((string?)created["data"]?["tracepoints"]?[0]?["id"]);
             var launch = await Call("start_debug", new JsonObject
                 { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true });
             Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
@@ -2760,11 +2750,13 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(id, (string?)steps[1]?["result"]?["tracepoint_id"]);
             Assert.Equal(1, (int?)steps[1]?["result"]?["hit_count"]);
             Assert.False((bool?)steps[2]?["result"]?["removed"]);
-            foreach (var protectedPoint in new[] { ById(foreignId), Location(3), ById(groupedId), ById($"{source}:8") })
+            foreach (var protectedPoint in new[] { ById(foreignId), Location(3) })
             {
-                var rejected = Assert.Single(await Run(Named("debug.tracepoint.remove", protectedPoint)));
+                var rejected = (await Call("run_runtime_smoke", Input(Named("debug.tracepoint.remove", protectedPoint))))["data"];
                 Assert.Equal("BLOCKED", (string?)rejected?["status"]);
-                Assert.Equal("BLOCKED", (string?)rejected?["result"]?["status"]);
+                Assert.Equal("PASS", (string?)rejected?["cleanup"]?["status"]);
+                var refusedStep = Assert.Single(Assert.IsType<JsonArray>(rejected?["completed_steps"]));
+                Assert.Equal("BLOCKED", (string?)refusedStep?["result"]?["status"]);
             }
             var afterRemoval = (await Call("get_trace_log", new JsonObject()))["data"]?["entries"];
             Assert.True(JsonNode.DeepEquals(before, afterRemoval));
@@ -2777,14 +2769,38 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(createdId, (string?)createdAndRemoved[1]?["result"]?["tracepoint_id"]);
             Assert.True((bool?)createdAndRemoved[1]?["result"]?["removed"]);
 
+            var created = (await Call("instrumentation_group_create", new JsonObject
+            {
+                ["name"] = "separate-group", ["tracepoints"] = new JsonArray(Trace(8)),
+            }))["data"];
+            Assert.Equal("PASS", (string?)created?["status"]);
+            var groupedId = Assert.IsType<string>((string?)created?["tracepoints"]?[0]?["id"]);
+            var protectedInput = Input();
+            var protectedPlan = protectedInput["plan"]!.AsObject();
+            protectedPlan["stop_on_first_failed_assertion"] = false;
+            protectedPlan["assertions"] = new JsonArray(
+                Named("debug.tracepoint.remove", ById(groupedId)),
+                Named("debug.tracepoint.remove", ById($"{source}:8")));
+            var protectedResult = (await Call("run_runtime_smoke", protectedInput))["data"];
+            Assert.Equal("FAIL", (string?)protectedResult?["status"]);
+            var refused = Assert.IsType<JsonArray>(protectedResult?["completed_steps"]);
+            Assert.Equal(new[] { "BLOCKED", "BLOCKED" }, refused.Select(row => (string?)row?["result"]?["status"]));
+            var residue = Assert.Single(Assert.IsType<JsonArray>(protectedResult?["cleanup"]?["failures"]));
+            Assert.Equal("runtime_smoke_residue", (string?)residue?["operation"]);
+            Assert.Equal(new[] { "separate-group" },
+                residue?["remaining_runtime_smoke_state"]?["instrumentation_groups"]?.Deserialize<string[]>());
+            var inspectedGroup = (await Call("instrumentation_group_inspect", new JsonObject { ["name"] = "separate-group" }))["data"];
+            Assert.Equal(groupedId, (string?)inspectedGroup?["tracepoints"]?[0]?["id"]);
+
             var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(baseline)
                 .Where(entry => entry.Kind == "request" && entry.Command is "setBreakpoints" or "evaluate" or "continue" or "disconnect").ToArray();
-            Assert.Equal(new[] { "setBreakpoints", "continue", "evaluate", "continue", "evaluate", "setBreakpoints", "setBreakpoints", "setBreakpoints" },
+            Assert.Equal(new[] { "setBreakpoints", "continue", "evaluate", "continue", "evaluate", "setBreakpoints", "setBreakpoints", "setBreakpoints", "setBreakpoints" },
                 effects.Select(entry => entry.Command));
-            Assert.Equal(new[] { 2, 3, 8 }, ReplacementLines(effects[0].Arguments));
-            Assert.Equal(new[] { 3, 8 }, ReplacementLines(effects[5].Arguments));
-            Assert.Equal(new[] { 3, 5, 8 }, ReplacementLines(effects[6].Arguments));
-            Assert.Equal(new[] { 3, 8 }, ReplacementLines(effects[7].Arguments));
+            Assert.Equal(new[] { 2, 3 }, ReplacementLines(effects[0].Arguments));
+            Assert.Equal(new[] { 3 }, ReplacementLines(effects[5].Arguments));
+            Assert.Equal(new[] { 3, 5 }, ReplacementLines(effects[6].Arguments));
+            Assert.Equal(new[] { 3 }, ReplacementLines(effects[7].Arguments));
+            Assert.Equal(new[] { 3, 8 }, ReplacementLines(effects[8].Arguments));
         }
         finally
         {
