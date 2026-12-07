@@ -1,9 +1,11 @@
+import asyncio
 import json
 from copy import deepcopy
 
 import pytest
 
 from .native_protocol_prompt_grid import replay
+from .native_protocol_prompt_grid_capture import GridOracle
 from .native_replacement_verify import sha256
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES
 
@@ -109,7 +111,27 @@ def test_exact_grid_example_binds_wire_row_packets_and_cleanup(recorded_grid):
     assert result["stopRequestId"] == 6
 
 
+def test_grid_oracle_writes_only_read_command_and_keeps_receiver_sample(tmp_path, recorded_grid):
+    observation = recorded_grid[1][0]["observation"]
+    (tmp_path / "observation.json").write_text(json.dumps(observation), encoding="utf-8")
+
+    result = asyncio.run(GridOracle(tmp_path).sample())
+
+    assert result == observation
+    assert json.loads((tmp_path / "command.json").read_bytes()) == {"seq": 1, "action": "virtual-grid-sample"}
+
+
+def test_grid_oracle_refuses_unpublished_receiver_sample(tmp_path, recorded_grid):
+    observation = recorded_grid[1][0]["observation"]
+    (tmp_path / "observation.json").write_text(json.dumps(observation), encoding="utf-8")
+    (tmp_path / "observation.json.failed.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unpublished observation"):
+        asyncio.run(GridOracle(tmp_path).sample())
+
+
 @pytest.mark.parametrize(("path", "value", "message"), [
+    ((1, 0, "observation", "virtualGrid", "target", "containerId"), 7, "wrong realization"),
     ((1, 1, "observation", "virtualGrid", "target", "name"), "Different row", "wrong grid or original row data"),
     ((1, 2, "observation", "virtualGrid", "selectedItemId"), 152, "select the original row once"),
     ((1, 2, "observation", "virtualGrid", "targetPointerDown", "packetSeq"), 2, "did not reach the original row"),

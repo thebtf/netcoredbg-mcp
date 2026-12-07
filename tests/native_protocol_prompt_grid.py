@@ -1,16 +1,9 @@
 """Replay one installed debug-gui example from original wire and receiver records.
 
-After Grid integration, extend ProviderAttachFixture's existing VirtualGridScene
-in literal-grid mode (`NATIVE_DISCOVERY_PROMPT_GRID=1`). Use CueDataGrid and
-CueDataGrid_Row_150 without substitutions. The selected item and target carry the
-same process-local `itemId`, assigned by object reference, not by index or label.
-`targetPointerDown` is null until a WPF routed pointer-down hits the actual target
-container. Record its `itemId`, `containerId` and the `packetSeq` of the matching
-PointerScene down packet. Publish both scenes together from the same dispatcher
-sample (`virtual-grid-sample` for main, normal sample for the decoy). Enable the
-decoy pointer witness with `NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS=1`. No
-fixture command may realize, select or click the row in this journey. After stop and
-while the MCP peer is still open, record that the original PID/birth is gone.
+ProviderAttachFixture's opt-in PromptGridScene uses a stock WPF DataGrid with
+CueDataGrid and CueDataGrid_Row_150. Its dispatcher publishes the target item and
+container identities with the corresponding pointer packets. The hosted capture
+is separate from replay and is only for use after both native routes integrate.
 """
 
 import json

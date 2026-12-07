@@ -24,6 +24,7 @@ internal sealed class PointerScene
         CanContentScroll = false,
     };
     private long _last;
+    private (long Sequence, int Timestamp)? _leftDown;
     private int _clicks;
     private int _menusOpened;
     private int _doubleClicks;
@@ -97,8 +98,13 @@ internal sealed class PointerScene
         _packets.Enqueue(new Packet(++_last, kind, client.X, client.Y, screen.X, screen.Y, mapped,
             GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0,
             GetMessageExtraInfo().ToInt64()));
+        _leftDown = message == 0x0201 ? (_last, GetMessageTime()) : null;
         return IntPtr.Zero;
     }
+
+    // The HwndSource hook precedes WPF's input filter, which uses this same message time.
+    internal long? LeftDownSequence(int timestamp) =>
+        _leftDown is { } down && down.Timestamp == timestamp ? down.Sequence : null;
 
     internal JsonObject Snapshot()
     {
@@ -157,6 +163,7 @@ internal sealed class PointerScene
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
+    [DllImport("user32.dll")] private static extern int GetMessageTime();
     [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
 
     // The disposable receiver grants the next helper ordinary activation only while it owns foreground.
