@@ -195,16 +195,20 @@ try
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try
     {
-        $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole('Administrator')
+        $admin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     }
     finally
     {
         $identity.Dispose()
     }
-    if (!$admin -or $evidence.runner.session -eq 0 -or $evidence.runner.architecture -ne 'X64' -or
-        !(Test-Path -LiteralPath $pnputil -PathType Leaf))
-    {
-        throw 'The hosted runner lacks an elevated interactive x64 process or inbox PnPUtil.'
+    $evidence.runner.prerequisites = [ordered]@{
+        elevated = $admin
+        interactiveX64 = $evidence.runner.session -ne 0 -and $evidence.runner.architecture -eq 'X64'
+        pnpUtilPresent = Test-Path -LiteralPath $pnputil -PathType Leaf
+    }
+    $unavailable = @($evidence.runner.prerequisites.Keys | Where-Object { !$evidence.runner.prerequisites[$_] })
+    if ($unavailable.Count -ne 0) {
+        throw "Hosted runner prerequisite unavailable: $($unavailable -join ', ')."
     }
 
     Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/HostedDisplayTopology.cs')
