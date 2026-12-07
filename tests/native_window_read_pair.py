@@ -68,7 +68,7 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
                                 "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "click", "click-remaining", "click-window-name",
                                 "physical-click", "minimized-click-corrective", "element-gestures",
                                 "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
-                                "owned-text-long-batch", "fallback-text-shortcut", "fallback-scoped-click"),
+                                "owned-text-long-batch", "fallback-text-shortcut", "fallback-scoped-click", "literal-prompt-grid"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
@@ -89,6 +89,10 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     if candidate_slice == "scoped-keys":
         require(card == "NCD-032" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_key_sequence",),
                 "scoped keys require only the installed native primary WPF route")
+    if candidate_slice == "literal-prompt-grid":
+        require(card == "NCD-043" and profiles == ("primary",) and frameworks == ("wpf",) and
+                tuple(tools) == ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+                "literal grid prompt requires only its native primary WPF route and tools")
     if candidate_slice == "owned-text-keys":
         require(card == "NCD-032" and profiles in (("primary", "fallback"), ("fallback",)) and frameworks == ("wpf",) and
                 tuple(tools) == ("ui_send_keys", "ui_send_keys_focused", "ui_send_keys_batch"),
@@ -148,6 +152,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     mode = env["PARITY_MODE"]
     theme_effects = card == "NCD-032" and scope == "theme-effects"
     scoped_keys = card == "NCD-032" and scope in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary") and candidate_slice == "scoped-keys"
+    literal_grid = card == "NCD-043" and scope == candidate_slice == "literal-prompt-grid"
+    if literal_grid:
+        require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("RUNNER_OS") == "Windows",
+                "literal grid prompt requires a manual Windows workflow dispatch")
     text_keys = card == "NCD-032" and scope == candidate_slice and scope in ("owned-text-keys", "owned-text-long-batch", "fallback-text-shortcut")
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
@@ -156,7 +164,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
-    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states", "grid-reads", "grid-selection", "grid-row-actions", "grid-offscreen-viewport") or theme_effects or scoped_keys or text_keys) and mode_ok
+    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states", "grid-reads", "grid-selection", "grid-row-actions", "grid-offscreen-viewport") or theme_effects or scoped_keys or text_keys or literal_grid) and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
             or after_stop or qualifying or lifetime_only), "candidate-only slice cannot share a qualification or foreground run")
@@ -221,7 +229,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "click", "click-remaining", "click-window-name",
                                                "physical-click", "minimized-click-corrective", "element-gestures",
                                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
-                                               "owned-text-long-batch", "fallback-text-shortcut", "fallback-scoped-click") else
+                                               "owned-text-long-batch", "fallback-text-shortcut", "fallback-scoped-click", "literal-prompt-grid") else
                         env["PARITY_POINTER_CASE"] if card == "NCD-031" and env.get("PARITY_POINTER_CASE") in
                         ("minimized-click", "fallback-pointer-comparison") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
@@ -297,6 +305,15 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     runtime = fixture_runtime(
         Path(sdk).resolve(strict=True), root / "fixture-runtime", major=fixture_major
     )
+    if literal_grid:
+        paths = (fixtures["wpf"], candidate, bridge, adapter, runtime)
+        try:
+            asyncio.run(journey(sha, paths, root / "primary-wpf-candidate", output, {}))
+        except Exception as exc:
+            save(output / "literal-prompt-grid-wpf-candidate-failure.json", {"error": f"{type(exc).__name__}: {exc}"})
+            raise
+        return
+
     from .native_monitor_lifetime import Lifetime, verify as verify_lifetime
 
     errors, lifetime_results, primary_reference = {}, {}, {}

@@ -263,7 +263,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
-                      archive_held_invoke=False, reference_command=None, decoy_environment=None):
+                      archive_held_invoke=False, reference_command=None, decoy_environment=None, literal_prompt_grid=False):
     require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
@@ -302,8 +302,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     **env,
                     **(decoy_environment or {}),
                     "NATIVE_DISCOVERY_ROLE": "decoy",
+                    **({"NATIVE_DISCOVERY_PROMPT_GRID": "1"} if literal_prompt_grid else {}),
                     **({"NATIVE_DISCOVERY_SCOPED_KEYS": "1"} if mode in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary", "owned-text-keys", "owned-text-long-batch", "fallback-text-shortcut") else {}),
-                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("click", "click-remaining", "click-window-name", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
+                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if literal_prompt_grid or os.environ.get("PARITY_POINTER_CASE") in ("click", "click-remaining", "click-window-name", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
                     **({"NATIVE_DISCOVERY_ELEMENT_GESTURES": "1"} if os.environ.get("PARITY_POINTER_CASE") == "element-gestures" else {}),
                     **({"NATIVE_DISCOVERY_OWNED_DRAG": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("owned-drag", "drag-modifier-drift") else {}),
                     **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),

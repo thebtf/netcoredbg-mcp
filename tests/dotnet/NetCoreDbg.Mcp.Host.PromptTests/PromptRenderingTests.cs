@@ -32,11 +32,15 @@ public sealed class PromptRenderingTests
         AssertResultsEqual(pythonResult, nativeResult, name switch
         {
             "debug-exception" => 2,
-            "debug-mistakes" => 0,
+            "debug-gui" or "debug-visual" or "debug-mistakes" => 0,
             _ => -1,
         }, name switch
         {
             "debug-exception" => [ExceptionOutput],
+            "debug-gui" => [VariableArgument,
+                ("container_automation_id=\"VirtList\", property=", "container_automation_id=\"VirtList\", prop_name="),
+                ("container_automation_id=\"CueDataGrid\",\n    property=\"AutomationId\"", "container_automation_id=\"CueDataGrid\",\n    prop_name=\"AutomationId\"")],
+            "debug-visual" => [VariableArgument],
             "debug-mistakes" => [VariableArgument,
                 ("new_scopes[0].ref", "new_scopes[\"data\"][0][\"variablesReference\"]")],
             _ => [],
