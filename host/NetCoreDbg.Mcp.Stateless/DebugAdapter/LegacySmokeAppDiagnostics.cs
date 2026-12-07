@@ -14,24 +14,36 @@ internal static class LegacySmokeAppDiagnostics
     private const string Schema = "netcoredbg.runtime_smoke.diagnostics.v1";
     private const int MaximumBytes = 16 * 1024 * 1024;
 
+    private enum AcquisitionKind { Wait, Poll }
+
+    private sealed record FileAcquisition(AcquisitionKind Kind, JsonObject Options)
+    {
+        internal string Field => Kind == AcquisitionKind.Wait ? "wait_json" : "poll";
+    }
+
+    private static FileAcquisition? FileSource(JsonObject probe) => probe["wait_json"] is JsonObject wait
+        ? new(AcquisitionKind.Wait, wait) : probe["poll"] is JsonObject poll ? new(AcquisitionKind.Poll, poll) : null;
+
     internal static string? Unsupported(JsonObject probe, bool allowLaunchSource = false)
     {
-        if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native diagnostic files require Windows or 64-bit Linux";
-        var poll = probe["poll"] as JsonObject;
-        var wait = probe["wait_json"] as JsonObject;
-        var source = poll ?? wait;
-        if (wait is not null && poll is not null || source is null && !allowLaunchSource || wait?["pattern"] is not null)
-            return "native app_diagnostics requires one explicit source or a diagnostic baseline launch";
-        if (source?.Any(item => item.Key is not ("path" or "timeout_ms" or "poll_interval_ms") &&
-                !(poll is null ? item.Key == "condition" : item.Key is "pattern" or "since")) == true ||
-            probe.Any(item => item.Key is not ("kind" or "phase" or "phases" or "name" or "schema" or "app" or "process" or "workspace"
-                or "loaded_sources" or "sources" or "modules" or "status" or "observations" or "limits" or "redaction" or "wait_json" or "poll")))
+        var acquisition = FileSource(probe);
+        if (probe["wait_json"] is not null && probe["poll"] is not null)
+            return "native app_diagnostics requires at most one explicit source";
+        if ((acquisition is not null || allowLaunchSource || probe["artifacts"] is not null) &&
+            !OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported)
+            return "native diagnostic files require Windows or 64-bit Linux";
+        if (probe.Any(item => item.Key is not ("kind" or "phase" or "phases" or "name" or "schema" or "app" or "process" or "workspace"
+                or "loaded_sources" or "sources" or "modules" or "artifacts" or "status" or "observations" or "limits" or "redaction" or "wait_json" or "poll")))
             return "unsupported app_diagnostics field";
-        if (source is null) return null;
+        if (acquisition is null) return null;
+        var source = acquisition.Options;
+        if (source.Any(item => item.Key is not ("path" or "pattern" or "timeout_ms" or "poll_interval_ms") &&
+            item.Key != (acquisition.Kind == AcquisitionKind.Wait ? "condition" : "since")))
+            return "unsupported app_diagnostics field";
         if (Text(source["path"]) is not { Length: > 0 and <= 4096 }) return "diagnostic JSON path must be bounded";
-        if (wait?["condition"] is JsonObject condition && Text(condition["jsonpath"]) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength })
+        if (source["condition"] is JsonObject condition && Text(condition["jsonpath"]) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength })
             return "diagnostic JSONPath must be bounded";
-        if (Text(poll?["pattern"]) is { } pattern)
+        if (Text(source["pattern"]) is { } pattern)
         {
             if (pattern.Length > 256) return "diagnostic file-name pattern must be bounded";
             try { _ = DiagnosticPattern(pattern); }
@@ -40,7 +52,7 @@ internal static class LegacySmokeAppDiagnostics
         }
         foreach (string field in new[] { "timeout_ms", "poll_interval_ms" })
             if (source.ContainsKey(field) && (source[field] is not JsonValue value || !value.TryGetValue<int>(out _)))
-                return $"app_diagnostics.{(poll is null ? "wait_json" : "poll")}.{field} must be a bounded integer";
+                return $"app_diagnostics.{acquisition.Field}.{field} must be a bounded integer";
         return null;
     }
 
@@ -125,35 +137,35 @@ internal static class LegacySmokeAppDiagnostics
             probe = launch.Apply(probe, token);
             launchDirectory = launch.WorkingDirectory;
         }
-        bool poll = probe["poll"] is JsonObject;
-        var source = poll ? "poll" : "wait_json";
-        var sourceId = $"app_diagnostics.{source}";
-        var lookup = await ReadAsync(probe[source]!.AsObject(), project, poll, launchDirectory, token).ConfigureAwait(false);
-        var declaration = probe;
+        var acquisition = FileSource(probe);
+        string sourceId = $"{Kind}.{acquisition?.Field ?? "observations"}";
+        using var root = project is not null && (acquisition is not null || probe["artifacts"] is not null)
+            ? PinnedFrameSourceRoot.TryOpen(project) : null;
+        JsonObject? payload = null, acquisitionEvidence = null;
+        if (acquisition is not null)
+            (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, token).ConfigureAwait(false);
+        var declaration = payload is null ? probe : Merge(probe, payload);
+        bool reported = acquisition is null || payload is not null;
         JsonObject? freshness = null;
         bool invalid = false;
         List<string>? errors = null;
-        if (lookup.Payload is { } payload)
+        if (reported)
         {
-            declaration = Merge(probe, payload);
             errors = [];
             LegacyRuntimeSmokeValidation.ValidateDiagnostic(declaration, Kind, errors);
-            if (declaration["artifacts"] is not null) errors.Add("artifact freshness paths are not supported by native app_diagnostics");
             if (!LegacyDebugFreshness.TryParse(FreshnessInputs(declaration), out var expected)) errors.Add("invalid diagnostic freshness expectation");
             invalid = errors.Count > 0;
-            if (!invalid && (expected.ProcessId is not null || expected.ProcessName is not null || expected.Workspace is not null ||
-                expected.Sources.Length != 0 || expected.Modules.Length != 0 || expected.RequireActive))
-                freshness = await freshnessObserver(expected, token).ConfigureAwait(false);
+            if (!invalid)
+                freshness = await ObserveFreshnessAsync(expected, freshnessObserver, root, launchDirectory, token).ConfigureAwait(false);
         }
 
         var app = (invalid ? probe : declaration)["app"]!.AsObject();
         string name = Text(app["name"]) is { Length: > 0 } appName ? appName : "app";
         string reference = $"diagnostic:{Kind}:{name}";
-        bool acquired = lookup.Payload is not null;
-        string status = acquired && !invalid ? Text(declaration["status"]) ?? "PASS" : "BLOCKED";
+        string status = reported && !invalid ? Text(declaration["status"]) ?? "PASS" : "BLOCKED";
         bool freshnessMismatch = status == "PASS" && Text(freshness?["status"]) == "FAIL";
         if (freshnessMismatch) status = "FAIL";
-        string? reason = invalid ? "invalid app_diagnostics diagnostic" : !acquired ? Text(lookup.Evidence["reason"]) : status switch
+        string? reason = invalid ? "invalid app_diagnostics diagnostic" : !reported ? Text(acquisitionEvidence?["reason"]) : status switch
         {
             "BLOCKED" => "app diagnostics reported BLOCKED",
             "FAIL" when freshnessMismatch => "app diagnostics freshness mismatch",
@@ -177,12 +189,12 @@ internal static class LegacySmokeAppDiagnostics
             return result;
         }
 
-        var observations = acquired ? declaration["observations"]!.AsArray() : new JsonArray();
+        var observations = reported ? declaration["observations"]!.AsArray() : new JsonArray();
         var limits = declaration["limits"]!.AsObject();
         var manifest = new JsonObject
         {
             ["id"] = sourceId, ["kind"] = Kind, ["status"] = status, ["evidence_ref"] = reference,
-            ["classification"] = acquired ? "APP_DIAGNOSTICS_OBSERVED" : reason switch
+            ["classification"] = acquisition is null ? "APP_DIAGNOSTICS_REPORTED" : reported ? "APP_DIAGNOSTICS_OBSERVED" : reason switch
             {
                 "diagnostic JSON not observed" => "APP_DIAGNOSTICS_MISSING",
                 "diagnostic JSON not observed after since cursor" => "APP_DIAGNOSTICS_STALE",
@@ -191,10 +203,12 @@ internal static class LegacySmokeAppDiagnostics
             },
             ["limits"] = limits.DeepClone(),
         };
-        if ((Text(lookup.Evidence["matched_path"]) ?? (poll ? null : Text(lookup.Evidence["path"]))) is string artifact &&
-            Path.HasExtension(artifact)) manifest["artifact_path"] = Path.IsPathFullyQualified(artifact)
-                ? Path.GetFileName(artifact) : artifact.Replace('\\', '/');
-        if (Text(lookup.Evidence["reason"]) is string sourceReason) manifest["reason"] = sourceReason;
+        string? artifact = Text(acquisitionEvidence?["matched_path"]);
+        if (artifact is null && acquisition?.Kind == AcquisitionKind.Wait && acquisitionEvidence?["pattern"] is null)
+            artifact = Text(acquisitionEvidence?["path"]);
+        if (artifact is not null && Path.HasExtension(artifact))
+            manifest["artifact_path"] = Path.IsPathFullyQualified(artifact) ? Path.GetFileName(artifact) : artifact.Replace('\\', '/');
+        if (Text(acquisitionEvidence?["reason"]) is string sourceReason) manifest["reason"] = sourceReason;
         if (declaration["redaction"] is JsonObject redaction && redaction["omit_fields"] is JsonArray omit)
             manifest["redaction"] = new JsonObject { ["status"] = "PASS", ["omitted_count"] = omit.Count };
         if (freshness is not null) manifest["freshness"] = freshness.DeepClone();
@@ -202,18 +216,20 @@ internal static class LegacySmokeAppDiagnostics
         {
             ["schema"] = Schema, ["app"] = app.DeepClone(), ["status"] = status,
             ["observation_count"] = observations.Count, ["observations"] = observations.DeepClone(),
-            [source] = lookup.Evidence, ["limits"] = limits.DeepClone(),
-            ["manifest"] = new JsonObject { ["sources"] = new JsonArray(manifest) },
         };
+        if (acquisition is not null) value[acquisition.Field] = acquisitionEvidence;
+        value["limits"] = limits.DeepClone();
+        value["manifest"] = new JsonObject { ["sources"] = new JsonArray(manifest) };
         if (freshness is not null) value["freshness"] = freshness;
         var bounded = LegacyRuntimeSmokeFileRunner.BoundDiagnosticEvidence(value, limits);
         result["value"] = bounded;
         result["evidence_ref"] = reference;
-        if (!acquired)
+        if (!reported && acquisition is not null)
         {
-            result["requested"] = bounded[source] is { } detail
-                ? new JsonObject { [source] = detail.DeepClone() }
-                : new JsonObject { ["omitted_fields"] = new JsonArray(source) };
+            string field = acquisition.Field;
+            result["requested"] = bounded[field] is { } detail
+                ? new JsonObject { [field] = detail.DeepClone() }
+                : new JsonObject { ["omitted_fields"] = new JsonArray(field) };
             result["accepted"] = new JsonObject { ["source"] = sourceId, ["poll"] = "app_diagnostics.poll", ["wait_json"] = "app_diagnostics.wait_json" };
             result["next_step"] = $"Retry {sourceId} after the app writes the diagnostic artifact.";
         }
@@ -226,8 +242,60 @@ internal static class LegacySmokeAppDiagnostics
         return result;
     }
 
-    private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(JsonObject wait, string? project, bool poll, string? launchDirectory, CancellationToken token)
+    private static async Task<JsonObject?> ObserveFreshnessAsync(LegacyDebugFreshness.Arguments expected,
+        Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver,
+        PinnedFrameSourceRoot? root, string? launchDirectory, CancellationToken token)
     {
+        var artifacts = expected.Artifacts;
+        var sessionExpectations = expected with { Artifacts = [] };
+        JsonObject? freshness = null;
+        if (expected.ProcessId is not null || expected.ProcessName is not null || expected.Workspace is not null ||
+            expected.Sources.Length != 0 || expected.Modules.Length != 0 || expected.RequireActive)
+            freshness = await freshnessObserver(sessionExpectations, token).ConfigureAwait(false);
+        if (artifacts.Length == 0) return freshness;
+
+        freshness ??= JsonSerializer.SerializeToNode(LegacyDebugFreshness.Verify(sessionExpectations, null, null, null, null,
+            JsonSerializer.SerializeToElement(Array.Empty<object>())))!.AsObject();
+        var existing = new JsonArray();
+        var missing = new JsonArray();
+        var mismatches = freshness["mismatches"]!.AsArray();
+        string directory = launchDirectory ?? Environment.CurrentDirectory;
+        foreach (string artifact in artifacts)
+        {
+            token.ThrowIfCancellationRequested();
+            string display = artifact.Length == 0 ? "." : artifact;
+            try
+            {
+                if (artifact.Length != 0)
+                {
+                    string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(artifact, directory));
+                    display = Path.IsPathRooted(artifact) ? full : Path.GetRelativePath(directory, full);
+                    using var file = root?.OpenFile(full, MaximumBytes);
+                    if (file is not null && file.Length <= MaximumBytes)
+                    {
+                        existing.Add(display);
+                        continue;
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException) { }
+            missing.Add(display);
+            mismatches.Add(new JsonObject { ["kind"] = "artifact_missing", ["expected"] = display });
+        }
+        freshness["artifacts"] = new JsonObject { ["existing"] = existing, ["missing"] = missing };
+        if (missing.Count != 0)
+        {
+            freshness["status"] = "FAIL";
+            freshness["reason"] = "debug freshness mismatch";
+        }
+        return freshness;
+    }
+
+    private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(FileAcquisition acquisition, PinnedFrameSourceRoot? root,
+        string? launchDirectory, CancellationToken token)
+    {
+        var wait = acquisition.Options;
+        bool poll = acquisition.Kind == AcquisitionKind.Poll;
         string raw = Text(wait["path"])!;
         int timeout = (int?)wait["timeout_ms"] ?? 0;
         int interval = Math.Max(1, (int?)wait["poll_interval_ms"] ?? 50);
@@ -243,13 +311,12 @@ internal static class LegacySmokeAppDiagnostics
             since = (modified, Text(cursor["name"])!);
             evidence["since"] = new JsonObject { ["mtime_ns"] = supplied.DeepClone(), ["name"] = since.Value.Name };
         }
-        var matcher = poll ? DiagnosticPattern(pattern ?? "*.json") : null;
+        var matcher = pattern is not null || poll ? DiagnosticPattern(pattern ?? "*.json") : null;
         var missing = since is null ? "diagnostic JSON not observed" : "diagnostic JSON not observed after since cursor";
         string path;
         try { path = launchDirectory is null ? Path.GetFullPath(raw) : Path.GetFullPath(raw, launchDirectory); }
         catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException)
         { evidence["reason"] = "diagnostic JSON path is invalid"; return (null, evidence); }
-        using var root = project is null ? null : PinnedFrameSourceRoot.TryOpen(project);
         if (root is null)
         {
             evidence["reason"] = "diagnostic JSON path is invalid";
@@ -264,9 +331,8 @@ internal static class LegacySmokeAppDiagnostics
             evidence["polls"] = ++polls;
             try
             {
-                var selected = poll ? root.FindNewestDiagnostic(path, matcher!.IsMatch, since, MaximumBytes, open: true, token)
-                    : ((FileStream? File, string Path, decimal Modified)?)null;
-                using var file = poll ? selected?.File : root.OpenFile(path, MaximumBytes);
+                var selected = matcher is null ? null : root.FindNewestDiagnostic(path, matcher.IsMatch, since, MaximumBytes, open: true, token);
+                using var file = matcher is null ? root.OpenFile(path, MaximumBytes) : selected?.File;
                 if (file is null) throw new FileNotFoundException(missing);
                 string matchedPath = selected?.Path ?? path;
                 decimal modified = selected?.Modified ?? PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle);
@@ -277,7 +343,7 @@ internal static class LegacySmokeAppDiagnostics
                 var content = new byte[(int)length];
                 await file.ReadExactlyAsync(content, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
-                if (file.ReadByte() != -1 || poll && PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle) != modified)
+                if (file.ReadByte() != -1 || selected is not null && PinnedFrameSourceRoot.DiagnosticWriteNanoseconds(file.SafeFileHandle) != modified)
                     throw new IOException("Diagnostic JSON changed during the read.");
                 if (LegacySmokeJson.Read(content) is not JsonObject payload)
                     evidence["reason"] = "diagnostic JSON must be an object";
@@ -407,6 +473,9 @@ internal static class LegacySmokeAppDiagnostics
         Set("expected_workspace", workspace is null ? probe["workspace"] : workspace["path"] ?? workspace["expected"] ?? workspace["expected_path"] ?? workspace["root"]);
         Set("expected_sources", app?["expected_sources"] ?? probe["loaded_sources"] ?? probe["sources"] ?? workspace?["sources"]);
         Set("expected_modules", app?["expected_modules"] ?? (modules is null ? probe["modules"] : modules["expected"] ?? modules["paths"] ?? modules["names"] ?? modules["modules"]));
+        var artifacts = probe["artifacts"] as JsonObject;
+        Set("expected_artifacts", artifacts is null ? probe["artifacts"]
+            : artifacts["expected"] ?? artifacts["paths"] ?? artifacts["names"] ?? artifacts["modules"] ?? artifacts["artifacts"]);
         Set("require_active_process", app?["require_active_process"] ?? process?["require_active_process"] ?? process?["require_active"]);
         return result;
 

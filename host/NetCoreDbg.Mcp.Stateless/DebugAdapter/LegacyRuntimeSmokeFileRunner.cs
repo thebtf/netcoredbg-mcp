@@ -211,16 +211,17 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             if (!(rendered ? Only(item, "id", "transitions", "rendered_from", "cleanup") : Only(item, "id", "transitions", "cleanup"))) return "unsupported case field";
             if (item["id"] is not null && Text(item["id"]) is null) return "case id must be a string";
-            if (item["transitions"] is not JsonArray { Count: >= 1 and <= 16 } transitions) return "one to 16 transitions per case are supported";
-            var prepared = new List<SmokeTransition>(transitions.Count);
+            var transitions = (JsonArray?)item["transitions"];
+            if (transitions is { Count: > 16 }) return "up to 16 transitions per case are supported";
+            var prepared = new List<SmokeTransition>(transitions?.Count ?? 0);
             int probeCount = 0;
-            foreach (var node in transitions)
+            foreach (var node in (IEnumerable<JsonNode?>?)transitions ?? [])
             {
                 if (node is not JsonObject transition) return "each transition must be an object";
                 if (!Only(transition, "id", "action", "settle", "probes")) return "unsupported transition field";
                 if (transition["id"] is not null && Text(transition["id"]) is null) return "transition id must be a string";
                 HeadlessAction? action = null;
-                if (transition.TryGetPropertyValue("action", out var rawAction))
+                if (transition["action"] is { } rawAction)
                 {
                     if (PrepareHeadlessAction(rawAction, noGlobalInput, out var preparedAction) is { } actionError) return actionError;
                     action = preparedAction;
@@ -579,14 +580,20 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         if (Text(probe["kind"]) != "file.json") return "unsupported native smoke probe kind";
         if (!OperatingSystem.IsWindows() && !LinuxRegularJsonFile.Supported) return "native file observation requires Windows or 64-bit Linux";
-        if (!Only(probe, "kind", "phase", "phases", "name", "path", "jsonpath", "expected", "expect")) return "unsupported probe field";
+        if (!Only(probe, "kind", "phase", "phases", "name", "path", "jsonpath", "path_expr", "expected", "expect")) return "unsupported probe field";
         string? path = Text(probe["path"]) is { Length: > 0 } rawPath ? ResolveFileProbePath(rawPath) : null;
         if (path is null || !LocalFilePath(path)) return OperatingSystem.IsWindows()
             ? "file path must be on a Windows drive reported as fixed, without device names or alternate streams"
             : "file path must be an absolute local Linux path";
-        if (string.Equals(Path.GetFileName(path), "diagnostic-latest.json", StringComparison.Ordinal)) return "diagnostic-latest.json alias is not supported";
-        if (Text(probe["jsonpath"]) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength }) return "jsonpath must be a nonempty bounded expression";
+        if (FileJsonExpression(probe) is not { Length: > 0 and <= LegacyJsonPath.MaxExpressionLength }) return "jsonpath must be a nonempty bounded expression";
         return null;
+    }
+
+    private static string? FileJsonExpression(JsonObject probe)
+    {
+        var explicitExpression = probe["jsonpath"];
+        var expression = Text(explicitExpression);
+        return explicitExpression is null || expression == "" ? Text(probe["path_expr"]) : expression;
     }
 
     private static bool TryMetricPid(JsonObject probe, out int? pid)
@@ -2030,7 +2037,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         string path = ResolveFileProbePath(requested)!;
         // Prepare has already checked the original components. Only normalize admitted relative paths.
         if (OperatingSystem.IsWindows() && !Path.IsPathFullyQualified(requested)) path = Path.GetFullPath(path);
-        string expression = Text(probe["jsonpath"])!;
+        string expression = FileJsonExpression(probe)!;
         string name = Text(probe["name"]) is string n && n.Length > 0 ? n : "file.json";
         var result = new JsonObject { ["name"] = name, ["kind"] = "file.json", ["status"] = "FAIL", ["value"] = null, ["resolved_path"] = path };
         try
@@ -2040,25 +2047,35 @@ internal static class LegacyRuntimeSmokeFileRunner
             string resolvedPath = path;
             if (OperatingSystem.IsWindows())
             {
-                string current = Path.GetPathRoot(path)!;
-                string[] parts = path[current.Length..].Split(['\\', '/']);
-                for (int i = 0; i < parts.Length; i++)
+                FileStream file;
+                if (FileJsonDiagnosticAlias.Matches(path))
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    current = Path.Combine(current, parts[i]);
-                    var attributes = File.GetAttributes(current);
-                    if ((attributes & (FileAttributes.Device | FileAttributes.ReparsePoint)) != 0 ||
-                        (i == parts.Length - 1 && (attributes & FileAttributes.Directory) != 0) ||
-                        (i != parts.Length - 1 && (attributes & FileAttributes.Directory) == 0))
-                    {
-                        result["reason"] = "path is not a regular file or contains a reparse point";
-                        result["missing_side"] = "file";
-                        return result;
-                    }
+                    file = FileJsonDiagnosticAlias.Open(path, MaxFileBytes, cancellationToken, out resolvedPath);
+                    result["resolved_path"] = resolvedPath;
                 }
-                cancellationToken.ThrowIfCancellationRequested();
-                await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete, 8192, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                else
+                {
+                    string current = Path.GetPathRoot(path)!;
+                    string[] parts = path[current.Length..].Split(['\\', '/']);
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        current = Path.Combine(current, parts[i]);
+                        var attributes = File.GetAttributes(current);
+                        if ((attributes & (FileAttributes.Device | FileAttributes.ReparsePoint)) != 0 ||
+                            (i == parts.Length - 1 && (attributes & FileAttributes.Directory) != 0) ||
+                            (i != parts.Length - 1 && (attributes & FileAttributes.Directory) == 0))
+                        {
+                            result["reason"] = "path is not a regular file or contains a reparse point";
+                            result["missing_side"] = "file";
+                            return result;
+                        }
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    file = new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete, 8192, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                }
+                await using var stream = file;
                 if (!stream.CanSeek || stream.Length > MaxFileBytes)
                 {
                     result["reason"] = $"file is not a regular file or exceeds {MaxFileBytes} bytes";
