@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
 using FlaUI.UIA3;
+using Interop.UIAutomationClient;
 
 namespace ProviderAttachFixture;
 
@@ -75,6 +76,17 @@ internal static class PromptGridPointObservation
                     if (node.Properties.IsKeyboardFocusable.TryGetValue(out var focusable)) sample["keyboardFocusable"] = focusable;
                     sample["patterns"] = JsonSerializer.SerializeToNode(node.GetSupportedPatterns().Select(pattern => pattern.Id));
                     sample["hasRawChild"] = walker.GetFirstChild(node) is not null;
+                    if (node.FrameworkAutomationElement is UIA3FrameworkAutomationElement uia &&
+                        uia.NativeElement.GetCurrentPattern(UIA_PatternIds.UIA_LegacyIAccessiblePatternId)
+                            is IUIAutomationLegacyIAccessiblePattern legacy)
+                    {
+                        sample["legacyIAccessible"] = new JsonObject
+                        {
+                            ["role"] = legacy.CurrentRole,
+                            ["hasDefaultAction"] = !string.IsNullOrEmpty(legacy.CurrentDefaultAction),
+                            ["state"] = legacy.CurrentState,
+                        };
+                    }
                 }
                 ancestry.Add(sample);
                 if (node.Equals(root)) { result["status"] = "observed"; return result; }

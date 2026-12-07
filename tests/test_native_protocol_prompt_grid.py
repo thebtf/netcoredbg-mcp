@@ -140,6 +140,38 @@ def test_accepts_direct_passive_text_of_the_clicked_cell(recorded_text_leaf):
     assert replay(*recorded_text_leaf)["observedHit"] == "direct-provider-cell-text"
 
 
+@pytest.fixture
+def recorded_legacy_text_leaf(recorded_text_leaf):
+    hit = recorded_text_leaf[1][1]["observation"]["promptGridPoint"]["rawHitAncestry"][0]
+    hit.update(patterns=[10018, 10021],
+               legacyIAccessible={"role": 0x29, "hasDefaultAction": False, "state": 0})
+    return recorded_text_leaf
+
+
+def test_accepts_static_legacy_reporter_of_the_clicked_cell(recorded_legacy_text_leaf):
+    assert replay(*recorded_legacy_text_leaf)["observedHit"] == "direct-provider-cell-text"
+
+
+@pytest.mark.parametrize("change", [
+    lambda hit: hit.pop("legacyIAccessible"),
+    lambda hit: hit["legacyIAccessible"].pop("role"),
+    lambda hit: hit["legacyIAccessible"].pop("hasDefaultAction"),
+    lambda hit: hit["legacyIAccessible"].pop("state"),
+    lambda hit: hit["legacyIAccessible"].update(role=0x2B),
+    lambda hit: hit["legacyIAccessible"].update(hasDefaultAction=True),
+    lambda hit: hit["legacyIAccessible"].update(state=0x100000),
+    lambda hit: hit["legacyIAccessible"].update(state=0x200000),
+    lambda hit: hit["legacyIAccessible"].update(state=False),
+    lambda hit: hit["patterns"].append(10000),
+    lambda hit: hit["patterns"].remove(10018),
+])
+def test_rejects_active_or_unverified_legacy_reporter(recorded_legacy_text_leaf, change):
+    hit = recorded_legacy_text_leaf[1][1]["observation"]["promptGridPoint"]["rawHitAncestry"][0]
+    change(hit)
+    with pytest.raises(ValueError, match="not a direct provider cell"):
+        replay(*recorded_legacy_text_leaf)
+
+
 @pytest.mark.parametrize("change", [
     lambda sample: sample["rawHitAncestry"][0].update(keyboardFocusable=True),
     lambda sample: sample["rawHitAncestry"][0].update(keyboardFocusable=None),

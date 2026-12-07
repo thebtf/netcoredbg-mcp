@@ -207,13 +207,12 @@ internal static class NativeOwnedSelectorClick
         if (IsWpf(hit, ControlType.Text, "TextBlock"))
         {
             var textBounds = hit.BoundingRectangle;
-            // The stock peer can report synchronized input, which observes input without acting on the element.
             if (!providerPoint || !inRoot(hit) || !Visible(hit) || !textBounds.Contains(point) ||
                 !hit.Properties.IsKeyboardFocusable.TryGetValue(out var focusable) || focusable ||
-                hit.GetSupportedPatterns().Any(pattern => pattern.Id != UIA_PatternIds.UIA_SynchronizedInputPatternId) ||
                 walker.GetFirstChild(hit) is not null || walker.GetParent(hit) is not { } parent ||
                 !inRoot(parent) || !IsWpf(parent, ControlType.Custom, "DataGridCell") || !row.Equals(walker.GetParent(parent)) ||
-                !parent.Patterns.Value.TryGetPattern(out var value) || !value.IsReadOnly.TryGetValue(out var readOnly) || !readOnly)
+                !parent.Patterns.Value.TryGetPattern(out var value) || !value.IsReadOnly.TryGetValue(out var readOnly) || !readOnly ||
+                !HasOnlyPassiveTextPatterns(hit))
                 return null;
             cell = parent;
             text = new CellText(hit, NativeUiInvokeCommand.ReadRuntimeId(hit), textBounds);
@@ -263,6 +262,25 @@ internal static class NativeOwnedSelectorClick
                 item.Row.TryGetValue(out itemRow) && itemRow >= 0 && itemRow < rows &&
                 item.Column.TryGetValue(out itemColumn) && itemColumn >= 0 && itemColumn < columns;
         }
+    }
+
+    private static bool HasOnlyPassiveTextPatterns(AutomationElement text)
+    {
+        const int StaticTextRole = 0x29;
+        const int NormalState = 0;
+        const int ReadOnlyState = 0x40;
+        const int LegacyId = UIA_PatternIds.UIA_LegacyIAccessiblePatternId;
+        var advertisedLegacy = false;
+        foreach (var pattern in text.GetSupportedPatterns())
+        {
+            if (pattern.Id == LegacyId) advertisedLegacy = true;
+            else if (pattern.Id != UIA_PatternIds.UIA_SynchronizedInputPatternId) return false;
+        }
+        if (text.FrameworkAutomationElement is not UIA3FrameworkAutomationElement uia) return false;
+        var nativePattern = uia.NativeElement.GetCurrentPattern(LegacyId);
+        if (!advertisedLegacy) return nativePattern is null;
+        return nativePattern is IUIAutomationLegacyIAccessiblePattern legacy && legacy.CurrentRole == StaticTextRole &&
+            string.IsNullOrEmpty(legacy.CurrentDefaultAction) && legacy.CurrentState is NormalState or ReadOnlyState;
     }
 
     private static bool IsWpf(AutomationElement element, ControlType control, string className) =>

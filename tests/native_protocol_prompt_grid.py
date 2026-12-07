@@ -24,6 +24,9 @@ HEADING = "### Worked example A: Realize a virtualized row and click it"
 GRID, ROW, INDEX = "CueDataGrid", "CueDataGrid_Row_150", 150
 LABELS = ("before-realize", "before-click", "before-stop")
 SYNCHRONIZED_INPUT_PATTERN_ID = 10021
+LEGACY_ACCESSIBLE_PATTERN_ID = 10018
+MSAA_STATIC_TEXT_ROLE = 0x29
+MSAA_PASSIVE_TEXT_STATES = (0, 0x40)
 PROFILE = {"NATIVE_DISCOVERY_VIRTUAL_GRID": "1", "NATIVE_DISCOVERY_POINTER": "1",
            "NATIVE_DISCOVERY_PROMPT_GRID": "1"}
 
@@ -237,6 +240,7 @@ def _point_hit(sample, identity, clicked, point):
 
     observed_cell = sample.get("cell")
     patterns = hit.get("patterns")
+    legacy = hit.get("legacyIAccessible")
     require(sample["source"] == "provider" and isinstance(observed_cell, dict)
             and all(exact_json(observed_cell.get(key), cell[key]) for key in cell)
             and observed_cell.get("readOnly") is True and observed_cell.get("invoke") is False
@@ -245,7 +249,17 @@ def _point_hit(sample, identity, clicked, point):
             and contains(hit)
             and hit.get("keyboardFocusable") is False and hit.get("hasRawChild") is False
             and isinstance(patterns, list)
-            and all(type(pattern) is int and pattern == SYNCHRONIZED_INPUT_PATTERN_ID
+            and all(type(pattern) is int
+                    and pattern in (SYNCHRONIZED_INPUT_PATTERN_ID, LEGACY_ACCESSIBLE_PATTERN_ID)
                     for pattern in patterns),
             "UIA hit is not a direct provider cell or passive text of the original row")
+    if LEGACY_ACCESSIBLE_PATTERN_ID in patterns:
+        require(isinstance(legacy, dict) and exact_json(legacy.get("role"), MSAA_STATIC_TEXT_ROLE)
+                and legacy.get("hasDefaultAction") is False
+                and type(legacy.get("state")) is int
+                and legacy["state"] in MSAA_PASSIVE_TEXT_STATES,
+                "UIA hit is not a direct provider cell or verified passive Legacy text")
+    else:
+        require("legacyIAccessible" not in hit,
+                "UIA hit is not a direct provider cell with consistent Legacy evidence")
     return "direct-provider-cell-text"
