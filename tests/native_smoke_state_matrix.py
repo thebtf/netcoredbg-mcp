@@ -1455,6 +1455,155 @@ async def exercise_relative_probe(peer: smoke.Peer, project: Path, evidence: Pat
     row["errors"] = relative_probe_errors(peer.frames or [], project, markers, reads)
 
 
+SETTLE_JOURNEY = "settle-contract"
+SETTLE_ROWS = ("baseline-wait", "tracepoint-settle")
+BASELINE_WAIT_MS = 700
+TRACEPOINT_SETTLE_MS = 600
+SETTLE_BUDGET_SECONDS = 5
+SETTLE_ADMISSION_REASON = "only settle idle_ms is supported"
+SETTLE_EXPECTED = {
+    "baseline-wait": {"candidate": "BASELINE_WAIT_OBSERVED", "reference": "BASELINE_WAIT_OBSERVED"},
+    "tracepoint-settle": {"candidate": "NATIVE_ADMISSION_BLOCKED", "reference": "WHEEL_RUNTIME_BLOCKED"},
+}
+
+
+def settle_contract_plan(mode: str, paths: dict[str, Path]) -> dict:
+    transition = {"id": mode, "settle": {"idle_ms": 0}, "probes": [
+        {"kind": "file.json", "phase": phase, "path": str(path), "jsonpath": "$.witness"}
+        for phase, path in paths.items()
+    ]}
+    plan = {"schema": "netcoredbg.runtime_smoke.v2",
+            "budgets": {"max_actions": 1, "max_elapsed_seconds": SETTLE_BUDGET_SECONDS},
+            "cases": [{"id": mode, "transitions": [transition]}]}
+    if mode == "baseline-wait":
+        plan["baseline"] = {"steps": [{"id": mode, "kind": "control_set",
+                                      "action": {"kind": "wait", "idle_ms": BASELINE_WAIT_MS}}]}
+    else:
+        transition["action"] = {"kind": "noop"}
+        transition["settle"] = {"await_tracepoint_id": "unarmed-settle-witness",
+                                "tracepoint_timeout_ms": TRACEPOINT_SETTLE_MS}
+    return plan
+
+
+def verify_settle_contract(side: str, mode: str, plan: dict, row: dict) -> str:
+    validation, admission = row["validation"], row["admission"]
+    dispatch, finished = row["dispatchNs"], row["finishedNs"]
+    first_open = row["firstOpenNs"]
+    smoke.require(row["validationReads"] == [], "validation opened a witness file")
+    smoke.require(0 <= finished - dispatch < (SETTLE_BUDGET_SECONDS + 2) * 1000 * NS_PER_MS,
+                  "no bounded MCP result")
+    if side == "candidate" and mode == "tracepoint-settle":
+        for reply in (validation, admission):
+            smoke.require(reply.get("status") == "BLOCKED" and no_run(reply) and reply.get("can_run") is False
+                          and ("run_created" not in reply or reply["run_created"] is False)
+                          and reply.get("validation_errors") == [] and reply.get("reason") == SETTLE_ADMISSION_REASON
+                          and not reply.get("cases") and reply.get("action_count") is None,
+                          "expected a valid shape refused by the native execution subset before run creation")
+        smoke.require(first_open == {} and not {"runId", "durableResult"}.intersection(row),
+                      "admission refusal nevertheless opened a witness or created a result")
+        return "NATIVE_ADMISSION_BLOCKED"
+
+    smoke.require(smoke.validation_error(validation, None) is None and
+                  smoke.validation_error(admission.get("validation", {}), None) is None,
+                  "valid plan was not accepted both at validation and admission")
+    run_id, result = row["runId"], row["durableResult"]
+    is_wait = mode == "baseline-wait"
+    status, count = ("PASS", 0) if is_wait else ("BLOCKED", 1)
+    smoke.require(smoke.run_id_of(admission) == run_id == result.get("run_id") and result.get("final") is True
+                  and result.get("stopped") is not True and result.get("status") == status
+                  and type(result.get("action_count")) is int and result["action_count"] == count
+                  and result["cleanup"]["status"] == "PASS", "wrong final run, action count or cleanup")
+    case, = result["cases"]
+    transition, = case["transitions"]
+    smoke.require(case["id"] == transition["id"] == mode and case["status"] == transition["status"] == status
+                  and case["actions"] == transition["actions"], "wrong case, transition or action record")
+    if is_wait:
+        step, = result["baseline"]["steps"]
+        action = step["result"]
+        smoke.require(result["baseline"]["status"] == step["status"] == action["status"] == "PASS"
+                      and step["id"] == mode and step["kind"] == "control_set" and action["route"] == "wait"
+                      and action["idle_ms"] == BASELINE_WAIT_MS and action["duration_ms"] >= BASELINE_WAIT_MS - 100
+                      and transition["actions"] == []
+                      and transition["settle"] == {"status": "PASS", "idle_ms": 0}
+                      and transition["probes"]["before"] == [], "missing independent baseline wait receipt")
+        phase, verdict = "after", "BASELINE_WAIT_OBSERVED"
+        smoke.require(dispatch + (BASELINE_WAIT_MS - 100) * NS_PER_MS <= row["lastNoOpenNs"][phase]
+                      <= first_open[phase], "the case witness did not stay unopened during the baseline wait")
+    else:
+        noop, = transition["actions"]
+        expected = {"status": "BLOCKED", "reason": "settle condition not met",
+                    **plan["cases"][0]["transitions"][0]["settle"]}
+        smoke.require(noop["status"] == "PASS" and noop["route"] == "noop" and transition["settle"] == expected
+                      and result["reason"] == case["reason"] == transition["reason"] == expected["reason"]
+                      and transition["after"] == {} and transition["probes"]["after"] == [],
+                      "the original noop and bounded blocked settle were not retained")
+        phase, verdict = "before", "WHEEL_RUNTIME_BLOCKED"
+        smoke.require(finished - first_open[phase] >= (TRACEPOINT_SETTLE_MS - 100) * NS_PER_MS,
+                      "the receiver did not observe a bounded interval between the before-file open and the result")
+    probe, = transition["probes"][phase]
+    marker = next(probe for probe in plan["cases"][0]["transitions"][0]["probes"] if probe["phase"] == phase)
+    smoke.require(set(first_open) == {phase} and dispatch <= first_open[phase] <= finished
+                  and probe["status"] == "PASS" and probe["kind"] == "file.json"
+                  and probe["jsonpath"] == marker["jsonpath"] and smoke.same_path(probe["resolved_path"], marker["path"])
+                  and probe["value"] == row["witnesses"][phase], "wrong witness path, value or file-open sequence")
+    return verdict
+
+
+async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, evidence: Path, row: dict,
+                                   mode: str) -> None:
+    evidence.mkdir()
+    phases = ("after",) if mode == "baseline-wait" else ("before", "after")
+    paths = {phase: project / f"{mode}-{phase}.json" for phase in phases}
+    witnesses = row["witnesses"] = {}
+    for phase, path in paths.items():
+        original = evidence / path.name
+        witnesses[phase] = uuid.uuid4().hex
+        pair.save(original, {"witness": witnesses[phase]})
+        shutil.copyfile(original, path)
+    plan = settle_contract_plan(mode, paths)
+    pair.save(evidence / "plan.json", plan)
+    args = {"plan": plan}
+    first_open = row["firstOpenNs"] = {}
+    last_closed = row["lastNoOpenNs"] = {}
+    observations = row["fileObservations"] = {}
+    with watch_relative_payloads(paths, observations) as poll:
+        def sample() -> list[str]:
+            checked = time.monotonic_ns()
+            opened = poll()
+            observed = time.monotonic_ns()
+            for phase in paths:
+                if phase in opened:
+                    first_open.setdefault(phase, observed)
+                else:
+                    last_closed[phase] = checked
+            return opened
+
+        async def monitor() -> None:
+            while True:
+                sample()
+                await asyncio.sleep(0.005)
+
+        watcher = asyncio.create_task(monitor())
+        try:
+            row["validateRequestId"], row["validation"], _ = await smoke.call(peer, smoke.VALIDATE, args)
+            row["validationReads"] = sample()
+            row["dispatchNs"] = time.monotonic_ns()
+            async with asyncio.timeout(SETTLE_BUDGET_SECONDS + 2):
+                row["runRequestId"], row["admission"], _ = await smoke.call(peer, smoke.RUN, args)
+                if run_id := smoke.run_id_of(row["admission"]):
+                    row["runId"] = run_id
+                    await smoke.durable(peer, run_id, row)
+            sample()
+            row["finishedNs"] = time.monotonic_ns()
+            row["externalMs"] = (row["finishedNs"] - row["dispatchNs"]) / NS_PER_MS
+        finally:
+            watcher.cancel()
+            for outcome in await asyncio.gather(watcher, return_exceptions=True):
+                if isinstance(outcome, Exception):
+                    raise outcome
+    row["verdict"] = verify_settle_contract(side, mode, plan, row)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix") -> dict:
     project = project_root / "project"
@@ -1524,6 +1673,13 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     elif journey == "relative-probe":
                         row = record["rows"][journey] = {}
                         await exercise_relative_probe(peer, project, evidence / journey, row)
+                    elif journey == SETTLE_JOURNEY:
+                        for mode in SETTLE_ROWS:
+                            row = record["rows"][mode] = {"errors": []}
+                            try:
+                                await exercise_settle_contract(peer, side, project, evidence / mode, row, mode)
+                            except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError) as error:
+                                row["errors"].append(f"{type(error).__name__}: {error}")
                     elif journey == "file-oracle":
                         for mode in FILE_ORACLE_SCENARIOS:
                             row = record["rows"][mode] = {}
@@ -1614,12 +1770,24 @@ def run(args: argparse.Namespace) -> int:
             if args.journey == "no-operator-confidence":
                 summary["confidenceErrors"] = {side: record["rows"].get(args.journey, {}).get("errors")
                                                for side, record in observed.items()}
-            summary["rows"] = {
-                name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))
-                for name in rows
-            }
+            if args.journey == SETTLE_JOURNEY:
+                settle_rows = {
+                    name: {side: record["rows"].get(name, {}) for side, record in observed.items()}
+                    for name in SETTLE_ROWS
+                }
+                summary["rows"] = {name: {side: row.get("verdict", "UNPROVEN") for side, row in peers.items()}
+                                   for name, peers in settle_rows.items()}
+                summary["settleErrors"] = {name: {side: row.get("errors") for side, row in peers.items()}
+                                           for name, peers in settle_rows.items()}
+                rows_verified = summary["rows"] == SETTLE_EXPECTED
+            else:
+                summary["rows"] = {
+                    name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))
+                    for name in rows
+                }
+                rows_verified = all(status == "MATCH" for status in summary["rows"].values())
             summary["passed"] = (
-                all(status == "MATCH" for status in summary["rows"].values())
+                rows_verified
                 and not any(summary["issues"].values())
                 and smoke.family_empty(args.platform, summary["processFamily"]))
         finally:
@@ -1638,7 +1806,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy", "no-operator-confidence"),
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy", "no-operator-confidence", SETTLE_JOURNEY),
                         default="matrix")
     args = parser.parse_args()
     return run(args)

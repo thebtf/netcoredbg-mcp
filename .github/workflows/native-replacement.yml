@@ -69,6 +69,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-no-operator-confidence' && 'Installed smoke input confidence / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-oracle' && 'Installed file oracle pack / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-transitions' && 'Installed ordered smoke transitions / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-settle-contract' && 'Installed smoke settle contract / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-phases' && 'Installed before and after smoke probes / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-cancel' && 'Installed owned smoke cancellation / NCD-044' ||
@@ -157,6 +158,7 @@ on:
             smoke-fixture-restore,
             smoke-fixture-restore-v2,
             smoke-state-matrix,
+            smoke-settle-contract,
             smoke-relative-probe,
             smoke-evaluation,
             smoke-evaluation-stock,
@@ -1077,8 +1079,8 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-plan-files:
-    name: ${{ inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostics' || inputs.scope == 'smoke-no-operator-confidence' && 'No-operator confidence' || inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-evaluation' || inputs.scope == 'smoke-launch-diagnostics' || inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory' || inputs.scope == 'smoke-output-phases' || inputs.scope == 'smoke-headless-input-policy' || inputs.scope == 'smoke-no-operator-confidence' || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
+    name: ${{ inputs.scope == 'smoke-settle-contract' && 'Headless settle contract' || inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostics' || inputs.scope == 'smoke-no-operator-confidence' && 'No-operator confidence' || inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-plan-files' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-evaluation' || inputs.scope == 'smoke-launch-diagnostics' || inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory' || inputs.scope == 'smoke-output-phases' || inputs.scope == 'smoke-headless-input-policy' || inputs.scope == 'smoke-no-operator-confidence' || (inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all') || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1199,7 +1201,7 @@ jobs:
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
-        if: always() && inputs.scope != 'smoke-relative-probe'
+        if: always() && inputs.scope != 'smoke-relative-probe' && inputs.scope != 'smoke-settle-contract'
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1273,8 +1275,13 @@ jobs:
         run: >-
           python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey no-operator-confidence
+      - name: Compare installed baseline wait and tracepoint-conditioned settle
+        if: (inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all')
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey settle-contract
       - name: Retain original matrix plans, public frames and file witness values
-        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-no-operator-confidence' || (inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight') || (inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'))
+        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-no-operator-confidence' || (inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all') || (inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight') || (inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'))
         uses: actions/upload-artifact@v7
         with:
           name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
