@@ -6,10 +6,29 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed record LegacyRuntimeSmokeTracepointScope(
     Func<JsonObject, bool, bool, CancellationToken, Task<JsonObject>> Observe,
-    Func<string, bool> HasHit,
+    Func<string, LegacyRuntimeSmokeTraceHit> ReadHit,
     Func<IReadOnlyList<JsonObject>, Task<LegacyRuntimeSmokeTracepointCleanup>> Remove,
     Func<string, Task<LegacyRuntimeSmokeTracepointCleanup>> RemoveExact,
     Func<Task<LegacyRuntimeSmokeTracepointCleanup>> Cleanup);
+
+internal enum LegacyRuntimeSmokeTraceHit
+{
+    None,
+    Pending,
+    Recorded,
+    RateLimited,
+    ExpressionFailed,
+}
+
+internal readonly record struct LegacyRuntimeSmokeTraceHitFailure(string Classification, string Reason)
+{
+    internal static LegacyRuntimeSmokeTraceHitFailure? Describe(LegacyRuntimeSmokeTraceHit hit) => hit switch
+    {
+        LegacyRuntimeSmokeTraceHit.ExpressionFailed => new("TRACEPOINT_EXPRESSION_ERROR", "tracepoint expression evaluation failed"),
+        LegacyRuntimeSmokeTraceHit.RateLimited => new("TRACEPOINT_RATE_LIMITED", "tracepoint rate limit prevented reliable route evidence"),
+        _ => null,
+    };
+}
 
 internal readonly record struct LegacyRuntimeSmokeTracepointCleanup(int Removed, string? Failure);
 

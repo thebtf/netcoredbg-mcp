@@ -75,8 +75,10 @@ internal static class LegacyRuntimeSmokeFileRunner
     private abstract record SettleMode;
     private sealed record IdleSettle(int Milliseconds) : SettleMode;
     private sealed record TracepointSettle(string Id, int TimeoutMs) : SettleMode;
-    private readonly record struct SettleOutcome(SettleMode Mode, bool Completed)
+    private readonly record struct SettleOutcome(SettleMode Mode, bool Completed, LegacyRuntimeSmokeTraceHitFailure? Failure = null)
     {
+        internal string BlockedReason => Failure?.Reason ?? SettleBlockedReason;
+
         internal JsonObject Project()
         {
             if (Mode is IdleSettle idle) return new JsonObject { ["status"] = "PASS", ["idle_ms"] = idle.Milliseconds };
@@ -87,7 +89,8 @@ internal static class LegacyRuntimeSmokeFileRunner
                 ["await_tracepoint_id"] = tracepoint.Id,
                 ["tracepoint_timeout_ms"] = tracepoint.TimeoutMs,
             };
-            if (!Completed) result["reason"] = SettleBlockedReason;
+            if (!Completed) result["reason"] = BlockedReason;
+            if (Failure is { } failure) result["classification"] = failure.Classification;
             return result;
         }
     }
@@ -1660,9 +1663,12 @@ internal static class LegacyRuntimeSmokeFileRunner
         do
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (tracepoints?.HasHit(tracepoint.Id) == true
-                && (tracepoint.TimeoutMs == 0 || Stopwatch.GetElapsedTime(started) < duration))
-                return new(tracepoint, true);
+            var hit = tracepoints?.ReadHit(tracepoint.Id) ?? LegacyRuntimeSmokeTraceHit.None;
+            if (tracepoint.TimeoutMs == 0 || Stopwatch.GetElapsedTime(started) < duration)
+            {
+                if (hit == LegacyRuntimeSmokeTraceHit.Recorded) return new(tracepoint, true);
+                if (LegacyRuntimeSmokeTraceHitFailure.Describe(hit) is { } failure) return new(tracepoint, false, failure);
+            }
             var remaining = duration - Stopwatch.GetElapsedTime(started);
             if (remaining <= TimeSpan.Zero) break;
             await Task.Delay(remaining < TimeSpan.FromMilliseconds(50) ? remaining : TimeSpan.FromMilliseconds(50),
@@ -1698,7 +1704,7 @@ internal static class LegacyRuntimeSmokeFileRunner
             : failureRank switch { 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
         string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Probe outcome is unknown. Do not retry automatically."
             : workerReason ?? timeout
-            ?? (status == "PASS" ? "transition passed" : status == "BLOCKED" && conditionBlocked ? SettleBlockedReason : Text(selectedFailure?["reason"]) ?? "transition failed");
+            ?? (status == "PASS" ? "transition passed" : status == "BLOCKED" && conditionBlocked ? settle!.Value.BlockedReason : Text(selectedFailure?["reason"]) ?? "transition failed");
         var beforeValues = ProjectPhase(before, "before");
         var afterValues = ProjectPhase(after, "after");
         var diff = new JsonObject();
@@ -1741,7 +1747,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (status == "BLOCKED" && conditionBlocked)
             transitionResult["blocked"] = new JsonObject
             {
-                ["reason"] = SettleBlockedReason,
+                ["reason"] = settle!.Value.BlockedReason,
                 ["requested"] = new JsonObject(),
                 ["accepted"] = new JsonObject(),
                 ["next_step"] = "Inspect the blocked transition.",

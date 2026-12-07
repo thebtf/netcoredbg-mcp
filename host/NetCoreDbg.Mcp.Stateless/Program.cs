@@ -565,7 +565,7 @@ internal static partial class Program
             internal bool Armed { get; private set; } = true;
             internal long HitCount { get; set; }
             internal string? Caller { get; set; }
-            internal (long Generation, string? Owner)? LastOwnedHit { get; set; }
+            internal LegacySmokeTraceHits SmokeHits { get; set; }
             internal double LastHit { get; set; } = double.NegativeInfinity;
 
             internal void Disarm()
@@ -582,9 +582,18 @@ internal static partial class Program
                 ObservedIncarnation = 0;
             }
         }
+        private readonly record struct LegacySmokeTraceHits((long Generation, string? Owner)? Scope, long Started,
+            long Recorded, LegacyRuntimeSmokeTraceHit Failure)
+        {
+            internal LegacyRuntimeSmokeTraceHit Outcome => Failure != LegacyRuntimeSmokeTraceHit.None ? Failure
+                : Started > Recorded ? LegacyRuntimeSmokeTraceHit.Pending
+                : Recorded != 0 ? LegacyRuntimeSmokeTraceHit.Recorded : LegacyRuntimeSmokeTraceHit.None;
+        }
+
         private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id)
         {
             internal string? Caller { get; init; }
+            internal long Generation { get; init; }
         }
         private readonly List<LegacyTracepoint> _legacyTracepoints = [];
         private readonly Queue<LegacyTraceEntry> _legacyTraceLog = new();
@@ -3310,7 +3319,10 @@ internal static partial class Program
                     foreach (var point in points)
                     {
                         point.HitCount++;
-                        point.LastOwnedHit = _legacyHasOwner ? (generation, _legacyOwner) : null;
+                        if (!_legacyHasOwner || point.Caller != _legacyOwner) continue;
+                        var scope = (generation, _legacyOwner);
+                        var hits = point.SmokeHits.Scope == scope ? point.SmokeHits : new LegacySmokeTraceHits(scope, 0, 0, default);
+                        point.SmokeHits = hits with { Started = hits.Started + 1 };
                     }
                 }
                 finally { _legacyGate.Release(); }
@@ -3324,12 +3336,17 @@ internal static partial class Program
                     mayContinue = result is { Outcome: DapEvaluateOutcome.Success, Type: "bool", Result: "false" };
                 }
 
-                var entries = new List<(LegacyTracepoint Point, LegacyTraceEntry Entry)>(points.Length);
+                var entries = new List<(LegacyTracepoint Point, LegacyTraceEntry Entry, LegacyRuntimeSmokeTraceHit Failure)>(points.Length);
                 foreach (var point in points)
                 {
                     var now = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
+                    var failure = LegacyRuntimeSmokeTraceHit.None;
                     string value;
-                    if (now - point.LastHit < 0.1) value = "<rate limited>";
+                    if (now - point.LastHit < 0.1)
+                    {
+                        value = "<rate limited>";
+                        failure = LegacyRuntimeSmokeTraceHit.RateLimited;
+                    }
                     else
                     {
                         point.LastHit = now;
@@ -3338,12 +3355,17 @@ internal static partial class Program
                         TraceProgress("evaluated-expression", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
                         if (result is null) { mayContinue = false; break; }
                         if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
-                        if (result.Outcome != DapEvaluateOutcome.Success) { mayContinue = false; value = "<error: evaluation failed>"; }
+                        if (result.Outcome != DapEvaluateOutcome.Success)
+                        {
+                            mayContinue = false;
+                            value = "<error: evaluation failed>";
+                            failure = LegacyRuntimeSmokeTraceHit.ExpressionFailed;
+                        }
                         else value = result.Result ?? string.Empty;
                         if (Encoding.UTF8.GetByteCount(value) > 16 * 1024) value = "<result exceeds limit>";
                     }
                     entries.Add((point, new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency,
-                        point.File, point.Line, point.Expression, value, threadId, point.Id) { Caller = point.Caller }));
+                        point.File, point.Line, point.Expression, value, threadId, point.Id) { Caller = point.Caller, Generation = generation }, failure));
                 }
 
                 await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
@@ -3363,12 +3385,20 @@ internal static partial class Program
                         }
                         finally { _legacyBreakpointGate.Release(); }
                     }
-                    foreach (var (point, entry) in entries)
+                    foreach (var (point, entry, failure) in entries)
                     {
                         if (!point.Armed) continue;
                         if (_legacyTraceLog.Count == 1000) { _legacyTraceLog.Dequeue(); _legacyTraceDropCount++; }
                         _legacyTraceLog.Enqueue(entry);
                         _legacyTraceAppendCount++;
+                        if (!_legacyHasOwner || point.SmokeHits.Scope != (generation, _legacyOwner)) continue;
+                        var hits = point.SmokeHits;
+                        point.SmokeHits = hits with
+                        {
+                            Recorded = hits.Recorded + 1,
+                            Failure = hits.Failure == LegacyRuntimeSmokeTraceHit.ExpressionFailed || failure == LegacyRuntimeSmokeTraceHit.None
+                                ? hits.Failure : failure,
+                        };
                     }
                 }
                 finally { _legacyGate.Release(); }
@@ -4401,7 +4431,7 @@ internal static partial class Program
                 PlanCleanup = cleanup.Scope is not null && (!v1 || v1Stops)
                     ? new(() => cleanup.Scope.Stop(), () => cleanup.Scope.ObserveRegistry(), () => cleanup.Scope.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
-                    id => tracepoints?.HasHit(id) == true, probes => tracepoints!.Remove(probes),
+                    id => tracepoints?.ReadHit(id) ?? LegacyRuntimeSmokeTraceHit.None, probes => tracepoints!.Remove(probes),
                     id => tracepoints?.RemoveExact(id) ?? Task.FromResult(new LegacyRuntimeSmokeTracepointCleanup(0, "The plan has no original debug session for tracepoint cleanup.")),
                     () => tracepoints!.Cleanup()) : null,
                 ProcessMetric = v1 ? null : (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token),

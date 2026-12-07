@@ -1560,7 +1560,7 @@ def verify_settle_contract(side: str, mode: str, plan: dict, row: dict) -> str:
                       and active_result(row["pending"], run_id)
                       and active_result(row["preHitPending"], run_id)
                       and first_open["before"] <= row["pendingNs"] <= row["releaseNs"]
-                      <= row["continueNs"] <= site_ns <= min(hit_ns, first_open["after"]),
+                      <= row["continueNs"] <= site_ns <= hit_ns <= first_open["after"],
                       "after witness did not follow the exact owned hit")
         return "NATIVE_OWNED_TRACEPOINT_HIT"
     smoke.require(finished - first_open["before"] >= (TRACEPOINT_SETTLE_MS - 100) * NS_PER_MS,

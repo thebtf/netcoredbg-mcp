@@ -120,6 +120,7 @@ on:
             smoke-baseline-deadline,
             smoke-owner-runner-review,
             smoke-file-assertions,
+            smoke-tracepoint-evidence,
             smoke-package-profiles,
             smoke-package-operations,
             smoke-evidence-guidance,
@@ -1380,9 +1381,9 @@ jobs:
 
   smoke-compatibility-controls:
     name: ${{ inputs.scope == 'smoke-probe-guard' && 'Installed smoke guard' || inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || inputs.scope == 'smoke-evidence-guidance' && 'Installed smoke evidence guidance' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
-    timeout-minutes: ${{ (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls') && 8 || 20 }}
+    timeout-minutes: ${{ (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls') && 8 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1391,7 +1392,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: ${{ (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls') && '1' || '0' }}
+          fetch-depth: ${{ (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls') && '1' || '0' }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
@@ -1406,8 +1407,16 @@ jobs:
           --filter '${{ inputs.scope == 'smoke-owner-runner-review' && 'FullyQualifiedName~LegacyRuntimeSmoke_V1OwnerStopWaitsForDeclaredTeardown|FullyQualifiedName~LegacyRuntimeSmoke_V1NamedStopAllowsFreshIdleOutputCheckpoint|FullyQualifiedName~LegacyRuntimeSmoke_V2UnknownCaseStopDoesNotReplayCleanupDuringOwnerDrain|FullyQualifiedName~BaselineInterruptionRollsBackOnlyAcknowledgedRestores|FullyQualifiedName~UnknownEvaluationOverrulesOtherFailuresWithoutLosingPartialEvidence|FullyQualifiedName~OraclePackRedactsObservedValuesAfterSelectingAndComparing' || inputs.scope == 'smoke-baseline-deadline' && 'FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_BaselineDeadlineStopsNewEffectsAndRetainsCleanup|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_BaselineRestorePrecedesCaseActionBudget|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_DurableBaselineStopCancelsTheUnpublishedLaunch' || inputs.scope == 'smoke-lifecycle-freshness' && 'FullyQualifiedName~LegacyRuntimeSmoke_V2CaseRegistryRefusalRecoversOnlyWithoutOtherFailures|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.LegacySmokeHeadlessAppDiagnosticsTests.DeclaredOwnedLaunch_UsesOnlyFreshDiagnosticEvidence' || inputs.scope == 'smoke-file-assertions' && 'FullyQualifiedName~LegacySmokeFileOperandTests.FileJson_AssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges' || 'FullyQualifiedName~LegacySmokeFileOperandTests|FullyQualifiedName~LegacySmokeHeadlessAppDiagnosticsTests|FullyQualifiedName~LegacyRuntimeSmoke_V1NamedOperationsObserveAndStopOriginalDebugger|FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateUsesCurrentFrameAndReportsCancelledOutcomeUnknown|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateBudgetExpiryDoesNotClaimCleanOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LinuxFileObservationWorkerTests' }}'
           --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
           --logger 'trx;LogFileName=smoke-compatibility-controls.trx'
+      - name: Verify recorded tracepoint evidence and owned cleanup
+        if: inputs.scope == 'smoke-tracepoint-evidence'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceRequiresRecordedCurrentHit|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsCleanupAfterNoSend|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsUnacknowledgedArmOnStop|FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs'
+          --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
+          --logger 'trx;LogFileName=smoke-tracepoint-evidence.trx'
       - name: Retain the exact scoped test result
-        if: always() && (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls')
+        if: always() && (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls')
         uses: actions/upload-artifact@v7
         with:
           name: smoke-compatibility-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

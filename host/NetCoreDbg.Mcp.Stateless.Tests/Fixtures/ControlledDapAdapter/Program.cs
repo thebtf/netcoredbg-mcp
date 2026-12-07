@@ -2910,6 +2910,7 @@ internal sealed class ControlledDapAdapter
             case "fixture:empty-result":
                 body = new { result = string.Empty, type = "string", variablesReference = 0 };
                 break;
+            case "traceExpressionFailure":
             case "fixture:negative":
                 await WriteResponseAsync(sequence, "evaluate", new { message = privatePayload, result = privatePayload }, cancellationToken, success: false);
                 await RecordAsync(new { kind = "evaluate-response-written", sequence }, cancellationToken);
@@ -2941,6 +2942,7 @@ internal sealed class ControlledDapAdapter
             case "fixture:timeout":
                 await RecordAsync(new { kind = "evaluate-response-timeout", sequence }, cancellationToken);
                 return;
+            case "traceExpressionHeld":
             case "fixture:hold":
             case "fixture:hold-then-invalidated":
             case "fixture:hold-then-continued-restop":
