@@ -4819,6 +4819,10 @@ public sealed class RegistryShutdownContractTests
             Assert.False(string.IsNullOrWhiteSpace(runId));
             Assert.True(runIds.Add(runId), $"The durable run ID was reused: {runId}");
             Assert.True((bool?)data["validation"]?["can_run"]);
+            Assert.Equal(new[] { "runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result", "runtime_smoke_tail_events",
+                                  "runtime_smoke_get_result", "runtime_smoke_stop" },
+                Assert.IsType<JsonArray>(started["next_actions"]).Select(action => (string?)action)
+                    .Where(action => action?.StartsWith("runtime_smoke_", StringComparison.Ordinal) == true));
             if (tool == "runtime_smoke_run_probe")
             {
                 Assert.True((bool?)data["run_created"]);

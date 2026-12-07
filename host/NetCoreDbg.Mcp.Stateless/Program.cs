@@ -1883,6 +1883,9 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     var next = data["next_actions"] is JsonArray proposed
                         ? proposed.Select(static item => item!.GetValue<string>()).ToArray()
+                        : (name is "runtime_smoke_run_plan" or "runtime_smoke_run_probe") && data["status"]?.GetValue<string>() == "RUNNING"
+                            ? [.. LegacyActions(state), "runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result",
+                                "runtime_smoke_tail_events", "runtime_smoke_get_result", "runtime_smoke_stop"]
                         : name == RuntimeSmokeValidatePlan && data["accepted_input"] is null
                             ? new[] { "runtime_smoke_run_plan", "runtime_smoke_start", "run_runtime_smoke" }
                         : (name == RuntimeSmokeValidatePlan || name == "runtime_smoke_run_plan" && data["run_id"] is null)
