@@ -155,3 +155,92 @@ def test_non_input_desktop_observation_must_belong_to_original_peer_and_owned_de
     monitor.require_desktop(snapshot, identity, expected)
     with pytest.raises(ValueError, match="original installed peer"):
         monitor.require_desktop({**snapshot, **change}, identity, expected)
+
+
+@pytest.mark.parametrize("change", [None, "lookalike", "unknown", "foreign-parent", "duplicate-pid", "live", "forced"])
+def test_native_cleanup_allows_only_retired_system_console_host(change):
+    server = {"pid": 12, "create_time": 2.0, "parent": [3, 1.0], "role": "server",
+              "executable": r"D:\install\native.exe"}
+    conhost = {"pid": 13, "create_time": 3.0, "parent": [12, 2.0], "role": "descendant",
+               "executable": r"C:\Windows\System32\conhost.exe"}
+    cleanup = {"observed_total": 2, "observed": [server, conhost], "roles": ["descendant", "server"],
+               "remaining": 0, "remaining_identities": [], "forced_terminations": 0, "exitCode": 0,
+               "stdoutTail": "", "unowned_suspects": 0,
+               "lookalike_scan": {"performed": True, "error": None, "suspects": []}}
+    if change == "lookalike":
+        conhost["executable"] = r"D:\install\conhost.exe"
+    elif change == "unknown":
+        conhost["executable"] = None
+    elif change == "foreign-parent":
+        conhost["parent"][1] = 1.0
+    elif change == "duplicate-pid":
+        conhost["pid"] = server["pid"]
+    elif change == "live":
+        cleanup.update(remaining=1, remaining_identities=[[13, 3.0]])
+    elif change == "forced":
+        cleanup["forced_terminations"] = 1
+    assert monitor.cleanup_confirmed(cleanup, server, system_directory=r"C:\Windows\System32") is (change is None)
+
+
+@pytest.mark.parametrize("moves_after_validation", [False, True])
+def test_wrong_desktop_prevents_named_run(tmp_path, monkeypatch, moves_after_validation):
+    import asyncio
+    from contextlib import asynccontextmanager, contextmanager
+    from types import SimpleNamespace
+
+    desktop = {"station": "WinSta0", "input": {"name": "Default", "receivesInput": True}}
+    private = {"created": {"name": "private-1", "receivesInput": False}}
+    calls = []
+    executable = tmp_path / "candidate.exe"
+    identity = {"pid": 12, "create_time": 2.0, "executable": str(executable), "role": "server",
+                "parent": [3, 1.0]}
+
+    @contextmanager
+    def watch(path):
+        yield lambda timeout=0: {"path": str(path), "bytesHex": path.read_bytes().hex(),
+                                 "fileId": [1, 2], "lastWriteNs": path.stat().st_mtime_ns, "notified": False}
+
+    @asynccontextmanager
+    async def private_peer(*args):
+        yield SimpleNamespace(pid=12)
+
+    class Peer:
+        def __init__(self, *args):
+            self.frames, self.exchanges = [], []
+
+        async def initialize(self):
+            return {"protocolVersion": monitor.smoke.PROTOCOL}
+
+        async def load_tools(self):
+            return [monitor.smoke.VALIDATE, monitor.DIRECT]
+
+        async def call_raw(self, name, arguments):
+            calls.append(name)
+            assert name == monitor.smoke.VALIDATE
+            return exchange(name, arguments["plan"], {
+                "status": "PASS", "can_run": True, "case_count": 0, "validation_errors": [],
+            })
+
+    async def close(_process, _owned, cleanup):
+        cleanup.update({"observed_total": 1, "observed": [identity], "roles": ["server"], "remaining": 0,
+                        "remaining_identities": [], "forced_terminations": 0, "exitCode": 0, "stdoutTail": "",
+                        "unowned_suspects": 0, "lookalike_scan": {"performed": True, "error": None, "suspects": []}})
+
+    def peer_desktops(pid):
+        current = private["created"] if moves_after_validation and not calls else desktop["input"]
+        return {"pid": pid, "createTime": 2.0, "threads": {"7": current}}
+
+    windows = SimpleNamespace(watch_canary=watch, input_state=lambda: desktop, start_private_peer=private_peer,
+                              peer_desktops=peer_desktops,
+                              system_directory=lambda: r"C:\Windows\System32")
+    monkeypatch.setattr(monitor.pair, "environment", lambda *args: {})
+    monkeypatch.setattr(monitor.pair, "require_no_python", lambda env: [])
+    monkeypatch.setattr(monitor.smoke, "Owned", lambda *args: SimpleNamespace(
+        bind=lambda pid: None, capture=lambda: None, rows={(12, 2.0): identity}))
+    monkeypatch.setattr(monitor.smoke, "Peer", Peer)
+    monkeypatch.setattr(monitor.smoke, "close_peer", close)
+    row = asyncio.run(monitor.observe("candidate", executable, tmp_path / "adapter.exe", tmp_path / "workspace",
+                                       tmp_path / "evidence", windows, desktop, private=private))
+    assert calls == ([monitor.smoke.VALIDATE] if moves_after_validation else [])
+    assert row["canary"]["eof"] == row["canary"]["seed"]
+    assert row["issues"] == ["ValueError: the original installed peer was not observed on the expected desktop"]

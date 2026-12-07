@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from typing import cast
 from uuid import uuid4
 
 import psutil
@@ -16,6 +18,7 @@ from . import native_smoke_plan_files as smoke
 from .native_smoke_windows_monitor_fixture import WindowsWitness
 
 JOURNEY = "v1-named-input-monitor"
+REFUSAL_JOURNEY = "v1-named-input-monitor-refusal"
 LABEL = "044-smoke-v1-named-input-monitor"
 DIRECT = "run_runtime_smoke"
 SCHEMA = "netcoredbg.runtime_smoke.v1"
@@ -141,9 +144,35 @@ def require_desktop(snapshot: dict, identity: dict, expected: dict) -> None:
                   "the original installed peer was not observed on the expected desktop")
 
 
+def cleanup_confirmed(cleanup: dict, peer: dict | None, *, system_directory: str | None = None) -> bool:
+    if (cleanup.get("exitCode") != 0 or cleanup.get("stdoutTail") != "" or cleanup.get("remaining") != 0
+            or cleanup.get("remaining_identities") != [] or cleanup.get("forced_terminations") != 0
+            or cleanup.get("unowned_suspects") != 0
+            or cleanup.get("lookalike_scan") != {"performed": True, "error": None, "suspects": []}
+            or {"debugger", "debuggee"}.intersection(cleanup.get("roles", []))):
+        return False
+    if system_directory is None:
+        return True
+    rows = cleanup.get("observed", [])
+    if not peer or len(rows) not in (1, 2) or cleanup.get("observed_total") != len(rows):
+        return False
+    if cleanup.get("roles") != (["server"] if len(rows) == 1 else ["descendant", "server"]):
+        return False
+    if rows.count(peer) != 1 or peer.get("role") != "server":
+        return False
+    if len(rows) == 1:
+        return True
+    child = rows[1] if rows[0] == peer else rows[0]
+    return (child.get("role") == "descendant" and type(child.get("pid")) is int
+            and child["pid"] > 0 and child["pid"] != peer["pid"]
+            and type(child.get("create_time")) in (int, float) and child["create_time"] >= peer["create_time"]
+            and tuple(child.get("parent") or ()) == (peer["pid"], peer["create_time"])
+            and isinstance(child.get("executable"), str)
+            and PureWindowsPath(child["executable"]) == PureWindowsPath(system_directory) / "conhost.exe")
+
+
 async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Path,
-                  windows: WindowsWitness, desktop: dict, *, private: dict | None = None,
-                  startup=None) -> dict:
+                  windows: WindowsWitness, desktop: dict, *, private: dict | None = None) -> dict:
     out.mkdir()
     project = workspace / "project"
     project.mkdir(parents=True)
@@ -169,14 +198,25 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
         command += ["--project", str(project)]
         row.update(command=command, cwd=str(workspace))
         owned = smoke.Owned(cli, adapter, project / "unused-debuggee.dll")
-        with windows.watch_canary(canary.path) as snapshot, (out / "stderr.txt").open("xb") as stderr:
+        if side == "candidate":
+            row["systemDirectory"] = windows.system_directory()
+        async with AsyncExitStack() as resources:
+            snapshot = resources.enter_context(windows.watch_canary(canary.path))
+            stderr = resources.enter_context((out / "stderr.txt").open("xb"))
             observations = row["canary"]
             observations["seed"] = snapshot()
             require_canary(observations["seed"], canary, restored=False)
-            process = await asyncio.create_subprocess_exec(
-                *command, cwd=workspace, env=env, stdin=-1, stdout=-1, stderr=stderr,
-                limit=4 * 1024 * 1024, startupinfo=startup, **smoke.spawn_options(),
-            )
+            if private is not None:
+                # The wire and drain helpers only need pid, stdin, stdout and wait().
+                process = cast(asyncio.subprocess.Process, await resources.enter_async_context(
+                    windows.start_private_peer(command, workspace, env, stderr,
+                                               f"{desktop['station']}\\{expected_desktop['name']}"),
+                ))
+            else:
+                process = await asyncio.create_subprocess_exec(
+                    *command, cwd=workspace, env=env, stdin=-1, stdout=-1, stderr=stderr,
+                    limit=4 * 1024 * 1024, **smoke.spawn_options(),
+                )
             sampler = None
             try:
                 owned.bind(process.pid)
@@ -192,6 +232,10 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
                     init = await peer.initialize()
                     smoke.require(init.get("protocolVersion") == smoke.PROTOCOL, "protocol negotiation failed")
                     smoke.require({smoke.VALIDATE, DIRECT} <= set(await peer.load_tools()), "missing public v1 tools")
+                    if blocked:
+                        row["desktop"]["preValidationPeer"] = windows.peer_desktops(process.pid)
+                        require_desktop(row["desktop"]["preValidationPeer"], identity, expected_desktop)
+                        smoke.require(windows.input_state() == desktop, "the active input desktop changed before validation")
                     require_validation(await peer.call_raw(smoke.VALIDATE, {"plan": named}), named)
                     observations["validated"] = snapshot()
                     require_canary(observations["validated"], canary, restored=False, original=observations["seed"])
@@ -201,6 +245,9 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
                         require_canary(observations["opRefused"], canary, restored=False, original=observations["seed"])
                     row["desktop"]["before"] = windows.input_state()
                     smoke.require(row["desktop"]["before"] == desktop, "the active input desktop changed before the call")
+                    if blocked:
+                        row["desktop"]["preRunPeer"] = windows.peer_desktops(process.pid)
+                        require_desktop(row["desktop"]["preRunPeer"], identity, expected_desktop)
                     exchange = await peer.call_raw(DIRECT, {"plan": named})
                     observations["terminal"] = snapshot(1500 if not blocked else 0)
                     row["desktop"]["terminal"] = windows.input_state()
@@ -244,20 +291,16 @@ async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Pat
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, psutil.Error) as error:
         row["issues"].append(f"{type(error).__name__}: {error}")
     finally:
-        cleanup = row["cleanup"]
-        if (cleanup.get("exitCode") != 0 or cleanup.get("stdoutTail") != "" or cleanup.get("remaining") != 0
-                or cleanup.get("forced_terminations") != 0 or cleanup.get("unowned_suspects") != 0
-                or not cleanup.get("lookalike_scan", {}).get("performed")
-                or {"debugger", "debuggee"}.intersection(cleanup.get("roles", []))
-                or (side == "candidate" and cleanup.get("observed_total") != 1)):
+        if not cleanup_confirmed(row["cleanup"], row.get("peer"), system_directory=row.get("systemDirectory")):
             row["issues"].append("natural MCP EOF and owned cleanup without adapter or debuggee were not confirmed")
         pair.save(out / "frames.json", frames)
         pair.save(out / "observations.json", row)
     return row
 
 
-async def observe_pair(candidate: Path, reference: Path, adapter: Path, scratch: Path, archive: Path) -> dict:
-    smoke.require(os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+async def observe_pair(candidate: Path, reference: Path | None, adapter: Path, scratch: Path, archive: Path) -> dict:
+    smoke.require(os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
+                  and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
                   "named input monitor requires an isolated hosted Windows run")
     windows = WindowsWitness()
     desktop = windows.input_state()
@@ -265,21 +308,24 @@ async def observe_pair(candidate: Path, reference: Path, adapter: Path, scratch:
     smoke.require(desktop["station"].casefold() == "winsta0" and desktop["input"]["receivesInput"]
                   and desktop["observer"] == desktop["input"], "the hosted observer is not on the active input desktop")
     results = {}
-    for side, exe in (("candidate", candidate), ("reference", reference)):
-        results[side] = await observe(side, exe, adapter, scratch / side, archive / side, windows, desktop)
+    if reference is not None:
+        for side, exe in (("candidate", candidate), ("reference", reference)):
+            results[side] = await observe(side, exe, adapter, scratch / side, archive / side, windows, desktop)
     private = {}
     try:
-        with windows.private_desktop(private) as startup:
+        with windows.private_desktop(private):
             smoke.require(windows.input_state() == desktop, "creating the fixture changed the active desktop")
             results["candidateNonInput"] = await observe(
                 "candidate", candidate, adapter, scratch / "candidate-non-input", archive / "candidate-non-input",
-                windows, desktop, private=private, startup=startup,
+                windows, desktop, private=private,
             )
-            first = results["candidate"].get("peer")
-            fresh = results["candidateNonInput"].get("peer")
-            smoke.require(first and fresh and (first["pid"], first["create_time"]) != (fresh["pid"], fresh["create_time"]),
-                          "the refusal did not run in a fresh installed native process")
+            if reference is not None:
+                first = results["candidate"].get("peer")
+                fresh = results["candidateNonInput"].get("peer")
+                smoke.require(first is not None and fresh is not None
+                              and (first["pid"], first["create_time"]) != (fresh["pid"], fresh["create_time"]),
+                              "the refusal did not run in a fresh installed native process")
     finally:
         pair.save(archive / "private-desktop.json", private)
-    smoke.require(windows.input_state() == desktop, "the active desktop changed after fixture cleanup")
+    smoke.require(windows.input_state() == desktop, "the active input desktop changed after fixture cleanup")
     return results

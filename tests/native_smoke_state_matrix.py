@@ -2352,12 +2352,14 @@ async def observe_pair(candidate: Path, reference: Path | None, adapter: Path, s
 def run(args: argparse.Namespace) -> int:
     checkout = Path(__file__).resolve().parent.parent
     smoke.require(os.environ.get("GITHUB_ACTIONS") == "true", "an isolated hosted GitHub Actions job is required")
-    named = args.journey == named_monitor.JOURNEY
+    named_refusal = args.journey == named_monitor.REFUSAL_JOURNEY
+    named = named_refusal or args.journey == named_monitor.JOURNEY
+    native_only = named_refusal or args.journey in NATIVE_ONLY
     smoke.require(not named or args.platform == "windows-x64", "named monitor is a Windows x64 diagnostic")
-    children = 3 if named else 1 if args.journey in NATIVE_ONLY else 2
+    children = 1 if native_only else 3 if named else 2
     stamp = pair.admission("NCD-044", args.platform, checkout, args.source_sha, run_id=args.run_id,
                            attempt=args.attempt, owned_children=children)
-    label = named_monitor.LABEL if named else LABEL
+    label = f"{named_monitor.LABEL}-refusal" if named_refusal else named_monitor.LABEL if named else LABEL
     scratch = pair.owned_scratch(label, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(label, args.platform, args.run_id, args.attempt)
     archive.mkdir()
@@ -2372,7 +2374,7 @@ def run(args: argparse.Namespace) -> int:
             smoke.require(host_hash == pair.packaged_host_sha(package, host), "installed host differs from package")
             reference = None
             reference_identity = {}
-            if args.journey not in NATIVE_ONLY:
+            if not native_only:
                 wheel = smoke.fetch_wheel(scratch)
                 wheel_hash = pair.sha256(wheel)
                 smoke.require(wheel_hash == smoke.DIGEST, "wheel is not the pinned v0.23.17 release")
@@ -2429,7 +2431,8 @@ def run(args: argparse.Namespace) -> int:
             })
             with smoke.consumer_family() as family:
                 if named:
-                    assert reference is not None
+                    if not named_refusal:
+                        assert reference is not None
                     observed = asyncio.run(named_monitor.observe_pair(candidate, reference, adapter, scratch, archive))
                 else:
                     observed = asyncio.run(observe_pair(
@@ -2461,9 +2464,8 @@ def run(args: argparse.Namespace) -> int:
             if named:
                 summary["rows"] = {side: "UNPROVEN" if row["issues"] else "OBSERVED"
                                    for side, row in observed.items()}
-                rows_verified = summary["rows"] == {side: "OBSERVED" for side in (
-                    "candidate", "reference", "candidateNonInput",
-                )}
+                expected = ("candidateNonInput",) if named_refusal else ("candidate", "reference", "candidateNonInput")
+                rows_verified = summary["rows"] == dict.fromkeys(expected, "OBSERVED")
             elif args.journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
                 expected_verdicts = settle_expectations(args.journey)
                 settle_rows = {
@@ -2514,7 +2516,8 @@ def main() -> int:
         "--journey", default="matrix",
         choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe",
                  "action-threshold", "headless-input-policy", "no-operator-confidence",
-                 SETTLE_JOURNEY, SETTLE_HIT_JOURNEY, ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP, named_monitor.JOURNEY),
+                 SETTLE_JOURNEY, SETTLE_HIT_JOURNEY, ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP,
+                 named_monitor.JOURNEY, named_monitor.REFUSAL_JOURNEY),
     )
     args = parser.parse_args()
     return run(args)

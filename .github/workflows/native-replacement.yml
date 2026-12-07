@@ -60,6 +60,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-named-input-monitor' && 'Installed v1 named input monitor / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-named-input-monitor-refusal' && 'Installed v1 named input monitor refusal / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && 'Windows diagnostic publication / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch / NCD-044' ||
@@ -220,6 +221,7 @@ on:
             smoke-baseline-build,
             smoke-v1-output,
             smoke-v1-named-input-monitor,
+            smoke-v1-named-input-monitor-refusal,
             smoke-v1-launch,
             smoke-v1-scope,
             smoke-v2-preflight,
@@ -1414,8 +1416,8 @@ jobs:
           if-no-files-found: error
 
   smoke-v1-named-input-monitor:
-    name: Installed v1 named input monitor / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-named-input-monitor' && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64'
+    name: ${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && 'Installed v1 named input monitor refusal' || 'Installed v1 named input monitor' }} / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-v1-named-input-monitor' || inputs.scope == 'smoke-v1-named-input-monitor-refusal') && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64'
     runs-on: windows-latest
     timeout-minutes: 18
     steps:
@@ -1436,16 +1438,17 @@ jobs:
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Reject substituted requests and receipts
         run: python -B -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_named_input_monitor.py
-      - name: Observe only the named v1 input monitor through both installed peers
+      - name: Observe the selected installed named v1 input monitor route
         run: >-
           python -B -m tests.native_smoke_state_matrix --platform windows-x64 --source-sha ${{ github.sha }}
-          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey v1-named-input-monitor
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+          --journey ${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && 'v1-named-input-monitor-refusal' || 'v1-named-input-monitor' }}
       - name: Retain package identities, original MCP frames, desktop and canary observations
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-044-named-input-monitor-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ncd-044-smoke-v1-named-input-monitor-evidence-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-044-named-input-monitor${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && '-refusal' || '' }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-v1-named-input-monitor${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && '-refusal' || '' }}-evidence-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
 
   smoke-compatibility-plans:
