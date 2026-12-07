@@ -19,7 +19,9 @@ from pathlib import Path
 import psutil
 
 from . import native_installed_pair as pair
+from . import native_instrumentation_runner as instrumentation
 from . import native_smoke_plan_files as smoke
+from .native_install_journey import Family
 
 LABEL = "044-smoke-state-matrix"
 DIRECT = "run_runtime_smoke"
@@ -1456,111 +1458,110 @@ async def exercise_relative_probe(peer: smoke.Peer, project: Path, evidence: Pat
 
 
 SETTLE_JOURNEY = "settle-contract"
-SETTLE_ROWS = ("baseline-wait", "tracepoint-settle")
-BASELINE_WAIT_MS = 700
+TRACEPOINT_SETTLE = "tracepoint-settle"
+OWNED_TRACEPOINT_SETTLE = "owned-tracepoint-settle"
+UNARMED_TRACEPOINT_ID = "unarmed-settle-witness"
 TRACEPOINT_SETTLE_MS = 600
 SETTLE_BUDGET_SECONDS = 5
-SETTLE_ADMISSION_REASON = "only settle idle_ms is supported"
+OWNED_SETTLE_MS = 8000
+OWNED_SETTLE_BUDGET_SECONDS = 10
 SETTLE_EXPECTED = {
-    "baseline-wait": {"candidate": "BASELINE_WAIT_OBSERVED", "reference": "BASELINE_WAIT_OBSERVED"},
-    "tracepoint-settle": {"candidate": "NATIVE_ADMISSION_BLOCKED", "reference": "WHEEL_RUNTIME_BLOCKED"},
+    TRACEPOINT_SETTLE: {"candidate": "NATIVE_RUNTIME_BLOCKED", "reference": "WHEEL_RUNTIME_BLOCKED"},
+    OWNED_TRACEPOINT_SETTLE: {"candidate": "NATIVE_OWNED_TRACEPOINT_HIT"},
 }
 
 
-def settle_contract_plan(mode: str, paths: dict[str, Path]) -> dict:
-    transition = {"id": mode, "settle": {"idle_ms": 0}, "probes": [
-        {"kind": "file.json", "phase": phase, "path": str(path), "jsonpath": "$.witness"}
-        for phase, path in paths.items()
-    ]}
-    plan = {"schema": "netcoredbg.runtime_smoke.v2",
-            "budgets": {"max_actions": 1, "max_elapsed_seconds": SETTLE_BUDGET_SECONDS},
+def settle_contract_plan(mode: str, paths: dict[str, Path], trace_id: str) -> dict:
+    owned = mode == OWNED_TRACEPOINT_SETTLE
+    transition = {
+        "id": mode,
+        "action": {"kind": "noop"},
+        "settle": {"await_tracepoint_id": trace_id,
+                   "tracepoint_timeout_ms": OWNED_SETTLE_MS if owned else TRACEPOINT_SETTLE_MS},
+        "probes": [{"kind": "file.json", "phase": phase, "path": str(path), "jsonpath": "$.witness"}
+                   for phase, path in paths.items()],
+    }
+    return {"schema": "netcoredbg.runtime_smoke.v2",
+            "budgets": {"max_actions": 1,
+                        "max_elapsed_seconds": OWNED_SETTLE_BUDGET_SECONDS if owned else SETTLE_BUDGET_SECONDS},
             "cases": [{"id": mode, "transitions": [transition]}]}
-    if mode == "baseline-wait":
-        plan["baseline"] = {"steps": [{"id": mode, "kind": "control_set",
-                                      "action": {"kind": "wait", "idle_ms": BASELINE_WAIT_MS}}]}
-    else:
-        transition["action"] = {"kind": "noop"}
-        transition["settle"] = {"await_tracepoint_id": "unarmed-settle-witness",
-                                "tracepoint_timeout_ms": TRACEPOINT_SETTLE_MS}
-    return plan
 
 
 def verify_settle_contract(side: str, mode: str, plan: dict, row: dict) -> str:
     validation, admission = row["validation"], row["admission"]
     dispatch, finished = row["dispatchNs"], row["finishedNs"]
     first_open = row["firstOpenNs"]
+    budget_ms = plan["budgets"]["max_elapsed_seconds"] * 1000
     smoke.require(row["validationReads"] == [], "validation opened a witness file")
-    smoke.require(0 <= finished - dispatch < (SETTLE_BUDGET_SECONDS + 2) * 1000 * NS_PER_MS,
+    smoke.require(0 <= finished - dispatch < (budget_ms + 2000) * NS_PER_MS,
                   "no bounded MCP result")
-    if side == "candidate" and mode == "tracepoint-settle":
-        for reply in (validation, admission):
-            smoke.require(reply.get("status") == "BLOCKED" and no_run(reply) and reply.get("can_run") is False
-                          and ("run_created" not in reply or reply["run_created"] is False)
-                          and reply.get("validation_errors") == [] and reply.get("reason") == SETTLE_ADMISSION_REASON
-                          and not reply.get("cases") and reply.get("action_count") is None,
-                          "expected a valid shape refused by the native execution subset before run creation")
-        smoke.require(first_open == {} and not {"runId", "durableResult"}.intersection(row),
-                      "admission refusal nevertheless opened a witness or created a result")
-        return "NATIVE_ADMISSION_BLOCKED"
-
     smoke.require(smoke.validation_error(validation, None) is None and
                   smoke.validation_error(admission.get("validation", {}), None) is None,
                   "valid plan was not accepted both at validation and admission")
     run_id, result = row["runId"], row["durableResult"]
-    is_wait = mode == "baseline-wait"
-    status, count = ("PASS", 0) if is_wait else ("BLOCKED", 1)
-    smoke.require(smoke.run_id_of(admission) == run_id == result.get("run_id") and result.get("final") is True
-                  and result.get("stopped") is not True and result.get("status") == status
-                  and type(result.get("action_count")) is int and result["action_count"] == count
-                  and result["cleanup"]["status"] == "PASS", "wrong final run, action count or cleanup")
+    owned = mode == OWNED_TRACEPOINT_SETTLE
+    status = "PASS" if owned else "BLOCKED"
+    smoke.require(active_result(admission, run_id) and result.get("run_id") == run_id
+                  and result.get("final") is True and result.get("stopped") is not True
+                  and result.get("status") == status and type(result.get("action_count")) is int
+                  and result["action_count"] == 1 and result["cleanup"]["status"] == "PASS",
+                  "wrong original run, action count or cleanup")
     case, = result["cases"]
     transition, = case["transitions"]
     smoke.require(case["id"] == transition["id"] == mode and case["status"] == transition["status"] == status
                   and case["actions"] == transition["actions"], "wrong case, transition or action record")
-    if is_wait:
-        step, = result["baseline"]["steps"]
-        action = step["result"]
-        smoke.require(result["baseline"]["status"] == step["status"] == action["status"] == "PASS"
-                      and step["id"] == mode and step["kind"] == "control_set" and action["route"] == "wait"
-                      and action["idle_ms"] == BASELINE_WAIT_MS and action["duration_ms"] >= BASELINE_WAIT_MS - 100
-                      and transition["actions"] == []
-                      and transition["settle"] == {"status": "PASS", "idle_ms": 0}
-                      and transition["probes"]["before"] == [], "missing independent baseline wait receipt")
-        phase, verdict = "after", "BASELINE_WAIT_OBSERVED"
-        smoke.require(dispatch + (BASELINE_WAIT_MS - 100) * NS_PER_MS <= row["lastNoOpenNs"][phase]
-                      <= first_open[phase], "the case witness did not stay unopened during the baseline wait")
-    else:
-        noop, = transition["actions"]
-        expected = {"status": "BLOCKED", "reason": "settle condition not met",
-                    **plan["cases"][0]["transitions"][0]["settle"]}
-        smoke.require(noop["status"] == "PASS" and noop["route"] == "noop" and transition["settle"] == expected
-                      and result["reason"] == case["reason"] == transition["reason"] == expected["reason"]
-                      and transition["after"] == {} and transition["probes"]["after"] == [],
-                      "the original noop and bounded blocked settle were not retained")
-        phase, verdict = "before", "WHEEL_RUNTIME_BLOCKED"
-        smoke.require(finished - first_open[phase] >= (TRACEPOINT_SETTLE_MS - 100) * NS_PER_MS,
-                      "the receiver did not observe a bounded interval between the before-file open and the result")
-    probe, = transition["probes"][phase]
-    marker = next(probe for probe in plan["cases"][0]["transitions"][0]["probes"] if probe["phase"] == phase)
-    smoke.require(set(first_open) == {phase} and dispatch <= first_open[phase] <= finished
-                  and probe["status"] == "PASS" and probe["kind"] == "file.json"
-                  and probe["jsonpath"] == marker["jsonpath"] and smoke.same_path(probe["resolved_path"], marker["path"])
-                  and probe["value"] == row["witnesses"][phase], "wrong witness path, value or file-open sequence")
-    return verdict
+    noop, = transition["actions"]
+    declared = plan["cases"][0]["transitions"][0]
+    expected = {"status": status, **declared["settle"]}
+    if not owned:
+        expected["reason"] = "settle condition not met"
+        smoke.require(all(item["reason"] == expected["reason"] for item in (result, case, transition))
+                      and all(item[phase] == {} for item in (case, transition) for phase in ("after", "diff"))
+                      and transition["probes"]["after"] == [], "blocked settle exposed after evidence")
+    smoke.require(noop["status"] == "PASS" and noop["route"] == "noop" and transition["settle"] == expected,
+                  "the original noop and exact settle outcome were not retained")
+    phases = {"before", "after"} if owned else {"before"}
+    smoke.require(set(first_open) == phases, "wrong witness file opens")
+    for marker in declared["probes"]:
+        phase = marker["phase"]
+        if phase not in phases:
+            continue
+        probe, = transition["probes"][phase]
+        smoke.require(dispatch <= first_open[phase] <= finished and probe["status"] == "PASS"
+                      and probe["kind"] == "file.json" and probe["jsonpath"] == marker["jsonpath"]
+                      and smoke.same_path(probe["resolved_path"], marker["path"])
+                      and probe["value"] == row["witnesses"][phase]
+                      and case[phase] == transition[phase] == {"file.json": probe["value"]},
+                      "wrong witness path, value or file-open sequence")
+    if owned:
+        trace = row["trace"]
+        hit, = trace["delta"]["entries"]
+        hit_ns = int(hit["timestamp"] * 1_000_000_000)
+        site_ns = trace["beforeHitSiteNs"]
+        smoke.require(trace["armed"]["id"] == hit["tracepoint_id"] == expected["await_tracepoint_id"]
+                      and active_result(row["pending"], run_id)
+                      and active_result(row["preHitPending"], run_id)
+                      and first_open["before"] <= row["pendingNs"] <= row["releaseNs"]
+                      <= row["continueNs"] <= site_ns <= min(hit_ns, first_open["after"]),
+                      "after witness did not follow the exact owned hit")
+        return "NATIVE_OWNED_TRACEPOINT_HIT"
+    smoke.require(finished - first_open["before"] >= (TRACEPOINT_SETTLE_MS - 100) * NS_PER_MS,
+                  "the receiver did not observe the bounded wait after the before-file open")
+    return SETTLE_EXPECTED[TRACEPOINT_SETTLE][side]
 
 
 async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, evidence: Path, row: dict,
-                                   mode: str) -> None:
+                                   mode: str, fixture: instrumentation.Journey | None = None) -> None:
     evidence.mkdir()
-    phases = ("after",) if mode == "baseline-wait" else ("before", "after")
-    paths = {phase: project / f"{mode}-{phase}.json" for phase in phases}
+    paths = {phase: project / f"{mode}-{phase}.json" for phase in ("before", "after")}
     witnesses = row["witnesses"] = {}
     for phase, path in paths.items():
         original = evidence / path.name
         witnesses[phase] = uuid.uuid4().hex
         pair.save(original, {"witness": witnesses[phase]})
         shutil.copyfile(original, path)
-    plan = settle_contract_plan(mode, paths)
+    trace_id = row["trace"]["armed"]["id"] if fixture is not None else UNARMED_TRACEPOINT_ID
+    plan = settle_contract_plan(mode, paths, trace_id)
     pair.save(evidence / "plan.json", plan)
     args = {"plan": plan}
     first_open = row["firstOpenNs"] = {}
@@ -1588,11 +1589,51 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
             row["validateRequestId"], row["validation"], _ = await smoke.call(peer, smoke.VALIDATE, args)
             row["validationReads"] = sample()
             row["dispatchNs"] = time.monotonic_ns()
-            async with asyncio.timeout(SETTLE_BUDGET_SECONDS + 2):
+            async with asyncio.timeout(plan["budgets"]["max_elapsed_seconds"] + 2):
                 row["runRequestId"], row["admission"], _ = await smoke.call(peer, smoke.RUN, args)
-                if run_id := smoke.run_id_of(row["admission"]):
-                    row["runId"] = run_id
-                    await smoke.durable(peer, run_id, row)
+                run_id = smoke.run_id_of(row["admission"])
+                smoke.require(run_id is not None, "settle plan was refused before run creation")
+                row["runId"] = run_id
+                if fixture is not None:
+                    while "before" not in sample():
+                        await asyncio.sleep(0.005)
+                    row["pendingRequestId"], row["pending"], _ = await smoke.call(
+                        peer, smoke.RESULT, {"run_id": run_id}
+                    )
+                    row["pendingNs"] = time.monotonic_ns()
+                    trace = row["trace"]
+                    trace["beforeRelease"] = await fixture.call("get_trace_delta", cursor=trace["cursor"])
+                    smoke.require(active_result(row["pending"], run_id) and sample() == ["before"]
+                                  and trace["beforeRelease"]["entries"] == []
+                                  and trace["beforeRelease"]["stale"] is False
+                                  and fixture.rows() == trace["ready"],
+                                  "run or fixture advanced before the owned hit was released")
+                    row["releaseNs"] = time.monotonic_ns()
+                    fixture.release("first")
+                    function_line = trace["functionLine"]
+                    await fixture.stop_at("first", "before-function", fixture.source,
+                                          (function_line - 1, function_line), "FunctionSite")
+                    trace["preHitStop"] = fixture.stops[-1]
+                    row["preHitRequestId"], row["preHitPending"], _ = await smoke.call(
+                        peer, smoke.RESULT, {"run_id": run_id}
+                    )
+                    trace["preHitDelta"] = await fixture.call("get_trace_delta", cursor=trace["cursor"])
+                    smoke.require(active_result(row["preHitPending"], run_id) and sample() == ["before"]
+                                  and trace["preHitDelta"]["entries"] == []
+                                  and trace["preHitDelta"]["stale"] is False,
+                                  "releasing the fixture satisfied settle before it reached the tracepoint")
+                    row["continueNs"] = time.monotonic_ns()
+                    rows = await fixture.continue_to("first", "before-checkpoint", fixture.source,
+                                                     trace["checkpoint"], "RunPass")
+                    trace["delta"] = await fixture.call("get_trace_delta", cursor=trace["cursor"])
+                    smoke.require(trace["delta"]["stale"] is False and trace["delta"]["truncated"] is False,
+                                  "the original trace cursor lost its evidence")
+                    (site,) = [entry for entry in rows if entry["site"] == "before-group-point"]
+                    trace["beforeHitSiteNs"] = site["monotonicNs"]
+                    instrumentation.check_entries(trace["delta"]["entries"], trace_id, fixture.source,
+                                                  trace["line"], "sum", [site["value"]])
+                    trace["stop"] = fixture.stops[-1]
+                await smoke.durable(peer, run_id, row)
             sample()
             row["finishedNs"] = time.monotonic_ns()
             row["externalMs"] = (row["finishedNs"] - row["dispatchNs"]) / NS_PER_MS
@@ -1604,10 +1645,75 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
     row["verdict"] = verify_settle_contract(side, mode, plan, row)
 
 
+class SettleTraceWire:
+    def __init__(self, peer: smoke.Peer) -> None:
+        self.peer = peer
+
+    async def tool(self, _label, name, /, **arguments):
+        _, _, envelope = await smoke.call(self.peer, name, arguments)
+        return envelope
+
+
+async def exercise_owned_tracepoint_settle(peer: smoke.Peer, project: Path, evidence: Path,
+                                          row: dict, program: Path, server_pid: int) -> None:
+    source = project / instrumentation.FIXTURE / "Program.cs"
+    fixture = instrumentation.Journey(SettleTraceWire(peer), project, program, source,
+                                      Family(owner=server_pid), "candidate")
+    checkpoint = instrumentation.marker(source, "CHECKPOINT")
+    line = instrumentation.marker(source, "GROUP_POINT")
+    function = f"{instrumentation.FIXTURE}.Program.FunctionSite"
+    trace = row["trace"] = {"checkpoint": checkpoint, "line": line,
+                            "functionLine": instrumentation.marker(source, "FUNCTION")}
+    try:
+        trace["preHitBreakpoint"] = await fixture.call("add_function_breakpoint", function_name=function,
+                                                       condition=None)
+        smoke.require(trace["preHitBreakpoint"]["function"] == function,
+                      "could not arm the existing pre-hit function stop")
+        point = trace["breakpoint"] = await fixture.call("add_breakpoint", file=str(source), line=checkpoint)
+        smoke.require(point["line"] == checkpoint and smoke.same_path(point["file"], source),
+                      "the fixture checkpoint was not accepted at the requested source")
+        await fixture.start()
+        trace["ready"] = fixture.rows()
+        trace["target"] = fixture.generations[-1][0]
+        trace["readyNs"] = time.monotonic_ns()
+        armed = trace["armed"] = await fixture.call("add_tracepoint", file=str(source), line=line,
+                                                    expression="sum")
+        trace_id = armed["id"]
+        smoke.require(isinstance(trace_id, str) and bool(trace_id) and armed["breakpoint_verified"] is True
+                      and armed["line"] == line and smoke.same_path(armed["file"], source),
+                      "the explicit tracepoint did not bind to the original source")
+        cursor = trace["cursor"] = (await fixture.call("mark_trace_cursor", tracepoint_id=trace_id))["cursor"]
+        smoke.require(cursor["tracepoint_id"] == trace_id and cursor["buffer_size"] == 0,
+                      "the cursor was not empty and bound to the armed ID")
+        await exercise_settle_contract(peer, "candidate", project, evidence, row, OWNED_TRACEPOINT_SETTLE, fixture)
+        removed = trace["removal"] = await fixture.call("remove_tracepoint", tracepoint_id=trace_id)
+        smoke.require(removed["removed"] == trace_id and type(removed["hit_count"]) is int
+                      and removed["hit_count"] == 1,
+                      "settle did not preserve the caller's tracepoint with exactly one hit")
+        smoke.require((await fixture.call("remove_breakpoint", file=str(source), line=checkpoint))["removed"] is True,
+                      "could not remove the caller's checkpoint before natural exit")
+        smoke.require((await fixture.call("remove_function_breakpoint", function_name=function))["removed"] is True,
+                      "could not remove the caller's pre-hit stop before natural exit")
+        trace["secondReleaseNs"] = time.monotonic_ns()
+        fixture.release("second")
+        await fixture.finish()
+        trace["naturalExitObservedNs"] = time.monotonic_ns()
+        trace["postExitState"] = await smoke.idle(peer)
+        if trace["postExitState"]["state"] != "idle":
+            trace["retirement"] = await fixture.call("stop_debug")
+    finally:
+        if fixture.generations:
+            evidence.mkdir(exist_ok=True)
+            _, journal = fixture.generations[-1]
+            shutil.copyfile(journal, evidence / journal.name)
+            for release in journal.parent.glob(f"{journal.stem}.*.release"):
+                shutil.copyfile(release, evidence / release.name)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
-                  journey: str = "matrix") -> dict:
+                  journey: str = "matrix", program: Path | None = None) -> dict:
     project = project_root / "project"
-    project.mkdir(parents=True)
+    project.mkdir(parents=True, exist_ok=program is not None)
     evidence.mkdir()
     record = {"rows": {}, "cleanup": {}, "issues": []}
     frames = []
@@ -1622,7 +1728,7 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
             command.append("--legacy-compat")
         command += ["--project", str(project)]
         record.update(command=command, cwd=str(project_root), project=str(project))
-        owned = smoke.Owned(executable, adapter, project / "unused-debuggee.dll")
+        owned = smoke.Owned(executable, adapter, program or project / "unused-debuggee.dll")
         with (evidence / "stderr.txt").open("xb") as stderr:
             process = await asyncio.create_subprocess_exec(
                 *command, cwd=project_root, env=env, stdin=-1, stdout=-1, stderr=stderr,
@@ -1674,11 +1780,25 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                         row = record["rows"][journey] = {}
                         await exercise_relative_probe(peer, project, evidence / journey, row)
                     elif journey == SETTLE_JOURNEY:
-                        for mode in SETTLE_ROWS:
+                        for mode, expected in SETTLE_EXPECTED.items():
+                            if side not in expected:
+                                continue
                             row = record["rows"][mode] = {"errors": []}
                             try:
-                                await exercise_settle_contract(peer, side, project, evidence / mode, row, mode)
-                            except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError) as error:
+                                if mode == TRACEPOINT_SETTLE:
+                                    await exercise_settle_contract(peer, side, project, evidence / mode, row, mode)
+                                    row["processes"] = owned.observe()
+                                    smoke.require(not {"debugger", "debuggee"}.intersection(
+                                        item["role"] for item in row["processes"]
+                                    ), "the unarmed plan started a debugger or debuggee")
+                                else:
+                                    smoke.require(program is not None, "missing gated fixture build")
+                                    await exercise_owned_tracepoint_settle(peer, project, evidence / mode, row,
+                                                                          program, process.pid)
+                                    smoke.require(row["runId"] != record["rows"][TRACEPOINT_SETTLE].get("runId"),
+                                                  "the owned condition reused the unarmed run identity")
+                            except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError,
+                                    psutil.Error) as error:
                                 row["errors"].append(f"{type(error).__name__}: {error}")
                     elif journey == "file-oracle":
                         for mode in FILE_ORACLE_SCENARIOS:
@@ -1707,8 +1827,15 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                 or cleanup.get("remaining") != 0 or cleanup.get("forced_terminations") != 0
                 or cleanup.get("unowned_suspects") != 0 or not cleanup.get("lookalike_scan", {}).get("performed")):
             record["issues"].append("natural MCP EOF and owned process cleanup not confirmed")
-        if {"debugger", "debuggee"}.intersection(cleanup.get("roles", [])):
-            record["issues"].append("adapter or debuggee activity was observed")
+        if program is None:
+            if {"debugger", "debuggee"}.intersection(cleanup.get("roles", [])):
+                record["issues"].append("adapter or debuggee activity was observed")
+        else:
+            debuggees = [[item["pid"], item["create_time"]] for item in cleanup.get("observed", [])
+                         if item["role"] == "debuggee"]
+            expected_target = record["rows"].get(OWNED_TRACEPOINT_SETTLE, {}).get("trace", {}).get("target")
+            if expected_target is None or debuggees != [list(expected_target)] or "debugger" not in cleanup.get("roles", []):
+                record["issues"].append("the owned trace fixture process or its stock adapter was not confirmed")
         if any(record.get(key, {}).get("state") != "idle" for key in ("before", "after")):
             record["issues"].append("public debugger state was not idle before and after the matrix")
         pair.save(evidence / "observations.json", record)
@@ -1716,8 +1843,9 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
 
 
 async def observe_pair(candidate: Path, reference: Path, adapter: Path, scratch: Path, archive: Path,
-                       journey: str = "matrix") -> dict:
-    return {side: await observe(side, cli, adapter, scratch / side, archive / side, journey)
+                       journey: str = "matrix", program: Path | None = None) -> dict:
+    return {side: await observe(side, cli, adapter, scratch / side, archive / side, journey,
+                                program if side == "candidate" else None)
             for side, cli in (("candidate", candidate), ("reference", reference))}
 
 
@@ -1745,14 +1873,33 @@ def run(args: argparse.Namespace) -> int:
                                                           smoke.release_dependencies(scratch))
             smoke.require(interpreter.is_file() and reference.is_file(), "reference public CLI not installed")
             adapter = pair.stock_adapter(args.platform, scratch)
+            program = None
+            fixture_hashes = {}
+            if args.journey == SETTLE_JOURNEY:
+                fixture_name = instrumentation.FIXTURE
+                fixture = scratch / "candidate" / "project" / fixture_name
+                shutil.copytree(checkout / "tests" / "fixtures" / fixture_name, fixture,
+                                ignore=shutil.ignore_patterns("bin", "obj"))
+                sdk = pair.dotnet_host()
+                smoke.require(sdk is not None, "the gated trace fixture requires the build SDK")
+                pair.command([str(sdk), "build", f"{fixture_name}.csproj", "-c", "Debug",
+                              "--disable-build-servers"], fixture, timeout=120)
+                program = fixture / "bin" / "Debug" / "net8.0" / f"{fixture_name}.dll"
+                sources = archive / "trace-fixture-source"
+                sources.mkdir()
+                for name in ("Program.cs", "ControlSites.cs", f"{fixture_name}.csproj"):
+                    shutil.copyfile(fixture / name, sources / name)
+                fixture_hashes = {"fixtureSha256": pair.sha256(program),
+                                  "fixturePdbSha256": pair.sha256(program.with_suffix(".pdb"))}
             pair.save(archive / "identity.json", {
                 **stamp, "package": package.name, "packageSha256": pair.sha256(package), "hostSha256": host_hash,
                 "wheel": wheel.name, "wheelSha256": wheel_hash, "referenceVersion": "0.23.17",
                 "referenceReleaseCommit": smoke.RELEASE, "referenceEntrySha256": pair.sha256(reference),
-                "stockRelease": pair.STOCK_RELEASE, "stockAdapterSha256": pair.sha256(adapter),
+                "stockRelease": pair.STOCK_RELEASE, "stockAdapterSha256": pair.sha256(adapter), **fixture_hashes,
             })
             with smoke.consumer_family() as family:
-                observed = asyncio.run(observe_pair(candidate, reference, adapter, scratch, archive, args.journey))
+                observed = asyncio.run(observe_pair(candidate, reference, adapter, scratch, archive,
+                                                    args.journey, program))
                 summary["processFamily"] = family()
             summary["issues"] = {side: record["issues"] for side, record in observed.items()}
             rows = (tuple(scenario.name for scenario in SCENARIOS) if args.journey == "matrix"
@@ -1772,14 +1919,16 @@ def run(args: argparse.Namespace) -> int:
                                                for side, record in observed.items()}
             if args.journey == SETTLE_JOURNEY:
                 settle_rows = {
-                    name: {side: record["rows"].get(name, {}) for side, record in observed.items()}
-                    for name in SETTLE_ROWS
+                    name: {side: observed[side]["rows"].get(name, {}) for side in expected}
+                    for name, expected in SETTLE_EXPECTED.items()
                 }
                 summary["rows"] = {name: {side: row.get("verdict", "UNPROVEN") for side, row in peers.items()}
                                    for name, peers in settle_rows.items()}
                 summary["settleErrors"] = {name: {side: row.get("errors") for side, row in peers.items()}
                                            for name, peers in settle_rows.items()}
-                rows_verified = summary["rows"] == SETTLE_EXPECTED
+                rows_verified = summary["rows"] == SETTLE_EXPECTED and all(
+                    errors == [] for peers in summary["settleErrors"].values() for errors in peers.values()
+                )
             else:
                 summary["rows"] = {
                     name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))

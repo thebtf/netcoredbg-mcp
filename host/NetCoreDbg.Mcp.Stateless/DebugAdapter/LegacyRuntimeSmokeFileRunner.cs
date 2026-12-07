@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms or an owned await_tracepoint_id with a bounded tracepoint_timeout_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
 
     private const string ActionLatency = "action_latency_ms";
 
@@ -71,7 +71,27 @@ internal static class LegacyRuntimeSmokeFileRunner
     private sealed record SmokeCase(JsonObject Data, List<SmokeTransition> Transitions, HashSet<JsonObject>? GuardedTracepoints,
         PreparedCleanup? Cleanup);
     private sealed record SmokeTransition(JsonObject Data, List<JsonObject> Before, List<JsonObject> After,
-        HeadlessAction? Action, int SettleMs);
+        HeadlessAction? Action, SettleMode Settle);
+    private abstract record SettleMode;
+    private sealed record IdleSettle(int Milliseconds) : SettleMode;
+    private sealed record TracepointSettle(string Id, int TimeoutMs) : SettleMode;
+    private readonly record struct SettleOutcome(SettleMode Mode, bool Completed)
+    {
+        internal JsonObject Project()
+        {
+            if (Mode is IdleSettle idle) return new JsonObject { ["status"] = "PASS", ["idle_ms"] = idle.Milliseconds };
+            var tracepoint = (TracepointSettle)Mode;
+            var result = new JsonObject
+            {
+                ["status"] = Completed ? "PASS" : "BLOCKED",
+                ["await_tracepoint_id"] = tracepoint.Id,
+                ["tracepoint_timeout_ms"] = tracepoint.TimeoutMs,
+            };
+            if (!Completed) result["reason"] = SettleBlockedReason;
+            return result;
+        }
+    }
+    private const string SettleBlockedReason = "settle condition not met";
     private readonly record struct HeadlessAction(int? WaitMs, bool NoGlobalInput);
 
     private abstract record CleanupStep;
@@ -203,11 +223,26 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (PrepareHeadlessAction(rawAction, noGlobalInput, out var preparedAction) is { } actionError) return actionError;
                     action = preparedAction;
                 }
-                int settleMs = 250;
-                if (transition.TryGetPropertyValue("settle", out var rawSettle))
+                SettleMode settleMode;
+                if (!transition.TryGetPropertyValue("settle", out var rawSettle)) settleMode = new IdleSettle(250);
+                else
                 {
-                    if (rawSettle is not JsonObject settle || !Only(settle, "idle_ms")) return "only settle idle_ms is supported";
-                    if (!TryDuration(settle, 250, out settleMs)) return "settle idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
+                    if (rawSettle is not JsonObject settle || !Only(settle, "idle_ms", "await_tracepoint_id", "tracepoint_timeout_ms"))
+                        return "unsupported settle field or value";
+                    if (settle.TryGetPropertyValue("await_tracepoint_id", out var rawId))
+                    {
+                        if (Text(rawId) is not { Length: > 0 and <= 4096 } id || string.IsNullOrWhiteSpace(id))
+                            return "settle await_tracepoint_id must be a nonempty string of at most 4096 characters";
+                        if (!TryDuration(settle, 2000, out var timeout, "tracepoint_timeout_ms"))
+                            return "settle tracepoint_timeout_ms must be a non-negative integer of at most 2147483647 milliseconds";
+                        settleMode = new TracepointSettle(id, timeout);
+                    }
+                    else
+                    {
+                        if (!TryDuration(settle, 250, out var settleMs))
+                            return "settle idle_ms must be a non-negative integer of at most 2147483647 milliseconds";
+                        settleMode = new IdleSettle(settleMs);
+                    }
                 }
                 var probes = transition["probes"] as IEnumerable<JsonNode?>;
                 var before = new List<JsonObject>();
@@ -226,7 +261,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "before")) before.Add(candidate);
                     if (LegacyRuntimeSmokeV2.RunsInPhase(candidate, "after")) after.Add(candidate);
                 }
-                prepared.Add(new SmokeTransition(transition, before, after, action, settleMs));
+                prepared.Add(new SmokeTransition(transition, before, after, action, settleMode));
             }
             HashSet<JsonObject>? guardedTracepoints = null;
             List<CleanupStep>? cleanupSteps = null;
@@ -447,10 +482,10 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
-    private static bool TryDuration(JsonObject input, int fallback, out int duration)
+    private static bool TryDuration(JsonObject input, int fallback, out int duration, string field = "idle_ms")
     {
         duration = fallback;
-        if (!input.TryGetPropertyValue("idle_ms", out var raw)) return true;
+        if (!input.TryGetPropertyValue(field, out var raw)) return true;
         long ms;
         bool valid = Text(raw) is string text
             ? long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out ms)
@@ -586,14 +621,19 @@ internal static class LegacyRuntimeSmokeFileRunner
         { return false; }
     }
 
-    private static IEnumerable<JsonObject> Probes(JsonNode? plan)
+    private static IEnumerable<JsonObject> Transitions(JsonNode? plan)
     {
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") yield break;
         foreach (var (item, _) in Cases(root))
             if (item["transitions"] is JsonArray transitions)
-                foreach (var transition in transitions.OfType<JsonObject>())
-                    if (transition["probes"] is JsonArray probes)
-                        foreach (var probe in LeafProbes(probes.OfType<JsonObject>())) yield return probe;
+                foreach (var transition in transitions.OfType<JsonObject>()) yield return transition;
+    }
+
+    private static IEnumerable<JsonObject> Probes(JsonNode? plan)
+    {
+        foreach (var transition in Transitions(plan))
+            if (transition["probes"] is JsonArray probes)
+                foreach (var probe in LeafProbes(probes.OfType<JsonObject>())) yield return probe;
     }
 
     private static IEnumerable<JsonObject> LeafProbes(IEnumerable<JsonObject> probes)
@@ -609,7 +649,8 @@ internal static class LegacyRuntimeSmokeFileRunner
 
     internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
-    internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint");
+    internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint")
+        || Transitions(plan).Any(transition => transition["settle"] is JsonObject settle && settle.ContainsKey("await_tracepoint_id"));
     internal static bool UsesOwnedLaunch(JsonNode? plan) => UsesBaselineLaunch(plan) || LegacyRuntimeSmokeV1.UsesLaunch(plan);
     internal static bool UsesBaselineLaunch(JsonNode? plan) => BaselineSteps(plan, BaselineLaunchKind).Any();
     internal static bool UsesBaselineHygiene(JsonNode? plan) => BaselineSteps(plan, BaselineHygieneKind).Any();
@@ -804,7 +845,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         var metricClock = new Stopwatch();
                         MemoryDelta memory = default;
                         bool beforeComplete = false;
-                        bool settled = false;
+                        SettleOutcome? settleOutcome = null;
                         bool timedOut = false;
                         bool unknownEffect = false;
                         string? unknownReason = null;
@@ -945,9 +986,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                                     CheckDeadline();
                                     actions.Add(completed);
                                 }
-                                if (transition.SettleMs != 0) await Task.Delay(transition.SettleMs, executionToken).ConfigureAwait(false);
+                                var settled = await ExecuteSettleAsync(transition.Settle, tracepoints, executionToken).ConfigureAwait(false);
                                 CheckDeadline();
-                                settled = true;
+                                settleOutcome = settled;
                                 metricClock.Stop();
                                 if (originalMemory is { } first)
                                 {
@@ -961,7 +1002,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                                             : new(null, null, "target process changed during the transition");
                                     }
                                 }
-                                await ObservePhaseAsync(transition.After, after, afterPhase: true).ConfigureAwait(false);
+                                if (settled.Completed) await ObservePhaseAsync(transition.After, after, afterPhase: true).ConfigureAwait(false);
                                 if (inputWindow is not null && confidenceBlocked is null)
                                 {
                                     transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(
@@ -990,12 +1031,12 @@ internal static class LegacyRuntimeSmokeFileRunner
                         unconfirmedEvaluation = effect?.EvaluationUnresolved == true && (timedOut || unknownEffect);
                         actionCount += actions.Count;
                         long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
-                        var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut);
+                        var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut && settleOutcome is not { Completed: false });
                         int priorRefs = refs.Count;
                         if (confidenceBlocked is not null)
                         {
                             var refused = ProjectTransition(item, transition, actions, new JsonArray(), new JsonArray(), refs,
-                                latency, settled, null, unknownEffect, workerReason);
+                                latency, settleOutcome, null, unknownEffect, workerReason);
                             refused["status"] = "BLOCKED";
                             refused["reason"] = Text(confidenceBlocked["reason"]) ?? "operator-free scenario confidence is unproven";
                             refused["blocked"] = confidenceBlocked.DeepClone();
@@ -1010,11 +1051,22 @@ internal static class LegacyRuntimeSmokeFileRunner
                         while (true)
                         {
                             var projected = ProjectTransition(item, transition, actions, before, after, refs,
-                                latency, settled, timedOut ? TimeoutReason(effect) : null, unknownEffect, workerReason, memory);
+                                latency, settleOutcome, timedOut ? TimeoutReason(effect) : null, unknownEffect, workerReason, memory);
                             if (transitionConfidence is not null) projected["run_confidence"] = transitionConfidence.DeepClone();
                             (status, reason) = (Text(projected["status"])!, Text(projected["reason"])!);
                             SetCaseStatus(caseResult, status, reason);
+                            var blocked = projected["blocked"];
+                            if (blocked is not null)
+                            {
+                                caseResult["blocked"] = blocked.DeepClone();
+                                result["blocked"] = blocked.DeepClone();
+                            }
                             if (TryAppendTransition(caseResult, projected, latency, FitsEvidence)) break;
+                            if (blocked is not null)
+                            {
+                                caseResult.Remove("blocked");
+                                result.Remove("blocked");
+                            }
                             while (refs.Count > priorRefs) refs.RemoveAt(refs.Count - 1);
                             if (fileBudget.HasValues)
                             {
@@ -1533,8 +1585,34 @@ internal static class LegacyRuntimeSmokeFileRunner
         catch (OperationCanceledException) when (finished.IsCancellationRequested) { }
     }
 
+    private static async ValueTask<SettleOutcome> ExecuteSettleAsync(SettleMode mode,
+        LegacyRuntimeSmokeTracepointScope? tracepoints, CancellationToken cancellationToken)
+    {
+        if (mode is IdleSettle idle)
+        {
+            if (idle.Milliseconds != 0) await Task.Delay(idle.Milliseconds, cancellationToken).ConfigureAwait(false);
+            return new(idle, true);
+        }
+
+        var tracepoint = (TracepointSettle)mode;
+        var duration = TimeSpan.FromMilliseconds(tracepoint.TimeoutMs);
+        var started = Stopwatch.GetTimestamp();
+        do
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (tracepoints?.HasHit(tracepoint.Id) == true
+                && (tracepoint.TimeoutMs == 0 || Stopwatch.GetElapsedTime(started) < duration))
+                return new(tracepoint, true);
+            var remaining = duration - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) break;
+            await Task.Delay(remaining < TimeSpan.FromMilliseconds(50) ? remaining : TimeSpan.FromMilliseconds(50),
+                cancellationToken).ConfigureAwait(false);
+        } while (Stopwatch.GetElapsedTime(started) < duration);
+        return new(tracepoint, false);
+    }
+
     private static JsonObject ProjectTransition(SmokeCase item, SmokeTransition transition, JsonArray actions,
-        JsonArray before, JsonArray after, JsonArray refs, long latency, bool settled, string? timeout, bool unknownEffect,
+        JsonArray before, JsonArray after, JsonArray refs, long latency, SettleOutcome? settle, string? timeout, bool unknownEffect,
         string? workerReason, MemoryDelta memory = default)
     {
         JsonObject? selectedFailure = null;
@@ -1548,16 +1626,18 @@ internal static class LegacyRuntimeSmokeFileRunner
                 selectedFailure = row;
             }
         }
+        bool conditionBlocked = settle is { Completed: false };
         string status = unknownEffect ? "IMPASSE" : workerReason is not null ? "FAIL"
             : timeout is not null ? "IMPASSE"
-            : failureRank switch { 3 => "FAIL", 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
+            : failureRank == 3 ? "FAIL" : conditionBlocked ? "BLOCKED"
+            : failureRank switch { 2 => "BLOCKED", 1 => "IMPASSE", _ => "PASS" };
         string reason = unknownEffect ? Text(selectedFailure?["reason"]) ?? "Probe outcome is unknown. Do not retry automatically."
             : workerReason ?? timeout
-            ?? (status == "PASS" ? "transition passed" : Text(selectedFailure?["reason"]) ?? "transition failed");
+            ?? (status == "PASS" ? "transition passed" : status == "BLOCKED" && conditionBlocked ? SettleBlockedReason : Text(selectedFailure?["reason"]) ?? "transition failed");
         var beforeValues = ProjectPhase(before, "before");
         var afterValues = ProjectPhase(after, "after");
         var diff = new JsonObject();
-        if (timeout is null)
+        if (timeout is null && !conditionBlocked)
         {
             foreach (var key in beforeValues.Select(row => row.Key).Union(afterValues.Select(row => row.Key), StringComparer.Ordinal).Order(StringComparer.Ordinal))
             {
@@ -1592,7 +1672,15 @@ internal static class LegacyRuntimeSmokeFileRunner
             ["diff"] = diff,
             ["probes"] = new JsonObject { ["before"] = before, ["after"] = after }
         };
-        if (settled) transitionResult["settle"] = new JsonObject { ["status"] = "PASS", ["idle_ms"] = transition.SettleMs };
+        if (settle is { } outcome) transitionResult["settle"] = outcome.Project();
+        if (status == "BLOCKED" && conditionBlocked)
+            transitionResult["blocked"] = new JsonObject
+            {
+                ["reason"] = SettleBlockedReason,
+                ["requested"] = new JsonObject(),
+                ["accepted"] = new JsonObject(),
+                ["next_step"] = "Inspect the blocked transition.",
+            };
         return transitionResult;
     }
 

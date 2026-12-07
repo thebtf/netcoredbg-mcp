@@ -36,6 +36,23 @@ internal static partial class Program
                 return false;
             }
 
+            bool HasHit(string id)
+            {
+                if (!_legacyGate.Wait(0)) return false;
+                try
+                {
+                    if (_legacyStopping || !TryGetSession(out var session, out _)) return false;
+                    var point = _legacyTracepoints.Find(point => point.Id == id);
+                    if (point is null || point.LastOwnedHit != (generation, owner) || !IsLegacyTraceSourceConfirmed(point.File))
+                        return false;
+                    var group = _legacyGroups.Values.FirstOrDefault(group => group.Tracepoints.Contains(point));
+                    if (group is null ? point.Caller != owner : !guardedGroups.Contains(group)) return false;
+                    var physical = SnapshotLegacyBreakpointLines(point.File).FirstOrDefault(line => line.Line == point.Line);
+                    return session.HasVerifiedLegacyBreakpoint(point.File, point.Line, physical.Incarnation);
+                }
+                finally { _legacyGate.Release(); }
+            }
+
             async Task<JsonObject> ObserveAsync(JsonObject probe, bool guarded, bool after, CancellationToken cancellationToken)
             {
                 const string kind = "debug.tracepoint";
@@ -117,7 +134,11 @@ internal static partial class Program
                             return Block(unresolvedWrite);
                         }
                         if (guarded) guardedGroups.Add(group);
-                        else _legacyGroups.Remove(group.Name);
+                        else
+                        {
+                            point.Caller = owner;
+                            _legacyGroups.Remove(group.Name);
+                        }
                     }
                     if (guarded && guardedGroups.Find(group => group.Tracepoints.Contains(point)) is { } binding)
                         guardedBindings.TryAdd(probe, binding);
@@ -183,7 +204,7 @@ internal static partial class Program
                 return error is null ? new(1, null) : new(0, $"Tracepoint {point.Id} cleanup failed. {error}");
             }
 
-            return new LegacyRuntimeSmokeTracepointScope(ObserveAsync, RemoveAsync, CleanupAsync);
+            return new LegacyRuntimeSmokeTracepointScope(ObserveAsync, HasHit, RemoveAsync, CleanupAsync);
         }
 
         private async Task<(string? Failure, bool Unknown)> UpdateLegacySmokeTracepointAsync(NetCoreDbgSession session,

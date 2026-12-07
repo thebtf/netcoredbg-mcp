@@ -6,6 +6,7 @@ namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed record LegacyRuntimeSmokeTracepointScope(
     Func<JsonObject, bool, bool, CancellationToken, Task<JsonObject>> Observe,
+    Func<string, bool> HasHit,
     Func<IReadOnlyList<JsonObject>, Task<LegacyRuntimeSmokeTracepointCleanup>> Remove,
     Func<Task<LegacyRuntimeSmokeTracepointCleanup>> Cleanup);
 

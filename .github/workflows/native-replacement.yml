@@ -1275,7 +1275,7 @@ jobs:
         run: >-
           python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey no-operator-confidence
-      - name: Compare installed baseline wait and tracepoint-conditioned settle
+      - name: Compare installed unarmed settle and prove the native owned tracepoint hit
         if: (inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all')
         run: >-
           python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
@@ -1287,6 +1287,13 @@ jobs:
           name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-044-smoke-state-matrix-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
+
+      - name: Verify current tracepoint ownership, settle budget and stop
+        if: ${{ !cancelled() && inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all' }}
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence'
 
   monitor-data:
     name: Monitor contracts / windows-x64

@@ -2696,6 +2696,21 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
+    internal bool HasVerifiedLegacyBreakpoint(string file, int line, long incarnation)
+    {
+        if (!Monitor.TryEnter(_stateGate)) return false;
+        try
+        {
+            if (_deferredLegacyBreakpointEvents.Count != 0 || _legacyBreakpointEventsIncomplete
+                || !_legacyBreakpointObservations.TryGetValue(file, out var observations)) return false;
+            foreach (var observation in observations)
+                if (observation.Line == line && observation.Incarnation == incarnation && observation.Verified && !observation.Removed)
+                    return true;
+            return false;
+        }
+        finally { Monitor.Exit(_stateGate); }
+    }
+
     internal long GetLegacyHitCount(string file, int line)
     {
         lock (_stateGate)

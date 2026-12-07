@@ -518,6 +518,8 @@ internal static partial class Program
             internal int? BreakpointId { get; set; }
             internal bool Verified { get; set; }
             internal long HitCount { get; set; }
+            internal string? Caller { get; set; }
+            internal (long Generation, string? Owner)? LastOwnedHit { get; set; }
             internal double LastHit { get; set; } = double.NegativeInfinity;
         }
         private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id);
@@ -1261,7 +1263,8 @@ internal static partial class Program
                             return LegacyError("Breakpoint limit reached.");
                         var incarnation = ++_legacyBreakpointIncarnation;
                         var identity = LegacyPhysicalIdentity(breakpointFile!, (int)lineNumber) ?? incarnation;
-                        point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", breakpointFile!, (int)lineNumber, expressionText, incarnation, identity);
+                        point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", breakpointFile!, (int)lineNumber, expressionText, incarnation, identity)
+                        { Caller = muxId };
                     }
                     else
                     {
@@ -3147,7 +3150,11 @@ internal static partial class Program
                             mayContinue = false;
                         else condition = user.Condition;
                     }
-                    foreach (var point in points) point.HitCount++;
+                    foreach (var point in points)
+                    {
+                        point.HitCount++;
+                        point.LastOwnedHit = _legacyHasOwner ? (generation, _legacyOwner) : null;
+                    }
                 }
                 finally { _legacyGate.Release(); }
 
@@ -4216,7 +4223,7 @@ internal static partial class Program
                 PlanCleanup = cleanup is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
                     ? new(() => cleanup!.Stop(), () => cleanup!.ObserveRegistry(), () => cleanup!.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
-                    probes => tracepoints!.Remove(probes), () => tracepoints!.Cleanup()) : null,
+                    id => tracepoints?.HasHit(id) == true, probes => tracepoints!.Remove(probes), () => tracepoints!.Cleanup()) : null,
                 ProcessMetric = v1 ? null : (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token),
             };
             return (effect, v1 ? null : Observe);

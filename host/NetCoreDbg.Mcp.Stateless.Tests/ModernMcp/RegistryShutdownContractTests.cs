@@ -2515,6 +2515,187 @@ public sealed class RegistryShutdownContractTests
         finally { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "guard-cleanup", owner); }
     }
 
+    [Theory]
+    [InlineData("hit")]
+    [InlineData("condition-timeout")]
+    [InlineData("failed-before")]
+    [InlineData("elapsed-timeout")]
+    [InlineData("stop")]
+    [InlineData("foreign-point")]
+    [InlineData("foreign-group")]
+    public async Task LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence(string mode)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", StopReason: "entry", NextResponseMode: "continue-trace-then-user-stop",
+            StackTraceResponseMode: "legacy-breakpoint-frame-hold-first-hit"));
+        harness.EnableLegacyCompat();
+        const string owner = "settle-owner";
+        const string sourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
+        var source = harness.ProgramPath;
+        var previous = Environment.GetEnvironmentVariable(sourceVariable);
+        Environment.SetEnvironmentVariable(sourceVariable, source);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var witness = Path.Combine(Path.GetDirectoryName(source)!, "settle-witness.json");
+        await File.WriteAllTextAsync(witness, """{"run_id":"original"}""", deadline.Token);
+        async Task<JsonObject> Call(string tool, JsonObject args, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, $"settle-{Guid.NewGuid():N}", caller, deadline.Token));
+        JsonObject Trace() => new() { ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7" };
+        JsonObject Input(string id, JsonNode? milliseconds = null, bool witnessProbes = false)
+        {
+            var plan = FileJsonSmokePlan(witness, "original");
+            var transition = plan["cases"]![0]!["transitions"]![0]!;
+            transition["action"] = new JsonObject { ["kind"] = "noop" };
+            var settle = new JsonObject { ["await_tracepoint_id"] = id, ["idle_ms"] = "ignored for a condition" };
+            if (milliseconds is not null) settle["tracepoint_timeout_ms"] = milliseconds;
+            transition["settle"] = settle;
+            if (witnessProbes)
+            {
+                var probes = transition["probes"]!.AsArray();
+                var before = probes[0]!.DeepClone();
+                before["phase"] = "before";
+                if (mode == "failed-before") before["expected"] = "different";
+                probes.Add(before);
+            }
+            else transition["probes"] = new JsonArray();
+            return new JsonObject { ["plan"] = plan };
+        }
+        async Task StartDebug()
+        {
+            var launch = await Call("start_debug", new JsonObject
+                { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true });
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        }
+        try
+        {
+            JsonObject armed;
+            if (mode == "foreign-group")
+                armed = await Call("instrumentation_group_create", new JsonObject
+                    { ["name"] = "group", ["tracepoints"] = new JsonArray(Trace()) }, "other-owner");
+            else armed = await Call("add_tracepoint", Trace(), mode == "foreign-point" ? "other-owner" : owner);
+            var id = Assert.IsType<string>(mode == "foreign-group"
+                ? (string?)armed["data"]?["tracepoints"]?[0]?["id"] : (string?)armed["data"]?["id"]);
+            var stopping = await Call("add_breakpoint", new JsonObject { ["file"] = source, ["line"] = 3 });
+            Assert.Null(stopping["error"]);
+            await StartDebug();
+            await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+            _ = await Call("get_threads", new JsonObject());
+            int before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            var input = Input(id, mode switch { "hit" or "stop" or "elapsed-timeout" => 15_000, "failed-before" => 0, _ => (JsonNode?)null }, witnessProbes: true);
+            if (mode == "elapsed-timeout") input["plan"]!["budgets"] = new JsonObject { ["max_elapsed_seconds"] = 1 };
+            var validation = await Call("runtime_smoke_validate_plan", (JsonObject)input.DeepClone());
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            Assert.Null(validation["data"]?["run_id"]);
+            if (mode == "hit")
+            {
+                foreach (var invalid in new[] { Input(""), Input(id, -1), Input(id, 1.5) })
+                {
+                    var rejected = await Call("runtime_smoke_validate_plan", invalid);
+                    Assert.False((bool?)rejected["data"]?["can_run"], rejected.ToJsonString());
+                }
+            }
+            Task<JsonObject>? continuing = null;
+            if (mode is "hit" or "foreign-point" or "foreign-group")
+            {
+                continuing = Call("continue_execution", new JsonObject());
+                await harness.Fixture.WaitForTranscriptKindAsync("hit-stack-held", deadline.Token);
+                if (mode != "hit") harness.Fixture.ReleaseStackTraceResponse();
+            }
+            var started = await Call("runtime_smoke_run_plan", input);
+            var run = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            JsonObject ById() => new() { ["run_id"] = run };
+            if (mode is "hit" or "stop")
+            {
+                var pending = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = run, ["timeout_ms"] = 100 });
+                Assert.Equal("RUNNING", (string?)pending["data"]?["lifecycle_status"]);
+            }
+            if (mode == "stop")
+            {
+                var stopped = await Call("runtime_smoke_stop", ById());
+                Assert.Equal("STOPPED", (string?)stopped["data"]?["lifecycle_status"]);
+                Assert.True((bool?)stopped["data"]?["stopped"]);
+            }
+            if (mode == "hit") harness.Fixture.ReleaseStackTraceResponse();
+            if (continuing is not null)
+            {
+                await continuing;
+                var log = await Call("get_trace_log", new JsonObject());
+                Assert.Contains(Assert.IsType<JsonArray>(log["data"]?["entries"]), entry => (string?)entry?["tracepoint_id"] == id);
+            }
+            _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = run, ["timeout_ms"] = 5000 });
+            var final = Assert.IsType<JsonObject>((await Call("runtime_smoke_get_result", ById()))["data"]);
+            if (mode != "stop")
+            {
+                var status = mode switch { "hit" => "PASS", "elapsed-timeout" => "IMPASSE", "failed-before" => "FAIL", _ => "BLOCKED" };
+                Assert.Equal(status, (string?)final["status"]);
+                Assert.Equal(1, (int?)final["action_count"]);
+                var transition = Assert.IsType<JsonObject>(final["cases"]?[0]?["transitions"]?[0]);
+                Assert.Equal("original", (string?)Assert.Single(Assert.IsType<JsonArray>(transition["probes"]?["before"]))?["value"]);
+                var after = Assert.IsType<JsonArray>(transition["probes"]?["after"]);
+                if (mode == "hit")
+                {
+                    Assert.Equal("original", (string?)Assert.Single(after)?["value"]);
+                    var sameHit = await Call("run_runtime_smoke", Input(id, "0"));
+                    Assert.Equal("PASS", (string?)sameHit["data"]?["status"]);
+                    Assert.Equal(0, (int?)sameHit["data"]?["cases"]?[0]?["transitions"]?[0]?["settle"]?["tracepoint_timeout_ms"]);
+                    var wrongId = await Call("run_runtime_smoke", Input(id.ToUpperInvariant(), 0));
+                    Assert.Equal("BLOCKED", (string?)wrongId["data"]?["status"]);
+                }
+                else
+                {
+                    Assert.Empty(after);
+                    Assert.Empty(Assert.IsType<JsonObject>(transition["diff"]));
+                    if (mode == "elapsed-timeout")
+                    {
+                        Assert.Equal("elapsed time budget exhausted", (string?)final["reason"]);
+                        Assert.Null(transition["settle"]);
+                    }
+                    else if (mode == "failed-before")
+                    {
+                        Assert.Equal("expected value did not match", (string?)final["reason"]);
+                        Assert.Equal("BLOCKED", (string?)transition["settle"]?["status"]);
+                        Assert.Null(final["blocked"]);
+                    }
+                    else
+                    {
+                        const string reason = "settle condition not met";
+                        Assert.Equal(reason, (string?)final["reason"]);
+                        Assert.Equal(reason, (string?)final["blocked"]?["reason"]);
+                        Assert.Equal(reason, (string?)final["cases"]?[0]?["blocked"]?["reason"]);
+                        Assert.Equal(id, (string?)transition["settle"]?["await_tracepoint_id"]);
+                        Assert.Equal(2000, (int?)transition["settle"]?["tracepoint_timeout_ms"]);
+                    }
+                }
+            }
+            var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(before).Where(entry => entry.Kind == "request").ToArray();
+            Assert.DoesNotContain(effects, entry => entry.Command is "setBreakpoints" or "pause" or "disconnect");
+            if (continuing is null)
+                Assert.DoesNotContain(effects, entry => entry.Command is "continue" or "evaluate");
+            if (mode != "foreign-group")
+            {
+                if (mode == "hit")
+                {
+                    var stopped = await Call("stop_debug", new JsonObject());
+                    Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+                    await StartDebug();
+                    var stale = await Call("run_runtime_smoke", Input(id, 0));
+                    Assert.Equal("BLOCKED", (string?)stale["data"]?["status"]);
+                }
+                var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = id });
+                Assert.Equal(id, (string?)removed["data"]?["removed"]);
+                if (mode == "hit")
+                {
+                    var retired = await Call("run_runtime_smoke", Input(id, 0));
+                    Assert.Equal("BLOCKED", (string?)retired["data"]?["status"]);
+                }
+            }
+        }
+        finally
+        {
+            harness.Fixture.ReleaseStackTraceResponse();
+            Environment.SetEnvironmentVariable(sourceVariable, previous);
+        }
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_PublicStopRetiresAcknowledgedArmBeforeDisconnect()
     {
