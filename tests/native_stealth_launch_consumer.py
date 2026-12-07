@@ -536,10 +536,10 @@ async def positive_tools(wire, samples, original_dir, original, target, candidat
     )
     later = await call(wire, "ui_hover", pointer)
     require(
-        later.error is not None
-        and not hover_refusal(later)
-        and "not supported" in later.error.lower(),
-        f"expected the ordinary unsupported hover result after leaving stealth: {later.envelope}",
+        later.error is None and later.body.get("status") == "BLOCKED"
+        and later.body.get("pointerMutationState") == "not_started"
+        and "selector did not resolve" in later.body.get("reason", ""),
+        f"expected an ordinary missing-selector refusal after leaving stealth: {later.envelope}",
     )
     facts.update(
         denialRequest=denied.request["id"],

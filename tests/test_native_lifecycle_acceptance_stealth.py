@@ -193,7 +193,9 @@ def archive_cell(directory, label, case, slot, *, historical):
             first = view(5533, original, "before-explicit-activation")
             proof["activationRequest"] = activation(5534, True)
             proof["activationBracket"] = [first, view(5536, target, "after-explicit-activation")]
-            proof["postStealthHoverRequest"] = exchange(5537, "ui_hover", pointer, {"error": "Physical hover not supported"})
+            ordinary_hover = {"data": {"status": "BLOCKED", "pointerMutationState": "not_started",
+                                       "reason": "The hover target selector did not resolve within the selected window before the deadline."}}
+            proof["postStealthHoverRequest"] = exchange(5537, "ui_hover", pointer, ordinary_hover)
     else:
         for role, win in zip(fixtures, (replacement if case == "destination" else original, foreign, target)):
             fixture(role, 5540, "sample", win, target)

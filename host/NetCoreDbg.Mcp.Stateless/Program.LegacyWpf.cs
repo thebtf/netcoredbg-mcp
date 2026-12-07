@@ -1114,6 +1114,8 @@ internal static partial class Program
                 ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
                 : name == NativePhysicalClick.DragTool && args.TryGetValue("speed_ms", out var duration)
                     ? 15 + duration.GetInt32() / 1000d : 15;
+            if (name == NativePhysicalClick.HoverTool && NativePhysicalClick.TryHoverTimeout(args, out var hoverTimeout))
+                deadline += hoverTimeout / 1000d;
             if (name != "ui_monitor_wait")
                 cancellation.CancelAfter((gridRead is null ? null : NativeUiGridContract.RowActionBudget(gridRead)) ?? TimeSpan.FromSeconds(deadline));
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
@@ -1187,6 +1189,29 @@ internal static partial class Program
                         "blocked" when reply["data"] is JsonObject body => LegacyResponse(body, state),
                         "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain, state),
                         _ => LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state),
+                    };
+                }
+                if (name == NativePhysicalClick.HoverTool)
+                {
+                    if (slot.LegacyStealthEffective) return LegacyError(NativePhysicalClick.HoverStealth, state);
+                    var selectors = JsonSerializer.SerializeToNode(args)!.AsObject();
+                    if (NativePhysicalClick.ReadHover(selectors) is not { } hover)
+                        return LegacyError("timeout_ms must be an integer from 1 to 30000", state);
+                    if (!binding.ActionsUseConfiguredBridge)
+                        return LegacyResponse(NativePhysicalClick.HoverUnsupported(hover), state);
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.ChangeControlAsync(name, selectors,
+                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                        handoff: null, cancellation.Token).ConfigureAwait(false);
+                    var reason = (string?)reply["message"];
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when reply["data"] is JsonObject body && ((string?)body["status"] != "PASS" || Current()) =>
+                            RememberUiAction(LegacyResponse(body, state)),
+                        "complete" or "unknown" => RememberUiAction(LegacyResponse(NativePhysicalClick.HoverUnknown(hover, reason), state),
+                            reason ?? NativePhysicalClick.HoverUncertain),
+                        _ => LegacyResponse(NativePhysicalClick.HoverNotStarted(hover, reason), state),
                     };
                 }
                 if (name == NativePhysicalClick.DragTool)

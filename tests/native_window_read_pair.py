@@ -66,7 +66,7 @@ def diagnostic_profiles(selection):
 def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
     require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
                                 "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click", "element-gestures",
-                                "owned-drag", "drag-modifier-drift", "scoped-keys"),
+                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
@@ -78,6 +78,9 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     if candidate_slice in ("owned-drag", "drag-modifier-drift"):
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_drag",),
                 "owned drag requires only the installed native primary WPF route")
+    if candidate_slice == "owned-hover":
+        require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_hover",),
+                "owned hover requires only the installed native primary WPF route")
     if candidate_slice == "scoped-keys":
         require(card == "NCD-032" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_key_sequence",),
                 "scoped keys require only the installed native primary WPF route")
@@ -196,7 +199,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click", "element-gestures",
-                                               "owned-drag", "drag-modifier-drift", "scoped-keys") else
+                                               "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))
