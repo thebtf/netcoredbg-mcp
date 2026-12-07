@@ -20,6 +20,7 @@ from . import native_installed_pair as pair
 from . import native_install_runner as install
 from . import native_instrumentation_runner as trace
 from . import native_output_parity as output
+from . import native_smoke_memory_capture as memory
 from . import native_smoke_plan_files as plans
 from . import native_smoke_state_matrix as state
 from . import native_value_runner as values
@@ -73,6 +74,7 @@ _ASSEMBLED_CASES = {case.key: case for case in (
                   trace_fixture_sides=SIDES),
     AssembledCase("state", state.CASE_TRACE_CLEANUP, rows=(state.CASE_TRACE_CLEANUP,),
                   sides=("candidate",), trace_fixture_sides=("candidate",)),
+    AssembledCase("files", "plan-file-grammar"),
     AssembledCase("restore", "fixture-restore", restore_version=1, rows=plans.RESTORE_ROWS),
     AssembledCase("restore", "fixture-restore-v2", restore_version=2, rows=plans.RESTORE_ROWS),
     *(AssembledCase("output", journey, mode=mode) for journey in (
@@ -83,11 +85,13 @@ _ASSEMBLED_CASES = {case.key: case for case in (
                    else ("direct",) if journey == output.BASELINE_BUILD else (None,))),
     *(AssembledCase("values", "smoke-evaluation", mode=mode, platforms=platforms) for mode, platforms in (
         ("stopped", tuple(pair.HOSTS)), ("running", tuple(pair.HOSTS)),
-        ("nested", WINDOWS), ("nested-diagnostic", WINDOWS),
+        ("nested", WINDOWS),
     )),
     AssembledCase("instrumentation", "smoke-tracepoint"),
     AssembledCase("instrumentation", "smoke-nested-tracepoint"),
     AssembledCase("instrumentation", "smoke-process-metric", platforms=WINDOWS),
+    AssembledCase("attached-memory", memory.ATTACH_METRIC, platforms=("linux-x64",)),
+    AssembledCase("attached-memory", memory.ATTACH_CASE_MEMORY),
 )}
 
 _WINDOWS_PREFLIGHT_REFERENCE = {
@@ -109,6 +113,12 @@ _RUNNING_EVALUATION_REFERENCE = {
 }
 
 
+_CASE_MEMORY_REFERENCE = {
+    "windows-x64": (16013122744, "d034a1f206405af88386c564e6d70f0764be0a7511b0ed98b0f3202a789f5ecc"),
+    "linux-x64": (16013253066, "2a3bccbe760db7b0a838a4ea6557e7c4640df2900adc6fa17ed0fcb269618e8c"),
+}
+
+
 def historical_reference(platform: str, scenario: str) -> dict | None:
     if (platform, scenario) == ("windows-x64", "debug-preflight"):
         return _WINDOWS_PREFLIGHT_REFERENCE
@@ -118,6 +128,13 @@ def historical_reference(platform: str, scenario: str) -> dict | None:
                 "attempt": 1, "artifactId": artifact, "artifactSha256": digest,
                 "observation": "The released wheel admitted the plan, then request 5 returned BLOCKED: "
                                "Program did not pause within 5 seconds. No value was reported.",
+                "limitation": "Historical provenance only. The unchanged wheel operation was not repeated."}
+    if scenario == memory.ATTACH_CASE_MEMORY:
+        artifact, digest = _CASE_MEMORY_REFERENCE[platform]
+        return {"sourceSha": "6bdcf65d1014a01d2f9416e3f4608390468ab1a1", "runId": 47711686381,
+                "attempt": 1, "artifactId": artifact, "artifactSha256": digest,
+                "observation": "The released wheel completed request 5 with PASS but both memory fields were "
+                               "blocked: target process id unavailable. It did not assert the observed growth.",
                 "limitation": "Historical provenance only. The unchanged wheel operation was not repeated."}
     return None
 
@@ -145,6 +162,14 @@ def error_text(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def wire_message(raw: dict) -> tuple[str, dict]:
+    direction = raw["direction"]
+    message = json.loads(raw["text"]) if "text" in raw else raw
+    if direction not in ("sent", "received") or not isinstance(message, dict):
+        raise ValueError("invalid retained MCP frame")
+    return direction, message
+
+
 def locate_profiles(scenarios: dict, evidence: Path, failures: list) -> dict:
     catalog = load(REFERENCE / "catalog.json")["catalog"]["tools"]
     arguments = {name: catalog[name]["inputSchema"]["properties"] for name in TOOLS}
@@ -157,7 +182,7 @@ def locate_profiles(scenarios: dict, evidence: Path, failures: list) -> dict:
             if not path.is_file():
                 continue
             try:
-                frames = [(raw["direction"], json.loads(raw["text"])) for raw in load(path)]
+                frames = [wire_message(raw) for raw in load(path)]
             except (KeyError, TypeError, ValueError, OSError) as exc:
                 failures.append(f"{scenario}/{side}: cannot index raw MCP frames: {error_text(exc)}")
                 continue
@@ -321,9 +346,50 @@ async def exercise_extra_files(peer, project: Path, archive: Path, record: dict)
                 raise outcome
 
 
+async def exercise_file_grammar(peer, project: Path, archive: Path, record: dict) -> None:
+    marker = project / "grammar-marker.json"
+    plan = plans.file_json_plan({"id": "one-source", "expression": plans.EXPRESSION}, marker)
+    valid = project / "valid.json"
+    pair.save(valid, plan)
+    pair.save(marker, {"run_id": uuid4().hex})
+    choice_refusal = "provide exactly one runtime smoke plan input: plan or plan_path"
+    cases = [("neither", {}, None, choice_refusal),
+             ("both", {"plan": plan, "plan_path": str(valid)}, None, choice_refusal)]
+    for filename, kind, payload, reason in (
+        ("directory.json", "json", None, "plan_path read failed"),
+        ("invalid-utf8.json", "json", b'{"description":"\xc3"}', "plan_path UTF-8 decode failed"),
+        ("sequence.YML", "yaml", b'- 1\n- 2\n', "plan_path YAML root must be an object"),
+    ):
+        path = project / filename
+        if payload is None:
+            path.mkdir()
+        else:
+            path.write_bytes(payload)
+            shutil.copyfile(path, archive / filename)
+        cases.append((filename, {"plan_path": str(path)}, plans.plan_source(path, kind), reason))
+    for source_file in (valid, marker):
+        shutil.copyfile(source_file, archive / source_file.name)
+
+    observations = record["fileObservations"] = {}
+    with state.watch_relative_payloads({"plan": valid, "marker": marker}, observations) as poll:
+        for name, args, source, reason in cases:
+            for stage, tool in (("validate", plans.VALIDATE), ("run", plans.RUN)):
+                request, data, _ = await plans.call(peer, tool, args)
+                row = record["rows"][f"{name}/{stage}"] = {"requestId": request, "opened": poll(), "error": None}
+                error = plans.validation_error(data, source, reason)
+                if row["opened"] or data.get("action_count", 0) != 0 or data.get("cases"):
+                    error = error or "refused source choice opened the valid input or performed an action"
+                row["error"] = error
+                if run_id := plans.run_id_of(data):
+                    await plans.durable(peer, run_id, row)
+                    row["openedAfterRun"] = poll()
+                    return
+
+
 async def observe_extra_files(side: str, entry: Path, adapter: Path, work: Path, archive: Path,
-                              *, declared=False) -> None:
+                              scenario: str) -> None:
     project = work / "project"
+    declared = scenario == "declared-diagnostics"
     cwd = project / "consumer" if declared else work
     project.mkdir(parents=True)
     if declared:
@@ -361,7 +427,8 @@ async def observe_extra_files(side: str, entry: Path, adapter: Path, work: Path,
                     install.require({plans.VALIDATE, plans.RUN, plans.RESULT, plans.STATE} <= set(tools),
                                     "missing required public tools")
                     record["before"] = await plans.idle(peer)
-                    exercise = exercise_declared_diagnostics if declared else exercise_extra_files
+                    exercise = (exercise_declared_diagnostics if declared else exercise_file_grammar
+                                if scenario == "plan-file-grammar" else exercise_extra_files)
                     await exercise(peer, project, archive, record)
                     record["after"] = await plans.idle(peer)
                     install.require(not peer.late_replies, "uncorrelated late public replies")
@@ -442,9 +509,8 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
                 witness = work / side / "project" / name
                 if witness.is_file():
                     shutil.copyfile(witness, archive / side / name)
-    elif scenario in ("plan-file-supplement", "declared-diagnostics"):
-        await observe_extra_files(side, entry, adapter, work / side, archive / side,
-                                  declared=scenario == "declared-diagnostics")
+    elif scenario in ("plan-file-supplement", "declared-diagnostics", "plan-file-grammar"):
+        await observe_extra_files(side, entry, adapter, work / side, archive / side, scenario)
     elif scenario == "named-v1" or case and case.observer == "values":
         relative = Path(side, case.mode) if case and case.mode else Path(side)
         directory, out = work / relative, archive / relative
@@ -465,6 +531,10 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
         fixture = identity["traceFixture"]
         await trace.observe(side, entry, adapter, env, directory, out,
                             Path(fixture["program"]), Path(fixture["project"]).with_name("Program.cs"), case.journey)
+    elif case and case.observer == "attached-memory":
+        await memory.observe(side, entry, adapter, work / side, archive / side,
+                             Path(identity["attachFixture"]["program"]), identity["platform"],
+                             identity["sourceSha"], case.journey)
     elif scenario == "debug-preflight":
         cwd = work / side
         cwd.mkdir()
@@ -528,11 +598,13 @@ def prepare_fixtures(root: Path, inputs: dict, scenarios: tuple[str, ...]) -> di
         ("named-v1" in scenarios or needs_observer(scenarios, "values"),
          "valueFixture", values.FIXTURE, "value-fixture"),
         (needs_observer(scenarios, "instrumentation"), "traceFixture", trace.FIXTURE, "trace-fixture"),
+        (needs_observer(scenarios, "attached-memory"),
+         "attachFixture", memory.FIXTURE, "attach-fixture"),
     ) if needed]
     evidence: dict = {}
     for key, fixture, archived in selected:
-        project = Path(inputs["project"])
-        if project.stem != fixture:
+        project = Path(value) if (value := inputs.get("project")) else None
+        if project is None or project.stem != fixture:
             destination = root / "fixtures" / fixture
             shutil.copytree(install.TESTS / "fixtures" / fixture, destination,
                             ignore=shutil.ignore_patterns("bin", "obj"))
@@ -640,7 +712,7 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     ):
                         residue = f"{scenario}/{side}"
                         failures.append(f"{residue}: live owned processes remain; no subsequent peers will start")
-                    singular = (case is not None and case.observer in ("output", "values", "instrumentation")
+                    singular = (case is not None and case.observer in ("output", "values", "instrumentation", "attached-memory")
                                 or scenario in ("debug-preflight", "named-v1"))
                     observation = load(path / ("observation.json" if singular else "observations.json"))
                     rows = observed_rows[side] = observation.get("rows", {})
@@ -655,6 +727,8 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     if (child.returncode or cell["issues"] or any(cell["rowErrors"].values())
                             or (assembled and not cell["familyEmpty"])):
                         failures.append(f"{scenario}/{side}: see the worker, observation and raw frames")
+                    elif case and case.observer == "attached-memory":
+                        cell["metricEvidence"] = load(path / memory.VERDICT_FILE)
                     elif scenario == "plan-files":
                         cell["replayedRequests"] = replay_plan_files(path, platform)
                     elif scenario == "plan-file-supplement":

@@ -51,6 +51,25 @@ def test_profile_locator_separates_partial_and_failed_peer_exchanges(monkeypatch
     assert indexed[f"tool:{tool}/probe"]["reference"][0]["responseObserved"] is True
 
 
+def test_profile_locator_binds_original_attach_memory_wire_without_serialized_text(tmp_path):
+    evidence = tmp_path / "evidence"
+    source = evidence / "attach-case-memory" / "candidate" / "frames.json"
+    tool = "run_runtime_smoke"
+    request = {"direction": "sent", "id": 7, "method": "tools/call",
+               "params": {"name": tool, "arguments": {"plan": {"cases": []}}}}
+    response = {"direction": "received", "id": 7, "result": {"content": []}}
+    scenario = {"sides": {"candidate": {"evidence": source.parent.relative_to(evidence).as_posix()}}}
+    capture.pair.save(source, [request, response])
+    failures = []
+    rows = capture.locate_profiles({"attach-case-memory": scenario}, evidence, failures)
+    assert not failures
+    assert rows[f"tool:{tool}/plan"]["candidate"] == [{
+        "scenario": "attach-case-memory", "frames": "attach-case-memory/candidate/frames.json",
+        "requestId": 7, "responseObserved": True,
+    }]
+    assert not rows[f"tool:{tool}/plan"]["reference"]
+
+
 @pytest.mark.parametrize("scenarios", [("debug-preflight", "named-v1"),
                                        ("smoke-v1-output/direct", "smoke-v1-output/durable", "named-v1")])
 def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path, monkeypatch, scenarios):
@@ -120,9 +139,11 @@ def test_only_assembled_selects_the_full_observer_matrix():
     assert capture.selected_scenarios(operations=True) == operations
     assert capture.selected_scenarios(assembled=True) == (
         *original, *operations, *STATE_JOURNEYS, "settle-contract", "root-trace-cleanup", "case-trace-cleanup",
-        "fixture-restore", "fixture-restore-v2", *(output_key(journey, mode) for journey, mode in OUTPUT_CELLS),
-        *(f"smoke-evaluation/{mode}" for mode in ("stopped", "running", "nested", "nested-diagnostic")),
+        "plan-file-grammar", "fixture-restore", "fixture-restore-v2",
+        *(output_key(journey, mode) for journey, mode in OUTPUT_CELLS),
+        *(f"smoke-evaluation/{mode}" for mode in ("stopped", "running", "nested")),
         "smoke-tracepoint", "smoke-nested-tracepoint", "smoke-process-metric",
+        "attach-metric", "attach-case-memory",
     )
 
 
