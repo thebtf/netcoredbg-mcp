@@ -277,7 +277,10 @@ public sealed class NativeSceneBridgeLifecycleTests
         var id = new JsonArray(3, 17);
         await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = id }), deadline.Token);
         var commit = await observer.ReadRequestAsync(deadline.Token);
+        Assert.Equal(AuthorizationNonce, prepare.Nonce);
+        Assert.Equal(prepare.Nonce, commit.Nonce);
         Assert.Equal(prepare.CorrelationId, commit.CorrelationId);
+        Assert.Equal("action", Text(commit.Request["operation"]));
         Assert.True(JsonNode.DeepEquals(id, commit.Request["elementRuntimeId"]));
         await observer.DisposeAsync();
 

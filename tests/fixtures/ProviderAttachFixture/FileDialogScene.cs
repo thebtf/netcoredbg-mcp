@@ -26,7 +26,8 @@ internal sealed class FileDialogScene
     private readonly string _outputPath;
     private readonly bool _decoy;
     private bool _cancelPendingOpen;
-    private bool _holdOpen;
+    private readonly Action _openModelessSibling;
+    private readonly Func<Window?> _modelessSibling;
     private readonly string _processStartTicks = DiscoveryContract.ProcessStartTicks();
     private readonly DiscoveryObservationWriter _writer;
     private readonly DispatcherTimer _timer;
@@ -57,8 +58,10 @@ internal sealed class FileDialogScene
     private string? _error;
     private Action? _afterStop;
 
-    internal FileDialogScene(Window owner, string scratch, bool decoy)
+    internal FileDialogScene(Window owner, string scratch, bool decoy, Action openModelessSibling, Func<Window?> modelessSibling)
     {
+        _openModelessSibling = openModelessSibling;
+        _modelessSibling = modelessSibling;
         _owner = owner;
         _ownerHandle = new WindowInteropHelper(owner).Handle;
         _threadId = GetWindowThreadProcessId(_ownerHandle, out _);
@@ -144,9 +147,11 @@ internal sealed class FileDialogScene
             {
                 case FileDialogContract.Open:
                 case FileDialogContract.VetoOpen:
-                case FileDialogContract.HoldOpen:
                 case FileDialogContract.Save:
                     QueueDialog(command);
+                    break;
+                case FileDialogContract.OpenModelessSibling:
+                    _openModelessSibling();
                     break;
                 case FileDialogContract.Sample:
                     _editStateHash = _dialogVisible ? ReadEditState() : null;
@@ -180,7 +185,6 @@ internal sealed class FileDialogScene
         _closeSeq = null;
         _kind = command.Action == FileDialogContract.Save ? "save" : "open";
         _cancelPendingOpen = command.Action == FileDialogContract.VetoOpen;
-        _holdOpen = command.Action == FileDialogContract.HoldOpen;
         _expectedPath = _kind == "open" ? _inputPath : _outputPath;
         _dialogHandle = IntPtr.Zero;
         _dialogVisible = false;
@@ -225,32 +229,6 @@ internal sealed class FileDialogScene
             dialog.FileOk += (_, args) =>
             {
                 ++_fileOkCount;
-                if (_holdOpen && _fileOkCount == 1)
-                {
-                    var hold = new DiscoveryObservationWriter(_scratch, "file-dialog-held.json");
-                    hold.Write(new JsonObject
-                    {
-                        ["pid"] = Environment.ProcessId,
-                        ["processStartTicks"] = _processStartTicks,
-                        ["ownerHandle"] = _ownerHandle.ToInt64().ToString(CultureInfo.InvariantCulture),
-                        ["dialogHandle"] = _dialogHandle.ToInt64().ToString(CultureInfo.InvariantCulture),
-                        ["generation"] = _generation,
-                        ["openSeq"] = _openSeq,
-                        ["path"] = dialog.FileName,
-                        ["fileOkCount"] = _fileOkCount,
-                    });
-                    var release = Path.Combine(_scratch, "file-dialog-release");
-                    var until = Environment.TickCount64 + 30_000;
-                    while (!File.Exists(release) && Environment.TickCount64 < until)
-                        Thread.Sleep(20);
-                    if (!File.Exists(release))
-                    {
-                        args.Cancel = true;
-                        _error = "held_open_release_missing";
-                        TryClose();
-                    }
-                    return;
-                }
                 if (!_cancelPendingOpen)
                     return;
 
@@ -398,6 +376,8 @@ internal sealed class FileDialogScene
     {
         if (!IsOrdinaryDirectory(_scratch))
             return;
+        var sibling = _modelessSibling();
+        var siblingHandle = sibling is null ? IntPtr.Zero : new WindowInteropHelper(sibling).Handle;
         _writer.Write(new JsonObject
         {
             ["schemaVersion"] = 1,
@@ -413,6 +393,8 @@ internal sealed class FileDialogScene
             ["ownerHandle"] = DiscoveryContract.HandleText(_ownerHandle),
             ["dialogHandle"] = _dialogHandle == IntPtr.Zero ? null : DiscoveryContract.HandleText(_dialogHandle),
             ["dialogVisible"] = _dialogVisible,
+            ["modelessSiblingHandle"] = siblingHandle != IntPtr.Zero && IsWindowVisible(siblingHandle) &&
+                GetWindow(siblingHandle, GwOwner) == _ownerHandle ? DiscoveryContract.HandleText(siblingHandle) : null,
             ["dialogResult"] = _dialogResult,
             ["fileOkCount"] = _fileOkCount,
             ["pendingCancel"] = _cancelPendingOpen && _kind == "open"

@@ -77,8 +77,16 @@ internal sealed partial class NativeSceneSessionBinding
             return await _uiInvoke.ActAsync(bridgePath, target, selectedHwnd, selectedId, kind, selector, SelectedCurrent, token)
                 .ConfigureAwait(false);
         }
+        JsonObject? selectedDialog = null;
         if (!NativeUiFallbackDiscovery.SelectedWindowHolds(selectedWindow, root.Handle, root.RuntimeId))
-            return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
-        return await _uiInvoke.ActAsync(bridgePath, target, root.Handle, root.RuntimeId, kind, selector, Current, token).ConfigureAwait(false);
+        {
+            if (kind != UiActionKind.FileDialog || selectedWindow is null ||
+                !NativeUiFallbackDiscovery.TryReadWindowIdentity(selectedWindow, out var selectedHwnd, out _) ||
+                selectedHwnd == root.Handle)
+                return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
+            selectedDialog = selectedWindow;
+        }
+        return await _uiInvoke.ActAsync(bridgePath, target, root.Handle, root.RuntimeId, kind, selector, Current, token,
+            selectedDialog).ConfigureAwait(false);
     }
 }

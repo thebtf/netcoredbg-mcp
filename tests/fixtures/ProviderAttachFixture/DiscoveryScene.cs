@@ -119,7 +119,7 @@ internal sealed class DiscoveryScene
         }
 
         if (Environment.GetEnvironmentVariable(FileDialogContract.EnableVariable) == "1")
-            _fileDialogs = new FileDialogScene(_main, _directory, decoy);
+            _fileDialogs = new FileDialogScene(_main, _directory, decoy, OpenPopup, () => _popup);
         _timer.Start();
         Publish(force: true);
     }

@@ -69,7 +69,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                 "processIdentity" or "hwnd" or "selector" or "expectedTarget")) ||
             ReadString(request, "operation") != NativeUiActionContract.OperationPrepare ||
             !NativeUiActionContract.TryParseKind(ReadString(request, "action"), out var kind) ||
-            kind == UiActionKind.Invoke || !IsExpectation(expected) ||
+            kind == UiActionKind.Invoke || !IsExpectation(expected, kind) ||
             request["processId"] is not JsonValue pidValue || !pidValue.TryGetValue<int>(out var pid) || pid != boundProcessId ||
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
@@ -107,6 +107,10 @@ internal sealed partial class NativeUiActionCommand : IDisposable
             {
                 if (PrepareFileDialog(main, windows, pid, handle, action, out var dialog) is { } denied)
                     return denied;
+                if (expected["selectedDialog"] is JsonObject selected &&
+                    (!NativeUiLegacyDiscoveryCommand.TryReadWindowIdentity(selected, out var selectedHwnd, out var selectedId, out _) ||
+                     dialog!.Hwnd.ToInt64() != selectedHwnd || !dialog.RuntimeId.AsSpan().SequenceEqual(selectedId)))
+                    return DialogTargetRefusal("file-dialog-selected-window");
                 if (!NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
                     return Refused(NativeUiActionContract.RefusedTargetChanged);
                 command = new NativeUiActionCommand(process, identity, handle, kind, action, automation,
@@ -918,10 +922,11 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     /// holds, including the previously observed top-level root runtime identity. The element
     /// itself is independently resolved in prepare and compared again before dispatch.
     /// </summary>
-    private static bool IsExpectation(JsonNode? node) => node is JsonObject expected && expected.Count == 3 && IsRuntimeId(expected["rootRuntimeId"]) &&
-        expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId") &&
-        !string.IsNullOrWhiteSpace(ReadString(expected, "processIdentity")) &&
-        IsPositiveInteger(ReadString(expected, "hwnd"));
+    private static bool IsExpectation(JsonObject expected, UiActionKind kind) =>
+        IsRuntimeId(expected["rootRuntimeId"]) && !string.IsNullOrWhiteSpace(ReadString(expected, "processIdentity")) &&
+        IsPositiveInteger(ReadString(expected, "hwnd")) &&
+        expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId" ||
+            kind == UiActionKind.FileDialog && property is { Key: "selectedDialog", Value: JsonObject });
 
     private static bool IsPositiveInteger(string? text) =>
         long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value > 0;

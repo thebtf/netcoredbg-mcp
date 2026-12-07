@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 from .installed_python_reference import (
@@ -152,7 +153,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
-    owned_dialog = card == "NCD-034" and scope == "owned-file-dialog"
+    owned_dialog = card == "NCD-034" and scope == "file-dialog-bindings"
     require(not owned_dialog or (profiles == ("primary",) and frameworks == ("wpf",) and reference_frameworks == ()
             and tuple(tools) == ("ui_file_dialog",)), "owned dialog diagnostics require only the native WPF peer")
     allowed_stages = {"reads": "owned-reads", "controls": "owned-window-states",
@@ -375,10 +376,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             save(output / f"{label}-retired-reads.json", retired_read_facts(original_tool_pairs(wire.frames)))
 
                         stop_observer = retain_retired_reads
-                    cell_journey = callback
+                    cell_journey = partial(callback, paths=paths, output=output) if owned_dialog else callback
                     if provider_idle and framework == "avalonia" and side == "reference":
-                        from functools import partial
-
                         site = (entry.parent.parent / "Lib/site-packages").resolve(strict=True)
                         require(site.is_dir() and site.is_relative_to(scratch), "unowned Avalonia reference environment")
                         cell_journey = partial(callback, reference_site_packages=site)

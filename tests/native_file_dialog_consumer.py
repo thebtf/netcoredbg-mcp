@@ -5,12 +5,14 @@ import hashlib
 import zipfile
 import asyncio
 import json
-import os
+from functools import partial
 from pathlib import Path, PureWindowsPath
 
-from .native_replacement_verify import require
+from .native_grid_stale_consumer import bridge_pipe, runtime_id
+from .native_replacement_verify import require, save
 from .native_window_discovery_consumer import (
-    Call, DecoyOracle, Oracle, Recorder, call, decoy_observation, publish_fixture_command, require_fresh_pair, wait_for_phase, witness_log,
+    Call, DecoyOracle, Oracle, Recorder, TITLES, call, decoy_observation, publish_fixture_command, require_fresh_pair,
+    wait_for_phase, witness_log,
 )
 from .native_window_read_pair import drained, run
 
@@ -88,6 +90,7 @@ def require_acknowledged(kind, path, reply):
             and reply.get("input_status") == "acknowledged" and reply.get("application_outcome") == "unconfirmed",
             "the MCP reply did not acknowledge only filename readback and Invoke")
     require_candidate_methods(kind, reply)
+    require(reply.get("buttonMethod") == "invoke(id=1)", "the candidate did not use the standard submit control")
 
 
 def require_unknown(answer):
@@ -155,32 +158,63 @@ def require_veto_effect(path, opened, closed, decoy_before, decoy_after):
             "the same-title decoy was not independently observed live and untouched")
 
 
-async def held_open(wire, own, path, opened):
-    hold = own.directory / "file-dialog-held.json"
-    release = own.directory / "file-dialog-release"
-    require(not hold.exists() and not release.exists(), "held Open witness is not fresh")
-    request_id = wire.next_id
-    pending = asyncio.create_task(call(wire, TOOL, {"path": path}))
-    try:
-        async with asyncio.timeout(13):
-            while not hold.exists():
-                require(not pending.done(), "the provider replied before the original FileOk was held")
-                await asyncio.sleep(.02)
-        effect = json.loads(hold.read_text(encoding="utf-8"))
-        witness_log(own.directory, "held-open:file-ok", effect, next_request=request_id)
-        require(not pending.done() and effect == {
-            **{key: opened[key] for key in DIALOG_IDENTITY[:-2]}, "path": path, "fileOkCount": 1,
-        }, "the exact original FileOk was not held before its reply")
-        answer = await pending
-    finally:
-        release.touch(exist_ok=False)
-        if not pending.done():
-            pending.cancel()
-        await asyncio.gather(pending, return_exceptions=True)
+async def switch(wire, title):
+    answer = await call(wire, "ui_switch_window", {"name": title})
+    require(not answer.error and answer.body.get("switched") is True and answer.body.get("title") == title,
+            f"could not select the live window {title}: {answer.error}")
     return answer
 
 
-async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
+async def unchanged_on_refusal(wire, own, args, label):
+    before = await own.command(wire, "sample-file-dialog", "open", label + ":before")
+    answer = await call(wire, TOOL, args)
+    require_refused(answer)
+    after = await own.command(wire, "sample-file-dialog", "open", label + ":after")
+    unchanged_dialog(before, after)
+    return answer
+
+
+async def stale_prepared_dialog(wire, own, decoy, paths, output):
+    target = {"processId": own.pid, "processIdentity": f"process_{own.pid}_start_{own.birth}", "hwnd": int(own.owner)}
+    ledger = {}
+    pipe = partial(bridge_pipe, paths, own.directory.parent, output, ledger, target=target)
+    try:
+        async with pipe("file-dialog-owner", observe=True) as exchange:
+            root = await exchange("observe", {**target, "operation": "get_window_tree", "maxDepth": 0, "maxChildren": 1})
+            owner = root.get("window", {})
+            require(root.get("kind") == "ui_window_tree" and owner.get("hwnd") == own.owner
+                    and runtime_id(owner.get("runtimeId")), "the packaged observer did not bind the original owner")
+        request = {**target, "operation": "prepare_action", "action": "file_dialog",
+                   "selector": {"path": str(own.directory / "file-dialog-data" / FILES["open"][0]), "accept_button": "Open"},
+                   "expectedTarget": {"processIdentity": target["processIdentity"], "hwnd": own.owner,
+                                      "rootRuntimeId": owner["runtimeId"]}}
+        foreign = await decoy.command(wire, "sample-file-dialog", "open", "prepare-stale:foreign-before")
+        await own.command(wire, "open-file-dialog", "open", "prepare-stale:original")
+        original = await own.command(wire, "sample-file-dialog", "open", "prepare-stale:before")
+        async with pipe("file-dialog-replacement") as exchange:
+            prepared = await exchange("prepare", request)
+            prepared_id = prepared.get("elementRuntimeId")
+            require(prepared.get("status") == "ready" and runtime_id(prepared_id), f"did not prepare original: {prepared}")
+            unchanged_dialog(original, await own.command(wire, "sample-file-dialog", "open", "prepare-stale:prepared"))
+            closed = await own.command(wire, "close-file-dialog", "closed", "prepare-stale:original-closed")
+            require(closed["dialogHandle"] == original["dialogHandle"] and closed["generation"] == original["generation"]
+                    and closed["dialogDestroyed"] is True and closed["fileOkCount"] == 0,
+                    "the prepared dialog was not naturally closed without submission")
+            replacement = await own.command(wire, "open-file-dialog", "open", "prepare-stale:replacement")
+            require(replacement["generation"] != original["generation"] and replacement["dialogHandle"] != original["dialogHandle"],
+                    "the fixture did not expose a different same-title dialog")
+            before = await own.command(wire, "sample-file-dialog", "open", "prepare-stale:replacement-before")
+            reply = await exchange("commit", {"operation": "action", "elementRuntimeId": prepared_id})
+            after = await own.command(wire, "sample-file-dialog", "open", "prepare-stale:replacement-after")
+            require(reply.get("status") == "refused" and reply.get("code") == "UI_ACTION_TARGET_CHANGED", f"stale commit: {reply}")
+            unchanged_dialog(before, after)
+        unchanged_dialog(foreign, await decoy.command(wire, "sample-file-dialog", "open", "prepare-stale:foreign-after"))
+        await own.command(wire, "close-file-dialog", "closed", "prepare-stale:replacement-closed")
+    finally:
+        save(output / "wpf-candidate-file-dialog-pipe.json", ledger)
+
+
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output):
     require(side == "candidate" and framework == "wpf", "this diagnostic runs only the installed native WPF receiver")
     recorder = Recorder(framework, side)
     environment = {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}
@@ -203,8 +237,15 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
     try:
         for case, kind, command in (
             ("open", "open", "open-file-dialog"), ("save", "save", "save-file-dialog"),
-            ("veto", "open", "veto-open-file-dialog"), ("lost", "open", "hold-open-file-dialog"),
+            ("veto", "open", "veto-open-file-dialog"),
         ):
+            if case == "save":
+                await switch(wire, TITLES["main"])
+                await refuse_auxiliary(wire, own)
+                sibling = await own.command(wire, "open-file-dialog-modeless-sibling", "closed", "save:modeless-sibling")
+                sibling_handle = sibling.get("modelessSiblingHandle")
+                require(isinstance(sibling_handle, str) and sibling_handle.isdecimal() and sibling_handle != own.owner,
+                        "Save requires a live modeless sibling owned by the original main window")
             opened = await own.command(wire, command, "open", case + ":before")
             path = str(oracle_dir / "file-dialog-data" / FILES[kind][0])
             require(opened["expectedPath"] == path and opened["fileOkCount"] == 0, "wrong or touched receiver")
@@ -212,7 +253,15 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
             before = await decoy.command(wire, "sample-file-dialog", "open", case + ":decoy-before")
             owner_before = await decoy_owner.bracket()
             witness_log(decoy_dir, case + ":owner-before", owner_before[1], next_request=wire.next_id)
-            answer = await held_open(wire, own, path, opened) if case == "lost" else await call(wire, TOOL, args)
+            if case == "open":
+                await switch(wire, TITLE)
+                await unchanged_on_refusal(wire, own, {**args, "accept_button": "Save"}, "open:selected-wrong-mode")
+            if case == "save":
+                require(opened.get("modelessSiblingHandle") == sibling_handle, "modeless sibling was absent during Save")
+                await switch(wire, TITLES["popup"])
+                await unchanged_on_refusal(wire, own, args, "save:selected-sibling")
+                await switch(wire, TITLES["main"])
+            answer = await call(wire, TOOL, args)
             closed = await own.command(wire, "sample-file-dialog", "closed", case + ":after",
                                        retain_receiver_error=True)
             after = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), case + ":decoy-after",
@@ -221,12 +270,8 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
             witness_log(decoy_dir, case + ":owner-after", owner_after[1], next_request=wire.next_id)
             require_fresh_pair(owner_before, owner_after, bound)
             unchanged_dialog(before, after)
-            if case != "lost":
-                require(not answer.error, "normal Invoke did not return an input acknowledgment")
-            if case == "lost":
-                require_unknown(answer)
-                require_accepted(kind, path, opened, closed)
-            elif case == "veto":
+            require(not answer.error, "normal Invoke did not return an input acknowledgment")
+            if case == "veto":
                 require_acknowledged(kind, path, answer.body)
                 require_veto_effect(path, opened, closed, before, after)
             else:
@@ -234,15 +279,33 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
                 require_accepted(kind, path, opened, closed)
                 if kind == "save":
                     require(Path(path).read_bytes() == FILES[kind][2].encode(), "the requested Save file lacks its actual marker")
+                    require(closed.get("modelessSiblingHandle") == sibling_handle, "Save changed the modeless sibling")
             key = f"tool:{TOOL}" if case == "open" else f"{TOOL}/{case}"
             recorder.record(key, case, {"inputStatus": answer.body["input_status"],
                             "applicationOutcome": answer.body["application_outcome"],
                             "receiverAccepted": case != "veto", "fileOkCount": closed["fileOkCount"],
                             "marker": closed[FILES[kind][1]]}, [answer])
         await refusal_controls(wire, own, decoy)
+        await stale_prepared_dialog(wire, own, decoy, paths, output)
     finally:
         await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
     return recorder
+
+
+async def refuse_auxiliary(wire, own):
+    opened = await own.command(wire, "save-file-dialog", "open", "auxiliary:save-picker")
+    await switch(wire, TITLE)
+    found = await call(wire, "ui_find_element", {"xpath": "//Button[@Name='New folder']"})
+    require(not found.error and found.body.get("found") is True and found.body.get("matchCount") == 1
+            and found.body.get("automationId") != "1" and "Invoke" in found.body.get("patterns", []),
+            f"the Save picker did not expose a unique invokable New folder button: {found.body}")
+    await switch(wire, TITLES["main"])
+    directory = Path(opened["expectedPath"]).parent
+    contents = set(directory.iterdir())
+    await unchanged_on_refusal(wire, own, {"path": opened["expectedPath"], "accept_button": "New folder"}, "auxiliary")
+    require(set(directory.iterdir()) == contents, "refusal created an entry in the Save directory")
+    closed = await own.command(wire, "close-file-dialog", "closed", "auxiliary:cleanup")
+    require(closed["dialogDestroyed"] is True and closed["fileOkCount"] == 0, "auxiliary case submitted the Save dialog")
 
 
 async def refusal_controls(wire, own, decoy):
@@ -256,7 +319,15 @@ async def refusal_controls(wire, own, decoy):
         after = await own.command(wire, "sample-file-dialog", "open", name + ":after")
         require_refused(refused)
         unchanged_dialog(before, after)
-    await own.command(wire, "close-file-dialog", "closed", "closed:before")
+    await switch(wire, TITLE)
+    closed = await own.command(wire, "close-file-dialog", "closed", "closed:before")
+    require(closed["dialogDestroyed"] and closed["fileOkCount"] == 0, "refused original dialog did not close unchanged")
+    replacement = await own.command(wire, "open-file-dialog", "open", "stale-selection:replacement")
+    require(replacement["dialogHandle"] != before["dialogHandle"] and replacement["generation"] != before["generation"],
+            "replacement did not have a new identity")
+    await unchanged_on_refusal(wire, own, {"path": before["expectedPath"]}, "stale-selection")
+    await own.command(wire, "close-file-dialog", "closed", "stale-selection:cleanup")
+    await switch(wire, TITLES["main"])
     foreign = await decoy.command(wire, "sample-file-dialog", "open", "foreign:before")
     refused = await call(wire, TOOL, {"path": before["expectedPath"]})
     after = await decoy.command(wire, "sample-file-dialog", "open", "foreign:after")
@@ -363,7 +434,7 @@ def main():
     print(json.dumps(evidence, indent=2))
     if not options.replay_only:
         run("NCD-034", (TOOL,), journey, profiles=("primary",), reference_frameworks=(),
-            scope="owned-file-dialog", decoy_environment=PROFILE)
+            scope="file-dialog-bindings", decoy_environment=PROFILE)
 
 
 if __name__ == "__main__":
