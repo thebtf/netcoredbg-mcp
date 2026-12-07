@@ -547,7 +547,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
         var boundary = new NativeRootBoundary(windows, root);
         var walk = DiscoveryWalk.For(windows.Count);
-        var scope = rootId is null || StringComparer.Ordinal.Equals(rootId, root.AutomationId) ? root :
+        var scope = rootId is null || MatchesSelectedRootIdentity(root, rootId) ? root :
             FirstBoundMatch(root, rootId, null, null, pid, boundary, walk, requireUnique: true, requireReadable: true);
         if (scope is null) return null;
         if (selector.Count != 0)
@@ -1364,6 +1364,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 $"Element not found. Search: {ElementCommands.DescribeSearch(new JsonObject { ["xpath"] = xpath })}");
     }
 
+    private static bool MatchesSelectedRootIdentity(AutomationElement root, string rootId) =>
+        StringComparer.Ordinal.Equals(SafeText(() => root.Properties.AutomationId.ValueOrDefault), rootId) ||
+        StringComparer.Ordinal.Equals(SafeText(() => root.Name), rootId);
+
     private static string? ResolveSearchRoot(
         WindowScope scope, string? rootId, int pid, List<AutomationElement> windows, out AutomationElement root,
         out string? error, bool releasedFocusError = false)
@@ -1372,9 +1376,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         error = null;
         if (rootId is null)
             return null;
-        if (string.Equals(SafeText(() => scope.Root.Properties.AutomationId.ValueOrDefault), rootId,
-                StringComparison.Ordinal) ||
-            string.Equals(SafeText(() => scope.Root.Name), rootId, StringComparison.Ordinal))
+        if (MatchesSelectedRootIdentity(scope.Root, rootId))
         {
             return null;
         }
