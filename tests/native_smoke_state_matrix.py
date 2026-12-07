@@ -2072,6 +2072,8 @@ async def exercise_case_trace_cleanup(peer: smoke.Peer, project: Path, evidence:
 
 
 PLAN_SOURCE_RETENTION = "plan-source-retention"
+PROBE_PROFILES = "probe-profiles"
+PROBE_GUARD = "probe-guard"
 
 
 def require_retained_plan_file(result: dict, run_id: str, marker: Path, value: str) -> None:
@@ -2227,6 +2229,20 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     elif journey == PLAN_SOURCE_RETENTION:
                         row = record["rows"][journey] = {}
                         await exercise_plan_source_retention(peer, project, evidence / journey, row)
+                    elif journey in (PROBE_PROFILES, PROBE_GUARD):
+                        from . import native_smoke_probe_profiles as profiles
+
+                        row = record["rows"][journey] = {}
+                        if journey == PROBE_PROFILES:
+                            await profiles.exercise_data_profiles(peer, owned, project, evidence / journey, row)
+                        else:
+                            if program is None:
+                                raise ValueError("missing stock trace fixture for the probe wrapper")
+                            source = project / instrumentation.FIXTURE / "Program.cs"
+                            await profiles.exercise_tracepoint_guard(
+                                peer, settle_process_family(owned, process.pid, wheel_launcher=side == "reference"),
+                                project, evidence / journey, program, source, side, row,
+                            )
                     elif journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
                         for mode, expected in settle_expectations(journey).items():
                             if side not in expected:
@@ -2299,7 +2315,10 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                          if item["role"] == "debuggee"]
             owned_row = (journey if journey in (ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP)
                          else OWNED_TRACEPOINT_SETTLE)
-            expected_target = record["rows"].get(owned_row, {}).get("trace", {}).get("target")
+            if journey == PROBE_GUARD:
+                expected_target = record["rows"].get(PROBE_GUARD, {}).get("target")
+            else:
+                expected_target = record["rows"].get(owned_row, {}).get("trace", {}).get("target")
             if expected_target is None or debuggees != [list(expected_target)] or "debugger" not in cleanup.get("roles", []):
                 record["issues"].append("the owned trace fixture process or its stock adapter was not confirmed")
         before, after = (record.get(key, {}).get("state") for key in ("before", "after"))
