@@ -134,10 +134,12 @@ internal static class NativeUiFallbackAction
                 return 0;
             }
             bool Current() => NativeUiFallbackReader.Revalidate(automation, owner, launch, window);
-            int[] elementRuntimeId;
+            int[] elementRuntimeId = [];
+            NativeUiFallbackReader.InvokeSelection? invokeSelection = null;
             var prepared = kind == UiActionKind.Invoke
-                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, observedElement, null, out elementRuntimeId)
+                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, observedElement, null, out invokeSelection)
                 : NativeUiFallbackReader.PrepareAction(automation, top, launch, actionSelector, kind, out _, out elementRuntimeId);
+            if (invokeSelection is not null) elementRuntimeId = invokeSelection.ElementId;
             Write(pipe, launch, correlationId, prepared);
             if (NativeUiActionContract.ReadStatus(prepared) != "ready")
                 return 0;
@@ -153,7 +155,7 @@ internal static class NativeUiFallbackAction
             }
 
             var result = kind == UiActionKind.Invoke
-                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, observedElement, elementRuntimeId, out _)
+                ? NativeUiFallbackReader.BoundInvoke(automation, top, launch, window!, actionSelector, Current, observedElement, invokeSelection, out _)
                 : NativeUiFallbackReader.ExecuteAction(automation, top, launch, actionSelector, kind, elementRuntimeId, Current);
             Write(pipe, launch, correlationId, result);
             return 0;

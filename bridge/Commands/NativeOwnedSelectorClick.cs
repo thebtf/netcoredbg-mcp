@@ -59,7 +59,7 @@ internal static class NativeOwnedSelectorClick
             var capability = exact is null ? Absent : ReadInvoke(prepared.Target, out _);
             if (capability == Disallowed) return Failed("The InvokePattern capability could not be verified.");
             var invoke = capability == Present;
-            NativeOwnedPointer.Pin? physical = null;
+            SelectorPoint? physical = null;
             if (!invoke)
             {
                 if (!dpi.Established) return Failed("The physical click could not establish a per-monitor DPI context.");
@@ -71,7 +71,7 @@ internal static class NativeOwnedSelectorClick
             {
                 ["selector"] = selector.DeepClone(), ["elementRuntimeId"] = JsonSerializer.SerializeToNode(targetId),
                 ["scopeRuntimeId"] = JsonSerializer.SerializeToNode(scopeId), ["route"] = invoke ? "invoke" : "physical",
-                ["point"] = physical?.ToWire(),
+                ["point"] = physical?.Native.ToWire(),
             };
             // A thread DPI context cannot survive an asynchronous pipe read.
             dpi.Dispose();
@@ -110,52 +110,61 @@ internal static class NativeOwnedSelectorClick
                 (exact is null || ReadInvoke(live.Target, out _) == Absent) &&
                 PinPhysical(live.Target, live.Root, physical).Pin is { } fresh && physical!.Matches(fresh);
             var clock = Stopwatch.StartNew();
-            var dispatched = physical!.Dispatch(stealth, exact is null, RevalidatePoint, Holds, connected, () => mayHaveDispatched = true);
+            var native = physical!.Native;
+            var dispatched = native.Dispatch(stealth, exact is null, RevalidatePoint, Holds, connected, () => mayHaveDispatched = true);
             if ((string?)dispatched["status"] != "complete") return dispatched;
-            return Complete(NativeSelectorClickWire.PhysicalResult(exact, stealth, physical.Point.X, physical.Point.Y, (int)clock.ElapsedMilliseconds));
+            return Complete(NativeSelectorClickWire.PhysicalResult(exact, stealth, native.Point.X, native.Point.Y, (int)clock.ElapsedMilliseconds));
 
             (AutomationElement Root, AutomationElement Scope, AutomationElement Target)? Recheck() => Resolve() is { } live &&
                 prepared.Target.Equals(live.Target) && prepared.Scope.Equals(live.Scope) &&
                 targetId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Target)) &&
                 scopeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(live.Scope)) ? live : null;
 
-            (NativeOwnedPointer.Pin? Pin, string? Reason) PinPhysical(AutomationElement element, AutomationElement root,
-                NativeOwnedPointer.Pin? preparedPin = null)
+            (SelectorPoint? Pin, string? Reason) PinPhysical(AutomationElement element, AutomationElement root,
+                SelectorPoint? preparedPin = null)
             {
                 if (!element.Properties.IsEnabled.TryGetValue(out var enabled) || !enabled ||
                     !element.Properties.IsOffscreen.TryGetValue(out var offscreen) || offscreen)
                     return (null, "The physical click target is disabled, offscreen, or its visibility could not be verified.");
                 var rect = element.BoundingRectangle;
                 if (rect.Width <= 0 || rect.Height <= 0) return (null, "The physical click target has no usable UI Automation bounds.");
-                var point = exact is null && preparedPin is not null ? new Point(preparedPin.Point.X, preparedPin.Point.Y) :
-                    exact is not null && element.TryGetClickablePoint(out var clickable) ? clickable :
-                    new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
+                Point clickable = default;
+                var providerPoint = exact is not null && element.TryGetClickablePoint(out clickable);
+                var point = exact is null && preparedPin is not null ? new Point(preparedPin.Native.Point.X, preparedPin.Native.Point.Y) :
+                    providerPoint ? clickable : new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
                 var allowInterior = preparedPin is null && exact is null;
                 string? reason = null;
-                var pin = NativeOwnedPointer.PinSelectorPoint<NativeOwnedPointer.Pin>(rect, point, allowInterior, CheckPoint);
+                var pin = NativeOwnedPointer.PinSelectorPoint<SelectorPoint>(rect, point, allowInterior, CheckPoint);
                 return (pin, pin is null ? reason : null);
 
-                (NativeOwnedPointer.Pin? Pin, bool DifferentHit) CheckPoint(Point candidate)
+                (SelectorPoint? Pin, bool DifferentHit) CheckPoint(Point candidate)
                 {
                     if (!rect.Contains(candidate)) return Refuse("The physical point is outside the selected element's bounds.");
                     if (automation.FromPoint(candidate) is not { } hit)
                         return Refuse("UI Automation found no element at the physical point.");
+                    RowCell? cell = null;
                     if (!hit.Equals(element))
                     {
-                        // The center must still be native-owned and uncovered. A different UIA element never authorizes a point.
-                        var tryInterior = allowInterior && candidate == point &&
-                            element.Properties.ControlType.TryGetValue(out var control) && control == ControlType.Button &&
-                            InRoot(hit, root) && NativeOwnedPointer.Pin.TryCreate(hwnd, pid, candidate, rect, targetId) is not null;
-                        return Refuse("UI Automation hit a different element at the physical point.", tryInterior);
+                        if (exact is not null)
+                            cell = TryPinWpfRowCell(element, hit, candidate, providerPoint, node => InRoot(node, root));
+                        if (cell is null)
+                        {
+                            var tryInterior = allowInterior && candidate == point &&
+                                element.Properties.ControlType.TryGetValue(out var control) && control == ControlType.Button &&
+                                InRoot(hit, root) && NativeOwnedPointer.Pin.TryCreate(hwnd, pid, candidate, rect, targetId) is not null;
+                            return Refuse("UI Automation hit a different element at the physical point.", tryInterior);
+                        }
                     }
                     if (!InRoot(hit, root)) return Refuse("The UI Automation hit is outside the original window scope.");
                     var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
-                    if (!targetId.AsSpan().SequenceEqual(hitId)) return Refuse("The UI Automation hit has a different runtime ID.");
+                    if (!(cell is { } rowCell ? rowCell.Identity.MatchesHit(hitId) : targetId.AsSpan().SequenceEqual(hitId)))
+                        return Refuse("The UI Automation hit has a different runtime ID.");
                     var fresh = NativeOwnedPointer.Pin.TryCreate(hwnd, pid, candidate, rect, hitId);
-                    return fresh is null ? Refuse("The physical point failed native receiver validation in the original window.") : (fresh, false);
+                    return fresh is null ? Refuse("The physical point failed native receiver validation in the original window.") :
+                        (new SelectorPoint(fresh, cell), false);
                 }
 
-                (NativeOwnedPointer.Pin?, bool) Refuse(string message, bool tryInterior = false)
+                (SelectorPoint?, bool) Refuse(string message, bool tryInterior = false)
                 {
                     reason ??= message;
                     return (null, tryInterior);
@@ -163,6 +172,116 @@ internal static class NativeOwnedSelectorClick
             }
         }
     }
+
+    private sealed record SelectorPoint(NativeOwnedPointer.Pin Native, RowCell? Cell)
+    {
+        internal bool Matches(SelectorPoint fresh) => Native.Matches(fresh.Native) &&
+            (Cell is null ? fresh.Cell is null : fresh.Cell is { } cell && Cell.Matches(cell));
+    }
+
+    private sealed record CellText(AutomationElement Element, Rectangle Bounds)
+    {
+        internal bool Matches(CellText fresh) => Element.Equals(fresh.Element) && Bounds == fresh.Bounds;
+    }
+
+    private sealed record RowCell(AutomationElement Grid, Rectangle GridBounds, AutomationElement Cell, Rectangle CellBounds,
+        WpfRowHitPolicy.RowHitIdentity Identity, int Row, int Column, bool ProviderPoint, CellText? Text)
+    {
+        internal bool Matches(RowCell fresh) => Grid.Equals(fresh.Grid) && Cell.Equals(fresh.Cell) && Identity.Matches(fresh.Identity) &&
+            GridBounds == fresh.GridBounds && CellBounds == fresh.CellBounds &&
+            Row == fresh.Row && Column == fresh.Column && ProviderPoint == fresh.ProviderPoint &&
+            (Text is null ? fresh.Text is null : fresh.Text is { } text && Text.Matches(text));
+    }
+
+    private static RowCell? TryPinWpfRowCell(AutomationElement row, AutomationElement hit, Point point, bool providerPoint,
+        Func<AutomationElement, bool> inRoot)
+    {
+        if (!IsWpf(row, ControlType.DataItem, "DataGridRow")) return null;
+        var walker = row.Automation.TreeWalkerFactory.GetRawViewWalker();
+        var cell = hit;
+        CellText? text = null;
+        ReadOnlyMemory<int>? textId = null;
+        if (IsWpf(hit, ControlType.Text, "TextBlock"))
+        {
+            var textBounds = hit.BoundingRectangle;
+            if (!providerPoint || !inRoot(hit) || !Visible(hit) || !textBounds.Contains(point) ||
+                walker.GetParent(hit) is not { } parent || !inRoot(parent) ||
+                !IsWpf(parent, ControlType.Custom, "DataGridCell") || !row.Equals(walker.GetParent(parent))) return null;
+            bool? focusable = hit.Properties.IsKeyboardFocusable.TryGetValue(out var focus) ? focus : null;
+            var hasRawChild = walker.GetFirstChild(hit) is not null;
+            bool? readOnly = parent.Patterns.Value.TryGetPattern(out var value) && value.IsReadOnly.TryGetValue(out var read) ? read : null;
+            if (!WpfRowHitPolicy.IsPassiveText(focusable, hasRawChild, readOnly) || !HasOnlyPassiveTextPatterns(hit)) return null;
+            cell = parent;
+            text = new CellText(hit, textBounds);
+            textId = NativeUiInvokeCommand.ReadRuntimeId(hit);
+        }
+        if (!IsWpf(cell, ControlType.Custom, "DataGridCell") ||
+            !inRoot(cell) || !Visible(cell) || !row.Equals(cell.Parent) ||
+            !row.Patterns.SelectionItem.TryGetPattern(out var selection) ||
+            !selection.SelectionContainer.TryGetValue(out var grid) || grid is null || !inRoot(grid) ||
+            !IsWpf(grid, ControlType.DataGrid, "DataGrid") || !Visible(grid) || !grid.Equals(row.Parent) ||
+            !grid.Patterns.Grid.TryGetPattern(out var gridPattern) ||
+            !gridPattern.RowCount.TryGetValue(out var rows) || !gridPattern.ColumnCount.TryGetValue(out var columns) ||
+            cell.FrameworkAutomationElement is not UIA3FrameworkAutomationElement uia)
+            return null;
+        var invoke = ReadInvoke(cell, out _);
+        var hasSelectionItem = invoke == Absent && uia.NativeElement.GetCurrentPattern(UIA_PatternIds.UIA_SelectionItemPatternId) is not null;
+        if (!WpfRowHitPolicy.IsPassiveCell(invoke, hasSelectionItem)) return null;
+
+        // Do not call Grid.GetItem: stock WPF scrolls and updates layout even on a lookup.
+        var gridId = NativeUiInvokeCommand.ReadRuntimeId(grid);
+        var identity = new WpfRowHitPolicy.RowHitIdentity(gridId, NativeUiInvokeCommand.ReadRuntimeId(cell), textId);
+        if (!identity.HasDistinctLeaf) return null;
+        if (!cell.Patterns.GridItem.TryGetPattern(out var cellItem) || !Coordinates(cellItem, out var index, out var column) ||
+            (row.Patterns.GridItem.TryGetPattern(out var rowItem) &&
+             (!Coordinates(rowItem, out var rowIndex, out _) || rowIndex != index)))
+            return null;
+        var gridBounds = grid.BoundingRectangle;
+        var cellBounds = cell.BoundingRectangle;
+        if (!gridBounds.Contains(point) || !cellBounds.Contains(point)) return null;
+
+        int remaining = 256;
+        bool found = false;
+        for (var peer = walker.GetFirstChild(row); peer is not null; peer = walker.GetNextSibling(peer))
+        {
+            if (--remaining < 0 || !inRoot(peer)) return null;
+            if (!IsWpf(peer, ControlType.Custom, "DataGridCell")) continue;
+            if (!peer.Patterns.GridItem.TryGetPattern(out var peerItem) ||
+                !Coordinates(peerItem, out var peerRow, out var peerColumn) || peerRow != index) return null;
+            if (peerColumn != column) continue;
+            if (found || !cell.Equals(peer) || !identity.MatchesCell(NativeUiInvokeCommand.ReadRuntimeId(peer))) return null;
+            found = true;
+        }
+        return found ? new RowCell(grid, gridBounds, cell, cellBounds, identity, index, column, providerPoint, text) : null;
+
+        bool Coordinates(FlaUI.Core.Patterns.IGridItemPattern item, out int itemRow, out int itemColumn)
+        {
+            itemColumn = itemRow = -1;
+            return item.ContainingGrid.TryGetValue(out var container) && container is not null && grid.Equals(container) &&
+                gridId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(container)) &&
+                item.Row.TryGetValue(out itemRow) && itemRow >= 0 && itemRow < rows &&
+                item.Column.TryGetValue(out itemColumn) && itemColumn >= 0 && itemColumn < columns;
+        }
+    }
+
+    private static bool HasOnlyPassiveTextPatterns(AutomationElement text)
+    {
+        if (!WpfRowHitPolicy.TryGetPassiveTextPatterns(text.GetSupportedPatterns().Select(pattern => pattern.Id), out var advertisedLegacy) ||
+            text.FrameworkAutomationElement is not UIA3FrameworkAutomationElement uia) return false;
+        var nativePattern = uia.NativeElement.GetCurrentPattern(UIA_PatternIds.UIA_LegacyIAccessiblePatternId);
+        WpfRowHitPolicy.LegacyText? details = advertisedLegacy && nativePattern is IUIAutomationLegacyIAccessiblePattern legacy
+            ? new(legacy.CurrentRole, !string.IsNullOrEmpty(legacy.CurrentDefaultAction), legacy.CurrentState) : null;
+        return WpfRowHitPolicy.IsPassiveLegacyText(advertisedLegacy, nativePattern is null, details);
+    }
+
+    private static bool IsWpf(AutomationElement element, ControlType control, string className) =>
+        element.Properties.ControlType.TryGetValue(out var type) && type == control &&
+        element.Properties.FrameworkId.TryGetValue(out var framework) && framework == "WPF" &&
+        element.Properties.ClassName.TryGetValue(out var actualClass) && actualClass == className;
+
+    private static bool Visible(AutomationElement element) =>
+        element.Properties.IsEnabled.TryGetValue(out var enabled) && enabled &&
+        element.Properties.IsOffscreen.TryGetValue(out var offscreen) && !offscreen;
 
     private static NativeOwnedPointer.InvokeCapability ReadInvoke(AutomationElement element, out IUIAutomationInvokePattern? pattern)
     {
@@ -173,7 +292,7 @@ internal static class NativeOwnedSelectorClick
     }
 
     private static bool SameId(AutomationElement element, JsonNode? expected) =>
-        JsonNode.DeepEquals(JsonSerializer.SerializeToNode(NativeUiInvokeCommand.ReadRuntimeId(element)), expected);
+        WpfRowHitPolicy.MatchesRoot(NativeUiInvokeCommand.ReadRuntimeId(element), expected);
 
     private static JsonObject Failed(string message) => new() { ["status"] = "failed", ["message"] = message };
     private static JsonObject Unknown() => new() { ["status"] = "unknown" };
