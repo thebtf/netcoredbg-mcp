@@ -533,7 +533,7 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                 limit=4 * 1024 * 1024, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             wire = NotificationWire(proc)
-            result: dict = {"frames": wire.frames}
+            result: dict = {"frames": wire.frames, "command": [str(peer), *arguments]}
             if roots_only:
                 result["startupCwd"] = str(workspace)
             if prompt_pagination or catalog_guidance:

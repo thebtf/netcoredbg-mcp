@@ -1,0 +1,488 @@
+"""NCD-043 receipt assembly. Diagnostics do not call this module."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass
+from pathlib import Path
+from zipfile import ZipFile, ZipInfo
+
+from . import native_installed_pair as pair
+from . import native_protocol_content as content
+from . import native_protocol_content_runner as runner
+from . import native_protocol_encoding as encoding
+from . import native_protocol_negotiation as negotiation
+from . import native_protocol_prompt_grid as grid
+from .native_provider_evidence import original_tool_pairs
+from .installed_python_reference import DIGEST, RELEASE, TESTS, WHEEL
+from .native_replacement_verify import encoded, load, require
+
+CARD = runner.CARD
+CATALOG = TESTS / "fixtures/installed_python_0.23.17/catalog.json"
+CASES = ("AC-043-1", "AC-043-2")
+PROTOCOL = (
+    "negotiation", "pagination", "annotations-encoding", "roots-fallback", "roots-eof",
+    "progress-log", "cancellation", "mux-receivers", "mux-non-owner-stop",
+)
+GUI = ("grid", "file-picker", "persistent-modifiers", "annotated-click", "drag")
+TRACE_LIMIT = 4 * 1024 * 1024
+
+
+def sha(value, length=64):
+    return isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None
+
+
+@dataclass(frozen=True)
+class HostedJob:
+    source: str
+    platform: str
+    run: int
+    attempt: int
+    job: int
+
+    def __post_init__(self):
+        require(sha(self.source, 40) and self.platform in pair.HOSTS
+                and all(type(value) is int and value > 0 for value in (self.run, self.attempt, self.job)),
+                "Invalid qualification job identity")
+
+    @property
+    def header(self):
+        return {"card": CARD, "sourceSha": self.source, "platform": self.platform,
+                "runId": self.run, "attempt": self.attempt, "jobId": self.job}
+
+    @property
+    def artifact(self):
+        return f"{CARD}-{self.platform}-{self.run}-{self.attempt}"
+
+
+def package_members(platform):
+    return ("NetCoreDbg.Mcp.Stateless.dll", "coreclr.dll", "bridge/FlaUIBridge.exe") if platform == "windows-x64" else (
+        "NetCoreDbg.Mcp.Stateless.dll", "libcoreclr.so", "netcoredbg-adapter-stdout",
+    )
+
+
+def read_member(archive: ZipFile, name: str, limit: int, *, execute=False) -> ZipInfo:
+    matches = [info for info in archive.infolist() if info.filename.casefold() == name.casefold()]
+    require(len(matches) == 1, f"Missing or ambiguous archive member: {name}")
+    info = matches[0]
+    mode = info.external_attr >> 16
+    require(info.filename == name and not info.is_dir() and stat.S_IFMT(mode) in (0, stat.S_IFREG)
+            and (not execute or mode & 0o111) and 0 < info.file_size <= limit,
+            f"Invalid archive member: {name}")
+    return info
+
+
+@dataclass(frozen=True)
+class CandidateInstall:
+    job: HostedJob
+    package: Path
+    executable: Path
+    package_sha: str
+    host_sha: str
+    members: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def observe(cls, job: HostedJob, package: Path, executable: Path):
+        host = pair.HOSTS[job.platform]
+        require(package.name == f"netcoredbg-mcp-native-{job.platform}.zip" and executable.name == host
+                and package.is_absolute() and executable.is_absolute() and executable.parent != package.parent,
+                "Expected the package and its separate installed candidate")
+        require(not executable.is_symlink() and not package.is_symlink(), "Candidate inputs cannot be links")
+        members = {}
+        with ZipFile(package) as bundle:
+            for name in (host, *package_members(job.platform)):
+                installed = executable.parent / name
+                require(installed.resolve() == installed and installed.is_file(), f"Missing installed member: {name}")
+                linux_exec = job.platform == "linux-x64" and name in (host, "netcoredbg-adapter-stdout")
+                info = read_member(bundle, name, 256 * 1024 * 1024, execute=linux_exec)
+                with bundle.open(info) as stream:
+                    digest = pair.stream_sha256(stream)
+                require(pair.sha256(installed) == digest, f"Installed member differs from package: {name}")
+                members[name] = digest
+        return cls(job, package, executable, pair.sha256(package), members.pop(host), tuple(members.items()))
+
+    @property
+    def header(self):
+        return {**self.job.header, "packageSha256": self.package_sha, "hostSha256": self.host_sha,
+                "packageMembers": dict(self.members)}
+
+    def verify(self):
+        require(self == self.observe(self.job, self.package, self.executable), "Candidate install changed")
+
+
+@dataclass(frozen=True)
+class ReleasedWheel:
+    wheel: Path
+    executable: Path
+
+    def verify(self):
+        require(self.wheel.name == WHEEL and pair.sha256(self.wheel) == DIGEST and self.executable.is_file(),
+                "Expected the separately installed pinned reference wheel")
+        require(self.executable.is_absolute(), "The reference entry point must be absolute")
+
+
+def profile_catalog():
+    catalog = load(CATALOG)["catalog"]
+    prompts = catalog["prompts"]
+    resources = catalog["resources"]
+    profiles = {}
+    for name, args in content.declared_arguments(prompts).items():
+        profiles[f"prompt:{name}"] = (name, None)
+        profiles.update({f"prompt:{name}/{arg}": (name, arg) for arg in args})
+    profiles.update({f"resource:{uri}": (uri, None) for uri in resources})
+    require((len(prompts), len(resources), len(profiles)) == (8, 4, 17), "Wrong frozen profile inventory")
+    return {"tools": [], "prompts": list(prompts), "resources": list(resources)}, profiles
+
+
+def runtime_requirements(platform, profiles):
+    ui = GUI if platform == "windows-x64" else ("negotiated-ui-absence-or-refusal",)
+    return {*PROTOCOL, *profiles, *(f"debug-gui/{journey}" for journey in ui)}
+
+
+def qualification_origin(candidate, reference):
+    return {**candidate.header, "scope": "qualification", "candidateEntry": str(candidate.executable),
+            "referenceEntry": str(reference.executable), "wheelSha256": DIGEST, "referenceCommit": RELEASE}
+
+
+class Originals:
+    """Read only originals stamped during capture. An upload is checked again before printing."""
+
+    def __init__(self, directory: Path, candidate: CandidateInstall, reference: ReleasedWheel):
+        self.directory = directory.resolve(strict=True)
+        self.origin = qualification_origin(candidate, reference)
+        self.members = {}
+        self.read("origin.json", self.origin)
+
+    def read(self, name, expected=None):
+        require(name == "origin.json" or re.fullmatch(r"raw/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.json", name),
+                f"Not an original member: {name}")
+        path = self.directory / name
+        require(path.is_file() and path.resolve() == path, f"Missing or linked original member: {name}")
+        require(0 < path.stat().st_size <= pair.MAX_ARTIFACT_BYTES, f"Invalid original member size: {name}")
+        with path.open("rb") as stream:
+            payload = stream.read(pair.MAX_ARTIFACT_BYTES + 1)
+        require(len(payload) <= pair.MAX_ARTIFACT_BYTES, f"Oversized original member: {name}")
+        digest = hashlib.sha256(payload).hexdigest()
+        require(self.members.setdefault(name, digest) == digest, f"Original member changed: {name}")
+
+        def unique(items):
+            result = dict(items)
+            require(len(result) == len(items), f"Duplicate JSON field in original member: {name}")
+            return result
+
+        row = json.loads(payload, object_pairs_hook=unique)
+        if name == "origin.json":
+            require(encoded(row) == encoded(expected), "Original archive belongs to a different install or job")
+            return row
+        require(encoded(row["origin"]) == encoded(self.origin), f"Foreign original member: {name}")
+        return row["capture"]
+
+    def paired_protocol(self, names, observer):
+        def verify(reference, candidate):
+            for side, records in (("reference", reference), ("candidate", candidate)):
+                expected = self.origin[f"{side}Entry"]
+                for record in records.values():
+                    require(record.get("command", [None])[0] == expected,
+                            f"{side} protocol capture used a different install")
+            return observer(reference, candidate)
+
+        return self.replay(names, verify)
+
+    def replay(self, names, observer):
+        """Invoke a code-side semantic observer, never deserialize a pass or a replay result."""
+        require(bool(names) and len(set(names)) == len(names) and "origin.json" not in names,
+                "An observation needs distinct raw members")
+        captures = [self.read(name) for name in names]
+        request, reference, actual = observer(*captures)
+        require(all(isinstance(value, dict) and value for value in (request, reference, actual)),
+                "The observer must return the request, reference and actual evidence")
+        return {
+            "request": request, "reference": reference, "actual": actual,
+            "originals": {name: self.members[name] for name in names},
+        }
+
+
+def begin_qualification(directory, candidate, reference, *, expected_source, owned_children):
+    job = candidate.job
+    require(expected_source == job.source == os.environ.get("GITHUB_SHA")
+            and os.environ.get("GITHUB_ACTIONS") == "true", "Expected exact hosted qualification source")
+    pair.admission(CARD, job.platform, TESTS.parent, job.source, run_id=job.run,
+                   attempt=job.attempt, owned_children=owned_children)
+    scratch = pair.owned_scratch(runner.SCRATCH_LABEL, job.platform, job.run, job.attempt).resolve(strict=True)
+    require(all(path.resolve(strict=True).is_relative_to(scratch) for path in (
+        candidate.package, candidate.executable, reference.wheel, reference.executable,
+    )), "The formal job must use one private candidate and one private reference install")
+    expected = pair.owned_evidence("043-qualification", job.platform, job.run, job.attempt)
+    require(directory == expected and not directory.exists(), "Expected fresh exact qualification evidence directory")
+    candidate.verify()
+    reference.verify()
+    pair.save(directory / "origin.json", qualification_origin(candidate, reference))
+
+
+def retain_original(directory, name, candidate, reference, capture):
+    """Called by the live producer at capture time, not by diagnostic archive replay."""
+    require(re.fullmatch(r"raw/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.json", name), "Invalid raw member name")
+    origin = qualification_origin(candidate, reference)
+    require(encoded(load(directory / "origin.json")) == encoded(origin), "Live capture does not own this archive")
+    pair.save(directory / name, {"origin": origin, "capture": capture})
+
+
+def prompt_sites(reply, catalog):
+    return {row["call"]: row for message in reply.get("result", {}).get("messages", [])
+            for row in content.references(message["content"].get("text", ""), catalog)
+            if row["kind"] != "unrecognised"}
+
+
+def bind_prompt_uses(originals, profile, fresh, runtime, catalog):
+    """Allow reuse across variants only when their original messages contain the same example."""
+    required = {literal for entry in fresh.values() for literal in prompt_sites(entry["response"], catalog)}
+    seen = set()
+    wires = {}
+    for use in runtime["actual"].get("promptUses", []):
+        member, render_id, call_id, literal = (use[key] for key in ("member", "renderId", "callId", "literal"))
+        require(member in runtime["originals"] and literal in required
+                and type(render_id) is int and type(call_id) is int and render_id != call_id,
+                f"Unbound runtime prompt use for {profile}")
+        if member not in wires:
+            wire = originals.read(member)
+            require(wire["command"][0] == originals.origin["candidateEntry"], "Prompt use ran a different candidate")
+            runner.verify_frames(wire, profile)
+            frames = {(row["direction"], message.get("id")): (index, message)
+                      for index, row in enumerate(wire["frames"]) if (message := json.loads(row["text"])).get("id") is not None}
+            wires[member] = frames
+        frames = wires[member]
+        start, prompt = frames["sent", render_id]
+        rendered_at, rendered = frames["received", render_id]
+        sent_at, request = frames["sent", call_id]
+        received_at, reply = frames["received", call_id]
+        params = prompt["params"]
+        require(start < rendered_at < sent_at < received_at and prompt["method"] == "prompts/get"
+                and params["name"] == profile.split(":", 1)[1].split("/", 1)[0],
+                f"Wrong original prompt or call order for {profile}")
+        site = prompt_sites(rendered, catalog).get(literal)
+        if site is None:
+            raise ValueError(f"Call does not follow the original prompt: {literal}")
+        invoked = request["params"]
+        arguments = invoked.get("arguments", {})
+        if site["kind"] != "resource":
+            try:
+                expression = ast.parse(literal, mode="eval").body
+            except SyntaxError:
+                expression = None
+            if isinstance(expression, ast.Call):
+                for keyword in expression.keywords:
+                    try:
+                        value = ast.literal_eval(keyword.value)
+                        if value is Ellipsis or keyword.arg is None:
+                            continue
+                        expected = encoded(value)
+                    except (ValueError, TypeError):
+                        continue
+                    require(keyword.arg in arguments and encoded(arguments[keyword.arg]) == expected,
+                            f"Wrong literal argument {keyword.arg} in {literal}")
+        kind = site["kind"]
+        method = {"tool": "tools/call", "resource": "resources/read", "prompt": "prompts/get"}[kind]
+        selector = "uri" if kind == "resource" else "name"
+        require(request["method"] == method and invoked.get(selector) == site["name"]
+                and set(site["arguments"]) <= set(invoked.get("arguments", {}))
+                and ("result" in reply or kind == "resource" and "error" in reply),
+                f"Wrong original request or response for {literal}")
+        if kind == "tool":
+            require(reply["result"].get("isError") is not True, f"Prompt tool refused: {literal}")
+        seen.add(literal)
+    require(required == seen, f"Missing original runtime calls for {profile}: {sorted(required - seen)}")
+
+
+def renders(reference, candidate, expected_entries, profiles):
+    sides = {"reference": reference, "candidate": candidate}
+    for name, record in sides.items():
+        require(record["command"][0] == expected_entries[name], f"{name} render used a different install")
+        eof = record["eof"]
+        require(eof["natural"] is True and eof["forced"] is False and type(eof["exit_code"]) is int
+                and eof["exit_code"] == 0 and eof["remaining_observed_processes"] == 0
+                and eof["stdout_residue"] == "" and not record["children"]["unnamedPids"],
+                f"{name} render did not drain its original owner")
+        runner.verify_frames(record, name)
+        content.verify_capture(record["capture"], record["exchanges"])
+    comparison = content.compare(reference["capture"], candidate["capture"], check_branches=True)
+    require(not comparison["findings"], f"Installed render or resource differs: {comparison['findings']}")
+    views = {side: content.rendered(record["capture"]) for side, record in sides.items()}
+    result = {}
+    for profile, (name, arg) in profiles.items():
+        family = "prompts" if profile.startswith("prompt:") else "resources"
+        selected = {}
+        for side, view in views.items():
+            rows = [row for row in view[family] if row.get("name", row.get("uri")) == name]
+            if arg is not None:
+                require(any(arg in (row["params"].get("arguments") or {}) for row in rows)
+                        and any(arg not in (row["params"].get("arguments") or {}) for row in rows),
+                        f"{side} did not exercise both presence and omission of {profile}")
+            require(bool(rows), f"Missing {side} renders or reads for {profile}")
+            selected[side] = {str(row["request"]["id"]): {"request": row["request"], "response": row["response"]}
+                              for row in rows}
+        result[profile] = selected
+    return result
+
+
+def replay_pagination(reference, candidate):
+    evidence = {}
+    request = {}
+    for side, records in (("reference", reference), ("candidate", candidate)):
+        require(records.keys() == set(runner.PROMPT_PAGINATION_CONNECTIONS[side]), f"Wrong {side} pagination connections")
+        evidence[side] = {}
+        request[side] = {}
+        for dialect, record in records.items():
+            modern = dialect == "modern"
+            observations, _ = negotiation.catalog_guidance_summary(record, modern=modern, candidate=side == "candidate")
+            require(not any("error" in page for page in observations["catalog"].values()),
+                    f"{side}/{dialect} has an invalid cursor or listing")
+            _, pages = negotiation.pagination_exchanges(record["frames"], modern)
+            request[side][dialect] = [row[0] for row in pages if row[0]["method"].endswith("/list")]
+            evidence[side][dialect] = {"replies": [row[1] for row in pages if row[0]["method"].endswith("/list")],
+                                       "close": record["afterClose"]}
+    return request, evidence["reference"], evidence["candidate"]
+
+
+def replay_encoding(reference, candidate):
+    peers = {"reference": reference, "candidate": candidate}
+    for records in peers.values():
+        require(records.keys() == {"legacy", "modern"}, "Missing installed encoding dialect")
+        for record in records.values():
+            negotiation.require_clean_pagination_eof(record)
+    result = encoding.compare(peers)
+    require(not any(result[field] for field in ("schemaDifferences", "encodingDifferences", "stateChangeDifferences",
+                                                "effectiveAnnotationDifferences", "retainedReadDifferences"))
+            and result.get("promptArgumentContainerErrors", {}).keys() == peers.keys(),
+            "Exact installed wire encoding or tool annotation evidence differs")
+    calls = {side: {dialect: row["observation"]["calls"] for dialect, row in records.items()
+                    if "calls" in row["observation"]} for side, records in peers.items()}
+    return {"legacy": {name: row["request"] for name, row in calls["candidate"]["legacy"].items()}}, {
+        "calls": calls["reference"],
+    }, {"calls": calls["candidate"], "comparison": result}
+
+
+def replay_roots_fallback(reference, candidate):
+    evidence = {}
+    requests = {}
+    for side, records in (("reference", reference), ("candidate", candidate)):
+        require(records.keys() == {"legacy"}, f"Unexpected {side} fallback connections")
+        record = records["legacy"]
+        negotiation.require_clean_pagination_eof(record)
+        require("observationError" not in record, f"{side} roots fallback did not finish")
+        reads = negotiation.roots_fallback_summary(record["frames"], record["startupCwd"])
+        require(all(row["observedStartupCwd"] for row in reads.values()), f"{side} did not read the fallback sources")
+        requests[side] = [json.loads(frame["text"]) for frame in record["frames"] if frame["direction"] == "sent"]
+        evidence[side] = {"reads": reads, "close": record["afterClose"]}
+    return requests, evidence["reference"], evidence["candidate"]
+
+
+def replay_grid(candidate, samples, processes, retirement, *, program, oracle_dir, wire_member):
+    frames = candidate["frames"]
+    result = grid.replay(frames, samples, processes, retirement, program, oracle_dir)
+    require(result["observedHit"] == "direct-provider-cell-text", "Grid example missed the passive provider cell")
+    pairs = original_tool_pairs(frames)
+    exchanges = [pairs[step["toolRequestId"]] for step in result["bindings"]]
+    return {"render": result["bindings"], "calls": [row["request"] for row in exchanges]}, {
+        "originalItem": samples[0]["observation"]["virtualGrid"]["target"],
+        "decoy": [sample["decoy"]["virtualGrid"]["target"] for sample in samples],
+    }, {
+        "replies": [row["response"] for row in exchanges], "receiver": result, "retirement": retirement,
+        "promptUses": [{"member": wire_member, "renderId": step["promptRequestId"],
+                        "callId": step["toolRequestId"], "literal": step["literal"]} for step in result["bindings"]],
+    }
+
+
+def prepare_receipt(output, candidate, reference, observers, *, store):
+    """Rebuild formal rows from paired renders and explicitly registered raw semantic replay.
+
+    Each key in observers names an independently required effect or protocol check. A producer
+    cannot opt it out, add a diagnostic result or substitute a render for the runtime observer.
+    """
+    coverage, profiles = profile_catalog()
+    fixed = {
+        "pagination": (("raw/reference-catalog-guidance.json", "raw/candidate-catalog-guidance.json"), replay_pagination),
+        "annotations-encoding": (("raw/reference-encoding.json", "raw/candidate-encoding.json"), replay_encoding),
+        "roots-fallback": (("raw/reference-roots-fallback.json", "raw/candidate-roots-fallback.json"), replay_roots_fallback),
+    }
+    require(not fixed.keys() & observers.keys(), "Cannot replace a formal protocol observer")
+    observers = {**observers, **fixed}
+    required = runtime_requirements(candidate.job.platform, profiles)
+    require(observers.keys() == required,
+            f"Incomplete runtime observers; missing {sorted(required - observers.keys())}; "
+            f"unexpected {sorted(observers.keys() - required)}")
+    candidate.verify()
+    reference.verify()
+    require(not reference.executable.is_relative_to(candidate.executable.parent),
+            "The reference and candidate must use different installs")
+    originals = Originals(output, candidate, reference)
+    render_paths = ("raw/reference.json", "raw/candidate.json")
+    expected_entries = {side: originals.origin[f"{side}Entry"] for side in ("reference", "candidate")}
+    left, right = (originals.read(name) for name in render_paths)
+    render_rows = renders(left, right, expected_entries, profiles)
+    render_origins = {name: originals.members[name] for name in render_paths}
+    live = {key: (originals.paired_protocol if key in fixed else originals.replay)(*observers[key])
+            for key in sorted(required)}
+    catalog = content.catalog_view(content.catalog_of(right["capture"]))
+    for key, rows in render_rows.items():
+        if key.startswith("prompt:"):
+            bind_prompt_uses(originals, key, rows["candidate"], live[key], catalog)
+    documents = {}
+
+    def emit(key, checks):
+        location = f"traces/{key.replace('://', '-').replace(':', '-').replace('/', '-')}.json"
+        observed = f"{candidate.job.platform}: " + ", ".join(checks)
+        row = {"id": key, "observed": observed}
+        record = {**row, **{field: {check: live[check][field] for check in checks}
+                            for field in ("request", "reference", "actual", "originals")}}
+        if key in profiles:
+            peer_renders = render_rows[key]
+            record["request"]["renderOrRead"] = [row["request"] for row in peer_renders["candidate"].values()]
+            for field, side in (("reference", "reference"), ("actual", "candidate")):
+                record[field]["renderOrRead"] = peer_renders[side]
+            record["originals"]["renderOrRead"] = render_origins
+        documents[location] = {**candidate.header, "records": [record]}
+        return {**row, "status": "PRODUCT_WORKS", "source": location}
+
+    documents["profiles.json"] = {**candidate.header, "rows": [emit(key, (key,)) for key in profiles]}
+    gui = tuple(key for key in sorted(required) if key.startswith("debug-gui/"))
+    cases = [emit(CASES[0], PROTOCOL), emit(CASES[1], (*profiles, *gui))]
+    receipt = {**candidate.header, "artifact": candidate.job.artifact, "coverage": coverage,
+               "ownedCleanup": True, "cases": cases}
+    documents["qualification.json"] = receipt
+    for name, value in documents.items():
+        require(len(encoded(value)) + 1 <= TRACE_LIMIT, f"Qualification member exceeds verifier limit: {name}")
+    if store:
+        for name, value in documents.items():
+            pair.save(output / name, value)
+    return receipt, {**originals.members, **{
+        name: hashlib.sha256(encoded(value) + b"\n").hexdigest() for name, value in documents.items()
+    }}
+
+
+def check_uploaded_members(evidence, evidence_sha, members):
+    require(sha(evidence_sha) and 0 < evidence.stat().st_size <= pair.MAX_ARTIFACT_BYTES
+            and pair.sha256(evidence) == evidence_sha, "Wrong hosted evidence ZIP digest or size")
+    with ZipFile(evidence) as archive:
+        for name, digest in members.items():
+            with archive.open(read_member(archive, name, pair.MAX_ARTIFACT_BYTES)) as stream:
+                require(pair.stream_sha256(stream) == digest, f"Uploaded original or derived member differs: {name}")
+
+
+def uploaded_receipt(output, candidate, reference, observers, *, evidence, evidence_sha, package, package_sha):
+    """Return the judge's log line only after exact uploaded ZIPs match independent replay."""
+    receipt, members = prepare_receipt(output, candidate, reference, observers, store=False)
+    check_uploaded_members(evidence, evidence_sha, members)
+    require(sha(package_sha) and pair.sha256(package) == package_sha, "Wrong hosted package ZIP digest")
+    with ZipFile(package) as archive:
+        require(len(archive.infolist()) == 1, "Expected one installed bundle in the package upload")
+        with archive.open(read_member(archive, candidate.package.name, 256 * 1024 * 1024)) as stream:
+            require(pair.stream_sha256(stream) == candidate.package_sha, "Uploaded bundle is not the installed package")
+    return "NATIVE_REPLACEMENT_EVIDENCE " + encoded({
+        **receipt, "archiveSha256": evidence_sha, "packageArchiveSha256": package_sha,
+        "packageFile": candidate.package.name, "packageArtifact": f"package-{candidate.job.artifact}",
+    }).decode("utf-8")
