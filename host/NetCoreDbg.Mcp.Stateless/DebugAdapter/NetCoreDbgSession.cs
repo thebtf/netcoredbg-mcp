@@ -2790,7 +2790,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    internal bool HasVerifiedLegacyBreakpoint(string file, int line, long incarnation)
+    internal bool HasVerifiedLegacyBreakpoint(string file, int line, long incarnation, int? id, int? dapLine)
     {
         if (!Monitor.TryEnter(_stateGate)) return false;
         try
@@ -2798,7 +2798,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             if (_deferredLegacyBreakpointEvents.Count != 0 || _legacyBreakpointEventsIncomplete
                 || !_legacyBreakpointObservations.TryGetValue(file, out var observations)) return false;
             foreach (var observation in observations)
-                if (observation.Line == line && observation.Incarnation == incarnation && observation.Verified && !observation.Removed)
+                if (observation.Line == line && observation.Incarnation == incarnation && observation.Id == id
+                    && observation.DapLine == dapLine && observation.Verified && !observation.Removed)
                     return true;
             return false;
         }

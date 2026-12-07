@@ -12,8 +12,13 @@ import pytest
 from tests import native_smoke_state_matrix as matrix
 
 
-@pytest.mark.parametrize("observed_after_ns", [800_000_000, 1_200_000_000])
-def test_owned_settle_requires_after_observation_at_or_after_recorded_hit(observed_after_ns):
+@pytest.mark.parametrize(("last_closed_ns", "observed_after_ns", "ordered"), [
+    (700_000_000, 800_000_000, False),
+    (900_000_000, 1_200_000_000, False),
+    (1_000_000_000, 1_200_000_000, False),
+    (1_100_000_000, 1_200_000_000, True),
+])
+def test_owned_settle_requires_after_open_interval_after_recorded_hit(last_closed_ns, observed_after_ns, ordered):
     mode, trace_id, run_id = matrix.OWNED_TRACEPOINT_SETTLE, "tp-original", "original-run"
     paths = {phase: Path(f"{phase}.json") for phase in ("before", "after")}
     plan = matrix.settle_contract_plan(mode, paths, trace_id)
@@ -31,15 +36,16 @@ def test_owned_settle_requires_after_observation_at_or_after_recorded_hit(observ
     case = {**transition, "transitions": [transition]}
     row = {"validation": readiness, "admission": {**pending, "validation": readiness}, "validationReads": [],
            "dispatchNs": 100_000_000, "finishedNs": 1_500_000_000,
-           "firstOpenNs": {"before": 200_000_000, "after": observed_after_ns}, "witnesses": witnesses,
+           "firstOpenNs": {"before": 200_000_000, "after": observed_after_ns},
+           "lastNoOpenNs": {"after": last_closed_ns}, "witnesses": witnesses,
            "runId": run_id, "pending": pending, "preHitPending": pending,
            "pendingNs": 300_000_000, "releaseNs": 400_000_000, "continueNs": 500_000_000,
            "trace": {"armed": {"id": trace_id}, "beforeHitSiteNs": 600_000_000,
                      "delta": {"entries": [{"tracepoint_id": trace_id, "timestamp": 1.0}]}},
            "durableResult": {"run_id": run_id, "final": True, "status": "PASS", "action_count": 1,
                              "cleanup": {"status": "PASS"}, "cases": [case]}}
-    if observed_after_ns < 1_000_000_000:
-        with pytest.raises(ValueError, match="after witness did not follow the exact owned hit"):
+    if not ordered:
+        with pytest.raises(ValueError, match="after witness .*follow(?:ed)? the exact owned hit"):
             matrix.verify_settle_contract("candidate", mode, plan, row)
     else:
         assert matrix.verify_settle_contract("candidate", mode, plan, row) == "NATIVE_OWNED_TRACEPOINT_HIT"

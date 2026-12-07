@@ -558,10 +558,11 @@ internal static partial class Program
             internal string Expression { get; } = expression;
             internal long Incarnation { get; } = incarnation;
             internal long Identity { get; } = identity;
-            internal long ObservedIncarnation { get; set; }
-            internal int? DapLine { get; set; }
-            internal int? BreakpointId { get; set; }
-            internal bool Verified { get; set; }
+            internal long ObservedIncarnation { get; private set; }
+            internal int? DapLine { get; private set; }
+            internal int? BreakpointId { get; private set; }
+            internal bool Verified { get; private set; }
+            internal long BindingVersion { get; private set; }
             internal bool Armed { get; private set; } = true;
             internal long HitCount { get; set; }
             internal string? Caller { get; set; }
@@ -574,26 +575,59 @@ internal static partial class Program
                 ResetObservation();
             }
 
-            internal void ResetObservation()
+            internal void ResetObservation() => SetObservation(0, false, null, null);
+
+            internal void SetObservation(long incarnation, bool verified, int? dapLine, int? breakpointId)
             {
-                Verified = false;
-                DapLine = null;
-                BreakpointId = null;
-                ObservedIncarnation = 0;
+                if ((ObservedIncarnation, Verified, DapLine, BreakpointId) != (incarnation, verified, dapLine, breakpointId))
+                    BindingVersion++;
+                (ObservedIncarnation, Verified, DapLine, BreakpointId) = (incarnation, verified, dapLine, breakpointId);
             }
+
+            internal LegacyTraceHitScope HitScope(long generation, string? owner) =>
+                new(generation, owner, ObservedIncarnation, BindingVersion);
         }
-        private readonly record struct LegacySmokeTraceHits((long Generation, string? Owner)? Scope, long Started,
+        private readonly record struct LegacyTraceHitScope(long Generation, string? ExecutionOwner, long PhysicalIncarnation, long BindingVersion);
+
+        private readonly record struct LegacySmokeTraceHits(LegacyTraceHitScope? Scope, long Pending,
             long Recorded, LegacyRuntimeSmokeTraceHit Failure)
         {
             internal LegacyRuntimeSmokeTraceHit Outcome => Failure != LegacyRuntimeSmokeTraceHit.None ? Failure
-                : Started > Recorded ? LegacyRuntimeSmokeTraceHit.Pending
+                : Pending != 0 ? LegacyRuntimeSmokeTraceHit.Pending
                 : Recorded != 0 ? LegacyRuntimeSmokeTraceHit.Recorded : LegacyRuntimeSmokeTraceHit.None;
         }
 
-        private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id)
+        private enum LegacyTraceAttemptState { Pending, Recorded, Abandoned, Unknown }
+
+        private sealed class LegacyTraceAttempt(LegacyTracepoint point, LegacyTraceHitScope scope, bool tracksSmoke)
         {
+            internal LegacyTracepoint Point { get; } = point;
+            internal LegacyTraceHitScope Scope { get; } = scope;
+            internal string? Value { get; set; }
+            internal LegacyRuntimeSmokeTraceHit Failure { get; set; }
+            internal LegacyTraceAttemptState State { get; private set; }
+
+            internal void Finish(LegacyTraceAttemptState state)
+            {
+                if (State != LegacyTraceAttemptState.Pending) return;
+                State = state;
+                if (!tracksSmoke || state == LegacyTraceAttemptState.Unknown || Point.SmokeHits.Scope != Scope) return;
+                var hits = Point.SmokeHits;
+                Point.SmokeHits = state == LegacyTraceAttemptState.Recorded
+                    ? hits with { Pending = hits.Pending - 1, Recorded = hits.Recorded + 1,
+                        Failure = hits.Failure == LegacyRuntimeSmokeTraceHit.ExpressionFailed || Failure == LegacyRuntimeSmokeTraceHit.None
+                            ? hits.Failure : Failure }
+                    : hits with { Pending = hits.Pending - 1 };
+            }
+        }
+
+        private sealed record LegacyTraceEntry(string file, int line, string expression, string value, int thread_id, string tracepoint_id)
+        {
+            public double timestamp { get; private set; }
             internal string? Caller { get; init; }
-            internal long Generation { get; init; }
+            internal LegacyTraceHitScope? SmokeScope { get; init; }
+
+            internal void MarkPublished() => timestamp = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
         }
         private readonly List<LegacyTracepoint> _legacyTracepoints = [];
         private readonly Queue<LegacyTraceEntry> _legacyTraceLog = new();
@@ -3213,6 +3247,9 @@ internal static partial class Program
             var revision = 0L;
             var counted = false;
             var close = false;
+            string? executionOwner = null;
+            var hasExecutionOwner = false;
+            LegacyTraceAttempt[]? attempts = null;
             var callerClassifies = requestedStop is not null;
             var diagnostic = callerClassifies && LegacyTraceDiagnostics?.IsEnabled(LogLevel.Debug) == true
                 ? LegacyTraceDiagnostics : null;
@@ -3249,6 +3286,8 @@ internal static partial class Program
                             threadId = thread;
                             context = stopped.Context;
                             revision = _legacyTraceRevision;
+                            executionOwner = _legacyOwner;
+                            hasExecutionOwner = _legacyHasOwner;
                             _legacyTraceLastContext = context;
                             _legacyCompositeEvaluations++;
                             counted = true;
@@ -3316,13 +3355,17 @@ internal static partial class Program
                             mayContinue = false;
                         else condition = user.Condition;
                     }
-                    foreach (var point in points)
+                    attempts = new LegacyTraceAttempt[points.Length];
+                    for (int index = 0; index < points.Length; index++)
                     {
+                        var point = points[index];
                         point.HitCount++;
-                        if (!_legacyHasOwner || point.Caller != _legacyOwner) continue;
-                        var scope = (generation, _legacyOwner);
+                        var scope = point.HitScope(generation, executionOwner);
+                        var tracksSmoke = hasExecutionOwner && point.Caller == executionOwner;
+                        attempts[index] = new LegacyTraceAttempt(point, scope, tracksSmoke);
+                        if (!tracksSmoke) continue;
                         var hits = point.SmokeHits.Scope == scope ? point.SmokeHits : new LegacySmokeTraceHits(scope, 0, 0, default);
-                        point.SmokeHits = hits with { Started = hits.Started + 1 };
+                        point.SmokeHits = hits with { Pending = hits.Pending + 1 };
                     }
                 }
                 finally { _legacyGate.Release(); }
@@ -3332,13 +3375,17 @@ internal static partial class Program
                     TraceProgress("condition");
                     var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, condition, revision, observationRevision, operation).ConfigureAwait(false);
                     TraceProgress("classified-condition", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
-                    if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
+                    if (result?.Outcome == DapEvaluateOutcome.OutcomeUnknown)
+                    {
+                        close = true;
+                        return (null, true);
+                    }
                     mayContinue = result is { Outcome: DapEvaluateOutcome.Success, Type: "bool", Result: "false" };
                 }
 
-                var entries = new List<(LegacyTracepoint Point, LegacyTraceEntry Entry, LegacyRuntimeSmokeTraceHit Failure)>(points.Length);
-                foreach (var point in points)
+                foreach (var attempt in attempts)
                 {
+                    var point = attempt.Point;
                     var now = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
                     var failure = LegacyRuntimeSmokeTraceHit.None;
                     string value;
@@ -3349,12 +3396,12 @@ internal static partial class Program
                     }
                     else
                     {
-                        point.LastHit = now;
                         TraceProgress("expression");
                         var result = await EvaluateLegacyTraceAsync(generation, sessionId, session, threadId, context, frame.Id, point.Expression, revision, observationRevision, operation).ConfigureAwait(false);
                         TraceProgress("evaluated-expression", result?.Outcome == DapEvaluateOutcome.OutcomeUnknown ? "outcome-unknown" : null);
-                        if (result is null) { mayContinue = false; break; }
+                        if (result is null || result.Outcome == DapEvaluateOutcome.Refused) { mayContinue = false; break; }
                         if (result.Outcome == DapEvaluateOutcome.OutcomeUnknown) { close = true; return (null, true); }
+                        point.LastHit = now;
                         if (result.Outcome != DapEvaluateOutcome.Success)
                         {
                             mayContinue = false;
@@ -3364,8 +3411,8 @@ internal static partial class Program
                         else value = result.Result ?? string.Empty;
                         if (Encoding.UTF8.GetByteCount(value) > 16 * 1024) value = "<result exceeds limit>";
                     }
-                    entries.Add((point, new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency,
-                        point.File, point.Line, point.Expression, value, threadId, point.Id) { Caller = point.Caller, Generation = generation }, failure));
+                    attempt.Value = value;
+                    attempt.Failure = failure;
                 }
 
                 await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
@@ -3385,21 +3432,27 @@ internal static partial class Program
                         }
                         finally { _legacyBreakpointGate.Release(); }
                     }
-                    foreach (var (point, entry, failure) in entries)
+                    WithLegacyBreakpointState(() =>
                     {
-                        if (!point.Armed) continue;
-                        if (_legacyTraceLog.Count == 1000) { _legacyTraceLog.Dequeue(); _legacyTraceDropCount++; }
-                        _legacyTraceLog.Enqueue(entry);
-                        _legacyTraceAppendCount++;
-                        if (!_legacyHasOwner || point.SmokeHits.Scope != (generation, _legacyOwner)) continue;
-                        var hits = point.SmokeHits;
-                        point.SmokeHits = hits with
+                        foreach (var attempt in attempts)
                         {
-                            Recorded = hits.Recorded + 1,
-                            Failure = hits.Failure == LegacyRuntimeSmokeTraceHit.ExpressionFailed || failure == LegacyRuntimeSmokeTraceHit.None
-                                ? hits.Failure : failure,
-                        };
-                    }
+                            var point = attempt.Point;
+                            if (!point.Armed || attempt.Value is not { } value) continue;
+                            var originalBinding = hasExecutionOwner && _legacyTracepoints.Contains(point)
+                                && point.HitScope(generation, executionOwner) == attempt.Scope
+                                && IsLegacyTraceSourceConfirmed(point.File) && LegacyTraceObservationCurrent(point)
+                                && session.LegacyBreakpointEventsComplete;
+                            var entry = new LegacyTraceEntry(point.File, point.Line, point.Expression, value, threadId, point.Id)
+                                { Caller = point.Caller, SmokeScope = originalBinding ? attempt.Scope : null };
+                            if (_legacyTraceLog.Count == 1000) { _legacyTraceLog.Dequeue(); _legacyTraceDropCount++; }
+                            _legacyTraceLog.Enqueue(entry);
+                            _legacyTraceAppendCount++;
+                            // Readers hold the registry gate, so this timestamp bounds the completed append.
+                            entry.MarkPublished();
+                            attempt.Finish(originalBinding ? LegacyTraceAttemptState.Recorded : LegacyTraceAttemptState.Abandoned);
+                        }
+                        return true;
+                    });
                 }
                 finally { _legacyGate.Release(); }
                 if (continuation is not null)
@@ -3424,7 +3477,13 @@ internal static partial class Program
                 if (counted)
                 {
                     await _legacyGate.WaitAsync().ConfigureAwait(false);
-                    try { _legacyCompositeEvaluations--; }
+                    try
+                    {
+                        if (attempts is not null)
+                            foreach (var attempt in attempts)
+                                attempt.Finish(close ? LegacyTraceAttemptState.Unknown : LegacyTraceAttemptState.Abandoned);
+                        _legacyCompositeEvaluations--;
+                    }
                     finally { _legacyGate.Release(); }
                 }
                 lease?.Dispose();
@@ -3456,10 +3515,7 @@ internal static partial class Program
                 foreach (var point in _legacyTracepoints)
                 {
                     if (!point.Armed || point.Line != observation.Line || !_legacyBreakpointPathComparer.Equals(point.File, observation.File)) continue;
-                    point.ObservedIncarnation = observation.Incarnation;
-                    point.Verified = observation.Verified && !observation.Removed;
-                    point.DapLine = observation.DapLine;
-                    point.BreakpointId = observation.Id;
+                    point.SetObservation(observation.Incarnation, observation.Verified && !observation.Removed, observation.DapLine, observation.Id);
                 }
                 foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
                 {

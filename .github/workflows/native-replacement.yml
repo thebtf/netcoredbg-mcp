@@ -1412,7 +1412,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceRequiresRecordedCurrentHit|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsCleanupAfterNoSend|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsUnacknowledgedArmOnStop|FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs'
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceRequiresRecordedCurrentHit|FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsCleanupAfterNoSend|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsUnacknowledgedArmOnStop|FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs'
           --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
           --logger 'trx;LogFileName=smoke-tracepoint-evidence.trx'
       - name: Retain the exact scoped test result
@@ -1844,6 +1844,9 @@ jobs:
         run: >-
           python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey settle-contract
+      - name: Check owned settle observation ordering
+        if: inputs.scope == 'smoke-owned-settle-hit' || inputs.scope == 'smoke-settle-contract'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k owned_settle_requires_after_open_interval
       - name: Verify only the installed native owned settle hit
         if: inputs.scope == 'smoke-owned-settle-hit'
         run: >-

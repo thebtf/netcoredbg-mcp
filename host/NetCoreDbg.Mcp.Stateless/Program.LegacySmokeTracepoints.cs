@@ -56,13 +56,15 @@ internal static partial class Program
                 {
                     if (_legacyStopping || !TryGetSession(out var session, out _)) return LegacyRuntimeSmokeTraceHit.None;
                     var point = _legacyTracepoints.Find(point => point.Id == id);
-                    if (point is not { Armed: true } || point.SmokeHits.Scope != (generation, owner) || !IsLegacyTraceSourceConfirmed(point.File))
+                    if (point is not { Armed: true } || point.Caller != owner || point.SmokeHits.Scope != point.HitScope(generation, owner)
+                        || !IsLegacyTraceSourceConfirmed(point.File))
                         return LegacyRuntimeSmokeTraceHit.None;
                     var group = _legacyGroups.Values.FirstOrDefault(group => group.Tracepoints.Contains(point));
                     if (group is not null && (!guardedGroups.Contains(group) || uncertainRemovals.ContainsKey(group)))
                         return LegacyRuntimeSmokeTraceHit.None;
                     var physical = SnapshotLegacyBreakpointLines(point.File).FirstOrDefault(line => line.Line == point.Line);
-                    return session.HasVerifiedLegacyBreakpoint(point.File, point.Line, physical.Incarnation)
+                    return physical.Incarnation == point.ObservedIncarnation
+                        && session.HasVerifiedLegacyBreakpoint(point.File, point.Line, physical.Incarnation, point.BreakpointId, point.DapLine)
                         ? point.SmokeHits.Outcome : LegacyRuntimeSmokeTraceHit.None;
                 }
                 finally { _legacyGate.Release(); }
@@ -463,8 +465,9 @@ internal static partial class Program
         private JsonObject ProjectLegacySmokeTracepoint(JsonObject result, JsonObject? probe, LegacyTracepoint point, bool after,
             LegacySmokeV1TracepointStep? legacy, long generation, string? owner)
         {
+            var scope = point.HitScope(generation, owner);
             var entries = _legacyTraceLog.Where(entry => entry.tracepoint_id == point.Id &&
-                (legacy is not null || entry.Generation == generation && entry.Caller == owner)).ToArray();
+                (legacy is not null || entry.SmokeScope == scope)).ToArray();
             var newestFirst = new List<JsonNode?>();
             int bytes = 2;
             for (int index = entries.Length - 1; index >= 0; index--)
@@ -491,7 +494,7 @@ internal static partial class Program
                 result["logs"] = logs;
                 return result;
             }
-            var hits = point.SmokeHits.Scope == (generation, owner) ? point.SmokeHits : default;
+            var hits = point.SmokeHits.Scope == scope ? point.SmokeHits : default;
             var value = new JsonObject { ["hit_count"] = hits.Recorded, ["logs"] = logs };
             result["value"] = value;
             if (LegacyRuntimeSmokeTraceHitFailure.Describe(hits.Outcome) is { } failure)

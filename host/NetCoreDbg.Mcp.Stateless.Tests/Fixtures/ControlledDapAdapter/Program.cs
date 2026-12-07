@@ -2294,6 +2294,7 @@ internal sealed class ControlledDapAdapter
         switch (_options.NextResponseMode)
         {
             case "continue-trace-then-user-stop":
+            case "continue-trace-twice":
                 await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
                 await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken, reason: "breakpoint");
                 return false;
@@ -2941,6 +2942,16 @@ internal sealed class ControlledDapAdapter
                 return;
             case "fixture:timeout":
                 await RecordAsync(new { kind = "evaluate-response-timeout", sequence }, cancellationToken);
+                return;
+            case "traceConditionHeldThenTrue":
+                if (_continueRequests > 1)
+                {
+                    body = new { result = "true", type = "bool", variablesReference = 0 };
+                    break;
+                }
+                await RecordAsync(new { kind = "evaluate-response-gated", sequence }, cancellationToken);
+                _heldInspectionResponse = CompleteHeldInspectionResponseAsync(sequence, "evaluate",
+                    new { result = "false", type = "bool", variablesReference = 0 }, _lifecycleEventsCancellation.Token);
                 return;
             case "traceExpressionHeld":
             case "fixture:hold":

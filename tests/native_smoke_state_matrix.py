@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import ctypes
 import json
+import math
 import os
 import shutil
 import struct
@@ -1556,12 +1557,17 @@ def verify_settle_contract(side: str, mode: str, plan: dict, row: dict) -> str:
         hit, = trace["delta"]["entries"]
         hit_ns = int(hit["timestamp"] * 1_000_000_000)
         site_ns = trace["beforeHitSiteNs"]
+        last_closed = row.get("lastNoOpenNs", {}).get("after", -1)
+        # Round up the published timestamp before comparing it with the lower bound on the actual open.
+        published_upper_ns = math.ceil(math.nextafter(hit["timestamp"], math.inf) * 1_000_000_000)
         smoke.require(trace["armed"]["id"] == hit["tracepoint_id"] == expected["await_tracepoint_id"]
                       and active_result(row["pending"], run_id)
                       and active_result(row["preHitPending"], run_id)
                       and first_open["before"] <= row["pendingNs"] <= row["releaseNs"]
                       <= row["continueNs"] <= site_ns <= hit_ns <= first_open["after"],
                       "after witness did not follow the exact owned hit")
+        smoke.require(published_upper_ns < last_closed <= first_open["after"],
+                      "after witness interval does not prove that it followed the exact owned hit")
         return "NATIVE_OWNED_TRACEPOINT_HIT"
     smoke.require(finished - first_open["before"] >= (TRACEPOINT_SETTLE_MS - 100) * NS_PER_MS,
                   "the receiver did not observe the bounded wait after the before-file open")
