@@ -1350,7 +1350,7 @@ jobs:
 
   theme-recovery:
     name: Theme recovery / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && inputs.scope == 'preflight'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && (inputs.scope == 'preflight' || inputs.scope == 'theme-effects')
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -1361,7 +1361,7 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
-      - name: Exercise theme transactions with no desktop or registry access
+      - name: Exercise theme recovery without a desktop
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ThemeRecoveryTests'

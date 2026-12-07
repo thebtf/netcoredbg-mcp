@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
 using FlaUI.UIA3;
@@ -56,6 +57,37 @@ public static class SystemEventCommands
 
     internal static JsonObject SendThemeChange(string requestedMode)
     {
+        using var gate = AcquireThemeWriteMutex();
+        try { return ChangeTheme(requestedMode); }
+        finally { gate.ReleaseMutex(); }
+    }
+
+    private static Mutex AcquireThemeWriteMutex()
+    {
+        using var user = WindowsIdentity.GetCurrent();
+        var sid = user.User ?? throw new InvalidOperationException("The Windows theme account could not be identified.");
+        // HKCU is shared by this account even when the bridge runs in a different logon session.
+        var gate = new Mutex(false, $@"Global\NetCoreDbg.Mcp.Theme.{sid.Value}");
+        try
+        {
+            if (!gate.WaitOne(0)) throw new InvalidOperationException("Another theme change is already in progress.");
+            return gate;
+        }
+        catch (AbandonedMutexException error)
+        {
+            gate.ReleaseMutex();
+            gate.Dispose();
+            throw new InvalidOperationException("A previous theme change ended before its result was known.", error);
+        }
+        catch
+        {
+            gate.Dispose();
+            throw;
+        }
+    }
+
+    private static JsonObject ChangeTheme(string requestedMode)
+    {
         using var existingKey = Registry.CurrentUser.OpenSubKey(PersonalizeRegistryPath, writable: false);
         var keyCreated = existingKey is null;
         using var key = Registry.CurrentUser.CreateSubKey(PersonalizeRegistryPath, writable: true)
@@ -66,12 +98,12 @@ public static class SystemEventCommands
             Program.Log($"Created missing registry key: HKCU\\{PersonalizeRegistryPath}");
         }
 
-        var currentMode = ReadCurrentMode(key);
+        var previousAppsTheme = CaptureRegistryValue(key, AppsUseLightThemeValueName);
+        var previousSystemTheme = CaptureRegistryValue(key, SystemUsesLightThemeValueName);
+        var currentMode = ReadCurrentMode(previousAppsTheme.Value);
         var targetMode = requestedMode == "toggle"
             ? (currentMode == "dark" ? "light" : "dark")
             : requestedMode;
-        var previousAppsTheme = CaptureRegistryValue(key, AppsUseLightThemeValueName);
-        var previousSystemTheme = CaptureRegistryValue(key, SystemUsesLightThemeValueName);
 
         var targetValue = targetMode == "light" ? 1 : 0;
         ApplyTheme(currentMode, targetMode,
@@ -92,9 +124,8 @@ public static class SystemEventCommands
         };
     }
 
-    private static string ReadCurrentMode(RegistryKey key)
+    private static string ReadCurrentMode(object? currentValue)
     {
-        var currentValue = key.GetValue(AppsUseLightThemeValueName);
         if (currentValue is int intValue)
         {
             return intValue == 0 ? "dark" : "light";
@@ -113,7 +144,7 @@ public static class SystemEventCommands
         try
         {
             return new RegistryValueSnapshot(
-                key.GetValue(valueName),
+                key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames),
                 key.GetValueKind(valueName));
         }
         catch (IOException)

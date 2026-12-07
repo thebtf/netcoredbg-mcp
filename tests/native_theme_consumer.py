@@ -4,11 +4,13 @@ import asyncio
 import ctypes
 import os
 import winreg
+from contextlib import contextmanager
 from ctypes import wintypes
 from functools import partial
 
+from .native_replacement_verify import load
 from .native_window_discovery_consumer import Recorder, call, read_observation, require, witness_log
-from .native_window_read_pair import run
+from .native_window_read_pair import drained
 
 TOOL = 'ui_send_system_event'
 VALUES = ('AppsUseLightTheme', 'SystemUsesLightTheme')
@@ -82,7 +84,45 @@ async def own_sample(directory, predicate):
             await asyncio.sleep(0.08)
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, fallback=False):
+class ThemeMutation:
+    def __init__(self):
+        self.original = None
+        self.pending_request = None
+
+    async def dispatch(self, wire, params):
+        self.pending_request = wire.next_id
+        try:
+            async with asyncio.timeout(12):
+                reply = await call(wire, TOOL, params)
+        except (Exception, asyncio.CancelledError) as failure:
+            failure.add_note(f'theme request {self.pending_request} has no confirmed reply; never resend it')
+            try:
+                async with asyncio.timeout(2):
+                    await wire.abandon(self.pending_request, 'theme reply not confirmed')
+            except (Exception, asyncio.CancelledError) as cancel_failure:
+                failure.add_note(f'could not notify the original peer of cancellation: {cancel_failure}')
+            raise
+        self.pending_request = None
+        return reply
+
+
+@contextmanager
+def theme_capture(journey, cleanup):
+    mutation = ThemeMutation()
+    try:
+        yield partial(journey, mutation=mutation)
+    finally:
+        if mutation.pending_request is not None:
+            # A late reply or cancellation cannot authorize registry restoration. Only the original peer's exit can.
+            require(cleanup.is_file() and drained(load(cleanup)),
+                    f'{cleanup.name}: theme request {mutation.pending_request} may still write; no further fixture may start')
+            if theme_settings() != mutation.original:
+                restore_settings(mutation.original)
+                broadcast_restoration()
+            require(theme_settings() == mutation.original, 'could not restore the original settings after theme drain')
+
+
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, mutation, fallback=False):
     require(framework == 'wpf' and oracle_dir != decoy_dir, 'expected a separate owned WPF receiver')
     recorder = Recorder(framework, side, 'fallback' if fallback else 'primary')
     start = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
@@ -93,15 +133,15 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     debug = await call(wire, 'get_debug_state')
     require(debug.error is None and debug.body.get('debuggeePid') == initial['pid'], 'theme receiver is not this client’s target')
     witness_log(oracle_dir, 'theme-before', initial, next_request=wire.next_id)
-    original = theme_settings()
+    original = mutation.original = theme_settings()
     requests = []
     facts = {}
     if fallback:
         try:
-            reply = await call(wire, TOOL, {'event': 'theme_change'})
+            reply = await mutation.dispatch(wire, {'event': 'theme_change'})
             require(reply.error == NO_BRIDGE and theme_settings() == original, 'bridge-less theme did not refuse without writing')
         finally:
-            if theme_settings() != original:
+            if mutation.pending_request is None and theme_settings() != original:
                 restore_settings(original)
                 broadcast_restoration()
                 require(theme_settings() == original, 'could not undo an unexpected bridge-less theme change')
@@ -116,7 +156,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
         for requested, target in ((opposite, opposite), (None, mode), (mode, mode)):
             params = {'event': 'theme_change'} if requested is None else {'event': 'theme_change', 'mode': requested}
             attempted = True
-            reply = await call(wire, TOOL, params)
+            reply = await mutation.dispatch(wire, params)
             unexpected = reply.error or reply.body
             expected_from = current['theme']['marker'].lower()
             require(reply.error is None and reply.body == {'event': 'theme_change', 'from': expected_from, 'to': target},
@@ -135,7 +175,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             requests.append(reply)
             current = observed
     finally:
-        if attempted:
+        if attempted and mutation.pending_request is None:
             try:
                 before_restore = read_observation(oracle_dir) or current
             finally:
@@ -154,6 +194,8 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
 
 
 if __name__ == '__main__':
+    from .native_window_read_pair import run
+
     require(os.environ.get('PARITY_CARD') == 'NCD-032' and os.environ.get('PARITY_MODE') == 'theme-effects',
             'theme mutation requires the dedicated disposable hosted job')
     run('NCD-032', (TOOL,), journey, fallback=partial(journey, fallback=True), scope='theme-effects')

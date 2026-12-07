@@ -128,6 +128,53 @@ public sealed class ThemeRecoveryTests
     }
 
     [Fact]
+    public async Task AnotherThemeTransaction_CannotEnterUntilTheOwnerReleases()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var open = ApplyTheme.Value.DeclaringType!.GetMethod("AcquireThemeWriteMutex",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        using var release = new ManualResetEventSlim();
+        var acquired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var owner = Task.Factory.StartNew(() =>
+        {
+            try
+            {
+                using var gate = (Mutex)open.Invoke(null, null)!;
+                try
+                {
+                    acquired.SetResult();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(15)));
+                }
+                finally { gate.ReleaseMutex(); }
+            }
+            catch (Exception error)
+            {
+                acquired.TrySetException(error);
+                throw;
+            }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        try
+        {
+            await acquired.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var failure = Assert.Throws<TargetInvocationException>(() =>
+            {
+                using var gate = (Mutex)open.Invoke(null, null)!;
+                gate.ReleaseMutex();
+            });
+            Assert.Contains("already in progress", Assert.IsType<InvalidOperationException>(failure.InnerException).Message);
+        }
+        finally
+        {
+            release.Set();
+            await owner.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        using var next = (Mutex)open.Invoke(null, null)!;
+        next.ReleaseMutex();
+    }
+
+    [Fact]
     public void FailedFirstRestoration_DoesNotPreventRestoringTheOtherValue()
     {
         var system = 1;
