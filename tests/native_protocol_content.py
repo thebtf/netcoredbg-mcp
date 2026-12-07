@@ -67,6 +67,68 @@ PROMPT_ARGUMENTS = {
     },
 }
 
+# Selectors and literal signs from the pinned 0.23.17 prompt bodies. Reuse the
+# ordinary arity requests where their arguments already select the same row.
+INVESTIGATION_PLAYBOOKS = (
+    ("null", "NullReferenceException", "NullReferenceException Investigation",
+     'add_breakpoint(file="...", line=<assignment_line>)'),
+    ("invalid-operation", "InvalidOperationException", "InvalidOperationException Investigation",
+     "get_exception_context()"),
+    ("cancellation", "OperationCanceledException",
+     "TaskCanceledException / OperationCanceledException Investigation", "get_exception_context()"),
+    ("dispose", "ObjectDisposedException", "ObjectDisposedException Investigation",
+     'add_function_breakpoint(function_name="Dispose")'),
+    ("deadlock", "deadlock", "Deadlock Investigation", "get_call_stack(thread_id=<each>)"),
+    ("crash", "crash", "App Crash Investigation", "get_output()"),
+    ("performance", "slow collection processing", "Performance Issue Investigation",
+     'evaluate_expression("collection.Count")'),
+)
+
+
+def prompt_branches():
+    """Yield a case ID, ordinary request, line signs and literal tool references."""
+    for case, symptom, heading, call in INVESTIGATION_PLAYBOOKS:
+        yield (f"investigate/{case}", "investigate", {"symptom": symptom, "app_type": "console"},
+               ("App type: console", f"## {heading}"), (call,), ())
+
+    yield ("investigate/keyword-precedence", "investigate", {"symptom": "  CRASH before NULL  "},
+           ("App type: gui", "## NullReferenceException Investigation",
+            "**GUI app reminder:** App UI is frozen while stopped. Resume after inspecting. "
+            "Set breakpoints only after window is visible."),
+           ('add_breakpoint(file="...", line=<assignment_line>)',), ("## App Crash Investigation",))
+
+    symptom = {"symptom": "Unexpected arithmetic result"}
+    generic = "No specific playbook for this symptom. Follow the general approach:"
+    gui = "Interact with UI to reproduce: ui_click, ui_send_keys, etc."
+    console = "Let the app run and reproduce the issue."
+    yield ("investigate/generic-default-gui", "investigate", symptom,
+           ("App type: gui", generic, gui), ("ui_get_window_tree()",), (console,))
+    yield ("investigate/generic-console", "investigate", {**symptom, "app_type": "console"},
+           ("App type: console", generic, console), ("step_out()",),
+           (gui, "Wait for window: ui_get_window_tree()"))
+
+    scenario = PROMPT_ARGUMENTS["debug-scenario"]
+    problem = {"problem": scenario["problem"]}
+    file_hint = scenario["file_hint"]
+    function = 'add_function_breakpoint(function_name="<MethodName>")'
+    hinted = f'add_breakpoint(file="{file_hint}", line=<suspected_line>)'
+    unhinted = 'add_breakpoint(file="<file.cs>", line=<N>)'
+    for app in ("gui", "console"):
+        app_args = problem if app == "gui" else {**problem, "app_type": app}
+        if app == "gui":
+            heading = "## Step 2: Wait for window"
+            other = "## Step 3: Run to breakpoint"
+            calls = ("ui_get_window_tree()", 'ui_click(automation_id="<trigger_element>")')
+        else:
+            heading = "## Step 3: Run to breakpoint"
+            other = "## Step 2: Wait for window"
+            calls = ("continue_execution()",)
+        yield (f"debug-scenario/{app}-without-hint", "debug-scenario", app_args,
+               (heading,), (*calls, function, unhinted), (other, hinted))
+        yield (f"debug-scenario/{app}-with-hint", "debug-scenario", {**app_args, "file_hint": file_hint},
+               (heading,), (*calls, hinted), (other, function, unhinted))
+
+
 # Requests a client makes that must be refused. An unknown name and a non-string
 # argument are ordinary client mistakes, not transport failures.
 NEGATIVE_PROMPTS = (
@@ -175,9 +237,9 @@ def prompt_variants(prompts):
     Each prompt gets an argument-less request, one request with an empty argument
     object, one request omitting each required argument in turn, one request with
     exactly the required arguments (which exercises every optional argument's own
-    default), one request per optional argument on its own, one request with every
-    argument supplied, and finally the client-mistake requests in
-    :data:`NEGATIVE_PROMPTS`.
+    default), one request per optional argument on its own and one request with
+    every argument supplied. Branch rows extend those requests before the client
+    mistakes in :data:`NEGATIVE_PROMPTS`.
     """
     variants = []
     for name in sorted(prompts):
@@ -216,6 +278,9 @@ def prompt_variants(prompts):
                     "arguments": {key: argument_value(name, key) for key in sorted(arguments)},
                 }
             )
+    for case, name, arguments, _, _, _ in prompt_branches():
+        if name in prompts:
+            variants.append({"label": case, "name": name, "arguments": arguments})
     for negative in NEGATIVE_PROMPTS:
         variants.append(dict(negative))
     return deduplicated(variants)
@@ -956,13 +1021,74 @@ def explained_body_changes(released, candidate, *, prompt_name=None, message_ind
     return applied if released == candidate else None
 
 
-def compare(reference, candidate, notice=NOTICE):
+def observe_prompt_branch(entry, catalog, required_lines, expected_calls, forbidden_lines):
+    """Read branch signs and selected references from one wire-bound render."""
+    if entry is None:
+        return {"findings": ["no response to this request"]}
+    observation = {"requestId": entry["request"]["id"], "label": entry["label"],
+                   "references": [], "findings": []}
+    findings = observation["findings"]
+    if entry["error"] is not None:
+        findings.append(f"render refused: {entry['error']}")
+        return observation
+    messages = entry["messages"]
+    if len(messages) != 1 or (messages[0]["role"], messages[0]["content_type"]) != ("user", "text"):
+        findings.append("expected exactly one user text message")
+        return observation
+
+    message = messages[0]
+    text = message["body"]
+    observation["bodySha256"] = message["body_sha256"]
+    lines = set(text.splitlines())
+    observation["signs"] = [line for line in required_lines if line in lines]
+    findings.extend(f"missing line: {line}" for line in required_lines if line not in lines)
+    findings.extend(f"unexpected line: {line}" for line in forbidden_lines if line in lines)
+    selected = {entry["call"]: entry for entry in references(text, catalog)
+                if entry["call"] in expected_calls}
+    for call in expected_calls:
+        entry = selected.get(call)
+        if entry is None:
+            findings.append(f"missing reference: {call}")
+        elif entry["kind"] != "tool":
+            findings.append(f"reference is not a published tool: {call}")
+        else:
+            resolution = resolve(entry, catalog)
+            observation["references"].append({**entry, **resolution})
+            if resolution["missing_arguments"]:
+                findings.append(f"reference uses unpublished arguments: {call}")
+    return observation
+
+
+def compare_prompt_branches(left, right, reference_catalog, candidate_catalog, findings):
+    """Index branch renders for later aggregation without executing their examples.
+
+    Keep comparison.json with the raw capture and frames. Reuse an earlier
+    tool-effect observation only when its original render and following call
+    cover the same published example. A supported reference alone is render evidence.
+    """
+    peers = {
+        "reference": ({encoded(entry["params"]): entry for entry in left}, reference_catalog),
+        "candidate": ({encoded(entry["params"]): entry for entry in right}, candidate_catalog),
+    }
+    report = {}
+    for case, name, arguments, lines, calls, forbidden in prompt_branches():
+        params = {"name": name, "arguments": arguments}
+        row = report[case] = {"params": params}
+        for side, (entries, catalog) in peers.items():
+            row[side] = observe_prompt_branch(entries.get(encoded(params)), catalog, lines, calls, forbidden)
+            findings.extend(f"{case} {side}: {issue}" for issue in row[side]["findings"])
+    return report
+
+
+def compare(reference, candidate, notice=NOTICE, *, check_branches=False):
     """Compare two bound captures by content and return a report with its verdict.
 
     ``complete`` is withheld while any prompt reference cannot be satisfied by the
     candidate's installed catalog, while any prompt body, description, role
     boundary, refusal reply, resource value or resource type differs, or while the
-    compatibility notice is unaccounted for. The notice is never dropped silently:
+    compatibility notice is unaccounted for. Installed comparisons also enable
+    check_branches to check the matrix against both peers' catalog and exact replies.
+    The notice is never dropped silently:
     either the exact documented prefix is found and recorded, or the report says it
     is absent or altered.
     """
@@ -1105,6 +1231,10 @@ def compare(reference, candidate, notice=NOTICE):
             f"{len(notice)}); it was not stripped and the body is compared literally"
         )
 
+    if check_branches:
+        report["promptBranches"] = compare_prompt_branches(
+            left["prompts"], right["prompts"], left_catalog, right_catalog, findings
+        )
     report["resources"] = compare_resources(left["resources"], right["resources"], findings)
     report["templates"] = compare_templates(left["templates"], right["templates"], findings)
     report["references"] = compare_references(left, right, left_catalog, right_catalog)

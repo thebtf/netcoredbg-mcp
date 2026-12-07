@@ -9,9 +9,11 @@ wire binding intact.
 from __future__ import annotations
 
 import copy
+import json
 
 import pytest
 
+from .installed_python_reference import REFERENCE
 from .native_protocol_content import (
     NEGATIVE_PROMPTS,
     NOTICE,
@@ -22,8 +24,10 @@ from .native_protocol_content import (
     compare_resources,
     deduplicated,
     explained_body_changes,
+    observe_prompt_branch,
     prompt_variants,
     references,
+    rendered,
     report_summary,
     strip_notice,
     text_digest,
@@ -577,6 +581,74 @@ def test_prompt_variants_cover_missing_default_and_every_optional_argument():
     supplied = [v for v in variants if v["label"] == "investigate/required-only"][0]
     assert supplied["arguments"] == {"symptom": "NullReferenceException"}
     assert len(variants) == len(deduplicated(variants)), "no two variants ask the same request"
+
+
+def test_branch_variants_cover_the_pinned_argument_contract_without_duplicate_requests():
+    published = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]
+    variants = prompt_variants(catalog_view(published)["prompts"])
+    valid = [row for row in variants if isinstance(row["arguments"], dict)]
+    investigations = [row["arguments"] for row in valid if row["name"] == "investigate"]
+    assert {args.get("symptom") for args in investigations if args.get("app_type") == "console"} == {
+        "NullReferenceException", "InvalidOperationException", "OperationCanceledException",
+        "ObjectDisposedException", "deadlock", "crash", "slow collection processing",
+        "Unexpected arithmetic result",
+    }
+    scenarios = [row["arguments"] for row in valid if row["name"] == "debug-scenario" and "problem" in row["arguments"]]
+    assert sorted((args.get("app_type", "gui"), args.get("file_hint", "")) for args in scenarios) == [
+        ("console", ""), ("console", "MainViewModel.cs"), ("gui", ""), ("gui", "MainViewModel.cs"),
+    ]
+
+
+def test_branch_requests_are_bound_and_cannot_be_dropped():
+    record, wire = capture_now()
+    args = {"symptom": "  CRASH before NULL  "}
+    matching = [item for item in record["prompts"] if item["request"]["params"] == {
+        "name": "investigate", "arguments": args,
+    }]
+    branch, = matching
+    assert branch["response"]["id"] == branch["request"]["id"]
+    record["prompts"].remove(branch)
+    with pytest.raises(ValueError, match="prompt requests are not exactly the variants"):
+        verify_capture(record, wire.exchanges)
+
+
+@pytest.mark.parametrize(("change", "finding"), [
+    ("wrong-branch", "missing line: ## NullReferenceException Investigation"),
+    ("mixed-branches", "unexpected line: ## App Crash Investigation"),
+    ("wrong-literal", 'missing reference: add_breakpoint(file="...", line=<assignment_line>)'),
+    ("unpublished-argument", 'reference uses unpublished arguments: add_breakpoint(file='),
+    (None, None),
+])
+def test_branch_witness_rejects_substituted_signs_and_unpublished_references(change, finding):
+    catalog = server_catalog()
+    properties = {"file": {}, "line": {}}
+    if change == "unpublished-argument":
+        del properties["line"]
+    catalog["tools"]["add_breakpoint"] = {"inputSchema": {"properties": properties}}
+    right = "## NullReferenceException Investigation"
+    wrong = "## App Crash Investigation"
+    call = 'add_breakpoint(file="...", line=<assignment_line>)'
+
+    def mutate(method, params, reply):
+        if method == "prompts/get" and params.get("arguments") == {"symptom": "  CRASH before NULL  "}:
+            heading = {"wrong-branch": wrong, "mixed-branches": right + "\n" + wrong}.get(change, right)
+            literal = call.replace("assignment_line", "later_line") if change == "wrong-literal" else call
+            reply["result"]["messages"] = [{"role": "user", "content": {
+                "type": "text", "text": f"{heading}\n{literal}\n",
+            }}]
+        return reply
+
+    record, _ = capture_now(catalog, mutate=mutate)
+    params = {"name": "investigate", "arguments": {"symptom": "  CRASH before NULL  "}}
+    observed, = [row for row in rendered(record)["prompts"] if row["params"] == params]
+    branch = observe_prompt_branch(observed, catalog_view(catalog), (right,), (call,), (wrong,))
+    if finding is None:
+        reference, = branch["references"]
+        assert not branch["findings"]
+        assert reference["call"] == call and reference["arguments"] == ["file", "line"]
+        assert branch["requestId"] == observed["response"]["id"]
+    else:
+        assert any(issue.startswith(finding) for issue in branch["findings"])
 
 
 def test_relabeling_a_record_cannot_claim_another_obligation():

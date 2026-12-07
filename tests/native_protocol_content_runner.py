@@ -1116,7 +1116,9 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results, live_bre
         counts["reference"] == released,
         f"the installed reference is not the pinned release catalog: {counts['reference']}",
     )
-    report = content.compare(recorded["reference"]["capture"], recorded["candidate"]["capture"])
+    report = content.compare(
+        recorded["reference"]["capture"], recorded["candidate"]["capture"], check_branches=True
+    )
     pair.save(output / "comparison.json", report)
     started = {side: row["peerProcesses"] + live_breakpoints["peerProcesses"][side]
                + mux_results[side]["processCount"] for side, row in recorded.items()}

@@ -309,7 +309,7 @@ def test_full_job_reports_the_breakpoint_wire_alongside_existing_resources(
     monkeypatch.setattr(runner.negotiation, "capture", negotiate)
     monkeypatch.setattr(runner, "capture", capture)
     monkeypatch.setattr(runner, "capture_mux", lambda *args: {"staged": {}, "sides": mux})
-    monkeypatch.setattr(runner.content, "compare", lambda *args: report)
+    monkeypatch.setattr(runner.content, "compare", lambda *args, **kwargs: report)
     monkeypatch.setattr(runner, "release_counts", lambda catalog: {key: len(value) for key, value in catalog.items()})
     lifecycle_deliveries = {label: {"start": list(runner.active_stage.STAGE_URIS)} for label in runner.SIDES}
     if candidate_updates == "state-silent":
