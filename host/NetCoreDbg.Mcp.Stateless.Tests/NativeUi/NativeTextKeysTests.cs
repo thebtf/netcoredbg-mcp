@@ -48,16 +48,69 @@ public sealed class NativeTextKeysTests
 
     [Theory]
     [InlineData(true, "VirtualKey:0011:down Unicode:002B:down Unicode:002B:up VirtualKey:0011:up Unicode:0073:down Unicode:0073:up")]
-    [InlineData(false, "VirtualKey:0011:down VirtualKey:0010:down VirtualKey:0053:down VirtualKey:0053:up VirtualKey:0010:up VirtualKey:0011:up")]
+    [InlineData(false, "VirtualKey:0011:down VirtualKey:0010:down LayoutVirtualKey:0053:down LayoutVirtualKey:0053:up VirtualKey:0010:up VirtualKey:0011:up")]
     public void Shortcut_AppliesReleasedProfileGrammar(bool primary, string expected)
     {
         var plan = Parse("ui_send_keys", primary, """{"keys":"^+s"}""");
         var events = new List<string>();
-        Execute(plan, () => { }, (_, _) => false, (encoding, key, up) => events.Add(Packet(encoding, key, up)), _ => { });
+        Execute(plan, () => { }, (_, _) => false, (encoding, key, up) => events.Add(Packet(encoding, key, up)), _ => { }, ShortcutLayout);
         Assert.Equal(expected.Split(' '), events);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(primary ? """{"sent":true,"keys":"Ctrl++s","method":"bridge"}""" :
             """{"sent":"^+s","method":"element_search"}"""), Reply(plan)));
     }
+
+    [Theory]
+    [InlineData("^s", "11+ 53+ 53- 11-")]
+    [InlineData("^S", "11+ 10+ 53+ 53- 10- 11-")]
+    [InlineData("^^+S", "11+ 10+ 53+ 53- 10- 11-")]
+    [InlineData("^(Ss)", "11+ 10+ 53+ 53- 10- 53+ 53- 11-")]
+    [InlineData("^%€", "11+ 12+ 45+ 45- 12- 11-")]
+    [InlineData("%€", "12+ 11+ 45+ 45- 11- 12-")]
+    [InlineData("^{}}", "11+ 10+ DD+ DD- 10- 11-")]
+    public void FallbackShortcut_ReleasesOnlyItsOwnModifiersAndPreservesCharacterCase(string keys, string expected)
+    {
+        var plan = Parse("ui_send_keys", false, JsonSerializer.Serialize(new { keys }));
+        var events = new List<string>();
+        Execute(plan, () => { }, (_, _) => false, (encoding, key, up) =>
+        {
+            Assert.NotEqual("Unicode", encoding);
+            events.Add($"{key:X2}{(up ? '-' : '+')}");
+        }, _ => { }, ShortcutLayout);
+        Assert.Equal(expected.Split(' '), events);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0x00FF)]
+    [InlineData(0)]
+    [InlineData(0x0841)]
+    public void FallbackShortcut_InvalidLaterMappingRefusesTheWholeBatchBeforeInput(int mapping)
+    {
+        var plan = Parse("ui_send_keys_batch", false, """{"keys":["^s","^雪"]}""");
+        var events = new List<string>();
+        Assert.Throws<InvalidOperationException>(() => Execute(plan, () => { }, (_, _) => false,
+            (encoding, key, up) => events.Add(Packet(encoding, key, up)), _ => { },
+            ch => ch == '雪' ? (short)mapping : ShortcutLayout(ch)));
+        Assert.Empty(events);
+    }
+
+    [Fact]
+    public void FallbackShortcut_FocusLossReleasesDerivedAndExplicitKeysWithoutDeliveringTheShortcut()
+    {
+        var plan = Parse("ui_send_keys_focused", false, """{"keys":"^S"}""");
+        var events = new List<string>();
+        var admitted = 0;
+        Assert.Throws<InvalidOperationException>(() => Execute(plan, () =>
+        {
+            if (++admitted == 3) throw new InvalidOperationException("focus changed");
+        }, (_, _) => false, (encoding, key, up) => events.Add(Packet(encoding, key, up)), _ => { }, ShortcutLayout));
+        Assert.Equal(new[] { "VirtualKey:0011:down", "VirtualKey:0010:down", "VirtualKey:0010:up", "VirtualKey:0011:up" }, events);
+    }
+
+    private static short ShortcutLayout(char ch) => ch switch
+    {
+        's' => 0x0053, 'S' => 0x0153, '€' => 0x0645, '}' => 0x01DD, _ => -1,
+    };
 
     [Fact]
     public void FocusLostAfterOneChord_ReleasesOnlyOwnedKeysAndDoesNotReplay()
@@ -115,7 +168,8 @@ public sealed class NativeTextKeysTests
 
     private static string Packet(string encoding, ushort key, bool up) => $"{encoding}:{key:X4}:{(up ? "up" : "down")}";
 
-    private static void Execute(object plan, Action admit, Func<string, ushort, bool> alreadyDown, Action<string, ushort, bool> send, Action<int> wait)
+    private static void Execute(object plan, Action admit, Func<string, ushort, bool> alreadyDown, Action<string, ushort, bool> send, Action<int> wait,
+        Func<char, short>? mapShortcut = null)
     {
         var method = Contract.GetMethod("Execute", Static)!;
         var types = method.GetParameters();
@@ -130,7 +184,7 @@ public sealed class NativeTextKeysTests
         }
         try
         {
-            method.Invoke(null, [plan, admit, Adapt(alreadyDown, types[2].ParameterType), Adapt(send, types[3].ParameterType), wait]);
+            method.Invoke(null, [plan, admit, Adapt(alreadyDown, types[2].ParameterType), Adapt(send, types[3].ParameterType), wait, mapShortcut]);
         }
         catch (TargetInvocationException error) when (error.InnerException is not null)
         {

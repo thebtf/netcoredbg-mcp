@@ -3,7 +3,10 @@ import asyncio
 import pytest
 
 from .native_scoped_keys_consumer import EDITOR, pair
-from .native_text_keys_consumer import EDITOR_LABEL, SCOPE, TOOLS, fallback_title_probe, received, unchanged_decoy, unicode_pairs
+from .native_text_keys_consumer import (
+    EDITOR_LABEL, SCOPE, SHORTCUT_SCOPE, TARGETED, TOOLS, fallback_shortcut_probe, fallback_title_probe, received,
+    unchanged_decoy, unicode_pairs,
+)
 from .native_window_discovery_consumer import ObservationError
 from .native_window_read_pair import candidate_reference_frameworks
 from .test_native_scoped_keys_consumer import packets
@@ -22,6 +25,53 @@ def test_text_keys_hosted_selector_runs_only_the_three_names_in_selected_profile
         candidate_reference_frameworks('NCD-032', ('ui_key_sequence',), ('primary', 'fallback'), ('wpf',), SCOPE, None)
     with pytest.raises(ValueError, match='all three native sends'):
         candidate_reference_frameworks('NCD-032', TOOLS, ('primary',), ('wpf',), SCOPE, None)
+
+
+@pytest.mark.parametrize('profiles, framework, tools', [
+    (('primary',), 'wpf', (TARGETED,)),
+    (('primary', 'fallback'), 'wpf', (TARGETED,)),
+    (('fallback',), 'avalonia', (TARGETED,)),
+    (('fallback',), 'wpf', TOOLS),
+])
+def test_shortcut_scope_refuses_other_profiles_frameworks_or_tools(profiles, framework, tools):
+    assert candidate_reference_frameworks('NCD-032', (TARGETED,), ('fallback',), ('wpf',), SHORTCUT_SCOPE, None) == ()
+    with pytest.raises(ValueError, match='only the installed WPF fallback targeted tool'):
+        candidate_reference_frameworks('NCD-032', tools, profiles, (framework,), SHORTCUT_SCOPE, None)
+
+
+@pytest.mark.parametrize('result', ['delivered', 'folded-case', 'replayed'])
+def test_shortcut_witness_rejects_the_old_command_or_a_replay(result):
+    before = dict(hwnd='100', foreground='100', focus=EDITOR, text='', nextText='', shortcutCommands=[0, 0], packets=[])
+    shifted = [(0x11, 0x1D, False, True), (0x10, 0x2A, False, True),
+               *pair(0x53, 0x1F), (0x10, 0x2A, False, False), (0x11, 0x1D, False, False)]
+    plain = [(0x11, 0x1D, False, True), *pair(0x53, 0x1F), (0x11, 0x1D, False, False)]
+
+    class ShortcutWire(FakeWire):
+        async def _result(self, method, params):
+            assert (method, params['name']) == ('tools/call', TARGETED)
+            return self._ok({'sent': params['arguments']['keys'], 'method': 'element_search'})
+
+    shifted_state = dict(before, shortcutCommands=[0, 1], packets=observed(shifted, focus=EDITOR))
+    both = dict(shifted_state, shortcutCommands=[1, 1], packets=observed(shifted + plain, focus=EDITOR))
+    if result == 'replayed':
+        both['packets'] = observed(shifted + plain + plain, focus=EDITOR)
+    elif result == 'folded-case':
+        shifted_state = dict(before, shortcutCommands=[1, 0], packets=observed(plain, focus=EDITOR))
+
+    async def observe(label, *, fresh):
+        assert fresh
+        return shifted_state if label == 'shortcut-^S' else both
+
+    wire = ShortcutWire()
+    probe = fallback_shortcut_probe(wire, observe, before)
+    if result == 'delivered':
+        assert asyncio.run(probe)[0] == both
+    else:
+        with pytest.raises(ObservationError, match='wrong command|wrong packet count'):
+            asyncio.run(probe)
+    assert [request['params']['arguments']['keys'] for request in wire.requests] == (
+        ['^S'] if result == 'folded-case' else ['^S', '^s']
+    )
 
 
 @pytest.mark.parametrize('result', ['delivered', 'refused', 'focus-changed'])

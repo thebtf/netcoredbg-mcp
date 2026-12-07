@@ -7,7 +7,7 @@ internal static class SignedKeyboardInput
     private const uint InputKeyboard = 1;
     private const uint ExtendedKey = 0x0001, KeyUp = 0x0002, Unicode = 0x0004, ScanCode = 0x0008;
 
-    internal enum Encoding { VirtualKey, KeypadEnter, Unicode }
+    internal enum Encoding { VirtualKey, KeypadEnter, Unicode, LayoutVirtualKey }
     internal readonly record struct Key(ushort Value, Encoding Encoding = Encoding.VirtualKey);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -58,11 +58,13 @@ internal static class SignedKeyboardInput
     private static Input Packet(Key key, bool up)
     {
         bool unicode = key.Encoding == Encoding.Unicode;
+        bool useLayout = key.Encoding == Encoding.LayoutVirtualKey;
         bool extended = key.Encoding == Encoding.KeypadEnter || !unicode && key.Value is
             0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2D or 0x2E or 0x5B or 0x6F or 0xA3 or 0xA5;
         return new Input { Type = InputKeyboard, Union = new Payload { Keyboard = new KeyboardPacket {
-            Scan = unicode ? key.Value : (ushort)MapVirtualKey(key.Value, 0),
-            Flags = (unicode ? Unicode : ScanCode) | (extended ? ExtendedKey : 0) | (up ? KeyUp : 0),
+            VirtualKey = useLayout ? key.Value : (ushort)0,
+            Scan = unicode ? key.Value : useLayout ? (ushort)0 : (ushort)MapVirtualKey(key.Value, 0),
+            Flags = (unicode ? Unicode : useLayout ? 0u : ScanCode) | (extended ? ExtendedKey : 0) | (up ? KeyUp : 0),
             ExtraInfo = InputSignature.RunnerInputSignatureIntPtr,
         } } };
     }

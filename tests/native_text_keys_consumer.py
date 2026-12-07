@@ -8,6 +8,7 @@ from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, cal
 
 SCOPE = 'owned-text-keys'
 LONG_BATCH_SCOPE = 'owned-text-long-batch'
+SHORTCUT_SCOPE = 'fallback-text-shortcut'
 TARGETED, FOCUSED, BATCH = TOOLS = ('ui_send_keys', 'ui_send_keys_focused', 'ui_send_keys_batch')
 NEXT = 'ScopedKeysNext'
 EDITOR_LABEL = 'Owned keyboard editor'
@@ -90,9 +91,31 @@ async def long_batch(wire, observe, foreign, before, other, identity, recorder, 
     return recorder
 
 
-async def journey(wire, fixture, directory, decoy_directory, framework, side, *, profile='primary', long_only=False):
+async def fallback_shortcut_probe(wire, observe, before):
+    require(before['shortcutCommands'] == [0, 0], 'shortcut commands fired before delivery')
+    ctrl, shift, key = pair(0x11, 0x1D), pair(0x10, 0x2A), pair(0x53, None)
+    calls, deliveries = [], []
+    for keys, commands, expected in (('^S', [0, 1], ctrl[:1] + shift[:1] + key + shift[1:] + ctrl[1:]),
+                                     ('^s', [1, 1], ctrl[:1] + key + ctrl[1:])):
+        sent = await call(wire, TARGETED, {'automation_id': EDITOR, 'control_type': 'Edit', 'keys': keys})
+        after = await observe('shortcut-' + keys, fresh=True)
+        require(not sent.error and sent.body == {'sent': keys, 'method': 'element_search'},
+                f'fallback shortcut {keys} failed: {sent.envelope}')
+        require(after['shortcutCommands'] == commands,
+                f'fallback shortcut {keys} invoked the wrong command: {after["shortcutCommands"]}')
+        require(after['foreground'] == before['hwnd'] and after['focus'] == EDITOR and
+                all(after[field] == before[field] for field in ('text', 'nextText')),
+                f'fallback shortcut {keys} changed the receiver or text')
+        deliveries.append(received(before, after, EDITOR, expected))
+        calls.append(sent)
+        before = after
+    return before, deliveries, calls
+
+
+async def journey(wire, fixture, directory, decoy_directory, framework, side, *, profile='primary', long_only=False, shortcut_only=False):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_directory, 'wrong text keys fixture cell')
     primary = profile == 'primary'
+    require(not shortcut_only or not primary, 'shortcut proof requires the fallback route')
     recorder = Recorder(framework, side, profile)
     decoy = DecoyOracle(decoy_directory)
     snapshot = KeyboardSnapshotOracle(directory)
@@ -128,7 +151,8 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
 
     start = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                        'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False, 'env': {
-                           'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1'}})
+                           'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1',
+                           **({'NATIVE_DISCOVERY_SHORTCUT_COMMANDS': '1'} if shortcut_only else {})}})
     require(not start.error and start.body.get('success') is True, 'the owned text fixture did not start')
     before = await observe('text-before')
     state = await call(wire, 'get_debug_state')
@@ -137,6 +161,15 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     if not primary:
         before = await observe('fallback-before-exact-id', fresh=True)
         require(before['foreground'] == hwnd, 'the fallback receiver was not already foreground')
+
+    if shortcut_only:
+        after, deliveries, calls = await fallback_shortcut_probe(wire, observe, before)
+        unchanged_decoy(other, await foreign('shortcut-after'))
+        require(await observe('shortcut-settled', fresh=True) == after, 'a shortcut was replayed')
+        recorder.record('tool:' + TARGETED, 'uppercase and lowercase invoked distinct fallback commands on the same editor',
+                        {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd, 'commands': after['shortcutCommands'],
+                         'deliveries': deliveries}, calls)
+        return recorder
 
     if long_only:
         before = await observe('long-batch-before', fresh=True)
@@ -229,7 +262,10 @@ if __name__ == '__main__':
 
     from .native_window_read_pair import run
 
-    long_only = os.environ['PARITY_MODE'] == LONG_BATCH_SCOPE
-    scope = LONG_BATCH_SCOPE if long_only else SCOPE
-    run('NCD-032', (BATCH,) if long_only else TOOLS, partial(journey, long_only=long_only),
-        fallback=partial(journey, profile='fallback', long_only=long_only), candidate_slice=scope, scope=scope)
+    scope = os.environ['PARITY_MODE']
+    long_only = scope == LONG_BATCH_SCOPE
+    shortcut_only = scope == SHORTCUT_SCOPE
+    tools = (TARGETED,) if shortcut_only else (BATCH,) if long_only else TOOLS
+    run('NCD-032', tools, partial(journey, long_only=long_only),
+        fallback=partial(journey, profile='fallback', long_only=long_only, shortcut_only=shortcut_only),
+        candidate_slice=scope, scope=scope)

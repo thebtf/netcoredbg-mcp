@@ -66,7 +66,8 @@ def diagnostic_profiles(selection):
 def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
     require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
                                 "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click", "element-gestures",
-                                "owned-drag", "drag-modifier-drift", "scoped-keys", "owned-text-keys", "owned-text-long-batch"),
+                                "owned-drag", "drag-modifier-drift", "scoped-keys", "owned-text-keys", "owned-text-long-batch",
+                                "fallback-text-shortcut"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
@@ -89,6 +90,9 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
         require(card == "NCD-032" and profiles in (("primary", "fallback"), ("primary",), ("fallback",)) and
                 frameworks == ("wpf",) and tuple(tools) == ("ui_send_keys_batch",),
                 "long text batch requires only the installed WPF batch tool")
+    if candidate_slice == "fallback-text-shortcut":
+        require(card == "NCD-032" and profiles == ("fallback",) and frameworks == ("wpf",) and tuple(tools) == ("ui_send_keys",),
+                "fallback shortcut requires only the installed WPF fallback targeted tool")
     if candidate_slice == "element-gestures":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and
                 tuple(tools) == ("ui_right_click", "ui_double_click"),
@@ -133,7 +137,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     mode = env["PARITY_MODE"]
     theme_effects = card == "NCD-032" and scope == "theme-effects"
     scoped_keys = card == "NCD-032" and scope in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary") and candidate_slice == "scoped-keys"
-    text_keys = card == "NCD-032" and scope == candidate_slice and scope in ("owned-text-keys", "owned-text-long-batch")
+    text_keys = card == "NCD-032" and scope == candidate_slice and scope in ("owned-text-keys", "owned-text-long-batch", "fallback-text-shortcut")
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
@@ -204,7 +208,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click", "element-gestures",
-                                               "owned-drag", "drag-modifier-drift", "scoped-keys", "owned-text-keys", "owned-text-long-batch") else
+                                               "owned-drag", "drag-modifier-drift", "scoped-keys", "owned-text-keys", "owned-text-long-batch",
+                                               "fallback-text-shortcut") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))

@@ -17,7 +17,7 @@ internal sealed class KeyboardScene
     private readonly TextBox _editor = new() { AcceptsReturn = true, Height = 45, TabIndex = 1 };
     private readonly TextBox _next = new() { Height = 24, TabIndex = 2 };
     private readonly MenuItem _parent = new() { Header = "Actions" };
-    private int _submenuInvocations;
+    private int _submenuInvocations, _plainSave, _shiftedSave;
     private nint _main;
     private nint _sibling;
     private readonly List<Packet> _siblingPackets = [];
@@ -43,9 +43,21 @@ internal sealed class KeyboardScene
         panel.Children.Add(menu);
         panel.Children.Add(_editor);
         panel.Children.Add(_next);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SHORTCUT_COMMANDS") == "1")
+        {
+            BindShortcut(ModifierKeys.Control, () => _plainSave++);
+            BindShortcut(ModifierKeys.Control | ModifierKeys.Shift, () => _shiftedSave++);
+        }
         var disabled = new TextBox { IsEnabled = false, Height = 24 };
         AutomationProperties.SetAutomationId(disabled, "ScopedKeysDisabled");
         panel.Children.Add(disabled);
+    }
+
+    private void BindShortcut(ModifierKeys modifiers, Action run)
+    {
+        var command = new RoutedCommand();
+        _editor.InputBindings.Add(new KeyBinding(command, Key.S, modifiers));
+        _editor.CommandBindings.Add(new CommandBinding(command, (_, _) => run()));
     }
 
     internal void Bind(Window window)
@@ -124,6 +136,7 @@ internal sealed class KeyboardScene
         ["nextText"] = _next.Text,
         ["submenuOpen"] = _parent.IsSubmenuOpen,
         ["submenuInvocations"] = _submenuInvocations,
+        ["shortcutCommands"] = new JsonArray(_plainSave, _shiftedSave),
         ["packets"] = JsonSerializer.SerializeToNode(_packets, PacketJson),
         ["sibling"] = _sibling == 0 ? null : new JsonObject
         {

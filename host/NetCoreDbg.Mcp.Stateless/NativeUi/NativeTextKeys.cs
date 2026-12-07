@@ -21,10 +21,16 @@ internal static class NativeTextKeys
     internal const string FocusedSchema = """{"properties":{"keys":{"title":"Keys","type":"string"}},"required":["keys"],"title":"ui_send_keys_focusedArguments","type":"object"}""";
     internal const string BatchSchema = """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"delay_ms":{"default":50,"title":"Delay Ms","type":"integer"},"keys":{"items":{"type":"string"},"title":"Keys","type":"array"}},"required":["keys"],"title":"ui_send_keys_batchArguments","type":"object"}""";
 
-    internal sealed record Chord(Key[] Modifiers, Key[] Keys);
+    private static readonly Key[] LayoutModifiers = [new(0x10), new(0x11), new(0x12)];
+
+    internal readonly record struct Stroke(Key Key, char? LayoutCharacter = null, int RequiredModifiers = 0);
+    internal sealed record Chord(Key[] Modifiers, Stroke[] Keys);
     internal sealed record Entry(string Rendered, List<Chord> Chords);
     internal sealed record Plan(string Tool, bool Primary, bool Flash, string[] Source, int Delay, Entry[] Entries)
     {
+        internal bool RequiresLayout => !Primary && Entries.Any(entry =>
+            entry.Chords.Any(chord => chord.Keys.Any(stroke => stroke.LayoutCharacter.HasValue)));
+
         internal JsonObject Reply(long flashMs)
         {
             if (!Primary) return Tool switch
@@ -133,7 +139,7 @@ internal static class NativeTextKeys
             {
                 var end = keys.IndexOf(')', i + 1);
                 if (end < 0) throw new ArgumentException($"Unclosed parenthesis in key sequence at position {i}");
-                chords.Add(new(modifiers, keys[(i + 1)..end].Select(c => Literal(c, shortcut: true)).ToArray()));
+                chords.Add(new(modifiers, keys[(i + 1)..end].Select(c => Literal(c, primary, shortcut: true)).ToArray()));
                 i = end + 1;
                 continue;
             }
@@ -144,13 +150,13 @@ internal static class NativeTextKeys
                     while (i < keys.Length && keys[i] != '{' && Modifier(keys[i]) is null) i++;
                 var text = keys[firstChar..i];
                 rendered.Append(text);
-                chords.Add(new(modifiers, text.Select(c => Literal(c, modifiers.Length != 0)).ToArray()));
+                chords.Add(new(modifiers, text.Select(c => Literal(c, primary, modifiers.Length != 0)).ToArray()));
                 continue;
             }
             if ((modifiers.Length == 0 || !primary) && keys.AsSpan(i).StartsWith("{}}", StringComparison.Ordinal))
             {
                 rendered.Append('}');
-                chords.Add(new(modifiers, [Literal('}', shortcut: false)]));
+                chords.Add(new(modifiers, [Literal('}', primary, !primary && modifiers.Length != 0)]));
                 i += 3;
                 continue;
             }
@@ -163,20 +169,21 @@ internal static class NativeTextKeys
             {
                 if (modifiers.Length == 0) rendered.Append('{').Append(token).Append('}');
                 else rendered.Append(token);
-                chords.Add(new(modifiers, [named]));
+                chords.Add(new(modifiers, [new Stroke(named)]));
             }
             else if (token.Length == 1 && "+^%{}()~".Contains(token[0]) || primary && modifiers.Length != 0)
             {
                 rendered.Append(token);
-                chords.Add(new(modifiers, token.Select(c => Literal(c, modifiers.Length != 0 && token.Length == 1)).ToArray()));
+                chords.Add(new(modifiers, token.Select(c => Literal(c, primary, modifiers.Length != 0 && token.Length == 1)).ToArray()));
             }
             else throw new ArgumentException($"Unknown special key: {{{token}}}");
         }
         return new Entry(rendered.ToString(), chords);
     }
 
-    private static Key Literal(char ch, bool shortcut) => shortcut && char.IsAsciiLetterOrDigit(ch)
-        ? new(char.ToUpperInvariant(ch)) : new(ch, Encoding.Unicode);
+    private static Stroke Literal(char ch, bool primary, bool shortcut) => shortcut && !primary
+        ? new(default, LayoutCharacter: ch)
+        : new(shortcut && char.IsAsciiLetterOrDigit(ch) ? new(char.ToUpperInvariant(ch)) : new(ch, Encoding.Unicode));
 
     private static Key? Named(string token, bool primary)
     {
@@ -187,7 +194,31 @@ internal static class NativeTextKeys
             "BKSP" or "BS" => new Key(0x08), _ => null };
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThreadInfo
+    {
+        internal uint Size, Flags;
+        internal nint Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+        internal int Left, Top, Right, Bottom;
+    }
+
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] private static extern nint GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern short VkKeyScanExW(char character, nint layout);
+
+    private static (nint Focus, uint Thread, nint Layout)? RecipientLayout(nint hwnd, int pid)
+    {
+        var info = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
+        if (!GetGUIThreadInfo(0, ref info) || info.Focus == 0 || GetAncestor(info.Focus, 2) != hwnd) return null;
+        var thread = GetWindowThreadProcessId(info.Focus, out var owner);
+        if (thread == 0 || owner != (uint)pid) return null;
+        var layout = GetKeyboardLayout(thread);
+        return layout != 0 ? (info.Focus, thread, layout) : null;
+    }
 
     internal static int Exchange(Plan plan, bool targeted, nint hwnd, int pid, JsonObject window,
         Func<IUIAutomationElement> readRoot, Func<IUIAutomationElement, bool> rootBound,
@@ -244,10 +275,13 @@ internal static class NativeTextKeys
         bool HasFocus() => HoldsRoot(readRoot()) && IsReceiver(readFocus());
         bool ObserveFocus() => Task.Run(HasFocus).WaitAsync(TimeSpan.FromMilliseconds(350), token).GetAwaiter().GetResult();
         void Wait(int ms) => Task.Delay(ms, token).GetAwaiter().GetResult();
+        (nint Focus, uint Thread, nint Layout)? layout = null;
         void Admit()
         {
             if (!InFront() || !ObserveFocus() || !InFront())
                 throw new InvalidOperationException("The original window or control lost keyboard focus before the next key down.");
+            if (layout is not null && RecipientLayout(hwnd, pid) != layout)
+                throw new InvalidOperationException("The original receiver keyboard layout changed before the next key down.");
         }
         string? failure = null;
         try
@@ -276,6 +310,15 @@ internal static class NativeTextKeys
                 var settle = Stopwatch.StartNew();
                 while (InFront() && !ObserveFocus() && settle.ElapsedMilliseconds < 350) Wait(10);
             }
+            Func<char, short>? mapShortcut = null;
+            if (plan.RequiresLayout)
+            {
+                Admit();
+                var original = RecipientLayout(hwnd, pid) ??
+                    throw new InvalidOperationException("The original receiver keyboard layout could not be verified.");
+                layout = original;
+                mapShortcut = ch => VkKeyScanExW(ch, original.Layout);
+            }
             Execute(plan, Admit, SignedKeyboardInput.IsDown, (key, up) =>
             {
                 if (!up)
@@ -284,7 +327,7 @@ internal static class NativeTextKeys
                     attemptedInput = true;
                 }
                 SignedKeyboardInput.Send(key, up);
-            }, Wait);
+            }, Wait, mapShortcut);
             if (flash) Wait(30);
         }
         catch (Exception error) when (error is not OutOfMemoryException) { failure = error.Message; }
@@ -314,8 +357,27 @@ internal static class NativeTextKeys
     private static bool SameFocus(int[]? original, int[]? current) => original is null ? current is null :
         current is not null && original.AsSpan().SequenceEqual(current);
 
-    internal static void Execute(Plan plan, Action admit, Func<Key, bool> keyDown, Action<Key, bool> send, Action<int> wait)
+    private static Stroke ResolveShortcut(Stroke stroke, Func<char, short>? mapShortcut)
     {
+        if (stroke.LayoutCharacter is not { } ch) return stroke;
+        var mapping = char.IsSurrogate(ch) ? -1 : mapShortcut?.Invoke(ch) ?? -1;
+        var key = (ushort)(mapping & 0xFF);
+        var modifiers = mapping >> 8;
+        if (key is 0 or 0x10 or 0x11 or 0x12 or 0xFF || (modifiers & ~7) != 0)
+            throw new InvalidOperationException($"The receiver keyboard layout cannot map shortcut character U+{(int)ch:X4}.");
+        return new(new Key(key, Encoding.LayoutVirtualKey), RequiredModifiers: modifiers);
+    }
+
+    internal static void Execute(Plan plan, Action admit, Func<Key, bool> keyDown, Action<Key, bool> send, Action<int> wait,
+        Func<char, short>? mapShortcut)
+    {
+        var entries = plan.RequiresLayout ? plan.Entries.Select(entry => entry with
+        {
+            Chords = entry.Chords.Select(chord => chord with
+            {
+                Keys = chord.Keys.Select(stroke => ResolveShortcut(stroke, mapShortcut)).ToArray(),
+            }).ToList(),
+        }).ToArray() : plan.Entries;
         var owed = new List<Key>(4);
         var settleBeforeNext = false;
         void Down(Key key)
@@ -334,21 +396,25 @@ internal static class NativeTextKeys
         }
         try
         {
-            for (var i = 0; i < plan.Entries.Length; i++)
+            for (var i = 0; i < entries.Length; i++)
             {
                 if (i > 0 && plan.Delay > 0)
                 {
                     wait(settleBeforeNext ? Math.Max(plan.Delay, 30) : plan.Delay);
                     settleBeforeNext = false;
                 }
-                foreach (var chord in plan.Entries[i].Chords)
+                foreach (var chord in entries[i].Chords)
                 {
                     foreach (var modifier in chord.Modifiers) Down(modifier);
-                    foreach (var key in chord.Keys)
+                    foreach (var stroke in chord.Keys)
                     {
-                        Down(key);
-                        Up();
-                        settleBeforeNext = key.Encoding != Encoding.Unicode;
+                        if (stroke.RequiredModifiers != 0)
+                            for (var bit = 0; bit < LayoutModifiers.Length; bit++)
+                                if ((stroke.RequiredModifiers & (1 << bit)) != 0 && !owed.Contains(LayoutModifiers[bit]))
+                                    Down(LayoutModifiers[bit]);
+                        Down(stroke.Key);
+                        while (owed.Count > chord.Modifiers.Length) Up();
+                        settleBeforeNext = stroke.Key.Encoding != Encoding.Unicode;
                     }
                     while (owed.Count != 0) Up();
                 }
