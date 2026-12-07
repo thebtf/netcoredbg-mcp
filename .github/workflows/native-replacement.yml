@@ -19,6 +19,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-winforms-navigation' && 'MCP rendered Debug GUI on an owned WinForms window / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-wpf-invoke' && 'MCP rendered Debug GUI InvokePattern on an owned WPF window / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-wpf-provider' && 'MCP rendered Debug GUI provider actions on an owned WPF window / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-clipboard' && 'MCP rendered Debug GUI clipboard / NCD-043' ||
       inputs.card == 'NCD-043' && 'MCP content diagnostic / NCD-043' ||
       inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
@@ -170,6 +171,7 @@ on:
             prompt-winforms-navigation,
             prompt-wpf-invoke,
             prompt-wpf-provider,
+            prompt-clipboard,
           ]
         default: full
       mcp_console_cases:
@@ -947,7 +949,9 @@ jobs:
   invalid-window-scope:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      ((inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey) && (inputs.scope != 'owned-reads' || inputs.mcp_platform != 'windows-x64')) ||
+      ((inputs.mcp_journey == 'prompt-clipboard' && (inputs.card != 'NCD-043' || inputs.scope != 'provider-clipboard' || inputs.mcp_platform != 'windows-x64')) ||
+      (inputs.card == 'NCD-043' && inputs.scope == 'provider-clipboard' && inputs.mcp_journey != 'prompt-clipboard') ||
+      (inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey) && (inputs.scope != 'owned-reads' || inputs.mcp_platform != 'windows-x64')) ||
       (contains(fromJSON('["prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey) && inputs.card != 'NCD-043') ||
       (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card) && !(inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey))) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
@@ -1369,12 +1373,13 @@ jobs:
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
+      (inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-clipboard' && inputs.scope == 'provider-clipboard' && inputs.mcp_platform == 'windows-x64') ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-043' && contains(fromJSON('["prompt-gui","prompt-winforms-navigation","prompt-wpf-invoke","prompt-wpf-provider"]'), inputs.mcp_journey) && inputs.scope == 'owned-reads' && inputs.mcp_platform == 'windows-x64') ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
       (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
-    runs-on: ${{ inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope) && 'windows-2025' || 'windows-latest' }}
+    runs-on: ${{ ((inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-clipboard') || (inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope))) && 'windows-2025' || 'windows-latest' }}
     timeout-minutes: ${{ inputs.snapshot_case == 'large' && 15 || (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
       - name: Check out the exact run source
@@ -1394,7 +1399,8 @@ jobs:
             throw 'NCD-030 qualification requires all provider profiles.'
           }
           $providerDiagnostic = $env:PARITY_MODE -in @('provider-fields','provider-reads','provider-read-close','provider-clipboard')
-          if (($providerDiagnostic -and $env:PARITY_CARD -ne 'NCD-033') -or
+          $promptClipboard = $env:PARITY_CARD -eq 'NCD-043' -and $env:PARITY_MODE -eq 'provider-clipboard'
+          if (($providerDiagnostic -and $env:PARITY_CARD -ne 'NCD-033' -and !$promptClipboard) -or
               ($env:PARITY_CARD -eq 'NCD-033' -and !$providerDiagnostic -and $env:PARITY_MODE -ne 'qualification')) {
             throw 'Invalid provider or clipboard qualification scope.'
           }
@@ -1677,7 +1683,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if (-not [Environment]::UserInteractive) { throw 'Provider fields require the hosted interactive desktop.' }
+          if (-not [Environment]::UserInteractive) {
+            if ($env:PARITY_CARD -eq 'NCD-043') { throw 'BLOCKED: an interactive hosted desktop was not identified.' }
+            throw 'Provider fields require the hosted interactive desktop.'
+          }
           $scratch = $env:PARITY_SCRATCH
           function Install-ProviderReference([string]$Root, [bool]$Maintained) {
             $env:PROVIDER_REFERENCE_SHA = if ($Maintained) { '67d1a515a6c2cee5b89f1798de95542d86b7558c' } else { '0532ba3b77daf7b1604d86d54c91b7a05a0d7e50' }
@@ -1730,7 +1739,7 @@ jobs:
         if: always() && startsWith(env.PARITY_MODE, 'provider-')
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.PARITY_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.PARITY_CARD == 'NCD-043' && 'diagnostic-NCD-043-prompt-clipboard' || env.PARITY_MODE }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.PARITY_SCRATCH }}/provider-fields
           if-no-files-found: warn
 
@@ -2044,7 +2053,7 @@ jobs:
     name: NCD-043 / ${{ matrix.platform }}
     env:
       NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'prompt-remaining-console' || inputs.mcp_journey == 'mux-active') && format('043-{0}', inputs.mcp_journey) || '043' }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-wpf-provider' && inputs.mcp_journey != 'prompt-step-console' && !(inputs.scope == 'preflight' && inputs.mcp_journey == 'prompt-remaining-console' && inputs.mcp_console_cases == 'trace')
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-wpf-provider' && inputs.mcp_journey != 'prompt-clipboard' && inputs.scope != 'provider-clipboard' && inputs.mcp_journey != 'prompt-step-console' && !(inputs.scope == 'preflight' && inputs.mcp_journey == 'prompt-remaining-console' && inputs.mcp_console_cases == 'trace')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:

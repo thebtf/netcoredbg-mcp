@@ -99,14 +99,22 @@ def observation(fallback, *, published):
     return read_fields
 
 
-def main(*, clipboard=False):
+def main(*, clipboard=False, prompt_bound=False):
     sha = os.environ["GITHUB_SHA"]
     scratch, work_root, output, ref = provider_locations("clipboard" if clipboard else "reads")
     if clipboard:
-        admission = json.loads((output / "host-admission.json").read_text(encoding="utf-8-sig"))
         from .native_provider_clipboard import require_host_admission
 
-        require_host_admission(admission, os.environ)
+        try:
+            if prompt_bound:
+                require(os.environ["GITHUB_JOB"] == "parity" and os.environ["PARITY_CARD"] == "NCD-043"
+                        and os.environ["PARITY_MODE"] == "provider-clipboard", "wrong prompt clipboard diagnostic scope")
+            admission = json.loads((output / "host-admission.json").read_text(encoding="utf-8-sig"))
+            require_host_admission(admission, os.environ)
+        except (OSError, KeyError, ValueError) as error:
+            if prompt_bound:
+                raise UnsafeToContinue("same-job hosted clipboard admission not proven") from error
+            raise
     else:
         output.mkdir()
     package, debugger, wheel = (Path(os.environ[key]).resolve(strict=True) for key in ("PARITY_PACKAGE", "PARITY_DEBUGGER", "PROVIDER_REFERENCE_WHEEL"))
@@ -126,7 +134,7 @@ def main(*, clipboard=False):
     reference = Path(sys.prefix) / "Scripts" / "netcoredbg-mcp.exe"
     pairs, failures = {}, {}
     close_only = os.environ["PARITY_MODE"] == "provider-read-close"
-    for profile in ("primary", "fallback"):
+    for profile in (("primary",) if prompt_bound else ("primary", "fallback")):
         fallback = profile == "fallback"
         parked = work_root / "parked-bridge.exe"
         if fallback:
@@ -144,7 +152,8 @@ def main(*, clipboard=False):
                     command, env = installed_entry(exe, env, fixture, bridge, output / f"{profile}-setup.json")
                 else:
                     command = [str(exe), "--project", str(fixture.parent)]
-                for lifecycle in (("attach",) if close_only else ("launch", "attach")):
+                lifecycles = ("launch",) if prompt_bound else ("attach",) if close_only else ("launch", "attach")
+                for lifecycle in lifecycles:
                     label = f"{side}-{profile}-{lifecycle}"
                     try:
                         async def witness_close(call, sample, directory, pid, first, record, facts):
@@ -156,7 +165,7 @@ def main(*, clipboard=False):
                         if clipboard:
                             from .native_provider_clipboard import observation as clipboard_observation
                             driver = clipboard_observation(fallback)
-                        answer = asyncio.run(run_cell(f"{side}-{profile}", lifecycle, command, env, debugger, bridge, fixture, work, output, read_fields=driver, expect_ui_helper=not close_only, clipboard=clipboard))
+                        answer = asyncio.run(run_cell(f"{side}-{profile}", lifecycle, command, env, debugger, bridge, fixture, work, output, read_fields=driver, expect_ui_helper=not close_only, clipboard=clipboard, prompt_name="debug-gui" if prompt_bound else None))
                     except UnsafeToContinue:
                         raise
                     except Exception as error:
@@ -169,7 +178,7 @@ def main(*, clipboard=False):
                     if close_only:
                         print(f"PROVIDER_REFERENCE_CLOSE {label}: target observed alive after stop and SDK close", flush=True)
                         continue
-                    count = (4 if fallback else 8) if clipboard else 6
+                    count = 2 if prompt_bound else (4 if fallback else 8) if clipboard else 6
                     if not clipboard and os.environ["PARITY_MODE"] == "qualification":
                         count += 1 if fallback else 2
                     require(len(answer) == count, f"missing installed cases in {label}")

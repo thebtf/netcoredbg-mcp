@@ -87,7 +87,11 @@ $admission = @{
     topologyEligible = $eligible; clipboardOpened = $false; accessorIdentitiesProven = $false
 }
 $admission | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'host-admission.json')
-if (!$eligible) { throw 'No existing hosted local interactive session was positively identified.' }
+if (!$eligible)
+{
+    if ($env:PARITY_CARD -ceq 'NCD-043') { throw 'BLOCKED: no existing hosted local interactive session was positively identified.' }
+    throw 'No existing hosted local interactive session was positively identified.'
+}
 if ($HostedAdmission)
 {
     Write-Host 'Hosted console topology observed. Clipboard and actual accessors were not exercised.'

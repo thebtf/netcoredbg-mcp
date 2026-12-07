@@ -111,7 +111,7 @@ async def restart_field(call, oracle, peer, target, old, record, facts):
     return replacement, after
 
 
-async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published, clipboard):
+async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published, clipboard, prompt_name):
     async def call(name, args):
         record({"method": "tools/call", "name": name, "arguments": args})
         try:
@@ -151,7 +151,12 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
                     continued = await call("continue_execution", {})
                     require(continued["state"] == "running", f"could not resume: {continued}")
                 await asyncio.sleep(.1)
-    first = await sample(oracle, attached.pid if attached else None)
+    try:
+        first = await sample(oracle, attached.pid if attached else None)
+    except TimeoutError as error:
+        if prompt_name:
+            raise UnsafeToContinue("the admitted WPF clipboard witness did not report") from error
+        raise
     require((first["target"], first["sibling"]) == ("initial target", "initial sibling"), "fixture not fresh")
     target = psutil.Process(first["pid"])
     require((target in peer.children(recursive=True)) == launched, "wrong target ownership")
@@ -171,7 +176,14 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
         if launched and os.environ["PARITY_MODE"] == "qualification":
             target, last = await restart_field(call, oracle, peer, target, last, record, facts)
     else:
-        last = await read_fields(call, sample, oracle, target.pid, first, record, facts)
+        prompt = {}
+        if prompt_name:
+            record({"method": "prompts/get", "params": {"name": prompt_name}})
+            async with asyncio.timeout(30):
+                result = await session.get_prompt(prompt_name)
+            prompt["prompt"] = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+            record({"prompt": prompt_name, "result": prompt["prompt"]})
+        last = await read_fields(call, sample, oracle, target.pid, first, record, facts, **prompt)
     stopped = await call("stop_debug", {})
     check_stop(stopped, launched=launched, published=published)
     if clipboard:
@@ -230,7 +242,7 @@ async def finish_cell(watcher, driver, existing, inventory, facts, output, label
         raise UnsafeToContinue(f"{label} process observation failed; inventory may be incomplete") from observer_error
 
 
-async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True, clipboard=False):
+async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True, clipboard=False, prompt_name=None):
     label = f"{side}-{lifecycle}"
     oracle = root / label
     oracle.mkdir()
@@ -298,7 +310,7 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                             cursors.add(cursor)
                         record({"schemas": matches})
                         require(len(matches) == len(wanted) and dict(matches) == wanted, "missing or incompatible advertised tool schema")
-                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, side.split("-", 1)[0] == "published", clipboard)
+                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, side.split("-", 1)[0] == "published", clipboard, prompt_name)
                 if attached:
                     (oracle / "post-close.marker").touch()
                     after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])
