@@ -3474,6 +3474,78 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement(bool holdDrain)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string muxA = "helper-owner-a";
+        const string muxB = "helper-owner-b";
+        var previousTimeout = Environment.GetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT");
+        Environment.SetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT", "1");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+                SupportsTerminate: true, SuppressLifecycleEvents: true));
+            harness.EnableLegacyCompat();
+            var started = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+            {
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
+            }, "helper-handoff-start", muxA).WaitAsync(ObservationTimeout));
+            Assert.True(started["data"]?["success"]?.GetValue<bool>());
+            var token = harness.LegacySessionId;
+            try
+            {
+                if (holdDrain)
+                {
+                    var ui = harness.UiOwner(token);
+                    var uiType = ui.GetType();
+                    uiType.GetField("_drainCompletion", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(ui, (Func<Task, Task>)(_ => release.Task));
+                    var identityType = uiType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneTargetIdentity", throwOnError: true)!;
+                    var identity = Activator.CreateInstance(identityType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                        binder: null, args: [1, "controlled-target", harness.Fixture.ExecutablePath, new string('0', 64), null, null], culture: null)!;
+                    using var cancellation = new CancellationTokenSource();
+                    var observe = uiType.GetMethod("ObserveAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var pending = Assert.IsAssignableFrom<Task<JsonObject>>(observe.Invoke(ui,
+                        [harness.Fixture.ExecutablePath, identity, 1L, 1, 1, (Func<bool>)(() => { cancellation.Cancel(); return true; }), cancellation.Token]));
+                    var outcome = await pending.WaitAsync(ObservationTimeout);
+                    Assert.Equal("UI_DISCOVERY_CLEANUP_UNCONFIRMED", outcome["code"]?.GetValue<string>());
+                    var retained = uiType.GetField("_pendingCleanup", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ui)!;
+                    var helper = Assert.IsType<Process>(retained.GetType().GetProperty("Process")!.GetValue(retained));
+                    Assert.True(helper.HasExited);
+                    var handle = helper.SafeHandle;
+                    var drains = Assert.IsAssignableFrom<Task>(uiType.GetField("_pendingDrains", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ui));
+                    var before = await harness.Fixture.ReadTranscriptAsync();
+                    await harness.ExpireLegacyOwnerForTestAsync();
+                    var denied = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(),
+                        "helper-handoff-denied", muxB).WaitAsync(ObservationTimeout));
+                    Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+                    Assert.Equal(before.Count, (await harness.Fixture.ReadTranscriptAsync()).Count);
+                    Assert.False(handle.IsClosed);
+                    release.TrySetResult();
+                    await drains.WaitAsync(ObservationTimeout);
+
+                    var transferred = Content(await harness.CallLegacyWithMetaAsync("clear_trace_log", new JsonObject(),
+                        "helper-handoff-transfer", muxB).WaitAsync(ObservationTimeout));
+                    Assert.Null(transferred["error"]);
+                    Assert.True(handle.IsClosed);
+                }
+                else await harness.ExpireLegacyOwnerForTestAsync();
+
+                var stopped = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(),
+                    "helper-handoff-stop", muxB).WaitAsync(ObservationTimeout));
+                Assert.Null(stopped["error"]);
+                Assert.Null(harness.OwnedSlot(token));
+            }
+            finally { release.TrySetResult(); }
+        }
+        finally { Environment.SetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT", previousTimeout); }
+    }
+
     [Fact]
     public async Task StopDebug_RealUiHelperDrainRetainsOwnerUntilRetry()
     {

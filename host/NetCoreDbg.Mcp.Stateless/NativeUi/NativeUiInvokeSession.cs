@@ -387,6 +387,12 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                 throw new InvalidOperationException("Owned UI helper cleanup is unconfirmed.");
     }
 
+    internal bool TryClearRetainedHelper()
+    {
+        lock (_gate)
+            return _pendingCleanup is null || (_pendingDrains.IsCompletedSuccessfully && TryFinishRetainedCleanup());
+    }
+
     private bool IsRetired()
     {
         lock (_gate)

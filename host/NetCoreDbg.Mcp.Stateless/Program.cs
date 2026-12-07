@@ -1168,9 +1168,11 @@ internal static partial class Program
                         launchCleanupClosing = _legacySessionId is { } ownedSession
                             && _ownedSlots.TryGetValue(ownedSession, out var ownership) && ownership.Slot.IsClosing;
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
-                        && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
+                        && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout
+                        && _legacySessionId is { } expiredId
+                        && (!_nativeSceneBindings.TryGetValue(expiredId, out var expiredBinding) || expiredBinding.TryClearRetainedUiHelper()))
                     {
-                        if (_legacySessionId is { } expiredId && _slots.TryGetValue(expiredId, out var expiredSlot))
+                        if (_slots.TryGetValue(expiredId, out var expiredSlot))
                             _ = expiredSlot.RevokeStealthRestore();
                         RetireLegacyWpfScope();
                         _legacyHasOwner = false;
