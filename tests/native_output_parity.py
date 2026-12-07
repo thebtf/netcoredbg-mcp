@@ -9,6 +9,7 @@ import json
 import re
 import shlex
 from collections import Counter
+from contextlib import nullcontext
 from itertools import count
 from pathlib import Path
 from shutil import copytree
@@ -459,7 +460,7 @@ def prepare_baseline_build(program, workspace, evidence):
 
 
 async def exercise_baseline_launch(call, family, peer, workspace, program, evidence, adapter, environment, mode,
-                                   *, neighbor_program=None):
+                                   *, neighbor_program=None, hold_diagnostic_reader=False):
     nonce = uuid4().hex
     project = program.parents[3]
     build = neighbor_program is not None
@@ -588,11 +589,25 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
                 digest = sha256(sealed_dll)
                 proof["builtDll"] = {"program": str(program), "sha256": digest, "size": len(dll)}
                 require(digest != neighbor_proof["beforeSha256"], "The built DLL is the prebuilt neighbor binary")
-            barriers["after"].touch(exist_ok=False)
-            barriers["diagnostic-ready"].touch(exist_ok=False)
-            proof["probeReleasedAt"] = monotonic()
+            staged = None
+            held_reader = diagnostic.open("rb") if hold_diagnostic_reader else nullcontext()
+            with held_reader:
+                barriers["after"].touch(exist_ok=False)
+                barriers["diagnostic-ready"].touch(exist_ok=False)
+                proof["probeReleasedAt"] = monotonic()
+                if hold_diagnostic_reader:
+                    rejected_move = workspace / f"{nonce}.diagnostic-ready-contended"
+                    async with asyncio.timeout(2):
+                        while not (failure := rejected_move.read_bytes().strip() if rejected_move.is_file() else b""):
+                            require(not execution.done(), "The plan ended before the held reader blocked the publisher")
+                            await asyncio.sleep(.02)
+                    require(failure in (b"5", b"32") and read_document(diagnostic, pid, False) == initial,
+                            "The held reader did not witness a confirmed failed replacement of the original file")
+                    staged = read_document(diagnostic.with_name(diagnostic.name + ".stage"), pid, True)
+                    proof["publicationContention"] = {"windowsError": int(failure), "staged": staged}
             result = await execution
             ready = read_document(diagnostic, pid, True)
+            require(staged is None or ready == staged, "The publisher did not commit the original staged bytes")
             save(evidence / "diagnostic-ready.json", ready)
             marker = ready["observations"][0]["value"]["marker"]
             require(re.fullmatch(r"[0-9a-f]{32}", marker) and marker != initial["observations"][0]["value"]["marker"],
@@ -666,6 +681,15 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
             else:
                 neighbor_proof["forced"] = True
             neighbor_proof["exit"] = await neighbor.wait()
+        if "probeReleasedAt" in proof and "marker" not in proof:
+            for path, name in ((diagnostic, "diagnostic-last.json"),
+                               (diagnostic.with_name(diagnostic.name + ".stage"), "diagnostic-unpublished.json")):
+                try:
+                    (evidence / name).write_bytes(path.read_bytes())
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    proof.setdefault("publicationEvidenceErrors", {})[name] = str(error)
         save(evidence / "baseline-observations.json", proof)
 
 
@@ -1656,7 +1680,8 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
         return await exercise_launch_diagnostic(call, family, wire.process, workspace, program, evidence, adapter)
     if journey in (BASELINE_LAUNCH, BASELINE_BUILD):
         proof = await exercise_baseline_launch(call, family, wire.process, workspace, program, evidence, adapter,
-                                               environment, mode, neighbor_program=neighbor_program)
+                                               environment, mode, neighbor_program=neighbor_program,
+                                               hold_diagnostic_reader=diagnostic and journey == BASELINE_LAUNCH)
         if journey == BASELINE_BUILD:
             require_baseline_build_requests(wire.frames, program.parents[3] / f"{FIXTURE}.csproj", program)
         return proof
@@ -1991,8 +2016,10 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
 
 def capture_cells(platform, journey, *, diagnostic):
     if diagnostic:
+        if platform == "windows-x64" and journey == BASELINE_LAUNCH:
+            return [("candidate", "direct")]
         require(platform == "linux-x64" and journey == V1_LAUNCH,
-                "Diagnostic mode is only for the installed Linux durable v1 launch")
+                "Diagnostic mode requires the installed Linux durable v1 launch or Windows direct publication")
         return [("candidate", "durable")]
     modes = ("direct",) if journey == BASELINE_BUILD else ("direct", "durable") if journey in PAIRED_MODES else (None,)
     return [(side, mode) for side in ("candidate", "reference") for mode in modes]
@@ -2063,6 +2090,6 @@ if __name__ == "__main__":
     parser.add_argument("--journey", choices=("stock-output-boundary", "mixed-output-oracle", "output-phases", "app-diagnostics",
                                               DIRECTORY_POLL, *PRE_EOF_JOURNEYS),
                         default="stock-output-boundary")
-    parser.add_argument("--diagnostic", action="store_true", help="Observe only the installed Linux durable v1 launch")
+    parser.add_argument("--diagnostic", action="store_true", help="Observe only a native Linux durable v1 launch or Windows direct publication contention")
     args = parser.parse_args()
     asyncio.run(capture(args.platform, args.journey, diagnostic=args.diagnostic))

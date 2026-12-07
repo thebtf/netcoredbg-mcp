@@ -593,6 +593,12 @@ def test_baseline_build_needs_the_observed_application_nonce():
         require_baseline_build_output(probe, "fresh-fixture")
 
 
+def test_windows_diagnostic_only_exercises_the_native_direct_publication():
+    assert capture_cells("windows-x64", "smoke-baseline-launch", diagnostic=True) == [("candidate", "direct")]
+    with pytest.raises(ValueError, match="Diagnostic mode"):
+        capture_cells("linux-x64", "smoke-baseline-launch", diagnostic=True)
+
+
 def test_v1_diagnostic_selects_only_native_linux_durable():
     assert capture_cells("linux-x64", "smoke-v1-launch", diagnostic=True) == [("candidate", "durable")]
     assert capture_cells("linux-x64", "smoke-v1-launch", diagnostic=False) == [

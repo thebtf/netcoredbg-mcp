@@ -67,8 +67,42 @@ void WriteDiagnostic(bool ready, int pid)
         status = "PASS",
         observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { ready, marker = Guid.NewGuid().ToString("N") } } },
     }));
-    File.Move(stage, diagnosticPath!, overwrite: true);
+    var started = Stopwatch.GetTimestamp();
+    try
+    {
+        File.Move(stage, diagnosticPath!, overwrite: true);
+    }
+    catch (Exception error) when (OperatingSystem.IsWindows() && IsMoveContention(error) && File.Exists(stage))
+    {
+        if (ready && pid == self.Id)
+            File.WriteAllText(prefix + ".diagnostic-ready-contended", FormattableString.Invariant($"{error.HResult & 0xFFFF}"));
+
+        var timeout = TimeSpan.FromSeconds(2);
+        var retryDelay = TimeSpan.FromMilliseconds(20);
+        while (true)
+        {
+            var remaining = timeout - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) break;
+            Thread.Sleep(remaining < retryDelay ? remaining : retryDelay);
+            if (!File.Exists(stage) || Stopwatch.GetElapsedTime(started) >= timeout) break;
+
+            try
+            {
+                File.Move(stage, diagnosticPath!, overwrite: true);
+                return;
+            }
+            catch (Exception retryError) when (IsMoveContention(retryError))
+            {
+                continue;
+            }
+        }
+        throw;
+    }
 }
+
+static bool IsMoveContention(Exception error) =>
+    error is IOException or UnauthorizedAccessException
+    && (error.HResult == unchecked((int)0x80070005) || error.HResult == unchecked((int)0x80070020));
 
 bool Released(string phase)
 {

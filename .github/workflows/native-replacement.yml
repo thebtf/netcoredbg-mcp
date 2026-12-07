@@ -56,6 +56,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && 'Windows diagnostic publication / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup / NCD-044' ||
@@ -589,7 +590,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic' && '["linux-x64"]' || (inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-launch-diagnostics') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && '["windows-x64"]' || inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic' && '["linux-x64"]' || (inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-launch-diagnostics') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -629,7 +630,7 @@ jobs:
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-owned-cleanup
       - name: Run and stop the baseline-owned console through installed MCP peers
         if: inputs.card == 'NCD-044' && (inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build')
-        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey ${{ inputs.scope }}
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey ${{ inputs.scope }} ${{ inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && '--diagnostic' || '' }}
       - name: Compare legacy inline and durable file plans on real output through installed MCP peers
         if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output'
         run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-output
