@@ -1889,9 +1889,12 @@ internal static partial class Program
                     _legacyStopping = true;
                     _legacyGate.Release();
                     gateHeld = false;
-                    if (restartAnnouncement is { } announcement && progressTarget is { } announcedTarget)
-                        await LegacyLaunchProgress.ReportAsync(announcedTarget, announcement, cancellationToken).ConfigureAwait(false);
-                    try { smokeStop = await _legacySmoke.StopActiveAsync(muxId, CancellationToken.None).ConfigureAwait(false); }
+                    try
+                    {
+                        if (restartAnnouncement is { } announcement && progressTarget is { } announcedTarget)
+                            await LegacyLaunchProgress.ReportAsync(announcedTarget, announcement, cancellationToken).ConfigureAwait(false);
+                        smokeStop = await _legacySmoke.StopActiveAsync(muxId, CancellationToken.None).ConfigureAwait(false);
+                    }
                     finally
                     {
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
