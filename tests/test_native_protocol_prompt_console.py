@@ -8,7 +8,7 @@ from .native_protocol_prompt_build import CYCLE, prompt_bindings as build_bindin
 from .native_protocol_prompt_console import CONSOLE_CASES, exchanges, requested, require_remaining, tool_body
 from .native_protocol_prompt_faults import prompt_bindings as fault_bindings, prompt_params
 from .native_protocol_prompt_movement import ARITHMETIC, PROMPTS, bound_params, prompt_bindings
-from .native_protocol_prompt_trace import rendered_examples
+from .native_protocol_prompt_trace import check_clean_slate, rendered_examples
 from .native_protocol_prompt_values import bound_params as value_params
 from .native_protocol_prompt_values import NUMBERS, performance_gap
 from .native_protocol_prompt_values import prompt_bindings as value_bindings
@@ -177,6 +177,20 @@ def test_reset_binding_rejects_a_render_that_rearms_exception_filters(tmp_path):
     assert examples["clearFilters"]["params"]["arguments"] == {"filters": []}
     with pytest.raises(ValueError, match="altered Debug example: clearFilters"):
         rendered_examples(debug_receipt(rendered.replace("filters=[]", 'filters=["all"]')), fixture, 32)
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ({"removed": 2}, "three seeded locations"),
+    ({"old_entries": []}, "changed history"),
+    ({"new_entries": [{"value": "26"}]}, "cleared tracepoint fired"),
+])
+def test_clean_slate_oracle_rejects_lost_history_and_rearmed_tracepoints(change, message):
+    entries = [{"value": "24"}]
+    evidence = dict(removed=3, filters=[], first_entries=entries, old_entries=entries, erased=1,
+                    cleared_entries=[], new_entries=[])
+    check_clean_slate(**evidence)
+    with pytest.raises(ValueError, match=message):
+        check_clean_slate(**(evidence | change))
 
 
 def test_rebuild_binding_does_not_stand_in_for_the_no_rebuild_control():

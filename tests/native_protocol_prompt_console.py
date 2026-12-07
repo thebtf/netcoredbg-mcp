@@ -357,22 +357,44 @@ def verify_trace(capture: Path, source: Path) -> dict:
             "The first trace stop is detached from its fixture journal")
     check_entries(entries, first["tracepointId"], original, trace_line, "counter",
                   trace_values(first_rows, "first", group_trace=False))
-    if second["status"] != "observed":
-        return {"target": fixture["identity"], "cleanEof": True,
-                "gaps": [{"kind": "reset-unresolved", "error": second.get("error"), "stop": second.get("stop")}]}
+    require(second["status"] == "observed", f"Reset was not observed: {second.get('error')}")
     require(bool(rows) and rows[-1]["site"] == "exit" and rows == second["exitRows"],
             "Successful reset needs the original second pass and its natural exit")
-    removed = inspection.data(tool_body(replies["clearBreakpoints"]), state="stopped")
-    filters = inspection.data(tool_body(replies["clearFilters"]), state="stopped")
-    cleared = inspection.data(tool_body(replies["clearTrace"]), state="stopped")
-    require(removed["removed"] == 2 and filters["filters"] == [] and cleared["cleared"] == len(entries),
-            "The original reset replies did not acknowledge the seeded state")
-    second_trace = records[report["receipts"]["readSecondTrace"]["requestId"]]
-    requested(second_trace, "get_trace_log", {})
-    new = inspection.data(tool_body(second_trace), state="stopped")["entries"]
-    check_entries(new, first["tracepointId"], original, trace_line, "counter",
-                  trace_values(rows, "second", group_trace=False))
-    require(new[0]["timestamp"] > entries[-1]["timestamp"], "The second run retained an old trace entry")
+
+    def read(label, name, arguments):
+        receipt = report["receipts"][label]
+        require(receipt["requestId"] == receipt["replyId"], f"Unmatched reset request: {label}")
+        raw = records[receipt["requestId"]]
+        requested(raw, name, arguments)
+        return raw
+
+    before_history_clear = read("readTraceBeforeHistoryClear", "get_trace_log", {})
+    readback = read("readClearedTrace", "get_trace_log", {})
+    second_trace = read("readSecondTrace", "get_trace_log", {})
+    retired = read("removeClearedTrace", "remove_tracepoint", {"tracepoint_id": first["tracepointId"]})
+    second_run = read("secondPass", "continue_execution", {})
+    natural_exit = read("naturalExit", "continue_execution", {})
+    order = (replies["clearBreakpoints"], replies["clearFilters"], before_history_clear, replies["clearTrace"],
+             readback, second_run, second_trace, retired, natural_exit)
+    require(all(left["received"] < right["sent"] for left, right in zip(order, order[1:])),
+            "Reset, second pass and retirement were not performed in order")
+    require(trace.movement_reached(tool_body(second_run), second["stop"])
+            and trace.terminal_continue_reply(tool_body(natural_exit), released=observation["side"] == "reference"),
+            "Original wire did not traverse the second gate and exit")
+
+    def result(raw):
+        return inspection.data(tool_body(raw), state="stopped")
+
+    filters = result(replies["clearFilters"])
+    require(filters.get("configured") is True, "Original filter reset did not acknowledge the empty list")
+    trace.check_clean_slate(
+        removed=result(replies["clearBreakpoints"])["removed"], filters=filters["filters"],
+        first_entries=entries, old_entries=result(before_history_clear)["entries"],
+        erased=result(replies["clearTrace"])["cleared"], cleared_entries=result(readback)["entries"],
+        new_entries=result(second_trace)["entries"],
+    )
+    require(result(retired).get("removed") == first["tracepointId"] and result(retired).get("hit_count") == len(entries),
+            "Original retired tracepoint ID or hit count did not survive the breakpoint clear")
     return {"recordedExamples": len(expected), "target": fixture["identity"], "gaps": []}
 
 

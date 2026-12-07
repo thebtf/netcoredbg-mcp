@@ -2161,6 +2161,13 @@ jobs:
           if-no-files-found: ignore
           overwrite: false
 
+      - name: Verify direct trace reset, retained ownership and uncertain writes
+        if: ${{ !cancelled() && inputs.mcp_journey == 'prompt-remaining-console' && (!inputs.mcp_console_cases || contains(inputs.mcp_console_cases, 'trace')) }}
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear|FullyQualifiedName~LegacyCompat_Hygiene_ScopedCleanupRemovesDirectPointsOnlyInTargetFile|FullyQualifiedName~LegacyCompat_Hygiene_DisabledBreakpointCleanupReportsRemainingWithoutEffects'
+
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)

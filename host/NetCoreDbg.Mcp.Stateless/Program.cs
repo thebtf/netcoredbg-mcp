@@ -546,8 +546,23 @@ internal static partial class Program
             internal int? DapLine { get; set; }
             internal int? BreakpointId { get; set; }
             internal bool Verified { get; set; }
+            internal bool Armed { get; private set; } = true;
             internal long HitCount { get; set; }
             internal double LastHit { get; set; } = double.NegativeInfinity;
+
+            internal void Disarm()
+            {
+                Armed = false;
+                ResetObservation();
+            }
+
+            internal void ResetObservation()
+            {
+                Verified = false;
+                DapLine = null;
+                BreakpointId = null;
+                ObservedIncarnation = 0;
+            }
         }
         private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id);
         private readonly List<LegacyTracepoint> _legacyTracepoints = [];
@@ -1339,6 +1354,12 @@ internal static partial class Program
                         foreach (var point in directTraces)
                         {
                             if (stoppedOnFailure) break;
+                            if (!point.Armed)
+                            {
+                                _legacyTracepoints.Remove(point);
+                                clearedTraces++;
+                                continue;
+                            }
                             if (!IsLegacyTraceSourceConfirmed(point.File))
                             {
                                 errors.Add(new { operation = "clear_tracepoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
@@ -1412,7 +1433,7 @@ internal static partial class Program
                         }
                         foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints).Where(point => InScope(point.File)))
                             remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });
-                        foreach (var point in _legacyTracepoints.Where(point => InScope(point.File)))
+                        foreach (var point in _legacyTracepoints.Where(point => point.Armed && InScope(point.File)))
                             remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = (string?)null, verified = point.Verified });
                         if (breakpointFile is null)
                         {
@@ -1565,6 +1586,12 @@ internal static partial class Program
                         if (_legacyGroups.Values.Any(group => group.Tracepoints.Contains(existing)))
                             return LegacyError("Tracepoint belongs to an instrumentation group.");
                         point = existing;
+                        if (!point.Armed)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            _legacyTracepoints.Remove(point);
+                            return LegacyResponse(new { removed = point.Id, was_active = true, hit_count = point.HitCount });
+                        }
                     }
                     if (IsLegacyGroupSourceQuarantined(point.File))
                         return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this source.", "unknown");
@@ -1675,21 +1702,23 @@ internal static partial class Program
                             return LegacyResponse(LegacyBreakpointSnapshot(breakpointFile, includeHits: true));
                         });
                     }
-                    if (breakpointFile is null ? _legacyGroupUnconfirmedFiles.Count != 0 : IsLegacyGroupSourceQuarantined(breakpointFile))
+                    bool InScope(string file) => breakpointFile is null || _legacyBreakpointPathComparer.Equals(file, breakpointFile);
+                    if (_legacyUnconfirmedBreakpointOverflow || _legacyUnconfirmedBreakpointFiles.Any(InScope) || _legacyGroupUnconfirmedFiles.Any(InScope))
                         return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before clearing this source.", "unknown");
-                    var files = new List<string>();
-                    var clearLines = new Dictionary<string, LegacyRequestedLine[]>(_legacyBreakpointPathComparer);
+                    (string File, LegacyRequestedLine[] Lines)[] clearFiles = [];
                     var confirmedFiles = new List<string>();
                     var removedCount = 0;
                     LegacyFunctionBreakpoint[] removedFunctions = [];
                     var admission = WithLegacyBreakpointState<CallToolResult?>(() =>
                     {
-                        foreach (var breakpoint in _legacyBreakpoints)
-                        {
-                            if (breakpointFile is not null && !_legacyBreakpointPathComparer.Equals(breakpoint.File, breakpointFile)) continue;
-                            removedCount++;
-                            if (!files.Contains(breakpoint.File, _legacyBreakpointPathComparer)) files.Add(breakpoint.File);
-                        }
+                        var directTraces = _legacyTracepoints.Where(point => point.Armed && InScope(point.File)
+                            && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point))).ToArray();
+                        var sources = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => (point.File, point.Line))
+                            .Concat(directTraces.Select(static point => (point.File, point.Line)))
+                            .GroupBy(static point => point.File, _legacyBreakpointPathComparer)
+                            .Select(static source => (File: source.Key, Count: source.Select(static point => point.Line).Distinct().Count()))
+                            .ToArray();
+                        removedCount = sources.Sum(static source => source.Count);
                         if (breakpointFile is null)
                         {
                             ReconcileLegacyFunctionBreakpoints();
@@ -1710,16 +1739,19 @@ internal static partial class Program
                         for (var index = _legacyBreakpoints.Count - 1; index >= 0; index--)
                         {
                             var breakpoint = _legacyBreakpoints[index];
-                            if (breakpointFile is not null && !_legacyBreakpointPathComparer.Equals(breakpoint.File, breakpointFile)) continue;
+                            if (!InScope(breakpoint.File)) continue;
                             _legacyBreakpointObservations.Remove(breakpoint.Incarnation);
                             _legacyBreakpoints.RemoveAt(index);
                         }
-                        foreach (var file in files) clearLines[file] = SnapshotLegacyBreakpointLines(file);
+                        foreach (var point in directTraces) point.Disarm();
                         if (_legacySessionId is not null)
-                            foreach (var file in files) MarkLegacyBreakpointUnconfirmed(file);
+                        {
+                            clearFiles = sources.Select(source => (source.File, SnapshotLegacyBreakpointLines(source.File))).ToArray();
+                            foreach (var (file, _) in clearFiles) MarkLegacyBreakpointUnconfirmed(file);
+                        }
                         if (breakpointFile is null && _legacySessionId is null) _legacyFunctionBreakpoints.Clear();
                         if (!LegacyHasStoppingBreakpoints()) _legacyBreakpointObservationsIncomplete = false;
-                        if (files.Count > 0) _legacyResources.SignalBreakpoints();
+                        if (sources.Length != 0) _legacyResources.SignalBreakpoints();
                         return null;
                     });
                     if (admission is not null) return admission;
@@ -1727,14 +1759,14 @@ internal static partial class Program
                     _legacyGate.Release();
                     gateHeld = false;
                     CallToolResult? failure = null;
-                    foreach (var file in files)
+                    foreach (var (file, lines) in clearFiles)
                     {
                         var clearRequest = LegacyRequest(RemoveBreakpoint, clearingSession, new Dictionary<string, JsonElement>
                         {
                             ["file"] = JsonSerializer.SerializeToElement(file),
                             ["line"] = JsonSerializer.SerializeToElement(1),
                         });
-                        var clearResult = await UpdateBreakpointAsync(clearRequest, context.JsonRpcRequest.Id, cancellationToken, remove: true, clearLines[file]).ConfigureAwait(false);
+                        var clearResult = await UpdateBreakpointAsync(clearRequest, context.JsonRpcRequest.Id, cancellationToken, remove: true, lines).ConfigureAwait(false);
                         if (clearResult.IsError == true) { failure = clearResult; break; }
                         confirmedFiles.Add(file);
                     }
@@ -1928,7 +1960,7 @@ internal static partial class Program
                     if (string.IsNullOrWhiteSpace(_debuggerPath)) return LegacyError("Debugger is unavailable.");
                     var files = _legacyBreakpoints.Select(static point => point.File)
                         .Concat(_legacyGroups.Values.SelectMany(static group => group.Breakpoints.Select(static point => point.File)))
-                        .Concat(_legacyTracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
+                        .Concat(_legacyTracepoints.Where(static point => point.Armed).Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
                     var requested = files.SelectMany(file => SnapshotLegacyBreakpointLines(file).Select(line => (File: file, Line: line))).ToArray();
                     var points = requested.Select((point, index) => new DapSourceBreakpoint(index, point.File, point.Line.Line,
                         point.Line.Incarnation, point.Line.Condition, point.Line.HitCondition, point.Line.Identity)).ToArray();
@@ -1950,7 +1982,7 @@ internal static partial class Program
                     _legacyTracePauseVeto = false;
                     for (var index = 0; index < _legacyFunctionBreakpoints.Count; index++)
                         _legacyFunctionBreakpoints[index] = _legacyFunctionBreakpoints[index] with { Verified = false };
-                    foreach (var point in _legacyTracepoints) { point.Verified = false; point.DapLine = null; point.BreakpointId = null; point.ObservedIncarnation = 0; }
+                    foreach (var point in _legacyTracepoints) point.ResetObservation();
                     foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
                     { point.Verified = false; point.DapLine = null; point.Id = null; point.ObservedIncarnation = 0; }
                     _legacyStarting = true;
@@ -2114,7 +2146,7 @@ internal static partial class Program
                     arguments.Remove("stealth_mode");
                     using var foreground = requestedStealth && OperatingSystem.IsWindows() ? new NativeForeground.LaunchSnapshot() : null;
                     arguments["justMyCode"] = JsonSerializer.SerializeToElement(false);
-                    var startupFiles = _legacyBreakpoints.Select(static point => point.File).Concat(_legacyGroups.Values.SelectMany(static group => group.Breakpoints.Select(static point => point.File))).Concat(_legacyTracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
+                    var startupFiles = _legacyBreakpoints.Select(static point => point.File).Concat(_legacyGroups.Values.SelectMany(static group => group.Breakpoints.Select(static point => point.File))).Concat(_legacyTracepoints.Where(static point => point.Armed).Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
                     var startupBreakpoints = startupFiles.SelectMany(file => SnapshotLegacyBreakpointLines(file).Select(line => (File: file, Line: line))).ToArray();
                     arguments["breakpoints"] = JsonSerializer.SerializeToElement(startupBreakpoints.Select(static point => new { file = point.File, line = point.Line.Line }).ToArray());
                     for (var index = 0; index < _legacyFunctionBreakpoints.Count; index++)
@@ -2127,7 +2159,7 @@ internal static partial class Program
                     var traceGeneration = _legacySessionGeneration;
                     _legacyTraceLastContext = null;
                     _legacyTracePauseVeto = false;
-                    foreach (var point in _legacyTracepoints) { point.Verified = false; point.DapLine = null; point.BreakpointId = null; point.ObservedIncarnation = 0; }
+                    foreach (var point in _legacyTracepoints) point.ResetObservation();
                     foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
                     { point.Verified = false; point.DapLine = null; point.Id = null; point.ObservedIncarnation = 0; }
                     _legacyStarting = true;
@@ -3639,7 +3671,7 @@ internal static partial class Program
                         pendingResume = callerClassifies ? null : _legacyTraceResumePending?.Task;
                         if (pendingResume is null)
                         {
-                            if (_legacySessionGeneration != generation || _legacyStarting || _legacyStopping || _legacyTracepoints.Count == 0
+                            if (_legacySessionGeneration != generation || _legacyStarting || _legacyStopping || !_legacyTracepoints.Any(static point => point.Armed)
                                 || _legacySessionId is not { } id || _legacyBreakpointObserverSession is not { } current
                                 || !_slots.TryGetValue(id, out slot) || current.CaptureLegacyTraceStop(requestedStop) is not { } stopped
                                 || stopped.State.StopReason != "breakpoint" || stopped.State.CurrentThreadId is not { } thread
@@ -3694,7 +3726,7 @@ internal static partial class Program
                     if (points.Any(point => point.Line != physicalLine) || !session.LegacyBreakpointEventsComplete
                         || _legacyFunctionBreakpoints.Count != 0) return default;
                     foreach (var point in _legacyTracepoints)
-                        if (_legacyBreakpointPathComparer.Equals(point.File, file)
+                        if (point.Armed && _legacyBreakpointPathComparer.Equals(point.File, file)
                             && (!LegacyTraceObservationCurrent(point) || ((point.DapLine ?? point.Line) == frame.Line && point.Line != physicalLine))) return default;
                     foreach (var groupPoint in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
                     {
@@ -3730,7 +3762,7 @@ internal static partial class Program
                     mayContinue = result is { Outcome: DapEvaluateOutcome.Success, Type: "bool", Result: "false" };
                 }
 
-                var entries = new List<LegacyTraceEntry>(points.Length);
+                var entries = new List<(LegacyTracepoint Point, LegacyTraceEntry Entry)>(points.Length);
                 foreach (var point in points)
                 {
                     var now = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
@@ -3748,7 +3780,7 @@ internal static partial class Program
                         else value = result.Result ?? string.Empty;
                         if (Encoding.UTF8.GetByteCount(value) > 16 * 1024) value = "<result exceeds limit>";
                     }
-                    entries.Add(new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency, point.File, point.Line, point.Expression, value, threadId, point.Id));
+                    entries.Add((point, new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency, point.File, point.Line, point.Expression, value, threadId, point.Id)));
                 }
 
                 await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
@@ -3768,8 +3800,9 @@ internal static partial class Program
                         }
                         finally { _legacyBreakpointGate.Release(); }
                     }
-                    foreach (var entry in entries)
+                    foreach (var (point, entry) in entries)
                     {
+                        if (!point.Armed) continue;
                         if (_legacyTraceLog.Count == 1000) { _legacyTraceLog.Dequeue(); _legacyTraceDropCount++; }
                         _legacyTraceLog.Enqueue(entry);
                         _legacyTraceAppendCount++;
@@ -3829,7 +3862,7 @@ internal static partial class Program
                 if (physical.Incarnation != observation.Incarnation) continue;
                 foreach (var point in _legacyTracepoints)
                 {
-                    if (point.Line != observation.Line || !_legacyBreakpointPathComparer.Equals(point.File, observation.File)) continue;
+                    if (!point.Armed || point.Line != observation.Line || !_legacyBreakpointPathComparer.Equals(point.File, observation.File)) continue;
                     point.ObservedIncarnation = observation.Incarnation;
                     point.Verified = observation.Verified && !observation.Removed;
                     point.DapLine = observation.DapLine;
@@ -3908,7 +3941,7 @@ internal static partial class Program
 
         private bool LegacyTraceObservationCurrent(LegacyTracepoint point)
         {
-            if (!point.Verified) return false;
+            if (!point.Armed || !point.Verified) return false;
             var physical = SnapshotLegacyBreakpointLines(point.File).FirstOrDefault(line => line.Line == point.Line);
             return point.ObservedIncarnation == physical.Incarnation;
         }
@@ -3962,7 +3995,7 @@ internal static partial class Program
                 foreach (var point in candidate.Breakpoints)
                     if (point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))
                         AddStopping(point.Condition, point.HitCondition, true);
-            var hasTrace = addTrace || _legacyTracepoints.Any(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))
+            var hasTrace = addTrace || _legacyTracepoints.Any(point => point.Armed && point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))
                 || (candidate is not null && candidate.Tracepoints.Any(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file)));
             return !conflict && !(conditionalGroup && hasTrace);
         }
@@ -4002,7 +4035,7 @@ internal static partial class Program
             var grouped = _legacyGroups.Values.SelectMany(static group => group.Breakpoints)
                 .FirstOrDefault(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file));
             if (grouped is not null) return grouped.Identity;
-            return _legacyTracepoints.FirstOrDefault(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))?.Identity;
+            return _legacyTracepoints.FirstOrDefault(point => point.Armed && point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))?.Identity;
         }
 
         private LegacyRequestedLine[] SnapshotLegacyBreakpointLines(string file, LegacyInstrumentationGroup? excluding = null)
@@ -4011,7 +4044,7 @@ internal static partial class Program
             var grouped = _legacyGroups.Values.Where(group => !ReferenceEquals(group, excluding))
                 .SelectMany(static group => group.Breakpoints).Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
             var excludedTraces = excluding?.Tracepoints;
-            var traces = _legacyTracepoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)
+            var traces = _legacyTracepoints.Where(point => point.Armed && _legacyBreakpointPathComparer.Equals(point.File, file)
                 && (excludedTraces is null || !excludedTraces.Contains(point))).ToArray();
             foreach (var breakpoint in _legacyBreakpoints)
             {
@@ -7744,7 +7777,7 @@ internal static partial class Program
                     _legacyTraceResumePending = null;
                     pending.TrySetResult(true);
                 }
-                return current && _legacyTracepoints.Count != 0 ? _legacySessionGeneration : null;
+                return current && _legacyTracepoints.Any(static point => point.Armed) ? _legacySessionGeneration : null;
             }
             finally { _legacyGate.Release(); }
         }

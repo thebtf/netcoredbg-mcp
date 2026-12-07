@@ -86,6 +86,13 @@ def movement_reached(reply, observed):
     )
 
 
+def check_clean_slate(*, removed, filters, first_entries, old_entries, erased, cleared_entries, new_entries):
+    require(removed == 3 and filters == [], "Reset did not clear the three seeded locations and the exception filter")
+    require(old_entries == first_entries and erased == len(first_entries) and cleared_entries == [],
+            "Breakpoint clear changed history or the separate log clear did not erase it")
+    require(new_entries == [], "A cleared tracepoint fired on the original process's second pass")
+
+
 async def exercise(journey) -> dict:
     source = journey.source
     other = source.with_name("ControlSites.cs")
@@ -190,8 +197,10 @@ async def exercise(journey) -> dict:
             "First throw did not cross its catch and reach the old checkpoint")
 
     try:
-        for label in ("clearBreakpoints", "clearFilters", "clearTrace"):
-            reset[label] = await example(label)
+        reset["clearBreakpoints"] = await example("clearBreakpoints")
+        reset["clearFilters"] = await example("clearFilters")
+        reset["originalTrace"] = await call("readTraceBeforeHistoryClear", "get_trace_log")
+        reset["clearTrace"] = await example("clearTrace")
         reset["stop"] = await observe_stop("afterReset")
         require_stop(reset["stop"], "breakpoint", source, checkpoint, "RunPass")
         require(reset["stop"]["frame"] == first["checkpoint"]["frame"]
@@ -216,17 +225,17 @@ async def exercise(journey) -> dict:
                 "Second pass did not retain the armed throw or the original fixture prefix")
         second["traceEntries"] = second_entries = data(await call("readSecondTrace", "get_trace_log"),
                                                         state="stopped")["entries"]
-        check_entries(second_entries, trace_id, source, trace_line, "counter",
-                      trace_values(second["rows"], "second", group_trace=False))
-        require(second_entries[0]["timestamp"] > entries[-1]["timestamp"], "Second pass retained a first-pass trace")
-        require(data(reset["clearBreakpoints"], state="stopped").get("removed") == 2,
-                "Global breakpoint clear did not acknowledge both seeded points")
         filters = data(reset["clearFilters"], state="stopped")
-        require(filters.get("configured") is True and filters.get("filters") == [],
-                "Empty exception filters were not acknowledged")
-        require(data(reset["clearTrace"], state="stopped").get("cleared") == len(entries)
-                and data(reset["traceReadback"], state="stopped").get("entries") == [],
-                "Clear trace log did not remove the observed first-pass log")
+        require(filters.get("configured") is True, "Empty exception filters were not acknowledged")
+        check_clean_slate(
+            removed=data(reset["clearBreakpoints"], state="stopped")["removed"], filters=filters["filters"],
+            first_entries=entries, old_entries=data(reset["originalTrace"], state="stopped")["entries"],
+            erased=data(reset["clearTrace"], state="stopped")["cleared"],
+            cleared_entries=data(reset["traceReadback"], state="stopped")["entries"], new_entries=second_entries,
+        )
+        retired = data(await call("removeClearedTrace", "remove_tracepoint", tracepoint_id=trace_id), state="stopped")
+        require(retired.get("removed") == trace_id and retired.get("hit_count") == len(entries),
+                "Breakpoint clear lost the original tracepoint ID or attributed new hits to it")
         journey.release("exit")
         async with journey.family.monitor_shutdown():
             second["exitMovement"] = terminal = await call("naturalExit", "continue_execution")

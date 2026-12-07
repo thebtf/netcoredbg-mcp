@@ -3947,6 +3947,131 @@ public sealed class ModernProtocolContractTests
     }
 
     [Fact]
+    public async Task LegacyCompat_BreakpointClear_DisarmsDirectTracesAndPreservesCoincidentGroup()
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        var other = Path.Combine(RepositoryLayout.Root, "host/NetCoreDbg.Mcp.Stateless.Tests/Fixtures/ControlledDapAdapter/Program.cs");
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "breakpoint",
+                StackTraceResponseMode: "legacy-breakpoint-frame", NextResponseMode: "continue-trace-then-user-stop"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+        var owner = new JsonObject { ["muxSessionId"] = "clear-direct-traces-owner" };
+        JsonObject Site(string file, int line = 2) => new() { ["file"] = file, ["line"] = line };
+        Task<JsonObject> Call(string name, JsonObject arguments) => LegacyConsoleCallAsync(driver, name, arguments, owner);
+        async Task<string> AddTrace(string file, int line)
+        {
+            var args = Site(file, line);
+            args["expression"] = "6 * 7";
+            var trace = await Call("add_tracepoint", args);
+            return Assert.IsType<string>(trace["data"]?["id"]?.GetValue<string>());
+        }
+        async Task<JsonArray> Log(string id) => Assert.IsType<JsonArray>((await Call("get_trace_log",
+            new JsonObject { ["tracepoint_id"] = id }))["data"]?["entries"]);
+
+        Assert.NotNull((await Call("add_breakpoint", Site(source)))["data"]);
+        Assert.NotNull((await Call("add_breakpoint", Site(other, 6)))["data"]);
+        var first = await AddTrace(source, 2);
+        var second = await AddTrace(source, 2);
+        var traceOnly = await AddTrace(source, 8);
+        var otherTrace = await AddTrace(other, 8);
+        var group = await Call("instrumentation_group_create", new JsonObject
+        {
+            ["name"] = "keep",
+            ["breakpoints"] = new JsonArray(Site(source)),
+            ["tracepoints"] = new JsonArray(new JsonObject { ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7" }),
+        });
+        Assert.Equal("PASS", group["data"]?["status"]?.GetValue<string>());
+        var grouped = Assert.IsType<string>(group["data"]?["tracepoints"]?[0]?["id"]?.GetValue<string>());
+        var active = false;
+        try
+        {
+            Assert.True((await Call("start_debug", new JsonObject
+            {
+                ["program"] = driver.InertProgramPath,
+                ["pre_build"] = false,
+                ["stop_at_entry"] = true,
+            }))["data"]?["success"]?.GetValue<bool>());
+            active = true;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while ((await Log(grouped)).Count == 0) await Task.Delay(25, deadline.Token);
+            Assert.Single(await Log(first));
+            Assert.Single(await Log(second));
+
+            var before = (await driver.ReadNativeActionsAsync()).Count;
+            var scope = new JsonObject { ["file"] = source };
+            Assert.Equal(2, (await Call("clear_breakpoints", scope))["data"]?["removed"]?.GetValue<int>());
+            Assert.Equal(0, (await Call("clear_breakpoints", scope))["data"]?["removed"]?.GetValue<int>());
+            var afterClear = (await driver.ReadNativeActionsAsync()).Skip(before).ToArray();
+            AssertBreakpointRequest(Assert.Single(afterClear, static action => action.Command == "setBreakpoints"), source, [2]);
+            Assert.Single(await Log(first));
+            Assert.Single(await Log(second));
+            var inspected = await Call("instrumentation_group_inspect", new JsonObject { ["name"] = "keep" });
+            Assert.Equal("PASS", inspected["data"]?["status"]?.GetValue<string>());
+            Assert.Equal(grouped, Assert.Single(Assert.IsType<JsonArray>(inspected["data"]?["tracepoints"]))?["id"]?.GetValue<string>());
+            Assert.Equal(6, Assert.Single(Assert.IsType<JsonArray>((await Call("list_breakpoints", new JsonObject { ["file"] = other }))["data"]?[other]))?["line"]?.GetValue<int>());
+            Assert.Equal(3, (await Call("clear_trace_log", new JsonObject()))["data"]?["cleared"]?.GetValue<int>());
+            Assert.NotNull((await Call("add_breakpoint", Site(source)))["data"]);
+            var continued = await Call("continue_execution", new JsonObject { ["thread_id"] = 1 });
+            Assert.Equal("stopped", continued["state"]?.GetValue<string>());
+            while ((await Log(grouped)).Count == 0) await Task.Delay(25, deadline.Token);
+            Assert.Empty(await Log(first));
+            Assert.Empty(await Log(second));
+
+            before = (await driver.ReadNativeActionsAsync()).Count;
+            foreach (var (id, hits) in new[] { (first, 1), (second, 1), (traceOnly, 0) })
+            {
+                var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = id });
+                Assert.Equal(id, removed["data"]?["removed"]?.GetValue<string>());
+                Assert.Equal(hits, removed["data"]?["hit_count"]?.GetValue<int>());
+            }
+            Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(before), static action => action.Command == "setBreakpoints");
+            Assert.Equal(otherTrace, (await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = otherTrace }))["data"]?["removed"]?.GetValue<string>());
+            AssertBreakpointRequest(Assert.Single((await driver.ReadNativeActionsAsync()).Skip(before), static action => action.Command == "setBreakpoints"), other, [6]);
+        }
+        finally { if (active) await Record.ExceptionAsync(async () => await Call("stop_debug", new JsonObject())); }
+    }
+
+    [Fact]
+    public async Task LegacyCompat_BreakpointClear_DiscardsInFlightDirectTraceEvaluation()
+    {
+        var source = Path.GetFullPath(BreakpointSourcePath);
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"],
+            FixtureConfiguration: new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry",
+                StackTraceResponseMode: "legacy-breakpoint-frame", NextResponseMode: "continue-trace-then-user-stop"),
+            AdditionalEnvironment: new Dictionary<string, string?> { ["CONTROLLED_DAP_BREAKPOINT_SOURCE"] = source }));
+        var owner = new JsonObject { ["muxSessionId"] = "clear-in-flight-trace-owner" };
+        var trace = await LegacyConsoleCallAsync(driver, "add_tracepoint", new JsonObject
+        {
+            ["file"] = source, ["line"] = 2, ["expression"] = "fixture:hold",
+        }, owner);
+        var id = Assert.IsType<string>(trace["data"]?["id"]?.GetValue<string>());
+        Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject
+        {
+            ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, owner))["data"]?["success"]?.GetValue<bool>());
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var continued = LegacyConsoleCallAsync(driver, "continue_execution", new JsonObject { ["thread_id"] = 1 }, owner);
+            await driver.WaitForFixtureRecordAsync("evaluate-response-gated", deadline.Token);
+            var cleared = await LegacyConsoleCallAsync(driver, "clear_breakpoints", new JsonObject { ["file"] = source }, owner);
+            Assert.Equal(1, cleared["data"]?["removed"]?.GetValue<int>());
+            driver.ReleaseStackTraceResponse();
+            Assert.Equal("stopped", (await continued.WaitAsync(deadline.Token))["state"]?.GetValue<string>());
+            var log = await LegacyConsoleCallAsync(driver, "get_trace_log", new JsonObject { ["tracepoint_id"] = id }, owner);
+            Assert.Empty(Assert.IsType<JsonArray>(log["data"]?["entries"]));
+            Assert.Single(await driver.ReadNativeActionsAsync(), static action => action.Command == "continue");
+        }
+        finally
+        {
+            driver.ReleaseStackTraceResponse();
+            await Record.ExceptionAsync(async () => await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner));
+        }
+    }
+
+    [Fact]
     public async Task LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
@@ -3956,6 +4081,9 @@ public sealed class ModernProtocolContractTests
         var foreign = new JsonObject { ["muxSessionId"] = "clear-foreign" };
         var source = Path.GetFullPath(BreakpointSourcePath);
         Assert.False((await LegacyConsoleCallAsync(driver, "add_breakpoint", new JsonObject { ["file"] = source, ["line"] = 2 }, owner))["data"]?["verified"]?.GetValue<bool>());
+        var trace = await LegacyConsoleCallAsync(driver, "add_tracepoint",
+            new JsonObject { ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7" }, owner);
+        var traceId = Assert.IsType<string>(trace["data"]?["id"]?.GetValue<string>());
         var launch = new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true };
         var active = false;
         try
@@ -3969,6 +4097,12 @@ public sealed class ModernProtocolContractTests
             Assert.NotNull(refused["error"]);
             var requests = (await driver.ReadNativeActionsAsync()).Skip(before).Where(static action => action.Command == "setBreakpoints").ToArray();
             AssertBreakpointRequest(Assert.Single(requests), source, []);
+            var repeated = await LegacyConsoleCallAsync(driver, "clear_breakpoints", new JsonObject { ["file"] = source }, owner);
+            Assert.NotNull(repeated["error"]);
+            Assert.Equal("unknown", repeated["state"]?.GetValue<string>());
+            var removedTrace = await LegacyConsoleCallAsync(driver, "remove_tracepoint", new JsonObject { ["tracepoint_id"] = traceId }, owner);
+            Assert.Equal(traceId, removedTrace["data"]?["removed"]?.GetValue<string>());
+            Assert.Single((await driver.ReadNativeActionsAsync()).Skip(before), static action => action.Command == "setBreakpoints");
             var desired = await LegacyConsoleCallAsync(driver, "list_breakpoints", new JsonObject { ["file"] = source }, owner);
             Assert.Empty(Assert.IsType<JsonArray>(desired["data"]?[source]));
             Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>());
