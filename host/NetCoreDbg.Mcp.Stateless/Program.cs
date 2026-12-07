@@ -1278,11 +1278,11 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } stoppingId && _slots.TryGetValue(stoppingId, out var stoppingSlot))
                         _ = stoppingSlot.RevokeStealthRestore();
-                    var (smokeStop, hasPlanCleanup) = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
-                    if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
+                    var (smokeStop, requiresDebuggerDrain) = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
+                    if (_legacySessionStopActive || (bool?)smokeStop?["graceful_stop_unconfirmed"] == true)
                         return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     smokeDrainPending = smokeStop?["final"]?.GetValue<bool>() == false;
-                    if (smokeDrainPending && hasPlanCleanup)
+                    if (smokeDrainPending && requiresDebuggerDrain)
                         return LegacyError("The runtime smoke is still draining; debugger stop was not attempted.");
                 }
                 if (cleanupRequested)
@@ -1690,7 +1690,7 @@ internal static partial class Program
                     if (_legacySessionId is { } restartingId && _slots.TryGetValue(restartingId, out var restartingSlot))
                         _ = restartingSlot.RevokeStealthRestore();
                     var (smokeStop, _) = await DrainLegacySmokeUnderGateAsync(muxId, restartAnnouncement, progressTarget, cancellationToken).ConfigureAwait(false);
-                    if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
+                    if (_legacySessionStopActive || (bool?)smokeStop?["graceful_stop_unconfirmed"] == true)
                         return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     if (smokeStop?["final"]?.GetValue<bool>() == false)
                         return LegacyError("Runtime smoke is still draining; restart was not attempted.");
@@ -3687,7 +3687,8 @@ internal static partial class Program
             return true;
         }
 
-        private bool LegacyGroupLifecycleSettling() => _legacyStarting || _legacyStopping ||
+        private bool LegacyGroupLifecycleSettling(bool ownedTeardown = false) =>
+            _legacyStarting || _legacySessionStopActive || (_legacyDrainingSmoke && !ownedTeardown) ||
             _legacySessionId is null && _legacyBreakpointSessionId is not null;
 
         private async Task<CallToolResult> ApplyLegacyGroupUnderGateAsync(LegacyInstrumentationGroup group, bool clear,
@@ -3766,11 +3767,12 @@ internal static partial class Program
             }
         }
 
-        private async Task<JsonObject> ClearLegacySmokeGroupUnderGateAsync(string name, RequestId requestId, CancellationToken cancellationToken)
+        private async Task<JsonObject> ClearLegacySmokeGroupUnderGateAsync(string name, RequestId requestId, CancellationToken cancellationToken,
+            bool ownedTeardown = false)
         {
             if (name.StartsWith(LegacySmokeTraceGroupPrefix, StringComparison.Ordinal) || !_legacyGroups.TryGetValue(name, out var group))
                 return new JsonObject { ["status"] = "FAIL", ["reason"] = "instrumentation group not found", ["group"] = name };
-            if (LegacyGroupLifecycleSettling())
+            if (LegacyGroupLifecycleSettling(ownedTeardown))
                 return new JsonObject { ["status"] = "FAIL", ["reason"] = "A breakpoint or lifecycle operation is still settling.", ["group"] = name };
             var reply = await ApplyLegacyGroupUnderGateAsync(group, clear: true, requestId, cancellationToken).ConfigureAwait(false);
             if (reply.StructuredContent is { } body)
@@ -4383,8 +4385,9 @@ internal static partial class Program
             var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
             var v1Points = LegacyRuntimeSmokeV1.UsesTrace(plan) ? AdmitLegacySmokeV1Tracepoints(owner) : null;
             var runV1Trace = v1Points is null ? null : CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
+            var (v1Stops, v1Restores) = LegacyRuntimeSmokeV1.DescribeDebuggerDrain(plan);
             var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan)
-                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId) : default;
+                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null) : default;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
@@ -4394,7 +4397,8 @@ internal static partial class Program
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
                 FixtureProjectRoot = fixtureProjectRoot,
                 DiagnosticProjectRoot = projectRoot,
-                PlanCleanup = cleanup.Scope is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
+                V1RestoresOnTeardown = v1Restores,
+                PlanCleanup = cleanup.Scope is not null && (!v1 || v1Stops)
                     ? new(() => cleanup.Scope.Stop(), () => cleanup.Scope.ObserveRegistry(), () => cleanup.Scope.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
                     id => tracepoints?.HasHit(id) == true, probes => tracepoints!.Remove(probes),
@@ -4526,11 +4530,17 @@ internal static partial class Program
                 finally { _legacyLifecycle.Release(); }
             }
 
+            void V1Stopped(long idleGeneration)
+            {
+                generation = idleGeneration;
+                sessionId = null;
+            }
+
             void Publish(long publishedGeneration, string publishedSessionId)
             {
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
-                if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId);
+                if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null);
                 if (v1)
                 {
                     if (v1Points is not null)
@@ -4841,7 +4851,8 @@ internal static partial class Program
         }
 
         private (LegacyRuntimeSmokeCleanupScope Scope, Func<CancellationToken, Task<string?>>? StopV1, Func<CancellationToken, Task<JsonObject>>? CountV1)
-            CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false, RequestId requestId = default)
+            CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false,
+                RequestId requestId = default, Action<long>? v1Stopped = null)
         {
             const string uncertain = "Debug session cleanup is unconfirmed.";
             const string changed = "Debug session changed before runtime smoke cleanup.";
@@ -4858,12 +4869,12 @@ internal static partial class Program
                 try
                 {
                     token.ThrowIfCancellationRequested();
-                    return await StopUnderGate().ConfigureAwait(false);
+                    return await StopUnderGate(v1Stopped).ConfigureAwait(false);
                 }
                 finally { _legacyGate.Release(); }
             }
 
-            async Task<string?> StopUnderGate()
+            async Task<string?> StopUnderGate(Action<long>? publishIdle = null)
             {
                 if (stopFailure is not null) return stopFailure;
                 if (!HasScope()) return changed;
@@ -4897,6 +4908,7 @@ internal static partial class Program
                 }
                 stoppedOriginal = true;
                 sessionId = null;
+                publishIdle?.Invoke(generation);
                 return null;
             }
 
@@ -4917,7 +4929,7 @@ internal static partial class Program
                         groupClears = new JsonObject[groups.Length];
                         for (int index = 0; index < groups.Length; index++)
                             groupClears[index] = HasScope()
-                                ? await ClearLegacySmokeGroupUnderGateAsync(groups[index], requestId, CancellationToken.None).ConfigureAwait(false)
+                                ? await ClearLegacySmokeGroupUnderGateAsync(groups[index], requestId, CancellationToken.None, ownedTeardown: true).ConfigureAwait(false)
                                 : new JsonObject { ["status"] = "FAIL", ["reason"] = changed, ["group"] = groups[index] };
                     }
                     var groupsBefore = _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray();
@@ -6255,7 +6267,7 @@ internal static partial class Program
                 ? result : LegacyError("Output evidence result exceeds 256 KiB.", state);
         }
 
-        private async Task<(JsonObject? Result, bool HasPlanCleanup)> DrainLegacySmokeUnderGateAsync(string? owner,
+        private async Task<(JsonObject? Result, bool RequiresDebuggerDrain)> DrainLegacySmokeUnderGateAsync(string? owner,
             LegacyLaunchUpdate? restartAnnouncement = null, LegacyLaunchTarget? progress = null,
             CancellationToken cancellationToken = default)
         {
@@ -6276,17 +6288,6 @@ internal static partial class Program
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 _legacyDrainingSmoke = false;
             }
-        }
-
-        private static bool SmokeGracefulStopUnconfirmed(JsonObject? result)
-        {
-            var cleanup = result?["cleanup"];
-            return FailedGracefulStop(cleanup?["debug_stop"]) ||
-                cleanup?["failures"] is JsonArray failures && failures.OfType<JsonObject>().Any(static failure =>
-                    (string?)failure["kind"] == "debug.stop" && FailedGracefulStop(failure["result"]));
-
-            static bool FailedGracefulStop(JsonNode? stop) => stop is JsonObject details &&
-                (string?)details["mode"] == "graceful" && (string?)details["status"] == "FAIL";
         }
 
         private async Task<CallToolResult> StopLegacyLaunchUnderGateAsync(string sessionId, CallToolRequestParams request)

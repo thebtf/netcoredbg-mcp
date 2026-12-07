@@ -32,6 +32,8 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
     internal LegacySmokeV1Scope? V1 { get; init; }
+    internal bool V1RestoresOnTeardown { get; init; }
+    internal bool RequiresDebuggerDrain => PlanCleanup is not null || V1RestoresOnTeardown;
     internal JsonObject? PlanCleanupEvidence { get; set; }
     internal bool ConfirmedFixtureCleanupRefusal { get; set; }
     internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
@@ -427,7 +429,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    internal async Task<(JsonObject? Result, bool HasPlanCleanup)> StopActiveAsync(string? owner, CancellationToken cancellationToken)
+    internal async Task<(JsonObject? Result, bool RequiresDebuggerDrain)> StopActiveAsync(string? owner, CancellationToken cancellationToken)
     {
         Run? run;
         DirectRun? direct;
@@ -444,14 +446,35 @@ internal sealed class LegacyRuntimeSmokeRuns
             }
         }
         if (run is not null)
-            return (await StopRunAsync(run, cancellationToken).ConfigureAwait(false), run.Effect?.PlanCleanup is not null);
+        {
+            var payload = await StopRunAsync(run, cancellationToken).ConfigureAwait(false);
+            return DrainReceipt(run, (bool?)payload["final"] == true, payload["cleanup"]);
+        }
         if (direct is null) return (null, false);
         if (cancel) Cancel(direct);
         await WaitForStopAsync(direct, cancellationToken).ConfigureAwait(false);
         lock (_gate)
-            return (new JsonObject { ["final"] = direct.Completion.Task.IsCompleted, ["cleanup"] = direct.Cleanup?.DeepClone() },
-                direct.Effect?.PlanCleanup is not null);
+            return DrainReceipt(direct, direct.Completion.Task.IsCompleted, direct.Cleanup);
+
+        static (JsonObject Result, bool RequiresDebuggerDrain) DrainReceipt(Execution execution, bool final, JsonNode? cleanup) =>
+            (new JsonObject
+            {
+                ["final"] = final,
+                ["graceful_stop_unconfirmed"] = final && GracefulStopUnconfirmed(execution.Effect?.PlanCleanupEvidence ?? cleanup),
+            }, execution.Effect?.RequiresDebuggerDrain == true);
     }
+
+    private static bool GracefulStopUnconfirmed(JsonNode? cleanup) =>
+        FailedGracefulStop(cleanup?["debug_stop"]) ||
+        cleanup?["failures"] is JsonArray failures && failures.OfType<JsonObject>().Any(static failure =>
+            FailedStopStep(failure) || Text(failure["kind"]) == "case.cleanup" &&
+            failure["failures"] is JsonArray caseFailures && caseFailures.OfType<JsonObject>().Any(FailedStopStep));
+
+    private static bool FailedStopStep(JsonObject failure) =>
+        Text(failure["kind"]) == "debug.stop" && FailedGracefulStop(failure["result"]);
+
+    private static bool FailedGracefulStop(JsonNode? stop) => stop is JsonObject details &&
+        Text(details["mode"]) == "graceful" && Text(details["status"]) == "FAIL";
 
     private async Task<JsonObject> StopRunAsync(Run run, CancellationToken cancellationToken)
     {

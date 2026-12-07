@@ -120,8 +120,13 @@ internal static class LegacyRuntimeSmokeV1
         (root[section] is JsonObject configured && OperationName(configured, operation) == operation ||
          Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(item => item is JsonObject step && OperationName(step) == operation)));
 
-    internal static bool RequestsStop(JsonNode? plan) => plan is JsonObject root && IsPlan(root) &&
-        (TryCleanup(root, out var teardown) is null && teardown.Stop || UsesOperation(plan, "debug.stop", "debug.stop"));
+    internal static (bool Stops, bool Restores) DescribeDebuggerDrain(JsonNode? plan)
+    {
+        if (plan is not JsonObject root || !IsPlan(root)) return default;
+        bool valid = TryCleanup(root, out var teardown) is null;
+        return (valid && teardown.Stop || UsesOperation(plan, "debug.stop", "debug.stop"),
+            valid && teardown.Restores is { Length: > 0 });
+    }
 
     internal static JsonObject Validate(JsonObject root)
     {
