@@ -1,7 +1,24 @@
 import pytest
 
 from .native_window_discovery_consumer import Call, ObservationError, Recorder
-from .native_window_read_pair import compare_pair, diagnostic_profiles, drained
+from .native_window_read_pair import (
+    candidate_reference_frameworks,
+    compare_pair,
+    diagnostic_profiles,
+    drained,
+)
+
+
+def test_first_named_action_keeps_all_three_primary_fixtures_and_never_uses_the_wheel():
+    frameworks = ("wpf", "winforms", "avalonia")
+    assert candidate_reference_frameworks("NCD-030", ("ui_invoke",), ("primary",), frameworks,
+                                          "first-named", None) == ()
+    with pytest.raises(ValueError, match="requires only native primary invoke"):
+        candidate_reference_frameworks("NCD-030", ("ui_invoke",), ("fallback",), frameworks,
+                                       "first-named", None)
+    with pytest.raises(ValueError, match="wrong reference fixture set"):
+        candidate_reference_frameworks("NCD-030", ("ui_invoke",), ("primary",), frameworks,
+                                       "first-named", ("wpf",))
 
 
 def test_only_the_requested_backend_runs_in_a_diagnostic():
@@ -17,7 +34,9 @@ def test_a_missing_decoy_or_an_unobserved_exit_cannot_admit_another_window():
     other = {**row, "pid": 21}
     assert drained({"peer": row, "decoy": other})
     assert not drained({"peer": row})
-    for key, value in (("forced", True), ("remaining_observed_processes", 1), ("exit_code", None)):
+    for key, value in (("forced", True), ("remaining_observed_processes", 1), ("exit_code", None),
+                       ("exit_code", False), ("remaining_observed_processes", False)):
+        assert not drained({"peer": row, "decoy": {**other, key: value}})
         assert not drained({"peer": row, "decoy": {**other, key: value}})
 
 

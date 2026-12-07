@@ -26,7 +26,7 @@ from .native_replacement_bootstrap import unpack
 from .native_replacement_probe import RecordingWire, environment
 from .native_replacement_verify import identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_consumer import DECOY_EXIT_SEQUENCE
+from .native_window_discovery_consumer import DECOY_EXIT_SEQUENCE, publish_fixture_command
 from .native_window_discovery_receipt import (
     CARD,
     CASES,
@@ -38,7 +38,7 @@ from .native_window_discovery_receipt import (
 )
 
 
-def fixture_runtime(installed_dotnet, directory):
+def fixture_runtime(installed_dotnet, directory, *, major=8):
     directory.mkdir()
     cli = directory / installed_dotnet.name
     shutil.copyfile(installed_dotnet, cli)
@@ -49,10 +49,10 @@ def fixture_runtime(installed_dotnet, directory):
     ):
         versions = [
             p
-            for p in (installed_dotnet.parent / relative).glob("8.*")
+            for p in (installed_dotnet.parent / relative).glob(f"{major}.*")
             if p.is_dir() and all(x.isdecimal() for x in p.name.split("."))
         ]
-        require(versions, f".NET 8 runtime component missing: {relative}")
+        require(versions, f".NET {major} runtime component missing: {relative}")
         version = max(versions, key=lambda p: tuple(map(int, p.name.split("."))))
         shutil.copytree(version, directory / relative / version.name)
     result = subprocess.run(
@@ -155,8 +155,15 @@ def _confirm_windows_wait(processes, inventory):
     return remaining, evidence
 
 
+def exited_cleanly(row):
+    return (isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
+            and type(row.get("exit_code")) is int and row["exit_code"] == 0
+            and row.get("forced") is False and type(row.get("remaining_observed_processes")) is int
+            and row["remaining_observed_processes"] == 0)
+
+
 @asynccontextmanager
-async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
+async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=None):
     is_peer = decoy_dir is None
     proc = await asyncio.create_subprocess_exec(
         *command,
@@ -187,7 +194,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                     images.add(image)
                     if process not in inventory:
                         inventory[process] = {"pid": process.pid, "birth": process.create_time(),
-                                              "parent": process.ppid(), "image": Path(image).name}
+                                              "parent": process.ppid(), "image": Path(image).name, "imagePath": image}
                 except psutil.NoSuchProcess:
                     pass
 
@@ -200,6 +207,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
     forced = False
     try:
         yield proc, seen
+    except BaseException as failure:
+        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+        raise
     finally:
         try:
             observe()
@@ -208,11 +218,17 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 # The reserved exit sequence is the only command the runner ever writes here;
                 # it is above every sample the consumer can ask for.
                 save(tmp, {"seq": DECOY_EXIT_SEQUENCE, "action": "exit"})
-                tmp.replace(decoy_dir / "decoy.command.json")
+                publish_fixture_command(tmp, decoy_dir / "decoy.command.json")
             if proc.stdin is not None:
                 proc.stdin.close()
             tail, _ = await asyncio.wait_for(proc.communicate(), 20)
-            require(not tail or not tail.strip(), "unexpected MCP messages on EOF")
+            if tail and tail.strip():
+                try:
+                    require(on_eof is not None, "unexpected MCP messages on EOF")
+                    on_eof(tail)
+                except Exception:
+                    proof["unexpectedEofOutput"] = {"bytes": len(tail), "prefix": tail[:4096].decode("utf-8", errors="replace")}
+                    raise
             _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
             remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
             require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")
@@ -244,7 +260,10 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None):
                 )
 
 
-async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *, journey=None, tools=TOOLS):
+async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
+                       journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
+                      archive_held_invoke=False, reference_command=None):
+    require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
             from .native_window_fallback_consumer import fallback_journey as journey
@@ -256,7 +275,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     oracle.mkdir(parents=True)
     decoy.mkdir()
     env = private_environment(
-        workspace, host, debugger, bridge if side == "reference" else None, dotnet
+        workspace, host, debugger, bridge if side == "reference" or configured_bridge else None, dotnet
     )
     label = f"{framework}-{side}" if cell == "primary" else f"{cell}-{framework}-{side}"
     if side == "candidate":
@@ -265,7 +284,8 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
-        command = [host, "--project", fixture.parent]
+        command = [*(reference_command or (host,)), "--project", fixture.parent]
+    holds_reply = archive_held_invoke or os.environ.get("PROVIDER_SLICE") in ("invoke-reply-loss", "invoke-cancel")
     shares = {"peer": {}, "decoy": {}}
     frames = []
     try:
@@ -286,7 +306,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 shares["decoy"],
                 decoy_dir=decoy,
             ) as (decoy_proc, _):
-                async with managed(command, fixture.parent, env, pe, shares["peer"]) as (
+                async with managed(command, fixture.parent, env, pe, shares["peer"], on_eof=lambda tail: wire.accept_tail(tail)) as (
                     proc,
                     seen,
                 ):
@@ -304,6 +324,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     await wire.send(method="notifications/initialized", params={})
                     catalog, _, _ = await wire.catalog("tools/list", "tools", "name")
                     require(set(tools) <= catalog.keys(), f"missing installed read tools: {sorted(set(tools) - catalog.keys())}")
+                    if at_idle is not None:
+                        async with asyncio.timeout(60):
+                            await at_idle(wire, catalog, side)
                     async with asyncio.timeout(240):
                         observations = await journey(wire, fixture, oracle, decoy, framework, side)
                     target = published_observation(oracle / "observation.json")
@@ -320,6 +343,12 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     require(
                         not stopped.get("isError") and not _tool_error(stopped), "stop_debug failed"
                     )
+                    if after_stop is not None:
+                        async with asyncio.timeout(15):
+                            await after_stop(wire, observations)
+                    if reopen is not None:
+                        async with asyncio.timeout(120):
+                            await reopen(wire, proc, seen, oracle, shares["peer"])
         for root, name in ((oracle, "observation.json"), (decoy, "decoy.json")):
             require(not (root / (name + ".failed.json")).exists(),
                     f"{label}: final {name} was not published")
@@ -337,6 +366,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 not any(p.name.lower().startswith(("python", "pypy")) for p in images),
                 "candidate launched Python",
             )
+        if holds_reply:
+            require(sorted(path.name for path in oracle.glob("invoke-effect-*.json")) == ["invoke-effect-1.json"],
+                    "a further provider action was observed during teardown")
         if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("controls", "control-focus"):
             from .native_control_focus_consumer import verify_executions
             witnesses = [json.loads(line) for line in (oracle / "witnesses.jsonl").read_text(encoding="utf-8").splitlines()]
@@ -363,6 +395,9 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 shutil.copyfile(
                     root / "witnesses.jsonl", output / f"{label}-{root.name}-witnesses.jsonl"
                 )
+        if holds_reply:
+            for path in sorted(oracle.glob("invoke-*.json")):
+                shutil.copyfile(path, output / f"{label}-{path.name}")
         for peer in ("peer", "decoy"):
             error = workspace / (peer + ".stderr")
             if error.is_file():

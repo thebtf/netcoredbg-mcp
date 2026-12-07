@@ -6,10 +6,16 @@ using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
+internal interface INativeUiProcessIdentity
+{
+    int ProcessId { get; }
+    string ProcessIdentity { get; }
+}
+
 internal static class NativeUiDiscoveryContract
 {
     internal const int MaximumRequestBytes = 8_192;
-    internal const int MaximumHelperBytes = 262_144;
+    internal const int MaximumHelperBytes = FlaUIBridge.Commands.DiscoveryResponseJson.MaximumObservationFrameBytes;
     internal const int MaximumResultBytes = 1_048_576;
     internal const int MaximumNodes = 4_096;
     private static readonly string[] NodeFields = ["automationId", "name", "controlType", "runtimeId", "supportsInvoke"];
@@ -27,7 +33,7 @@ internal static class NativeUiDiscoveryContract
         return true;
     }
 
-    internal static bool IsObservation(JsonObject result, NativeSceneTargetIdentity target, long hwnd, int maxDepth, int maxChildren)
+    internal static bool IsObservation(JsonObject result, INativeUiProcessIdentity target, long hwnd, int maxDepth, int maxChildren)
     {
         if (result.Count != 8 || Text(result, "kind") != "ui_window_tree" || Text(result, "scope") != "main_window" ||
             Text(result, "atomicity") != "unproven" ||
@@ -129,12 +135,17 @@ internal static class NativeUiDiscoveryContract
     internal static bool IsLegacyObservation(JsonObject result, JsonObject request, string processIdentity, long mainHwnd,
         long? attestedOwnedWindow = null)
     {
-        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "error" or "errorType")))
+        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "namedObservation" or "observedElement" or "error" or "errorType")))
             return false;
+        var named = result.ContainsKey("namedObservation");
+        if (named && (result.ContainsKey("error") || result.ContainsKey("target") || result.ContainsKey("observedElement"))) return false;
+        if (result.ContainsKey("observedElement") && (Text(request, "tool") != "ui_find_element" ||
+            result.ContainsKey("error") || result.ContainsKey("target") || !IsRuntimeId(result["observedElement"]))) return false;
         if (result.ContainsKey("errorType") && (!result.ContainsKey("error") || Text(request, "tool") != "ui_find_element" ||
             Text(result, "errorType") != "element_not_found")) return false;
         if (result.ContainsKey("error"))
-            return !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
+            return Text(request, "tool") is not (FlaUIBridge.Commands.NativeTextObservation.Extract or FlaUIBridge.Commands.NativeTextObservation.State) &&
+                !string.IsNullOrWhiteSpace(Text(result, "error")) && !result.ContainsKey("data") && !result.ContainsKey("target");
         if (result["data"] is not JsonObject data || result["window"] is not JsonObject window || !IsWindowIdentity(window))
             return false;
         var implicitAlternate = false;
@@ -153,9 +164,11 @@ internal static class NativeUiDiscoveryContract
                 return false;
             implicitAlternate = true;
         }
-        if (!result.ContainsKey("target")) return true;
+        if (named && (Text(window, "hwnd") != mainHwnd.ToString(CultureInfo.InvariantCulture) ||
+            !Boolean(data["found"], out var found) || !found || Text(data, "automationId") != "" || string.IsNullOrWhiteSpace(Text(data, "name")))) return false;
+        if (!named && !result.ContainsKey("target")) return true;
         if (implicitAlternate) return false;
-        return Text(request, "tool") == "ui_find_element" && result["target"] is JsonObject target && target.Count == 4 &&
+        return Text(request, "tool") == "ui_find_element" && result[named ? "namedObservation" : "target"] is JsonObject target && target.Count == 4 &&
             Text(target, "processIdentity") == processIdentity && Text(target, "hwnd") == Text(window, "hwnd") &&
             JsonNode.DeepEquals(target["rootRuntimeId"], window["runtimeId"]) && IsRuntimeId(target["elementRuntimeId"]);
     }

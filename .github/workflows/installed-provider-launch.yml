@@ -4,12 +4,54 @@ on:
   push:
     branches: [task/NCD-017, work/fix-ui-text-input-safety-537]
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Installed comparison or narrow native lifetime and wire checks
+        type: choice
+        options: [installed, native-target, provider-wire, clipboard-sta]
+        default: installed
 
 permissions:
   contents: read
 
 jobs:
+  native-target:
+    if: github.repository == 'thebtf/netcoredbg-mcp' && (inputs.scope == 'native-target' || inputs.scope == 'provider-wire' || inputs.scope == 'clipboard-sta')
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Exercise the native client codec against the maintained helper without a desktop
+        if: inputs.scope == 'provider-wire'
+        run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --wire
+      - name: Build the bridge DLL for the STA callback check
+        if: inputs.scope == 'clipboard-sta'
+        run: dotnet build bridge/FlaUIBridge.csproj -c Release -o host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge
+      - name: Stage the shipped helper for the parser-only boundary check
+        if: inputs.scope != 'clipboard-sta'
+        run: dotnet publish bridge/FlaUIBridge.csproj -c Release -o host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge
+      - name: Propagate clipboard worker failures without opening the system clipboard
+        if: inputs.scope == 'clipboard-sta'
+        run: dotnet run --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --clipboard-sta host/NetCoreDbg.Mcp.Stateless.Tests/bin/Release/net8.0/bridge/FlaUIBridge.dll
+      - name: Exercise clipboard framing on synthetic streams
+        if: inputs.scope == 'clipboard-sta'
+        run: dotnet run --no-build --project tests/fixtures/ProviderTextBridgeTests/ProviderTextBridgeTests.csproj -c Release -- --clipboard-wire
+      - name: Check exact target lifetime without using the desktop or clipboard
+        if: inputs.scope != 'clipboard-sta'
+        env:
+          NCD_REQUIRE_PROVIDER_HELPER: "1"
+        run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter "FullyQualifiedName~ProviderTextTarget_|FullyQualifiedName~FailedWindowsLaunch_"
+
   launch:
+    if: inputs.scope == '' || inputs.scope == 'installed'
     uses: ./.github/workflows/installed-provider-attach.yml
     with:
       verify_launch: true

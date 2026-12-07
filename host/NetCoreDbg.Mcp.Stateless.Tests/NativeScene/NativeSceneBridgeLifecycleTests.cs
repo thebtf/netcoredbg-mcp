@@ -218,6 +218,120 @@ public sealed class NativeSceneBridgeLifecycleTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ActionPipe_PreservesAnExplicitProviderFailure(bool afterCommit)
+    {
+        using var deadline = new CancellationTokenSource(TestTimeout);
+        await using var observer = new LocalNamedPipeObserver();
+        await using var client = NativeUiInvokeBridgeClientDriver.Create(observer.PipeName);
+        var request = new JsonObject
+        {
+            ["operation"] = "prepare_action",
+            ["action"] = "expand",
+            ["selector"] = new JsonObject { ["automation_id"] = "Branch" }
+        };
+        var pending = client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        var prepare = await observer.ReadRequestAsync(deadline.Token);
+        var frame = prepare;
+        if (afterCommit)
+        {
+            var id = new JsonArray(40, 0, 17);
+            await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = id }), deadline.Token);
+            frame = await observer.ReadRequestAsync(deadline.Token);
+            Assert.Equal(prepare.Nonce, frame.Nonce);
+            Assert.Equal(prepare.CorrelationId, frame.CorrelationId);
+            Assert.True(JsonNode.DeepEquals(id, frame.Request["elementRuntimeId"]));
+        }
+        var refusal = new JsonObject { ["status"] = "failed", ["message"] = "Element has no ExpandCollapsePattern" };
+        await observer.WriteResponseAsync(ResponseFor(frame, refusal), deadline.Token);
+        Assert.True(JsonNode.DeepEquals(refusal, await pending));
+        await observer.AssertClientDisconnectedAsync(deadline.Token);
+    }
+
+    private static ModelContextProtocol.Protocol.CallToolResult PublicToggleCompletion(JsonObject transport, bool current)
+    {
+        const string assemblyName = "NetCoreDbg.Mcp.Stateless";
+        var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
+            RepositoryLayout.Root, Path.Combine("host", assemblyName), assemblyName));
+        var type = assembly.GetType(assemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var method = type.GetMethod("LegacyActionCompletionIssue", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var kind = Enum.Parse(method.GetParameters()[0].ParameterType, "Toggle");
+        return (ModelContextProtocol.Protocol.CallToolResult)method.Invoke(null, [kind, transport, current, "running"])!;
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task ActionPipe_LostToggleReplyCannotBecomeANondeliveryClaim(bool current, bool cleanupUnconfirmed)
+    {
+        using var deadline = new CancellationTokenSource(TestTimeout);
+        await using var observer = new LocalNamedPipeObserver();
+        await using var client = NativeUiInvokeBridgeClientDriver.Create(observer.PipeName);
+        var request = new JsonObject { ["operation"] = "prepare_action", ["action"] = "toggle", ["selector"] = new JsonObject { ["automation_id"] = "Check" } };
+        var pending = client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        var prepare = await observer.ReadRequestAsync(deadline.Token);
+        var id = new JsonArray(3, 17);
+        await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = id }), deadline.Token);
+        var commit = await observer.ReadRequestAsync(deadline.Token);
+        Assert.Equal("action", Text(commit.Request["operation"]));
+        Assert.True(JsonNode.DeepEquals(id, commit.Request["elementRuntimeId"]));
+        await observer.DisposeAsync();
+        var transport = await pending;
+        Assert.Equal("unknown", Text(transport["status"]));
+        if (cleanupUnconfirmed) transport["cleanupUnconfirmed"] = true;
+        var completion = PublicToggleCompletion(transport, current);
+        var body = completion.StructuredContent!.Value;
+        var message = body.GetProperty("message").GetString()!;
+        Assert.Contains("TogglePattern may have run", message);
+        Assert.Equal(body.GetProperty("error").GetString(), LegacyCancellationMessage(completion));
+        Assert.Contains("do not automatically retry", message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Try one of the suggested", message);
+        Assert.Equal(current ? "running" : "unknown", body.GetProperty("state").GetString());
+        Assert.Equal(cleanupUnconfirmed, message.Contains("cleanup", StringComparison.OrdinalIgnoreCase));
+        Assert.False(body.TryGetProperty("data", out _));
+        var reuse = await client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        Assert.Equal("refused", Text(reuse["status"]));
+        Assert.Equal(2, observer.RequestsObserved);
+    }
+
+    private static string LegacyCancellationMessage(ModelContextProtocol.Protocol.CallToolResult result)
+    {
+        const string assemblyName = "NetCoreDbg.Mcp.Stateless";
+        var host = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
+            RepositoryLayout.Root, Path.Combine("host", assemblyName), assemblyName));
+        var program = host.GetType(assemblyName + ".Program", throwOnError: true)!;
+        return (string)program.GetMethod("LegacyCancellationMessage", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [result])!;
+    }
+
+    [Fact]
+    public void ActionPipe_PreDispatchCancellationDoesNotClaimTheProviderRan()
+    {
+        var result = PublicToggleCompletion(new JsonObject { ["status"] = "refused" }, current: false);
+        Assert.Equal("Request cancelled", LegacyCancellationMessage(result));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ActionPipe_CleanupDoesNotEraseAnAcknowledgedResponseOrExposeItAcrossSessions(bool current)
+    {
+        var transport = new JsonObject { ["status"] = "succeeded", ["result"] = new JsonObject { ["toggleState"] = "On" }, ["cleanupUnconfirmed"] = true };
+        var completion = PublicToggleCompletion(transport, current);
+        var body = completion.StructuredContent!.Value;
+        Assert.Equal(body.GetProperty("error").GetString(), LegacyCancellationMessage(completion));
+        Assert.Equal(current, body.TryGetProperty("data", out var data));
+        if (current) Assert.Equal("On", data.GetProperty("toggleState").GetString());
+        var message = body.GetProperty("message").GetString()!;
+        Assert.Contains("confirmed its response", message);
+        Assert.Contains("cleanup", message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("could not be dispatched", message);
+        Assert.DoesNotContain("Try one of the suggested", message);
+    }
+
+    [Theory]
     [InlineData("disconnect", "prepare", "ui_invoke")]
     [InlineData("cancel", "prepare", "ui_invoke")]
     [InlineData("timeout", "prepare", "ui_invoke")]
@@ -678,6 +792,10 @@ public sealed class NativeSceneBridgeLifecycleTests
             string nonce, JsonObject request, CancellationToken cancellationToken, Func<bool>? authorizeDispatch = null) =>
             Assert.IsAssignableFrom<Task<JsonObject>>(
                 _sendAsync.Invoke(_client, [nonce, request, authorizeDispatch ?? (Func<bool>)(() => true), cancellationToken]));
+
+        internal Task<JsonObject> SendActionAsync(string nonce, JsonObject request, CancellationToken token) =>
+            Assert.IsAssignableFrom<Task<JsonObject>>(_client.GetType().GetMethod("SendActionAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(_client, [nonce, request, (Func<bool>)(() => true), token]));
 
         internal Task<JsonObject> ObserveAsync(string nonce, JsonObject request, CancellationToken cancellationToken) =>
             Assert.IsAssignableFrom<Task<JsonObject>>(

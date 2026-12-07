@@ -1,16 +1,17 @@
 using System.Buffers.Binary;
-using System.IO.Pipes;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
 // Observation is one exchange; only SendAsync can issue the separately authorized invoke commit.
-internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
+internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
 {
     private const int MaximumFrameBytes = 8_192;
     private readonly NamedPipeClientStream _pipe;
@@ -32,7 +33,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         Func<bool> authorizeDispatch,
         CancellationToken cancellationToken)
     {
-        var observed = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_observed";
+        var observed = NativeUiDiscoveryContract.Text(request, "operation") is "prepare_observed" or "prepare_legacy_named";
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiInvokeResult.Refused("UI_INVOKE_ALREADY_USED", observed);
 
@@ -63,7 +64,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (TryReadRefusal(response, observed, out refusal))
                 return refusal;
             if (response.Count == 1 && ReadString(response, "status") == "succeeded")
-                return NativeUiInvokeResult.Success(ReadString(request, "automationId"), observed);
+                return NativeUiInvokeResult.Success(observed ? "" : ReadString(request, "automationId"), observed);
             return NativeUiInvokeResult.Unknown(observed);
         }
         catch (Exception)
@@ -86,7 +87,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     private bool ConnectedTo(Process expected) => !expected.HasExited && IsExpectedPipeServer(_pipe.SafePipeHandle, expected.Id) && !expected.HasExited;
 
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
-        Func<JsonObject, bool> authorizeWindow, Process helper, CancellationToken token)
+        Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token)
     {
         var theme = (string?)request["tool"] == "ui_send_system_event";
         var windowPreparationApproved = false;
@@ -107,8 +108,10 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             var focus = (string?)request["tool"] == "ui_set_focus";
             if (focus && (bool?)request["primary"] == true && (string?)ready["status"] == "focus_window_required")
             {
+                // This permission can activate the pinned window before the control itself is ready.
                 if (ready.Count != 2 || ready["window"] is not JsonObject minimized || !NativeUiDiscoveryContract.IsWindowIdentity(minimized) ||
-                    !JsonNode.DeepEquals(request["selectedWindow"], minimized) || !authorizeWindow(minimized))
+                    !JsonNode.DeepEquals(request["selectedWindow"], minimized) ||
+                    !await authorizeWindow(minimized, token).ConfigureAwait(false))
                     return Failed("The selected window changed before restoration.");
                 token.ThrowIfCancellationRequested();
                 commitStarted = true;
@@ -121,7 +124,8 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
-                !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) || !authorizeWindow(window)) return Failed("The owned window changed before dispatch.");
+                !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
+                !await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
@@ -225,7 +229,11 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal Task<JsonObject> ObserveInitialStateWindowAsync(string nonce, JsonObject request, Process helper, CancellationToken token) =>
         ObserveCoreAsync(nonce, request, helper, token);
 
-    private async Task<JsonObject> ObserveCoreAsync(string authorizationNonce, JsonObject request, Process? helper, CancellationToken cancellationToken)
+    internal Task<JsonObject> ObserveSnapshotAsync(string nonce, JsonObject request, Process helper, CancellationToken token) =>
+        ObserveCoreAsync(nonce, request, helper, token, snapshot: true);
+
+    private async Task<JsonObject> ObserveCoreAsync(string authorizationNonce, JsonObject request, Process? helper,
+        CancellationToken cancellationToken, bool snapshot = false)
     {
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
@@ -233,23 +241,16 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
         {
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
             var primary = (string?)request["operation"] == "bind_window_state_primary";
-            if (primary != (helper is not null)) return InvalidObservation(null);
+            if ((primary && snapshot) || (primary || snapshot) != (helper is not null))
+                return InvalidObservation(null);
             await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
             if (helper is not null && !ConnectedTo(helper)) return InvalidObservation(null);
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
-            var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken,
-                primary ? MaximumFrameBytes : NativeUiDiscoveryContract.MaximumHelperBytes).ConfigureAwait(false);
-            if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
-            {
-                var code = NativeUiDiscoveryContract.Text(response, "code");
-                FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(code);
-                return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
-                    "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
-            }
-            var expectedKind = primary ? "window_state_primary" : NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
-                ? "legacy_discovery" : "ui_window_tree";
-            if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
-            return InvalidObservation(null);
+            var maximum = snapshot ? DiscoveryResponseJson.MaximumSnapshotFrameBytes
+                : primary ? MaximumFrameBytes : NativeUiDiscoveryContract.MaximumHelperBytes;
+            var response = await ReadResponseAsync(authorizationNonce, correlationId, cancellationToken, maximum)
+                .ConfigureAwait(false);
+            return ObservationResult(request, response, primary);
         }
         catch (OperationCanceledException) { throw; }
         catch (NativeUiDiscoveryLimitException)
@@ -265,6 +266,21 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_UNAVAILABLE");
         }
         finally { ClosePipe(); }
+    }
+
+    private static JsonObject ObservationResult(JsonObject request, JsonObject response, bool primary = false)
+    {
+        if (response.Count == 2 && NativeUiDiscoveryContract.Text(response, "status") == "refused")
+        {
+            var code = NativeUiDiscoveryContract.Text(response, "code");
+            FlaUIBridge.Commands.NativeWindowReadDiagnostic.TraceRefusal(code);
+            return NativeUiDiscoveryResult.Error(code is "UI_DISCOVERY_TARGET_UNAVAILABLE" or "UI_DISCOVERY_TARGET_CHANGED" or
+                "UI_DISCOVERY_UNREADABLE" or "UI_DISCOVERY_LIMIT_EXCEEDED" ? code : "UI_DISCOVERY_UNREADABLE");
+        }
+        var expectedKind = primary ? "window_state_primary" : NativeUiDiscoveryContract.Text(request, "operation") == "legacy_discovery"
+            ? "legacy_discovery" : "ui_window_tree";
+        if (NativeUiDiscoveryContract.Text(response, "kind") == expectedKind) return response;
+        return InvalidObservation(null);
     }
 
     public ValueTask DisposeAsync()
@@ -334,7 +350,7 @@ internal sealed class NativeUiInvokeBridgeClient : IAsyncDisposable
             return false;
         var code = ReadString(response, "code");
         if (code is not ("INVALID_TOOL_ARGUMENTS" or "UI_INVOKE_TARGET_UNAVAILABLE" or "UI_INVOKE_TARGET_CHANGED" or
-            "ELEMENT_NOT_FOUND" or "ELEMENT_AMBIGUOUS" or "UI_INVOKE_SELECTION_UNREADABLE" or "UI_INVOKE_PATTERN_UNSUPPORTED"))
+            "ELEMENT_NOT_FOUND" or "ELEMENT_AMBIGUOUS" or "UI_INVOKE_NAMED_AMBIGUOUS" or "UI_INVOKE_SELECTION_UNREADABLE" or "UI_INVOKE_PATTERN_UNSUPPORTED"))
         {
             throw new InvalidDataException("The invoke helper returned an unknown refusal.");
         }
@@ -380,6 +396,7 @@ internal static class NativeUiInvokeResult
             "ELEMENT_NOT_FOUND" => observed
                 ? "No element matches the observed runtime ID in the bound window."
                 : "No element matches the exact AutomationId in the bound window.",
+            "UI_INVOKE_NAMED_AMBIGUOUS" => "The invocation selector or its search root is ambiguous. No invocation was sent.",
             "ELEMENT_AMBIGUOUS" => observed
                 ? "More than one element matches the observed runtime ID in the bound window."
                 : "More than one element matches the exact AutomationId in the bound window.",

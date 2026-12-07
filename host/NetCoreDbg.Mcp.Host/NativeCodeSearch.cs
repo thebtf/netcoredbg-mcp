@@ -380,12 +380,15 @@ internal static class NativeCodeSearchCatalog
         _ => throw new ArgumentOutOfRangeException(nameof(name)),
     };
 
+    internal static JsonElement DictionaryOutputSchema(string name) => JsonSerializer.SerializeToElement(
+        new { additionalProperties = true, title = name + "DictOutput", type = "object" });
+
     private static Tool Tool(string name, string description, string inputSchema) => new()
     {
         Name = name,
         Description = description,
         InputSchema = JsonDocument.Parse(inputSchema).RootElement.Clone(),
-        OutputSchema = JsonDocument.Parse($"{{\"additionalProperties\":true,\"title\":\"{name}DictOutput\",\"type\":\"object\"}}").RootElement.Clone(),
+        OutputSchema = DictionaryOutputSchema(name),
         Annotations = new ToolAnnotations
         {
             ReadOnlyHint = true,

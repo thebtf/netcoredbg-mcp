@@ -15,6 +15,15 @@ public static class Program
 
     public static async Task Main(string[] args)
     {
+        if (Array.IndexOf(args, OwnedClipboardWire.Mode) >= 0)
+        {
+            if (args.Length == 1)
+            {
+                try { OwnedClipboardWire.Serve(Console.OpenStandardInput(), Console.OpenStandardOutput(), ClipboardCommands.OnOwnedTarget); }
+                catch (Exception) { /* EOF is the only unconfirmed outcome. Never log clipboard text. */ }
+            }
+            return;
+        }
         if (Array.IndexOf(args, "--provider-text-stdio") >= 0)
         {
             if (args.Length == 1)
@@ -35,13 +44,21 @@ public static class Program
                 return;
             }
 
-            if (args.Length > 0 && (string.Equals(args[0], "--native-ui-invoke-pipe", StringComparison.Ordinal) ||
-                string.Equals(args[0], "--native-ui-observe-pipe", StringComparison.Ordinal)))
+            if (args.Length > 0 && args[0] is "--native-ui-invoke-pipe" or "--native-ui-observe-pipe")
             {
                 if (TryParseNativeScenePipeArguments(args, out var pipeName, out var nonce, out var processId))
                 {
-                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId,
-                        observationOnly: string.Equals(args[0], "--native-ui-observe-pipe", StringComparison.Ordinal));
+                    await RunNativeUiInvokePipeAsync(pipeName, nonce, processId, observationOnly: args[0] == "--native-ui-observe-pipe");
+                }
+
+                return;
+            }
+
+            if (args.Length > 0 && string.Equals(args[0], "--native-ui-action-pipe", StringComparison.Ordinal))
+            {
+                if (TryParseNativeScenePipeArguments(args, out var actionPipe, out var actionNonce, out var actionProcessId))
+                {
+                    await RunNativeUiActionPipeAsync(actionPipe, actionNonce, actionProcessId);
                 }
 
                 return;
@@ -156,20 +173,16 @@ public static class Program
             var correlationId = envelope["correlationId"]!.GetValue<string>();
             if (observationOnly)
             {
+                var legacy = NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request);
+                var snapshot = pipeName.StartsWith(DiscoveryResponseJson.SnapshotPipePrefix, StringComparison.Ordinal);
+                if (snapshot && (!legacy || request["tool"]?.GetValue<string>() != "ui_query"))
+                    return;
                 var observation = (string?)request["operation"] == "bind_window_state_primary"
                     ? NativeWindowStateCommand.ObservePrimary(request, processId, JsonRpcHandler.Automation)
-                    : NativeUiLegacyDiscoveryCommand.IsLegacyDiscovery(request)
-                    ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation)
+                    : legacy
+                    ? NativeUiLegacyDiscoveryCommand.Observe(request, processId, JsonRpcHandler.Automation, snapshot)
                     : NativeUiWindowTreeCommand.Observe(request, processId, JsonRpcHandler.Automation);
-                var observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new { nonce, correlationId, response = observation });
-                if (observationPayload.Length > 262_144)
-                    observationPayload = DiscoveryResponseJson.SerializeToUtf8Bytes(new
-                    {
-                        nonce,
-                        correlationId,
-                        response = new { status = "refused", code = "UI_DISCOVERY_LIMIT_EXCEEDED" },
-                    });
-                await WriteFrameAsync(pipe, observationPayload);
+                await WriteFrameAsync(pipe, DiscoveryResponseJson.SerializeObservation(nonce, correlationId, observation, snapshot));
                 return; // A read-only exchange never accepts a second frame or enters the action commit.
             }
 
@@ -214,6 +227,58 @@ public static class Program
         catch (Exception)
         {
             // The host distinguishes pre-commit refusal from a lost post-commit outcome; never retry here.
+        }
+    }
+
+    /// <summary>
+    /// The action exchange: one prepare frame, then — only for a prepared command — one
+    /// commit frame. The commit names the action again and must match the prepared one, so
+    /// neither pipe frame alone can dispatch. A read-only exchange can never reach this path.
+    /// </summary>
+    private static async Task RunNativeUiActionPipeAsync(string pipeName, string nonce, int processId)
+    {
+        const int maximumActionFrameBytes = 8_192;
+        using var pipe = new NamedPipeServerStream(
+            pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        try
+        {
+            await pipe.WaitForConnectionAsync();
+            var payload = await ReadFrameAsync(pipe, maximumActionFrameBytes);
+            if (payload is null || JsonNode.Parse(payload) is not JsonObject envelope || envelope.Count != 3 ||
+                !string.Equals(envelope["nonce"]?.GetValue<string>(), nonce, StringComparison.Ordinal) ||
+                string.IsNullOrWhiteSpace(envelope["correlationId"]?.GetValue<string>()) ||
+                envelope["request"] is not JsonObject request)
+            {
+                return;
+            }
+
+            var correlationId = envelope["correlationId"]!.GetValue<string>();
+            var prepared = NativeUiActionCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var command);
+            using (command)
+            {
+                await WriteInvokeResponseAsync(pipe, nonce, correlationId, prepared);
+                if (command is null)
+                    return;
+
+                payload = await ReadFrameAsync(pipe, maximumActionFrameBytes);
+                if (payload is null || JsonNode.Parse(payload) is not JsonObject commit || commit.Count != 3 ||
+                    !string.Equals(commit["nonce"]?.GetValue<string>(), nonce, StringComparison.Ordinal) ||
+                    !string.Equals(commit["correlationId"]?.GetValue<string>(), correlationId, StringComparison.Ordinal) ||
+                    commit["request"] is not JsonObject action || action.Count != 2 ||
+                    !string.Equals(NativeUiActionContract.ReadText(action, "operation"),
+                        NativeUiActionContract.OperationCommit, StringComparison.Ordinal) ||
+                    !command.HoldsPreparedIdentity(action["elementRuntimeId"]))
+                {
+                    return;
+                }
+
+                await WriteInvokeResponseAsync(pipe, nonce, correlationId, command.Execute());
+            }
+        }
+        catch (Exception)
+        {
+            // The host separates a pre-commit refusal from a lost post-commit outcome; never retry here.
         }
     }
 

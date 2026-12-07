@@ -20,33 +20,23 @@ internal static class LegacyLaunchCompatibility
 
         var target = InspectTarget(targetPath);
         var active = InspectActive(debuggerPath);
-        var candidate = target.Major is { } major ? InspectCandidate(major) : new CandidateEvidence(null, null, null, null, "not_attempted", "not_attempted");
-        string verdict;
-        bool? compatible;
-        string? warning;
-        if (target.Status != "known")
+        var intelPackaged = IntelNet8Debugger.IsPackaged;
+        var candidate = intelPackaged
+            ? InspectIntelCandidate(targetPath, debuggerPath)
+            : target.Major is { } major ? InspectCandidate(major) : new CandidateEvidence(null, null, null, null, "not_attempted", "not_attempted");
+        var (verdict, compatible, warning) = Decide(target.Status, target.Major, active.Status, active.Major,
+            candidate.Status, candidate.Path is not null);
+        if (intelPackaged && target.Status == "known")
         {
-            verdict = "unknown";
-            compatible = null;
-            warning = "Target runtime version is unavailable; compatibility cannot be determined.";
-        }
-        else if (active.Status != "known")
-        {
-            verdict = "unknown";
-            compatible = null;
-            warning = "Active dbgshim version is unavailable; native launch may select a cached candidate for a verified managed Windows installation. The loaded shim and runtime compatibility are not verified.";
-        }
-        else if (target.Major == active.Major)
-        {
-            verdict = "compatible";
-            compatible = true;
-            warning = "Matching major versions are a heuristic; the debugger's loaded shim and runtime compatibility are not verified.";
-        }
-        else
-        {
-            verdict = "unknown";
-            compatible = null;
-            warning = "Target and adjacent dbgshim major versions differ; native launch may select a cached candidate for a verified managed Windows installation. The loaded shim and runtime compatibility are not verified.";
+            var adjacentMatches = active.Status == "known" && target.Major == active.Major;
+            verdict = adjacentMatches ? "compatible" : "unknown";
+            compatible = adjacentMatches ? true : null;
+            warning = candidate.Status switch
+            {
+                "available" => "The packaged Intel .NET 8 debugger is eligible for the current inputs. Build output and launch profile environment may change selection; the loaded shim is not verified.",
+                "invalid_package" => "The packaged Intel .NET 8 debugger could not be verified and will not be launched for these inputs.",
+                _ => "No packaged Intel .NET 8 debugger was selected for the inspected inputs; the loaded shim is not verified.",
+            };
         }
         if (!Path.IsPathFullyQualified(program))
             warning = (warning is null ? "" : warning + " ") + "The diagnostic resolves a relative program against the project root; native launch resolves it against the server working directory.";
@@ -61,10 +51,51 @@ internal static class LegacyLaunchCompatibility
             activeDbgshim = new { version = active.Version, major = active.Major, path = active.Path, source = active.Source, status = active.Status },
             cachedCandidate = new { version = candidate.Version, major = candidate.Major, path = candidate.Path, provenance = candidate.Provenance, selection = candidate.Selection, status = candidate.Status },
             compatible,
+            // Native launch stages a session-private copy (NativeShimStage) and never replaces
+            // the shared debugger directory, so this is false in every branch. The released
+            // Python decision tree sets it to "selected": the same evidence, a different action.
             willMutateSharedDebugger = false,
             mutationPerformed = false,
             warning,
         };
+    }
+
+    /// <summary>
+    /// The released Python verdict tree (src/netcoredbg_mcp/setup/dbgshim.py,
+    /// build_debug_launch_compatibility), applied to the same read-only evidence. Kept pure so
+    /// every branch is testable without a debugger install: the verdict and its compatibility
+    /// must agree across both peers for identical evidence. Only the shared-mutation claim
+    /// differs, because the native launch stages a private copy instead of replacing the
+    /// shared one; the warning says so when a candidate would be staged.
+    /// </summary>
+    internal static (string Verdict, bool? Compatible, string? Warning) Decide(
+        string targetStatus, int? targetMajor, string activeStatus, int? activeMajor,
+        string candidateStatus, bool selected)
+    {
+        if (targetStatus != "known")
+            return ("unknown", null, "Target runtime version is unavailable; compatibility cannot be determined.");
+        if (selected && candidateStatus != "known")
+            return ("unknown", null, "The selected cached dbgshim version is malformed; compatibility cannot be determined.");
+        if (activeStatus != "known")
+            return (
+                "unknown",
+                null,
+                selected
+                    ? "Active dbgshim version is unavailable; a cached candidate exists but this peer does not replace the shared debugger copy."
+                    : "Active dbgshim version is unavailable; compatibility cannot be determined.");
+        if (targetMajor == activeMajor)
+            return selected
+                ? ("compatible", true, "A cached dbgshim of the same major is available; the debugger's loaded shim and runtime compatibility are not verified.")
+                // Matching majors alone are a heuristic; the loaded shim is not verified.
+                : ("compatible", true, "Matching major versions are a heuristic; the debugger's loaded shim and runtime compatibility are not verified.");
+        // The released Python client would replace the shared debugger copy here and so
+        // reports compatible_after_swap. This peer never replaces it, and whether it stages
+        // a private copy depends on its own install receipt, so the verdict stays unknown.
+        if (selected)
+            return ("unknown", null, "The cached dbgshim matches the target major, but the adjacent dbgshim does not. This server does not replace the shared debugger copy; use of a session-private copy has not been verified.");
+        if (candidateStatus == "unreadable")
+            return ("unknown", null, "The dbgshim cache could not be read; compatibility cannot be determined.");
+        return ("blocked_no_matching_shim", false, "No cached dbgshim matches the target runtime; start_debug remains fail-open.");
     }
 
     internal static string ResolveProgram(string baseDirectory, string program, out bool linksResolved)
@@ -142,6 +173,25 @@ internal static class LegacyLaunchCompatibility
         return Path.GetFullPath(resolved);
     }
 
+    internal static int? TargetRuntimeMajor(JsonElement options) => ReadTargetVersion(options).Version?.Major;
+
+    internal static int? ShimMajorForDirectory(string? shimDirectory, int maximumBytes)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(shimDirectory)) return null;
+        try
+        {
+            var path = Path.Combine(shimDirectory, "dbgshim.dll");
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (stream.Length > maximumBytes) return null;
+            // This size check is best effort: the Windows version API reopens by path.
+            var version = FileVersionInfo.GetVersionInfo(path);
+            return string.IsNullOrEmpty(version.FileVersion) || version.FileMajorPart == 0 ? null : version.FileMajorPart;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception
+            or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        { return null; }
+    }
+
     private static TargetEvidence InspectTarget(string program)
     {
         var configPath = Path.ChangeExtension(program, ".runtimeconfig.json");
@@ -154,50 +204,72 @@ internal static class LegacyLaunchCompatibility
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("runtimeOptions", out var options) || options.ValueKind != JsonValueKind.Object)
                 return Result("malformed");
-            JsonElement versionElement = default;
-            string? source = null;
-            if (options.TryGetProperty("framework", out var framework))
-            {
-                if (framework.ValueKind != JsonValueKind.Object) return Result("malformed");
-                if (framework.TryGetProperty("version", out var candidateVersion) && candidateVersion.ValueKind is not (JsonValueKind.Null or JsonValueKind.False)
-                    && !(candidateVersion.ValueKind == JsonValueKind.String && candidateVersion.GetString() == ""))
-                {
-                    versionElement = candidateVersion;
-                    source = "runtimeconfig_framework";
-                }
-            }
-            if (source is null && options.TryGetProperty("frameworks", out var frameworks))
-            {
-                if (frameworks.ValueKind != JsonValueKind.Array) return Result("malformed");
-                JsonElement selected = default;
-                foreach (var item in frameworks.EnumerateArray())
-                {
-                    if (item.ValueKind != JsonValueKind.Object) return Result("malformed");
-                    if (selected.ValueKind == JsonValueKind.Undefined) selected = item;
-                    if (item.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String && name.GetString() == "Microsoft.NETCore.App")
-                    {
-                        selected = item;
-                        break;
-                    }
-                }
-                if (selected.ValueKind != JsonValueKind.Undefined)
-                {
-                    selected.TryGetProperty("version", out versionElement);
-                    source = "runtimeconfig_frameworks";
-                }
-            }
-            if (versionElement.ValueKind != JsonValueKind.String || ParseVersion(versionElement.GetString()) is not { } version)
-                return Result("malformed");
-            return Result("known", version, source);
+            var (version, source) = ReadTargetVersion(options);
+            return version is null ? Result("malformed") : Result("known", version, source);
         }
         catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return Result("missing"); }
         catch (JsonException) { return Result("malformed"); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return Result("unreadable"); }
     }
 
+    private static (VersionValue? Version, string? Source) ReadTargetVersion(JsonElement options)
+    {
+        JsonElement versionElement = default;
+        string? source = null;
+        if (options.TryGetProperty("framework", out var framework))
+        {
+            if (framework.ValueKind != JsonValueKind.Object) return default;
+            if (framework.TryGetProperty("version", out var candidateVersion) && candidateVersion.ValueKind is not (JsonValueKind.Null or JsonValueKind.False)
+                && !(candidateVersion.ValueKind == JsonValueKind.String && candidateVersion.GetString() == ""))
+            {
+                versionElement = candidateVersion;
+                source = "runtimeconfig_framework";
+            }
+        }
+        if (source is null && options.TryGetProperty("frameworks", out var frameworks))
+        {
+            if (frameworks.ValueKind != JsonValueKind.Array) return default;
+            JsonElement selected = default;
+            foreach (var item in frameworks.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object) return default;
+                if (selected.ValueKind == JsonValueKind.Undefined) selected = item;
+                if (item.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String && name.GetString() == "Microsoft.NETCore.App")
+                {
+                    selected = item;
+                    break;
+                }
+            }
+            if (selected.ValueKind != JsonValueKind.Undefined)
+            {
+                selected.TryGetProperty("version", out versionElement);
+                source = "runtimeconfig_frameworks";
+            }
+        }
+        return versionElement.ValueKind == JsonValueKind.String && ParseVersion(versionElement.GetString()) is { } version
+            ? (version, source) : default;
+    }
+
+    private static CandidateEvidence InspectIntelCandidate(string target, string? debuggerPath)
+    {
+        const string selection = "verified_packaged_intel_net8";
+        try
+        {
+            var executable = debuggerPath is null ? null : IntelNet8Debugger.Select(debuggerPath, target, null, default);
+            return executable is not null
+                ? new(IntelNet8Debugger.CompanionVersion, 8, Path.Combine(Path.GetDirectoryName(executable)!, "libdbgshim.dylib"),
+                    "packaged_microsoft_dbgshim", selection, "available")
+                : new(null, null, null, null, selection, "not_applicable");
+        }
+        catch (InvalidDataException)
+        {
+            return new(null, null, null, null, selection, "invalid_package");
+        }
+    }
+
     private static ActiveEvidence InspectActive(string? debuggerPath)
     {
-        var filename = OperatingSystem.IsWindows() ? "dbgshim.dll" : "libdbgshim.so";
+        var filename = OperatingSystem.IsWindows() ? "dbgshim.dll" : OperatingSystem.IsMacOS() ? "libdbgshim.dylib" : "libdbgshim.so";
         var source = OperatingSystem.IsWindows() ? "windows_file_version" : "unsupported_platform";
         if (string.IsNullOrWhiteSpace(debuggerPath)) return new(null, null, null, source, "missing");
         if (!Path.IsPathFullyQualified(debuggerPath)) return new(null, null, null, "unresolved_debugger_path", "unavailable");

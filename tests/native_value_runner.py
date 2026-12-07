@@ -1,0 +1,325 @@
+"""Observe an installed stock debugger's managed values and original target lifetime."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from pathlib import Path
+import shutil
+from uuid import uuid4
+
+import psutil
+
+from .installed_reference_consumer import PROTOCOL
+from .native_inspection_runner import InspectionWire, data
+from .native_install_journey import Family, private_env, same_file
+from .native_install_preservation import run
+from .native_install_runner import prepare, require, save, sha256
+
+FIXTURE = "NativeValueApp"
+PLATFORMS = ("windows-x64", "linux-x64")
+NUMBERS = (5, 2, 5, -4, 9, 13, 2)
+
+
+def only(rows, field, expected):
+    found = [row for row in rows if row.get(field) == expected]
+    require(len(found) == 1, f"Expected one {field}={expected!r}, found {len(found)}")
+    return found[0]
+
+
+def fixture_rows(raw, nonce, target, *, closed=False):
+    pid, birth = target
+    rows = []
+    for raw_row in raw.splitlines(keepends=True):
+        if not raw_row.endswith(b"\n"):
+            require(not closed, "Incomplete final fixture row")
+            break
+        row = json.loads(raw_row)
+        require(type(row["sequence"]) is int and row["sequence"] == len(rows) + 1 and row["nonce"] == nonce
+                and row["pid"] == pid and abs(row["birthUnixTicks"] / 10_000_000 - birth) < 1,
+                "Fixture progress was not from the original owned birth")
+        rows.append(row)
+    return rows
+
+
+def require_snapshot_effect(diff, snapshots):
+    require([row["name"] for row in snapshots] == ["before", "after"] and all("Inspect" in row["frame"] for row in snapshots),
+            "Snapshot listing does not retain both captures of the selected frame")
+    selected = only(diff["changed"], "name", "selectedValue")
+    require((diff["snapshot1"], diff["snapshot2"], selected["old_value"], selected["new_value"]) == ("before", "after", "41", "73"),
+            "Snapshot diff did not retain the independently known old and new selected values")
+    require("callerSentinel" not in {row["name"] for row in (*diff["changed"], *diff["added"], *diff["removed"])},
+            "Snapshot incorporated a value from the caller")
+
+
+def require_collection(summary, sample):
+    def elements(field):
+        return tuple(int(item["value"]) for item in summary[field])
+    require(summary["count"] == len(NUMBERS) and summary["sum"] == sum(NUMBERS)
+            and summary["min"] == min(NUMBERS) and summary["max"] == max(NUMBERS)
+            and summary["duplicate_count"] == len(NUMBERS) - len(set(NUMBERS))
+            and elements("first_items") == NUMBERS[:sample] and elements("last_items") == NUMBERS[-sample:],
+            "Collection sample or statistics do not match independently known fixture contents")
+
+
+def require_object_depth(default, shallow, limited):
+    leaf = "Child.Branch.Number"
+    deep_properties, shallow_properties, limited_properties = (item["properties"] for item in (default, shallow, limited))
+    require(default["depth_reached"] == 2 and shallow["depth_reached"] == 1
+            and only(shallow_properties, "path", "Child.Label")["value"] == '"NCD040-child"'
+            and only(deep_properties, "path", leaf)["value"] == "17"
+            and not any(row["path"] == leaf for row in shallow_properties)
+            and limited["truncated"] is True and limited_properties == deep_properties[:1],
+            "Object depth or property limits did not change the witnessed path")
+
+
+def running_evaluation_outcome(reply, side):
+    if (side == "reference" and reply.get("state") == "running"
+            and reply.get("error") == "Program did not pause within 5 seconds"
+            and "data" not in reply and "protocolError" not in reply):
+        return "released-pause-timeout"
+    require(data(reply, state="running")["result"] == "42", "Quick evaluation failed to resume its own pause stop")
+    return "evaluated-and-resumed"
+
+
+class ValueWitness:
+    def __init__(self, path, nonce, family, program):
+        self.path, self.nonce, self.family, self.program = path, nonce, family, program
+        self.target = None
+
+    def sample(self):
+        self.family.sample(self.program)
+        targets = self.family.current_targets()
+        if targets:
+            require(len(targets) == 1 and self.target in (None, targets[0]), "Fixture identity is ambiguous")
+            self.target = targets[0]
+
+    def live(self):
+        if self.target is None:
+            return False
+        try:
+            process = self.family.process(self.target[0])
+            return process.create_time() == self.target[1] and process.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
+    def rows(self, *, closed=False):
+        if self.target is None or not self.path.is_file():
+            return []
+        return fixture_rows(self.path.read_bytes(), self.nonce, self.target, closed=closed)
+
+    async def until(self, condition, diagnostic):
+        try:
+            async with asyncio.timeout(12):
+                while True:
+                    self.sample()
+                    rows = self.rows()
+                    if condition(rows):
+                        return rows
+                    await asyncio.sleep(.075)
+        except TimeoutError as exc:
+            raise TimeoutError(diagnostic) from exc
+
+
+async def inspect_values(wire, witness, source, marker, *, side):
+    point = data(await wire.tool("set-inspection-breakpoint", "add_breakpoint", file=str(source), line=marker))
+    require(point["line"] == marker, "Fixture breakpoint was registered on a different line")
+    launch = asyncio.create_task(wire.tool("launch", "start_debug", program=str(witness.program), cwd=str(source.parent), pre_build=False,
+        env={"NCD040_ORACLE_DIR": str(witness.path.parent), "NCD040_ORACLE_NONCE": witness.nonce}))
+    try:
+        while not launch.done():
+            witness.sample()
+            await asyncio.wait((launch,), timeout=.05)
+        require(data(await launch)["success"] is True, "Fixture launch was refused")
+    finally:
+        if not launch.done():
+            launch.cancel()
+            await asyncio.gather(launch, return_exceptions=True)
+    await witness.until(lambda rows: witness.live() and any(row["phase"] == "before" for row in rows), "Fixture never reached the breakpoint")
+    async with asyncio.timeout(12):
+        for ordinal in range(1, 150):
+            state = data(await wire.tool(f"stop-{ordinal}", "get_debug_state"))
+            if state["state"] == "stopped":
+                break
+            require(state["state"] == "running", "Target exited before observing the requested stop")
+            await asyncio.sleep(.075)
+        else:
+            raise ValueError("The original fixture did not report a stopped state")
+    require(state["state"] == "stopped" and state["stopReason"] == "breakpoint" and state["debuggeePid"] == witness.target[0]
+            and [(r["phase"], r["value"]) for r in witness.rows()] == [("entry", 909), ("before", 41)],
+            "The stop was not the original selected value frame")
+    frames = data(await wire.tool("frames", "get_call_stack", levels=3), state="stopped")["frames"]
+    selected, caller = frames[:2]
+    selected_source = selected["source"]
+    if isinstance(selected_source, dict):
+        selected_source = selected_source["path"]
+    require("Inspect" in selected["name"] and "Main" in caller["name"] and selected["line"] == marker
+            and isinstance(selected_source, str) and same_file(selected_source, source), "Wrong selected and caller frames")
+    locs = data(await wire.tool("default-frame-scopes", "get_scopes"), state="stopped")
+    reference = only(locs, "name", "Locals")["variablesReference"]
+    parent = only(data(await wire.tool("caller-scopes", "get_scopes", frame_id=caller["id"]), state="stopped"), "name", "Locals")
+    parent_vars = data(await wire.tool("caller-values", "get_variables", variables_reference=parent["variablesReference"]), state="stopped")
+    require(only(parent_vars, "name", "callerSentinel")["value"] == "909", "Explicit caller frame did not expose its original sentinel")
+    variables = data(await wire.tool("selected-values", "get_variables", variables_reference=reference), state="stopped")
+    require(only(variables, "name", "selectedValue")["value"] == "41", "Selected stopped value differs from fixture evidence")
+    numbers = only(variables, "name", "numbers")["variablesReference"]
+    model = only(variables, "name", "model")["variablesReference"]
+    for label, args, size in (("collection-default", {}, 5), ("collection-selected", {"sample_size": 2}, 2)):
+        require_collection(data(await wire.tool(label, "analyze_collection", variables_reference=numbers, **args), state="stopped"), size)
+    default_summary = data(await wire.tool("object-default", "summarize_object", variables_reference=model), state="stopped")
+    shallow_summary = data(await wire.tool("object-shallow", "summarize_object", variables_reference=model, max_depth=1), state="stopped")
+    short_summary = data(await wire.tool("object-limited", "summarize_object", variables_reference=model, max_properties=1), state="stopped")
+    require_object_depth(default_summary, shallow_summary, short_summary)
+    for label, args, expected in (("evaluate-selected", {"expression": "selectedValue + 1"}, "42"),
+                                  ("evaluate-caller", {"expression": "callerSentinel", "frame_id": caller["id"]}, "909")):
+        require(data(await wire.tool(label, "evaluate_expression", **args), state="stopped")["result"] == expected,
+                "Evaluation did not read the intended frame")
+    require(data(await wire.tool("snapshot-before", "create_snapshot", name="before"), state="stopped")["name"] == "before",
+            "Initial snapshot not committed")
+    renewed = data(await wire.tool("before-write-frames", "get_call_stack", levels=1), state="stopped")["frames"][0]
+    scope = only(data(await wire.tool("before-write-scope", "get_scopes", frame_id=renewed["id"]), state="stopped"), "name", "Locals")
+    mutated = data(await wire.tool("set-selected", "set_variable", variables_reference=scope["variablesReference"], name="selectedValue", value="73"), state="stopped")
+    require(mutated["value"] == "73", "The debugger did not report the requested value")
+    require(data(await wire.tool("snapshot-after", "create_snapshot", name="after"), state="stopped")["name"] == "after", "Changed snapshot not committed")
+    listing = data(await wire.tool("snapshot-list", "list_snapshots"), state="stopped")["snapshots"]
+    diff = data(await wire.tool("snapshot-diff", "diff_snapshots", name1="before", name2="after"), state="stopped")
+    require_snapshot_effect(diff, listing)
+
+    pending = await wire.request_tool("continue-to-running", "continue_execution")
+    try:
+        running = await witness.until(lambda rows: sum(row["phase"] == "running" for row in rows) >= 3, "Changed target made no progress")
+        require(only(running, "phase", "after")["value"] == 73, "Original target did not record the changed value")
+        output = data(await wire.tool("changed-output", "get_output_tail", lines=10, category="stdout"), state="running")
+        require("NCD040_VALUE=73" in output["output"].splitlines(), "Captured stdout omitted the changed value")
+        observed = await wire.tool("running-evaluation", "quick_evaluate", expression="6 * 7")
+        evaluation = running_evaluation_outcome(observed, side)
+        after_evaluation = len(witness.rows())
+        await witness.until(lambda rows: witness.live() and len(rows) >= after_evaluation + 3, "Target made no progress after evaluation")
+    finally:
+        witness.path.with_suffix(".finish").touch(exist_ok=False)
+    await wire.take(pending)
+    final = await witness.until(lambda rows: not witness.live() and any(r["phase"] == "caller-after" for r in rows), "Original value target did not exit naturally")
+    require(only(final, "phase", "final")["value"] == 86 and only(final, "phase", "caller-after")["value"] == 909,
+            "Fixture observed an unrelated write or lost its nested values")
+    async with witness.family.monitor_shutdown():
+        closed = await wire.tool("close-session", "stop_debug")
+    require(data(closed, state="idle")["success"] is True, "Session was not retired after target exit")
+    return evaluation
+
+
+async def observe(side, entry, adapter, environment, cwd, out, program, source, marker):
+    family = Family()
+    nonce = uuid4().hex
+    witness = ValueWitness(cwd / f"{nonce}.jsonl", nonce, family, program)
+    args = ["--legacy-compat"] if side == "candidate" else []
+    args += ["--project", str(source.parent)]
+    out.mkdir()
+    with (out / "stderr.log").open("xb") as stderr:
+        proc = await asyncio.create_subprocess_exec(str(entry), *args, cwd=cwd,
+            env={**environment, "NETCOREDBG_PATH": str(adapter)}, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=4 * 1024 * 1024)
+        wire = InspectionWire(proc)
+        failure, evaluation, eof, forced = None, None, False, False
+        try:
+            init = await wire.request("initialize", {"protocolVersion": PROTOCOL,
+                "clientInfo": {"name": "native-values", "version": "1"}, "capabilities": {}})
+            require(init.get("protocolVersion") == PROTOCOL, "Wrong installed MCP dialect")
+            await wire.send(method="notifications/initialized", params={})
+            family.sample()
+            family.begin()
+            evaluation = await inspect_values(wire, witness, source, marker, side=side)
+        except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
+            failure = f"{type(exc).__name__}: {exc}"
+        finally:
+            assert proc.stdin is not None and proc.stdout is not None
+            async with family.monitor_shutdown():
+                proc.stdin.close()
+                try:
+                    async with asyncio.timeout(10):
+                        tail = await proc.stdout.read()
+                        if tail:
+                            (out / "unclaimed-stdout.log").write_bytes(tail)
+                        require(not tail, "Unclaimed MCP reply after stdin EOF")
+                        await proc.wait()
+                        eof = True
+                except (TimeoutError, ValueError) as exc:
+                    failure = failure or f"{type(exc).__name__}: {exc}"
+                    if proc.returncode is None:
+                        forced = True
+                        proc.kill()
+                        await proc.wait()
+            cleanup = await family.closed()
+            save(out / "frames.json", wire.frames)
+            if witness.path.is_file():
+                shutil.copyfile(witness.path, out / "fixture.jsonl")
+            save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
+                 "calls": wire.calls, "target": witness.target, "nonce": nonce, "eof": eof, "forced": forced,
+                 "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure, "runningEvaluation": evaluation})
+    require(failure is None, f"{side} stock values: {failure}")
+    require(eof and not forced and proc.returncode == 0 and cleanup["complete"] and not cleanup["remaining"]
+            and witness.target is not None and family.current_adapters(str(adapter)), "Original value family did not drain")
+    witness.rows(closed=True)
+    if side == "candidate":
+        require(any(row["image"] and same_file(row["image"], entry) for row in cleanup["observed"])
+                and not any(Path(row["image"] or "").name.lower().startswith(("python", "pypy")) for row in cleanup["observed"]),
+                "Native value inspection delegated outside the standalone product")
+    return evaluation
+
+
+async def capture_stock(root, inputs, evidence):
+    platform = inputs["platform"]
+    native, wheel, project, sdk = (Path(inputs[k]) for k in ("host", "reference", "project", "buildSdk"))
+    source = project.with_name("Program.cs")
+    program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
+    marker, = (i for i, line in enumerate(source.read_text(encoding="utf-8-sig").splitlines(), 1) if line.endswith("// NCD040_VALUE_STOP"))
+    shutil.copyfile(source, evidence / "fixture-source.cs")
+    setup_dir = root / "stock-setup"
+    setup_dir.mkdir()
+    setup = await run(native, ["--legacy-compat", "--setup"], cwd=setup_dir, env=private_env(setup_dir, platform, sdk, native, True))
+    save(evidence / "stock-setup.json", setup)
+    require(setup["code"] == 0, "Could not provision stock debugger on isolated worker")
+    stock = Path(json.loads(setup["stdout"])["mcpServers"]["netcoredbg"]["env"]["NETCOREDBG_PATH"]).resolve(strict=True)
+    require(stock.is_relative_to(setup_dir / "home"), "Stock adapter is not in the private install")
+    digest = sha256(stock)
+    save(evidence / "identity.json", {**inputs, "stockSha256": digest, "fixtureSha256": sha256(program),
+         "pdbSha256": sha256(program.with_suffix(".pdb")), "sourceSha256": sha256(source), "sourceMarker": marker})
+    failures, evaluations = [], {}
+    for side, entry in (("candidate", native), ("reference", wheel)):
+        directory = root / side
+        directory.mkdir()
+        private = private_env(directory, platform, sdk, entry, side == "candidate")
+        shutil.copytree(stock.parent, directory / "stock")
+        adapter = directory / "stock" / stock.name
+        require(sha256(adapter) == digest, "Stock peers use different binaries")
+        try:
+            evaluations[side] = await observe(side, entry, adapter, private, directory, evidence / side, program, source, marker)
+        except ValueError as exc:
+            failures.append(str(exc))
+    save(evidence / "summary.json", {"card": "NCD-040", "diagnostic": "stock-values", "failures": failures,
+         "runningEvaluations": evaluations, "receipt": None})
+    require(not failures, "; ".join(failures))
+
+
+async def capture(platform, *, include_buffer):
+    root, inputs = prepare(platform, FIXTURE)
+    evidence = root / "evidence"
+    if not include_buffer:
+        await capture_stock(root, inputs, evidence)
+        return
+
+    from .native_value_memory import capture_buffer
+
+    for name, observe in (("stock", capture_stock), ("buffer", capture_buffer)):
+        custody, output = root / name, evidence / name
+        custody.mkdir()
+        output.mkdir()
+        await observe(custody, inputs, output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=PLATFORMS)
+    parser.add_argument("--include-buffer", action="store_true", help="Use the same installed bytes for the stock and artificial trials")
+    args = parser.parse_args()
+    asyncio.run(capture(args.platform, include_buffer=args.include_buffer))

@@ -34,8 +34,8 @@ internal static class NativeSceneEvidenceCommands
         if (string.Equals(operation, CaptureVisualEvidenceOperation, StringComparison.Ordinal))
             return CaptureVisualEvidence(request, boundProcessId);
 
-        if (string.Equals(operation, CaptureObservedWindowPngOperation, StringComparison.Ordinal))
-            return CaptureObservedWindowPng(request, boundProcessId, automation);
+        if (operation is "prepare_observed_window_png" or CaptureObservedWindowPngOperation)
+            return CaptureObservedWindowPng(request, boundProcessId, automation, prepare: operation != CaptureObservedWindowPngOperation);
 
         if (!string.Equals(operation, CaptureElementSnapshotOperation, StringComparison.Ordinal) &&
             !string.Equals(operation, CaptureNativeSceneOperation, StringComparison.Ordinal))
@@ -120,13 +120,21 @@ internal static class NativeSceneEvidenceCommands
         };
     }
 
-    private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation)
+    private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation, bool prepare)
     {
         var target = ReadBoundTarget(request, boundProcessId);
-        if (request.Count != 6 || !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
+        var rejectProbablyBlack = request.TryGetPropertyValue("rejectProbablyBlack", out var quality);
+        var expectedWidth = 0;
+        var expectedHeight = 0;
+        if (request.Count != (prepare ? 6 : 8) + (rejectProbablyBlack ? 1 : 0) ||
+            rejectProbablyBlack && (quality is not JsonValue flag || !flag.TryGetValue<bool>(out var reject) || !reject) ||
+            !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
             request["maxWidth"] is not JsonValue limit || !limit.TryGetValue<int>(out var maxWidth) ||
-            maxWidth is < 1 or > MaximumObservedWindowWidth)
-            throw new InvalidDataException("Invalid observed window or capture width.");
+            maxWidth is < 1 or > MaximumObservedWindowWidth ||
+            !prepare && (request["width"] is not JsonValue proposedWidth || !proposedWidth.TryGetValue(out expectedWidth) ||
+                request["height"] is not JsonValue proposedHeight || !proposedHeight.TryGetValue(out expectedHeight) ||
+                expectedWidth < 1 || expectedWidth > maxWidth || expectedHeight is < 1 or > MaximumObservedWindowWidth))
+            throw new InvalidDataException("Invalid observed window or capture bounds.");
         using var process = Process.GetProcessById(target.ProcessId);
         void RequireAuthority()
         {
@@ -144,7 +152,22 @@ internal static class NativeSceneEvidenceCommands
         var height = geometry.WindowBottom - geometry.WindowTop;
         if (width <= 0 || width > maxWidth || height is < 1 or > MaximumObservedWindowWidth)
             throw new InvalidOperationException("Observed window exceeds capture bounds.");
-        var capture = ScreenshotCommands.CaptureLosslessPng(target.Hwnd);
+        if (prepare)
+        {
+            RequireAuthority();
+            return new JsonObject
+            {
+                ["processId"] = target.ProcessId,
+                ["processIdentity"] = target.ProcessIdentity,
+                ["hwnd"] = target.Hwnd.ToInt64(),
+                ["rootRuntimeId"] = request["rootRuntimeId"]!.DeepClone(),
+                ["width"] = width,
+                ["height"] = height,
+            };
+        }
+        if (width != expectedWidth || height != expectedHeight)
+            throw new InvalidOperationException("Observed raster dimensions changed after preparation.");
+        var capture = ScreenshotCommands.CaptureLosslessPng(target.Hwnd, rejectProbablyBlack, ((uint)target.ProcessId, width, height));
         if (capture.Hwnd != target.Hwnd.ToInt64() || capture.Width != width || capture.Height != height ||
             capture.Bytes.Length > MaximumObservedWindowPngBytes)
             throw new InvalidOperationException("Observed raster changed or exceeds capture bounds.");

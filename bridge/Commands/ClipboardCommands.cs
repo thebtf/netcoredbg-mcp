@@ -66,60 +66,74 @@ public static class ClipboardCommands
     /// </summary>
     private static JsonObject RunStaWithRetry(Func<JsonObject> action)
     {
-        for (var attempt = 1; attempt <= ClipboardRetryCount; attempt++)
+        return RunSta(() =>
         {
-            JsonObject? staResult = null;
-            COMException? busyException = null;
-
-            var thread = new Thread(() =>
-            {
-                try
-                {
-                    staResult = action();
-                }
-                catch (COMException comEx) when (comEx.HResult == ClipboardOpenError)
-                {
-                    busyException = comEx;
-                }
-            });
-
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.Start();
-            thread.Join();
-
-            if (staResult is not null)
-                return staResult;
-
-            if (busyException is not null)
-            {
-                if (attempt < ClipboardRetryCount)
-                {
-                    Program.Log($"clipboard: busy on attempt {attempt}/{ClipboardRetryCount}, retrying in {ClipboardRetryDelayMs} ms");
-                    Thread.Sleep(ClipboardRetryDelayMs);
-                    continue;
-                }
-
-                Program.Log($"clipboard: still busy after {ClipboardRetryCount} attempts, giving up");
-                return new JsonObject
-                {
-                    ["success"] = false,
-                    ["reason"] = "clipboard busy"
-                };
-            }
-
-            // Unexpected null (action threw non-COM exception) — re-run via
-            // standard RunSta to re-throw on this thread.
-            break;
-        }
-
-        // Fallback: let RunSta propagate the original exception.
-        return RunSta(action);
+            JsonObject? result = null;
+            return TryClipboardOpen(() => result = action()) ? result! :
+                new JsonObject { ["success"] = false, ["reason"] = "clipboard busy" };
+        });
     }
 
-    public static JsonNode ReadClipboard(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
+    private static bool TryClipboardOpen(Action action)
+    {
+        for (var attempt = 1; ; ++attempt)
+        {
+            try { action(); return true; }
+            catch (COMException error) when (error.HResult == ClipboardOpenError)
+            {
+                if (attempt == ClipboardRetryCount) return false;
+                Thread.Sleep(ClipboardRetryDelayMs);
+            }
+        }
+    }
+
+    private static JsonObject PublishOwnedText(int length, Action publish, Action flush)
+    {
+        if (!TryClipboardOpen(publish)) return new JsonObject { ["written"] = false, ["reason"] = "clipboard busy" };
+        // A flush can fail after the clipboard changed. Let the owned wire report an unknown outcome.
+        flush();
+        return new JsonObject { ["written"] = true, ["length"] = length };
+    }
+
+    private static JsonObject WriteOwnedText(string text, Action checkTarget) => RunSta(() =>
+    {
+        var data = new System.Windows.DataObject();
+        data.SetData(System.Windows.DataFormats.UnicodeText, text, autoConvert: false);
+        return PublishOwnedText(text.Length, () =>
+        {
+            checkTarget();
+            System.Windows.Clipboard.SetDataObject(data, copy: false);
+        }, () =>
+        {
+            if (!System.Windows.Clipboard.IsCurrent(data))
+                throw new InvalidOperationException("The published clipboard object is no longer current.");
+            System.Windows.Clipboard.Flush();
+        });
+    });
+
+    internal static JsonObject OnOwnedTarget(int pid, long birth, string? value)
+    {
+        Microsoft.Win32.SafeHandles.SafeProcessHandle process;
+        try { process = NativeProviderTextSession.OpenBoundProcess(pid, checked((ulong)birth)); }
+        catch (ProviderTextRefusal) { throw new OwnedClipboardTargetLostException(); }
+        using (process)
+        {
+            void CheckTarget()
+            {
+                if (!NativeProviderTextSession.IsProcessCurrent(process, pid, checked((ulong)birth)))
+                    throw new OwnedClipboardTargetLostException();
+            }
+            return value is null ? ReadText(CheckTarget) : WriteOwnedText(value, CheckTarget);
+        }
+    }
+
+    public static JsonNode ReadClipboard(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow) => ReadText(null);
+
+    private static JsonObject ReadText(Action? checkTarget)
     {
         var resultObj = RunStaWithRetry(() =>
         {
+            checkTarget?.Invoke();
             var hasText = System.Windows.Clipboard.ContainsText();
             var text = hasText ? System.Windows.Clipboard.GetText() : string.Empty;
             return new JsonObject
@@ -143,7 +157,11 @@ public static class ClipboardCommands
     {
         var text = @params?["text"]?.GetValue<string>()
             ?? throw new ArgumentException("Missing required parameter: text");
+        return WriteText(text);
+    }
 
+    private static JsonObject WriteText(string text)
+    {
         var writeResult = RunStaWithRetry(() =>
         {
             System.Windows.Clipboard.SetText(text);
