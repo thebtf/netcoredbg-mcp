@@ -20,7 +20,12 @@ internal static partial class NativePhysicalClick
     internal const string DragRefused = "The physical drag was not dispatched.";
     private const int DefaultDragMs = 200;
     private const int MinimumDragMs = 20;
-    private enum Modifier : ushort { Ctrl = 0xa2, Shift = 0xa0, Alt = 0xa4, Win = 0x5b }
+    private enum Modifier : ushort
+    {
+        Ctrl = 0xa2, Shift = 0xa0, Alt = 0xa4, Win = 0x5b,
+        RightCtrl = 0xa3, RightShift = 0xa1, RightAlt = 0xa5, RightWin = 0x5c,
+    }
+    private static readonly Modifier[] PhysicalModifiers = Enum.GetValues<Modifier>();
 
     private abstract record DragEndpointArgument
     {
@@ -262,11 +267,21 @@ internal static partial class NativePhysicalClick
 
         bool OtherButtonsFree() => GetAsyncKeyState(2) >= 0 && GetAsyncKeyState(4) >= 0 &&
             GetAsyncKeyState(5) >= 0 && GetAsyncKeyState(6) >= 0;
-        bool Free() => GetAsyncKeyState(1) >= 0 && OtherButtonsFree() && GetAsyncKeyState(0x10) >= 0 &&
-            GetAsyncKeyState(0x11) >= 0 && GetAsyncKeyState(0x12) >= 0 && GetAsyncKeyState(0x5b) >= 0 && GetAsyncKeyState(0x5c) >= 0;
+        var modifiersOwed = 0;
+        bool ModifiersMatch(Modifier? arriving = null)
+        {
+            foreach (var modifier in PhysicalModifiers)
+            {
+                if (modifier == arriving) continue;
+                var expectedDown = Array.IndexOf(drag.Modifiers, modifier, 0, modifiersOwed) >= 0;
+                if ((GetAsyncKeyState((ushort)modifier) < 0) != expectedDown) return false;
+            }
+            return true;
+        }
+        bool ReadyToPress(Modifier? arriving = null) => GetAsyncKeyState(1) >= 0 && OtherButtonsFree() && ModifiersMatch(arriving);
         bool InFront() => GetForegroundWindow() == hwnd && GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
         bool Live() => connected() && SameWindow();
-        if (!Live() || !EndpointsHold() || !AdmittedRoute() || !Free()) return Fail();
+        if (!Live() || !EndpointsHold() || !AdmittedRoute() || !ReadyToPress()) return Fail();
         var foreground = GetForegroundWindow();
         if (foreground != hwnd)
         {
@@ -284,7 +299,6 @@ internal static partial class NativePhysicalClick
         bool KeysOwned(GuiThreadInfo gui) => gui.Focus != 0 && GetAncestor(gui.Focus, 2) == hwnd &&
             GetWindowThreadProcessId(gui.Focus, out var owner) != 0 && owner == (uint)pid;
         var buttonOwed = false;
-        var modifiersOwed = 0;
         var sent = false;
         var complete = false;
         var released = true;
@@ -315,19 +329,25 @@ internal static partial class NativePhysicalClick
             while (!CursorAt(expected) && connected() && settle.ElapsedMilliseconds < 50) Thread.Sleep(1);
             return CursorAt(expected);
         }
-        bool HeldInputsMatch() => GetAsyncKeyState(1) < 0 && OtherButtonsFree() &&
-            drag.Modifiers.All(modifier => GetAsyncKeyState((ushort)modifier) < 0);
+        bool HeldInputsMatch() => GetAsyncKeyState(1) < 0 && OtherButtonsFree() && ModifiersMatch();
         bool DispatchDrag()
         {
-            if (!Live() || !EndpointsHold() || !AdmittedRoute() || !Gui(out var gui) || gui.Capture != 0 || !Free() ||
+            if (!Live() || !EndpointsHold() || !AdmittedRoute() || !Gui(out var gui) || gui.Capture != 0 || !ReadyToPress() ||
                 drag.Modifiers.Length != 0 && !KeysOwned(gui) || !Emit(desktop.Move(expected)!.Value) || !Arrived()) return false;
             foreach (var modifier in drag.Modifiers)
             {
-                if (!Live() || !Gui(out gui) || !MouseOwned(gui) || !KeysOwned(gui) || GetAsyncKeyState((ushort)modifier) < 0 ||
+                if (!Live() || !Gui(out gui) || !MouseOwned(gui) || !KeysOwned(gui) || !ReadyToPress() ||
                     !Emit(Key(modifier, up: false))) return false;
                 modifiersOwed++;
+                // SendInput acceptance precedes the asynchronous key state update.
+                var settle = Stopwatch.StartNew();
+                while (GetAsyncKeyState((ushort)modifier) >= 0)
+                {
+                    if (settle.ElapsedMilliseconds >= 50 || !connected() || !ReadyToPress(modifier)) return false;
+                    Thread.Sleep(1);
+                }
             }
-            if (!Live() || from?.StillReceives() == false || !Gui(out gui) || !MouseOwned(gui) || GetAsyncKeyState(1) < 0 ||
+            if (!Live() || from?.StillReceives() == false || !Gui(out gui) || !MouseOwned(gui) || !ReadyToPress() ||
                 !Emit(Mouse(LeftDown))) return false;
             buttonOwed = true;
             var pressed = clock.ElapsedMilliseconds;
@@ -342,7 +362,7 @@ internal static partial class NativePhysicalClick
                 if (!Arrived()) return false;
             }
             return PauseUntil(clock.ElapsedMilliseconds + 20) && Live() && to?.StillReceives() != false &&
-                Gui(out gui) && MouseOwned(gui) && HeldInputsMatch();
+                Gui(out gui) && MouseOwned(gui);
         }
         try { complete = DispatchDrag(); }
         catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { complete = false; }
@@ -360,7 +380,15 @@ internal static partial class NativePhysicalClick
                 }
                 catch (Exception error) when (error is COMException or InvalidOperationException or Win32Exception) { return false; }
             }
-            if (buttonOwed) released = ReleaseOwned(mouse: true) && Emit(Mouse(LeftUp));
+            if (buttonOwed)
+            {
+                released = ReleaseOwned(mouse: true);
+                if (released)
+                {
+                    complete = complete && HeldInputsMatch();
+                    released = Emit(Mouse(LeftUp));
+                }
+            }
             for (int i = modifiersOwed - 1; i >= 0; i--)
                 if (!ReleaseOwned(mouse: false) || !Emit(Key(drag.Modifiers[i], up: true))) released = false;
         }

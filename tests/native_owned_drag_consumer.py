@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from ctypes import c_size_t, c_ubyte, c_uint32
 
 from .installed_python_reference import REFERENCE
 from .native_physical_click_consumer import SIGNATURE, DesktopWitness
@@ -9,6 +10,9 @@ from .native_pointer_witness_check import command, delta
 from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, call, require, wait_for_phase, witness_log
 
 TOOL = 'ui_drag'
+DRIFT_CASE = 'drag-modifier-drift'
+EXTERNAL_SIGNATURE = 0x4E434458
+LEFT_CTRL, RIGHT_CTRL = 0xA2, 0xA3
 SELECTORS = {'from_automation_id': 'OwnedDragSource', 'to_automation_id': 'OwnedDragTarget'}
 
 
@@ -28,7 +32,7 @@ def require_no_input(before, after):
             'a drag packet or effect reached a refused/foreign receiver')
 
 
-def require_drag(before, after, *, control, route, local):
+def require_drag(before, after, *, control, route, local, external_ctrl=False):
     old, new = before['drag'], after['drag']
     packets = delta(before, after)
     events = [row for row in packets if row['kind'] != 'move' or row['left']]
@@ -47,11 +51,13 @@ def require_drag(before, after, *, control, route, local):
                 row['left'] == (i < len(events) - 1) and not row['right'] and row['control'] == control,
                 f'wrong drag attribution, modifier state or physical coordinates: {row}')
     keys = [p for p in new['keyPackets'] if p['seq'] > old['keyCount']]
-    require(new['keyCount'] - old['keyCount'] == (2 if control else 0) and
-            [row['seq'] for row in keys] == list(range(old['keyCount'] + 1, new['keyCount'] + 1)) and
-            [row['down'] for row in keys] == ([True, False] if control else []) and
-            all(row['key'] in (0x11, 0xa2) and row['signature'] == SIGNATURE for row in keys),
-            'the receiver did not see exactly the accepted Ctrl press and release')
+    expected_keys = [(SIGNATURE, True), (SIGNATURE, False)] if control else []
+    if external_ctrl:
+        expected_keys.insert(1, (EXTERNAL_SIGNATURE, True))
+    require([row['seq'] for row in keys] == list(range(old['keyCount'] + 1, new['keyCount'] + 1)) and
+            [(row['signature'], row['down']) for row in keys] == expected_keys and
+            all(row['key'] in (0x11, RIGHT_CTRL if row['signature'] == EXTERNAL_SIGNATURE else LEFT_CTRL) for row in keys),
+            'the receiver did not see exactly the owned Ctrl press and release and the expected external input')
     require(not new['captured'] and not new['threshold'], 'the receiver retained drag state after release')
     held = [position(row) for row in events[1:-1]]
     if route is None:
@@ -67,7 +73,14 @@ def require_drag(before, after, *, control, route, local):
     return {'packets': events, 'keys': keys, 'receiver': new}
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side):
+def require_drift_abort(before, after, *, local):
+    proof = require_drag(before, after, control=True, route=None, local=local, external_ctrl=True)
+    require([row['kind'] for row in proof['packets']] == ['left-down', 'left-up'],
+            'the drag moved after the signed prefix and external Ctrl press')
+    return proof
+
+
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modifier_drift=False):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong owned drag fixture cell')
     catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
     require_catalog(catalog)
@@ -141,17 +154,6 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             unchanged(foreign_before, await foreign(mark + '/after'))
             require(released() and desktop.foreground() == own, 'refusal altered physical input or foreground')
 
-        await refuse(SELECTORS, 'cache-not-observed')
-        left, top = desktop.location(cover)
-        mid = {'x': (source['x'] + target['x']) // 2, 'y': source['y']}
-        desktop.place(cover, other['pid'], source['x'] + 25, source['y'] - 30, -1)
-        try:
-            require(desktop.hit(source) == desktop.hit(target) == (own, pid) and desktop.hit(mid) == (cover, other['pid']),
-                    'foreign cover was not confined to the interior of the route')
-            await refuse(coords, 'interior-foreign-cover')
-        finally:
-            desktop.place(cover, other['pid'], left, top, -2)
-
         def local(point):
             return desktop.local(own, point)
 
@@ -168,6 +170,72 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             unchanged(foreign_before, await foreign(mark + '/after'))
             require(released(), 'physical buttons or modifiers remained down')
             return proof
+
+        if modifier_drift:
+            mark = DRIFT_CASE
+            before, foreign_before = await sample(mark + '/before'), await foreign(mark + '/before')
+            request = wire.next_id
+            pending = asyncio.create_task(call(wire, TOOL, {**coords, 'speed_ms': 12_800, 'hold_modifiers': ['ctrl']}))
+            key_event = desktop.user.keybd_event
+            key_event.argtypes, key_event.restype = (c_ubyte, c_ubyte, c_uint32, c_size_t), None
+
+            def physical_state():
+                return {'leftButton': desktop.left_down(), 'leftCtrl': desktop.user.GetAsyncKeyState(LEFT_CTRL) < 0,
+                        'rightCtrl': desktop.user.GetAsyncKeyState(RIGHT_CTRL) < 0}
+
+            external_owed = False
+            try:
+                async with asyncio.timeout(7):
+                    while True:
+                        prefix = await sample(mark + '/watching')
+                        require(not pending.done(), 'drag returned before observing a signed press')
+                        if prefix['drag']['captured']:
+                            break
+                signed = [row for row in delta(before, prefix) if row['signature'] == SIGNATURE]
+                keys = [row for row in prefix['drag']['keyPackets'] if row['seq'] > before['drag']['keyCount']]
+                require(signed and signed[-1]['kind'] == 'left-down' and
+                        all(position(row) == source for row in signed) and
+                        [(row['signature'], row['down']) for row in keys] == [(SIGNATURE, True)] and
+                        physical_state() == {'leftButton': True, 'leftCtrl': True, 'rightCtrl': False} and
+                        desktop.foreground() == own, 'the signed, uncontaminated press at the source was not observed')
+                key_event(RIGHT_CTRL, 0x1d, 0x01, EXTERNAL_SIGNATURE)
+                external_owed = True
+                answer = await pending
+                calls.append(answer)
+                error = answer.response.get('error', {}).get('message', '') or answer.error or ''
+                require('outcome is unknown' in error.lower() and 'do not automatically retry' in error.lower(),
+                        f'drag did not report physical uncertainty: {answer.response}')
+                after = await sample(mark + '/after')
+                state = physical_state()
+                require(state == {'leftButton': False, 'leftCtrl': False, 'rightCtrl': True} and
+                        desktop.foreground() == own, 'the product did not release only its own inputs')
+                witness_log(directory, mark + '/desktop', state, next_request=wire.next_id)
+                aborted = require_drift_abort(before, after, local=local)
+                unchanged(foreign_before, await foreign(mark + '/after'))
+            finally:
+                if external_owed:
+                    key_event(RIGHT_CTRL, 0x1d, 0x03, EXTERNAL_SIGNATURE)
+                if not pending.done():
+                    await wire.send(method='notifications/cancelled', params={'requestId': request})
+                await asyncio.gather(pending, return_exceptions=True)
+            async with asyncio.timeout(4):
+                while not released():
+                    await asyncio.sleep(.02)
+            recovered = await drag({**coords, 'hold_modifiers': ['ctrl']}, mark + '/fresh-request', True)
+            recorder.record('tool:' + TOOL, 'right Ctrl drift aborted an owned left-Ctrl drag before movement',
+                            {'prefix': prefix, 'abort': aborted, 'desktopBeforeExternalUp': state, 'freshRequest': recovered}, calls)
+            return recorder
+
+        await refuse(SELECTORS, 'cache-not-observed')
+        left, top = desktop.location(cover)
+        mid = {'x': (source['x'] + target['x']) // 2, 'y': source['y']}
+        desktop.place(cover, other['pid'], source['x'] + 25, source['y'] - 30, -1)
+        try:
+            require(desktop.hit(source) == desktop.hit(target) == (own, pid) and desktop.hit(mid) == (cover, other['pid']),
+                    'foreign cover was not confined to the interior of the route')
+            await refuse(coords, 'interior-foreign-cover')
+        finally:
+            desktop.place(cover, other['pid'], left, top, -2)
 
         coordinates = await drag(coords, 'absolute-default', False)
         tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})
