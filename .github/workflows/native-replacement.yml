@@ -73,6 +73,7 @@ run-name: >-
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'compound' && 'Single-install lifecycle evidence / NCD-037' ||
       inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'qualification' && 'Native replacement / NCD-037' || inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'preflight' && 'Grid contracts without a desktop / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-row-actions' && 'Installed owned row selection and visibility / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-detached-review' && 'Installed detached selection / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && 'Installed offscreen Grid viewport / NCD-034' ||
@@ -1224,8 +1225,26 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
+  grid-preflight:
+    name: Grid contracts without a desktop / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-034' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Verify the Grid contract and edge-case projection
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~NativeUiGridContractTests'
+
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.card == 'NCD-034' && !contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (inputs.pointer_case == 'decoy-exit' && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (inputs.provider_slice == 'grid-detached-review' && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.card == 'NCD-034' && !contains(fromJSON('["preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (inputs.pointer_case == 'decoy-exit' && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (inputs.provider_slice == 'grid-detached-review' && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -2232,12 +2251,6 @@ jobs:
       - name: Verify offscreen and mixed selection in the installed native viewport
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && inputs.provider_slice != 'grid-detached-review'
         run: python -m tests.native_grid_offscreen_viewport_consumer
-
-      - name: Verify detached selection contracts without desktop input
-        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-detached-review'
-        run: >-
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeUiGridContractTests'
 
       - name: Verify configured identity and replacement of detached owned selection
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-detached-review'
