@@ -117,7 +117,7 @@ internal static class NativeScopedKeys
             !JsonNode.DeepEquals(window, commit["window"]) || !JsonNode.DeepEquals(targetId, commit["elementRuntimeId"])) return;
 
         using var cancelled = new CancellationTokenSource();
-        _ = ObserveCancellationAsync(read, cancelled);
+        _ = CancelOnFrameOrDisconnectAsync(read, cancelled);
         var token = cancelled.Token;
         var focus = new JsonObject { ["focused"] = false, ["foreground_verified"] = false, ["target_focus_verified"] = false,
             ["method"] = target.Equals(original) ? "Window.Focus" : "UIA.Focus" };
@@ -150,11 +150,10 @@ internal static class NativeScopedKeys
             owed.RemoveAt(owed.Count - 1);
         }
 
-        try
+        AutomationElement FocusOriginalReceiver()
         {
             if (!Owned() || GetForegroundWindow() != initialForeground)
                 throw new InvalidOperationException("Foreground changed before the key sequence was committed.");
-            // All focus-changing work precedes the first accepted down. Only read-only provider calls can race cleanup.
             var currentRoot = Root();
             var pinned = Resolve(currentRoot);
             if (!JsonNode.DeepEquals(Id(pinned), targetId) || !InWindow(pinned) || !Owned() || GetForegroundWindow() != initialForeground)
@@ -170,6 +169,12 @@ internal static class NativeScopedKeys
             if (initialForeground != hwnd) ClickCommands.EnsureForeground(currentRoot);
             if (!QuickCheck()) throw new InvalidOperationException("The original window could not be verified in foreground.");
             pinned.Focus();
+            return pinned;
+        }
+
+        try
+        {
+            var pinned = FocusOriginalReceiver();
             await AdmitAsync();
             focus["focused"] = true;
             focus["foreground_verified"] = true;
@@ -225,7 +230,7 @@ internal static class NativeScopedKeys
         await send(new JsonObject { ["status"] = "complete", ["data"] = result });
     }
 
-    private static async Task ObserveCancellationAsync(Func<Task<JsonObject?>> read, CancellationTokenSource source)
+    private static async Task CancelOnFrameOrDisconnectAsync(Func<Task<JsonObject?>> read, CancellationTokenSource source)
     {
         try { await read(); }
         catch (Exception) { }
