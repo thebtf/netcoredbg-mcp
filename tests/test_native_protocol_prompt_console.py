@@ -229,7 +229,8 @@ def test_performance_refusal_does_not_claim_a_successful_stopped_read(reply):
         performance_gap({**reply, "state": "running"})
 
 
-def test_crash_filter_example_precedes_launch_in_the_installed_prompt():
+@pytest.mark.parametrize("released", [True, False])
+def test_crash_prompt_binds_each_profile_to_its_own_setup_order(released):
     message = {
         "role": "user", "content": {"type": "text", "text": """# Investigation Plan: crash
 
@@ -260,10 +261,32 @@ get_output()  # check for native crash messages
 ```
 """},
     }
+    text = message["content"]["text"]
+    launch = 'start_debug(program="...", build_project="...")'
+    configure = 'configure_exceptions(filters=["all"])'
+    stopped_launch = 'start_debug(program="...", build_project="...", stop_at_entry=True)'
+    if not released:
+        text = text.replace(
+            f"### Step 1: Catch everything\n```\n{configure}\n{launch}\n```",
+            "### Step 1: Start and configure the debug session\n"
+            f"```\n{stopped_launch}\n{configure}\n```\n\n"
+            "### Step 2: Reproduce the crash\n```\ncontinue_execution()\n```",
+        )
+    message["content"]["text"] = text
     captured = {"request": {"id": 4, "method": "prompts/get", "params": prompt_params("crash")},
                 "response": {"id": 4, "result": {"messages": [message]}}}
     examples = fault_bindings(captured, "crash")
-    assert examples["idle-filter"]["line"] < examples["launch"]["line"]
+    if released:
+        assert examples["idle-filter"]["line"] < examples["launch"]["line"]
+    else:
+        assert "idle-filter" not in examples
+        assert examples["launch"]["literal"] == stopped_launch
+        assert examples["launch"]["line"] < examples["active-filter-setup"]["line"] < examples["reach-throw"]["line"]
+        message["content"]["text"] = text.replace(
+            f"{stopped_launch}\n{configure}", f"{configure}\n{stopped_launch}",
+        )
+        with pytest.raises(ValueError, match="reordered example"):
+            fault_bindings(captured, "crash")
     assert examples["variables"]["literal"] == "get_variables(ref=...)"
     assert examples["no-exception-output"]["literal"] == "get_output()"
 

@@ -57,7 +57,7 @@ def rpc_pairs(frames):
     pending = None
     for row in frames:
         msg = json.loads(row["text"])
-        require(msg.get("jsonrpc") == "2.0", "wrong JSON-RPC version")
+        require(isinstance(msg, dict) and msg.get("jsonrpc") == "2.0", "wrong JSON-RPC version")
         if row["direction"] == "sent":
             key = msg.get("id")
             require(pending is None and type(key) is int and key not in seen and "method" in msg,
@@ -293,10 +293,7 @@ def prompt_pagination_requests(modern):
     return (("prompts/list", base), ("prompts/list", {**base, "cursor": PROMPT_CURSOR}))
 
 
-def prompt_pagination_summary(record, *, modern):
-    """Verify the prompt pages and connection shutdown from the original evidence."""
-    require("observationError" not in record, record.get("observationError"))
-    frames = record["frames"]
+def pagination_exchanges(frames, modern):
     if not modern:
         initialized = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
         ready = [i for i, row in enumerate(frames)
@@ -306,7 +303,7 @@ def prompt_pagination_summary(record, *, modern):
         index = ready[0]
         frames = frames[:index] + frames[index + 1:]
     pairs = rpc_pairs(frames)
-    require(len(pairs) == 3, "expected handshake and two prompt-list exchanges")
+    require(bool(pairs), "missing pagination handshake")
     (handshake, response), *pages = pairs
     require((handshake["method"], handshake.get("params")) == (
         ("server/discover", {"_meta": PROMPT_META}) if modern else ("initialize", PROMPT_INIT)),
@@ -317,6 +314,21 @@ def prompt_pagination_summary(record, *, modern):
              and isinstance(result.get("capabilities"), dict))
             or (not modern and result.get("protocolVersion") == PROTOCOL),
             "prompt pagination protocol version was not established")
+    return MODERN if modern else PROTOCOL, pages
+
+
+def require_clean_pagination_eof(record):
+    close = record.get("afterClose") or {}
+    require(close.get("stdoutEof") is True and close.get("exitCode") == 0 and close.get("bytes") == 0
+            and record.get("forced") is False and not record.get("closeTimedOut"),
+            "prompt pagination connection lacks independent clean EOF")
+
+
+def prompt_pagination_summary(record, *, modern):
+    """Verify the prompt pages and connection shutdown from the original evidence."""
+    require("observationError" not in record, record.get("observationError"))
+    version, pages = pagination_exchanges(record["frames"], modern)
+    require(len(pages) == 2, "expected handshake and two prompt-list exchanges")
     frozen = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]
     names = frozen["order"]["prompts"]
     first = None
@@ -338,26 +350,139 @@ def prompt_pagination_summary(record, *, modern):
                     == descriptor["arguments"], f"reply differs from the frozen prompt descriptor for {name}")
         require(first is None or prompts == first, "wire descriptors changed after supplying the cursor")
         first = prompts
-    close = record.get("afterClose") or {}
-    require(close.get("stdoutEof") is True and close.get("exitCode") == 0 and close.get("bytes") == 0
-            and record.get("forced") is False and not record.get("closeTimedOut"),
-            "prompt pagination connection lacks independent clean EOF")
-    return {"protocolVersion": MODERN if modern else PROTOCOL, "names": names,
+    require_clean_pagination_eof(record)
+    return {"protocolVersion": version, "names": names,
             "requestIds": [request["id"] for request, _ in pages], "cleanEof": True}
 
 
-async def observe_prompt_pagination(wire, modern):
+async def observe_prompt_pagination(wire, modern, requests=prompt_pagination_requests):
     if modern:
         await wire.call("server/discover", {"_meta": PROMPT_META})
     else:
         await wire.call("initialize", PROMPT_INIT)
         await wire.send(method="notifications/initialized", params={})
-    for method, params in prompt_pagination_requests(modern):
+    for method, params in requests(modern):
         await wire.call(method, params)
 
 
+CATALOG_GUIDANCE = "catalog-guidance"
+CATALOG_LISTS = (
+    ("tools/list", "tools", "name"),
+    ("resources/list", "resources", "uri"),
+    ("resources/templates/list", "resourceTemplates", "uriTemplate"),
+)
+INVESTIGATE_VARIANTS = {
+    "NullReferenceException": "NullReferenceException Investigation",
+    "InvalidOperationException": "InvalidOperationException Investigation",
+    "TaskCanceledException": "TaskCanceledException / OperationCanceledException Investigation",
+    "ObjectDisposedException": "ObjectDisposedException Investigation",
+    "crash": "App Crash Investigation",
+}
+
+
+def catalog_guidance_requests(modern):
+    base = {"_meta": PROMPT_META} if modern else {}
+    for method, _, _ in CATALOG_LISTS:
+        yield method, base
+        yield method, {**base, "cursor": PROMPT_CURSOR}
+    if not modern:
+        for symptom in INVESTIGATE_VARIANTS:
+            yield "prompts/get", {"name": "investigate", "arguments": {"symptom": symptom, "app_type": "console"}}
+
+
+def catalog_pages(exchanges, family, identity, registered):
+    pages = []
+    for _, reply in exchanges:
+        result = reply.get("result")
+        require(isinstance(result, dict), f"{family} list refused: {reply.get('error')}")
+        require("nextCursor" not in result, f"{family} list returned nextCursor")
+        page = result.get(family)
+        require(isinstance(page, list) and all(isinstance(row, dict) for row in page),
+                f"{family} reply lacks its catalog page")
+        names = [row.get(identity) for row in page]
+        require(all(isinstance(name, str) and name for name in names) and len(set(names)) == len(names),
+                f"{family} page has missing or duplicate identities")
+        if registered is not None:
+            require(set(names) == set(registered), f"{family} page does not contain its registered identities")
+        if family == "tools":
+            require("start_debug" in names, "tools page lacks start_debug")
+        require(family != "tools" or all(isinstance(row.get("inputSchema"), dict) for row in page),
+                "tools page lacks input schemas")
+        require(family != "resources" or all(isinstance(row.get("name"), str) for row in page),
+                "resources page lacks descriptor names")
+        pages.append(result)
+    require(pages[0] == pages[1], f"{family} page changed after supplying the cursor")
+    return {"entries": len(pages[0][family]), "samePage": True, "nextCursorPresent": False}
+
+
+def investigation_body(reply, symptom, candidate):
+    from .native_protocol_content import (
+        EXCEPTION_OUTPUT_NEW, INVESTIGATE_CRASH_NEW, INVESTIGATE_CRASH_OLD, INVESTIGATE_OUTPUT_OLD, strip_notice,
+    )
+
+    result = reply.get("result")
+    require(isinstance(result, dict), f"{symptom} prompt refused: {reply.get('error')}")
+    messages = result.get("messages")
+    require(isinstance(messages, list) and len(messages) == 1 and isinstance(messages[0], dict)
+            and messages[0].get("role") == "user", f"{symptom} reply lacks its single user message")
+    block = messages[0].get("content")
+    require(isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str),
+            f"{symptom} reply lacks its text content")
+    body = strip_notice(block["text"])["body"]
+    require(f"\n## {INVESTIGATE_VARIANTS[symptom]}\n" in "\n" + body, f"{symptom} reply has the wrong playbook")
+    guidance = EXCEPTION_OUTPUT_NEW if candidate else INVESTIGATE_OUTPUT_OLD[int(symptom == "crash")]
+    require(body.count("\n```\nget_exception_context()\n```" + guidance) == 1,
+            f"{symptom} reply lacks its expected exception context and output guidance")
+    if symptom == "crash":
+        sequence = INVESTIGATE_CRASH_NEW if candidate else INVESTIGATE_CRASH_OLD
+        require(body.count(sequence) == 1, "crash reply lacks its expected setup sequence")
+    return body
+
+
+def catalog_guidance_summary(record, *, modern, candidate):
+    """Reconstruct the catalog check and legacy renders from one original connection."""
+    require("observationError" not in record, record.get("observationError"))
+    frames = record["frames"]
+    require(all(row["text"].endswith("\n") for row in frames), "truncated stdio frame")
+    handshake, exchanges = pagination_exchanges(frames, modern)
+    expected = tuple(catalog_guidance_requests(modern))
+    require(len(exchanges) == len(expected), "wrong catalog/guidance exchange count")
+    require(all((request["method"], request.get("params")) == wanted
+                for (request, _), wanted in zip(exchanges, expected, strict=True)),
+            "unexpected catalog/guidance request")
+    require_clean_pagination_eof(record)
+    close = record["afterClose"]
+    require(close.get("text") == "" and close.get("truncated") is False, "catalog connection lacks clean EOF")
+    frozen = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]
+    catalog, guidance, bodies = {}, {}, {}
+    for index, (method, family, identity) in enumerate(CATALOG_LISTS):
+        page_pairs = exchanges[2 * index:2 * index + 2]
+        row: dict = {"requestIds": [request["id"] for request, _ in page_pairs]}
+        catalog[method] = row
+        try:
+            frozen_names = None if candidate and (family == "tools" or (modern and family == "resources")) else frozen[family]
+            row.update(catalog_pages(page_pairs, family, identity, frozen_names))
+        except ValueError as error:
+            row["error"] = str(error)
+    observation = {"protocolVersion": handshake, "catalog": catalog, "cleanEof": True}
+    if not modern:
+        from .native_protocol_content import text_digest
+
+        for symptom, (request, reply) in zip(INVESTIGATE_VARIANTS, exchanges[2 * len(CATALOG_LISTS):], strict=True):
+            row = {"requestId": request["id"]}
+            guidance[symptom] = row
+            try:
+                body = investigation_body(reply, symptom, candidate)
+                bodies[symptom] = body
+                row["bodySha256"] = text_digest(body)
+            except ValueError as error:
+                row["error"] = str(error)
+        observation["guidance"] = guidance
+    return observation, bodies
+
+
 async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roots_only=False,
-                  prompt_pagination=False):
+                  prompt_pagination=False, catalog_guidance=False):
     """Exercise independent first-wire clients only on the disposable project runner."""
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "hosted project runner required")
@@ -374,11 +499,13 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
             "only the two installed MCP registration entries may be observed")
     workspace.mkdir(parents=True)
     markers = []
-    if prompt_pagination:
-        require(not roots_only and encoding_fixture is None, "prompt pagination has no source fixture")
-        dialects = (("legacy", lambda wire, _: observe_prompt_pagination(wire, False)),)
+    if prompt_pagination or catalog_guidance:
+        require(not roots_only and encoding_fixture is None and not (prompt_pagination and catalog_guidance),
+                "select one target-free pagination probe without a source fixture")
+        requests = catalog_guidance_requests if catalog_guidance else prompt_pagination_requests
+        dialects = (("legacy", lambda wire, _: observe_prompt_pagination(wire, False, requests)),)
         if peer == native:
-            dialects += (("modern", lambda wire, _: observe_prompt_pagination(wire, True)),)
+            dialects += (("modern", lambda wire, _: observe_prompt_pagination(wire, True, requests)),)
     elif roots_only:
         require(encoding_fixture is None, "root fallback must not pin the project explicitly")
         for _, name, marker in ROOT_FALLBACK_CASES:
@@ -409,7 +536,7 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
             result: dict = {"frames": wire.frames}
             if roots_only:
                 result["startupCwd"] = str(workspace)
-            if prompt_pagination:
+            if prompt_pagination or catalog_guidance:
                 result["peerPid"] = proc.pid
             try:
                 async with asyncio.timeout(60):

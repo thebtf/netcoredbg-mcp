@@ -541,7 +541,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
               if args.journey in (prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                   prompt_exception.JOURNEY, prompt_console.JOURNEY, mux_active.JOURNEY,
-                                  negotiation.PROMPT_PAGINATION, execution.JOURNEY)
+                                  negotiation.PROMPT_PAGINATION, negotiation.CATALOG_GUIDANCE, execution.JOURNEY)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
@@ -578,7 +578,8 @@ def run_owned(args, checkout, scratch, output):
 
     roots_only = args.journey == "roots-fallback"
     pagination_only = args.journey == negotiation.PROMPT_PAGINATION
-    no_adapter = roots_only or pagination_only
+    catalog_only = args.journey == negotiation.CATALOG_GUIDANCE
+    no_adapter = roots_only or pagination_only or catalog_only
     adapter = work / "not-provisioned-debugger" if no_adapter else pair.stock_adapter(args.platform, work)
     fixture = work / "fixture"
     prompt_examples_only = args.journey == prompt_examples.JOURNEY
@@ -659,11 +660,12 @@ def run_owned(args, checkout, scratch, output):
                     pair.require_no_python(env)
                 records[side] = asyncio.run(negotiation.capture(
                     peer, argv, workspace, env, encoding_fixture=None if no_adapter else fixture,
-                    roots_only=roots_only, prompt_pagination=pagination_only))
+                    roots_only=roots_only, prompt_pagination=pagination_only, catalog_guidance=catalog_only))
                 pair.save(output / "raw" / f"{side}-{args.journey}.json", records[side])
-            if pagination_only:
-                require(not adapter.exists(), "headless prompt pagination provisioned an unexpected debugger")
-                measured = {"promptPagination": prompt_pagination_observation(records)}
+            if pagination_only or catalog_only:
+                require(not adapter.exists(), "headless catalog capture provisioned an unexpected debugger")
+                key = "catalogGuidance" if catalog_only else "promptPagination"
+                measured = {key: prompt_pagination_observation(records, catalog_guidance=catalog_only)}
             elif roots_only:
                 require(not adapter.exists(), "headless roots observation provisioned an unexpected debugger")
                 measured = {"rootsFallback": {side: fallback_observation(record["legacy"])
@@ -891,8 +893,8 @@ def require_matching_roots_fallback(observations: dict[str, RootsFallbackObserva
 PROMPT_PAGINATION_CONNECTIONS = {"reference": ("legacy",), "candidate": ("legacy", "modern")}
 
 
-def prompt_pagination_observation(records):
-    observations = {}
+def prompt_pagination_observation(records, *, catalog_guidance=False):
+    observations, rendered = {}, {}
     for side, dialects in PROMPT_PAGINATION_CONNECTIONS.items():
         captured = records.get(side, {})
         observations[side] = {dialect: {"error": "unexpected dialect capture"}
@@ -903,10 +905,32 @@ def prompt_pagination_observation(records):
                 observations[side][dialect] = {"error": "missing dialect capture"}
                 continue
             try:
-                observed = negotiation.prompt_pagination_summary(record, modern=dialect == "modern")
+                if catalog_guidance:
+                    observed, bodies = negotiation.catalog_guidance_summary(
+                        record, modern=dialect == "modern", candidate=side == "candidate")
+                    if dialect == "legacy":
+                        rendered[side] = bodies
+                else:
+                    observed = negotiation.prompt_pagination_summary(record, modern=dialect == "modern")
                 observations[side][dialect] = {**observed, "peerPid": record["peerPid"]}
             except (KeyError, ValueError) as error:
                 observations[side][dialect] = {"error": str(error)}
+    if catalog_guidance:
+        reference = rendered.get("reference", {})
+        for symptom, candidate_body in rendered.get("candidate", {}).items():
+            row = observations["candidate"]["legacy"]["guidance"][symptom]
+            if symptom not in reference:
+                row["error"] = "no corresponding reference reply verified"
+                continue
+            changes = content.explained_body_changes(
+                reference[symptom], candidate_body, prompt_name="investigate", message_index=0)
+            expected = ["investigate-output-tail"]
+            if symptom == "crash":
+                expected.insert(0, "investigate-crash-launch-first")
+            if changes == expected:
+                row["documentedChanges"] = changes
+            else:
+                row["error"] = "native body differs beyond the documented guidance changes"
     return observations
 
 
@@ -1082,7 +1106,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
     parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
-                                              negotiation.PROMPT_PAGINATION, execution.JOURNEY,
+                                              negotiation.PROMPT_PAGINATION, negotiation.CATALOG_GUIDANCE, execution.JOURNEY,
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                               prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
     parser.add_argument("--console-case", action="append", choices=(*prompt_console.CONSOLE_CASES, prompt_console.COUNT_CASE),
@@ -1121,6 +1145,7 @@ def main() -> None:
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
                         negotiation.PROMPT_PAGINATION: sum(map(len, PROMPT_PAGINATION_CONNECTIONS.values())),
+                        negotiation.CATALOG_GUIDANCE: sum(map(len, PROMPT_PAGINATION_CONNECTIONS.values())),
                         execution.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
@@ -1159,6 +1184,15 @@ def main() -> None:
         print("NCD-043 PROMPT PAGINATION " + json.dumps(observations, separators=(",", ":")))
         require(all(row.get("cleanEof") is True for side in observations.values() for row in side.values()),
                 "installed prompt pagination differs; see the retained original frames")
+        return
+    if args.journey == negotiation.CATALOG_GUIDANCE:
+        observations = summary["catalogGuidance"]
+        print("NCD-043 CATALOG GUIDANCE " + json.dumps(observations, separators=(",", ":")))
+        require(all(row.get("cleanEof") is True for side in observations.values() for row in side.values()),
+                "a target-free profile failed; see the retained original frames")
+        require(all("error" not in row for side in observations.values()
+                    for section in ("catalog", "guidance") for row in side["legacy"][section].values()),
+                "legacy catalog or guidance differs; see the retained original frames")
         return
     if args.journey == "roots-fallback":
         print("NCD-043 ROOTS FALLBACK " + json.dumps(summary["rootsFallback"], separators=(",", ":")))

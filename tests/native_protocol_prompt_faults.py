@@ -54,6 +54,13 @@ SECTIONS = {
     ),
     "cancellation": ((f"1: {CONTEXT_STEP}", {"context": CONTEXT}), (f"2: {DEEPER}", {"variables": VARIABLES})),
 }
+CRASH_LIVE_SETUP = "1: Start and configure the debug session"
+CRASH_LIVE_SECTIONS = (
+    (CRASH_LIVE_SETUP, {"launch": 'start_debug(program="...", build_project="...", stop_at_entry=True)',
+                        "active-filter-setup": 'configure_exceptions(filters=["all"])'}),
+    ("2: Reproduce the crash", {"reach-throw": "continue_execution()"}),
+    *SECTIONS["crash"][1:],
+)
 PREFIX = {
     "null": ("null-ready", "null-about-to-dereference"),
     "dispose": ("dispose-ready", "before-dispose", "dispose-entered", "disposed", "before-disposed-use"),
@@ -79,7 +86,9 @@ def prompt_bindings(exchange, episode):
     start = lines.index(branch_line, start) + 1
     end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
     result = {}
-    for step, examples in SECTIONS[episode]:
+    sections = (CRASH_LIVE_SECTIONS if episode == "crash"
+                and f"### Step {CRASH_LIVE_SETUP}" in lines[start:end] else SECTIONS[episode])
+    for step, examples in sections:
         heading = f"### Step {step}"
         require(lines.count(heading) == 1 and heading in lines[start:end], f"Wrong investigation step: {heading}")
         start = lines.index(heading) + 1
@@ -157,7 +166,8 @@ def verify_prompt_bindings(records, report):
                     and args["stop_at_entry"] is True and args["pre_build"] is False, "Crash launch left the owned setup")
         else:
             expected = {"restart": {"rebuild": False}, "dispose-breakpoint": {"function_name": "Dispose"},
-                        "idle-filter": {"filters": ["all"]}, "tail": {"lines": 50}}.get(label, {})
+                        "idle-filter": {"filters": ["all"]}, "active-filter-setup": {"filters": ["all"]},
+                        "tail": {"lines": 50}}.get(label, {})
             require(args == expected, f"Unexpected parameters for fault example {label}")
     if episode == "crash" and "idle-filter" in bindings:
         requests = (row for row in records.values() if row["request"]["method"] == "tools/call")
@@ -525,7 +535,7 @@ class Episode:
     async def run(self):
         self.report["staging"] = self.hashes()
         await self.render()
-        if self.episode == "crash":
+        if "idle-filter" in self.anchors:
             reply = await self.call("idle-filter", "configure_exceptions", credit="idle-filter", filters=["all"])
             _, idle = await self.state()
             require(idle.get("state") == "idle" and active.candidate_pid(data(idle)) is None
@@ -535,12 +545,16 @@ class Episode:
                 self.report["gaps"].append({"kind": "idle-crash-filter-refused", "reply": reply})
             else:
                 self.report["gaps"].append({"kind": "idle-crash-filter-outcome-changed", "reply": reply})
+        if self.episode == "crash":
             self.report["unobserved"].append("no-exception-output")
-        entry = await self.enter("original", "launch" if self.episode == "crash" else None)
-        configured = data(await self.call("active-filter-setup", "configure_exceptions", filters=["all"]), state="stopped")
+        entry = await self.enter("original", "launch" if "launch" in self.anchors else None)
+        configured = data(await self.call("active-filter-setup", "configure_exceptions", filters=["all"],
+                                          credit="active-filter-setup" if "active-filter-setup" in self.anchors else None),
+                          state="stopped")
         require(configured.get("configured") is True and configured.get("filters") == ["all"],
                 "Installed adapter did not acknowledge live all-exception setup")
-        move = await self.call("reach-throw", "continue_execution")
+        move = await self.call("reach-throw", "continue_execution",
+                               credit="reach-throw" if "reach-throw" in self.anchors else None)
         current, stack, frame = await self.exception("reach-throw", move, "original", entry, credited=True)
         rows = self.rows("original", PREFIX[self.episode])
         if self.episode == "null":

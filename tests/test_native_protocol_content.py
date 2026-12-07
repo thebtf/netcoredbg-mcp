@@ -639,6 +639,22 @@ def test_exception_output_correction_does_not_excuse_a_nearby_change():
     assert explained_body_changes(original, fixed, prompt_name="investigate", message_index=2) is None
 
 
+@pytest.mark.parametrize("old_line", [
+    "This returns exception info + call stack + variables + recent output.",
+    "This returns exception info + call stack + variables + recent output in ONE call.",
+])
+def test_investigate_explains_only_the_separate_output_call(old_line):
+    original = f"Investigation steps.\n{old_line}\nInspect the selected frame."
+    fixed = (
+        "Investigation steps.\nReturns exception info + call stack + local variables in one call. "
+        "Use `get_output_tail(lines=30)` for recent output.\nInspect the selected frame."
+    )
+    args = {"prompt_name": "investigate", "message_index": 0}
+    assert explained_body_changes(original, fixed, **args) == ["investigate-output-tail"]
+    assert explained_body_changes(original, fixed.replace("selected", "first"), **args) is None
+    assert explained_body_changes(original, fixed, prompt_name="investigate", message_index=1) is None
+
+
 def test_a_dropped_prompt_variant_cannot_be_replaced_by_a_duplicate():
     reference, wire = capture_now()
     dropped = copy.deepcopy(reference)

@@ -8,6 +8,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'breakpoints' && 'MCP live breakpoint resource / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'roots-fallback' && 'MCP startup CWD after empty or silent roots / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-pagination' && 'MCP prompt pagination without a target / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'catalog-guidance' && 'MCP catalog and rendered guidance without a target / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'build-logging' && 'MCP build logging without a target / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress' && 'MCP request-scoped execution progress / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'installed-execution-progress' && 'MCP installed execution progress / NCD-043' ||
@@ -161,6 +162,7 @@ on:
             breakpoints,
             roots-fallback,
             prompt-pagination,
+            catalog-guidance,
             mux-admission,
             build-logging,
             execution-progress,
@@ -2056,7 +2058,7 @@ jobs:
   content:
     name: NCD-043 / ${{ matrix.platform }}
     env:
-      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'prompt-remaining-console' || inputs.mcp_journey == 'mux-active' || inputs.mcp_journey == 'prompt-pagination' || inputs.mcp_journey == 'installed-execution-progress') && format('043-{0}', inputs.mcp_journey) || '043' }}
+      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'prompt-remaining-console' || inputs.mcp_journey == 'mux-active' || inputs.mcp_journey == 'prompt-pagination' || inputs.mcp_journey == 'catalog-guidance' || inputs.mcp_journey == 'installed-execution-progress') && format('043-{0}', inputs.mcp_journey) || '043' }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-wpf-provider' && inputs.mcp_journey != 'prompt-clipboard' && inputs.scope != 'provider-clipboard' && inputs.mcp_journey != 'prompt-step-console' && !(inputs.scope == 'preflight' && inputs.mcp_journey == 'prompt-remaining-console' && inputs.mcp_console_cases == 'trace')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
@@ -2137,8 +2139,8 @@ jobs:
           python -m pip install pytest==9.0.2
           python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_protocol_prompt_exception.py
 
-      - name: Verify prompt pagination evidence reconstruction
-        if: inputs.mcp_journey == 'prompt-pagination'
+      - name: Verify target-free catalog and prompt evidence reconstruction
+        if: inputs.mcp_journey == 'prompt-pagination' || inputs.mcp_journey == 'catalog-guidance'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

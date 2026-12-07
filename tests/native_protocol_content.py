@@ -867,6 +867,32 @@ EXCEPTION_OUTPUT_NEW = (
     "Use `get_output_tail(lines=30)` for recent output.\n"
 )
 
+INVESTIGATE_OUTPUT_OLD = (
+    "\nThis returns exception info + call stack + variables + recent output.\n",
+    "\nThis returns exception info + call stack + variables + recent output in ONE call.\n",
+)
+
+INVESTIGATE_CRASH_OLD = '''### Step 1: Catch everything
+```
+configure_exceptions(filters=["all"])
+start_debug(program="...", build_project="...")
+```
+
+### Step 2: Reproduce the crash
+If GUI app: interact with UI to trigger crash path.
+If console: let it run — exception will be caught.'''
+INVESTIGATE_CRASH_NEW = '''### Step 1: Start and configure the debug session
+```
+start_debug(program="...", build_project="...", stop_at_entry=True)
+configure_exceptions(filters=["all"])
+```
+
+### Step 2: Reproduce the crash
+```
+continue_execution()
+```
+If the crash needs GUI input, reproduce it after resuming.'''
+
 
 def explained_body_changes(released, candidate, *, prompt_name=None, message_index=None):
     if released == candidate:
@@ -876,6 +902,15 @@ def explained_body_changes(released, candidate, *, prompt_name=None, message_ind
             return ["exception-output-tail"]
         return None
     applied = []
+    if prompt_name == "investigate" and message_index == 0:
+        if released.count(INVESTIGATE_CRASH_OLD) == 1:
+            released = released.replace(INVESTIGATE_CRASH_OLD, INVESTIGATE_CRASH_NEW)
+            applied.append("investigate-crash-launch-first")
+        for old in INVESTIGATE_OUTPUT_OLD:
+            if released.count(old) == 1:
+                released = released.replace(old, EXCEPTION_OUTPUT_NEW)
+                applied.append("investigate-output-tail")
+                break
     for label, old, new in GUIDE_CORRECTIONS:
         if old in released:
             released = released.replace(old, new)

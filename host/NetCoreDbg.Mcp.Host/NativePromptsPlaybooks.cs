@@ -2,7 +2,7 @@ namespace NetCoreDbg.Mcp.Host;
 
 /// <summary>
 /// The exception-specific investigation knowledge base and symptom-keyword mapping used by
-/// <c>investigate</c>, ported verbatim from <c>src/netcoredbg_mcp/prompts.py</c>'s
+/// <c>investigate</c>, based on <c>src/netcoredbg_mcp/prompts.py</c>'s
 /// <c>_EXCEPTION_PLAYBOOKS</c> and <c>_SYMPTOM_MAPPING</c>. See the remarks on
 /// <see cref="NativePrompts"/> in <c>NativePromptsContent.cs</c> for why the playbook text
 /// blocks below are flush-left.
@@ -18,7 +18,7 @@ This is the #1 .NET exception. Something is null that shouldn't be.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
@@ -62,7 +62,7 @@ Something was called at the wrong time or in the wrong state.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
@@ -94,7 +94,7 @@ An async operation was cancelled — usually a timeout or explicit cancellation.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
@@ -124,7 +124,7 @@ Using a resource after it was disposed.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
@@ -184,21 +184,23 @@ restart_debug()
 
 App terminates unexpectedly.
 
-### Step 1: Catch everything
+### Step 1: Start and configure the debug session
 ```
+start_debug(program="...", build_project="...", stop_at_entry=True)
 configure_exceptions(filters=["all"])
-start_debug(program="...", build_project="...")
 ```
 
 ### Step 2: Reproduce the crash
-If GUI app: interact with UI to trigger crash path.
-If console: let it run — exception will be caught.
+```
+continue_execution()
+```
+If the crash needs GUI input, reproduce it after resuming.
 
 ### Step 3: When exception hits
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output in ONE call.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 4: Deeper investigation (if needed)
 ```
