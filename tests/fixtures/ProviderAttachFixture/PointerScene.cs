@@ -13,7 +13,7 @@ internal sealed class PointerScene
 {
     private const int Capacity = 256;
     private readonly record struct Packet(long Sequence, string Kind, int ClientX, int ClientY,
-        int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta, long Signature);
+        int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta, long Signature, bool Control);
     private readonly Queue<Packet> _packets = new(Capacity);
     private readonly Button _button = new() { Content = "Pointer target", Width = 120, Height = 32 };
     private readonly ScrollViewer _scroll = new()
@@ -23,16 +23,26 @@ internal sealed class PointerScene
         HorizontalScrollBarVisibility = ScrollBarVisibility.Visible,
         CanContentScroll = false,
     };
+    private readonly DragScene? _drag = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_DRAG") == "1" ? new() : null;
     private long _last;
     private (long Sequence, int Timestamp)? _leftDown;
     private int _clicks;
+    private int _nonInvokeClicks;
+    private TextBox? _nonInvoke;
+    private TextBox? _independentChild;
+    private GroupBox? _childParent;
+    private int _independentChildClicks;
+    private string? _providerForegroundHwnd;
     private int _menusOpened;
     private int _doubleClicks;
     private ContextMenu? _menu;
     private IntPtr _hwnd;
+    private TextBox? _hoverFocus;
+    private int _focusChanges;
 
     internal void AddControls(Panel panel)
     {
+        if (_drag is not null) { _drag.AddControls(panel); return; }
         AutomationProperties.SetAutomationId(_button, "PointerTarget");
         AutomationProperties.SetAutomationId(_scroll, "PointerScroll");
         _scroll.Content = new TextBlock
@@ -49,7 +59,42 @@ internal sealed class PointerScene
             _menu.Opened += (_, _) => ++_menusOpened;
             _button.MouseDoubleClick += (_, e) => { if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_doubleClicks; };
         }
-        panel.Children.Add(_button);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_HOVER") == "1")
+        {
+            _hoverFocus = new TextBox { Text = "Focus stays here" };
+            AutomationProperties.SetAutomationId(_hoverFocus, "PointerHoverFocus");
+            panel.Children.Add(_hoverFocus);
+        }
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SELECTOR_CLICK") == "1")
+        {
+            var scope = new GroupBox { Header = "Pointer click scope" };
+            AutomationProperties.SetAutomationId(scope, "PointerClickScope");
+            _nonInvoke = new TextBox { Text = "Pointer receiver", Width = 132, Height = 24 };
+            AutomationProperties.SetAutomationId(_nonInvoke, "PointerNonInvoke");
+            AutomationProperties.SetName(_nonInvoke, "Pointer receiver");
+            _nonInvoke.AddHandler(System.Windows.Input.Mouse.PreviewMouseUpEvent,
+                new System.Windows.Input.MouseButtonEventHandler((_, e) =>
+                {
+                    if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_nonInvokeClicks;
+                }), handledEventsToo: true);
+            var receivers = new StackPanel();
+            receivers.Children.Add(_button);
+            receivers.Children.Add(_nonInvoke);
+            scope.Content = receivers;
+            panel.Children.Add(scope);
+
+            _independentChild = new TextBox { Text = "Independent receiver", Focusable = false, Width = 180, Height = 30 };
+            AutomationProperties.SetAutomationId(_independentChild, "PointerIndependentChild");
+            _independentChild.AddHandler(System.Windows.Input.Mouse.PreviewMouseUpEvent,
+                new System.Windows.Input.MouseButtonEventHandler((_, e) =>
+                {
+                    if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_independentChildClicks;
+                }), handledEventsToo: true);
+            _childParent = new GroupBox { Content = _independentChild, Width = 200, HorizontalContentAlignment = HorizontalAlignment.Center };
+            AutomationProperties.SetAutomationId(_childParent, "PointerChildParent");
+            panel.Children.Add(_childParent);
+        }
+        else panel.Children.Add(_button);
         panel.Children.Add(_scroll);
         for (var index = 0; index < 2; index++)
         {
@@ -63,9 +108,21 @@ internal sealed class PointerScene
     internal void Bind(Window window, Button? observedButton = null)
     {
         if (observedButton is not null) observedButton.Click += (_, _) => ++_clicks;
+        if (_nonInvoke is not null && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1")
+            _button.Click += (_, _) =>
+            {
+                _ = window.Activate();
+                _providerForegroundHwnd = DiscoveryContract.HandleText(GetForegroundWindow());
+            };
         _hwnd = new WindowInteropHelper(window).Handle;
         var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
         source.AddHook(Receive);
+        if (_hoverFocus is { } focus)
+        {
+            window.PreviewGotKeyboardFocus += (_, _) => ++_focusChanges;
+            window.PreviewLostKeyboardFocus += (_, _) => ++_focusChanges;
+            window.Loaded += (_, _) => focus.Focus();
+        }
         window.Closed += (_, _) => { if (!source.IsDisposed) source.RemoveHook(Receive); };
     }
 
@@ -85,7 +142,12 @@ internal sealed class PointerScene
             0x020E => "horizontal-wheel",
             _ => null,
         };
-        if (kind is null) return IntPtr.Zero;
+        if (kind is null)
+        {
+            if (_drag is not null && message is (0x0100 or 0x0101 or 0x0104 or 0x0105))
+                _drag.ReceiveKey(message, wParam.ToInt32(), GetMessageExtraInfo().ToInt64());
+            return IntPtr.Zero;
+        }
         long coordinates = lParam.ToInt64(), flags = wParam.ToInt64();
         var original = new PixelPoint { X = unchecked((short)coordinates), Y = unchecked((short)(coordinates >> 16)) };
         var other = original;
@@ -97,9 +159,18 @@ internal sealed class PointerScene
         if (_packets.Count == Capacity) _packets.Dequeue();
         _packets.Enqueue(new Packet(++_last, kind, client.X, client.Y, screen.X, screen.Y, mapped,
             GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0,
-            GetMessageExtraInfo().ToInt64()));
+            GetMessageExtraInfo().ToInt64(), (flags & 8) != 0));
         _leftDown = message == 0x0201 ? (_last, GetMessageTime()) : null;
         return IntPtr.Zero;
+    }
+
+    internal bool RenameReceiver()
+    {
+        if (_nonInvoke is null) return false;
+        AutomationProperties.SetName(_nonInvoke, "Renamed pointer receiver");
+        _nonInvoke.Margin = new Thickness(32, 0, 0, 0);
+        _nonInvoke.UpdateLayout();
+        return true;
     }
 
     // The HwndSource hook precedes WPF's input filter, which uses this same message time.
@@ -123,7 +194,8 @@ internal sealed class PointerScene
                 ["left"] = p.Left,
                 ["right"] = p.Right,
                 ["delta"] = p.Delta,
-                ["signature"] = p.Signature
+                ["signature"] = p.Signature,
+                ["control"] = p.Control
             });
         return new JsonObject
         {
@@ -134,13 +206,30 @@ internal sealed class PointerScene
             ["dropped"] = _last - rows.Count,
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
+            ["nonInvokeClicks"] = _nonInvokeClicks,
+            ["independentChildClicks"] = _independentChildClicks,
+            ["childParentPoint"] = _childParent is { IsLoaded: true } parentControl ? ControlPoint(parentControl) : null,
+            ["independentChildInterceptsParent"] = _childParent is { IsLoaded: true } parent &&
+                _independentChild is { Focusable: false } child &&
+                parent.InputHitTest(new Point(parent.ActualWidth / 2, parent.ActualHeight / 2)) is DependencyObject hit &&
+                (hit == child || child.IsAncestorOf(hit)),
+            ["providerForegroundHwnd"] = _providerForegroundHwnd,
+            ["nonInvokeName"] = _nonInvoke is null ? null : AutomationProperties.GetName(_nonInvoke),
+            ["nonInvokePoint"] = _nonInvoke is { IsLoaded: true } receiver ? ControlPoint(receiver) : null,
+            ["drag"] = _drag?.Snapshot(),
             ["menuOpens"] = _menusOpened,
             ["menuOpen"] = _menu?.IsOpen == true,
             ["menuOwnsButton"] = _menu?.PlacementTarget == _button,
             ["doubleClicks"] = _doubleClicks,
             ["dpi"] = GetDpiForWindow(_hwnd),
             ["foregroundHwnd"] = DiscoveryContract.HandleText(GetForegroundWindow()),
+            ["cursor"] = GetPhysicalCursorPos(out var cursor) ? new JsonObject { ["x"] = cursor.X, ["y"] = cursor.Y } : null,
+            ["focus"] = System.Windows.Input.Keyboard.FocusedElement is DependencyObject focused ? AutomationProperties.GetAutomationId(focused) : null,
+            ["focusChanges"] = _focusChanges,
+            ["mouseOverTarget"] = _button.IsMouseOver,
             ["buttonPoint"] = _button.IsLoaded && PresentationSource.FromVisual(_button) is not null ? ButtonPoint() : null,
+            ["buttonBounds"] = _nonInvoke is not null && _button.IsLoaded && PresentationSource.FromVisual(_button) is not null
+                ? ButtonBounds() : null,
             ["scrollOffset"] = _scroll.VerticalOffset,
             ["scrollExtent"] = _scroll.ScrollableHeight,
             ["scrollViewport"] = _scroll.ViewportHeight,
@@ -150,14 +239,28 @@ internal sealed class PointerScene
         };
     }
 
-    private JsonObject ButtonPoint()
+    private JsonObject ButtonPoint() => ControlPoint(_button);
+
+    private JsonObject ButtonBounds()
     {
-        var point = _button.PointToScreen(new Point(_button.ActualWidth / 2, _button.ActualHeight / 2));
+        var start = _button.PointToScreen(new Point(0, 0));
+        var end = _button.PointToScreen(new Point(_button.ActualWidth, _button.ActualHeight));
+        return new JsonObject
+        {
+            ["left"] = (int)Math.Round(start.X), ["top"] = (int)Math.Round(start.Y),
+            ["right"] = (int)Math.Round(end.X), ["bottom"] = (int)Math.Round(end.Y),
+        };
+    }
+
+    private static JsonObject ControlPoint(FrameworkElement control)
+    {
+        var point = control.PointToScreen(new Point(control.ActualWidth / 2, control.ActualHeight / 2));
         return new JsonObject { ["x"] = (int)Math.Round(point.X), ["y"] = (int)Math.Round(point.Y) };
     }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PixelPoint { internal int X, Y; }
+    [DllImport("user32.dll")] private static extern bool GetPhysicalCursorPos(out PixelPoint point);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);

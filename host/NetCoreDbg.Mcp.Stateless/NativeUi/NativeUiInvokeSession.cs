@@ -157,8 +157,21 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
+    internal Task<JsonObject> ClickSelectorAsync(string bridge, NativeSceneTargetIdentity target, long hwnd, JsonObject window,
+        JsonObject selector, bool stealth, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+    {
+        var request = TargetRequest(NativeSelectorClickWire.Prepare, target, hwnd);
+        request["tool"] = NativeSelectorClickWire.Tool;
+        request["selectedWindow"] = window.DeepClone();
+        request["selector"] = selector;
+        request["stealth"] = stealth;
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridge, target, hwnd, request, false, current, token, handoff: handoff)
+            : Task.FromResult(new JsonObject { ["message"] = "The click selector exceeds the private frame limit." });
+    }
+
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
-        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+        bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default)
     {
         var request = TargetRequest("prepare_window_state", target, hwnd);
         request["tool"] = tool;
@@ -166,25 +179,31 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         request["windowTitle"] = null;
         request["selectedWindow"] = window?.DeepClone();
         var scroll = tool == NativeProviderScroll.Tool;
-        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : "focusSelector"] = selector;
+        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : NativeTextKeys.IsTool(tool) ? "keySend" : "focusSelector"] = selector;
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject
         {
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
         });
-        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
+        return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff, scheduledWait: scheduledWait);
     }
 
     private async Task<JsonObject> RunAsync(
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
-        bool packagedObserver = false, StealthRestoreHandoff? handoff = null)
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
-        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
+        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") is "prepare_window_state" or NativeSelectorClickWire.Prepare;
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
-        var physical = NativePhysicalClick.IsTool(NativeUiDiscoveryContract.Text(request, "tool"));
+        var tool = NativeUiDiscoveryContract.Text(request, "tool");
+        var physical = NativePhysicalClick.IsTool(tool);
+        var textKeys = NativeTextKeys.IsTool(tool);
+        var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"]?["arguments"] is JsonObject drag
+            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag))
+            : tool == NativePhysicalClick.HoverTool && request["hoverSelector"] is JsonObject hoverInput && NativePhysicalClick.ReadHover(hoverInput) is { } hover
+                ? OperationTimeout + TimeSpan.FromMilliseconds(hover.TimeoutMs) : OperationTimeout + scheduledWait;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
@@ -222,7 +241,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             if (!TryFinishRetainedCleanup())
                 return Refused("CLEANUP_UNCONFIRMED");
             operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            operation.CancelAfter(OperationTimeout);
+            if (!callerOwnsDeadline) operation.CancelAfter(operationTimeout);
             completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _activeCancellation = operation;
             _activeCompletion = completion;
@@ -266,7 +285,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
-                await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
+                await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
@@ -312,12 +331,20 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             result = Refused("UNAVAILABLE");
         }
 
-        if ((physical || keys) && launch is not null)
+        bool? dragExitedNaturally = null;
+        if ((physical || keys || textKeys || tool == NativeSelectorClickWire.Tool) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-            try { await launch.Process.WaitForExitAsync(grace.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
+            try
+            {
+                await launch.Process.WaitForExitAsync(grace.Token).ConfigureAwait(false);
+                if (tool == NativePhysicalClick.DragTool) dragExitedNaturally = launch.Process.ExitCode == 0;
+            }
+            catch (OperationCanceledException)
+            {
+                if (tool == NativePhysicalClick.DragTool) dragExitedNaturally = false;
+            }
         }
         var cleaned = launch is null || await CleanupHelperAsync(launch, drains).ConfigureAwait(false);
         lock (_gate)
@@ -332,9 +359,14 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         }
         operation.Dispose();
         completion.TrySetResult(cleaned);
+        if (!cleaned && tool == NativePhysicalClick.HoverTool && (string?)result["status"] is "complete" or "unknown")
+            return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.HoverUncertain + " Window helper cleanup was not confirmed." };
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
-            return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? NativePhysicalClick.Uncertain) + " Window helper cleanup was not confirmed." };
+            return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? (tool == NativePhysicalClick.DragTool ? NativePhysicalClick.DragUnknown : NativePhysicalClick.Uncertain)) + " Window helper cleanup was not confirmed." };
+        if (dragExitedNaturally == false && (string?)result["status"] is "complete" or "unknown")
+            return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " The helper did not exit cleanly after dispatch." };
         if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
+        if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)
@@ -372,6 +404,12 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         lock (_gate)
             if (_activeCompletion is not null || !TryFinishRetainedCleanup())
                 throw new InvalidOperationException("Owned UI helper cleanup is unconfirmed.");
+    }
+
+    internal bool TryClearRetainedHelper()
+    {
+        lock (_gate)
+            return _pendingCleanup is null || (_pendingDrains.IsCompletedSuccessfully && TryFinishRetainedCleanup());
     }
 
     private bool IsRetired()

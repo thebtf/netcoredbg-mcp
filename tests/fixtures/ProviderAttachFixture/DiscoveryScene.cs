@@ -51,6 +51,8 @@ internal sealed class DiscoveryScene
 
     private DiscoveryPostResult? _post;
     private SnapshotScene? _snapshotScene;
+    private readonly bool _virtualGridEnabled;
+    private VirtualGridScene? _virtualGrid;
     private readonly FocusSceneState? _focus;
     private readonly ThemeScene? _theme;
 
@@ -66,6 +68,7 @@ internal sealed class DiscoveryScene
     private DiscoveryScene(string directory, bool decoy, bool focus)
     {
         _directory = directory;
+        _virtualGridEnabled = Environment.GetEnvironmentVariable(DiscoveryContract.VirtualGridVariable) == "1";
         if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS") == "1") _keyboard = new KeyboardScene();
         if (decoy)
         {
@@ -106,7 +109,7 @@ internal sealed class DiscoveryScene
         }
         else
         {
-            _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, 320);
+            _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, _virtualGridEnabled ? 520 : 320);
             if (HostedForegroundGuard.Enabled("background-target")) _main.ShowActivated = false;
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1") _main.ShowActivated = false;
             _main.Show();
@@ -176,6 +179,8 @@ internal sealed class DiscoveryScene
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
             _theme?.Add(content);
         }
+        if (role == "main" && _virtualGridEnabled)
+            _virtualGrid = new VirtualGridScene(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
         {
             _snapshotScene = new SnapshotScene(
@@ -331,7 +336,10 @@ internal sealed class DiscoveryScene
         stack.Children.Add(marker);
         stack.Children.Add(action);
         if (_literalPromptGrid && _pointer is not null) _promptGrid = new PromptGridScene(stack, _pointer);
-        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1")
+        if (_virtualGridEnabled)
+            _virtualGrid = new VirtualGridScene(stack);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1" ||
+            Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_DRAG") == "1")
             _pointer?.AddControls(stack);
 
         var root = new GroupBox
@@ -348,7 +356,7 @@ internal sealed class DiscoveryScene
         {
             Title = DiscoveryContract.DecoyTitle,
             Width = 320,
-            Height = 200,
+            Height = _virtualGridEnabled ? 320 : 200,
             WindowStartupLocation = WindowStartupLocation.Manual,
             Left = 700,
             Top = 220,
@@ -436,7 +444,9 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
-            case DiscoveryContract.PointerSample when _pointer is not null && _main is { IsVisible: true }:
+            case DiscoveryContract.RenamePointerReceiver or DiscoveryContract.PointerSample when _pointer is not null && _main is { IsVisible: true }:
+                if (command.Action == DiscoveryContract.RenamePointerReceiver && !_pointer.RenameReceiver())
+                    return Refuse("no selector click receiver to rename");
                 var observation = _pointer.Snapshot();
                 observation["seq"] = command.Sequence;
                 return _pointerWriter!.Write(observation, force: true) || Refuse("could not save the pointer sample");
@@ -510,8 +520,30 @@ internal sealed class DiscoveryScene
                 _patterns.ExpandBranch();
                 _otherPatterns.ExpandBranch();
                 return true;
+            case DiscoveryContract.VirtualGridSample:
+                return _virtualGrid is not null || Refuse("virtual grid scene not enabled");
+            case DiscoveryContract.SelectVirtualGridViewportRow:
+                return _virtualGrid?.SelectViewportRow() == true || Refuse("no unselected viewport diagnostic grid");
+            case DiscoveryContract.ScrollVirtualGridViewport:
+                return _virtualGrid?.ScrollViewport() == true || Refuse("no selected viewport diagnostic row");
+            case DiscoveryContract.SelectVirtualGridViewportTarget:
+                return _virtualGrid?.AddViewportSelection() == true || Refuse("no visible target beside the selected offscreen row");
+            case DiscoveryContract.ReplaceVirtualGrid:
+                if (_virtualGrid is null) return Refuse("virtual grid scene not enabled");
+                _virtualGrid.Replace(command.Sequence);
+                return true;
+            case DiscoveryContract.ReplaceVirtualGridLaterRow:
+                return _virtualGrid?.ReplaceLaterRow(command.Sequence) == true
+                    || Refuse("no original later virtual grid row");
+            case DiscoveryContract.RestoreVirtualGridLaterRow:
+                return _virtualGrid?.RestoreLaterRow() == true || Refuse("no replaced later virtual grid row");
+            case DiscoveryContract.WrapVirtualGrid:
+                return _virtualGrid?.Wrap() == true || Refuse("no unwrapped virtual grid");
+            case DiscoveryContract.ReplaceVirtualGridScope:
+                return _virtualGrid?.ReplaceScope(command.Sequence) == true
+                    || Refuse("no original virtual grid scope");
             case DiscoveryContract.SnapshotSample:
-                return _snapshotScene is not null || Refuse("snapshot scene not enabled");
+                return _snapshotScene is not null || _keyboard is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:
                 return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
             case DiscoveryContract.SnapshotRestore:
@@ -685,7 +717,6 @@ internal sealed class DiscoveryScene
         _exitRequested = true;
         _foregroundGuard?.End("exit");
         _timer.Stop();
-
         _popup?.Close();
         _modal?.Close();
         _focus?.CloseRemainingWindow();
@@ -742,6 +773,7 @@ internal sealed class DiscoveryScene
                 snapshot["dpi"] = FocusSceneState.DpiOf(window);
             }
             if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
+            if (_virtualGrid is not null) snapshot["virtualGrid"] = _virtualGrid.Observe();
             if (_pointer is not null)
             {
                 var witness = _pointer.Snapshot();
@@ -802,6 +834,16 @@ internal sealed class DiscoveryScene
         {
             if (!_otherPatterns.Root.IsLoaded) return;
             observation["otherPatternControls"] = _otherPatterns.Observe();
+        }
+        if (_virtualGrid is not null)
+        {
+            observation["virtualGrid"] = _virtualGrid.Observe();
+            if (_virtualGrid.Replacement is { } replacement)
+                observation["virtualGridReplacement"] = replacement.DeepClone();
+            if (_virtualGrid.LaterRowReplacement is { } laterRow)
+                observation["virtualGridLaterRowReplacement"] = laterRow.DeepClone();
+            if (_virtualGrid.ScopeReplacement is { } scope)
+                observation["virtualGridScopeReplacement"] = scope.DeepClone();
         }
         if (_snapshotScene is not null) observation["snapshotControls"] = _snapshotScene.Observe();
         if (_snapshotScene?.ObserveLarge() is { } large) observation["snapshotLargeText"] = large;

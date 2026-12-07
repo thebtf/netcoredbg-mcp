@@ -6,6 +6,7 @@ import os
 from functools import partial
 from math import isclose, isfinite
 
+from .native_physical_click_consumer import DesktopWitness, SIGNATURE, require_no_delivery
 from .native_pointer_witness_check import command, delta
 from .native_window_discovery_consumer import (
     DecoyOracle, Oracle, Recorder, call, require, require_fresh_pair, wait_for_phase, witness_log,
@@ -43,40 +44,255 @@ def require_effect(before, after, direction=None, amount=0):
             'the scroll provider changed dimensions while the receiver was being observed')
 
 
-def require_click_effect(before, after, applied):
+def require_stationary_pointer(before, after):
+    rows = delta(before, after)
+    cursor = before.get('cursor')
+    require(isinstance(cursor, dict) and all(type(cursor.get(axis)) is int for axis in ('x', 'y')) and
+            cursor == after.get('cursor'), 'provider click changed the observed cursor or its position is unknown')
+    require(all(row['kind'] == 'move' and row['mapped'] is True and row['signature'] == 0 and
+                (row['screenX'], row['screenY']) == (cursor['x'], cursor['y']) and
+                row['left'] is False and row['right'] is False for row in rows),
+            'provider click generated input or a non-stationary pointer record')
+    return rows
+
+
+def require_click_effect(before, after, applied, *, foreground_restored=False):
     require(after['buttonClicks'] == before['buttonClicks'] + int(applied), 'unexpected button activation count')
-    require(not delta(before, after), 'provider click generated a pointer message')
+    rows = require_stationary_pointer(before, after)
+    if foreground_restored:
+        require(before['foregroundHwnd'] != before['hwnd'] and after['providerForegroundHwnd'] == after['hwnd'] and
+                after['foregroundHwnd'] == before['foregroundHwnd'], 'provider did not change and restore foreground')
     require(match_offsets(after, {k: before[k] for k in ('scrollOffset', 'horizontalOffset')}), 'click changed the viewport')
+    return rows
 
 
-async def click_cases(wire, sample, previous, side):
-    cases = [({'automation_id': 'PointerTarget'}, True)]
-    if side == 'candidate':
-        cases += [({'automation_id': 'MissingPointerButton'}, False),
-                  ({'automation_id': 'PointerScroll'}, False),
-                  ({'automation_id': 'PointerAmbiguous'}, False),
-                  ({'automation_id': 'PointerTarget', 'name': 'Different control'}, False)]
-    calls = []
-    initial_count = previous['buttonClicks']
-    for args, applied in cases:
-        reply = await call(wire, 'ui_click', args)
-        calls.append(reply)
-        if applied:
-            require(not reply.error and reply.body == {'clicked': True, 'automationId': 'PointerTarget', 'method': 'InvokePattern'},
-                    f'provider click did not return the released result: {reply.body}')
-        else:
-            require(reply.error, f'invalid click accepted: {args}')
-        after = await sample()
-        if applied:
-            async with asyncio.timeout(3):
-                while after['buttonClicks'] == previous['buttonClicks']:
-                    after = await sample()
-        else:
-            require_click_effect(previous, after, False)
-            after = await sample()
-        require_click_effect(previous, after, applied)
-        previous = after
-    return {'result': calls[0].body, 'buttonActivations': previous['buttonClicks'] - initial_count}, calls
+def require_signed_packets(before, after, packets, desktop, hwnd, point):
+    client, dpi = desktop.local(hwnd, point)
+    require([p['kind'] for p in packets] == ['left-down', 'left-up'], 'wrong button packet count')
+    for row, down in zip(packets, (True, False), strict=True):
+        require(row['mapped'] and (row['screenX'], row['screenY']) == (point['x'], point['y']) and
+                (row['clientX'], row['clientY']) == client and row['dpi'] == dpi == before['dpi'] == after['dpi'] and
+                row['signature'] == SIGNATURE and row['left'] is down and not row['right'], 'wrong signed delivery')
+    return {'x': packets[0]['clientX'], 'y': packets[0]['clientY']}
+
+
+def require_button_delivery(before, after, packets, desktop, hwnd, pid):
+    bounds = before.get('buttonBounds')
+    require(bounds is not None and bounds == after.get('buttonBounds'), 'receiver bounds were missing or changed')
+    require(packets and all(type(packets[0].get(axis)) is int for axis in ('screenX', 'screenY')),
+            'missing signed receiver point')
+    x, y = packets[0]['screenX'], packets[0]['screenY']
+    require(bounds['left'] < x < bounds['right'] and bounds['top'] < y < bounds['bottom'],
+            'signed point is outside the independent receiver interior')
+    point = {'x': x, 'y': y}
+    require(desktop.hit(point) == (hwnd, pid), 'signed point has the wrong native recipient')
+    client = require_signed_packets(before, after, packets, desktop, hwnd, point)
+    return point, {'x': x - bounds['left'], 'y': y - bounds['top']}, client
+
+
+def require_window_name_observation(reply, main, pid):
+    name, automation_id = main['title'], main['automationId']
+    require(not reply.error and name and automation_id and name != automation_id and
+            reply.body.get('found') is False and reply.body.get('processId') == pid and
+            reply.body.get('topLevelWindowCount') == 1 and reply.body.get('searchRootName') == name and
+            reply.body.get('searchRootAutomationId') == automation_id,
+            'the selected root Name was not observed as a distinct, descendant-free alias')
+
+
+async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, remaining_only=False,
+                              window_name_only=False):
+    require(framework == 'wpf' and side == 'candidate', 'wrong installed selector click cell')
+    recorder = Recorder(framework, side, 'primary')
+    decoy = DecoyOracle(decoy_dir)
+    records, calls = [], []
+    tool, receiver, scope = 'ui_click', 'PointerNonInvoke', 'PointerClickScope'
+    with DesktopWitness() as desktop:
+        for stealth in ((False,) if remaining_only or window_name_only else (True, False)):
+            root = directory / 'flash' if stealth else directory
+            root.mkdir(exist_ok=True)
+            env = {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_SELECTOR_CLICK': '1',
+                   'NATIVE_DISCOVERY_ORACLE_DIR': str(root)}
+            if stealth:
+                env['NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND'] = '1'
+            started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
+                                 'env': env, 'pre_build': False, 'stop_at_entry': False, 'stealth_mode': stealth})
+            require(not started.error and started.body.get('success') is True, 'could not start the owned click fixture')
+            bound = await wait_for_phase(Oracle(root), 'main', required=('main',), next_request=wire.next_id)
+            hwnd, pid = int(bound['windows']['main']['hwnd']), bound['pid']
+            sequence = 0
+
+            async def sample(label, action='pointer-sample'):
+                nonlocal sequence
+                sequence += 1
+                command(root, sequence, action)
+                async with asyncio.timeout(5):
+                    while True:
+                        try:
+                            reading = json.loads((root / 'pointer.json').read_bytes())
+                            if reading.get('seq') == sequence:
+                                break
+                        except (FileNotFoundError, PermissionError):
+                            pass
+                        await asyncio.sleep(.05)
+                require((reading['pid'], reading['processStartTicks'], int(reading['hwnd'])) ==
+                        (pid, bound['started'], hwnd), 'wrong click receiver lifetime')
+                witness_log(directory, label, reading, next_request=wire.next_id)
+                return reading
+
+            async def foreign(label):
+                _, row = await decoy.bracket()
+                witness_log(decoy_dir, label, row, next_request=wire.next_id)
+                require((row['pid'], row['processStartTicks'], row['handle']) ==
+                        (row['pointer']['pid'], row['pointer']['processStartTicks'], row['pointer']['hwnd']) and
+                        desktop.owner(int(row['handle'])) == row['pid'] != pid, 'wrong foreign click receiver')
+                return row
+
+            if not stealth:
+                brought = await call(wire, 'ui_bring_to_front', {})
+                require(not brought.error and brought.body.get('activated') is True, 'normal target did not acquire foreground')
+
+            async def click(label, selector, *, route=None, counter='nonInvokeClicks', covered=False):
+                before = await sample(label + '/before')
+                other = await foreign(label + '/before')
+                point_key = 'nonInvokePoint' if counter == 'nonInvokeClicks' else 'buttonPoint'
+                point = before['childParentPoint' if label == 'independent-child' else point_key]
+                cover = int(other['handle'])
+                foreground = desktop.foreground()
+                require(not desktop.left_down(), 'left button held before click')
+                if label == 'independent-child':
+                    require(before['independentChildInterceptsParent'] is True, 'parent center did not hit the non-focusable child')
+                if stealth:
+                    require(foreground == cover and other['activationAllowed'] is True, 'foreign foreground could not grant flash setup')
+                if covered:
+                    require(desktop.hit(point) == (cover, other['pid']), 'target point is not actually covered')
+                elif route != 'invoke':
+                    require(desktop.hit(point) == (hwnd, pid), 'fixture point has the wrong recipient')
+                reply = await call(wire, tool, selector)
+                calls.append(reply)
+                after = await sample(label + '/after')
+                if label == 'selected-window-name' and reply.error:
+                    route = None
+                if route:
+                    require(not reply.error, f'{label}: {reply.error}')
+                    async with asyncio.timeout(3):
+                        while after[counter] == before[counter]:
+                            after = await sample(label + '/pending')
+                    if window_name_only:
+                        after = await sample(label + '/settled')
+                else:
+                    require(reply.error and 'do not automatically retry' not in reply.error.lower(), f'{label}: not a pre-dispatch refusal')
+                    if label == 'ambiguous':
+                        require('ambiguous' in reply.error.lower(), 'duplicate selector did not report ambiguity')
+                    after = await sample(label + '/settled')
+                other_after = await foreign(label + '/after')
+                require_no_delivery(other['pointer'], other_after['pointer'])
+                if window_name_only:
+                    require_fresh_pair((other['sampledSeq'], other), (other_after['sampledSeq'], other_after), bound)
+                    require(all(row['signature'] == 0 for row in delta(other['pointer'], other_after['pointer'])),
+                            'signed input reached the decoy')
+                    if label == 'foreign-window-name':
+                        require(selector['root_id'] == other['title'], 'the negative root is not the live decoy Name')
+                require(other_after['sampledSeq'] == other['sampledSeq'] + 1 and
+                        all(other['events'][name] == other_after['events'][name] for name in ('key', 'mouse', 'invoke')),
+                        'the foreign recipient observed an action')
+                for key in ('buttonClicks', 'nonInvokeClicks', 'independentChildClicks'):
+                    require(after[key] == before[key] + int(route is not None and key == counter), f'{label}: wrong activation count')
+                receiver_evidence = {}
+                if route == 'invoke':
+                    expected = {'clicked': True, 'automationId': 'PointerTarget', 'method': 'InvokePattern'}
+                    if stealth:
+                        expected['mode'] = 'stealth'
+                    require(reply.body == expected, 'InvokePattern returned an unexpected route')
+                    rows = require_click_effect(before, after, True, foreground_restored=stealth)
+                    require_stationary_pointer(other['pointer'], other_after['pointer'])
+                elif route:
+                    rows = delta(before, after)
+                    if route == 'element_search':
+                        require(reply.body == {'clicked': True, 'method': route}, 'compound click returned the wrong route')
+                    else:
+                        require(reply.body.get('clicked') is True and reply.body.get('automationId') == receiver and
+                                reply.body.get('method') == route, 'exact physical click returned the wrong route')
+                        if stealth:
+                            require(reply.body.get('mode') == 'stealth' and type(reply.body.get('flash_ms')) is int,
+                                    'flash click did not report stealth and elapsed time')
+                        point = {key: reply.body.get(key) for key in ('x', 'y')}
+                        require(all(type(value) is int for value in point.values()), 'no signed physical point in exact click reply')
+                    packets = [row for row in rows if row['kind'] != 'move']
+                    if route == 'element_search' and counter == 'buttonClicks':
+                        point, receiver_offset, client = require_button_delivery(before, after, packets, desktop, hwnd, pid)
+                        receiver_evidence = {'receiverBounds': before['buttonBounds'], 'receiverOffset': receiver_offset,
+                                             'clientOffset': client}
+                    else:
+                        require_signed_packets(before, after, packets, desktop, hwnd, point)
+                else:
+                    rows = delta(before, after)
+                    require(not rows, f'{label}: refusal generated pointer input')
+                if window_name_only:
+                    require(before['cursor'] is not None and after['cursor'] == (point if route else before['cursor']) and
+                            match_offsets(after, {key: before[key] for key in ('scrollOffset', 'horizontalOffset')}) and
+                            all(row['mapped'] and row['signature'] == 0 and not row['left'] and not row['right'] and
+                                (row['screenX'], row['screenY']) == (point['x'], point['y'])
+                                for row in rows if row['kind'] == 'move'), f'{label}: unexpected cursor input')
+                    receiver_evidence.update(refusal=reply.error, rootName=selector['root_id'])
+                expected_front = foreground if stealth or route in (None, 'invoke') else hwnd
+                require(desktop.foreground() == int(after['foregroundHwnd']) == expected_front and not desktop.left_down(),
+                        f'{label}: wrong final foreground or button state')
+                records.append({'case': label, 'route': route, 'point': point, 'dpi': after['dpi'],
+                                'receiverOrigin': desktop.location(hwnd), 'foregroundBefore': foreground,
+                                'foregroundAfter': expected_front, 'packets': rows, **receiver_evidence})
+
+            if window_name_only:
+                main = bound['windows']['main']
+                alias = await call(wire, 'ui_find_element', {'automation_id': main['title']})
+                require_window_name_observation(alias, main, pid)
+                calls.append(alias)
+                other = await foreign('window-names')
+                require(other['title'] and other['title'] not in (main['title'], main['automationId']) and
+                        other['title'] != other['automationId'], 'the decoy has no distinct foreign Name')
+                selector = {'automation_id': receiver, 'name': 'Pointer receiver', 'control_type': 'Edit'}
+                await click('foreign-window-name', {**selector, 'root_id': other['title']})
+                await click('selected-window-name', {**selector, 'root_id': main['title']}, route='element_search')
+                continue
+
+            if stealth:
+                await click('flash', {'automation_id': receiver}, route='flash-focus')
+                await click('stealth-provider', {'automation_id': 'PointerTarget'}, route='invoke', counter='buttonClicks')
+                stopped = await call(wire, 'stop_debug', {})
+                require(not stopped.error, 'could not retire flash click fixture')
+                continue
+
+            if not remaining_only:
+                await click('provider', {'automation_id': 'PointerTarget'}, route='invoke', counter='buttonClicks')
+                await click('exact', {'automation_id': receiver}, route='MouseClick')
+            await click('ordinary-with-secondary', {'automation_id': 'PointerTarget', 'name': 'Pointer target'},
+                        route='element_search', counter='buttonClicks')
+            by_name = {'automation_id': receiver, 'name': 'Pointer receiver', 'control_type': 'Edit', 'root_id': scope}
+            await click('scoped-compound', by_name, route='element_search')
+            previous_point = records[-1]['point']
+            changed = await sample('rename', 'rename-pointer-receiver')
+            require(changed['nonInvokeName'] == 'Renamed pointer receiver' and changed['nonInvokePoint'] != previous_point,
+                    'fixture did not rename and move the original receiver')
+            await click('stale-name', by_name)
+            await click('new-name', {**by_name, 'name': 'Renamed pointer receiver'}, route='element_search')
+            await click('scoped-xpath', {'root_id': scope, 'xpath': "//*[@AutomationId='PointerTarget' and @Name='Pointer target']"},
+                        route='element_search', counter='buttonClicks')
+            await click('independent-child', {'automation_id': 'PointerChildParent', 'control_type': 'Group'})
+            await click('ambiguous', {'automation_id': 'PointerAmbiguous'}, counter='buttonClicks')
+            await click('foreign', {'automation_id': 'DecoyAction'}, counter='buttonClicks')
+            original = await sample('cover-setup')
+            other = await foreign('cover-setup')
+            point, cover = original['nonInvokePoint'], int(other['handle'])
+            left, top = desktop.location(cover)
+            desktop.place(cover, other['pid'], point['x'] - 70, point['y'] - 70, -1)
+            try:
+                await click('covered', {'automation_id': receiver}, covered=True)
+            finally:
+                desktop.place(cover, other['pid'], left, top, -2)
+
+    recorder.record('tool:ui_click', 'selector results and WPF receiver effects' if window_name_only else
+                    'the selected WPF element received exactly one provider or one signed pointer action',
+                    {'cases': records}, calls)
+    return recorder
 
 
 async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profile, action='scroll'):
@@ -114,13 +330,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
         return reading
 
     previous = await sample()
-    if action == 'click':
-        require(profile == 'primary', 'provider click evidence requires the packaged path')
-        data, calls = await click_cases(wire, sample, previous, side)
-        after = require_fresh_pair(witness, await decoy.bracket(), bound)
-        witness_log(decoy_dir, 'after-click', after, next_request=wire.next_id)
-        recorder.record('tool:ui_click', 'the WPF receiver observed one activation without input', data, calls)
-        return recorder
+
     require(previous['scrollOffset'] == previous['horizontalOffset'] == 0 and
             previous['scrollExtent'] > 3 * previous['scrollViewport'] > 0 and
             previous['horizontalExtent'] > previous['horizontalViewport'] > 0, 'not a fresh, scrollable two-axis fixture')
@@ -164,19 +374,36 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
 
 if __name__ == '__main__':
     action = os.environ.get('PARITY_POINTER_CASE', 'scroll')
-    require(action in ('scroll', 'click', 'physical-click', 'element-gestures'), 'unknown pointer provider case')
+    from .native_owned_drag_consumer import DRIFT_CASE
+    from .native_owned_hover_consumer import CASE as HOVER_CASE
+
+    require(action in ('scroll', 'click', 'click-remaining', 'click-window-name', 'physical-click', 'element-gestures',
+                       'owned-drag', DRIFT_CASE, HOVER_CASE),
+            'unknown pointer provider case')
     if action == 'physical-click':
         from .native_physical_click_consumer import journey as physical_click
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'the physical click proof requires the installed primary profile')
         run('NCD-031', ('ui_click_at',), physical_click, candidate_slice='physical-click')
+    elif action in ('owned-drag', DRIFT_CASE):
+        from .native_owned_drag_consumer import TOOL as drag_tool, journey as owned_drag
+
+        require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'owned drag requires the installed primary profile')
+        run('NCD-031', (drag_tool,), partial(owned_drag, modifier_drift=action == DRIFT_CASE), candidate_slice=action)
+    elif action == HOVER_CASE:
+        from .native_owned_hover_consumer import TOOL as hover_tool, journey as owned_hover
+
+        require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'owned hover requires the installed primary profile')
+        run('NCD-031', (hover_tool,), owned_hover, candidate_slice=HOVER_CASE)
     elif action == 'element-gestures':
         from .native_element_gesture_consumer import TOOLS, journey as element_gestures
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'element gestures require the installed primary profile')
         run('NCD-031', TOOLS, element_gestures, candidate_slice='element-gestures')
+    elif action in ('click', 'click-remaining', 'click-window-name'):
+        require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'selector click requires the installed primary profile')
+        run('NCD-031', ('ui_click',), partial(owned_click_journey, remaining_only=action == 'click-remaining',
+            window_name_only=action == 'click-window-name'), candidate_slice=action)
     else:
-        if action == 'click':
-            require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'the click comparison must select the packaged path')
-        run('NCD-031', ('ui_click' if action == 'click' else TOOL,), partial(journey, profile='primary', action=action),
+        run('NCD-031', (TOOL,), partial(journey, profile='primary', action=action),
             fallback=partial(journey, profile='fallback', action=action))

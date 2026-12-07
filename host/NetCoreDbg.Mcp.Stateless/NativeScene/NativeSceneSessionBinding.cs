@@ -106,6 +106,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
     internal void RetireUiInvoke() => _uiInvoke.Retire();
 
+    internal bool TryClearRetainedUiHelper() => _uiInvoke.TryClearRetainedHelper();
+
     private void OnUiInvokeAuthorityRevoked(NetCoreDbgSession _) => _uiInvoke.Retire();
 
     internal Task<JsonObject> InvokeAsync(string automationId, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
@@ -193,6 +195,23 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return ChangeControlAsync(NativePhysicalClick.AnnotatedTool, permit.ToWire(stealth), selected, null, AnnotationCurrent, handoff, token);
     }
 
+    internal Task<JsonObject> ClickSelectorAsync(JsonObject selector, JsonObject? selected, InitialStateRoot? initial, bool stealth,
+        Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+    {
+        if (_bridgePath is null || !TryGetBridgePath(out var bridge) || !OperatingSystem.IsWindows() ||
+            Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd) ||
+            initial is null || !target.Equals(initial.Target))
+            return Task.FromResult(new JsonObject { ["message"] = "The primary click provider or original window is unavailable." });
+        var window = selected ?? initial.Window;
+        if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out var selectedHwnd, out _))
+            return Task.FromResult(new JsonObject { ["message"] = "The selected click window identity is unavailable." });
+        return _uiInvoke.ClickSelectorAsync(bridge, target, hwnd, window, selector, stealth,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
+                TryGetBoundWindowHandle(out var now) && (now == hwnd || now == selectedHwnd &&
+                    GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId), handoff, token);
+    }
+
     internal Task<JsonObject> ChangeControlAsync(string tool, JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
         Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
     {
@@ -217,6 +236,29 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
                 AnchorCurrent(), handoff, token);
+    }
+
+    internal Task<JsonObject> SendTextKeysAsync(string tool, JsonObject input, JsonObject? selected, InitialStateRoot? initial,
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, TimeSpan scheduledWait)
+    {
+        static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
+        var primary = _bridgePath is not null;
+        if (primary && !TryGetBridgePath(out _)) return Deny("The configured window provider is unavailable.");
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
+            return Deny("The bound debuggee window is unavailable.");
+        if (selected is null)
+        {
+            if (initial is null || !target.Equals(initial.Target) || !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture))
+                return Deny("The original keyboard window could not be verified.");
+            selected = initial.Window;
+        }
+        if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _))
+            return Deny("The selected keyboard window is unavailable.");
+        if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged keyboard helper is unavailable.");
+        return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, input, primary, selected,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) &&
+                live.Equals(target) && TryGetBoundWindowHandle(out var bound) && (bound == hwnd || bound == selectedHwnd), handoff, token, scheduledWait);
     }
 
     internal Task<JsonObject> KeySequenceAsync(JsonObject sequence, JsonObject? selected, InitialStateRoot? initial, bool stealth,

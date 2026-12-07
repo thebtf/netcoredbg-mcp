@@ -92,7 +92,9 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var theme = (string?)request["tool"] == "ui_send_system_event";
         var tool = (string?)request["tool"];
-        var keys = tool == NativeKeySequence.Tool;
+        var textKeys = NativeTextKeys.IsTool(tool);
+        var keys = tool == NativeKeySequence.Tool || textKeys;
+        var selectorClick = tool == NativeSelectorClickWire.Tool && (string?)request["operation"] == NativeSelectorClickWire.Prepare;
         var physical = NativePhysicalClick.IsTool(tool);
         var windowPreparationApproved = false;
         JsonObject Failed(string message)
@@ -132,7 +134,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 return Failed(beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             var control = focus || scroll || keys;
-            if (ready.Count != (control || physical ? 3 : 2) ||
+            if (ready.Count != (control || physical || selectorClick ? 3 : 2) ||
+                selectorClick && !NativeSelectorClickWire.MatchesPrepared(request, ready["ownedClick"]) ||
                 physical && !NativePhysicalClick.MatchesPrepared(request, ready) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
@@ -141,6 +144,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
             if (control) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
+            if (selectorClick) decision["ownedClick"] = ready["ownedClick"]!.DeepClone();
             if (physical)
             {
                 var key = NativePhysicalClick.PreparedKey(tool);
@@ -150,11 +154,21 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             var reply = keys ? await ReadKeyCompletionAsync(nonce, id, token).ConfigureAwait(false)
                 : await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
-            if (physical && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
+            if (textKeys && reply.Count == 2 && (string?)reply["status"] == "unknown" && (string?)reply["message"] is { Length: > 0 })
+                return reply;
+            if ((physical || selectorClick) && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 reply["releaseAccepted"] is JsonValue release && release.TryGetValue<bool>(out var released))
-                return PhysicalUncertain(released);
+                return tool == NativePhysicalClick.DragTool ? new JsonObject
+                {
+                    ["status"] = "unknown",
+                    ["message"] = NativePhysicalClick.DragUnknown + (released
+                        ? " No accepted button or modifier down remains owed by the helper."
+                        : " The helper could not safely finish all owed releases."),
+                } : PhysicalUncertain(released);
             if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
-                IsCommittedWindowReply(request, window, body))
+                (selectorClick ? NativeSelectorClickWire.MatchesReport(request, ready["ownedClick"], body)
+                    : tool == NativePhysicalClick.HoverTool ? NativePhysicalClick.IsHoverReport(request, ready["physicalHover"], window, body)
+                    : IsCommittedWindowReply(request, window, body)))
             {
                 if (foreground && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
                     reply["foregroundExecution"] = new JsonObject
@@ -185,8 +199,17 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
+        if (textKeys && commitStarted) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain };
         if (keys && commitStarted) return NativeKeySequence.Unknown();
-        if (physical && commitStarted) return PhysicalUncertain();
+        if (selectorClick && commitStarted) return new JsonObject
+        {
+            ["status"] = "unknown", ["message"] = "The click outcome could not be confirmed; do not automatically retry."
+        };
+        if (physical && commitStarted && tool == NativePhysicalClick.HoverTool)
+            return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.HoverUncertain };
+        if (physical && commitStarted) return tool == NativePhysicalClick.DragTool
+            ? new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " Release could not be confirmed from the helper reply." }
+            : PhysicalUncertain();
         if (theme && commitStarted) return Failed("Theme change could not be confirmed; do not automatically retry.");
         return Failed(commitStarted ? (scroll ? NativeProviderScroll.Unconfirmed : "Window state change could not be confirmed; do not automatically retry.")
             : "The window state provider was unavailable before dispatch.");
@@ -236,6 +259,14 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 from is ("light" or "dark") && to is ("light" or "dark") && (mode == "toggle" ? from != to : mode == to);
         }
         if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
+        if (NativeTextKeys.IsTool(tool))
+        {
+            if (!JsonNode.DeepEquals(request["selectedWindow"], prepared) || request["keySend"] is not JsonObject input) return false;
+            var plan = NativeTextKeys.Parse(tool!, (bool?)request["primary"] == true, input);
+            var flash = body["flash_ms"];
+            var flashMs = flash is JsonValue value && value.TryGetValue<long>(out var elapsed) ? elapsed : -1;
+            return (flash is null || flashMs >= 0) && JsonNode.DeepEquals(plan.Reply(flashMs), body);
+        }
         if (tool == NativeKeySequence.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeKeySequence.IsReport(request, body);
         if (NativePhysicalClick.IsTool(tool)) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativePhysicalClick.IsReport(request, body);
         if (tool == NativeProviderScroll.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeProviderScroll.IsReport(request, body);

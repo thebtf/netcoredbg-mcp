@@ -65,16 +65,27 @@ def diagnostic_profiles(selection):
 
 def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
     require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
-                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click", "element-gestures", "scoped-keys",
-                                "literal-prompt-grid"),
+                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "click", "click-remaining", "click-window-name",
+                                "physical-click", "element-gestures",
+                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
+                                "owned-text-long-batch", "fallback-text-shortcut", "literal-prompt-grid"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
         require(card == "NCD-030" and profiles == ("primary",) and frameworks == expected and tuple(tools) == ("ui_invoke",),
                 f"{candidate_slice} requires only native primary invoke on {', '.join(expected)}")
+    if candidate_slice in ("click", "click-remaining", "click-window-name"):
+        require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click",),
+                "selector click requires only the installed native primary WPF route")
     if candidate_slice == "physical-click":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click_at",),
                 "physical click requires only the installed native primary WPF route")
+    if candidate_slice in ("owned-drag", "drag-modifier-drift"):
+        require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_drag",),
+                "owned drag requires only the installed native primary WPF route")
+    if candidate_slice == "owned-hover":
+        require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_hover",),
+                "owned hover requires only the installed native primary WPF route")
     if candidate_slice == "scoped-keys":
         require(card == "NCD-032" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_key_sequence",),
                 "scoped keys require only the installed native primary WPF route")
@@ -82,6 +93,17 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
         require(card == "NCD-043" and profiles == ("primary",) and frameworks == ("wpf",) and
                 tuple(tools) == ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
                 "literal grid prompt requires only its native primary WPF route and tools")
+    if candidate_slice == "owned-text-keys":
+        require(card == "NCD-032" and profiles in (("primary", "fallback"), ("fallback",)) and frameworks == ("wpf",) and
+                tuple(tools) == ("ui_send_keys", "ui_send_keys_focused", "ui_send_keys_batch"),
+                "owned text keys require all three native sends on both WPF profiles or on fallback alone")
+    if candidate_slice == "owned-text-long-batch":
+        require(card == "NCD-032" and profiles in (("primary", "fallback"), ("primary",), ("fallback",)) and
+                frameworks == ("wpf",) and tuple(tools) == ("ui_send_keys_batch",),
+                "long text batch requires only the installed WPF batch tool")
+    if candidate_slice == "fallback-text-shortcut":
+        require(card == "NCD-032" and profiles == ("fallback",) and frameworks == ("wpf",) and tuple(tools) == ("ui_send_keys",),
+                "fallback shortcut requires only the installed WPF fallback targeted tool")
     if candidate_slice == "element-gestures":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and
                 tuple(tools) == ("ui_right_click", "ui_double_click"),
@@ -119,7 +141,8 @@ async def capture_winforms10(peers, fixture, adapter, runtime, root, output, sta
 
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
         reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None,
-        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False):
+        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False, decoy_environment=None,
+        compare_observations=compare_pair):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -130,6 +153,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     if literal_grid:
         require(env.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and env.get("RUNNER_OS") == "Windows",
                 "literal grid prompt requires a manual Windows workflow dispatch")
+    text_keys = card == "NCD-032" and scope == candidate_slice and scope in ("owned-text-keys", "owned-text-long-batch", "fallback-text-shortcut")
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
@@ -137,7 +161,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
-    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states") or theme_effects or scoped_keys or literal_grid) and mode_ok
+    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states", "grid-reads", "grid-selection", "grid-row-actions", "grid-offscreen-viewport") or theme_effects or scoped_keys or text_keys or literal_grid) and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
             or after_stop or qualifying or lifetime_only), "candidate-only slice cannot share a qualification or foreground run")
@@ -199,7 +223,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     assembled_diagnostic = {"wpf-assembled": "assembled-wpf-diagnostic", "avalonia-assembled": "assembled-avalonia-diagnostic"}
     stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
-                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click", "element-gestures", "scoped-keys", "literal-prompt-grid") else
+                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "click", "click-remaining", "click-window-name",
+                                               "physical-click", "element-gestures",
+                                               "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
+                                               "owned-text-long-batch", "fallback-text-shortcut", "literal-prompt-grid") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))
@@ -360,6 +387,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
                             configured_bridge=profile == "configured-prior",
                             archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
+                            decoy_environment=decoy_environment,
                         ))
                     if provider_idle:
                         from .native_provider_coverage import indexed_calls, replay_selected_xpath
@@ -437,7 +465,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     require(label not in errors, f"{label}: theme proof interrupted; no further fixture may start: {errors}")
             if profile == "primary" and "reference" in sides:
                 primary_reference[framework] = sides["reference"]
-            if candidate_slice in ("duplicate-ids", "element-gestures", None) and "candidate" in sides and framework not in reference_frameworks:
+            if candidate_slice in ("duplicate-ids", "element-gestures", "owned-text-keys", None) and "candidate" in sides and framework not in reference_frameworks:
                 captured = sides["candidate"].rows
                 if candidate_slice is not None:
                     require(set(captured) == {"tool:" + name for name in tools}, "incomplete candidate-only receiver evidence")
@@ -449,6 +477,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 suffix = "pins" if candidate_slice == "invoke-pins" else candidate_slice
                 save(output / f"{cell}-{suffix}.json", {"framework": framework, "profile": profile,
                                                        "calls": row["raw"], "facts": row["facts"]})
+                if candidate_slice == "click-window-name":
+                    alias = next(case for case in row["facts"]["cases"] if case["case"] == "selected-window-name")
+                    if alias["refusal"]:
+                        errors[cell] = f"selected window Name refused before dispatch: {alias['refusal']}"
             if not provider_idle and set(sides) == {"reference", "candidate"}:
                 try:
                     if maintained_foreground:
@@ -460,7 +492,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         comparison = left.merge(right, ["provider-boundaries/first-match", "provider-boundaries/invalid-mode",
                                                         "provider-boundaries/empty-selection"])
                     else:
-                        comparison = compare_pair(sides["reference"], sides["candidate"], tools)
+                        comparison = compare_observations(sides["reference"], sides["candidate"], tools)
                     save(output / f"{cell}-comparison.json", comparison)
                     completed.add((profile, framework))
                 except ValueError as exc:

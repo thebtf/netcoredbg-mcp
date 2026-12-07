@@ -1,7 +1,9 @@
 import asyncio
 import os
 import sys
+from contextlib import asynccontextmanager
 from subprocess import CompletedProcess
+from unittest.mock import Mock
 
 import pytest
 
@@ -82,6 +84,85 @@ def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit
         )
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("lifetime", ["original", "missing", "replacement"])
+def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp_path, monkeypatch, lifetime):
+    from .native_window_discovery_consumer import Recorder
+
+    fixture_pid, decoy_pid = 41, 42
+    original_birth = 1_796_662_505.9253037
+    target = Mock(pid=fixture_pid)
+    target.create_time.return_value = original_birth + int(lifetime == "replacement")
+    target.is_running.return_value = lifetime != "missing"
+    peer = Mock(pid=43)
+    peer.children.return_value = [] if lifetime == "missing" else [target]
+    decoy = Mock(pid=decoy_pid)
+    stops = []
+
+    def lookup(pid):
+        if pid == peer.pid:
+            return peer
+        assert pid == fixture_pid
+        if not target.is_running():
+            raise runner.psutil.NoSuchProcess(pid)
+        return target
+
+    @asynccontextmanager
+    async def managed_process(*args, decoy_dir=None, **kwargs):
+        proof = args[4]
+        process = decoy if decoy_dir is not None else peer
+        try:
+            yield process, {process}
+        finally:
+            proof.update(pid=process.pid, exit_code=0, forced=False, remaining_observed_processes=0,
+                         images=[str(debugger)] if process == peer else [])
+
+    class Wire:
+        frames = []
+
+        async def request(self, method, params):
+            if method == "initialize":
+                return {"protocolVersion": runner.PROTOCOL}
+            assert params == {"name": "stop_debug", "arguments": {}}
+            stops.append(params["name"])
+            target.is_running.return_value = False
+            return {"structuredContent": {"success": True}}
+
+        async def send(self, **kwargs):
+            pass
+
+        async def catalog(self, *_):
+            return {"ui_hover": {}}, None, None
+
+    result = Recorder("wpf", "candidate", "primary")
+
+    async def journey(wire, fixture, oracle, decoy_dir, framework, side):
+        runner.save(oracle / "observation.json", {"pid": fixture_pid, "processStartTicks": "639322593059253035"})
+        runner.save(decoy_dir / "decoy.json", {"pid": decoy_pid})
+        return result
+
+    monkeypatch.setattr(runner.psutil, "Process", lookup)
+    monkeypatch.setattr(runner, "managed", managed_process)
+    monkeypatch.setattr(runner, "private_environment", lambda *_: {"PATH": ""})
+    monkeypatch.setattr(runner.shutil, "which", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runner, "installed_entry", lambda host, env, *_: ([host], env))
+    monkeypatch.setattr(runner, "RecordingWire", lambda _, *, response_timeout: Wire())
+    fixture, host, debugger, dotnet = [tmp_path / f"{name}.exe" for name in ("fixture", "host", "debugger", "dotnet")]
+    paths = fixture, host, None, debugger, dotnet
+    proof = {}
+    captured = runner.capture_side("candidate", "wpf", paths, tmp_path / "workspace", tmp_path, proof,
+                                   journey=journey, tools=("ui_hover",))
+    if lifetime == "original":
+        assert asyncio.run(captured) is result
+        assert not target.is_running()
+        assert stops == ["stop_debug"]
+        assert all(runner.exited_cleanly(row) for row in proof.values()) and set(proof) == {"candidate", "candidateDecoy"}
+    else:
+        with pytest.raises(ValueError, match="original fixture lifetime"):
+            asyncio.run(captured)
+        assert stops == []
+        assert proof == {}
 
 
 def test_exhausted_write_never_reads_the_old_observation(tmp_path):

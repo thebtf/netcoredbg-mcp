@@ -754,7 +754,7 @@ internal static partial class NativeUiFallbackReader
         catch (COMException) { return false; }
     }
 
-    private static string ControlTypeName(int controlType) => controlType switch
+    internal static string ControlTypeName(int controlType) => controlType switch
     {
         50000 => "Button",
         50001 => "Calendar",
