@@ -44,23 +44,36 @@ def require_effect(before, after, direction=None, amount=0):
             'the scroll provider changed dimensions while the receiver was being observed')
 
 
+def require_stationary_pointer(before, after):
+    rows = delta(before, after)
+    cursor = before.get('cursor')
+    require(isinstance(cursor, dict) and all(type(cursor.get(axis)) is int for axis in ('x', 'y')) and
+            cursor == after.get('cursor'), 'provider click changed the observed cursor or its position is unknown')
+    require(all(row['kind'] == 'move' and row['mapped'] is True and row['signature'] == 0 and
+                (row['screenX'], row['screenY']) == (cursor['x'], cursor['y']) and
+                row['left'] is False and row['right'] is False for row in rows),
+            'provider click generated input or a non-stationary pointer record')
+    return rows
+
+
 def require_click_effect(before, after, applied, *, foreground_restored=False):
     require(after['buttonClicks'] == before['buttonClicks'] + int(applied), 'unexpected button activation count')
-    require(not delta(before, after), 'provider click generated a pointer message')
+    rows = require_stationary_pointer(before, after)
     if foreground_restored:
         require(before['foregroundHwnd'] != before['hwnd'] and after['providerForegroundHwnd'] == after['hwnd'] and
                 after['foregroundHwnd'] == before['foregroundHwnd'], 'provider did not change and restore foreground')
     require(match_offsets(after, {k: before[k] for k in ('scrollOffset', 'horizontalOffset')}), 'click changed the viewport')
+    return rows
 
 
-async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side):
+async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, include_stealth=True):
     require(framework == 'wpf' and side == 'candidate', 'wrong installed selector click cell')
     recorder = Recorder(framework, side, 'primary')
     decoy = DecoyOracle(decoy_dir)
     records, calls = [], []
     tool, receiver, scope = 'ui_click', 'PointerNonInvoke', 'PointerClickScope'
     with DesktopWitness() as desktop:
-        for stealth in (True, False):
+        for stealth in ((True, False) if include_stealth else (False,)):
             root = directory / 'flash' if stealth else directory
             root.mkdir(exist_ok=True)
             env = {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_SELECTOR_CLICK': '1',
@@ -140,14 +153,15 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                         'the foreign recipient observed an action')
                 for key in ('buttonClicks', 'nonInvokeClicks', 'independentChildClicks'):
                     require(after[key] == before[key] + int(route is not None and key == counter), f'{label}: wrong activation count')
-                rows = delta(before, after)
                 if route == 'invoke':
                     expected = {'clicked': True, 'automationId': 'PointerTarget', 'method': 'InvokePattern'}
                     if stealth:
                         expected['mode'] = 'stealth'
                     require(reply.body == expected, 'InvokePattern returned an unexpected route')
-                    require_click_effect(before, after, True, foreground_restored=stealth)
+                    rows = require_click_effect(before, after, True, foreground_restored=stealth)
+                    require_stationary_pointer(other['pointer'], other_after['pointer'])
                 elif route:
+                    rows = delta(before, after)
                     if route == 'element_search':
                         require(reply.body == {'clicked': True, 'method': route}, 'compound click returned the wrong route')
                     else:
@@ -166,6 +180,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                                 (row['clientX'], row['clientY']) == client and row['dpi'] == dpi == before['dpi'] == after['dpi'] and
                                 row['signature'] == SIGNATURE and row['left'] is down and not row['right'], f'{label}: wrong signed delivery')
                 else:
+                    rows = delta(before, after)
                     require(not rows, f'{label}: refusal generated pointer input')
                 expected_front = foreground if stealth or route in (None, 'invoke') else hwnd
                 require(desktop.foreground() == int(after['foregroundHwnd']) == expected_front and not desktop.left_down(),
@@ -295,7 +310,7 @@ if __name__ == '__main__':
     from .native_owned_drag_consumer import DRIFT_CASE
     from .native_owned_hover_consumer import CASE as HOVER_CASE
 
-    require(action in ('scroll', 'click', 'physical-click', 'element-gestures', 'owned-drag', DRIFT_CASE, HOVER_CASE),
+    require(action in ('scroll', 'click', 'click-remaining', 'physical-click', 'element-gestures', 'owned-drag', DRIFT_CASE, HOVER_CASE),
             'unknown pointer provider case')
     if action == 'physical-click':
         from .native_physical_click_consumer import journey as physical_click
@@ -317,9 +332,9 @@ if __name__ == '__main__':
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'element gestures require the installed primary profile')
         run('NCD-031', TOOLS, element_gestures, candidate_slice='element-gestures')
-    elif action == 'click':
+    elif action in ('click', 'click-remaining'):
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'selector click requires the installed primary profile')
-        run('NCD-031', ('ui_click',), owned_click_journey, candidate_slice='click')
+        run('NCD-031', ('ui_click',), partial(owned_click_journey, include_stealth=action == 'click'), candidate_slice=action)
     else:
         run('NCD-031', (TOOL,), partial(journey, profile='primary', action=action),
             fallback=partial(journey, profile='fallback', action=action))

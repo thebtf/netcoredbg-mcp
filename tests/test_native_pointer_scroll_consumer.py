@@ -5,8 +5,9 @@ from .native_window_discovery_consumer import ObservationError
 from .native_window_read_pair import candidate_reference_frameworks
 
 
-def test_selector_click_slice_is_native_primary_wpf_only():
-    args = ('NCD-031', ('ui_click',), ('primary',), ('wpf',), 'click')
+@pytest.mark.parametrize('case', ['click', 'click-remaining'])
+def test_selector_click_slice_is_native_primary_wpf_only(case):
+    args = ('NCD-031', ('ui_click',), ('primary',), ('wpf',), case)
     assert candidate_reference_frameworks(*args, None) == ()
     with pytest.raises(ValueError):
         candidate_reference_frameworks(*args, ('wpf',))
@@ -38,8 +39,12 @@ def test_scroll_cannot_credit_a_click_or_movement_on_the_wrong_axis():
 def test_stealth_provider_observer_requires_observed_activation_and_restoration():
     before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
               'dropped': 0, 'packets': [], 'buttonClicks': 0, 'providerForegroundHwnd': None,
-              'foregroundHwnd': '88', 'scrollOffset': 0, 'horizontalOffset': 0}
-    after = {**before, 'seq': 2, 'buttonClicks': 1, 'providerForegroundHwnd': '77'}
+              'foregroundHwnd': '88', 'scrollOffset': 0, 'horizontalOffset': 0,
+              'cursor': {'x': 480, 'y': 368}}
+    stationary = {'seq': 1, 'kind': 'move', 'mapped': True, 'signature': 0,
+                  'screenX': 480, 'screenY': 368, 'left': False, 'right': False}
+    after = {**before, 'seq': 2, 'buttonClicks': 1, 'providerForegroundHwnd': '77',
+             'packets': [stationary], 'lastSequence': 1}
     require_click_effect(before, after, True, foreground_restored=True)
     for wrong in ({'providerForegroundHwnd': None}, {'providerForegroundHwnd': '99'},
                   {'foregroundHwnd': '77'}, {'foregroundHwnd': '99'}):
@@ -49,12 +54,43 @@ def test_stealth_provider_observer_requires_observed_activation_and_restoration(
 
 def test_provider_click_requires_one_activation_without_pointer_input():
     before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
-              'dropped': 0, 'packets': [], 'buttonClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0}
+              'dropped': 0, 'packets': [], 'buttonClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0,
+              'cursor': {'x': 480, 'y': 368}}
     valid = {**before, 'seq': 2, 'buttonClicks': 1}
     require_click_effect(before, valid, True)
     for invalid in ({'buttonClicks': 0}, {'buttonClicks': 2}, {'scrollOffset': 50},
-                    {'packets': [{'seq': 1, 'kind': 'left-down'}], 'lastSequence': 1}):
+                    {'cursor': {'x': 481, 'y': 368}}, {'cursor': None}):
         with pytest.raises(ObservationError):
             require_click_effect(before, {**valid, **invalid}, True)
     with pytest.raises(ObservationError):
         require_click_effect(before, valid, False)
+
+
+@pytest.mark.parametrize('change', [
+    {'signature': 0x4E434442}, {'signature': 1}, {'screenX': 481}, {'screenY': 367},
+    {'left': True}, {'right': True}, {'mapped': False},
+    {'kind': 'wheel'}, {'kind': 'horizontal-wheel'}, {'kind': 'left-down'}, {'kind': 'right-up'},
+], ids=['product-signature', 'other-signature', 'horizontal-motion', 'vertical-motion',
+        'left-held', 'right-held', 'unmapped', 'wheel', 'horizontal-wheel', 'press', 'release'])
+def test_provider_click_rejects_active_pointer_records(change):
+    before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
+              'dropped': 0, 'packets': [], 'buttonClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0,
+              'cursor': {'x': 480, 'y': 368}}
+    stationary = {'seq': 1, 'kind': 'move', 'mapped': True, 'signature': 0,
+                  'screenX': 480, 'screenY': 368, 'left': False, 'right': False}
+    after = {**before, 'seq': 2, 'buttonClicks': 1, 'lastSequence': 1, 'packets': [{**stationary, **change}]}
+    with pytest.raises(ObservationError):
+        require_click_effect(before, after, True)
+
+
+@pytest.mark.parametrize('change', [
+    {'pid': 43}, {'processStartTicks': '1501'}, {'hwnd': '78'}, {'seq': 1},
+    {'dropped': 1, 'lastSequence': 1}, {'lastSequence': 2},
+], ids=['wrong-pid', 'wrong-birth', 'wrong-hwnd', 'stale-sample', 'dropped-packets', 'missing-packets'])
+def test_provider_click_still_requires_fresh_contiguous_witness(change):
+    before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
+              'dropped': 0, 'packets': [], 'buttonClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0,
+              'cursor': {'x': 480, 'y': 368}}
+    after = {**before, 'seq': 2, 'buttonClicks': 1, **change}
+    with pytest.raises(ValueError):
+        require_click_effect(before, after, True)

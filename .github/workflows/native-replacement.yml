@@ -180,12 +180,13 @@ on:
         options: [both, primary, fallback]
       pointer_case:
         type: choice
-        description: One NCD-031 pointer scenario (decoy-exit requires preflight; click and gesture cases require the primary profile)
+        description: One NCD-031 pointer scenario (click-remaining skips the stealth cases; click and gesture cases require primary; decoy-exit requires preflight)
         default: scroll
         options:
           [
             scroll,
             click,
+            click-remaining,
             physical-click,
             element-gestures,
             owned-drag,
@@ -2116,7 +2117,7 @@ jobs:
           --filter 'FullyQualifiedName~OwnedSelectorClick'
 
       - name: Check provider commit, selection, and window identity
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "click-remaining", "physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
