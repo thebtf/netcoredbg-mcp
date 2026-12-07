@@ -26,6 +26,9 @@ internal sealed class DiscoveryScene
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
     private readonly PointerScene? _pointer;
+    private readonly bool _literalPromptGrid =
+        Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PROMPT_GRID") == "1";
+    private PromptGridScene? _promptGrid;
     private readonly KeyboardScene? _keyboard;
     private readonly DiscoveryObservationWriter? _pointerWriter;
     private PatternScene? _patterns, _otherPatterns;
@@ -145,8 +148,11 @@ internal sealed class DiscoveryScene
             // this window" answer is distinguishable from "focus is on this control".
             _focus.AddMainControls(content);
         }
-        if (role == "main" && _pointer is not null && _pointerWriter is not null)
-            _pointer.AddControls(content);
+        if (role == "main" && _pointer is not null)
+        {
+            if (_literalPromptGrid) _promptGrid = new PromptGridScene(content, _pointer);
+            else if (_pointerWriter is not null) _pointer.AddControls(content);
+        }
         if (role == "main") _keyboard?.AddControls(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
@@ -335,6 +341,7 @@ internal sealed class DiscoveryScene
         var stack = new StackPanel();
         stack.Children.Add(marker);
         stack.Children.Add(action);
+        if (_literalPromptGrid && _pointer is not null) _promptGrid = new PromptGridScene(stack, _pointer);
         if (_virtualGridEnabled)
             _virtualGrid = new VirtualGridScene(stack);
         if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1" ||
@@ -387,9 +394,12 @@ internal sealed class DiscoveryScene
         return window;
     }
 
-    private void OnTick(object? sender, EventArgs e)
+    private bool _samplingPromptGrid;
+    private System.Text.Json.Nodes.JsonObject? _promptGridPoint;
+
+    private async void OnTick(object? sender, EventArgs e)
     {
-        if (_exitRequested)
+        if (_exitRequested || _samplingPromptGrid)
             return;
 
         var decoy = _decoy is not null;
@@ -398,6 +408,17 @@ internal sealed class DiscoveryScene
         {
             Publish();
             return;
+        }
+
+        if (!decoy && _promptGrid is not null && command.Action == DiscoveryContract.PromptGridSample &&
+            _mainHandle is { } handle && long.TryParse(handle, out long hwnd))
+        {
+            _samplingPromptGrid = true;
+            try
+            {
+                _promptGridPoint = await _promptGrid.SamplePointAsync((nint)hwnd);
+            }
+            finally { _samplingPromptGrid = false; }
         }
 
         _sequence = command.Sequence;
@@ -426,7 +447,7 @@ internal sealed class DiscoveryScene
             if (command.Action == DiscoveryContract.Sample)
             {
                 _decoy.AcknowledgeSample(command.Sequence);
-                _physicalActivationAllowed = _pointer?.AllowFlashActivation();
+                if (_promptGrid is null) _physicalActivationAllowed = _pointer?.AllowFlashActivation();
                 Publish(force: true);
                 return true;
             }
@@ -437,6 +458,9 @@ internal sealed class DiscoveryScene
             Exit();
             return true;
         }
+
+        if (_promptGrid is not null && command.Action != DiscoveryContract.Exit)
+            return command.Action == DiscoveryContract.PromptGridSample || Refuse("the prompt grid only honours sampling and exit");
 
         switch (command.Action)
         {
@@ -807,6 +831,7 @@ internal sealed class DiscoveryScene
                 snapshot["activationAllowed"] = _physicalActivationAllowed;
             }
             if (_keyboard is not null) snapshot["keyboard"] = _keyboard.Snapshot();
+            if (_promptGrid is not null) snapshot["virtualGrid"] = _promptGrid.Observe();
             _writer.Write(snapshot, force);
             return;
         }
@@ -891,7 +916,15 @@ internal sealed class DiscoveryScene
             // Acknowledge the fixture command only after WPF exposes the current receiver's peer.
             return;
         }
-        if (_virtualGrid?.ObservesGestures == true && _pointer is not null)
+        if (_promptGrid is not null && _pointer is not null && !_exitRequested)
+        {
+            observation["virtualGrid"] = _promptGrid.Observe();
+            observation["promptGridPoint"] = _promptGridPoint?.DeepClone();
+            var pointer = _pointer.Snapshot();
+            pointer["seq"] = _sequence;
+            observation["pointer"] = pointer;
+        }
+        else if (_virtualGrid?.ObservesGestures == true && _pointer is not null)
         {
             var witness = _pointer.Snapshot(includeOrigin: true);
             witness["seq"] = _sequence;

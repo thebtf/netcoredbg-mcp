@@ -25,6 +25,7 @@ internal sealed class PointerScene
     };
     private readonly DragScene? _drag = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_DRAG") == "1" ? new() : null;
     private long _last;
+    private (long Sequence, int Timestamp)? _leftDown;
     private int _clicks;
     private int _nonInvokeClicks;
     private TextBox? _nonInvoke;
@@ -159,6 +160,7 @@ internal sealed class PointerScene
         _packets.Enqueue(new Packet(++_last, kind, client.X, client.Y, screen.X, screen.Y, mapped,
             GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0,
             GetMessageExtraInfo().ToInt64(), (flags & 8) != 0));
+        _leftDown = message == 0x0201 ? (_last, GetMessageTime()) : null;
         return IntPtr.Zero;
     }
 
@@ -170,6 +172,10 @@ internal sealed class PointerScene
         _nonInvoke.UpdateLayout();
         return true;
     }
+
+    // The HwndSource hook precedes WPF's input filter, which uses this same message time.
+    internal long? LeftDownSequence(int timestamp) =>
+        _leftDown is { } down && down.Timestamp == timestamp ? down.Sequence : null;
 
     internal JsonObject Snapshot(bool includeOrigin = false)
     {
@@ -268,6 +274,7 @@ internal sealed class PointerScene
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
+    [DllImport("user32.dll")] private static extern int GetMessageTime();
     [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
 
     internal bool IsMinimized() => IsIconic(_hwnd);
