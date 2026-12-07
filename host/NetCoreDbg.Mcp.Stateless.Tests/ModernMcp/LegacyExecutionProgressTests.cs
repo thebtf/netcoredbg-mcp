@@ -20,7 +20,16 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Fact]
-    public async Task CancelledCallerCannotLeaveAnIncompleteFrameOrSendWhileQueued()
+    public Task CancelledCallerCannotLeaveAnIncompleteFrameOrSendWhileQueued() =>
+        AssertCancelledNotificationPreservesFramesAsync(NotificationMethods.ProgressNotification,
+            new JsonObject { ["progressToken"] = "motion", ["progress"] = 50 });
+
+    [Fact]
+    public Task CancelledBuildLogCallerStopsWaitingWithoutBreakingStdout() =>
+        AssertCancelledNotificationPreservesFramesAsync("notifications/message",
+            new JsonObject { ["level"] = "info", ["data"] = "Building\nDone" });
+
+    private static async Task AssertCancelledNotificationPreservesFramesAsync(string method, JsonObject payload)
     {
         var gate = Activator.CreateInstance(Gate, nonPublic: true)!;
         var wire = new DuplexChannel();
@@ -36,7 +45,7 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
             if (context.JsonRpcMessage is JsonRpcResponse) replyEntered.TrySetResult();
             return sender.SendMessageAsync(context.JsonRpcMessage, ct);
         });
-        var notification = new MessageContext(server, new JsonRpcNotification { Method = NotificationMethods.ProgressNotification });
+        var notification = new MessageContext(server, new JsonRpcNotification { Method = method, Params = payload });
         var abandoned = new MessageContext(server, new JsonRpcNotification { Method = "abandoned" });
         var reply = new MessageContext(server, new JsonRpcResponse { Id = new RequestId("operation"), Result = new JsonObject() });
         var first = send(notification, caller.Token);
@@ -47,17 +56,22 @@ public sealed class LegacyExecutionProgressTests(ITestOutputHelper output)
             var blocked = send(abandoned, queued.Token);
             caller.Cancel();
             queued.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked.WaitAsync(deadline.Token));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(deadline.Token));
+            var blockedCancellation = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked.WaitAsync(deadline.Token));
+            Assert.Equal(queued.Token, blockedCancellation.CancellationToken);
+            var firstCancellation = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(deadline.Token));
+            Assert.True(firstCancellation.CancellationToken == caller.Token,
+                "The admitted send must stop waiting on caller cancellation, before the watchdog expires.");
             second = send(reply, deadline.Token);
-            Assert.False(replyEntered.Task.IsCompleted, "The reply must not reach the wrapped send while the progress frame owns stdout.");
+            Assert.False(replyEntered.Task.IsCompleted, "The reply must not reach the wrapped send while the notification owns stdout.");
         }
         finally { stdout.Release.TrySetResult(); }
         await second.WaitAsync(deadline.Token);
         Assert.True(replyEntered.Task.IsCompletedSuccessfully);
+        Assert.EndsWith("\n", Encoding.UTF8.GetString(stdout.ToArray()));
         var frames = ReadFrames(stdout);
         Assert.Equal(2, frames.Length);
-        Assert.Equal(NotificationMethods.ProgressNotification, frames[0]["method"]?.GetValue<string>());
+        Assert.Equal(method, frames[0]["method"]?.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(payload, frames[0]["params"]));
         Assert.Equal("operation", frames[1]["id"]?.GetValue<string>());
     }
 
