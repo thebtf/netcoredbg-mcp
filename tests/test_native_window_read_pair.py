@@ -21,6 +21,29 @@ def test_first_named_action_keeps_all_three_primary_fixtures_and_never_uses_the_
                                        "first-named", ("wpf",))
 
 
+@pytest.mark.parametrize(("card", "tools", "profiles", "frameworks", "reference", "selected"), [
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf",), None, ()),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf",), ("wpf",), None),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary", "fallback"), ("wpf",), None, None),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf", "winforms"), None, None),
+    ("NCD-031", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf",), None, None),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click_at", "stop_debug"),
+     ("primary",), ("wpf",), None, None),
+])
+def test_literal_grid_dispatch_admits_only_the_candidate_wpf_prompt(card, tools, profiles, frameworks, reference, selected):
+    arguments = card, tools, profiles, frameworks, "literal-prompt-grid", reference
+    if selected is None:
+        with pytest.raises(ValueError):
+            candidate_reference_frameworks(*arguments)
+    else:
+        assert candidate_reference_frameworks(*arguments) == selected
+
+
 @pytest.mark.parametrize("profiles", [("primary",), ("fallback",), ("primary", "fallback")])
 def test_long_batch_scope_only_admits_the_requested_wpf_batch_profiles(profiles):
     tools = ("ui_send_keys_batch",)

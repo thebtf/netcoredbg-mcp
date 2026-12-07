@@ -334,7 +334,7 @@ ui_click(automation_id="btnSave")
 # 6. Execution blocks until breakpoint hit — inspect
 get_call_stack()
 get_scopes(frame_id=...)
-get_variables(ref=...)
+get_variables(variables_reference=...)
 
 # 7. RESUME — the app is frozen while you inspect
 continue_execution()
@@ -415,7 +415,7 @@ pywinauto is used as fallback — works for most controls.
 | Set slider value | ui_set_value(automation_id="DurationSlider", value=75.0) — RangeValuePattern; returns {set: false, reason} on out-of-range |
 | Read clipboard | ui_clipboard_read() — returns {text: "...", has_text: bool} via STA thread |
 | Write clipboard | ui_clipboard_write(text="hello") — writes Unicode text; use before Ctrl+V |
-| Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", property="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
+| Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", prop_name="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
 
 PREFER ui_invoke over ui_click for buttons — it works even when the element is off-screen or obscured.
 PREFER ui_toggle over ui_click for checkboxes — it returns the actual state after toggling.
@@ -427,7 +427,7 @@ PREFER ui_toggle over ui_click for checkboxes — it returns the actual state af
 # Row 150 does not have an AutomationElement until realized.
 result = ui_realize_virtualized_item(
     container_automation_id="CueDataGrid",
-    property="AutomationId",
+    prop_name="AutomationId",
     value="CueDataGrid_Row_150"
 )
 # result: {realized: true, element_id: "CueDataGrid_Row_150", bounding_rect: {...}}
@@ -649,7 +649,7 @@ ui_click(automation_id="btnRefresh")
 
 # 4. Inspect at breakpoint
 get_call_stack()
-get_variables(ref=...)
+get_variables(variables_reference=...)
 
 # 5. Step through rendering logic
 step_over()

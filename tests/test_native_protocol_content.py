@@ -619,6 +619,18 @@ def test_corrected_examples_do_not_excuse_an_unrelated_text_change():
     assert explained_body_changes(original, "Read after the stop.") is None
 
 
+def test_gui_virtualization_corrections_do_not_excuse_a_nearby_change():
+    original = (
+        'ui_realize_virtualized_item(container_automation_id="VirtList", property="AutomationId", value="row")\n'
+        'ui_realize_virtualized_item(\n    container_automation_id="CueDataGrid",\n'
+        '    property="AutomationId",\n    value="row"\n)'
+    )
+    fixed = original.replace('property="AutomationId"', 'prop_name="AutomationId"')
+    args = {"prompt_name": "debug-gui", "message_index": 0}
+    assert explained_body_changes(original, fixed, **args) == ["realize-item-argument", "realize-item-example"]
+    assert explained_body_changes(original, fixed.replace('value="row"', 'value="other"'), **args) is None
+
+
 def test_exception_output_correction_does_not_excuse_a_nearby_change():
     original = (
         '```\nget_exception_context()\n```\n'
