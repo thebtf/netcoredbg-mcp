@@ -11,7 +11,7 @@ from .native_window_discovery_consumer import ObservationError
 from .native_window_read_pair import candidate_reference_frameworks
 
 
-@pytest.mark.parametrize('case', ['click', 'click-remaining'])
+@pytest.mark.parametrize('case', ['click', 'click-remaining', 'click-window-name'])
 def test_selector_click_slice_is_native_primary_wpf_only(case):
     args = ('NCD-031', ('ui_click',), ('primary',), ('wpf',), case)
     assert candidate_reference_frameworks(*args, None) == ()
@@ -19,6 +19,21 @@ def test_selector_click_slice_is_native_primary_wpf_only(case):
         candidate_reference_frameworks(*args, ('wpf',))
     with pytest.raises(ValueError):
         candidate_reference_frameworks(*args[:2], ('fallback',), *args[3:], None)
+
+
+@pytest.mark.parametrize('change', [None, {'found': True}, {'processId': 43}, {'topLevelWindowCount': 2},
+                                    {'searchRootName': 'Foreign window'}, {'searchRootAutomationId': 'Selected name'}],
+                         ids=['distinct-name', 'descendant-id', 'foreign-pid', 'different-roots', 'foreign-name', 'name-is-id'])
+def test_window_name_probe_requires_a_descendant_free_alias_of_the_original_root(change):
+    main = {'title': 'Selected name', 'automationId': 'SelectedId'}
+    body = {'found': False, 'processId': 42, 'topLevelWindowCount': 1,
+            'searchRootName': main['title'], 'searchRootAutomationId': main['automationId']}
+    reply = SimpleNamespace(error=None, body={**body, **(change or {})})
+    if change is None:
+        consumer.require_window_name_observation(reply, main, 42)
+    else:
+        with pytest.raises(ObservationError, match='descendant-free alias'):
+            consumer.require_window_name_observation(reply, main, 42)
 
 
 def test_remaining_click_starts_at_the_failed_compound_selector(tmp_path, monkeypatch):
