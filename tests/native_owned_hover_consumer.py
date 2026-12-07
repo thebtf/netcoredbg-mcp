@@ -1,0 +1,164 @@
+"""Prove one installed hover moves over the owned WPF target without a click or focus change."""
+
+import asyncio
+import json
+
+from .installed_python_reference import REFERENCE
+from .native_physical_click_consumer import DesktopWitness, SIGNATURE
+from .native_pointer_witness_check import command, delta
+from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, call, require, wait_for_phase, witness_log
+
+TOOL = 'ui_hover'
+CASE = 'owned-hover'
+TARGET = 'PointerTarget'
+FOCUS = 'PointerHoverFocus'
+
+
+def require_no_input(before, after):
+    require(before['buttonClicks'] == after['buttonClicks'] and before['focus'] == after['focus'] and
+            before['focusChanges'] == after['focusChanges'] and
+            all(row['kind'] == 'move' and not row['left'] and not row['right'] and row['signature'] != SIGNATURE
+                for row in delta(before, after)), 'a refused or foreign receiver saw input or a focus change')
+
+
+def require_hover(before, after, point, *, client, dpi):
+    require(before['cursor'] is not None and before['cursor'] != point == after['cursor'] and after['mouseOverTarget'],
+            'the real pointer did not move onto the WPF target')
+    require(before['foregroundHwnd'] == after['foregroundHwnd'] == before['hwnd'] and
+            bool(before['focus']) and before['focus'] == after['focus'] and before['buttonClicks'] == after['buttonClicks'] and
+            before['focusChanges'] == after['focusChanges'],
+            'the receiver saw a click or focus/foreground change')
+    packets = delta(before, after)
+    require(all(row['kind'] == 'move' and not row['left'] and not row['right'] for row in packets),
+            'hover delivered button or wheel input')
+    moves = [row for row in packets if row['signature'] == SIGNATURE]
+    require(len(moves) == 1, 'the original receiver did not observe exactly one signed move')
+    row = moves[0]
+    require(row['mapped'] and (row['screenX'], row['screenY']) == (point['x'], point['y']) and
+            (row['clientX'], row['clientY']) == client and row['dpi'] == dpi == before['dpi'] == after['dpi'] > 0,
+            'the signed move had the wrong screen point, client mapping or DPI')
+    return row
+
+
+async def journey(wire, fixture, directory, decoy_dir, framework, side):
+    require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong hover fixture cell')
+    catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
+    reference = json.loads((REFERENCE / 'catalog.json').read_bytes())['catalog']['tools'][TOOL]
+    require(all(catalog[TOOL][key] == reference[key] for key in ('inputSchema', 'annotations')), 'hover public descriptor changed')
+    started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
+                         'env': {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_ORACLE_DIR': str(directory),
+                                 'NATIVE_DISCOVERY_OWNED_HOVER': '1'},
+                         'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False})
+    require(not started.error and started.body.get('success') is True, 'could not start the owned hover receiver')
+    bound = await wait_for_phase(Oracle(directory), 'main', required=('main',), next_request=wire.next_id)
+    decoy = DecoyOracle(decoy_dir)
+    recorder = Recorder(framework, side, 'primary')
+    sequence = 0
+    calls = []
+
+    async def sample(mark):
+        nonlocal sequence
+        sequence += 1
+        command(directory, sequence, 'pointer-sample')
+        async with asyncio.timeout(10):
+            while True:
+                try:
+                    row = json.loads((directory / 'pointer.json').read_bytes())
+                    if row['seq'] == sequence:
+                        break
+                except (FileNotFoundError, PermissionError):
+                    pass
+                await asyncio.sleep(.05)
+        require((row['pid'], row['processStartTicks'], row['hwnd']) ==
+                (bound['pid'], bound['started'], bound['windows']['main']['hwnd']), 'wrong owned hover lifetime or root')
+        witness_log(directory, mark, row, next_request=wire.next_id)
+        return row
+
+    async def foreign(mark):
+        _, row = await decoy.bracket()
+        witness_log(decoy_dir, mark, row, next_request=wire.next_id)
+        require((row['pid'], row['processStartTicks'], row['handle']) ==
+                (row['pointer']['pid'], row['pointer']['processStartTicks'], row['pointer']['hwnd']), 'wrong foreign hover receiver')
+        return row
+
+    def unchanged_decoy(before, after):
+        require(after['sampledSeq'] == before['sampledSeq'] + 1 and
+                all(before['events'][k] == after['events'][k] for k in ('key', 'mouse', 'invoke')),
+                'the foreign receiver changed or did not supply a fresh sample')
+        require_no_input(before['pointer'], after['pointer'])
+
+    with DesktopWitness() as desktop:
+        state = await sample('initial')
+        own, pid = int(state['hwnd']), state['pid']
+        require(desktop.owner(own) == pid, 'the foreground target is not owned')
+        if desktop.foreground() != own:
+            foreground = await call(wire, 'ui_bring_to_front', {})
+            require(not foreground.error and foreground.body['activated'] is True, 'could not establish fixture foreground')
+        async with asyncio.timeout(3):
+            while state['focus'] != FOCUS or int(state['foregroundHwnd']) != own:
+                state = await sample('await-initial-focus')
+        point = state['buttonPoint']
+        require(point and desktop.hit(point) == (own, pid), 'the initial WPF button is covered')
+        origin = {'x': point['x'] + round(90 * state['dpi'] / 96), 'y': point['y']}
+        require(desktop.hit(origin) == (own, pid), 'cursor setup would enter a foreign window')
+        require(desktop.user.SetPhysicalCursorPos(origin['x'], origin['y']), 'could not place the initial cursor beside the hover target')
+        before = await sample('hover/before')
+        require(before['cursor'] == origin and before['mouseOverTarget'] is False and before['focus'] == FOCUS,
+                'the test did not start outside the hover target with focus on the witness')
+        other = await foreign('hover/before')
+        cover, cover_pid = int(other['handle']), other['pid']
+        require(cover != own and cover_pid != pid and desktop.owner(cover) == cover_pid, 'decoy is not independent')
+        xpath = "//Button[@AutomationId='PointerTarget']"
+        reply = await call(wire, TOOL, {'xpath': xpath, 'root_id': 'DiscoveryMainWindow', 'timeout_ms': 5000})
+        calls.append(reply)
+        result = reply.body
+        require(not reply.error and result.get('status') == 'PASS' and result.get('pointerMutationState') == 'moved' and
+                result.get('resolvedSelector') == {'criterion': 'xpath', 'xpath': xpath} and result.get('matchCount') == 1 and
+                result.get('targetRootHwnd') == own and result.get('targetProcessId') == pid and
+                result.get('foregroundHwndBefore') == result.get('foregroundHwndAfter') == own and
+                result.get('foregroundVerified') is True and result.get('focusUnchanged') is True and
+                result['focusBefore']['automationId'] == result['focusAfter']['automationId'] == FOCUS and
+                result['target']['automationId'] == TARGET and result.get('hitRelation') in ('self', 'descendant') and
+                result.get('underPointer') is True and result.get('hovered') is True and result.get('click') is False and
+                result.get('button') == 'none' and result.get('timeoutMs') == 5000,
+                f'hover returned incomplete receiver evidence: {reply.response}')
+        actual = result['actualPointer']
+        require(actual == result['requestedPoint'] and desktop.hit(actual) == (own, pid) and
+                all(abs(actual[axis] - point[axis]) <= 1 for axis in ('x', 'y')), 'hover reported a different physical control point')
+        after = await sample('hover/after')
+        async with asyncio.timeout(3):
+            while not after['mouseOverTarget'] or after['lastSequence'] == before['lastSequence']:
+                after = await sample('hover/wait-receiver')
+        client, dpi = desktop.local(own, actual)
+        packet = require_hover(before, after, actual, client=client, dpi=dpi)
+        unchanged_decoy(other, await foreign('hover/after'))
+
+        require(desktop.user.SetPhysicalCursorPos(origin['x'], origin['y']), 'could not restore the original test point')
+
+        async def refuse(mark, selector, reason):
+            start, foreign_before = await sample(mark + '/before'), await foreign(mark + '/before')
+            refused = await call(wire, TOOL, selector)
+            calls.append(refused)
+            require(not refused.error and refused.body.get('status') == 'BLOCKED' and
+                    refused.body.get('pointerMutationState') == 'not_started' and reason in refused.body.get('reason', '').lower(),
+                    f'{mark}: not a pre-dispatch refusal: {refused.response}')
+            end = await sample(mark + '/after')
+            require(start['cursor'] == end['cursor'] == origin and start['foregroundHwnd'] == end['foregroundHwnd'] == str(own),
+                    'a blocked hover moved the real pointer or changed foreground')
+            require_no_input(start, end)
+            unchanged_decoy(foreign_before, await foreign(mark + '/after'))
+
+        await refuse('ambiguous', {'automation_id': 'PointerAmbiguous', 'name': 'Ambiguous pointer target 1'}, 'ambiguous')
+        left, top = desktop.location(cover)
+        desktop.place(cover, cover_pid, point['x'] - 70, point['y'] - 70, -1)
+        try:
+            require(desktop.hit(point) == (cover, cover_pid) and desktop.foreground() == own, 'the nonactivating decoy did not cover the target')
+            await refuse('covered', {'automation_id': TARGET}, 'covered')
+        finally:
+            desktop.place(cover, cover_pid, left, top, -2)
+    stop = await call(wire, 'stop_debug', {})
+    require(not stop.error, 'could not retire the owned hover receiver')
+    recorder.record('tool:' + TOOL, 'the owned WPF receiver saw one signed move without keyboard focus or click effects',
+                    {'hwnd': own, 'pid': pid, 'birth': before['processStartTicks'], 'position': actual, 'dpi': dpi,
+                     'packet': packet, 'focus': FOCUS, 'refusals': ['ambiguous', 'covered']}, calls)
+    return recorder

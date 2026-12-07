@@ -300,7 +300,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     **env,
                     "NATIVE_DISCOVERY_ROLE": "decoy",
                     **({"NATIVE_DISCOVERY_SCOPED_KEYS": "1"} if os.environ.get("PARITY_MODE") in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary") else {}),
-                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("physical-click", "element-gestures", "owned-drag", "drag-modifier-drift") else {}),
+                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
                     **({"NATIVE_DISCOVERY_ELEMENT_GESTURES": "1"} if os.environ.get("PARITY_POINTER_CASE") == "element-gestures" else {}),
                     **({"NATIVE_DISCOVERY_OWNED_DRAG": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("owned-drag", "drag-modifier-drift") else {}),
                     **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),

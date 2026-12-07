@@ -196,6 +196,13 @@ internal static class NativeControlFocus
                 activation = pair;
                 return true;
             }
+            if (intent is NativePhysicalClick.Hover hover)
+            {
+                if (!primary) return Fail("The packaged hover provider is unavailable.");
+                return NativePhysicalClick.ExchangeHover(hover, automation, root, hwnd, launch.ProcessId, window, InPinnedRoot,
+                    () => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd), Send,
+                    () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+            }
             if (intent is not null)
             {
                 if (intent is NativePhysicalClick.AnnotatedLeft { Mark: var permitMark } && (permitMark.Hwnd != handle || permitMark.ProcessId != launch.ProcessId))

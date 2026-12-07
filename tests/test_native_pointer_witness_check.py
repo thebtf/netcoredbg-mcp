@@ -65,6 +65,44 @@ def test_refusal_oracle_detects_even_a_lone_release_at_the_wrong_receiver():
         require_no_delivery(before, after)
 
 
+@pytest.mark.parametrize('changed', [None, 'focus', 'transient-focus', 'unsigned', 'wrong-pixel', 'button', 'no-movement'])
+def test_hover_requires_observed_motion_without_focus_or_click(changed):
+    from .native_owned_hover_consumer import require_hover
+
+    before, after = physical_interval()
+    point = {'x': -2080, 'y': 152}
+    before.update(cursor={'x': 0, 'y': 0}, focus='Input', focusChanges=2, foregroundHwnd='98')
+    move = {**after['packets'][0], 'kind': 'move', 'left': False}
+    after.update(cursor=point, focus='Input', focusChanges=2, foregroundHwnd='98', mouseOverTarget=True,
+                 lastSequence=1, packets=[move], buttonClicks=0)
+    if changed == 'focus':
+        after['focus'] = 'PointerTarget'
+    elif changed == 'transient-focus':
+        after['focusChanges'] += 2
+    elif changed == 'unsigned':
+        move['signature'] = 0
+    elif changed == 'wrong-pixel':
+        move['clientX'] += 1
+    elif changed == 'button':
+        move.update(kind='left-down', left=True)
+    elif changed == 'no-movement':
+        before['cursor'] = point
+    if changed is None:
+        require_hover(before, after, point, client=(15, 30), dpi=144)
+    else:
+        with pytest.raises(ValueError):
+            require_hover(before, after, point, client=(15, 30), dpi=144)
+
+
+def test_hover_selector_schedules_only_the_installed_primary_wpf_cell():
+    select = candidate_reference_frameworks
+    assert select('NCD-031', ('ui_hover',), ('primary',), ('wpf',), 'owned-hover', None) == ()
+    with pytest.raises(ValueError):
+        select('NCD-031', ('ui_hover',), ('fallback',), ('wpf',), 'owned-hover', None)
+    with pytest.raises(ValueError):
+        select('NCD-031', ('ui_hover',), ('primary',), ('wpf',), 'owned-hover', ('wpf',))
+
+
 def gesture_interval(right):
     before = {**sample(4, 0, 0, []), 'dpi': 144, 'buttonClicks': 0, 'doubleClicks': 0, 'menuOpens': 0,
               'menuOpen': False, 'menuOwnsButton': False}
