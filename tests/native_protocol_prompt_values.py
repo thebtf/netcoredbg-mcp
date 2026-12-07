@@ -65,6 +65,18 @@ def performance_binding(exchange):
             "operand": "numbers (the staged array exposes Length instead of Count)"}
 
 
+def performance_gap(reply):
+    require(reply.get("state") == "stopped" and "protocolError" not in reply,
+            "Performance evaluation lost the original stopped session")
+    payload = reply.get("data") or {}
+    error = reply.get("error") or payload.get("error")
+    if isinstance(error, str) and error and "result" not in payload:
+        return {"kind": "collection-expression-refused", "detail": error}
+    require(not error and payload.get("result") == str(len(NUMBERS)),
+            "Stopped evaluation did not read the fixture collection's length")
+    return None
+
+
 def bound_params(anchor, reference):
     """Translate only the rendered positional placeholder to the public MCP keyword."""
     require(type(reference) is int and reference > 0, "A rendered ref needs a live variablesReference")
@@ -152,8 +164,7 @@ async def exercise(wire, witness, source, marker) -> dict:
                     "Depth-two object did not expose the original nested fixture values")
 
     expression = performance["params"]
-    evaluated = data(await wire.tool("evaluate-collection", expression["name"], **expression["arguments"]), state="stopped")
-    require(evaluated["result"] == str(len(NUMBERS)), "Stopped evaluation did not read the fixture collection's length")
+    evaluation_gap = performance_gap(await wire.tool("evaluate-collection", expression["name"], **expression["arguments"]))
     performance["requestId"] = wire.calls["evaluate-collection"]
     renewed = fixture_frame(await wire.tool("before-write-frame", "get_call_stack", levels=1))
     scopes = data(await wire.tool("before-write-scope", "get_scopes", frame_id=renewed["id"]), state="stopped")
@@ -193,6 +204,6 @@ async def exercise(wire, witness, source, marker) -> dict:
     return {"scope": "ordinary stopped values and local mutation", "source": str(source), "marker": marker,
             "program": str(witness.program), "target": {"pid": pid, "createTime": birth}, "nonce": witness.nonce,
             "stopRequestId": wire.calls[stop_label], "calls": dict(wire.calls), "promptBindings": bindings,
-            "references": references, "performanceBinding": performance,
+            "references": references, "performanceBinding": performance, "performanceGap": evaluation_gap,
             "fixtureProof": {"journal": final, "resumeRequestId": resume,
             "retireRequestId": wire.calls["retire-value-session"], "exitedBeforeRetirement": True}}

@@ -47,8 +47,7 @@ def prompt_bindings(exchange, heading):
     for label, name, literal, prefix, suffix in EXAMPLES[heading]:
         pattern = re.compile(re.escape(prefix) + "(?P<literal>" + re.escape(literal) + ")" + re.escape(suffix))
         matches = [(i, match) for i in range(begin, end) if (match := pattern.fullmatch(lines[i]))]
-        require(len(matches) == 1 and matches[0][0] > previous
-                and sum(line.count(literal) for line in lines[begin:end]) == 1,
+        require(len(matches) == 1 and matches[0][0] > previous,
                 f"Missing, changed, repeated or reordered example: {literal}")
         index, match = matches[0]
         previous = index

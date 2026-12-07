@@ -548,7 +548,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     # owners must not have their files removed underneath them.
     result = run_owned(args, checkout, scratch, output)
     if args.journey == prompt_console.JOURNEY:
-        prompt_console.require_remaining(result["console"])
+        prompt_console.require_remaining(result["console"], args.console_case)
     shutil.rmtree(scratch)
     return result
 
@@ -630,9 +630,10 @@ def run_owned(args, checkout, scratch, output):
         if args.journey == prompt_console.JOURNEY:
             result = asyncio.run(prompt_console.capture_remaining(
                 checkout, work, output / "raw", adapter,
-                {side: peer for side, (peer, _, _) in sides.items()}, owned_build_environment,
+                {side: peer for side, (peer, _, _) in sides.items()}, owned_build_environment, args.console_case,
             ))
             summary = {**args.stamp, "slice": args.journey, "hashes": hashes, "console": result,
+                       "caseSelection": list(args.console_case),
                        "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", summary)
             return summary
@@ -1044,10 +1045,17 @@ def main() -> None:
     parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                               prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
+    parser.add_argument("--console-case", action="append", choices=prompt_console.CONSOLE_CASES,
+                        help="Only run the specified console case; repeat for a scoped diagnostic")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
     args = parser.parse_args()
+    if args.console_case and args.journey != prompt_console.JOURNEY:
+        parser.error("--console-case requires --journey prompt-remaining-console")
+    args.console_case = tuple(args.console_case or prompt_console.CONSOLE_CASES)
+    if len(set(args.console_case)) != len(args.console_case):
+        parser.error("console cases must not repeat")
 
     require(bool(args.source_sha), "--source-sha is required to run the diagnostic")
     # The shared admission checks the checkout against this SHA; these two keep the
@@ -1074,7 +1082,7 @@ def main() -> None:
                         prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.FUNCTION_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_exception.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
-                        prompt_console.JOURNEY: len(SIDES) * len(prompt_console.CONSOLE_CASES)}[args.journey],
+                        prompt_console.JOURNEY: len(SIDES) * len(args.console_case)}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)

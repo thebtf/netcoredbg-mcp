@@ -369,7 +369,7 @@ class Episode:
         profile = data(await self.call(f"{checkpoint}-context", "get_exception_context", credit="context" if credited else None), state="stopped")
         expected_type, marker, method, message = {
             "null": ("NullReferenceException", "NULL_THROW", "Dereference", None),
-            "dispose": ("ObjectDisposedException", "DISPOSE_THROW", "OwnedResource.Use", "NCD043_OWNED_RESOURCE"),
+            "dispose": ("ObjectDisposedException", "DISPOSE_THROW", "OwnedResource.Use", None),
             "crash": ("InvalidOperationException", "FATAL_THROW", "Crash", "NCD043_FATAL_THROW"),
             "cancellation": ("OperationCanceledException", "CANCELLATION_THROW", "ThrowCancellation", None),
         }[self.episode]

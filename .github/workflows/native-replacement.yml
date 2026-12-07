@@ -170,6 +170,10 @@ on:
             prompt-wpf-invoke,
           ]
         default: full
+      mcp_console_cases:
+        description: Comma-separated cases for a scoped prompt-remaining-console diagnostic (empty runs all)
+        type: string
+        required: false
       mcp_platform:
         description: Run both systems or only the affected MCP consumer
         type: choice
@@ -2106,10 +2110,18 @@ jobs:
 
       - name: Run the installed content diagnostic
         shell: pwsh
+        env:
+          NCD_043_CONSOLE_CASES: ${{ inputs.mcp_console_cases }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          python -m tests.native_protocol_content_runner --journey ${{ inputs.mcp_journey }} --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+          $consoleArgs = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:NCD_043_CONSOLE_CASES)) {
+            foreach ($case in $env:NCD_043_CONSOLE_CASES.Split(',')) {
+              $consoleArgs += '--console-case', $case.Trim()
+            }
+          }
+          python -m tests.native_protocol_content_runner --journey ${{ inputs.mcp_journey }} --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT @consoleArgs
 
       - name: Read the archive this run wrote
         shell: pwsh

@@ -10,6 +10,7 @@ from .native_protocol_prompt_faults import prompt_bindings as fault_bindings, pr
 from .native_protocol_prompt_movement import ARITHMETIC, PROMPTS, bound_params, prompt_bindings
 from .native_protocol_prompt_trace import rendered_examples
 from .native_protocol_prompt_values import bound_params as value_params
+from .native_protocol_prompt_values import NUMBERS, performance_gap
 from .native_protocol_prompt_values import prompt_bindings as value_bindings
 
 
@@ -187,11 +188,28 @@ After finding and fixing a bug:
 2. Edit the source code (your normal editing tools)
 3. restart_debug(rebuild=True) — rebuilds and relaunches
 4. Breakpoints PERSIST — no need to re-set them
+
+If you need a clean slate:
+1. stop_debug()
 """
     bound = build_bindings(debug_receipt(rendered), CYCLE)
     assert bound["rebuild"]["literal"] == "restart_debug(rebuild=True)"
     with pytest.raises(ValueError, match="changed.*rebuild"):
         build_bindings(debug_receipt(rendered.replace("rebuild=True", "rebuild=False")), CYCLE)
+
+
+@pytest.mark.parametrize("reply", [
+    {"state": "stopped", "error": "DAP_EVALUATE_FAILED"},
+    {"state": "stopped", "data": {"error": "Evaluation failed"}},
+])
+def test_performance_refusal_does_not_claim_a_successful_stopped_read(reply):
+    detail = reply.get("error") or reply["data"]["error"]
+    assert performance_gap(reply) == {"kind": "collection-expression-refused", "detail": detail}
+    assert performance_gap({"state": "stopped", "data": {"result": str(len(NUMBERS))}}) is None
+    with pytest.raises(ValueError, match="fixture collection"):
+        performance_gap({**reply, "data": {**reply.get("data", {}), "result": str(len(NUMBERS))}})
+    with pytest.raises(ValueError, match="original stopped session"):
+        performance_gap({**reply, "state": "running"})
 
 
 def test_crash_filter_example_precedes_launch_in_the_installed_prompt():
@@ -238,6 +256,10 @@ def test_consolidated_console_diagnostic_does_not_conflate_recorded_gaps_with_mi
               for label in CONSOLE_CASES}
     record["crash"]["candidate"]["gaps"] = [{"kind": "idle-crash-filter-refused"}]
     require_remaining(record)
+    selected = {"crash": record["crash"]}
+    require_remaining(selected, ("crash",))
+    with pytest.raises(ValueError, match="unexpected console journey outcomes"):
+        require_remaining(record, ("crash",))
     del record["movement"]["reference"]
     with pytest.raises(ValueError, match="movement: missing peer evidence"):
         require_remaining(record)

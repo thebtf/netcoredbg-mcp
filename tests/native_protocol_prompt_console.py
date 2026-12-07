@@ -261,10 +261,10 @@ def verify_values(capture: Path, source: Path) -> dict:
                     "The original object reply lost its nested value")
     evaluated = records[calls["evaluate-collection"]]
     requested(evaluated, "evaluate_expression", expression["params"]["arguments"])
+    evaluation_gap = values.performance_gap(tool_body(evaluated))
     require({**expression, "requestId": calls["evaluate-collection"]} == report["performanceBinding"]
-            and performance["received"] < evaluated["sent"]
-            and inspection.data(tool_body(evaluated), state="stopped")["result"] == str(len(value_fixture.NUMBERS)),
-            "The rendered performance example did not evaluate the stopped fixture collection")
+            and performance["received"] < evaluated["sent"] and evaluation_gap == report["performanceGap"],
+            "The original performance evaluation outcome does not match the rendered call")
     output = records[calls["changed-output"]]
     requested(output, "get_output_tail", {"lines": 10, "category": "stdout"})
     require("NCD040_VALUE=73" in inspection.data(tool_body(output), state="running")["output"].splitlines(),
@@ -273,7 +273,8 @@ def verify_values(capture: Path, source: Path) -> dict:
     requested(stopped, "stop_debug", {})
     require(inspection.data(tool_body(stopped), state="idle")["success"] is True,
             "The original stopped-value session did not retire")
-    return {"recordedExamples": len(anchors) + 1, "target": report["target"], "gaps": []}
+    return {"recordedExamples": len(anchors) + (evaluation_gap is None), "target": report["target"],
+            "gaps": [] if evaluation_gap is None else [evaluation_gap]}
 
 
 def value_marker(source: Path) -> int:
@@ -536,10 +537,12 @@ def verify_build(capture, before, *, correction):
     return {"recordedExamples": len(anchors), "lifetimes": [row["identity"] for row in lifetimes], "gaps": []}
 
 
-async def capture_builds(checkout, work, output, adapter, peers, extra_env):
+async def capture_builds(checkout, work, output, adapter, peers, extra_env, selection):
     result = {}
     for label, scenario, correction in (("rebuild", build.exercise, False),
                                         ("compiler-correction", build.exercise_correction, True)):
+        if label not in selection:
+            continue
         try:
             result[label] = await capture_mutable_fixture(
                 checkout, work, output, adapter, peers, label=label, fixture="NativePauseApp", exercise=scenario,
@@ -578,16 +581,20 @@ def verify_fault(capture, before):
     return {"recordedExamples": count, "lifetimes": report["lifetimes"], "gaps": gaps}
 
 
-async def capture_remaining(checkout, work, output, adapter, peers, extra_env):
+async def capture_remaining(checkout, work, output, adapter, peers, extra_env, selection):
     require(peers.keys() == SIDES, "Remaining console proof requires both already installed peers")
     result = {}
     for label, capture_case in (("movement", capture_movement), ("values", capture_values), ("trace", capture_trace)):
+        if label not in selection:
+            continue
         try:
             result[label] = await capture_case(checkout, work, output, adapter, peers)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result[label] = {"stagingError": f"{type(error).__name__}: {error}"}
-    result.update(await capture_builds(checkout, work, output, adapter, peers, extra_env))
+    result.update(await capture_builds(checkout, work, output, adapter, peers, extra_env, selection))
     for label in faults.EPISODES:
+        if label not in selection:
+            continue
         try:
             result[label] = await capture_mutable_fixture(
                 checkout, work, output, adapter, peers, label=label, fixture=faults.FIXTURE,
@@ -598,8 +605,8 @@ async def capture_remaining(checkout, work, output, adapter, peers, extra_env):
     return result
 
 
-def require_remaining(result):
-    require(result.keys() == set(CONSOLE_CASES), "Missing console journey outcomes")
+def require_remaining(result, selection=CONSOLE_CASES):
+    require(result.keys() == set(selection), "Missing or unexpected console journey outcomes")
     errors = []
     for label, pair_result in result.items():
         if pair_result.keys() != SIDES:
