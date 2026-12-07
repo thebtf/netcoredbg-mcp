@@ -2163,14 +2163,14 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeUiGridContractTests|FullyQualifiedName~ActionPipe_'
           python -m tests.native_grid_range_consumer
 
-      - name: Verify installed grid deadlines, cancellation, and large selection evidence
+      - name: Verify replacement when the requested grid row is already primary
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-actions'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
-          python -m tests.native_grid_row_actions_consumer --review-regressions
+          python -m tests.native_grid_row_actions_consumer --primary-replacement
 
       - name: Verify offscreen and mixed selection in the installed native viewport
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport'

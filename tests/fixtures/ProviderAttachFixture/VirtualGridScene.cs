@@ -64,6 +64,7 @@ internal sealed class VirtualGridScene
         };
         if (_observeViewport)
         {
+            observation["primarySelectedRowName"] = (_grid.SelectedItem as GridRow)?.Name;
             var visible = new JsonArray();
             for (var index = 0; index < _rows.Count; index++)
             {

@@ -188,10 +188,63 @@ async def review_regressions(wire, fixture, oracle_dir, decoy_dir, framework, si
     return recorder
 
 
+def require_primary_selection(grid, result, indices):
+    indices = list(indices)
+    names = [f"Virtual row {index}" for index in indices]
+    require(grid["gridInstance"] == 1 and grid["selectedRowNames"] == names and
+            grid["primarySelectedRowName"] == names[0], "the original grid did not hold the exact primary selection")
+    require(result.get("confirmed_selection") is True and result.get("observed_selected_indices") == indices and
+            result.get("selected_range") == {"start": indices[0], "end": indices[-1]},
+            "the public result did not confirm the exact selection")
+
+
+async def primary_replacement(wire, fixture, oracle_dir, decoy_dir, framework, side):
+    own, foreign = GridOracle(oracle_dir), DecoyOracle(decoy_dir)
+    recorder = Recorder(framework, side)
+    started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
+        "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir), "NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS": "1"},
+        "pre_build": False, "stop_at_entry": False})
+    require(not started.error and started.body.get("success") is True, "installed client did not launch owned Grid")
+    bound = await wait_for_phase(own, "main", required=("main",))
+    state = await call(wire, "get_debug_state")
+    require(not state.error and state.body.get("debuggeePid") == bound["pid"], "wrong debuggee")
+    decoy = await foreign.bracket()
+    witness_log(decoy_dir, "primary:foreign-before", decoy[1], next_request=wire.next_id)
+    initial = await own.sample(bound, wire, "primary:before")
+    require(initial["selectedRowNames"] == [] and initial["primarySelectedRowName"] is None and
+            all(index in initial["visibleIndices"] for index in range(3)),
+            "the original grid did not begin unselected with all three rows visible")
+
+    args = {"automation_id": GRID, "columns": ["Name", "Note"]}
+    cases = (("select_row", {"row_key": "Virtual row 0"}, range(1)),
+             ("select_range", {"start_index": 0, "end_index": 1}, range(2)))
+    for action, request, indices in cases:
+        seed = await call(wire, TOOL, {**args, "action": "select_range", "start_index": 0, "end_index": 2})
+        before = await own.sample(bound, wire, f"primary:{action}:seed")
+        require_primary_selection(before, action_body(seed, "select_range", "select_range"), range(3))
+        reply = await call(wire, TOOL, {**args, "action": action, **request})
+        after = await own.sample(bound, wire, f"primary:{action}:after")
+        result = action_body(reply, action, action)
+        require_primary_selection(after, result, indices)
+        require(after["visibleIndices"] == before["visibleIndices"] and after["anchor"] == before["anchor"],
+                "selection moved the viewport or replaced the original primary row")
+        if action == "select_row":
+            witnessed(0, after, result, select=True)
+        recorder.record(f"ui_grid/{action}/already-primary", "Replacement retained the primary row and removed only extra rows",
+                        {"before": before["selectedRowNames"], "after": after["selectedRowNames"]}, [seed, reply])
+
+    end_decoy = await foreign.bracket()
+    witness_log(decoy_dir, "primary:foreign-after", end_decoy[1], next_request=wire.next_id)
+    require_fresh_pair(decoy, end_decoy, bound)
+    require(grid_sample(decoy[1]) == grid_sample(end_decoy[1]), "the foreign grid changed")
+    return recorder
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--review-regressions", action="store_true")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--review-regressions", action="store_const", dest="check", const=review_regressions)
+    checks.add_argument("--primary-replacement", action="store_const", dest="check", const=primary_replacement)
     options = parser.parse_args()
-    run("NCD-034", (TOOL,), review_regressions if options.review_regressions else journey,
-        profiles=("primary",), scope="grid-row-actions", decoy_environment=PROFILE,
-        reference_frameworks=() if options.review_regressions else None)
+    run("NCD-034", (TOOL,), options.check or journey, profiles=("primary",), scope="grid-row-actions",
+        decoy_environment=PROFILE, reference_frameworks=() if options.check else None)

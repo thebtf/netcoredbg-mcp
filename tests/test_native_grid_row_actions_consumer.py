@@ -1,6 +1,24 @@
 import pytest
 
-from .native_grid_row_actions_consumer import require_conflicting_row_refusal, witnessed
+from .native_grid_row_actions_consumer import require_conflicting_row_refusal, require_primary_selection, witnessed
+
+
+@pytest.mark.parametrize(("grid_update", "result_update", "error"), [
+    ({}, {}, None),
+    ({"selectedRowNames": ["Virtual row 0", "Virtual row 1", "Virtual row 2"]}, {}, "original grid"),
+    ({"primarySelectedRowName": "Virtual row 2"}, {}, "original grid"),
+    ({"gridInstance": 2}, {}, "original grid"),
+    ({}, {"observed_selected_indices": [0, 1, 2]}, "public result"),
+    ({}, {"confirmed_selection": False}, "public result"),
+])
+def test_replacement_requires_both_exact_receiver_selection_and_public_confirmation(grid_update, result_update, error):
+    grid = {"gridInstance": 1, "selectedRowNames": ["Virtual row 0"], "primarySelectedRowName": "Virtual row 0"}
+    result = {"confirmed_selection": True, "observed_selected_indices": [0], "selected_range": {"start": 0, "end": 0}}
+    if error is None:
+        require_primary_selection(grid, result, range(1))
+    else:
+        with pytest.raises(ValueError, match=error):
+            require_primary_selection({**grid, **grid_update}, {**result, **result_update}, range(1))
 
 
 @pytest.mark.parametrize("after_rows", [

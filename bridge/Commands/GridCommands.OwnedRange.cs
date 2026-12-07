@@ -7,7 +7,8 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
-    internal sealed record OwnedRange(int Start, int End, int[] GridId, int RowCount, OwnedRangeRow[] Rows);
+    internal sealed record OwnedRange(int Start, int End, int[] GridId, int RowCount, OwnedRangeRow[] Rows,
+        Dictionary<int, OwnedRangeRow>? OriginalExtras);
 
     internal sealed record OwnedRangeRow(int[] RuntimeId, int? LogicalIndex, ControlType ControlType,
         string? AutomationId, string? Name, OwnedRangeCell[] Cells)
@@ -33,16 +34,20 @@ public static partial class GridCommands
             var bindings = new OwnedRangeRow[end - start + 1];
             var runtimeIds = new HashSet<string>(StringComparer.Ordinal);
             var logicalIndices = new HashSet<int>();
+            var firstSelected = false;
             for (var offset = 0; offset < bindings.Length; offset++)
             {
-                if (ReadOwnedRangeRow(view!, scope, start + offset, out var row, out _) is { } missing)
+                if (ReadOwnedRangeRow(view!, scope, start + offset, out var row, out var item) is { } missing)
                     return missing;
                 if (!runtimeIds.Add(string.Join(',', row!.RuntimeId)) ||
                     row.LogicalIndex is int logicalIndex && !logicalIndices.Add(logicalIndex))
                     return OwnedRangeRefusal("AMBIGUOUS", "row range does not identify distinct grid rows");
                 bindings[offset] = row;
+                if (offset == 0)
+                    firstSelected = item!.IsSelected.TryGetValue(out var selected) && selected;
             }
-            range = new OwnedRange(start, end, view!.GridId, view.RowCount, bindings);
+            var extras = firstSelected ? CaptureOriginalRangeExtras(view!, scope, start, end) : null;
+            range = new OwnedRange(start, end, view!.GridId, view.RowCount, bindings, extras);
             return null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -81,6 +86,8 @@ public static partial class GridCommands
                     item!.AddToSelection();
             }
 
+            if (!RemoveOwnedRangeExtras(grid, newScope, range, gridCurrent))
+                return null;
             return ConfirmOwnedRange(grid, newScope, range, gridCurrent, columns);
         }
         catch (OwnedGridEvidenceLimitException) when (!attempted)
@@ -197,6 +204,62 @@ public static partial class GridCommands
         int offset, out ISelectionItemPattern? item) =>
         ReadOwnedRangeRow(view, scope, range.Start + offset, out var row, out item) is null &&
         range.Rows[offset].Matches(row!);
+
+    private static Dictionary<int, OwnedRangeRow>? CaptureOriginalRangeExtras(OwnedRangeView view, GridReadScope scope,
+        int start, int end)
+    {
+        if (!ObserveOwnedSelectedRows(view, scope, out var selected) || !selected.Any(row => row.Index == start))
+            return null;
+        Dictionary<int, OwnedRangeRow>? extras = null;
+        foreach (var (index, id) in selected)
+        {
+            if (index >= start && index <= end) continue;
+            if (ReadOwnedRangeRow(view, scope, index, out var row, out _) is not null ||
+                !id.AsSpan().SequenceEqual(row!.RuntimeId))
+                return null;
+            (extras ??= []).Add(index, row);
+        }
+        return extras;
+    }
+
+    private static bool RemoveOwnedRangeExtras(AutomationElement grid, Func<GridReadScope> newScope,
+        OwnedRange range, Func<bool> gridCurrent)
+    {
+        if (range.OriginalExtras is not { } originals) return true;
+        var scope = newScope();
+        if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out var view) ||
+            !ObserveOwnedSelectedRows(view!, scope, out var selected))
+            return false;
+
+        // WPF Select can leave the extended set intact when SelectedItem was already primary.
+        // Only a remainder entirely accounted for by the prepared selection can be removed.
+        var extras = new List<int>();
+        foreach (var (index, id) in selected)
+        {
+            if (index >= range.Start && index <= range.End) continue;
+            if (!originals.TryGetValue(index, out var original) || !id.AsSpan().SequenceEqual(original.RuntimeId))
+                return true;
+            if (ReadOwnedRangeRow(view!, scope, index, out var row, out _) is not null || !original.Matches(row!))
+                return false;
+            extras.Add(index);
+        }
+        if (selected.Count - extras.Count != range.Rows.Length)
+            return true;
+
+        foreach (var index in extras)
+        {
+            scope = newScope();
+            if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out view) ||
+                ReadOwnedRangeRow(view!, scope, index, out var row, out var item) is not null ||
+                !originals[index].Matches(row!) || !item!.IsSelected.TryGetValue(out var wasSelected) ||
+                !wasSelected || !gridCurrent())
+                return false;
+            item.RemoveFromSelection();
+            if (!item.IsSelected.TryGetValue(out var stillSelected)) return false;
+            if (stillSelected) break;
+        }
+        return true;
+    }
 
     private static JsonObject? ConfirmOwnedRange(AutomationElement grid, Func<GridReadScope> newScope,
         OwnedRange range, Func<bool> gridCurrent, List<string> columns)
