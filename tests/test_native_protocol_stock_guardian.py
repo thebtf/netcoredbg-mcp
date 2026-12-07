@@ -15,9 +15,9 @@ def capture(tmp_path):
     adapter = tmp_path / "stock" / "netcoredbg"
     session = tmp_path / "session"
     guardian = {"pid": 101, "birth": 2, "image": str(entry), "parent": 100,
-                "argv": [str(entry), "--unix-process-group-proxy", str(adapter), "4", "8"], "stdout": "/dev/null"}
+                "argv": [str(entry), "--unix-process-group-proxy", str(adapter), "4", "8"], "fds": {"1": "/dev/null"}}
     debugger = {"pid": 102, "birth": 3, "image": str(adapter), "parent": 101,
-                "argv": [str(adapter), "--interpreter=vscode"], "stdout": "pipe:[36]"}
+                "argv": [str(adapter), "--interpreter=vscode"], "fds": {"1": "pipe:[36]"}}
     target = {"pid": 103, "birth": 4, "image": str(tmp_path / "dotnet")}
     owners = {"guardian": guardian, "adapter": debugger, "target": target}
     observed = [{"pid": 100, "birth": 1, "image": str(entry), "target": False},
@@ -25,7 +25,7 @@ def capture(tmp_path):
     observation = {"side": "candidate", "peer": str(entry), "arguments": ["--legacy-compat", "--project", str(source.parent)],
                    "nonce": "run-owned-fixture", "target": [103, 4], "failure": None, "forced": False,
                    "eof": True, "peerExit": 0, "cleanup": {"complete": True, "remaining": [], "observed": observed},
-                   "scenario": {"hostPid": 100, "owners": owners, "retiredBeforeInputEof": {
+                   "scenario": {"retiredBeforeInputEof": {
                        role: {"pid": row["pid"], "terminated": True, "error": None} for role, row in owners.items()}}}
     calls = [
         ("start_debug", {"program": str(program), "cwd": str(source.parent), "pre_build": False, "stop_at_entry": True,
@@ -36,11 +36,12 @@ def capture(tmp_path):
         ("stop_debug", {}, {"state": "idle", "data": {"success": True}}),
         ("get_debug_state", {}, {"state": "idle", "data": {"state": "idle"}}),
     ]
-    return tmp_path, {"source": source, "program": program, "entry": entry, "adapter": adapter, "session": session}, observation, calls
+    handoff = {"hostPid": 100, "owners": owners, "hostFds": {"42": "pipe:[36]"}}
+    return tmp_path, {"source": source, "program": program, "entry": entry, "adapter": adapter, "session": session}, observation, calls, handoff
 
 
 def verify(capture):
-    directory, inputs, observation, calls = capture
+    directory, inputs, observation, calls, handoff = capture
     frames = []
     for key, (name, arguments, body) in enumerate(calls, 1):
         for direction, frame in (
@@ -50,6 +51,7 @@ def verify(capture):
             frames.append({"direction": direction, "text": json.dumps({"jsonrpc": "2.0", "id": key, **frame})})
     (directory / "frames.json").write_text(json.dumps(frames), encoding="utf-8")
     (directory / "observation.json").write_text(json.dumps(observation), encoding="utf-8")
+    (directory / "handoff.json").write_text(json.dumps(handoff), encoding="utf-8")
     return stock.verify(directory, **inputs)
 
 
@@ -60,6 +62,24 @@ def test_stock_witness_accepts_original_ordinary_stop(capture):
     assert summary["naturalEof"] is True
 
 
+@pytest.mark.parametrize("guardian_fds", [{"0": "pipe:[35]"}, {"0": "pipe:[35]", "1": "anon_inode:[eventpoll]"}])
+def test_stock_witness_accepts_released_guardian_stdout(capture, guardian_fds):
+    capture[4]["owners"]["guardian"]["fds"] = guardian_fds
+    assert verify(capture)["stopRequestId"] == 3
+
+
+def test_stock_witness_rejects_guardian_retaining_the_stock_pipe(capture):
+    capture[4]["owners"]["guardian"]["fds"]["14"] = "pipe:[36]"
+    with pytest.raises(ValueError, match="guardian still holds the stock stdout pipe"):
+        verify(capture)
+
+
+def test_stock_witness_rejects_stock_pipe_disconnected_from_host(capture):
+    capture[4]["hostFds"]["42"] = "pipe:[99]"
+    with pytest.raises(ValueError, match="host does not hold the stock stdout pipe"):
+        verify(capture)
+
+
 def test_stock_witness_rejects_different_entry_pid(capture):
     capture[3][1][2]["data"]["debuggeePid"] = 113
     with pytest.raises(ValueError, match="original owned fixture"):
@@ -67,7 +87,7 @@ def test_stock_witness_rejects_different_entry_pid(capture):
 
 
 def test_stock_witness_rejects_adapter_outside_guardian(capture):
-    capture[2]["scenario"]["owners"]["adapter"]["parent"] = 100
+    capture[4]["owners"]["adapter"]["parent"] = 100
     with pytest.raises(ValueError, match="direct stock adapter"):
         verify(capture)
 
