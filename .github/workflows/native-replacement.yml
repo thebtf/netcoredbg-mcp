@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
+  ${{ inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
       inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
       inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
@@ -87,6 +88,7 @@ on:
             NCD-029,
             NCD-032,
             NCD-030,
+            NCD-031,
             NCD-037,
             NCD-033,
             NCD-038,
@@ -152,6 +154,11 @@ on:
         description: Backends to compare in a window-read diagnostic only
         default: both
         options: [both, primary, fallback]
+      pointer_case:
+        type: choice
+        description: One owned pointer action for NCD-031 (click cases require the primary profile)
+        default: scroll
+        options: [scroll, click, physical-click]
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
@@ -248,6 +255,31 @@ permissions:
   contents: read
 
 jobs:
+  pointer-witness:
+    name: Pointer fixture contract / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-031' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Read two known messages at the owned window, without moving the desktop pointer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $fixture = Join-Path $env:RUNNER_TEMP pointer-fixture
+          dotnet build tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixture
+          python -m tests.native_pointer_witness_check (Join-Path $fixture ProviderAttachFixture.exe)
+
   instrumentation-preflight:
     name: Instrumentation contracts / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'preflight' || inputs.scope == 'instrumentation-ownership')
@@ -1037,7 +1069,7 @@ jobs:
           if-no-files-found: warn
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1473,7 +1505,8 @@ jobs:
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
-      ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
+      ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads') ||
+      (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
       (inputs.card == 'NCD-032' && inputs.scope == 'theme-effects') ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
@@ -1510,7 +1543,7 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -notin @('owned-reads','qualification')) {
             throw 'Invalid provider qualification scope.'
           }
-          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-035')) {
+          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035')) {
             throw 'Invalid scope for window qualification.'
           }
           if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -eq 'theme-effects')) {
@@ -1853,6 +1886,25 @@ jobs:
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_window_focus_consumer
+
+      - name: Check physical click admission, partial results and lost replies without a desktop
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'physical-click'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~PhysicalClick'
+
+      - name: Check provider commit, selection, and window identity
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case != 'physical-click'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
+
+      - name: Compare the selected installed provider action against the WPF receiver
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case || 'scroll' }}
+        run: python -m tests.native_pointer_scroll_consumer
 
       - name: Compare the three window states on the same installed session
         if: env.PARITY_CARD == 'NCD-029' && env.PARITY_MODE == 'owned-window-states'

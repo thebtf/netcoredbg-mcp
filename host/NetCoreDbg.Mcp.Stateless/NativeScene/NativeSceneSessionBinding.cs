@@ -177,26 +177,28 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return reply;
     }
 
-    internal Task<JsonObject> SetControlFocusAsync(JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
-        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
+    internal Task<JsonObject> ChangeControlAsync(string tool, JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
+        Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
     {
         static Task<JsonObject> Deny(string why) => Task.FromResult(new JsonObject { ["message"] = why });
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
             !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd)) return Deny("The bound debuggee window is unavailable.");
         var primary = _bridgePath is not null;
         if (primary && !TryGetBridgePath(out _)) return Deny("The configured window provider is unavailable.");
-        if (NativeControlFocus.SelectorRefusal(selector, primary) is { } reason) return Deny(reason);
+        var focus = tool == "ui_set_focus";
+        if (focus && NativeControlFocus.SelectorRefusal(selector, primary) is { } reason) return Deny(reason);
         if (selected is null)
         {
             if (initial is null || !target.Equals(initial.Target) || !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture))
-                return Deny("The original window could not be verified for control focus.");
+                return Deny(focus ? "The original window could not be verified for control focus." : "The original window could not be verified for the requested control operation.");
             selected = initial.Window;
         }
         if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _)) return Deny("The selected window identity is unavailable.");
         bool AnchorCurrent() => TryGetBoundWindowHandle(out var now) && (now == hwnd || primary && now == selectedHwnd &&
             GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId);
-        if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged control focus helper is unavailable.");
-        return _uiInvoke.FocusAsync(launch, target, hwnd, selector, primary, selected,
+        if (NativeControlFocus.ResolveLaunch() is not { } launch)
+            return Deny(focus ? "The packaged control focus helper is unavailable." : "The packaged control helper is unavailable.");
+        return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
                 AnchorCurrent(), handoff, token);
     }
