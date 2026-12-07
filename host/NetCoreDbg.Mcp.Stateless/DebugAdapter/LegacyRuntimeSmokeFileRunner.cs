@@ -795,7 +795,22 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             if (baseline is not null)
             {
-                var baselineResult = await ExecuteBaselineAsync(baseline, effect, fixtures, cancellationToken).ConfigureAwait(false);
+                var baselineResult = new JsonObject
+                {
+                    ["status"] = "PASS",
+                    ["steps"] = new JsonArray(),
+                    ["cleanup"] = new JsonObject { ["status"] = "PASS", ["attempted"] = new JsonArray(), ["failures"] = new JsonArray() },
+                };
+                try
+                {
+                    await ExecuteBaselineAsync(baseline, baselineResult, effect, fixtures, CheckDeadline, executionToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
+                {
+                    (status, reason) = ("IMPASSE", TimeoutReason(effect));
+                    baselineResult["status"] = status;
+                    baselineResult["reason"] = reason;
+                }
                 result["baseline"] = baselineResult;
                 if (effect?.DiagnosticLaunch is { } diagnosticLaunch)
                     result["diagnostic_launch"] = diagnosticLaunch.Contract.DeepClone();
@@ -1369,25 +1384,19 @@ internal static class LegacyRuntimeSmokeFileRunner
         return result;
     }
 
-    private static async Task<JsonObject> ExecuteBaselineAsync(List<BaselineStep> baseline, LegacyRuntimeSmokeEffect? effect,
-        FixtureEffects? fixtures, CancellationToken cancellationToken)
+    private static async Task ExecuteBaselineAsync(List<BaselineStep> baseline, JsonObject result, LegacyRuntimeSmokeEffect? effect,
+        FixtureEffects? fixtures, Action checkDeadline, CancellationToken executionToken)
     {
-        var steps = new JsonArray();
-        var result = new JsonObject
-        {
-            ["status"] = "PASS",
-            ["steps"] = steps,
-            ["cleanup"] = new JsonObject { ["status"] = "PASS", ["attempted"] = new JsonArray(), ["failures"] = new JsonArray() }
-        };
+        var steps = result["steps"]!.AsArray();
         List<LegacyFixtureRestoreRequest>? restored = null;
         foreach (var step in baseline)
         {
-            cancellationToken.ThrowIfCancellationRequested();
+            checkDeadline();
             JsonObject data;
             if (step is BaselineLaunchStep launch)
             {
                 (JsonObject? observed, string? error, LegacySmokeAppDiagnostics.LaunchSource? diagnostics) =
-                    await ExecuteBaselineLaunchAsync(launch, effect, cancellationToken).ConfigureAwait(false);
+                    await ExecuteBaselineLaunchAsync(launch, effect, executionToken).ConfigureAwait(false);
                 if (observed is not null && diagnostics is not null) effect!.DiagnosticLaunch = diagnostics;
                 data = observed is not null ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = observed }
                     : new JsonObject
@@ -1402,18 +1411,18 @@ internal static class LegacyRuntimeSmokeFileRunner
             }
             else if (step is BaselineControlStep control)
             {
-                data = await ExecuteHeadlessActionAsync(control.Action, cancellationToken).ConfigureAwait(false);
+                data = await ExecuteHeadlessActionAsync(control.Action, executionToken).ConfigureAwait(false);
             }
             else if (step is BaselineRestoreStep restore)
             {
-                data = await RestoreFixtureAsync(fixtures, restore.Request, admit: true, cancellationToken).ConfigureAwait(false);
+                data = await RestoreFixtureAsync(fixtures, restore.Request, admit: true, executionToken).ConfigureAwait(false);
                 if (Text(data["status"]) == "PASS") (restored ??= []).Add(restore.Request);
             }
             else
             {
                 var hygiene = ((BaselineHygieneStep)step).Hygiene;
                 data = effect?.BaselineHygiene is { } executeHygiene
-                    ? await executeHygiene(hygiene, cancellationToken).ConfigureAwait(false)
+                    ? await executeHygiene(hygiene, executionToken).ConfigureAwait(false)
                     : new JsonObject { ["status"] = "BLOCKED", ["reason"] = "hygiene service unavailable" };
             }
             var status = Text(data["status"]) ?? "PASS";
@@ -1439,7 +1448,6 @@ internal static class LegacyRuntimeSmokeFileRunner
             };
             break;
         }
-        return result;
     }
 
     private static async Task<(JsonObject? Observed, string? Error, LegacySmokeAppDiagnostics.LaunchSource? Diagnostics)>
