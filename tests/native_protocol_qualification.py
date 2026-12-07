@@ -9,6 +9,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo
 
@@ -18,6 +19,7 @@ from . import native_protocol_content_runner as runner
 from . import native_protocol_encoding as encoding
 from . import native_protocol_negotiation as negotiation
 from . import native_protocol_prompt_grid as grid
+from . import native_protocol_replay as replay
 from .native_provider_evidence import original_tool_pairs
 from .installed_python_reference import DIGEST, RELEASE, TESTS, WHEEL
 from .native_replacement_verify import encoded, load, require
@@ -183,13 +185,26 @@ class Originals:
         return row["capture"]
 
     def paired_protocol(self, names, observer):
-        def verify(reference, candidate):
-            for side, records in (("reference", reference), ("candidate", candidate)):
+        def verify(*captures):
+            for side, capture in zip(runner.SIDES * (len(names) // 2), captures, strict=True):
                 expected = self.origin[f"{side}Entry"]
-                for record in records.values():
-                    require(record.get("command", [None])[0] == expected,
+                dialects = "command" not in capture
+                records = capture.values() if dialects else (capture,)
+                for record in records:
+                    command = record.get("command")
+                    require(isinstance(command, list) and bool(command) and command[0] == expected,
                             f"{side} protocol capture used a different install")
-            return observer(reference, candidate)
+                    prefix = ["--legacy-compat"] if side == "candidate" else []
+                    tail = command[1 + len(prefix):]
+                    require(command[1:1 + len(prefix)] == prefix and (not tail or (
+                        len(tail) == 2 and tail[0] == "--project" and replay.target_path(tail[1]).is_absolute())),
+                        f"{side} used a different installed MCP entry mode")
+                    if dialects:
+                        require(type(record.get("peerPid")) is int and record["peerPid"] > 0
+                                and type(record.get("peerBirth")) in (int, float) and record["peerBirth"] > 0
+                                and record.get("remainingChildren") == [] and "ownershipError" not in record,
+                                f"{side} negotiation did not prove its original owned lifetime drained")
+            return observer(*captures)
 
         return self.replay(names, verify)
 
@@ -230,6 +245,29 @@ def retain_original(directory, name, candidate, reference, capture):
     origin = qualification_origin(candidate, reference)
     require(encoded(load(directory / "origin.json")) == encoded(origin), "Live capture does not own this archive")
     pair.save(directory / name, {"origin": origin, "capture": capture})
+
+
+def capture_console(output, candidate, reference, *, expected_source, adapter):
+    """Collect from an existing admitted pair for the staged assembler, without a receipt route."""
+    job = candidate.job
+    work = pair.owned_scratch(runner.SCRATCH_LABEL, job.platform, job.run, job.attempt) / "work"
+    host = pair.HOSTS[job.platform]
+    script = "Scripts/netcoredbg-mcp.exe" if job.platform == "windows-x64" else "bin/netcoredbg-mcp"
+    require(candidate.executable == work / "install" / host and reference.executable == work / "reference/env" / script
+            and adapter.resolve(strict=True).is_relative_to(work) and adapter.is_file(),
+            "Console capture requires the admitted private installs and debugger")
+    mux_spawns = 2 * len(runner.SIDES) * sum(runner.mux.OWNED_PER_SIDE.values())
+    stdio_spawns = len(runner.SIDES) * (2 + 2 + 1 + 3) + 2 * sum(map(len, runner.PROMPT_PAGINATION_CONNECTIONS.values()))
+    begin_qualification(output, candidate, reference, expected_source=expected_source,
+                        owned_children=stdio_spawns + mux_spawns)
+    sides = {"reference": (reference.executable, [], work / "run/reference"),
+             "candidate": (candidate.executable, ["--legacy-compat"], work / "run/candidate")}
+
+    def retain(name, capture):
+        retain_original(output, name, candidate, reference, capture)
+
+    runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, output, retain)
+    return replay_console(Originals(output, candidate, reference))
 
 
 def prompt_sites(reply, catalog):
@@ -329,7 +367,7 @@ def renders(reference, candidate, expected_entries, profiles):
     return result
 
 
-def replay_pagination(reference, candidate):
+def replay_pagination(reference, candidate, prompt_reference, prompt_candidate):
     evidence = {}
     request = {}
     for side, records in (("reference", reference), ("candidate", candidate)):
@@ -345,25 +383,65 @@ def replay_pagination(reference, candidate):
             request[side][dialect] = [row[0] for row in pages if row[0]["method"].endswith("/list")]
             evidence[side][dialect] = {"replies": [row[1] for row in pages if row[0]["method"].endswith("/list")],
                                        "close": record["afterClose"]}
+    for side, records in (("reference", prompt_reference), ("candidate", prompt_candidate)):
+        require(records.keys() == set(runner.PROMPT_PAGINATION_CONNECTIONS[side]), f"Wrong {side} prompt connections")
+        for dialect, record in records.items():
+            modern = dialect == "modern"
+            negotiation.prompt_pagination_summary(record, modern=modern)
+            _, pages = negotiation.pagination_exchanges(record["frames"], modern)
+            request[side][dialect].extend(sent for sent, _ in pages)
+            evidence[side][dialect]["promptReplies"] = [reply for _, reply in pages]
+            evidence[side][dialect]["promptClose"] = record["afterClose"]
     return request, evidence["reference"], evidence["candidate"]
 
 
 def replay_encoding(reference, candidate):
     peers = {"reference": reference, "candidate": candidate}
-    for records in peers.values():
+    discovery = {}
+    for side, records in peers.items():
         require(records.keys() == {"legacy", "modern"}, "Missing installed encoding dialect")
-        for record in records.values():
+        for dialect, record in records.items():
             negotiation.require_clean_pagination_eof(record)
+            observed = record["observation"]
+            wire = list(replay.bound_calls(record["frames"], observed.get("calls", {})).values())
+            meta = {"_meta": encoding.META} if dialect == "modern" else {}
+            if dialect == "modern":
+                replay.matches(wire[0]["request"], "server/discover", meta)
+                discovery[side] = wire[0]
+                if side == "reference":
+                    require(len(wire) == 1 and wire[0]["response"] == observed["discovery"],
+                            "Wheel encoding discovery did not come from its own wire")
+                    continue
+                require(negotiation.MODERN in wire[0]["response"].get("result", {}).get("supportedVersions", []),
+                        "Native encoding discovery did not negotiate modern")
+            else:
+                replay.matches(wire[0]["request"], "initialize", {"protocolVersion": negotiation.PROTOCOL,
+                    "clientInfo": {"name": "encoding-consumer", "version": "1"}, "capabilities": {}})
+                require(wire[0]["response"].get("result", {}).get("protocolVersion") == negotiation.PROTOCOL,
+                        "Encoding did not negotiate the released dialect")
+            descriptors = {tool["name"]: tool.get("outputSchema") for row in wire[1:] if row["request"]["method"] == "tools/list"
+                           for tool in row["response"]["result"]["tools"]}
+            require(descriptors == observed["tools"], "Output schemas were not read from the original catalog")
+            for label, name, args in encoding.PROBES:
+                replay.matches(observed["calls"][label]["request"], "tools/call", {**meta, "name": name, "arguments": args})
+            replay.matches(observed["calls"]["unknown-method"]["request"], "encoding_unknown_method", meta)
     result = encoding.compare(peers)
-    require(not any(result[field] for field in ("schemaDifferences", "encodingDifferences", "stateChangeDifferences",
-                                                "effectiveAnnotationDifferences", "retainedReadDifferences"))
-            and result.get("promptArgumentContainerErrors", {}).keys() == peers.keys(),
-            "Exact installed wire encoding or tool annotation evidence differs")
+    differences = {field: result[field] for field in ("schemaDifferences", "encodingDifferences", "stateChangeDifferences",
+                   "effectiveAnnotationDifferences", "retainedReadDifferences") if result[field]}
+    if "effectiveAnnotationDifferences" in differences:
+        differences["effectiveAnnotationDifferences"] = {
+            tool: {side: encoding.effective_annotations(hints)
+                   for side, hints in result["annotationDifferences"][tool].items()}
+            for tool in differences["effectiveAnnotationDifferences"]
+        }
+    require(not differences and result.get("promptArgumentContainerErrors", {}).keys() == peers.keys(),
+            f"Exact installed wire encoding or tool annotation evidence differs: {differences}")
     calls = {side: {dialect: row["observation"]["calls"] for dialect, row in records.items()
                     if "calls" in row["observation"]} for side, records in peers.items()}
-    return {"legacy": {name: row["request"] for name, row in calls["candidate"]["legacy"].items()}}, {
-        "calls": calls["reference"],
-    }, {"calls": calls["candidate"], "comparison": result}
+    return {"legacy": {name: row["request"] for name, row in calls["candidate"]["legacy"].items()},
+            "modernDiscovery": {side: row["request"] for side, row in discovery.items()}}, {
+        "calls": calls["reference"], "modernDiscovery": discovery["reference"]["response"],
+    }, {"calls": calls["candidate"], "modernDiscovery": discovery["candidate"]["response"], "comparison": result}
 
 
 def replay_roots_fallback(reference, candidate):
@@ -374,6 +452,7 @@ def replay_roots_fallback(reference, candidate):
         record = records["legacy"]
         negotiation.require_clean_pagination_eof(record)
         require("observationError" not in record, f"{side} roots fallback did not finish")
+        replay.messages(record["frames"])
         reads = negotiation.roots_fallback_summary(record["frames"], record["startupCwd"])
         require(all(row["observedStartupCwd"] for row in reads.values()), f"{side} did not read the fallback sources")
         requests[side] = [json.loads(frame["text"]) for frame in record["frames"] if frame["direction"] == "sent"]
@@ -397,6 +476,38 @@ def replay_grid(candidate, samples, processes, retirement, *, program, oracle_di
     }
 
 
+def console_observers():
+    def entries(label=""):
+        suffix = f"-{label}" if label else ""
+        return tuple(f"raw/{side}{suffix}.json" for side in runner.SIDES)
+
+    return {
+        "negotiation": (entries("negotiation"), replay.negotiated),
+        "pagination": (entries("catalog-guidance") + entries("prompt-pagination"), replay_pagination),
+        "annotations-encoding": (entries("encoding"), replay_encoding),
+        "roots-fallback": (entries("roots-fallback"), replay_roots_fallback),
+        "roots-eof": (entries("negotiation"), replay.roots_eof),
+        "progress-log": (entries() + entries("execution"), replay.progress),
+        "cancellation": (entries("execution"), replay.cancellation),
+        "mux-receivers": (entries(runner.mux_active.JOURNEY), replay.mux_receivers),
+        "mux-non-owner-stop": (entries(runner.mux_active.STOP_JOURNEY), replay.mux_non_owner_stop),
+        "resource:debug://breakpoints": (entries() + entries("breakpoints"), replay.breakpoints),
+        **{f"resource:{uri}": (entries(), partial(replay.active_resource, uri=uri))
+           for uri in runner.active_stage.STAGE_URIS},
+    }
+
+
+def replay_console(originals):
+    """Report independently replayable console observations without issuing a qualification receipt."""
+    observations, gaps = {}, {}
+    for key, observer in console_observers().items():
+        try:
+            observations[key] = originals.paired_protocol(*observer)
+        except (ValueError, KeyError, TypeError) as error:
+            gaps[key] = f"{type(error).__name__}: {error}"
+    return {"observations": observations, "gaps": gaps}
+
+
 def prepare_receipt(output, candidate, reference, observers, *, store):
     """Rebuild formal rows from paired renders and explicitly registered raw semantic replay.
 
@@ -404,11 +515,7 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
     cannot opt it out, add a diagnostic result or substitute a render for the runtime observer.
     """
     coverage, profiles = profile_catalog()
-    fixed = {
-        "pagination": (("raw/reference-catalog-guidance.json", "raw/candidate-catalog-guidance.json"), replay_pagination),
-        "annotations-encoding": (("raw/reference-encoding.json", "raw/candidate-encoding.json"), replay_encoding),
-        "roots-fallback": (("raw/reference-roots-fallback.json", "raw/candidate-roots-fallback.json"), replay_roots_fallback),
-    }
+    fixed = console_observers()
     require(not fixed.keys() & observers.keys(), "Cannot replace a formal protocol observer")
     observers = {**observers, **fixed}
     required = runtime_requirements(candidate.job.platform, profiles)

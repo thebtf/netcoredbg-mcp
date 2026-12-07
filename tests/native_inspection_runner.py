@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 from itertools import count
 from pathlib import Path
 from uuid import uuid4
@@ -379,7 +380,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
     with (out / "stderr.log").open("xb") as stderr:
         proc = await asyncio.create_subprocess_exec(str(entry), *args, cwd=cwd, env=env,
                                                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                                   stderr=stderr, limit=4 * 1024 * 1024)
+                                                   stderr=stderr, limit=4 * 1024 * 1024,
+                                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         wire = InspectionWire(proc)
         failure, eof, forced = None, False, False
         scenario = None

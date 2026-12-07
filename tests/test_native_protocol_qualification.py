@@ -33,10 +33,11 @@ def test_receipt_rejects_missing_runtime_producers(staged):
     assert not output.exists()
 
 
-def test_receipt_does_not_accept_replacement_for_builtin_observer(staged):
+@pytest.mark.parametrize("key", (*qualification.PROTOCOL, "resource:debug://breakpoints"))
+def test_receipt_does_not_accept_replacement_for_builtin_observer(staged, key):
     candidate, reference, output = staged
     with pytest.raises(ValueError, match="Cannot replace a formal protocol observer"):
-        qualification.prepare_receipt(output, candidate, reference, {"pagination": True}, store=True)
+        qualification.prepare_receipt(output, candidate, reference, {key: True}, store=True)
 
 
 def test_receipt_rejects_changed_installed_managed_bytes(staged):
@@ -117,6 +118,71 @@ def test_uploaded_zip_needs_the_original_member_even_with_matching_outer_digest(
 
 def frame(direction, **message):
     return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message}) + "\n"}
+
+
+def roots_connection(*, released):
+    init = qualification.negotiation.LEGACY_ROOTS_INIT
+    lookup = qualification.negotiation.fallback_lookup("Marker.cs")
+    frames = [frame("sent", id=1, method="initialize", params=init),
+              frame("received", id=1, result={"protocolVersion": qualification.negotiation.PROTOCOL}),
+              frame("sent", method="notifications/initialized", params={})]
+    for request, callback in ((2, 11), (3, 12), (4, 13), (5, 14)):
+        frames.append(frame("sent", id=request, method="tools/call", params=lookup))
+        frames.append(frame("received", id=callback, method="roots/list"))
+        if request == 2:
+            frames.append(frame("sent", method="notifications/cancelled", params={
+                "requestId": 2, "reason": "owned roots lookup",
+            }))
+        if request in (3, 4):
+            roots = [{"uri": "file:///owned/First"}] if request == 3 else []
+            value = ({"data": {"project_root": "/owned/First", "lines": [{"text": "public class FirstOwnedRoot {}"}]}}
+                     if request == 3 else {"error": "Source file basename is ambiguous: Marker.cs"})
+            frames.append(frame("sent", id=callback, result={"roots": roots}))
+            frames.append(frame("received", id=request, result={"structuredContent": value}))
+    if released:
+        frames.insert(7, frame("received", id=2, error={"code": 0, "message": "Request cancelled"}))
+    return {"frames": frames, "startupCwd": "/owned", "forced": False,
+            "afterClose": {"exitCode": int(released), "bytes": 0, "text": "", "truncated": False, "stdoutEof": True}}
+
+
+@pytest.mark.parametrize("defect", (None, "already-answered", "wrong-callback", "forced", "unobserved-eof"))
+def test_roots_eof_requires_the_original_pending_lookup_and_natural_exit(defect):
+    released = roots_connection(released=True)
+    candidate = roots_connection(released=False)
+    if defect == "already-answered":
+        candidate["frames"].append(frame("sent", id=14, result={"roots": []}))
+    if defect == "wrong-callback":
+        candidate["frames"][-1] = frame("received", id=13, method="roots/list")
+    if defect == "forced":
+        candidate["forced"] = True
+    if defect == "unobserved-eof":
+        candidate["afterClose"]["stdoutEof"] = False
+    if defect is not None:
+        with pytest.raises(ValueError, match="pending roots|reused roots|did not exit naturally"):
+            qualification.replay.roots_eof({"legacy": released}, {"legacy": candidate})
+        return
+    request, baseline, actual = qualification.replay.roots_eof({"legacy": released}, {"legacy": candidate})
+    assert request["candidate"]["pending"]["id"] == 5
+    assert actual["pendingCallback"]["id"] == 14
+    assert (baseline["close"]["exitCode"], actual["close"]["exitCode"]) == (1, 0)
+
+
+def test_console_replay_keeps_verified_eof_when_other_originals_are_unavailable(staged):
+    candidate, reference, output = staged
+    origin = qualification.qualification_origin(candidate, reference)
+    save(output / "origin.json", origin)
+    for side, entry in (("reference", reference.executable), ("candidate", candidate.executable)):
+        released = side == "reference"
+        capture = roots_connection(released=released)
+        capture.update(command=[str(entry)] if released else [str(entry), "--legacy-compat"],
+                       peerPid=81 if released else 82, peerBirth=100.1, remainingChildren=[])
+        qualification.retain_original(output, f"raw/{side}-negotiation.json", candidate, reference, {"legacy": capture})
+
+    replayed = qualification.replay_console(qualification.Originals(output, candidate, reference))
+    assert replayed["observations"]["roots-eof"]["actual"]["pendingCallback"]["id"] == 14
+    assert "negotiation" in replayed["gaps"]
+    assert "annotations-encoding" in replayed["gaps"]
+    assert not (output / "qualification.json").exists()
 
 
 @pytest.mark.parametrize("index", (150, 151))

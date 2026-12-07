@@ -176,7 +176,7 @@ async def capture(
                     f"protocol negotiation returned {init.get('protocolVersion')!r}",
                 )
                 await wire.send(method="notifications/initialized", params={})
-                catalog, idle, record, binding = {}, None, None, None
+                catalog, idle, live, record, binding = {}, None, None, None, None
                 if not (breakpoints_only or prompt_only):
                     live = await subscriptions.capture(wire, fixture / "Marker.cs")
                     idle = subscriptions.summarize(live, wire.frames, fixture / "Marker.cs")
@@ -241,7 +241,7 @@ async def capture(
                 code = await asyncio.wait_for(process.wait(), EOF_TIMEOUT)
                 _, alive = await asyncio.to_thread(psutil.wait_procs, observed, timeout=5)
                 require(
-                    not residue.strip() and code == 0 and not alive,
+                    not residue and code == 0 and not alive,
                     f"unclean EOF: residue={residue[:200]!r} code={code} alive={len(alive)}",
                 )
         except BaseException as error:
@@ -264,6 +264,7 @@ async def capture(
         "protocol": init["protocolVersion"],
         "catalog": catalog,
         "subscriptions": idle,
+        "quietCalls": live,
         "capture": record,
         "binding": binding,
         "active": stage,
@@ -559,7 +560,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     return result
 
 
-def capture_negotiation(sides, adapter, output, label, *, separate_workspace=False, **probe):
+def capture_negotiation(sides, adapter, output, label, *, separate_workspace=False, retain=None, **probe):
     records = {}
     for side, (peer, argv, workspace) in sides.items():
         if separate_workspace:
@@ -568,8 +569,73 @@ def capture_negotiation(sides, adapter, output, label, *, separate_workspace=Fal
         if side == "candidate":
             pair.require_no_python(env)
         records[side] = asyncio.run(negotiation.capture(peer, argv, workspace, env, **probe))
-        pair.save(output / "raw" / f"{side}-{label}.json", records[side])
+        name = f"raw/{side}-{label}.json"
+        if retain is None:
+            pair.save(output / name, records[side])
+        else:
+            retain(name, records[side])
     return records
+
+
+def capture_console_observers(platform, sides, adapter, checkout, work, output, retain):
+    """Capture the staged assembler's own peers. No build/install of either product here."""
+    fixture = work / "fixture"
+    fixture.mkdir()
+    (fixture / "Marker.cs").write_bytes(FIXTURE)
+    for label, probe in (
+        ("negotiation", {}),
+        ("catalog-guidance", {"catalog_guidance": True}),
+        ("prompt-pagination", {"prompt_pagination": True}),
+        ("encoding", {"encoding_fixture": fixture}),
+        ("roots-fallback", {"roots_only": True}),
+    ):
+        capture_negotiation(sides, adapter, output, label, separate_workspace=True, retain=retain, **probe)
+
+    logs = work / "qualification-logs"
+    logs.mkdir()
+    breakpoints = work / "breakpoints"
+    breakpoints.mkdir()
+    (breakpoints / "Marker.cs").write_bytes(FIXTURE)
+    scopes = {"content": fixture, "breakpoints": breakpoints}
+    projects = {(label, side): active_stage.prepare(checkout, directory / side)
+                for label, directory in scopes.items() for side in SIDES}
+    for side, (peer, arguments, workspace) in sides.items():
+        for label, directory in scopes.items():
+            home = workspace.with_name(f"{side}-{label}")
+            prepared = projects[label, side]
+            env = pair.environment(home, peer, adapter)
+            env.update(owned_build_environment(home))
+            if side == "candidate":
+                pair.require_no_python(env)
+            name = side if label == "content" else f"{side}-{label}"
+            result = asyncio.run(capture(
+                peer, arguments, directory, home, env, logs / f"{name}.stderr",
+                output / "raw" / name / "failure.json", prepared, breakpoints_only=label == "breakpoints",
+            ))
+            retain(f"raw/{name}.json", result)
+
+    peers = {side: peer for side, (peer, _, _) in sides.items()}
+    asyncio.run(execution.capture(checkout, work, output / "raw", adapter, peers))
+    witness = output / "raw" / execution.JOURNEY
+    source = (witness / "Program.cs").read_text(encoding="utf-8-sig")
+    for side in SIDES:
+        base = witness / side
+        observation = json.loads((base / "observation.json").read_bytes())
+        journal = base / "fixture.jsonl"
+        retain(f"raw/{side}-execution.json", {
+            "command": [observation["peer"], *observation["arguments"]],
+            "frames": json.loads((base / "frames.json").read_bytes()), "observation": observation,
+            "source": source, "journal": journal.read_bytes().decode("utf-8") if journal.is_file() else None,
+        })
+
+    for other_stop, journey in ((False, mux_active.JOURNEY), (True, mux_active.STOP_JOURNEY)):
+        stage = work / journey
+        stage.mkdir()
+        evidence = output / journey
+        (evidence / "raw").mkdir(parents=True)
+        mux_sides = {side: (peer, argv, stage / side) for side, (peer, argv, _) in sides.items()}
+        capture_mux(platform, mux_sides, adapter, stage, evidence, active_checkout=checkout,
+                    other_client_stop=other_stop, retain=retain)
 
 
 def run_owned(args, checkout, scratch, output):
@@ -830,7 +896,7 @@ def allocate_mux_root(platform, environ):
     return root
 
 
-def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None, other_client_stop=False):
+def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None, other_client_stop=False, retain=None):
     from .native_protocol_mux_transport import capture as capture_transport
 
     launch = {
@@ -869,6 +935,7 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
                 report = asyncio.run(capture_transport(
                     settings, Path(plan["executable"]),
                     partial(mux_active.journey, prepared=prepared, other_stop=observation), raw, with_daemon=True,
+                    record_commands=retain is not None,
                 ))
             except Exception:
                 failure_record_path = raw / "failure.json"
@@ -897,6 +964,12 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
             except ValueError as error:
                 outcome.update(observedIsolation=False, receiverError=str(error))
         pair.save(raw / "result.json", report)
+        if retain is not None:
+            retain(f"raw/{side}-{mux_active.STOP_JOURNEY if other_client_stop else mux_active.JOURNEY}.json", {
+                "command": launch[side]["server"], "clients": [row["argv"] for row in settings["clients"]],
+                "report": report, "wires": json.loads((raw / "wires.json").read_bytes()),
+                "otherStop": observation,
+            })
         require(report["cleanup"]["confirmed"] is True, f"{side} mux cleanup unconfirmed")
         results[side] = mux_result(report)
         if active_checkout is not None:
