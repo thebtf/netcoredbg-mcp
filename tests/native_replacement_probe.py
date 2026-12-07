@@ -26,8 +26,8 @@ LISTS = (
 
 
 class RecordingWire(Wire):
-    def __init__(self, process):
-        super().__init__(process, frames=[])
+    def __init__(self, process, *, response_timeout=15):
+        super().__init__(process, frames=[], response_timeout=response_timeout)
         self.exchanges = []
         self._abandoned = {}
 

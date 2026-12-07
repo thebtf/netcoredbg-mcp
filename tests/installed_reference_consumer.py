@@ -58,8 +58,9 @@ def provenance(wheel: Path) -> dict:
 
 
 class Wire:
-    def __init__(self, process: asyncio.subprocess.Process, *, frames: list[dict] | None = None):
+    def __init__(self, process: asyncio.subprocess.Process, *, frames: list[dict] | None = None, response_timeout=15):
         self.process = process
+        self.response_timeout = response_timeout
         self.next_id = 1
         self.frames = frames
         self.response_timeout = 15
