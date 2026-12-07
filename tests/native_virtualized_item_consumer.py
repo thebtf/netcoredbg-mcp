@@ -35,8 +35,8 @@ def grid_sample(raw):
 class GridOracle(Oracle):
     commands = ("virtual-grid-sample",)
 
-    async def sample(self, bound, wire, label):
-        seq = self.send("virtual-grid-sample")
+    async def sample(self, bound, wire, label, *, command="virtual-grid-sample"):
+        seq = self.send(command)
         async with asyncio.timeout(15):
             while True:
                 raw = read_observation(self.directory)

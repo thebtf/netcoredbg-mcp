@@ -17,6 +17,10 @@ internal sealed class VirtualGridScene
     private const string ScopeAutomationId = "DiscoveryVirtualGridScope";
     private const int RowCount = 160;
     private const int TargetIndex = 120;
+    private const int ViewportSelectionIndex = 2;
+
+    private readonly bool _observeViewport =
+        Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS") == "1";
 
     private readonly Panel _host;
     private readonly ConditionalWeakTable<DataGridRow, ContainerIdentity> _containerIds = new();
@@ -41,21 +45,52 @@ internal sealed class VirtualGridScene
     internal JsonObject? LaterRowReplacement { get; private set; }
     internal JsonObject? ScopeReplacement { get; private set; }
 
-    internal JsonObject Observe() => new()
+    internal JsonObject Observe()
     {
-        ["automationId"] = GridAutomationId,
-        ["gridInstance"] = _gridInstance,
-        ["scopeInstance"] = _scopeInstance,
-        ["scopeAutomationId"] = _scope is null ? null : AutomationProperties.GetAutomationId(_scope),
-        ["rowCount"] = _grid.Items.Count,
-        ["generatorStatus"] = _grid.ItemContainerGenerator.Status.ToString(),
-        ["target"] = ObserveRow(TargetIndex),
-        ["anchor"] = ObserveRow(0),
-        ["rangeRows"] = new JsonArray(ObserveRow(1), ObserveRow(2)),
-        ["selectionChanges"] = _selectionChanges,
-        ["selectedRowNames"] = SelectedNames(_grid),
-        ["detachedSelection"] = _detachedGrid is null ? null : SelectedNames(_detachedGrid),
-    };
+        var observation = new JsonObject
+        {
+            ["automationId"] = GridAutomationId,
+            ["gridInstance"] = _gridInstance,
+            ["scopeInstance"] = _scopeInstance,
+            ["scopeAutomationId"] = _scope is null ? null : AutomationProperties.GetAutomationId(_scope),
+            ["rowCount"] = _grid.Items.Count,
+            ["generatorStatus"] = _grid.ItemContainerGenerator.Status.ToString(),
+            ["target"] = ObserveRow(TargetIndex),
+            ["anchor"] = ObserveRow(0),
+            ["rangeRows"] = new JsonArray(ObserveRow(1), ObserveRow(ViewportSelectionIndex)),
+            ["selectionChanges"] = _selectionChanges,
+            ["selectedRowNames"] = SelectedNames(_grid),
+            ["detachedSelection"] = _detachedGrid is null ? null : SelectedNames(_detachedGrid),
+        };
+        if (_observeViewport)
+        {
+            var visible = new JsonArray();
+            for (var index = 0; index < _rows.Count; index++)
+            {
+                if (_grid.ItemContainerGenerator.ContainerFromIndex(index) is DataGridRow row &&
+                    ReferenceEquals(row.Item, _rows[index]) && VisibleInViewport(row))
+                    visible.Add(index);
+            }
+            observation["visibleIndices"] = visible;
+        }
+        return observation;
+    }
+
+    internal bool SelectViewportRow()
+    {
+        if (!_observeViewport || _grid.SelectedItems.Count != 0) return false;
+        _grid.SelectedItem = _rows[ViewportSelectionIndex];
+        _grid.UpdateLayout();
+        return true;
+    }
+
+    internal bool ScrollViewport()
+    {
+        if (!_observeViewport || !ReferenceEquals(_grid.SelectedItem, _rows[ViewportSelectionIndex])) return false;
+        _grid.ScrollIntoView(_rows[TargetIndex]);
+        _grid.UpdateLayout();
+        return true;
+    }
 
     internal void Replace(long sequence)
     {
