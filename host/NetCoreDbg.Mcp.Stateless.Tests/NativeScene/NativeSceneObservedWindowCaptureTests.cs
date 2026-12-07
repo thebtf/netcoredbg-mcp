@@ -51,13 +51,15 @@ public sealed class NativeSceneObservedWindowCaptureTests
         Func<Func<bool>, CancellationToken, Task<bool>> handoff = (_, _) => throw new InvalidOperationException("Unadmitted capture took restore ownership.");
         var callback = Delegate.CreateDelegate(capture.GetParameters()[5].ParameterType, handoff.Target, handoff.Method);
 
-        var encoding = Enum.Parse(capture.GetParameters()[6].ParameterType, "Webp");
+        var optionsType = capture.GetParameters()[2].ParameterType;
+        var encoding = Enum.Parse(optionsType.GetProperty("Encoding")!.PropertyType, "Webp");
+        var options = Activator.CreateInstance(optionsType, maxWidth, encoding, false, null);
         var pinType = capture.GetParameters()[0].ParameterType;
         var targetType = pinType.GetProperty("Target")!.PropertyType;
         var target = Activator.CreateInstance(targetType, 4242, "process_4242_start_638000000000000000", "fixture.exe", "fixture-hash", null, null);
         var pin = hasPin ? Activator.CreateInstance(pinType, target, WindowPin(), true) : null;
         var result = (Task)capture.Invoke(binding,
-            [pin, null, maxWidth, true, current, callback, encoding, 80, CancellationToken.None])!;
+            [pin, null, options, true, current, callback, 80, CancellationToken.None])!;
 
         await result;
         Assert.Null(result.GetType().GetProperty("Result")!.GetValue(result));

@@ -8,7 +8,9 @@ import unittest
 
 from PIL import Image
 
-from tests.native_wpf_journey_consumer import COVER, FRAME, INITIAL, INVOKED, envelope, verify_screenshot
+from tests.native_wpf_journey_consumer import (
+    COVER, FRAME, INITIAL, INVOKED, envelope, verify_lossless_evidence, verify_screenshot,
+)
 
 
 class WindowPixelOracleTests(unittest.TestCase):
@@ -87,6 +89,44 @@ class WindowPixelOracleTests(unittest.TestCase):
             self.verify(self.reply(solid=True))
         with self.assertRaisesRegex(ValueError, "does not describe"):
             self.verify(self.reply(), (640, 420))
+
+    def test_crop_oracle_requires_the_exact_edge_with_alpha_and_all_retained_members(self):
+        raw = Image.new("RGBA", (40, 30), (*FRAME, 255))
+        raw.paste((*INITIAL, 255), (6, 5, 34, 25))
+        raw.putpixel((6, 8), (*INITIAL, 113))
+        raw_path = self.root / "raw.png"
+        raw.save(raw_path)
+        x, y, width, height = rect = (4, 7, 6, 9)
+        crop = raw.crop((x, y, x + width, y + height))
+        crop_path = self.root / "crop.png"
+        crop.save(crop_path)
+        bounds = dict(left=-7, top=12, right=33, bottom=42)
+        client = dict(left=0, top=0, right=40, bottom=30)
+        meta = {
+            "method": "PrintWindow", "flags": 2, "window_bounds": bounds, "client_rect": client, "dpi": 120,
+            "capture_metadata": {"method": "PrintWindow", "hwnd": 200, "client_rect": client, "dpi": 120,
+                                 "dpi_scale": 1.25, "physical_width": 40, "physical_height": 30,
+                                 "logical_width": 32, "logical_height": 24},
+            "retention": "stop_cleanup_or_stale_gc_after_4h", "target_comparability": {"status": "UNASSERTED"},
+            "raw_path": str(raw_path), "raw_sha256": hashlib.sha256(raw_path.read_bytes()).hexdigest(),
+            "raw_mime": "image/png", "raw_width": 40, "raw_height": 30,
+            "crop_path": str(crop_path), "crop_sha256": hashlib.sha256(crop_path.read_bytes()).hexdigest(),
+            "crop_rect": dict(x=x, y=y, width=width, height=height), "crop_width": width, "crop_height": height,
+        }
+
+        def verify():
+            reply = {"content": [{"type": "image"}, {"type": "text", "text": json.dumps(meta)}]}
+            return verify_lossless_evidence(reply, self.report, (bounds, client, 120), self.root, rect)
+
+        self.assertEqual(verify(), (raw_path, crop_path))
+        crop.putpixel((2, 1), (*INITIAL, 255))
+        crop.save(crop_path)
+        meta["crop_sha256"] = hashlib.sha256(crop_path.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "crop differs"):
+            verify()
+        crop_path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            verify()
 
     def test_launch_accepts_legacy_text_only_reply_but_not_conflicting_data(self):
         body = {"state": "running", "data": {"success": True}}

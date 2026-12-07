@@ -992,7 +992,9 @@ internal sealed class NativeSceneArtifactStaging
     internal Task AbortAsync(CancellationToken cancellationToken) =>
         _store.AbortAsync(this, cancellationToken);
 
-    internal Task DiscardCommittedRasterAsync() => _store.DiscardCommittedRasterAsync(this);
+    internal Task DiscardRasterAsync() => CommitResult?.Descriptor is null
+        ? AbortAsync(CancellationToken.None)
+        : _store.DiscardCommittedRasterAsync(this);
 
     internal NativeSceneArtifactCommitResult Complete(NativeSceneArtifactCommitResult result) =>
         CommitResult ??= result;

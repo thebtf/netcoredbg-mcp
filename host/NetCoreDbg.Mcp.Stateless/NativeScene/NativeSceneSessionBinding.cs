@@ -266,15 +266,14 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     internal async Task<RetainedWindowScreenshot?> CaptureObservedWindowPngAsync(
         InitialStateRoot? initial,
         JsonObject? selected,
-        int maxWidth,
+        ScreenshotOptions options,
         bool rejectProbablyBlack,
         Func<bool> isSessionCurrent,
         StealthRestoreHandoff handoff,
-        ScreenshotEncoding encoding,
         int quality,
         CancellationToken cancellationToken)
     {
-        if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, maxWidth, out var pinnedHwnd, out var runtimeId))
+        if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, options.MaxWidth, out var pinnedHwnd, out var runtimeId))
             return null;
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -335,11 +334,11 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 ["rootRuntimeId"] = JsonSerializer.SerializeToNode(runtimeId),
                 ["maxWidth"] = MaximumObservedWindowWidth,
             };
-            if (rejectProbablyBlack) request["rejectProbablyBlack"] = true;
+            if (rejectProbablyBlack || options.Evidence) request["rejectProbablyBlack"] = true;
             var payload = await ExchangeObservedWindowPngAsync(request, Exchange, Current, handoff, cancellationToken).ConfigureAwait(false);
             if (payload is null ||
                 !IsWithinObservedWindowBounds(payload, hwnd, MaximumObservedWindowWidth) ||
-                !TryReadPng(payload, target, out var png) ||
+                !TryReadPng(payload, target, out var png, observedWindow: true) ||
                 !IsValidObservedWindowPng(png, payload, MaximumObservedWindowWidth))
             {
                 return null;
@@ -349,31 +348,55 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return null;
 
             var provenance = (JsonObject)payload["provenance"]!;
-            var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(),
-                provenance["height"]!.GetValue<int>(), hwnd, target.ProcessId);
-            var formatted = ObservedWindowScreenshot.Format(raster, maxWidth, encoding, quality);
+            var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(), provenance["height"]!.GetValue<int>());
+            if (options.Crop is { } crop && !crop.Fits(raster.Width, raster.Height))
+                throw new ArgumentOutOfRangeException(nameof(options), "Crop rectangle must be within the original raster bounds.");
+
+            var formatted = ObservedWindowScreenshot.Format(raster, options, quality);
             if (!Current()) return null;
             if (formatted is null) throw new IOException("The captured window could not be encoded.");
 
-            var staged = await GetOrCreateArtifactStore().StageRasterFileAsync(
-                _debugSessionId, CreateOpaqueId(), formatted.HdMediaType, ArtifactSchemaVersion, formatted.Hd,
-                cancellationToken).ConfigureAwait(false);
+            var store = GetOrCreateArtifactStore();
+            var captureId = CreateOpaqueId();
+            Task<NativeSceneArtifactStaging> Stage(string mediaType, byte[] bytes) =>
+                store.StageRasterFileAsync(_debugSessionId, captureId, mediaType, ArtifactSchemaVersion, bytes, cancellationToken);
+
+            NativeSceneArtifactStaging? raw = null, cropped = null, hd = null;
+            var retained = false;
             try
             {
-                var commit = await staged.CommitWhileCurrentAsync(Current, cancellationToken).ConfigureAwait(false);
-                if (commit.Descriptor is not { } descriptor)
+                if (options.Evidence) raw = await Stage("image/png", raster.Bytes).ConfigureAwait(false);
+                if (formatted.Crop is { } cropPng) cropped = await Stage("image/png", cropPng).ConfigureAwait(false);
+                hd = await Stage(formatted.HdMediaType, formatted.Hd).ConfigureAwait(false);
+
+                async Task<bool> Commit(NativeSceneArtifactStaging staged, string? expectedSha256 = null)
                 {
-                    if (!Current()) return null;
-                    throw new IOException("The captured window's HD file could not be retained.");
+                    var commit = await staged.CommitWhileCurrentAsync(Current, cancellationToken).ConfigureAwait(false);
+                    if (commit.Descriptor is { } descriptor &&
+                        (expectedSha256 is null || StringComparer.Ordinal.Equals(descriptor.Sha256, expectedSha256)))
+                        return true;
+                    if (!Current()) return false;
+                    throw new IOException("The captured window files could not be retained together.");
                 }
 
-                return new RetainedWindowScreenshot(formatted.Preview, staged, descriptor.Sha256,
-                    formatted.HdMediaType[6..], formatted.Width, formatted.Height, raster.Hwnd, raster.ProcessId);
+                if ((raw is not null && !await Commit(raw, payload["sha256"]!.GetValue<string>()).ConfigureAwait(false)) ||
+                    (cropped is not null && !await Commit(cropped).ConfigureAwait(false)) ||
+                    !await Commit(hd).ConfigureAwait(false) || !Current())
+                    return null;
+
+                var result = new RetainedWindowScreenshot(formatted.Preview, formatted.HdMediaType[6..],
+                    formatted.Width, formatted.Height, provenance, hd, raw, cropped, Current);
+                retained = true;
+                return result;
             }
             finally
             {
-                if (staged.CommitResult is null)
-                    await staged.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+                if (!retained)
+                {
+                    if (raw is not null) await raw.DiscardRasterAsync().ConfigureAwait(false);
+                    if (cropped is not null) await cropped.DiscardRasterAsync().ConfigureAwait(false);
+                    if (hd is not null) await hd.DiscardRasterAsync().ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -997,7 +1020,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         }
     }
 
-    private static bool TryReadPng(JsonObject payload, NativeSceneTargetIdentity targetIdentity, out byte[] png)
+    private static bool TryReadPng(JsonObject payload, NativeSceneTargetIdentity targetIdentity, out byte[] png,
+        bool observedWindow = false)
     {
         png = Array.Empty<byte>();
         if (payload.Count != 4 ||
@@ -1007,7 +1031,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             byteLength is < 1 or > MaximumPngBytes ||
             !TryGetString(payload, "sha256", out var sha256) ||
             payload["provenance"] is not JsonObject provenance ||
-            !IsExpectedProvenance(provenance, targetIdentity))
+            !IsExpectedProvenance(provenance, targetIdentity, observedWindow))
         {
             return false;
         }
@@ -1028,9 +1052,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                StringComparer.Ordinal.Equals(sha256, actualSha256);
     }
 
-    private static bool IsExpectedProvenance(JsonObject provenance, NativeSceneTargetIdentity targetIdentity)
+    private static bool IsExpectedProvenance(JsonObject provenance, NativeSceneTargetIdentity targetIdentity, bool observedWindow)
     {
-        return provenance.Count == 9 &&
+        return provenance.Count == (observedWindow ? 10 : 9) &&
                TryGetInt32(provenance, "processId", out var observedProcessId) && observedProcessId == targetIdentity.ProcessId &&
                TryGetString(provenance, "processIdentity", out var observedProcessIdentity) &&
                StringComparer.Ordinal.Equals(observedProcessIdentity, targetIdentity.ProcessIdentity) &&
@@ -1046,7 +1070,11 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                TryGetInt32(provenance, "dpi", out var dpi) && dpi > 0 &&
                TryGetString(provenance, "captureMethod", out var captureMethod) &&
                StringComparer.Ordinal.Equals(captureMethod, "PrintWindow") &&
-               TryGetInt32(provenance, "printWindowFlags", out var printWindowFlags) && printWindowFlags == 2;
+               TryGetInt32(provenance, "printWindowFlags", out var printWindowFlags) && printWindowFlags == 2 &&
+               (!observedWindow || (provenance["windowBounds"] is JsonObject { Count: 4 } bounds &&
+                   TryGetInt32(bounds, "left", out var windowLeft) && TryGetInt32(bounds, "right", out var windowRight) &&
+                   TryGetInt32(bounds, "top", out var windowTop) && TryGetInt32(bounds, "bottom", out var windowBottom) &&
+                   (long)windowRight - windowLeft == width && (long)windowBottom - windowTop == height));
     }
 
     private static JsonObject CreateVisualEvidenceManifest(

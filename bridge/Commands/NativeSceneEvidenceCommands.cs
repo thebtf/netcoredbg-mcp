@@ -92,9 +92,10 @@ internal static class NativeSceneEvidenceCommands
         return PngEvidence(capture, processId, processIdentity);
     }
 
-    private static JsonObject PngEvidence(ScreenshotCommands.LosslessPngCapture capture, int processId, string processIdentity)
+    private static JsonObject PngEvidence(ScreenshotCommands.LosslessPngCapture capture, int processId, string processIdentity,
+        bool observedWindow = false)
     {
-        return new JsonObject
+        var result = new JsonObject
         {
             ["pngBase64"] = Convert.ToBase64String(capture.Bytes),
             ["byteLength"] = capture.Bytes.Length,
@@ -118,6 +119,17 @@ internal static class NativeSceneEvidenceCommands
                 ["printWindowFlags"] = 2,
             },
         };
+        if (observedWindow)
+        {
+            result["provenance"]!["windowBounds"] = new JsonObject
+            {
+                ["left"] = capture.WindowLeft,
+                ["top"] = capture.WindowTop,
+                ["right"] = capture.WindowRight,
+                ["bottom"] = capture.WindowBottom,
+            };
+        }
+        return result;
     }
 
     private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation, bool prepare)
@@ -172,7 +184,7 @@ internal static class NativeSceneEvidenceCommands
             capture.Bytes.Length > MaximumObservedWindowPngBytes)
             throw new InvalidOperationException("Observed raster changed or exceeds capture bounds.");
         RequireAuthority();
-        return PngEvidence(capture, target.ProcessId, target.ProcessIdentity);
+        return PngEvidence(capture, target.ProcessId, target.ProcessIdentity, observedWindow: true);
     }
 
     private static bool TryReadRuntimeId(JsonNode? node, out int[] runtimeId)

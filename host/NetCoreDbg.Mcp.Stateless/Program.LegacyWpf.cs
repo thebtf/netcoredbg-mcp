@@ -113,7 +113,7 @@ internal static partial class Program
                 return FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out _);
             if (name == "ui_take_screenshot")
-                return TryReadLegacyScreenshot(args, out _, out _);
+                return TryReadLegacyScreenshot(args, out _);
             if (name == "ui_diff")
                 return args.Count == 3 && args.TryGetValue("before", out var before) && before.ValueKind == JsonValueKind.String &&
                     args.TryGetValue("after", out var after) && after.ValueKind == JsonValueKind.String &&
@@ -218,23 +218,55 @@ internal static partial class Program
             });
         }
 
-        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out int width, out ScreenshotEncoding encoding)
+        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out ScreenshotOptions options)
         {
-            width = ObservedWindowScreenshot.DefaultWidth;
-            encoding = ScreenshotEncoding.Webp;
-            if (!args.Keys.All(key => key is "format" or "max_width")) return false;
+            options = default;
+            var width = ObservedWindowScreenshot.DefaultWidth;
+            var encoding = ScreenshotEncoding.Webp;
+            var evidence = false;
+            if (!args.Keys.All(key => key is "format" or "max_width" or "evidence" or "crop_x" or "crop_y" or "crop_width" or "crop_height"))
+                return false;
             if (args.TryGetValue("format", out var format))
             {
                 if (format.ValueKind != JsonValueKind.String) return false;
-                switch (format.GetString())
+                encoding = format.GetString() switch
                 {
-                    case "png": encoding = ScreenshotEncoding.Png; break;
-                    case "jpeg": encoding = ScreenshotEncoding.Jpeg; break;
-                }
+                    "png" => ScreenshotEncoding.Png,
+                    "jpeg" => ScreenshotEncoding.Jpeg,
+                    _ => ScreenshotEncoding.Webp,
+                };
             }
-            if (!args.TryGetValue("max_width", out var raw)) return true;
-            if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > ObservedWindowScreenshot.MaximumWidth) return false;
-            width = (int)exact;
+            if (args.TryGetValue("max_width", out var raw))
+            {
+                if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > ObservedWindowScreenshot.MaximumWidth) return false;
+                width = (int)exact;
+            }
+            if (args.TryGetValue("evidence", out var evidenceValue))
+            {
+                if (evidenceValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+                evidence = evidenceValue.GetBoolean();
+            }
+
+            bool ReadCropValue(string key, int minimum, out int? value)
+            {
+                value = null;
+                if (!args.TryGetValue(key, out var node) || node.ValueKind == JsonValueKind.Null) return true;
+                if (!JsonIntegerInput.TryRead(node, out var exact) || exact < minimum || exact > int.MaxValue) return false;
+                value = (int)exact;
+                return true;
+            }
+
+            if (!ReadCropValue("crop_x", 0, out var x) || !ReadCropValue("crop_y", 0, out var y) ||
+                !ReadCropValue("crop_width", 1, out var cropWidth) || !ReadCropValue("crop_height", 1, out var cropHeight))
+                return false;
+            ScreenshotCrop? crop = null;
+            if (x.HasValue || y.HasValue || cropWidth.HasValue || cropHeight.HasValue)
+            {
+                if (!evidence || x is not { } left || y is not { } top || cropWidth is not { } w || cropHeight is not { } ht)
+                    return false;
+                crop = new ScreenshotCrop(left, top, w, ht);
+            }
+            options = new ScreenshotOptions(width, encoding, evidence, crop);
             return true;
         }
 
@@ -907,7 +939,7 @@ internal static partial class Program
                 if (name == "ui_snapshot")
                     return await CallLegacySnapshotAsync(LegacySnapshotArguments(args), state, scope, binding, Current,
                         cancellation.Token).ConfigureAwait(false);
-                if (!TryReadLegacyScreenshot(args, out var maxWidth, out var encoding))
+                if (!TryReadLegacyScreenshot(args, out var options))
                     return LegacyError("Invalid screenshot arguments.", state);
                 var quality = ObservedWindowScreenshot.ConfiguredQuality;
                 RetainedWindowScreenshot? image;
@@ -915,8 +947,12 @@ internal static partial class Program
                 {
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     image = await binding.CaptureObservedWindowPngAsync(scope.InitialStateWindow,
-                        scope.WindowExplicitlySelected ? scope.Window : null, maxWidth, slot.LegacyStealthEffective,
-                        Current, Handoff, encoding, quality, cancellation.Token).ConfigureAwait(false);
+                        scope.WindowExplicitlySelected ? scope.Window : null, options, slot.LegacyStealthEffective,
+                        Current, Handoff, quality, cancellation.Token).ConfigureAwait(false);
+                }
+                catch (ArgumentOutOfRangeException error) when (error.ParamName == nameof(options))
+                {
+                    return LegacyError("Crop rectangle must be within the original raster bounds.", state);
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                     DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException)
@@ -930,30 +966,81 @@ internal static partial class Program
                         ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."
                         : "No PNG is available for the originally observed window.", state);
                 }
-                var metadata = JsonSerializer.Serialize(new
+                var delivered = false;
+                try
                 {
-                    width = image.Width,
-                    height = image.Height,
-                    preview_width = image.Width,
-                    format = image.Format,
-                    evidence_grade = "preview_only",
-                    state,
-                    hwnd = image.Hwnd,
-                    process_id = image.ProcessId,
-                    hd_path = image.HdFile.CommittedPath,
-                    sha256 = image.HdSha256,
-                    preview_sha256 = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
-                });
-                var result = new CallToolResult
+                    var source = image.Provenance;
+                    var metadata = new JsonObject
+                    {
+                        ["width"] = image.Width,
+                        ["height"] = image.Height,
+                        ["preview_width"] = image.Width,
+                        ["format"] = image.Format,
+                        ["evidence_grade"] = options.Evidence ? "lossless_raster" : "preview_only",
+                        ["state"] = state,
+                        ["hwnd"] = source["hwnd"]!.DeepClone(),
+                        ["process_id"] = source["processId"]!.DeepClone(),
+                        ["hd_path"] = image.HdFile.CommittedPath,
+                        ["sha256"] = image.HdFile.CommitResult!.Descriptor!.Sha256,
+                        ["preview_sha256"] = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
+                    };
+                    if (image.RawFile is { } raw)
+                    {
+                        var rawWidth = source["width"]!.GetValue<int>();
+                        var rawHeight = source["height"]!.GetValue<int>();
+                        var dpi = source["dpi"]!.GetValue<int>();
+                        var scale = dpi / 96.0;
+                        metadata["method"] = source["captureMethod"]!.DeepClone();
+                        metadata["flags"] = source["printWindowFlags"]!.DeepClone();
+                        metadata["client_rect"] = source["clientRect"]!.DeepClone();
+                        metadata["window_bounds"] = source["windowBounds"]!.DeepClone();
+                        metadata["dpi"] = dpi;
+                        metadata["target_comparability"] = new JsonObject { ["status"] = "UNASSERTED" };
+                        metadata["retention"] = "stop_cleanup_or_stale_gc_after_4h";
+                        metadata["raw_path"] = raw.CommittedPath;
+                        metadata["raw_sha256"] = raw.CommitResult!.Descriptor!.Sha256;
+                        metadata["raw_mime"] = raw.MediaType;
+                        metadata["raw_width"] = rawWidth;
+                        metadata["raw_height"] = rawHeight;
+                        metadata["capture_metadata"] = new JsonObject
+                        {
+                            ["method"] = source["captureMethod"]!.DeepClone(),
+                            ["hwnd"] = source["hwnd"]!.DeepClone(),
+                            ["client_rect"] = source["clientRect"]!.DeepClone(),
+                            ["dpi"] = dpi,
+                            ["dpi_scale"] = scale,
+                            ["physical_width"] = rawWidth,
+                            ["physical_height"] = rawHeight,
+                            ["logical_width"] = rawWidth / scale,
+                            ["logical_height"] = rawHeight / scale,
+                        };
+                        if (image.CropFile is { } cropped && options.Crop is { } crop)
+                        {
+                            metadata["crop_path"] = cropped.CommittedPath;
+                            metadata["crop_sha256"] = cropped.CommitResult!.Descriptor!.Sha256;
+                            metadata["crop_rect"] = new JsonObject
+                            {
+                                ["x"] = crop.X, ["y"] = crop.Y, ["width"] = crop.Width, ["height"] = crop.Height,
+                            };
+                            metadata["crop_width"] = crop.Width;
+                            metadata["crop_height"] = crop.Height;
+                        }
+                    }
+                    var result = new CallToolResult
+                    {
+                        ResultType = "complete",
+                        Content = [
+                            new ImageContentBlock { Data = Encoding.UTF8.GetBytes(Convert.ToBase64String(image.Preview)), MimeType = "image/webp" },
+                            new TextContentBlock { Text = metadata.ToJsonString() }]
+                    };
+                    if (!image.IsCurrent()) return LegacyError("Window authority changed before image delivery.", state);
+                    delivered = true;
+                    return result;
+                }
+                finally
                 {
-                    ResultType = "complete",
-                    Content = [
-                        new ImageContentBlock { Data = Encoding.UTF8.GetBytes(Convert.ToBase64String(image.Preview)), MimeType = "image/webp" },
-                        new TextContentBlock { Text = metadata }]
-                };
-                if (Current()) return result;
-                await image.HdFile.DiscardCommittedRasterAsync().ConfigureAwait(false);
-                return LegacyError("Window authority changed before image delivery.", state);
+                    if (!delivered) await image.DiscardAsync().ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException) when (monitorRead && !cancellationToken.IsCancellationRequested && scope.Retirement.IsCancellationRequested)
             {

@@ -92,6 +92,12 @@ public partial class MainWindow : Window
         Top = 200;
         Width = 640;
         Height = 420;
+        if (_role == "target" && Environment.GetEnvironmentVariable("NATIVE_WPF_JOURNEY_WIDE") == "1")
+        {
+            MinWidth = 1680;
+            Width = MinWidth;
+            Left = -320;
+        }
         if (_role == "cover")
         {
             Title = "Provider attach cover";
