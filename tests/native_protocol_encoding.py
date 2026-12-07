@@ -113,9 +113,12 @@ RETAINED_READS = frozenset(('get_debug_state', 'get_output_tail', 'get_modules',
                             'disassemble', 'get_locations', 'get_call_stack', 'get_scopes', 'get_step_in_targets'))
 
 
+_ANNOTATION_DEFAULTS = {'readOnlyHint': False, 'openWorldHint': True, 'destructiveHint': True, 'idempotentHint': False}
+
+
 def effective_annotations(raw):
     """MCP 2025-11-25 ToolAnnotations: effect hints apply only to non-read-only tools."""
-    result = {'readOnlyHint': False, 'openWorldHint': True, 'destructiveHint': True, 'idempotentHint': False}
+    result = _ANNOTATION_DEFAULTS.copy()
     if raw:
         result.update(raw)
     if result['readOnlyHint']:
@@ -155,8 +158,12 @@ def listed_annotations(messages, modern):
         for tool in page['tools']:
             name = tool['name']
             require(isinstance(name, str) and name != '' and name not in tools, 'invalid or duplicate tool name')
-            require('annotations' not in tool or isinstance(tool['annotations'], dict), 'invalid tool annotations')
-            tools[name] = tool.get('annotations')
+            raw = tool.get('annotations')
+            if 'annotations' in tool:
+                require(isinstance(raw, dict), 'invalid tool annotations')
+                require(all(type(raw[flag]) is bool for flag in _ANNOTATION_DEFAULTS.keys() & raw.keys()),
+                        'invalid annotation flag value')
+            tools[name] = raw
         cursor = page.get('nextCursor')
         if cursor is not None:
             require(isinstance(cursor, str) and cursor != '' and cursor not in seen, 'unusable catalog cursor')
@@ -164,6 +171,60 @@ def listed_annotations(messages, modern):
         expected = None if cursor is None else {**meta, 'cursor': cursor}
     require(expected is None, 'incomplete catalog pagination')
     return tools
+
+
+# Exact wheel/native effective flag pairs admitted for NCD-043. The hints are advisory;
+# the separate state-change rules still apply. None means a flag is inapplicable.
+_NO_REPLAY = {'idempotentHint': (True, False)}
+_OPEN_WORLD = {'openWorldHint': (False, True)}
+_VALUE_FETCH = {**_OPEN_WORLD, 'readOnlyHint': (True, False),
+                'destructiveHint': (None, True), 'idempotentHint': (None, False)}
+_ANNOTATION_CHANGES = {
+    'add_breakpoint': _NO_REPLAY,            # New resource change even before launch.
+    'add_function_breakpoint': _NO_REPLAY,   # Replaces the entry with a new incarnation.
+    'configure_exceptions': _NO_REPLAY,      # Resends setExceptionBreakpoints; unconfirmed writes are fenced.
+    'pause_execution': _NO_REPLAY,           # A later call can send another pause.
+    'get_output': {'destructiveHint': (False, True)},  # clear=true consumes retained output.
+    'get_stop_context': _VALUE_FETCH,        # Default expands locals via variables.
+    'get_variables': _VALUE_FETCH,           # DAP expansion can execute getters.
+    'analyze_collection': _VALUE_FETCH,      # Owner admission and value fetch before sampling.
+    'summarize_object': _VALUE_FETCH,         # Owner admission and recursive value fetches.
+    'get_exception_context': _VALUE_FETCH,   # Inner exception traversal can evaluate expressions.
+    'evaluate_expression': _OPEN_WORLD,      # Arbitrary debuggee code.
+    'quick_evaluate': {**_OPEN_WORLD, **_NO_REPLAY},  # Another pause/evaluate/resume attempt.
+    'attach_debug': _OPEN_WORLD,             # Targets an existing OS process.
+    'start_debug': _OPEN_WORLD,              # Must account for launch and optional build.
+    'restart_debug': _OPEN_WORLD,            # Can retire, rebuild, and launch a process.
+    'create_snapshot': _OPEN_WORLD,          # Capture fetches values, not just retained metadata.
+    'set_variable': _OPEN_WORLD,             # Delegates a supplied value to the adapter without a passive-write guarantee.
+}
+
+
+def compare_annotations(released, native, modern, frozen):
+    require(released == frozen, 'reference annotations differ')
+    require(native == modern, 'native annotation catalogs differ between dialects')
+    raw_delta, effective_delta, contract_delta = {}, [], {}
+    for name in sorted(released.keys() & native.keys()):
+        reference, candidate = released[name], native[name]
+        if reference != candidate:
+            raw_delta[name] = {'reference': reference, 'candidate': candidate}
+        left, right = effective_annotations(reference), effective_annotations(candidate)
+        observed = {flag: (left.get(flag), right.get(flag)) for flag in sorted(left.keys() | right.keys())
+                    if flag not in left or flag not in right or left[flag] != right[flag]}
+        if observed:
+            effective_delta.append(name)
+        expected = _ANNOTATION_CHANGES.get(name, {})
+        if observed != expected:
+            contract_delta[name] = {'expected': expected, 'observed': observed}
+    return {
+        'missingTools': sorted(released.keys() - native.keys()),
+        'extraTools': sorted(native.keys() - released.keys()),
+        'annotationDifferences': raw_delta,
+        'effectiveAnnotationDifferences': effective_delta,
+        'annotationContractDifferences': contract_delta,
+        'stateChangeDifferences': state_change_differences(native),
+        'retainedReadDifferences': sorted((RETAINED_READS - native.keys()) | (RETAINED_READS & raw_delta.keys())),
+    }
 
 
 def compare(peers):
@@ -191,12 +252,10 @@ def compare(peers):
         facts[side] = records['legacy']['observation']
     require(facts['reference']['tools'] == {n:t.get('outputSchema') for n,t in frozen.items()}, 'reference catalog differs')
     released, native = annotations['reference', 'legacy'], annotations['candidate', 'legacy']
-    require(released == {name: tool.get('annotations') for name, tool in frozen.items()}, 'reference annotations differ')
-    require(native == annotations['candidate', 'modern'], 'native annotation catalogs differ between dialects')
+    annotation_comparison = compare_annotations(released, native, annotations['candidate', 'modern'],
+                                                {name: tool.get('annotations') for name, tool in frozen.items()})
     candidate = facts['candidate']['tools']
     require(set(native) == set(candidate), 'descriptor and annotation inventories differ')
-    hint_delta = {name: {'reference': released[name], 'candidate': native[name]}
-                  for name in sorted(released.keys() & native.keys()) if native[name] != released[name]}
     schema_delta = sorted(n for n in set(candidate) | set(expected) if candidate.get(n) != expected.get(n))
     require('error' in peers['reference']['modern']['observation'].get('discovery', {}), 'unexpected wheel modern negotiation')
     modern = peers['candidate']['modern']['observation']
@@ -240,8 +299,4 @@ def compare(peers):
     return {'schemaDifferences': schema_delta, 'encodingDifferences': differences, 'calls': rows,
             'promptArgumentErrors': prompt_errors,
             **({'promptArgumentContainerErrors': container_errors} if container_errors else {}),
-            'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected),
-            'annotationDifferences': hint_delta, 'stateChangeDifferences': state_change_differences(native),
-            'effectiveAnnotationDifferences': [name for name, pair in hint_delta.items()
-                                               if effective_annotations(pair['reference']) != effective_annotations(pair['candidate'])],
-            'retainedReadDifferences': sorted((RETAINED_READS - native.keys()) | (RETAINED_READS & hint_delta.keys()))}
+            'typedDescriptors': sorted(expected), **annotation_comparison}

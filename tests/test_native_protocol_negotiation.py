@@ -235,6 +235,20 @@ def test_list_replay_follows_the_returned_cursor_and_preserves_absent_hints():
         replay(frames)
 
 
+@pytest.mark.parametrize('modern', (False, True))
+def test_annotation_catalog_refuses_non_boolean_flags(modern):
+    from tests.native_protocol_encoding import META as ENCODING_META, listed_annotations
+
+    messages = {
+        ('sent', 1): {'method': 'tools/list', 'params': {'_meta': ENCODING_META} if modern else {}},
+        ('received', 1): {'jsonrpc': '2.0', 'result': {'tools': [
+            {'name': 'configure_exceptions', 'annotations': {'idempotentHint': 0}},
+        ]}},
+    }
+    with pytest.raises(ValueError, match='invalid annotation flag value'):
+        listed_annotations(messages, modern)
+
+
 def test_effective_annotations_do_not_hide_safety_or_display_changes():
     from tests.native_protocol_encoding import effective_annotations as effective
     assert effective(None) == effective({'openWorldHint': True, 'destructiveHint': True,
@@ -267,6 +281,80 @@ def test_breakpoint_configuration_is_bounded_but_not_promised_repeatable():
     for bad_hint in (None, {'openWorldHint': False, 'idempotentHint': True}):
         assert names <= set(state_change_differences(dict.fromkeys(names, bad_hint)))
     assert names.isdisjoint(state_change_differences(dict.fromkeys(names, {'openWorldHint': False})))
+
+
+@pytest.fixture
+def encoding_catalogs():
+    from tests.native_protocol_qualification import CATALOG
+
+    tools = json.loads(CATALOG.read_text(encoding='utf-8'))['catalog']['tools']
+    wheel = {name: tool.get('annotations') for name, tool in tools.items()}
+    native = copy.deepcopy(wheel)
+    for name in ('analyze_collection', 'attach_debug', 'create_snapshot', 'get_stop_context', 'get_variables',
+                 'restart_debug', 'set_variable', 'start_debug', 'summarize_object'):
+        native[name] = None
+    for name in ('add_breakpoint', 'add_function_breakpoint', 'configure_exceptions', 'pause_execution'):
+        native[name] = {'openWorldHint': False}
+    for name in ('evaluate_expression', 'get_exception_context', 'quick_evaluate'):
+        native[name] = {'destructiveHint': True, 'idempotentHint': False, 'readOnlyHint': False}
+    native['get_output'] = {'destructiveHint': True, 'openWorldHint': False}
+    native['run_runtime_smoke'] = {'destructiveHint': True, 'openWorldHint': False}
+    return wheel, native
+
+
+def test_annotation_comparison_keeps_advisory_and_raw_only_differences(encoding_catalogs):
+    from tests.native_protocol_encoding import compare_annotations
+
+    wheel, native = encoding_catalogs
+    result = compare_annotations(wheel, native, copy.deepcopy(native), wheel)
+    assert result['annotationContractDifferences'] == {}
+    assert result['stateChangeDifferences'] == []
+    assert result['missingTools'] == result['extraTools'] == []
+    assert result['annotationDifferences']['configure_exceptions'] == {
+        'reference': {'idempotentHint': True, 'openWorldHint': False}, 'candidate': {'openWorldHint': False},
+    }
+    assert 'run_runtime_smoke' in result['annotationDifferences']
+    assert 'run_runtime_smoke' not in result['effectiveAnnotationDifferences']
+
+
+@pytest.mark.parametrize('name, hints, field', [
+    ('get_progress', {'readOnlyHint': False}, 'annotationContractDifferences'),
+    ('configure_exceptions', {'openWorldHint': False, 'idempotentHint': True}, 'annotationContractDifferences'),
+    ('get_output', {'openWorldHint': True}, 'annotationContractDifferences'),
+    ('add_tracepoint', {'openWorldHint': False, 'idempotentHint': True}, 'stateChangeDifferences'),
+    ('add_function_breakpoint', None, 'stateChangeDifferences'),
+])
+def test_annotation_comparison_reports_regressions(encoding_catalogs, name, hints, field):
+    from tests.native_protocol_encoding import compare_annotations
+
+    wheel, native = encoding_catalogs
+    native[name] = hints
+    result = compare_annotations(wheel, native, copy.deepcopy(native), wheel)
+    assert name in result[field]
+
+
+def test_annotation_comparison_checks_exact_inventory_and_absent_source_descriptor(encoding_catalogs):
+    from tests.native_protocol_encoding import compare_annotations
+
+    wheel, native = encoding_catalogs
+    del native['add_breakpoint']
+    native['extra_tool'] = None
+    result = compare_annotations(wheel, native, copy.deepcopy(native), wheel)
+    assert result['missingTools'] == ['add_breakpoint']
+    assert result['extraTools'] == ['extra_tool']
+    assert 'add_breakpoint' in result['stateChangeDifferences']
+
+
+def test_annotation_comparison_rejects_changed_reference_and_native_dialect(encoding_catalogs):
+    from tests.native_protocol_encoding import compare_annotations
+
+    wheel, native = encoding_catalogs
+    changed = {**wheel, 'configure_exceptions': {'openWorldHint': False}}
+    with pytest.raises(ValueError, match='reference annotations differ'):
+        compare_annotations(changed, native, copy.deepcopy(native), wheel)
+    changed = {**native, 'attach_debug': {'openWorldHint': False}}
+    with pytest.raises(ValueError, match='between dialects'):
+        compare_annotations(wheel, native, changed, wheel)
 
 
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
