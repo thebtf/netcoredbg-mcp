@@ -219,7 +219,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                                "physical-click", "minimized-click-corrective", "element-gestures",
                                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
                                                "owned-text-long-batch", "fallback-text-shortcut") else
-                        "minimized-click" if card == "NCD-031" and env.get("PARITY_POINTER_CASE") == "minimized-click" else
+                        env["PARITY_POINTER_CASE"] if card == "NCD-031" and env.get("PARITY_POINTER_CASE") in
+                        ("minimized-click", "fallback-pointer-comparison") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))
@@ -431,6 +432,17 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                                       fixture_journal=fixture_samples)
                         lifetime_frames = require_single_lifetime(originals, origins)
                         save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
+                    if stamp["journey"] == "fallback-pointer-comparison":
+                        from .native_fallback_pointer_consumer import replay
+                        from .native_window_discovery_consumer import normalize
+
+                        journals = []
+                        for kind in ("fixture", "decoy"):
+                            with (output / f"{label}-{kind}-witnesses.jsonl").open(encoding="utf-8") as samples:
+                                journals.append(list(map(json.loads, samples)))
+                        restored = replay(load(output / f"{label}-wire.json"), *journals)
+                        live = {case["case"]: case for row in observed.rows.values() for case in row["facts"]["cases"]}
+                        require(normalize(restored) == live, f"{label}: original fallback replay differs from capture")
                     if boundary_diagnostic:
                         save_boundary_diagnostic(output, label, side,
                             {key: {"facts": row["facts"], "calls": row["raw"]} for key, row in observed.rows.items()})
