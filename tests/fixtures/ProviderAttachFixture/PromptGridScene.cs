@@ -22,7 +22,7 @@ internal sealed class PromptGridScene
     private readonly ConditionalWeakTable<DataGridRow, ContainerIdentity> _containerIds = new();
     private int _nextContainerId;
     private int _selectionChanges;
-    private (long Packet, int Item, int Container)? _targetDown;
+    private (long Packet, int Item, int Container, int? Column)? _targetDown;
 
     internal PromptGridScene(Panel panel, PointerScene pointer)
     {
@@ -73,8 +73,16 @@ internal sealed class PromptGridScene
             _pointer.LeftDownSequence(e.Timestamp) is not long packet || e.OriginalSource is not DependencyObject source)
             return;
         var row = ItemsControl.ContainerFromElement(_grid, source) as DataGridRow;
-        if (row is not null && ReferenceEquals(row, TargetContainer()) && ReferenceEquals(row.Item, _target))
-            _targetDown = (packet, ItemId((GridItem)row.Item), ContainerId(row));
+        if (row is null || !ReferenceEquals(row, TargetContainer()) || !ReferenceEquals(row.Item, _target))
+            return;
+        int? column = null;
+        for (var node = source; node is Visual && node != row; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is not DataGridCell cell) continue;
+            column = cell.Column.DisplayIndex;
+            break;
+        }
+        _targetDown = (packet, ItemId((GridItem)row.Item), ContainerId(row), column);
     }
 
     internal JsonObject Observe()
@@ -106,6 +114,7 @@ internal sealed class PromptGridScene
                 ["packetSeq"] = down.Packet,
                 ["itemId"] = down.Item,
                 ["containerId"] = down.Container,
+                ["column"] = down.Column,
             } : null,
         };
     }

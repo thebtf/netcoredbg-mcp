@@ -53,7 +53,7 @@ def recorded_grid(tmp_path):
         grid = {"automationId": "CueDataGrid", "rowCount": 160, "gridInstance": 1, "target": row,
                 "selectionChanges": int(clicked), "selectedItemId": 151 if clicked else None,
                 "selectedRowNames": ["Virtual row 150"] if clicked else [],
-                "targetPointerDown": {"itemId": 151, "containerId": 7, "packetSeq": 1} if clicked else None}
+                "targetPointerDown": {"itemId": 151, "containerId": 7, "packetSeq": 1, "column": 0} if clicked else None}
         packets = [{"seq": i, "kind": kind, "signature": 0x4E434442, "mapped": True, "right": False,
                     "left": i == 1, "screenX": 200, "screenY": 300, "clientX": 90, "clientY": 96, "dpi": 96}
                    for i, kind in enumerate(("left-down", "left-up"), 1)] if clicked else []
@@ -99,7 +99,8 @@ def recorded_grid(tmp_path):
                                            "value": "CueDataGrid_Row_150"}, {"realized": True,
          "element_id": "CueDataGrid_Row_150", "bounding_rect": {"x": 180, "y": 290, "width": 120, "height": 20}})
     sample("before-click", 2, target_visible=True)
-    tool(5, "ui_click", {"automation_id": "CueDataGrid_Row_150"}, {"clicked": True, "x": 200, "y": 300})
+    tool(5, "ui_click", {"automation_id": "CueDataGrid_Row_150"},
+         {"clicked": True, "automationId": "CueDataGrid_Row_150", "method": "MouseClick", "x": 200, "y": 300})
     sample("before-stop", 3, target_visible=True, clicked=True)
     tool(6, "stop_debug", {}, {"success": True}, state="idle")
     clean = {"exit_code": 0, "forced": False, "remaining_observed_processes": 0}
@@ -119,6 +120,42 @@ def test_exact_grid_example_binds_wire_row_packets_and_cleanup(recorded_grid):
     assert result["observedHit"] == "direct-provider-cell"
     assert [packet["kind"] for packet in result["signedPackets"]] == ["left-down", "left-up"]
     assert result["stopRequestId"] == 6
+
+
+@pytest.fixture
+def recorded_text_leaf(recorded_grid):
+    sample = recorded_grid[1][1]["observation"]["promptGridPoint"]
+    cell = sample["rawHitAncestry"][0]
+    sample["rawHitAncestry"].insert(0, {"runtimeId": [4, 5], "bounds": cell["bounds"],
+                                      "kind": "Text", "class": "TextBlock", "framework": "WPF",
+                                      "keyboardFocusable": False, "patterns": [10021], "hasRawChild": False})
+    sample["cell"] = {**cell, "readOnly": True, "invoke": False, "selectionItem": False}
+    return recorded_grid
+
+
+def test_accepts_direct_passive_text_of_the_clicked_cell(recorded_text_leaf):
+    assert replay(*recorded_text_leaf)["observedHit"] == "direct-provider-cell-text"
+
+
+@pytest.mark.parametrize("change", [
+    lambda sample: sample["rawHitAncestry"][0].update(keyboardFocusable=True),
+    lambda sample: sample["rawHitAncestry"][0].update(keyboardFocusable=None),
+    lambda sample: sample["rawHitAncestry"][0]["patterns"].append(10000),
+    lambda sample: sample["rawHitAncestry"][0].update(hasRawChild=True),
+    lambda sample: sample["rawHitAncestry"][0].update(kind="Edit", **{"class": "TextBox"}),
+    lambda sample: sample["rawHitAncestry"].insert(1, {**sample["rawHitAncestry"][0], "runtimeId": [4, 6]}),
+    lambda sample: sample["rawHitAncestry"][0].update(runtimeId=sample["cell"]["runtimeId"]),
+    lambda sample: sample["cell"].update(runtimeId=[4, 6]),
+    lambda sample: sample["cell"].update(readOnly=None),
+    lambda sample: sample["cell"].update(readOnly=False),
+    lambda sample: sample["cell"].update(invoke=True),
+    lambda sample: sample["cell"].update(selectionItem=True),
+])
+def test_rejects_independent_or_unverified_text_hit(recorded_text_leaf, change):
+    sample = recorded_text_leaf[1][1]["observation"]["promptGridPoint"]
+    change(sample)
+    with pytest.raises(ValueError, match="not a direct provider cell"):
+        replay(*recorded_text_leaf)
 
 
 def test_grid_oracle_writes_only_read_command_and_keeps_receiver_sample(tmp_path, recorded_grid):
@@ -145,6 +182,7 @@ def test_grid_oracle_refuses_unpublished_receiver_sample(tmp_path, recorded_grid
     ((1, 1, "observation", "virtualGrid", "target", "name"), "Different row", "wrong grid or original row data"),
     ((1, 2, "observation", "virtualGrid", "selectedItemId"), 152, "select the original row once"),
     ((1, 2, "observation", "virtualGrid", "targetPointerDown", "packetSeq"), 2, "did not reach the original row"),
+    ((1, 2, "observation", "virtualGrid", "targetPointerDown", "column"), 1, "did not reach the sampled cell"),
     ((1, 2, "observation", "pointer", "packets", 0, "signature"), 0, "did not reach the original row"),
     ((1, 2, "observation", "pointer", "packets", 0, "kind"), "move", "missing physical click packet pair"),
     ((1, 2, "decoy", "virtualGrid", "selectionChanges"), 1, "decoy grid received an action"),

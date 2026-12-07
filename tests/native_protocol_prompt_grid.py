@@ -23,6 +23,7 @@ TITLE = "# Debugging WPF / Avalonia / WinForms Apps"
 HEADING = "### Worked example A: Realize a virtualized row and click it"
 GRID, ROW, INDEX = "CueDataGrid", "CueDataGrid_Row_150", 150
 LABELS = ("before-realize", "before-click", "before-stop")
+SYNCHRONIZED_INPUT_PATTERN_ID = 10021
 PROFILE = {"NATIVE_DISCOVERY_VIRTUAL_GRID": "1", "NATIVE_DISCOVERY_POINTER": "1",
            "NATIVE_DISCOVERY_PROMPT_GRID": "1"}
 
@@ -126,8 +127,9 @@ def replay(frames, samples, processes, retirement, program, oracle_dir):
     require(realized.body.get("realized") is True and realized.body.get("element_id") == ROW
             and isinstance(bounds, dict) and all(type(bounds.get(key)) is int for key in ("x", "y", "width", "height"))
             and bounds["width"] > 0 and bounds["height"] > 0, "public realization did not reach the literal row")
-    require(clicked.body.get("clicked") is True and clicked.body.get("method") != "InvokePattern",
-            "public click did not succeed outside InvokePattern")
+    require(clicked.body.get("clicked") is True and clicked.body.get("method") == "MouseClick"
+            and clicked.body.get("automationId") == ROW,
+            "public click did not succeed outside InvokePattern for the literal row")
 
     own = [sample["observation"] for sample in samples]
     bound = state(own[0], required=("main",))
@@ -167,14 +169,20 @@ def replay(frames, samples, processes, retirement, program, oracle_dir):
     require([packet["kind"] for packet in packets] == ["left-down", "left-up"], "missing physical click packet pair")
     down, up = packets
     point = (down["screenX"], down["screenY"], down["clientX"], down["clientY"])
+    sampled_point = own[1].get("promptGridPoint")
+    observed_hit = _point_hit(sampled_point, identity, clicked.body, point[:2])
+    actual_down = after["targetPointerDown"]
+    require(isinstance(actual_down, dict) and (observed_hit == "exact-row"
+            or exact_json(actual_down.get("column"), sampled_point["providerColumn"])),
+            "signed button input did not reach the sampled cell")
+    receiver_down = {"packetSeq": down["seq"], "itemId": row["itemId"],
+                     "containerId": row["containerId"], "column": actual_down.get("column")}
     require(all(packet["signature"] == SIGNATURE and packet["mapped"] is True and packet["right"] is False
                 and packet["dpi"] == middle["dpi"] == last["dpi"] > 0 for packet in packets)
             and down["left"] is True and up["left"] is False
             and point == (up["screenX"], up["screenY"], up["clientX"], up["clientY"])
-            and exact_json(after["targetPointerDown"], {"packetSeq": down["seq"], "itemId": row["itemId"],
-                                                        "containerId": row["containerId"]}),
-            "signed button input did not reach the original row container")
-    observed_hit = _point_hit(own[1].get("promptGridPoint"), identity, clicked.body, point[:2])
+            and exact_json(after["targetPointerDown"], receiver_down),
+            "signed button input did not reach the original row container and sampled cell")
     require(type(retirement["frameCount"]) is int and positions[-1] < retirement["frameCount"] <= len(frames)
             and exact_json(retirement["target"], {"pid": identity[0], "processStartTicks": identity[1],
                                                    "hwnd": identity[2]})
@@ -207,11 +215,31 @@ def _point_hit(sample, identity, clicked, point):
         rect = node["bounds"]
         return rect["x"] <= point[0] < rect["x"] + rect["width"] and rect["y"] <= point[1] < rect["y"] + rect["height"]
 
-    require(len(ancestry) >= 4 and ancestry[1]["runtimeId"] == row["runtimeId"]
-            and ancestry[2]["runtimeId"] == grid["runtimeId"]
+    def kind(node):
+        return node["kind"], node["class"], node["framework"]
+
+    text_hit = kind(hit) == ("Text", "TextBlock", "WPF")
+    cell_depth = int(text_hit)
+    require(len(ancestry) >= 4 + cell_depth, "UIA hit is not a direct provider cell of the original row")
+    cell, raw_row, raw_grid = ancestry[cell_depth:cell_depth + 3]
+    require(raw_row["runtimeId"] == row["runtimeId"] and raw_grid["runtimeId"] == grid["runtimeId"]
             and sample["rowParent"] == sample.get("selectionContainer") == sample.get("containingGrid") == grid["runtimeId"]
-            and (hit["kind"], hit["class"], hit["framework"]) == ("Custom", "DataGridCell", "WPF")
+            and kind(cell) == ("Custom", "DataGridCell", "WPF")
             and sample.get("providerRow") == INDEX < sample["gridRows"]
             and type(sample.get("providerColumn")) is int and 0 <= sample["providerColumn"] < sample["gridColumns"]
-            and all(contains(node) for node in (row, grid, hit)), "UIA hit is not a direct provider cell of the original row")
-    return "direct-provider-cell"
+            and all(contains(node) for node in (row, grid, cell)), "UIA hit is not a direct provider cell of the original row")
+    if not text_hit:
+        return "direct-provider-cell"
+
+    observed_cell = sample.get("cell")
+    patterns = hit.get("patterns")
+    require(sample["source"] == "provider" and isinstance(observed_cell, dict)
+            and all(exact_json(observed_cell.get(key), cell[key]) for key in cell)
+            and observed_cell.get("readOnly") is True and observed_cell.get("invoke") is False
+            and observed_cell.get("selectionItem") is False
+            and all(hit["runtimeId"] != node["runtimeId"] for node in ancestry[1:]) and contains(hit)
+            and hit.get("keyboardFocusable") is False and hit.get("hasRawChild") is False
+            and isinstance(patterns, list)
+            and all(type(pattern) is int and pattern == SYNCHRONIZED_INPUT_PATTERN_ID for pattern in patterns),
+            "UIA hit is not a direct provider cell or passive text of the original row")
+    return "direct-provider-cell-text"

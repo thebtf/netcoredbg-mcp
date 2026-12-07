@@ -110,6 +110,8 @@ async def capture_grid(source_sha, paths, workspace, output, proof):
     result = replay(load(output / f"{label}-wire.json"), [load(path) for path in sample_paths.values()],
                     load(output / f"{label}-processes.json"), load(retirement_path), program, oracle)
     save(output / f"{label}-replay.json", result)
+    require(result["observedHit"] == "direct-provider-cell-text",
+            "the literal grid did not exercise the passive text hit")
     return result
 
 

@@ -179,40 +179,68 @@ internal static class NativeOwnedSelectorClick
             (Cell is null ? fresh.Cell is null : fresh.Cell is { } cell && Cell.Matches(cell));
     }
 
-    private sealed record RowCell(AutomationElement Grid, int[] GridId, Rectangle GridBounds, AutomationElement Hit,
-        int[] HitId, Rectangle CellBounds, int Row, int Column, bool ProviderPoint)
+    private sealed record CellText(AutomationElement Element, int[] RuntimeId, Rectangle Bounds)
     {
+        internal bool Matches(CellText fresh) => Element.Equals(fresh.Element) &&
+            RuntimeId.AsSpan().SequenceEqual(fresh.RuntimeId) && Bounds == fresh.Bounds;
+    }
+
+    private sealed record RowCell(AutomationElement Grid, int[] GridId, Rectangle GridBounds, AutomationElement Cell,
+        int[] CellId, Rectangle CellBounds, int Row, int Column, bool ProviderPoint, CellText? Text)
+    {
+        internal int[] HitId => Text?.RuntimeId ?? CellId;
+
         internal bool Matches(RowCell fresh) => Grid.Equals(fresh.Grid) && GridId.AsSpan().SequenceEqual(fresh.GridId) &&
-            Hit.Equals(fresh.Hit) && GridBounds == fresh.GridBounds && CellBounds == fresh.CellBounds &&
-            Row == fresh.Row && Column == fresh.Column && ProviderPoint == fresh.ProviderPoint;
+            Cell.Equals(fresh.Cell) && CellId.AsSpan().SequenceEqual(fresh.CellId) &&
+            GridBounds == fresh.GridBounds && CellBounds == fresh.CellBounds &&
+            Row == fresh.Row && Column == fresh.Column && ProviderPoint == fresh.ProviderPoint &&
+            (Text is null ? fresh.Text is null : fresh.Text is { } text && Text.Matches(text));
     }
 
     private static RowCell? TryPinWpfRowCell(AutomationElement row, AutomationElement hit, Point point, bool providerPoint,
         Func<AutomationElement, bool> inRoot)
     {
-        if (!IsWpf(row, ControlType.DataItem, "DataGridRow") || !IsWpf(hit, ControlType.Custom, "DataGridCell") ||
-            !inRoot(hit) || !Visible(hit) || !row.Equals(hit.Parent) ||
+        if (!IsWpf(row, ControlType.DataItem, "DataGridRow")) return null;
+        var walker = row.Automation.TreeWalkerFactory.GetRawViewWalker();
+        var cell = hit;
+        CellText? text = null;
+        if (IsWpf(hit, ControlType.Text, "TextBlock"))
+        {
+            var textBounds = hit.BoundingRectangle;
+            // The stock peer can report synchronized input, which observes input without acting on the element.
+            if (!providerPoint || !inRoot(hit) || !Visible(hit) || !textBounds.Contains(point) ||
+                !hit.Properties.IsKeyboardFocusable.TryGetValue(out var focusable) || focusable ||
+                hit.GetSupportedPatterns().Any(pattern => pattern.Id != UIA_PatternIds.UIA_SynchronizedInputPatternId) ||
+                walker.GetFirstChild(hit) is not null || walker.GetParent(hit) is not { } parent ||
+                !inRoot(parent) || !IsWpf(parent, ControlType.Custom, "DataGridCell") || !row.Equals(walker.GetParent(parent)) ||
+                !parent.Patterns.Value.TryGetPattern(out var value) || !value.IsReadOnly.TryGetValue(out var readOnly) || !readOnly)
+                return null;
+            cell = parent;
+            text = new CellText(hit, NativeUiInvokeCommand.ReadRuntimeId(hit), textBounds);
+        }
+        if (!IsWpf(cell, ControlType.Custom, "DataGridCell") ||
+            !inRoot(cell) || !Visible(cell) || !row.Equals(cell.Parent) ||
             !row.Patterns.SelectionItem.TryGetPattern(out var selection) ||
             !selection.SelectionContainer.TryGetValue(out var grid) || grid is null || !inRoot(grid) ||
             !IsWpf(grid, ControlType.DataGrid, "DataGrid") || !Visible(grid) || !grid.Equals(row.Parent) ||
             !grid.Patterns.Grid.TryGetPattern(out var gridPattern) ||
             !gridPattern.RowCount.TryGetValue(out var rows) || !gridPattern.ColumnCount.TryGetValue(out var columns) ||
-            hit.FrameworkAutomationElement is not UIA3FrameworkAutomationElement uia ||
-            ReadInvoke(hit, out _) != Absent || uia.NativeElement.GetCurrentPattern(UIA_PatternIds.UIA_SelectionItemPatternId) is not null)
+            cell.FrameworkAutomationElement is not UIA3FrameworkAutomationElement uia ||
+            ReadInvoke(cell, out _) != Absent || uia.NativeElement.GetCurrentPattern(UIA_PatternIds.UIA_SelectionItemPatternId) is not null)
             return null;
 
         // Do not call Grid.GetItem: stock WPF scrolls and updates layout even on a lookup.
         var gridId = NativeUiInvokeCommand.ReadRuntimeId(grid);
-        var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
-        if (!hit.Patterns.GridItem.TryGetPattern(out var hitItem) || !Coordinates(hitItem, out var index, out var column) ||
+        var cellId = NativeUiInvokeCommand.ReadRuntimeId(cell);
+        if (text is not null && cellId.AsSpan().SequenceEqual(text.RuntimeId)) return null;
+        if (!cell.Patterns.GridItem.TryGetPattern(out var cellItem) || !Coordinates(cellItem, out var index, out var column) ||
             (row.Patterns.GridItem.TryGetPattern(out var rowItem) &&
              (!Coordinates(rowItem, out var rowIndex, out _) || rowIndex != index)))
             return null;
         var gridBounds = grid.BoundingRectangle;
-        var cellBounds = hit.BoundingRectangle;
+        var cellBounds = cell.BoundingRectangle;
         if (!gridBounds.Contains(point) || !cellBounds.Contains(point)) return null;
 
-        var walker = row.Automation.TreeWalkerFactory.GetRawViewWalker();
         int remaining = 256;
         bool found = false;
         for (var peer = walker.GetFirstChild(row); peer is not null; peer = walker.GetNextSibling(peer))
@@ -222,10 +250,10 @@ internal static class NativeOwnedSelectorClick
             if (!peer.Patterns.GridItem.TryGetPattern(out var peerItem) ||
                 !Coordinates(peerItem, out var peerRow, out var peerColumn) || peerRow != index) return null;
             if (peerColumn != column) continue;
-            if (found || !hit.Equals(peer) || !hitId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(peer))) return null;
+            if (found || !cell.Equals(peer) || !cellId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(peer))) return null;
             found = true;
         }
-        return found ? new RowCell(grid, gridId, gridBounds, hit, hitId, cellBounds, index, column, providerPoint) : null;
+        return found ? new RowCell(grid, gridId, gridBounds, cell, cellId, cellBounds, index, column, providerPoint, text) : null;
 
         bool Coordinates(FlaUI.Core.Patterns.IGridItemPattern item, out int itemRow, out int itemColumn)
         {

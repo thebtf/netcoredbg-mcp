@@ -47,18 +47,36 @@ internal static class PromptGridPointObservation
             var hit = automation.FromPoint(point);
             if (hit is null) { result["status"] = "no-hit"; return result; }
             if (!Owned(hit)) { result["status"] = "foreign-hit"; return result; }
-            if (hit.Patterns.GridItem.TryGetPattern(out var item))
-            {
-                if (item.ContainingGrid.TryGetValue(out var itemGrid)) result["containingGrid"] = Identity(itemGrid);
-                if (item.Row.TryGetValue(out var index)) result["providerRow"] = index;
-                if (item.Column.TryGetValue(out var column)) result["providerColumn"] = column;
-            }
             var walker = automation.TreeWalkerFactory.GetRawViewWalker();
+            var textHit = hit.ClassName == "TextBlock";
+            var cell = textHit ? walker.GetParent(hit) : hit;
+            if (cell is not null && Owned(cell) && cell.ClassName == "DataGridCell")
+            {
+                if (cell.Patterns.GridItem.TryGetPattern(out var item))
+                {
+                    if (item.ContainingGrid.TryGetValue(out var itemGrid)) result["containingGrid"] = Identity(itemGrid);
+                    if (item.Row.TryGetValue(out var index)) result["providerRow"] = index;
+                    if (item.Column.TryGetValue(out var column)) result["providerColumn"] = column;
+                }
+                var sample = Node(cell);
+                if (cell.Patterns.Value.TryGetPattern(out var value) && value.IsReadOnly.TryGetValue(out var readOnly))
+                    sample["readOnly"] = readOnly;
+                sample["invoke"] = cell.Patterns.Invoke.IsSupported;
+                sample["selectionItem"] = cell.Patterns.SelectionItem.IsSupported;
+                result["cell"] = sample;
+            }
             var ancestry = new JsonArray();
             result["rawHitAncestry"] = ancestry;
             for (var node = hit; node is not null && ancestry.Count < 16 && Owned(node); node = walker.GetParent(node))
             {
-                ancestry.Add(Node(node));
+                var sample = Node(node);
+                if (textHit && ancestry.Count == 0)
+                {
+                    if (node.Properties.IsKeyboardFocusable.TryGetValue(out var focusable)) sample["keyboardFocusable"] = focusable;
+                    sample["patterns"] = JsonSerializer.SerializeToNode(node.GetSupportedPatterns().Select(pattern => pattern.Id));
+                    sample["hasRawChild"] = walker.GetFirstChild(node) is not null;
+                }
+                ancestry.Add(sample);
                 if (node.Equals(root)) { result["status"] = "observed"; return result; }
             }
             result["status"] = "root-not-reached";
