@@ -44,7 +44,7 @@ run-name: >-
       inputs.card == 'NCD-042' && inputs.scope == 'preflight' && 'Output contracts without a desktop / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'output-stock' && 'Installed stock output / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'qualification' && 'Native replacement / NCD-042' ||
-      inputs.card == 'NCD-044' && inputs.scope == 'smoke-plan-files' && 'Installed smoke plan files / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-plan-files' && (inputs.mode == 'preflight' && 'Smoke plan guidance / NCD-044' || 'Installed smoke plan files / NCD-044') ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -1085,7 +1085,7 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-plan-files:
-    name: Installed smoke plan files / ${{ matrix.platform }}
+    name: ${{ inputs.mode == 'preflight' && 'Smoke plan guidance' || 'Installed smoke plan files' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && inputs.scope == 'smoke-plan-files'
     runs-on: ${{ matrix.image }}
     timeout-minutes: 18
@@ -1111,7 +1111,7 @@ jobs:
       - name: Exercise only native plan path contracts
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
+          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath|FullyQualifiedName~LegacyRuntimeSmoke_InvalidStepArgumentsReturnValidationErrors'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Retain the original focused results
@@ -1122,18 +1122,22 @@ jobs:
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
+        if: inputs.mode != 'preflight'
         with:
           python-version: "3.12"
       - name: Install isolated comparison dependencies
+        if: inputs.mode != 'preflight'
         run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
       - name: Check the diagnostic failure controls
+        if: inputs.mode != 'preflight'
         run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_plan_files.py
       - name: Validate and run plan files through the two installed MCP peers
+        if: inputs.mode != 'preflight'
         run: >-
           python -m tests.native_smoke_plan_files --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
           --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
       - name: Retain original plan sources, MCP frames and cleanup observations
-        if: always()
+        if: always() && inputs.mode != 'preflight'
         uses: actions/upload-artifact@v7
         with:
           name: installed-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

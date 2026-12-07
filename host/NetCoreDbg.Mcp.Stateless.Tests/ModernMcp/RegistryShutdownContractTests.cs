@@ -1577,6 +1577,8 @@ public sealed class RegistryShutdownContractTests
         Assert.False(File.Exists(marker));
         Assert.True(validation["data"]?["can_run"]?.GetValue<bool>());
         Assert.Equal(inline["data"]?["case_count"]?.GetValue<int>(), validation["data"]?["case_count"]?.GetValue<int>());
+        Assert.Equal("runtime_smoke_run_plan", Assert.Single(validation["next_actions"]!.AsArray())!.GetValue<string>());
+        Assert.Contains(inline["next_actions"]!.AsArray(), action => action?.GetValue<string>() == "run_runtime_smoke");
         Assert.Null(validation["data"]?["run_id"]);
         Assert.Equal("file", validation["data"]?["plan_source"]?["kind"]?.GetValue<string>());
         Assert.Equal(path, validation["data"]?["plan_source"]?["path"]?.GetValue<string>());
@@ -1604,6 +1606,7 @@ public sealed class RegistryShutdownContractTests
     [InlineData("outside.json", "plan_path validation failed")]
     [InlineData("missing.json", "plan_path read failed")]
     [InlineData("bad.json", "plan_path JSON parse failed")]
+    [InlineData("invalid-plan.json", "steps[0].args must be an object")]
     [InlineData("invalid-utf8.json", "plan_path UTF-8 decode failed")]
     [InlineData("bad.yml", "plan_path YAML parse failed")]
     [InlineData("list.yml", "plan_path YAML root must be an object")]
@@ -1619,6 +1622,8 @@ public sealed class RegistryShutdownContractTests
         await File.WriteAllTextAsync(marker, """{"run_id":"ready"}""");
         await File.WriteAllTextAsync(Path.Combine(scratch, "outside.json"), FileJsonSmokePlan(marker, "ready").ToJsonString());
         await File.WriteAllTextAsync(Path.Combine(root, "bad.json"), "{");
+        await File.WriteAllTextAsync(Path.Combine(root, "invalid-plan.json"),
+            """{"schema":"netcoredbg.runtime_smoke.v1","steps":[{"op":"ui.invoke","args":1}]}""");
         await File.WriteAllBytesAsync(Path.Combine(root, "invalid-utf8.json"), [0xc0, 0xaf]);
         await File.WriteAllTextAsync(Path.Combine(root, "bad.yml"), "schema: [");
         await File.WriteAllTextAsync(Path.Combine(root, "list.yml"), "- not an object");
@@ -1633,6 +1638,8 @@ public sealed class RegistryShutdownContractTests
             Assert.Null(response["data"]?["run_id"]);
             var messages = Assert.IsType<JsonArray>(response["data"]?["validation_errors"]);
             Assert.StartsWith(error, Assert.Single(messages)!.GetValue<string>());
+            if (tool == "runtime_smoke_validate_plan")
+                Assert.Equal(tool, Assert.Single(response["next_actions"]!.AsArray())!.GetValue<string>());
         }
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
@@ -1646,6 +1653,8 @@ public sealed class RegistryShutdownContractTests
         harness.EnableLegacyCompat();
         var plan = JsonNode.Parse("""{"schema":"netcoredbg.runtime_smoke.v1","steps":[{"op":"ui.invoke","args":1}]}""")!;
         var response = Content(await harness.CallLegacyAsync(tool, new JsonObject { ["plan"] = plan }, "smoke-invalid-args"));
+        if (tool == "runtime_smoke_validate_plan")
+            Assert.Equal(tool, Assert.Single(response["next_actions"]!.AsArray())!.GetValue<string>());
         Assert.Equal("INVALID_SETUP", response["data"]?["status"]?.GetValue<string>());
         Assert.False(response["data"]?["can_run"]?.GetValue<bool>());
         Assert.Contains(response["data"]?["validation_errors"]?.AsArray() ?? [], item => item?.GetValue<string>() == "steps[0].args must be an object");

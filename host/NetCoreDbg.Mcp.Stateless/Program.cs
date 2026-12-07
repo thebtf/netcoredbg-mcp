@@ -2279,9 +2279,13 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     var next = data["next_actions"] is JsonArray proposed
                         ? proposed.Select(static item => item!.GetValue<string>()).ToArray()
-                        : name == RuntimeSmokeValidatePlan && data["accepted_input"] is null
-                            ? new[] { "runtime_smoke_run_plan", "runtime_smoke_start", "run_runtime_smoke" }
-                        : (name == RuntimeSmokeValidatePlan || name == "runtime_smoke_run_plan" && data["run_id"] is null)
+                        : name == RuntimeSmokeValidatePlan
+                            ? data["can_run"]?.GetValue<bool>() != true
+                                ? new[] { RuntimeSmokeValidatePlan }
+                                : data["plan_source"]?["kind"]?.GetValue<string>() == "file"
+                                    ? new[] { "runtime_smoke_run_plan" }
+                                    : new[] { "runtime_smoke_run_plan", "runtime_smoke_start", "run_runtime_smoke" }
+                        : name == "runtime_smoke_run_plan" && data["run_id"] is null
                             ? new[] { "runtime_smoke_validate_plan", "runtime_smoke_run_plan" }
                         : name == "runtime_smoke_validate_probe" && data["can_run"]?.GetValue<bool>() == true
                             ? new[] { "runtime_smoke_run_probe", "runtime_smoke_validate_plan" }
@@ -2300,8 +2304,8 @@ internal static partial class Program
                     if (value.ValueKind != JsonValueKind.Object)
                     {
                         data = LegacyRuntimeSmokeValidation.ValidateNative(null);
-                        data["validation_errors"] = new JsonArray("provide exactly one runtime smoke plan input: plan or plan_path");
-                        data["accepted_input"] = new JsonObject { ["plan"] = "inline JSON object", ["plan_path"] = "path to a UTF-8 JSON or YAML object plan file" };
+                        data["validation_errors"] = new JsonArray("provide an inline runtime smoke plan object in plan");
+                        data["accepted_input"] = new JsonObject { ["plan"] = "inline JSON object" };
                     }
                     else
                     {
@@ -10287,7 +10291,7 @@ internal static partial class Program
                 Tool("ui_send_system_event", "Send a supported system event through the active UI backend.", """{"properties":{"event":{"title":"Event","type":"string"},"mode":{"default":"toggle","title":"Mode","type":"string"}},"required":["event"],"title":"ui_send_system_eventArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
                 Tool("runtime_smoke_validate_probe", "Validate a file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_run_probe", "Start a durable file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_plan", "Start a durable run for a supported native plan. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. agent_mode is blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_plan", "Start a durable native after-probe plan using file.json, output.since, output.field, or debug.evaluate. Evaluation can execute code. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. agent_mode is blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_result", "Get a retained native runtime-smoke result owned by this mux client.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned native runtime-smoke result; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_stop", "Cancel or join an owned native runtime-smoke run; an undrained run stays nonfinal.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
