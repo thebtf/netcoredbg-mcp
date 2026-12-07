@@ -77,13 +77,15 @@ internal static class NativeControlFocus
             if (mode == NativeForeground.Mode) return NativeForeground.Exchange(launch, req, Send, () => Read(id, out _));
             var tool = (string?)req["tool"];
             var scroll = tool == NativeProviderScroll.Tool;
-            var physical = tool == NativePhysicalClick.Tool;
+            var physical = NativePhysicalClick.IsTool(tool);
             if (req.Count != 9 || (string?)req["operation"] != "prepare_window_state" ||
-                tool is not ("ui_set_focus" or NativeProviderScroll.Tool or NativePhysicalClick.Tool) || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
+                tool != "ui_set_focus" && !scroll && !physical || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
                 (long?)req["hwnd"] != launch.RootHwnd || !req.ContainsKey("windowTitle") || req["windowTitle"] is not null ||
-                !req.ContainsKey("selectedWindow") || req[physical ? "physicalClick" : scroll ? "scrollSelector" : "focusSelector"] is not JsonObject args || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
+                !req.ContainsKey("selectedWindow") || req[physical ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : "focusSelector"] is not JsonObject args || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
+            var intent = physical ? NativePhysicalClick.ReadIntent(tool, args) : null;
+            if (physical && intent is null) return 1;
             int Fail(string reason) { Send(new JsonObject { ["status"] = "failed", ["message"] = reason }); return 0; }
-            if (!scroll && !physical && SelectorRefusal(args, primary) is { } reason) return Fail(reason);
+            if (!physical && !scroll && SelectorRefusal(args, primary) is { } reason) return Fail(reason);
             using var retained = Process.GetProcessById(launch.ProcessId);
             _ = retained.SafeHandle;
             var anchor = new IntPtr(launch.RootHwnd);
@@ -115,10 +117,15 @@ internal static class NativeControlFocus
                 return NativeProviderScroll.Exchange(args, automation, hwnd, launch.ProcessId, rootId, root,
                     window, SessionHolds, HoldsRoot, InPinnedRoot, Send, () => Read(id, out _));
             string? Arg(string key) => (string?)args[key] is { Length: > 0 } value ? value : null;
-            var autoId = Arg("automation_id"); var name = Arg("name"); var type = Arg("control_type"); var rootKey = Arg("root_id");
+            var criteria = intent is NativePhysicalClick.ElementGesture gesture ? gesture.Criteria :
+                new NativePhysicalClick.Selector(Arg("automation_id"), Arg("name"), Arg("control_type"), Arg("root_id"), Arg("xpath"));
+            var (autoId, name, type, rootKey, xpath) = criteria;
             var scopeIsWindow = autoId is null && name is null && type is null && rootKey is null;
+            var xpathRefusal = physical ? "This physical gesture requires an ordinary selector and an exact XPath attribute predicate." : XPathRefusal;
+            if (intent is NativePhysicalClick.ElementGesture && scopeIsWindow) return Fail(NativeUiFallbackDiscovery.EmptyCriteriaReason);
             string? attribute = null, attributeValue = null;
-            if (Arg("xpath") is { } xpath && !FlaUIBridge.Commands.ScopedDiscoveryXPath.TryReadExactAttributePredicate(xpath, out attribute, out attributeValue)) return Fail(XPathRefusal);
+            if (xpath is not null && (physical && autoId is null && name is null && type is null ||
+                !FlaUIBridge.Commands.ScopedDiscoveryXPath.TryReadExactAttributePredicate(xpath, out attribute, out attributeValue))) return Fail(xpathRefusal);
             string? refused = null;
             var missing = false;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
@@ -129,8 +136,8 @@ internal static class NativeControlFocus
                 missing = found.Outcome == NativeUiFallbackReader.SearchOutcome.Missing;
                 refused = found.Outcome switch
                 {
-                    NativeUiFallbackReader.SearchOutcome.Ambiguous => "The control selector is ambiguous; no focus was changed.",
-                    NativeUiFallbackReader.SearchOutcome.Unobservable => "The control selector could not be verified; no focus was changed.",
+                    NativeUiFallbackReader.SearchOutcome.Ambiguous => physical ? "The control selector is ambiguous." : "The control selector is ambiguous; no focus was changed.",
+                    NativeUiFallbackReader.SearchOutcome.Unobservable => physical ? "The control selector could not be verified." : "The control selector could not be verified; no focus was changed.",
                     _ when primary => $"FlaUI bridge error: Internal error: Element not found: automationId={a}, name={n}",
                     _ => NativeUiFallbackDiscovery.NotFoundReason(NativeUiFallbackDiscovery.CriteriaText(a, n, t)),
                 };
@@ -152,7 +159,7 @@ internal static class NativeControlFocus
                     attributeValue!, false, InPinnedRoot);
                 if (matches.Count == 1 && automation.CompareElements(ordinary, matches[0]) != 0) return ordinary;
                 missing = false;
-                refused = XPathRefusal;
+                refused = xpathRefusal;
                 return null;
             }
             bool InPinnedRoot(IUIAutomationElement element)
@@ -189,40 +196,115 @@ internal static class NativeControlFocus
                 activation = pair;
                 return true;
             }
-            if (physical)
+            if (intent is not null)
             {
-                if (!NativePhysicalClick.TryReadPermit(args, out var point, out var stealth, out var annotation)) return 1;
-                if (annotation is not null && (annotation.Hwnd != handle || annotation.ProcessId != launch.ProcessId))
+                if (intent is NativePhysicalClick.AnnotatedLeft { Mark: var permitMark } && (permitMark.Hwnd != handle || permitMark.ProcessId != launch.ProcessId))
                     return Fail("The annotation refers to a different process or window.");
                 bool HoldsClick() => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd);
-                bool HoldsAnnotation()
+                NativePhysicalClick.PinnedElement? PinElement(NativePhysicalClick.ElementGesture request)
                 {
-                    if (annotation is null || GetDpiForWindow(hwnd) != annotation.Dpi) return false;
+                    NativePhysicalClick.PinnedElement? Deny(string message) { Fail(message); return null; }
+                    if (!HoldsClick()) return Deny(NativePhysicalClick.Refused);
+                    var target = Resolve(root);
+                    if (target is null) return Deny(refused ?? "No matching control.");
+                    var idAtPrepare = target.GetRuntimeId();
+                    if (idAtPrepare is not { Length: > 0 and <= 64 } || !InPinnedRoot(target) ||
+                        target.CurrentIsOffscreen != 0 || target.CurrentIsEnabled == 0) return Deny(NativePhysicalClick.Refused);
+                    var box = target.CurrentBoundingRectangle;
+                    var bounds = new FlaUIBridge.Commands.NativeGestureObservation.Bounds(box.left, box.top, box.right, box.bottom);
+                    if (!bounds.IsUsable) return Deny(NativePhysicalClick.Refused);
+                    if (request.Cache is { } cached && (cached.Bounds != bounds || !cached.RuntimeId.AsSpan().SequenceEqual(idAtPrepare)))
+                        return Deny("The cached control changed. Refresh the window tree before retrying.");
+                    var (x, y) = request.Cache is not null ? bounds.CacheCenter :
+                        ((int)(((long)bounds.Left + bounds.Right) / 2), (int)(((long)bounds.Top + bounds.Bottom) / 2));
+                    var point = new NativePhysicalClick.PhysicalClick(x, y);
+                    var screen = new tagPOINT { x = point.X, y = point.Y };
+                    IUIAutomationElement? HitInTarget()
+                    {
+                        var hit = automation.ElementFromPoint(screen);
+                        if (hit is null || !InPinnedRoot(hit)) return null;
+                        var walker = automation.RawViewWalker;
+                        var local = hit;
+                        for (int depth = 0; depth < 64 && local is not null; depth++, local = walker.GetParentElement(local))
+                        {
+                            if (automation.CompareElements(target, local) != 0) return hit;
+                            if (local.CurrentIsKeyboardFocusable != 0 || automation.CompareElements(root, local) != 0) break;
+                        }
+                        return null;
+                    }
+                    var firstHit = HitInTarget();
+                    if (firstHit?.GetRuntimeId() is not { Length: > 0 and <= 64 } hitId)
+                        return Deny("The physical point does not hit the original control.");
+                    bool StillReceives()
+                    {
+                        try
+                        {
+                            var fresh = Resolve(root);
+                            if (fresh is null || !idAtPrepare.AsSpan().SequenceEqual(fresh.GetRuntimeId()) ||
+                                automation.CompareElements(target, fresh) == 0 || !InPinnedRoot(fresh) ||
+                                fresh.CurrentIsOffscreen != 0 || fresh.CurrentIsEnabled == 0) return false;
+                            var live = fresh.CurrentBoundingRectangle;
+                            return new FlaUIBridge.Commands.NativeGestureObservation.Bounds(live.left, live.top, live.right, live.bottom) == bounds &&
+                                HitInTarget() is { } hit && hitId.AsSpan().SequenceEqual(hit.GetRuntimeId()) && automation.CompareElements(firstHit, hit) != 0;
+                        }
+                        catch (COMException) { return false; }
+                    }
+                    return new NativePhysicalClick.PinnedElement(point, idAtPrepare, StillReceives);
+                }
+                NativePhysicalClick.PinnedElement? PinAnnotation(NativePhysicalClick.AnnotatedLeft request)
+                {
+                    var mark = request.Mark;
+                    var point = mark.Bounds.Center;
+                    (IUIAutomationElement Hit, IUIAutomationElement Mark)? FindHit()
+                    {
+                        if (GetDpiForWindow(hwnd) != mark.Dpi) return null;
+                        var hit = automation.ElementFromPoint(new tagPOINT { x = point.X, y = point.Y });
+                        if (hit is null) return null;
+                        var walker = automation.RawViewWalker;
+                        var local = hit;
+                        for (var depth = 0; depth < 64 && local is not null; depth++, local = walker.GetParentElement(local))
+                        {
+                            if (local.CurrentProcessId != launch.ProcessId) return null;
+                            var native = new IntPtr(local.CurrentNativeWindowHandle);
+                            if (native != IntPtr.Zero && GetAncestor(native, 2) != hwnd) return null;
+                            var runtimeId = local.GetRuntimeId();
+                            if (mark.RuntimeId.AsSpan().SequenceEqual(runtimeId))
+                            {
+                                var box = local.CurrentBoundingRectangle;
+                                return mark.Bounds == new NativePhysicalClick.WindowRect(box.left, box.top, box.right, box.bottom) &&
+                                    local.CurrentIsEnabled != 0 && local.CurrentIsOffscreen == 0 && InPinnedRoot(local) ? (hit, local) : null;
+                            }
+                            if (local.CurrentIsKeyboardFocusable != 0 || rootId.AsSpan().SequenceEqual(runtimeId)) return null;
+                        }
+                        return null;
+                    }
                     try
                     {
-                        var element = automation.ElementFromPoint(new tagPOINT { x = point.X, y = point.Y });
-                        var walker = automation.RawViewWalker;
-                        for (var depth = 0; depth < 64 && element is not null; depth++, element = walker.GetParentElement(element))
+                        if (FindHit() is { } first && first.Hit.GetRuntimeId() is { Length: > 0 and <= 64 } hitId)
                         {
-                            if (element.CurrentProcessId != launch.ProcessId) return false;
-                            var native = new IntPtr(element.CurrentNativeWindowHandle);
-                            if (native != IntPtr.Zero && GetAncestor(native, 2) != hwnd) return false;
-                            var runtimeId = element.GetRuntimeId();
-                            if (annotation.RuntimeId.AsSpan().SequenceEqual(runtimeId))
+                            bool StillReceives()
                             {
-                                var box = element.CurrentBoundingRectangle;
-                                return annotation.Bounds == new NativePhysicalClick.WindowRect(box.left, box.top, box.right, box.bottom) &&
-                                    element.CurrentIsEnabled != 0 && element.CurrentIsOffscreen == 0 && InPinnedRoot(element);
+                                try
+                                {
+                                    return FindHit() is { } live && hitId.AsSpan().SequenceEqual(live.Hit.GetRuntimeId()) &&
+                                        automation.CompareElements(first.Hit, live.Hit) != 0 && automation.CompareElements(first.Mark, live.Mark) != 0;
+                                }
+                                catch (COMException) { return false; }
                             }
-                            if (rootId.AsSpan().SequenceEqual(runtimeId)) return false;
+                            return new NativePhysicalClick.PinnedElement(point, mark.RuntimeId, StillReceives);
                         }
-                        return false;
                     }
-                    catch (COMException) { return false; }
+                    catch (COMException) { }
+                    Fail("The annotated mark or its receiver changed; no click was dispatched.");
+                    return null;
                 }
-                return NativePhysicalClick.Exchange(point, stealth, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
-                    () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero),
-                    annotation is null ? null : new NativePhysicalClick.AnnotationDispatch(args, annotation.WindowBounds, HoldsAnnotation));
+                return NativePhysicalClick.Exchange(intent, request => request switch
+                {
+                    NativePhysicalClick.ElementGesture gestureRequest => PinElement(gestureRequest),
+                    NativePhysicalClick.AnnotatedLeft annotationRequest => PinAnnotation(annotationRequest),
+                    _ => throw new InvalidOperationException(),
+                }, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
+                    () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
             }
             var minimized = primary && IsIconic(hwnd);
             var element = minimized ? null : Resolve(root);

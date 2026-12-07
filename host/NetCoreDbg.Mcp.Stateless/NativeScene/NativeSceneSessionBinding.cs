@@ -190,7 +190,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             ["hwnd"] = frame.Hwnd.ToString(CultureInfo.InvariantCulture),
             ["runtimeId"] = JsonSerializer.SerializeToNode(frame.RootRuntimeId),
         };
-        return ChangeControlAsync(NativePhysicalClick.Tool, permit.ToWire(stealth), selected, null, AnnotationCurrent, handoff, token);
+        return ChangeControlAsync(NativePhysicalClick.AnnotatedTool, permit.ToWire(stealth), selected, null, AnnotationCurrent, handoff, token);
     }
 
     internal Task<JsonObject> ChangeControlAsync(string tool, JsonObject selector, JsonObject? selected, InitialStateRoot? initial,

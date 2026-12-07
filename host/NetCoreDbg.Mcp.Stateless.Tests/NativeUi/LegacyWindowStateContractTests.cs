@@ -268,35 +268,66 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
-    [InlineData(false, 2U, true, "failed", 0, 0)]
-    [InlineData(true, 0U, true, "failed", 1, 0)]
-    [InlineData(true, 2U, true, "complete", 1, 0)]
-    [InlineData(true, 1U, true, "unknown", 1, 1)]
-    [InlineData(true, 1U, false, "unknown", 1, 1)]
-    public void PhysicalClick_OnlyAcceptedDownOwnsASingleRelease(bool admit, uint accepted, bool released, string outcome, int batches, int releases)
+    [InlineData(2U, false, 2U, true, "failed", 0, 0)]
+    [InlineData(2U, true, 0U, true, "failed", 1, 0)]
+    [InlineData(2U, true, 2U, true, "complete", 1, 0)]
+    [InlineData(2U, true, 1U, true, "unknown", 1, 1)]
+    [InlineData(2U, true, 1U, false, "unknown", 1, 1)]
+    [InlineData(4U, false, 4U, true, "failed", 0, 0)]
+    [InlineData(4U, true, 0U, true, "failed", 1, 0)]
+    [InlineData(4U, true, 1U, true, "unknown", 1, 1)]
+    [InlineData(4U, true, 2U, true, "unknown", 1, 0)]
+    [InlineData(4U, true, 3U, true, "unknown", 1, 1)]
+    [InlineData(4U, true, 3U, false, "unknown", 1, 1)]
+    [InlineData(4U, true, 4U, true, "complete", 1, 0)]
+    public void PhysicalClick_OnlyAcceptedDownOwnsASingleRelease(uint size, bool admit, uint accepted, bool released, string outcome, int batches, int releases)
     {
         var type = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativePhysicalClick", true)!;
-        var point = Activator.CreateInstance(type.GetNestedType("PhysicalClick", BindingFlags.NonPublic)!, -2048, 56)!;
+        var expected = JsonNode.Parse(size == 2 ? """{"clicked":true,"position":{"x":-2048,"y":56}}""" :
+            """{"double_clicked":true,"method":"element_search"}""")!.AsObject();
+        Func<JsonObject> complete = () => expected;
         var submitted = 0;
         var releaseAttempts = 0;
         Func<bool> valid = () => admit;
         Func<uint> submit = () => { submitted++; return accepted; };
         Func<bool> release = () => { releaseAttempts++; return released; };
-        var result = (JsonObject)type.GetMethod("Dispatch", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [point, valid, submit, release])!;
+        var result = (JsonObject)type.GetMethod("Dispatch", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [size, valid, submit, release, complete])!;
         Assert.Equal(batches, submitted);
         Assert.Equal(releases, releaseAttempts);
         Assert.Equal(outcome, (string?)result["status"]);
         if (outcome == "complete")
-            Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"clicked":true,"position":{"x":-2048,"y":56}}"""), result["data"]));
+            Assert.True(JsonNode.DeepEquals(expected, result["data"]));
         else
             Assert.Null(result["data"]);
         if (releases > 0) Assert.Equal(released, (bool?)result["releaseAccepted"]);
+    }
+
+    [Theory]
+    [InlineData("none", true)]
+    [InlineData("wrong-runtime-id", false)]
+    [InlineData("wrong-position", false)]
+    [InlineData("wrong-gesture", false)]
+    public void PhysicalClick_CachedGestureRequiresTheOriginalPreparedElementAndPoint(string altered, bool expected)
+    {
+        var type = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativePhysicalClick", true)!;
+        var request = JsonNode.Parse("""{"tool":"ui_right_click","gestureSelector":{"selector":{"automation_id":"Original"},"cache":{"runtimeId":[1,7],"left":-2083,"top":140,"right":-2078,"bottom":164}}}""");
+        var ready = JsonNode.Parse("""{"physicalGesture":{"tool":"ui_right_click","receiver":333,"x":-2081,"y":152,"elementRuntimeId":[1,7]}}""")!.AsObject();
+        switch (altered)
+        {
+            case "wrong-runtime-id": ready["physicalGesture"]!["elementRuntimeId"]![1] = 8; break;
+            case "wrong-position": ready["physicalGesture"]!["x"] = -2080; break;
+            case "wrong-gesture": ready["physicalGesture"]!["tool"] = "ui_double_click"; break;
+        }
+        Assert.Equal(expected, (bool)type.GetMethod("MatchesPrepared", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [request, ready])!);
     }
 
     [WindowsPipeTheory]
     [InlineData("altered-point")]
     [InlineData("altered-mark")]
     [InlineData("missing-mark")]
+    [InlineData("coordinate-with-mark")]
+    [InlineData("annotation-without-mark")]
     [InlineData("cancel-before-commit")]
     [InlineData("no-reply-after-commit")]
     [InlineData("annotation-no-reply-after-commit")]
@@ -311,9 +342,10 @@ public sealed class LegacyWindowStateContractTests
             null, [key, TimeSpan.FromSeconds(4)], null)!;
         using var helper = System.Diagnostics.Process.GetCurrentProcess();
         var permit = new JsonObject { ["x"] = -300, ["y"] = 29, ["stealth"] = true };
-        if (scenario is "altered-mark" or "missing-mark" or "annotation-no-reply-after-commit" or "annotation-complete")
+        var annotated = scenario is "altered-mark" or "missing-mark" or "annotation-no-reply-after-commit" or "annotation-complete" or "annotation-without-mark";
+        if (annotated && scenario != "annotation-without-mark" || scenario == "coordinate-with-mark")
             permit["annotation"] = JsonNode.Parse("""{"Generation":2,"ProcessId":41,"Hwnd":42,"RuntimeId":[42,7],"Bounds":{"Left":-310,"Top":20,"Right":-289,"Bottom":38},"WindowBounds":{"Left":-500,"Top":10,"Right":50,"Bottom":60},"Dpi":96}""");
-        var request = new JsonObject { ["tool"] = "ui_click_at", ["operation"] = "prepare_window_state",
+        var request = new JsonObject { ["tool"] = annotated ? "ui_click_annotated" : "ui_click_at", ["operation"] = "prepare_window_state",
             ["selectedWindow"] = Window(7), ["physicalClick"] = permit.DeepClone() };
         Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) =>
         {

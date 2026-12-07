@@ -65,7 +65,7 @@ def diagnostic_profiles(selection):
 
 def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
     require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
-                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click"),
+                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click", "element-gestures"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
@@ -74,6 +74,10 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     if candidate_slice == "physical-click":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click_at",),
                 "physical click requires only the installed native primary WPF route")
+    if candidate_slice == "element-gestures":
+        require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and
+                tuple(tools) == ("ui_right_click", "ui_double_click"),
+                "element gestures require only the installed native primary WPF route")
     if reference_frameworks is None:
         reference_frameworks = () if candidate_slice else frameworks
     require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
@@ -182,7 +186,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     assembled_diagnostic = {"wpf-assembled": "assembled-wpf-diagnostic", "avalonia-assembled": "assembled-avalonia-diagnostic"}
     stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
-                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click") else
+                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click", "element-gestures") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))
@@ -411,10 +415,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     require(label not in errors, f"{label}: theme proof interrupted; no further fixture may start: {errors}")
             if profile == "primary" and "reference" in sides:
                 primary_reference[framework] = sides["reference"]
-            if candidate_slice in ("duplicate-ids", None) and "candidate" in sides and framework not in reference_frameworks:
+            if candidate_slice in ("duplicate-ids", "element-gestures", None) and "candidate" in sides and framework not in reference_frameworks:
                 captured = sides["candidate"].rows
-                if candidate_slice == "duplicate-ids":
-                    require(set(captured) == {"tool:" + name for name in tools}, "incomplete duplicate-action observations")
+                if candidate_slice is not None:
+                    require(set(captured) == {"tool:" + name for name in tools}, "incomplete candidate-only receiver evidence")
                 save(output / f"{cell}-{candidate_slice or 'candidate'}.json",
                      {key: {"calls": row["raw"], "facts": row["facts"]} for key, row in captured.items()})
             elif candidate_slice and "candidate" in sides:
