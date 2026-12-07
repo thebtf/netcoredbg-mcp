@@ -417,9 +417,11 @@ internal static class LegacyRuntimeSmokeValidation
     private static void Status(string prefix, JsonNode? status, List<string> errors) { if (status is not null && !Statuses.Contains(Str(status))) errors.Add($"{prefix}.status must be one of: {string.Join(", ", Statuses)}"); }
     private static void ProbeName(string path, JsonNode? value, List<string> errors) { if (value is not null && !Probes.Contains(Str(value))) errors.Add($"{path} must be one of: {string.Join(", ", Probes)}"); }
     private static void Blocked(string prefix, JsonObject obj, List<string> errors) { foreach (var key in new[] { "reason", "requested", "accepted", "next_step" }) if (obj[key] is null || Eq(obj[key], "")) errors.Add($"{prefix}.{key} is required for BLOCKED"); }
+    internal static bool OmitsDiagnosticField(string key) => Omitted.Contains(key);
+
     internal static void ValidateDiagnosticEvidence(JsonNode? node, string path, List<string> errors)
     {
-        if (node is JsonObject obj) foreach (var item in obj) { var p = path + "." + item.Key; if (Omitted.Contains(item.Key)) errors.Add($"{p} must be omitted or summarized"); ValidateDiagnosticEvidence(item.Value, p, errors); }
+        if (node is JsonObject obj) foreach (var item in obj) { var p = path + "." + item.Key; if (OmitsDiagnosticField(item.Key)) errors.Add($"{p} must be omitted or summarized"); ValidateDiagnosticEvidence(item.Value, p, errors); }
         else if (node is JsonArray list) for (var i = 0; i < list.Count; i++) ValidateDiagnosticEvidence(list[i], $"{path}[{i}]", errors);
     }
     private static void Oracle(JsonObject payload, List<string> errors)

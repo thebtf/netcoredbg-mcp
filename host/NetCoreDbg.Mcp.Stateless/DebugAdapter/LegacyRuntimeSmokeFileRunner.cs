@@ -811,18 +811,25 @@ internal static class LegacyRuntimeSmokeFileRunner
                     baselineResult["status"] = status;
                     baselineResult["reason"] = reason;
                 }
+                finally
+                {
+                    var baselineCleanup = baselineResult["cleanup"]!.AsObject();
+                    if (cancellationToken.IsCancellationRequested || status == "IMPASSE")
+                        foreach (var attempt in baselineCleanup["attempted"]!.AsArray())
+                            cleanup["attempted"]!.AsArray().Add(attempt?.DeepClone());
+                    if (Text(baselineCleanup["status"]) == "FAIL")
+                    {
+                        cleanup["status"] = "FAIL";
+                        cleanup["failures"]!.AsArray().Add(new JsonObject
+                        {
+                            ["kind"] = "baseline.cleanup", ["reason"] = "baseline cleanup failed",
+                            ["failures"] = baselineCleanup["failures"]?.DeepClone(),
+                        });
+                    }
+                }
                 result["baseline"] = baselineResult;
                 if (effect?.DiagnosticLaunch is { } diagnosticLaunch)
                     result["diagnostic_launch"] = diagnosticLaunch.Contract.DeepClone();
-                if (baselineResult["cleanup"] is JsonObject baselineCleanup && Text(baselineCleanup["status"]) == "FAIL")
-                {
-                    cleanup["status"] = "FAIL";
-                    cleanup["failures"]!.AsArray().Add(new JsonObject
-                    {
-                        ["kind"] = "baseline.cleanup", ["reason"] = "baseline cleanup failed",
-                        ["failures"] = baselineCleanup["failures"]?.DeepClone(),
-                    });
-                }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (baselineResult["blocked"] is { } blocked)
                 {
@@ -1389,64 +1396,76 @@ internal static class LegacyRuntimeSmokeFileRunner
     {
         var steps = result["steps"]!.AsArray();
         List<LegacyFixtureRestoreRequest>? restored = null;
-        foreach (var step in baseline)
+        bool completed = false;
+        try
         {
-            checkDeadline();
-            JsonObject data;
-            if (step is BaselineLaunchStep launch)
+            foreach (var step in baseline)
             {
-                (JsonObject? observed, string? error, LegacySmokeAppDiagnostics.LaunchSource? diagnostics) =
-                    await ExecuteBaselineLaunchAsync(launch, effect, executionToken).ConfigureAwait(false);
-                if (observed is not null && diagnostics is not null) effect!.DiagnosticLaunch = diagnostics;
-                data = observed is not null ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = observed }
-                    : new JsonObject
-                    {
-                        ["status"] = "BLOCKED",
-                        ["reason"] = error ?? "launch failed",
-                        ["requested"] = new JsonObject { ["adapter"] = "launch" },
-                        ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("launch") },
-                        ["next_step"] = "Connect a service adapter for launch."
-                    };
-                if (diagnostics is not null) data["diagnostic_launch"] = diagnostics.Contract.DeepClone();
-            }
-            else if (step is BaselineControlStep control)
-            {
-                data = await ExecuteHeadlessActionAsync(control.Action, executionToken).ConfigureAwait(false);
-            }
-            else if (step is BaselineRestoreStep restore)
-            {
-                data = await RestoreFixtureAsync(fixtures, restore.Request, admit: true, executionToken).ConfigureAwait(false);
-                if (Text(data["status"]) == "PASS") (restored ??= []).Add(restore.Request);
-            }
-            else
-            {
-                var hygiene = ((BaselineHygieneStep)step).Hygiene;
-                data = effect?.BaselineHygiene is { } executeHygiene
-                    ? await executeHygiene(hygiene, executionToken).ConfigureAwait(false)
-                    : new JsonObject { ["status"] = "BLOCKED", ["reason"] = "hygiene service unavailable" };
-            }
-            var status = Text(data["status"]) ?? "PASS";
-            var outcome = new JsonObject { ["id"] = step.Id, ["kind"] = step.Kind, ["status"] = status, ["result"] = data };
-            steps.Add(outcome);
-            if (status == "PASS") continue;
+                checkDeadline();
+                JsonObject data;
+                if (step is BaselineLaunchStep launch)
+                {
+                    (JsonObject? observed, string? error, LegacySmokeAppDiagnostics.LaunchSource? diagnostics) =
+                        await ExecuteBaselineLaunchAsync(launch, effect, executionToken).ConfigureAwait(false);
+                    if (observed is not null && diagnostics is not null) effect!.DiagnosticLaunch = diagnostics;
+                    data = observed is not null ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = observed }
+                        : new JsonObject
+                        {
+                            ["status"] = "BLOCKED",
+                            ["reason"] = error ?? "launch failed",
+                            ["requested"] = new JsonObject { ["adapter"] = "launch" },
+                            ["accepted"] = new JsonObject { ["adapter_names"] = new JsonArray("launch") },
+                            ["next_step"] = "Connect a service adapter for launch."
+                        };
+                    if (diagnostics is not null) data["diagnostic_launch"] = diagnostics.Contract.DeepClone();
+                }
+                else if (step is BaselineControlStep control)
+                {
+                    data = await ExecuteHeadlessActionAsync(control.Action, executionToken).ConfigureAwait(false);
+                }
+                else if (step is BaselineRestoreStep restore)
+                {
+                    data = await RestoreFixtureAsync(fixtures, restore.Request, admit: true, executionToken).ConfigureAwait(false);
+                    if (Text(data["status"]) == "PASS") (restored ??= []).Add(restore.Request);
+                }
+                else
+                {
+                    var hygiene = ((BaselineHygieneStep)step).Hygiene;
+                    data = effect?.BaselineHygiene is { } executeHygiene
+                        ? await executeHygiene(hygiene, executionToken).ConfigureAwait(false)
+                        : new JsonObject { ["status"] = "BLOCKED", ["reason"] = "hygiene service unavailable" };
+                }
+                var status = Text(data["status"]) ?? "PASS";
+                var outcome = new JsonObject { ["id"] = step.Id, ["kind"] = step.Kind, ["status"] = status, ["result"] = data };
+                steps.Add(outcome);
+                if (status == "PASS") continue;
 
-            result["status"] = "BLOCKED";
-            result["reason"] = "baseline setup failed";
-            result["failed_step_id"] = step.Id;
-            result["failed_step"] = outcome.DeepClone();
-            var baselineCleanup = Cleanup();
-            if (restored is not null)
-                for (int index = restored.Count - 1; index >= 0; index--)
-                    await RestoreCleanupAsync(fixtures, restored[index], admit: false, baselineCleanup).ConfigureAwait(false);
-            result["cleanup"] = baselineCleanup;
-            result["blocked"] = new JsonObject
+                result["status"] = "BLOCKED";
+                result["reason"] = "baseline setup failed";
+                result["failed_step_id"] = step.Id;
+                result["failed_step"] = outcome.DeepClone();
+                result["blocked"] = new JsonObject
+                {
+                    ["reason"] = "baseline setup failed",
+                    ["requested"] = new JsonObject { ["step_id"] = step.Id, ["kind"] = step.Kind },
+                    ["accepted"] = new JsonObject { ["baseline_step_kinds"] = new JsonArray(BaselineControlKind, BaselineHygieneKind, BaselineRestoreKind, BaselineLaunchKind) },
+                    ["next_step"] = "Fix the failing baseline step before running cases."
+                };
+                return;
+            }
+            if (restored is not null) checkDeadline();
+            completed = true;
+        }
+        finally
+        {
+            if (!completed && (restored is not null || result.ContainsKey("blocked")))
             {
-                ["reason"] = "baseline setup failed",
-                ["requested"] = new JsonObject { ["step_id"] = step.Id, ["kind"] = step.Kind },
-                ["accepted"] = new JsonObject { ["baseline_step_kinds"] = new JsonArray(BaselineControlKind, BaselineHygieneKind, BaselineRestoreKind, BaselineLaunchKind) },
-                ["next_step"] = "Fix the failing baseline step before running cases."
-            };
-            break;
+                var baselineCleanup = Cleanup();
+                if (restored is not null)
+                    for (int index = restored.Count - 1; index >= 0; index--)
+                        await RestoreCleanupAsync(fixtures, restored[index], admit: false, baselineCleanup).ConfigureAwait(false);
+                result["cleanup"] = baselineCleanup;
+            }
         }
     }
 
@@ -1661,7 +1680,12 @@ internal static class LegacyRuntimeSmokeFileRunner
         foreach (var row in after.Concat(before).OfType<JsonObject>())
         {
             int rank = Text(row["status"]) switch { "FAIL" => 3, "BLOCKED" => 2, "IMPASSE" => 1, "PASS" => 0, _ => 2 };
-            if (rank > failureRank || row["outcome_unknown"]?.GetValue<bool>() == true)
+            if (row["outcome_unknown"]?.GetValue<bool>() == true)
+            {
+                selectedFailure = row;
+                break;
+            }
+            if (rank > failureRank)
             {
                 failureRank = rank;
                 selectedFailure = row;
@@ -1930,8 +1954,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 if (observation.TryGetPropertyValue("value", out var selected))
                 {
                     if (current == "PASS") comparable.Add(id, selected);
-                    observation.Remove("value");
-                    source["value"] = selected;
+                    source["value"] = ProjectOracleValue(selected);
                 }
                 string classification = current switch
                 {
@@ -2000,7 +2023,9 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
         else if (disagree)
         {
-            value["source_values"] = new JsonObject(comparable.Select(pair => KeyValuePair.Create(pair.Key, pair.Value?.DeepClone())));
+            value["source_values"] = new JsonObject(sources.OfType<JsonObject>()
+                .Where(source => comparable.ContainsKey(Text(source["id"])!))
+                .Select(source => KeyValuePair.Create(Text(source["id"])!, source["value"]?.DeepClone())));
             result["reason"] = disagreement;
             result["classification"] = disagreement;
             result["accepted"] = new JsonObject { ["source_values"] = "all comparable source values agree" };
@@ -2025,6 +2050,21 @@ internal static class LegacyRuntimeSmokeFileRunner
                 : new JsonObject { ["omitted_fields"] = new JsonArray(field) };
         }
         return result;
+    }
+
+    private static JsonNode? ProjectOracleValue(JsonNode? value)
+    {
+        if (value is JsonObject document)
+        {
+            var projected = new JsonObject();
+            foreach (var (key, item) in document)
+                if (!LegacyRuntimeSmokeValidation.OmitsDiagnosticField(key))
+                    projected[key] = ProjectOracleValue(item);
+            return projected;
+        }
+        if (value is JsonArray array)
+            return new JsonArray(array.Select(ProjectOracleValue).ToArray());
+        return value?.DeepClone();
     }
 
     internal static JsonObject BoundDiagnosticEvidence(JsonObject value, JsonObject limits)
