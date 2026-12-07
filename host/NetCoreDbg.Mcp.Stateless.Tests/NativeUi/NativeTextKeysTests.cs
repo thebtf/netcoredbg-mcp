@@ -32,18 +32,88 @@ public sealed class NativeTextKeysTests
     [InlineData("""{"keys":["",""],"delay_ms":2147483647}""", 0L)]
     [InlineData("""{"keys":["","a",""],"delay_ms":2147483647}""", 0L)]
     [InlineData("""{"keys":["a","b"],"delay_ms":0}""", 0L)]
+    [InlineData("""{"keys":["{DOWN}{DOWN}","","雪","{ENTER}"],"delay_ms":0}""", 60L)]
+    [InlineData("""{"keys":["{DOWN}","{ENTER}"],"delay_ms":5}""", 30L)]
+    [InlineData("""{"keys":["{DOWN}","{ENTER}"],"delay_ms":40}""", 40L)]
+    [InlineData("""{"keys":["{DOWN}{DOWN}","b","c"],"delay_ms":2147476147}""", null)]
     [InlineData("""{"keys":["a","b"],"delay_ms":-2147483648}""", 0L)]
     [InlineData("""{"keys":["a","b","c"],"delay_ms":2147476147}""", 4294952294L)]
     [InlineData("""{"keys":["a","b","c"],"delay_ms":2147476148}""", null)]
     [InlineData("""{"keys":["a","b","c","d"],"delay_ms":2147483647}""", null)]
     public void BatchWait_BudgetsOnlyActualIntervalsWithinTimerRange(string json, long? waitMs)
     {
-        var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!;
-        object?[] parameters = [arguments, TimeSpan.FromSeconds(15), null];
-        var accepted = (bool)Contract.GetMethod("TryGetBatchWait", Static)!.Invoke(null, parameters)!;
-        Assert.Equal(waitMs.HasValue, accepted);
+        var plan = Parse("ui_send_keys_batch", true, json);
+        Assert.Equal(waitMs, ScheduledWait(plan));
         if (waitMs is { } expected)
-            Assert.Equal(TimeSpan.FromMilliseconds(expected), (TimeSpan)parameters[2]!);
+        {
+            long actual = 0;
+            Execute(plan, () => { }, (_, _) => false, (_, _, _) => { }, ms => actual += ms);
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    [Theory]
+    [InlineData("ui_send_keys_batch", 334, 9990)]
+    [InlineData("ui_send_keys_batch", 335, 10020)]
+    [InlineData("ui_send_keys", 501, 15000)]
+    [InlineData("ui_send_keys_focused", 501, 15000)]
+    public void NamedKeys_BudgetEveryWaitBeforeTheNextPacket(string tool, int count, int expectedMs)
+    {
+        var keys = string.Concat(Enumerable.Repeat("{DOWN}", count));
+        var json = tool == "ui_send_keys_batch"
+            ? JsonSerializer.Serialize(new { keys = new[] { keys }, delay_ms = 0 })
+            : JsonSerializer.Serialize(new { keys });
+        var plan = Parse(tool, true, json);
+        Assert.Equal((long?)expectedMs, ScheduledWait(plan));
+        var packets = 0;
+        var waits = 0;
+        Execute(plan, () => { }, (_, _) => false, (encoding, key, up) =>
+        {
+            Assert.Equal(("VirtualKey", (ushort)0x28, packets % 2 != 0), (encoding, key, up));
+            Assert.Equal(packets / 2, waits);
+            packets++;
+        }, ms =>
+        {
+            Assert.Equal(30, ms);
+            Assert.Equal(2 * (waits + 1), packets);
+            waits++;
+        });
+        Assert.Equal(count * 2, packets);
+        Assert.Equal(count - 1, waits);
+    }
+
+    [Theory]
+    [InlineData(true, "^+s雪", "11+ 2B+ 2B- 11- 73+ 73- 96EA+ 96EA-", 0)]
+    [InlineData(false, "^+s雪", "11+ 10+ 53+ 53- 10- 11- wait:30 96EA+ 96EA-", 30)]
+    [InlineData(false, "^(Ss)雪", "11+ 10+ 53+ 53- 10- wait:30 53+ 53- 11- wait:30 96EA+ 96EA-", 60)]
+    [InlineData(false, "^(s)", "11+ 53+ 53- 11-", 0)]
+    public void Shortcut_WaitsOnTheResolvedEncodingBeforeMoreInput(bool primary, string keys, string expected, int expectedMs)
+    {
+        var plan = Parse("ui_send_keys", primary, JsonSerializer.Serialize(new { keys }));
+        var events = new List<string>();
+        Execute(plan, () => { }, (_, _) => false, (_, key, up) => events.Add($"{key:X2}{(up ? '-' : '+')}"),
+            ms => events.Add($"wait:{ms}"), ShortcutLayout);
+        Assert.Equal(expected.Split(' '), events);
+        Assert.Equal((long?)expectedMs, ScheduledWait(plan));
+    }
+
+    [Fact]
+    public void Batch_DoesNotWaitAfterTheLastDeliverablePacket()
+    {
+        var plan = Parse("ui_send_keys_batch", false, """{"keys":["{DOWN}","^",""],"delay_ms":8000}""");
+        var events = new List<string>();
+        Execute(plan, () => { }, (_, _) => false, (encoding, key, up) => events.Add(Packet(encoding, key, up)),
+            ms => events.Add($"wait:{ms}"));
+        Assert.Equal(new[] { "VirtualKey:0028:down", "VirtualKey:0028:up" }, events);
+        Assert.Equal(0L, ScheduledWait(plan));
+    }
+
+    private static long? ScheduledWait(object plan)
+    {
+        object?[] parameters = [TimeSpan.FromSeconds(15), null];
+        var accepted = (bool)plan.GetType().GetMethod("TryGetScheduledWait", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(plan, parameters)!;
+        return accepted ? ((TimeSpan)parameters[1]!).Ticks / TimeSpan.TicksPerMillisecond : null;
     }
 
     [Theory]

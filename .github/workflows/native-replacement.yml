@@ -8,6 +8,7 @@ run-name: >-
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'text-keys-timing' && 'Keyboard timing without a desktop / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-text-long-batch' && 'Installed long keyboard batch / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'fallback-text-shortcut' && 'Installed fallback shortcut commands / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-text-keys' && 'Installed owned text keys / NCD-032' ||
@@ -132,6 +133,7 @@ on:
             scoped-keys-boundary,
             owned-text-keys,
             owned-text-long-batch,
+            text-keys-timing,
             fallback-text-shortcut,
             provider-fields,
             provider-reads,
@@ -1576,8 +1578,8 @@ jobs:
           PY
 
   theme-recovery:
-    name: Theme recovery / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && (inputs.scope == 'preflight' || inputs.scope == 'theme-effects')
+    name: ${{ inputs.scope == 'text-keys-timing' && 'Keyboard timing' || 'Theme recovery' }} / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && contains(fromJSON('["preflight","theme-effects","text-keys-timing"]'), inputs.scope)
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -1589,9 +1591,15 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: Exercise theme recovery without a desktop
+        if: inputs.scope != 'text-keys-timing'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ThemeRecoveryTests'
+      - name: Exercise keyboard schedules and timer admission without a desktop
+        if: inputs.scope == 'text-keys-timing'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~NativeTextKeysTests'
 
   clipboard-preflight:
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'

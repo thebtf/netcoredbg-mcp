@@ -1108,14 +1108,13 @@ internal static partial class Program
                 ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
                 : name == NativePhysicalClick.DragTool && args.TryGetValue("speed_ms", out var duration)
                     ? 15 + duration.GetInt32() / 1000d : 15);
-            var scheduledWait = TimeSpan.Zero;
-            if (name == NativeTextKeys.Batch && !NativeTextKeys.TryGetBatchWait(args, deadline, out scheduledWait))
-                return LegacyError(NativeTextKeys.BatchTimerRefusal, state);
+            var textKeys = NativeTextKeys.IsTool(name);
+            var started = textKeys ? Stopwatch.GetTimestamp() : 0;
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
-            using var cancellation = monitorRead || NativeTextKeys.IsTool(name)
+            using var cancellation = monitorRead || textKeys
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            if (name != "ui_monitor_wait") cancellation.CancelAfter(deadline + scheduledWait);
+            if (name != "ui_monitor_wait") cancellation.CancelAfter(deadline);
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
                 Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
@@ -1175,12 +1174,23 @@ internal static partial class Program
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
-                if (NativeTextKeys.IsTool(name))
+                if (textKeys)
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    var keyInput = NativeTextKeys.Arguments(name, args, slot.LegacyStealthEffective);
+                    TimeSpan scheduledWait;
+                    try
+                    {
+                        var plan = NativeTextKeys.Parse(name, binding.ActionsUseConfiguredBridge, keyInput);
+                        if (!plan.TryGetScheduledWait(deadline, out scheduledWait))
+                            return LegacyError(NativeTextKeys.TimerRefusal, state);
+                    }
+                    catch (ArgumentException error) { return LegacyError(error.Message, state); }
+                    var remaining = deadline - Stopwatch.GetElapsedTime(started);
+                    if (remaining <= TimeSpan.Zero) return LegacyError("The keyboard delivery deadline expired before dispatch.", state);
+                    cancellation.CancelAfter(remaining + scheduledWait);
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                    var input = NativeTextKeys.Arguments(name, args, slot.LegacyStealthEffective);
-                    var reply = await binding.SendTextKeysAsync(name, input, scope.WindowExplicitlySelected ? scope.Window : null,
+                    var reply = await binding.SendTextKeysAsync(name, keyInput, scope.WindowExplicitlySelected ? scope.Window : null,
                         scope.InitialStateWindow, Current, Handoff, cancellation.Token, scheduledWait).ConfigureAwait(false);
                     return (string?)reply["status"] switch
                     {

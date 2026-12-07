@@ -14,8 +14,10 @@ internal static class NativeTextKeys
 {
     internal const string Targeted = "ui_send_keys", Focused = "ui_send_keys_focused", Batch = "ui_send_keys_batch";
     internal const string Uncertain = "Keyboard delivery may have sent a prefix; do not automatically retry.";
-    internal const string BatchTimerRefusal = "The keyboard batch delay exceeds the supported operation timer range.";
+    internal const string TimerRefusal = "The keyboard batch delay exceeds the supported operation timer range.";
     private const int DefaultBatchDelay = 50;
+    private const int VirtualKeySettle = 30;
+    private const int FlashSettle = 30;
     private const long MaxTimerMilliseconds = uint.MaxValue - 1L;
     internal const string TargetedSchema = """{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"keys":{"title":"Keys","type":"string"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"required":["keys"],"title":"ui_send_keysArguments","type":"object"}""";
     internal const string FocusedSchema = """{"properties":{"keys":{"title":"Keys","type":"string"}},"required":["keys"],"title":"ui_send_keys_focusedArguments","type":"object"}""";
@@ -23,11 +25,24 @@ internal static class NativeTextKeys
 
     private static readonly Key[] LayoutModifiers = [new(0x10), new(0x11), new(0x12)];
 
-    internal readonly record struct Stroke(Key Key, char? LayoutCharacter = null, int RequiredModifiers = 0);
-    internal sealed record Chord(Key[] Modifiers, Stroke[] Keys);
-    internal sealed record Entry(string Rendered, List<Chord> Chords);
-    internal sealed record Plan(string Tool, bool Primary, bool Flash, string[] Source, int Delay, Entry[] Entries)
+    internal readonly record struct Stroke(Key Key, char? LayoutCharacter = null, int RequiredModifiers = 0, int WaitBefore = 0)
     {
+        internal bool IsVirtual => LayoutCharacter.HasValue || Key.Encoding != Encoding.Unicode;
+    }
+
+    internal sealed record Chord(Key[] Modifiers, Stroke[] Keys, int WaitBefore = 0);
+    internal sealed record Entry(string Rendered, List<Chord> Chords, int WaitBefore = 0);
+    internal sealed record Plan(string Tool, bool Primary, bool Flash, string[] Source, int Delay, Entry[] Entries,
+        int FlashWait, long ScheduledMilliseconds)
+    {
+        internal bool TryGetScheduledWait(TimeSpan baseTimeout, out TimeSpan wait)
+        {
+            wait = TimeSpan.Zero;
+            if (ScheduledMilliseconds > MaxTimerMilliseconds - baseTimeout.TotalMilliseconds) return false;
+            wait = TimeSpan.FromMilliseconds(ScheduledMilliseconds);
+            return true;
+        }
+
         internal bool RequiresLayout => !Primary && Entries.Any(entry =>
             entry.Chords.Any(chord => chord.Keys.Any(stroke => stroke.LayoutCharacter.HasValue)));
 
@@ -65,20 +80,6 @@ internal static class NativeTextKeys
             _ => false,
         });
 
-    internal static bool TryGetBatchWait(Dictionary<string, JsonElement> args, TimeSpan baseTimeout, out TimeSpan wait)
-    {
-        wait = TimeSpan.Zero;
-        var delay = BatchDelay(args);
-        if (delay <= 0) return true;
-        var nonempty = 0;
-        foreach (var entry in args["keys"].EnumerateArray())
-            if (!entry.ValueEquals(string.Empty)) nonempty++;
-        var milliseconds = (long)Math.Max(0, nonempty - 1) * delay;
-        if (milliseconds > MaxTimerMilliseconds - baseTimeout.TotalMilliseconds) return false;
-        wait = TimeSpan.FromMilliseconds(milliseconds);
-        return true;
-    }
-
     private static int BatchDelay(Dictionary<string, JsonElement> args) =>
         args.TryGetValue("delay_ms", out var delay) ? delay.GetInt32() : DefaultBatchDelay;
 
@@ -102,8 +103,43 @@ internal static class NativeTextKeys
         var source = tool == Batch
             ? input["keys"] is JsonArray array ? array.Select(Text).ToArray() : throw new ArgumentException("Invalid key batch.")
             : new[] { Text(input["keys"]) };
-        return new Plan(tool, primary, primary && flash, source, delay,
-            source.Where(s => s.Length > 0).Select(s => ParseEntry(s, primary)).ToArray());
+        var entries = source.Where(s => s.Length > 0).Select(s => ParseEntry(s, primary)).ToArray();
+        var flashWait = primary && flash && selector.Count != 0 && entries.Any(entry => entry.Chords.Count != 0) ? FlashSettle : 0;
+        return new Plan(tool, primary, primary && flash, source, delay, entries, flashWait,
+            checked(Schedule(entries, delay) + flashWait));
+    }
+
+    private static long Schedule(Entry[] entries, int delay)
+    {
+        long total = 0;
+        var pendingSettle = 0;
+        int TakeWait(int minimum = 0)
+        {
+            var wait = Math.Max(minimum, pendingSettle);
+            total = checked(total + wait);
+            pendingSettle = 0;
+            return wait;
+        }
+
+        var lastInput = Array.FindLastIndex(entries, entry => entry.Chords.Count != 0);
+        for (var i = 0; i <= lastInput; i++)
+        {
+            var entry = entries[i];
+            if (i > 0 && delay > 0) entries[i] = entry with { WaitBefore = TakeWait(delay) };
+            for (var j = 0; j < entry.Chords.Count; j++)
+            {
+                var chord = entry.Chords[j];
+                if (chord.Modifiers.Length > 0 && pendingSettle > 0)
+                    entry.Chords[j] = chord with { WaitBefore = TakeWait() };
+                for (var k = 0; k < chord.Keys.Length; k++)
+                {
+                    var stroke = chord.Keys[k];
+                    if (pendingSettle > 0) chord.Keys[k] = stroke with { WaitBefore = TakeWait() };
+                    pendingSettle = stroke.IsVirtual ? VirtualKeySettle : 0;
+                }
+            }
+        }
+        return total;
     }
 
     private static Key? Modifier(char key) => key switch { '^' => new Key(0x11), '%' => new Key(0x12), '+' => new Key(0x10), _ => null };
@@ -328,7 +364,7 @@ internal static class NativeTextKeys
                 }
                 SignedKeyboardInput.Send(key, up);
             }, Wait, mapShortcut);
-            if (flash) Wait(30);
+            if (flash) Wait(plan.FlashWait);
         }
         catch (Exception error) when (error is not OutOfMemoryException) { failure = error.Message; }
         finally
@@ -365,7 +401,7 @@ internal static class NativeTextKeys
         var modifiers = mapping >> 8;
         if (key is 0 or 0x10 or 0x11 or 0x12 or 0xFF || (modifiers & ~7) != 0)
             throw new InvalidOperationException($"The receiver keyboard layout cannot map shortcut character U+{(int)ch:X4}.");
-        return new(new Key(key, Encoding.LayoutVirtualKey), RequiredModifiers: modifiers);
+        return stroke with { Key = new Key(key, Encoding.LayoutVirtualKey), LayoutCharacter = null, RequiredModifiers = modifiers };
     }
 
     internal static void Execute(Plan plan, Action admit, Func<Key, bool> keyDown, Action<Key, bool> send, Action<int> wait,
@@ -379,11 +415,8 @@ internal static class NativeTextKeys
             }).ToList(),
         }).ToArray() : plan.Entries;
         var owed = new List<Key>(4);
-        var settleBeforeNext = false;
         void Down(Key key)
         {
-                if (settleBeforeNext) wait(30);
-            settleBeforeNext = false;
             admit();
             if (keyDown(key)) throw new InvalidOperationException("A requested key is already held; no additional down was sent for it.");
             send(key, false);
@@ -396,25 +429,22 @@ internal static class NativeTextKeys
         }
         try
         {
-            for (var i = 0; i < entries.Length; i++)
+            foreach (var entry in entries)
             {
-                if (i > 0 && plan.Delay > 0)
+                if (entry.WaitBefore > 0) wait(entry.WaitBefore);
+                foreach (var chord in entry.Chords)
                 {
-                    wait(settleBeforeNext ? Math.Max(plan.Delay, 30) : plan.Delay);
-                    settleBeforeNext = false;
-                }
-                foreach (var chord in entries[i].Chords)
-                {
+                    if (chord.WaitBefore > 0) wait(chord.WaitBefore);
                     foreach (var modifier in chord.Modifiers) Down(modifier);
                     foreach (var stroke in chord.Keys)
                     {
+                        if (stroke.WaitBefore > 0) wait(stroke.WaitBefore);
                         if (stroke.RequiredModifiers != 0)
                             for (var bit = 0; bit < LayoutModifiers.Length; bit++)
                                 if ((stroke.RequiredModifiers & (1 << bit)) != 0 && !owed.Contains(LayoutModifiers[bit]))
                                     Down(LayoutModifiers[bit]);
                         Down(stroke.Key);
                         while (owed.Count > chord.Modifiers.Length) Up();
-                        settleBeforeNext = stroke.Key.Encoding != Encoding.Unicode;
                     }
                     while (owed.Count != 0) Up();
                 }
