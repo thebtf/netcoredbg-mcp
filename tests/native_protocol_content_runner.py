@@ -44,6 +44,7 @@ from . import native_protocol_mux as mux
 from . import native_protocol_mux_active as mux_active
 from . import native_protocol_mux_journey as mux_journey
 from . import native_protocol_negotiation as negotiation
+from . import native_protocol_prompt_console as prompt_console
 from . import native_protocol_prompt_examples as prompt_examples
 from . import native_protocol_prompt_exception as prompt_exception
 from . import native_protocol_subscriptions as subscriptions
@@ -538,7 +539,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     scratch = scratch_root(args.platform, args.run_id, args.attempt)
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
               if args.journey in (prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
-                                  prompt_exception.JOURNEY, mux_active.JOURNEY)
+                                  prompt_exception.JOURNEY, prompt_console.JOURNEY, mux_active.JOURNEY)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
@@ -546,6 +547,8 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     # The disposable runner reclaims its scratch on failure; active or unconfirmed
     # owners must not have their files removed underneath them.
     result = run_owned(args, checkout, scratch, output)
+    if args.journey == prompt_console.JOURNEY:
+        prompt_console.require_remaining(result["console"])
     shutil.rmtree(scratch)
     return result
 
@@ -577,7 +580,7 @@ def run_owned(args, checkout, scratch, output):
     prompt_snapshot_only = args.journey == prompt_examples.SNAPSHOT_JOURNEY
     prompt_function_only = args.journey == prompt_examples.FUNCTION_JOURNEY
     prompt_only = prompt_examples_only or prompt_exception_only or prompt_snapshot_only or prompt_function_only
-    if not roots_only:
+    if not roots_only and args.journey != prompt_console.JOURNEY:
         fixture.mkdir()
         if not prompt_only:
             (fixture / "Marker.cs").write_bytes(FIXTURE)
@@ -624,6 +627,15 @@ def run_owned(args, checkout, scratch, output):
     }
     live_breakpoints = None
     try:
+        if args.journey == prompt_console.JOURNEY:
+            result = asyncio.run(prompt_console.capture_remaining(
+                checkout, work, output / "raw", adapter,
+                {side: peer for side, (peer, _, _) in sides.items()}, owned_build_environment,
+            ))
+            summary = {**args.stamp, "slice": args.journey, "hashes": hashes, "console": result,
+                       "productStatus": "NOT_QUALIFIED", "receipt": None}
+            pair.save(output / "summary.json", summary)
+            return summary
         if roots_only or args.journey == "encoding":
             records = {}
             for side, (peer, argv, workspace) in sides.items():
@@ -1031,7 +1043,7 @@ def main() -> None:
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
     parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
-                                              prompt_exception.JOURNEY), default="full")
+                                              prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
@@ -1061,10 +1073,16 @@ def main() -> None:
                         prompt_examples.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.FUNCTION_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
-                        prompt_exception.JOURNEY: len(SIDES) * CAPTURE_PROCESSES}[args.journey],
+                        prompt_exception.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
+                        prompt_console.JOURNEY: len(SIDES) * len(prompt_console.CONSOLE_CASES)}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)
+    if args.journey == prompt_console.JOURNEY:
+        print("NCD-043 CONSOLE DIAGNOSTIC " + json.dumps({case: {
+            side: {"recordedExamples": row.get("recordedExamples", 0), "gaps": row.get("gaps", [])}
+            for side, row in peers.items()} for case, peers in summary["console"].items()}, separators=(",", ":")))
+        return
     if args.journey == prompt_examples.JOURNEY:
         print("NCD-043 PROMPT EXAMPLES CONSOLE " + json.dumps(summary["promptExamples"], separators=(",", ":")))
         prompt_examples.require_pair(summary["promptExamples"])

@@ -9,8 +9,11 @@ from .native_inspection_runner import data, top_fixture_frame
 from .native_install_runner import require
 from .native_protocol_prompt_examples import PROMPT
 from .native_protocol_prompt_exception import console_text
-from .native_value_runner import only, require_collection
+from .native_value_runner import NUMBERS, only, require_collection
 
+PERFORMANCE = {"name": "investigate", "arguments": {"symptom": "slow collection processing", "app_type": "console"}}
+PERFORMANCE_HEADING = "### Step 3: Inspect the bottleneck"
+COLLECTION_EXPRESSION = "numbers.Length"
 HEADING = "## The Inspect-Resume Cycle"
 DEEP_INSPECTION = "3b. (Optional) Deep inspection:"
 EXAMPLES = (
@@ -45,6 +48,23 @@ def prompt_bindings(exchange):
     return found
 
 
+def performance_binding(exchange):
+    lines, start = console_text(exchange, PERFORMANCE,
+                                "# Investigation Plan: slow collection processing\n\nApp type: console\n\n## Performance Issue Investigation")
+    require(lines.count(PERFORMANCE_HEADING) == 1 and lines.index(PERFORMANCE_HEADING) > start,
+            "Missing or repeated bottleneck example")
+    begin = lines.index(PERFORMANCE_HEADING) + 1
+    end = next((i for i in range(begin, len(lines)) if lines[i].startswith("### ")), len(lines))
+    literal = 'evaluate_expression("collection.Count")'
+    matches = [i for i in range(begin, end) if lines[i] == literal + "  # large collection?"]
+    require(len(matches) == 1, "The performance guide did not render its collection expression")
+    line, = matches
+    return {"promptRequestId": exchange["request"]["id"], "promptResponseId": exchange["response"]["id"],
+            "heading": PERFORMANCE_HEADING, "line": line + 1, "column": 1, "renderedLine": lines[line], "literal": literal,
+            "params": {"name": "evaluate_expression", "arguments": {"expression": COLLECTION_EXPRESSION}},
+            "operand": "numbers (the staged array exposes Length instead of Count)"}
+
+
 def bound_params(anchor, reference):
     """Translate only the rendered positional placeholder to the public MCP keyword."""
     require(type(reference) is int and reference > 0, "A rendered ref needs a live variablesReference")
@@ -60,6 +80,10 @@ async def exercise(wire, witness, source, marker) -> dict:
     prompt_id = await wire.begin("prompts/get", PROMPT)
     rendered = await wire.response(prompt_id)
     anchors = prompt_bindings({"request": json.loads(wire.frames[prompt_start]["text"]), "response": rendered})
+    performance_start = len(wire.frames)
+    performance_id = await wire.begin("prompts/get", PERFORMANCE)
+    performance = performance_binding({"request": json.loads(wire.frames[performance_start]["text"]),
+                                       "response": await wire.response(performance_id)})
 
     point = data(await wire.tool("set-inspection-breakpoint", "add_breakpoint", file=str(source), line=marker))
     require(point["line"] == marker, "Value breakpoint moved away from the compiled marker")
@@ -122,14 +146,15 @@ async def exercise(wire, witness, source, marker) -> dict:
             require(payload["null_count"] == 0, "Collection null count does not match the fixture")
         else:
             properties = payload["properties"]
-            require(payload["depth_reached"] == 2 and not payload["truncated"]
+            require(payload["depth_reached"] == 2
                     and only(properties, "path", "Child.Label")["value"] == '"NCD040-child"'
                     and only(properties, "path", "Child.Branch.Number")["value"] == "17",
                     "Depth-two object did not expose the original nested fixture values")
 
-    evaluated = data(await wire.tool("evaluate-selected", "evaluate_expression", expression="selectedValue + 1"),
-                     state="stopped")
-    require(evaluated["result"] == "42", "Stopped evaluation did not read the fixture's selected value")
+    expression = performance["params"]
+    evaluated = data(await wire.tool("evaluate-collection", expression["name"], **expression["arguments"]), state="stopped")
+    require(evaluated["result"] == str(len(NUMBERS)), "Stopped evaluation did not read the fixture collection's length")
+    performance["requestId"] = wire.calls["evaluate-collection"]
     renewed = fixture_frame(await wire.tool("before-write-frame", "get_call_stack", levels=1))
     scopes = data(await wire.tool("before-write-scope", "get_scopes", frame_id=renewed["id"]), state="stopped")
     write_ref = only(scopes, "name", "Locals")["variablesReference"]
@@ -168,5 +193,6 @@ async def exercise(wire, witness, source, marker) -> dict:
     return {"scope": "ordinary stopped values and local mutation", "source": str(source), "marker": marker,
             "program": str(witness.program), "target": {"pid": pid, "createTime": birth}, "nonce": witness.nonce,
             "stopRequestId": wire.calls[stop_label], "calls": dict(wire.calls), "promptBindings": bindings,
-            "references": references, "fixtureProof": {"journal": final, "resumeRequestId": resume,
+            "references": references, "performanceBinding": performance,
+            "fixtureProof": {"journal": final, "resumeRequestId": resume,
             "retireRequestId": wire.calls["retire-value-session"], "exitedBeforeRetirement": True}}

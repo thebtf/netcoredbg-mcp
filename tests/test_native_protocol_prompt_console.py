@@ -4,7 +4,9 @@ import json
 
 import pytest
 
-from .native_protocol_prompt_console import exchanges, requested, tool_body
+from .native_protocol_prompt_build import CYCLE, prompt_bindings as build_bindings
+from .native_protocol_prompt_console import CONSOLE_CASES, exchanges, requested, require_remaining, tool_body
+from .native_protocol_prompt_faults import prompt_bindings as fault_bindings, prompt_params
 from .native_protocol_prompt_movement import ARITHMETIC, PROMPTS, bound_params, prompt_bindings
 from .native_protocol_prompt_trace import rendered_examples
 from .native_protocol_prompt_values import bound_params as value_params
@@ -174,3 +176,68 @@ def test_reset_binding_rejects_a_render_that_rearms_exception_filters(tmp_path):
     assert examples["clearFilters"]["params"]["arguments"] == {"filters": []}
     with pytest.raises(ValueError, match="altered Debug example: clearFilters"):
         rendered_examples(debug_receipt(rendered.replace("filters=[]", 'filters=["all"]')), fixture, 32)
+
+
+def test_rebuild_binding_does_not_stand_in_for_the_no_rebuild_control():
+    rendered = """
+## Edit-Rebuild-Retest Cycle
+
+After finding and fixing a bug:
+1. continue_execution() or stop_debug() — unfreeze the app
+2. Edit the source code (your normal editing tools)
+3. restart_debug(rebuild=True) — rebuilds and relaunches
+4. Breakpoints PERSIST — no need to re-set them
+"""
+    bound = build_bindings(debug_receipt(rendered), CYCLE)
+    assert bound["rebuild"]["literal"] == "restart_debug(rebuild=True)"
+    with pytest.raises(ValueError, match="changed.*rebuild"):
+        build_bindings(debug_receipt(rendered.replace("rebuild=True", "rebuild=False")), CYCLE)
+
+
+def test_crash_filter_example_precedes_launch_in_the_installed_prompt():
+    message = {
+        "role": "user", "content": {"type": "text", "text": """# Investigation Plan: crash
+
+App type: console
+
+## App Crash Investigation
+
+### Step 1: Catch everything
+```
+configure_exceptions(filters=["all"])
+start_debug(program="...", build_project="...")
+```
+
+### Step 3: When exception hits
+```
+get_exception_context()
+```
+
+### Step 4: Deeper investigation (if needed)
+```
+get_variables(ref=...)    # specific scope inspection
+get_output_tail(lines=50) # last log messages before crash
+```
+
+### Step 5: If no exception caught
+```
+get_output()  # check for native crash messages
+```
+"""},
+    }
+    captured = {"request": {"id": 4, "method": "prompts/get", "params": prompt_params("crash")},
+                "response": {"id": 4, "result": {"messages": [message]}}}
+    examples = fault_bindings(captured, "crash")
+    assert examples["idle-filter"]["line"] < examples["launch"]["line"]
+    assert examples["variables"]["literal"] == "get_variables(ref=...)"
+    assert examples["no-exception-output"]["literal"] == "get_output()"
+
+
+def test_consolidated_console_diagnostic_does_not_conflate_recorded_gaps_with_missing_peers():
+    record = {label: {side: {"recordedExamples": 2, "gaps": []} for side in ("candidate", "reference")}
+              for label in CONSOLE_CASES}
+    record["crash"]["candidate"]["gaps"] = [{"kind": "idle-crash-filter-refused"}]
+    require_remaining(record)
+    del record["movement"]["reference"]
+    with pytest.raises(ValueError, match="movement: missing peer evidence"):
+        require_remaining(record)

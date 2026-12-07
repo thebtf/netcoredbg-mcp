@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import shutil
 import subprocess
+from functools import partial
 from pathlib import Path
 
 from . import native_installed_pair as pair
 from . import native_inspection_runner as inspection
 from . import native_instrumentation_runner as trace_fixture
+from . import native_protocol_prompt_build as build
+from . import native_protocol_prompt_faults as faults
 from . import native_protocol_prompt_movement as movement
 from . import native_protocol_prompt_trace as trace
 from . import native_protocol_prompt_values as values
@@ -18,6 +23,10 @@ from .native_inspection_oracle import marker_lines, matches_execution_location, 
 from .native_instrumentation_oracle import check_entries, trace_values, witness
 from .native_install_runner import require, save, sha256
 from .native_protocol_prompt_examples import same_source
+
+JOURNEY = "prompt-remaining-console"
+CONSOLE_CASES = ("movement", "values", "trace", "rebuild", "compiler-correction", *faults.EPISODES)
+SIDES = {"candidate", "reference"}
 
 
 def stage_fixture(checkout: Path, stage: Path, name: str) -> tuple[Path, Path]:
@@ -211,8 +220,12 @@ def verify_values(capture: Path, source: Path) -> dict:
     require(actual[:3] == [("entry", 909), ("before", 41), ("after", 73)]
             and actual[-2:] == [("final", 86), ("caller-after", 909)]
             and any(row["phase"] == "running" for row in rows), "Original journal does not prove the selected write")
-    (render,) = [r for r in records.values() if r["request"].get("method") == "prompts/get"]
+    renders = {r["request"]["params"]["name"]: r for r in records.values() if r["request"].get("method") == "prompts/get"}
+    require(renders.keys() == {"debug", "investigate"}, "The value session lacks its paired prompt renders")
+    render = renders["debug"]
     anchors = values.prompt_bindings({"request": render["request"], "response": render["response"]})
+    performance = renders["investigate"]
+    expression = values.performance_binding({"request": performance["request"], "response": performance["response"]})
     calls = report["calls"]
     raw_stop = records[report["stopRequestId"]]
     requested(raw_stop, "get_debug_state", {})
@@ -246,6 +259,12 @@ def verify_values(capture: Path, source: Path) -> dict:
             require(observed["depth_reached"] == 2
                     and value_fixture.only(observed["properties"], "path", "Child.Branch.Number")["value"] == "17",
                     "The original object reply lost its nested value")
+    evaluated = records[calls["evaluate-collection"]]
+    requested(evaluated, "evaluate_expression", expression["params"]["arguments"])
+    require({**expression, "requestId": calls["evaluate-collection"]} == report["performanceBinding"]
+            and performance["received"] < evaluated["sent"]
+            and inspection.data(tool_body(evaluated), state="stopped")["result"] == str(len(value_fixture.NUMBERS)),
+            "The rendered performance example did not evaluate the stopped fixture collection")
     output = records[calls["changed-output"]]
     requested(output, "get_output_tail", {"lines": 10, "category": "stdout"})
     require("NCD040_VALUE=73" in inspection.data(tool_body(output), state="running")["output"].splitlines(),
@@ -254,7 +273,7 @@ def verify_values(capture: Path, source: Path) -> dict:
     requested(stopped, "stop_debug", {})
     require(inspection.data(tool_body(stopped), state="idle")["success"] is True,
             "The original stopped-value session did not retire")
-    return {"recordedExamples": len(anchors), "target": report["target"], "gaps": []}
+    return {"recordedExamples": len(anchors) + 1, "target": report["target"], "gaps": []}
 
 
 def value_marker(source: Path) -> int:
@@ -364,3 +383,227 @@ async def capture_trace(checkout, work, output, adapter, peers):
     return await capture_fixture(checkout, work, output, adapter, peers, label="trace", fixture=trace_fixture.FIXTURE,
                                  measure=lambda source: trace_fixture.marker(source, "TRACE"), observe=_observe_trace,
                                  exercise=trace.exercise, verify=verify_trace)
+
+
+async def observe_mutable_peer(side, entry, adapter, env, work, output, source, program, project, exercise):
+    output.mkdir()
+    reader = inspection.Family()
+    args = ["--legacy-compat"] if side == "candidate" else []
+    args += ["--project", str(source.parent)]
+    observed, failure = None, None
+    with (output / "stderr.log").open("xb") as stderr:
+        process = await asyncio.create_subprocess_exec(
+            str(entry), *args, cwd=work, env=env, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=stderr, limit=4 * 1024 * 1024,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        wire = inspection.InspectionWire(process)
+        eof, forced = False, False
+        try:
+            init = await wire.request("initialize", {
+                "protocolVersion": inspection.PROTOCOL,
+                "clientInfo": {"name": "native-console-prompt", "version": "1"}, "capabilities": {},
+            })
+            require(init.get("protocolVersion") == inspection.PROTOCOL, "Wrong installed console dialect")
+            await wire.send(method="notifications/initialized", params={})
+            reader.sample()
+            reader.begin()
+            observed = await exercise(wire, work, source, program, project, reader)
+        except (KeyError, TypeError, ValueError, OSError, TimeoutError) as error:
+            failure = f"{type(error).__name__}: {error}"
+        finally:
+            assert process.stdin is not None and process.stdout is not None
+            async with reader.monitor_shutdown():
+                process.stdin.close()
+                try:
+                    async with asyncio.timeout(10):
+                        tail = await process.stdout.read(65_536)
+                        if tail:
+                            (output / "stdout-after-eof.log").write_bytes(tail)
+                        await process.wait()
+                        eof = not tail and process.stdout.at_eof()
+                except TimeoutError:
+                    if process.returncode is None:
+                        forced = True
+                        process.kill()
+                        await process.wait()
+            cleanup = await reader.closed()
+            save(output / "frames.json", wire.frames)
+            save(output / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
+                     "adapterSha256": sha256(adapter), "scenario": observed, "calls": wire.calls,
+                     "failure": failure, "eof": eof, "forced": forced, "peerExit": process.returncode,
+                     "cleanup": cleanup})
+            after = output / "after"
+            after.mkdir()
+            for staged in (*project.parent.glob("*.cs"), *project.parent.glob(".ncd-entry-*.json"), project, program):
+                if staged.is_file():
+                    shutil.copyfile(staged, after / staged.name)
+            for journal in work.glob("*.jsonl"):
+                shutil.copyfile(journal, output / journal.name)
+    require(failure is None, f"{side} editable prompt fixture failed: {failure}")
+    require_clean_close({"failure": failure, "eof": eof, "forced": forced, "peerExit": process.returncode,
+                         "cleanup": cleanup})
+    if side == "candidate":
+        paths = [row["image"] for row in cleanup["observed"] if row["image"]]
+        require(any(same_source(path, str(entry)) for path in paths)
+                and not any(Path(path).name.lower().startswith(("python", "pypy")) for path in paths),
+                "The native console journey invoked Python or did not use its installed entry point")
+    return observed
+
+
+async def capture_mutable_fixture(checkout, work, output, adapter, peers, *, label, fixture,
+                                  exercise, extra_env, verify):
+    outcomes = {}
+    for side, entry in peers.items():
+        peer_work = work / label / side
+        peer_work.mkdir(parents=True)
+        source, program = stage_fixture(checkout, peer_work / "project", fixture)
+        project = source.with_name(f"{fixture}.csproj")
+        evidence = output / label / side
+        before = evidence.with_name(f"{side}-before")
+        before.mkdir(parents=True)
+        for staged in (*project.parent.glob("*.cs"), project, program):
+            shutil.copyfile(staged, before / staged.name)
+        save(before / "fixture.json", {"source": sha256(source), "program": sha256(program),
+                                        "pdb": sha256(program.with_suffix(".pdb"))})
+        env = pair.environment(peer_work, entry, adapter)
+        env.update(extra_env(peer_work))
+        if side == "candidate":
+            pair.require_no_python(env)
+        try:
+            await observe_mutable_peer(side, entry, adapter, env, peer_work, evidence, source, program, project, exercise)
+            outcomes[side] = verify(evidence, before)
+        except (KeyError, TypeError, ValueError, TimeoutError, OSError) as error:
+            outcomes[side] = {"error": f"{type(error).__name__}: {error}"}
+    save(output / label / "summary.json", outcomes)
+    return outcomes
+
+
+def verify_build(capture, before, *, correction):
+    records, observation = closed_capture(capture)
+    report = observation["scenario"]
+    if report["status"] != "observed":
+        return {"cleanEof": True, "gaps": [report["gap"]]}
+    heading = build.FAILURES if correction else build.CYCLE
+    render = records[report["promptRequestId"]]
+    anchors = build.prompt_bindings({"request": render["request"], "response": render["response"]}, heading)
+    called = {}
+    for label, stored in report["calls"].items():
+        key = stored["requestId"]
+        raw = records[key]
+        requested(raw, stored["params"]["name"], stored["params"]["arguments"])
+        require(key == stored["replyId"] and tool_body(raw) == stored["body"], f"Detached original build reply: {label}")
+        called[label] = raw
+    for label, anchor in anchors.items():
+        proof = report["promptBindings"][label]
+        raw = called[label]
+        require(all(proof[key] == value for key, value in anchor.items()) and render["received"] < raw["sent"]
+                and raw["request"]["id"] == proof["requestId"] == proof["replyId"]
+                and raw["request"]["params"] == proof["boundParams"], f"Wrong build prompt binding: {label}")
+    source, assembly = Path(report["source"]), Path(report["program"])
+    final_digest = sha256(capture / "after" / assembly.name)
+    seeded = sha256(before / assembly.name)
+    require(seeded == report["assembly"]["seeded"] and seeded != final_digest,
+            "The original staged and resulting assemblies do not prove a rebuild")
+    require(sha256(before / source.name) == report["sources"]["original"]["sha256"], "The original source was replaced")
+    if correction:
+        before_retry = called["start-invalid"]["request"]["params"]["arguments"]
+        requested(called["retry"], "start_debug", before_retry)
+        require(before_retry["pre_build"] is True and report["assembly"]["afterFailure"] == seeded
+                and report["assembly"]["corrected"] == final_digest
+                and sha256(capture / "after" / source.name) == report["sources"]["corrected"]["sha256"],
+                "The compiler correction changed the wrong input or reused old bytes")
+        build._compiler_error(tool_body(called["failed-diagnostics"]), source, Path(report["project"]))
+        entry = capture / "after" / f".ncd-entry-{report['nonce']}.json"
+        require(json.loads(entry.read_bytes()) == report["entryReceipt"], "The corrected entry receipt was not written by its fixture")
+        lifetimes = [report["corrected"]]
+    else:
+        requested(called["no-rebuild-control"], "restart_debug", {"rebuild": False})
+        requested(called["rebuild"], "restart_debug", {"rebuild": True})
+        require(report["assembly"]["noRebuild"] == seeded and report["assembly"]["rebuilt"] == final_digest
+                and sha256(capture / "after" / source.name) == report["sources"]["edited"]["sha256"],
+                "Restart did not preserve seeded bytes for false and replace them for true")
+        lifetimes = [report[key] for key in ("initial", "noRebuild", "rebuilt")]
+    seen = {(row["pid"], row["birth"]) for row in observation["cleanup"]["observed"] if row["target"]}
+    require(seen == {tuple(row["identity"]) for row in lifetimes} and len(seen) == len(lifetimes),
+            "The original process census does not confirm each distinct fixture lifetime")
+    for row in lifetimes:
+        output = records[row["outputRequestId"]]
+        requested(output, "get_output", {"category": "stdout"})
+        text = inspection.data(tool_body(output))["output"]
+        require(row["ready"] in text.splitlines() and build.parse_facts(text, report["nonce"]) == [row["facts"]],
+                "The output does not belong to the fixture lifetime with this ready line")
+    return {"recordedExamples": len(anchors), "lifetimes": [row["identity"] for row in lifetimes], "gaps": []}
+
+
+async def capture_builds(checkout, work, output, adapter, peers, extra_env):
+    result = {}
+    for label, scenario, correction in (("rebuild", build.exercise, False),
+                                        ("compiler-correction", build.exercise_correction, True)):
+        try:
+            result[label] = await capture_mutable_fixture(
+                checkout, work, output, adapter, peers, label=label, fixture="NativePauseApp", exercise=scenario,
+                extra_env=extra_env, verify=lambda evidence, before: verify_build(evidence, before, correction=correction),
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result[label] = {"stagingError": f"{type(error).__name__}: {error}"}
+    return result
+
+
+def verify_fault(capture, before):
+    records, observation = closed_capture(capture)
+    report = observation["scenario"]
+    gaps = list(report["gaps"])
+    for key in ("failure", "cleanupFailure", "stagingFailure"):
+        if report.get(key):
+            gaps.append({"kind": key, "detail": report[key]})
+    if report["unobserved"]:
+        gaps.append({"kind": "unobserved-literals", "examples": report["unobserved"]})
+    paths = {"source": "Program.cs", "project": f"{faults.FIXTURE}.csproj", "assembly": f"{faults.FIXTURE}.dll"}
+    for kind, name in paths.items():
+        require(sha256(before / name) == sha256(capture / "after" / name) == report["staging"][kind],
+                "The supposed immutable exception fixture changed")
+    require(faults.marker_lines(before / "Program.cs") == report["markers"], "Wrong staged exception markers")
+    count = faults.verify_prompt_bindings(records, report)
+    identities = {(row["pid"], row["birth"]) for row in observation["cleanup"]["observed"] if row["target"]}
+    for name, owner in report["lifetimes"].items():
+        require((owner["pid"], owner["createTime"]) in identities, "The recorded exception lifetime was not observed")
+        expected = report["journals"].get(name)
+        if expected is None:
+            require(bool(gaps), f"Missing independent journal for {name}")
+            continue
+        filename = Path(expected["file"]).name
+        rows = faults.journal_rows(capture / filename, report["nonce"], owner, closed=True)
+        require(rows[:len(expected["rows"])] == expected["rows"], "The archived fault movement does not match its original witness")
+    return {"recordedExamples": count, "lifetimes": report["lifetimes"], "gaps": gaps}
+
+
+async def capture_remaining(checkout, work, output, adapter, peers, extra_env):
+    require(peers.keys() == SIDES, "Remaining console proof requires both already installed peers")
+    result = {}
+    for label, capture_case in (("movement", capture_movement), ("values", capture_values), ("trace", capture_trace)):
+        try:
+            result[label] = await capture_case(checkout, work, output, adapter, peers)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result[label] = {"stagingError": f"{type(error).__name__}: {error}"}
+    result.update(await capture_builds(checkout, work, output, adapter, peers, extra_env))
+    for label in faults.EPISODES:
+        try:
+            result[label] = await capture_mutable_fixture(
+                checkout, work, output, adapter, peers, label=label, fixture=faults.FIXTURE,
+                exercise=partial(faults.exercise, episode=label), extra_env=extra_env, verify=verify_fault,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result[label] = {"stagingError": f"{type(error).__name__}: {error}"}
+    return result
+
+
+def require_remaining(result):
+    require(result.keys() == set(CONSOLE_CASES), "Missing console journey outcomes")
+    errors = []
+    for label, pair_result in result.items():
+        if pair_result.keys() != SIDES:
+            errors.append(f"{label}: {pair_result.get('stagingError', 'missing peer evidence')}")
+            continue
+        errors.extend(f"{label}/{side}: {row['error']}" for side, row in pair_result.items() if "error" in row)
+    require(not errors, "; ".join(errors))

@@ -13,6 +13,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-snapshot-console' && 'MCP rendered Debug snapshot comparison / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-function-console' && 'MCP rendered Debug function breakpoint / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-step-console' && 'MCP rendered Debug target selection / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-remaining-console' && 'MCP remaining console examples / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-exception-console' && 'MCP rendered Exception prompt on an owned throw / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-gui' && 'MCP rendered Debug Mistakes on an owned WPF dispatcher / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.mcp_journey == 'prompt-winforms-navigation' && 'MCP rendered Debug GUI on an owned WinForms window / NCD-043' ||
@@ -163,6 +164,7 @@ on:
             prompt-function-console,
             prompt-step-console,
             prompt-exception-console,
+            prompt-remaining-console,
             prompt-gui,
             prompt-winforms-navigation,
             prompt-wpf-invoke,
@@ -2021,7 +2023,7 @@ jobs:
   content:
     name: NCD-043 / ${{ matrix.platform }}
     env:
-      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'mux-active') && format('043-{0}', inputs.mcp_journey) || '043' }}
+      NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'prompt-remaining-console' || inputs.mcp_journey == 'mux-active') && format('043-{0}', inputs.mcp_journey) || '043' }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-step-console'
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
