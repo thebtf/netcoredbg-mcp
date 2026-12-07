@@ -1,5 +1,7 @@
 using System.Reflection;
+using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
+using Microsoft.Win32;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.Tests.ModernMcp;
@@ -76,6 +78,53 @@ public sealed class ThemeRecoveryTests
             Assert.Equal(new (object?, object?)[] { (0, 0), ("custom", null) }, observations);
         else
             Assert.Empty(observations);
+    }
+
+    [Fact]
+    [SupportedOSPlatform("windows")]
+    public void InterruptedTheme_RestoresRawExpandableRegistryValue()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var path = $@"Software\NetCoreDbgMcp-ThemeRecovery-{Guid.NewGuid():N}";
+        const string valueName = "AppsUseLightTheme";
+        const string literal = @"%SystemRoot%\ThemeRecovery";
+        var apply = ApplyTheme.Value;
+        var commands = apply.DeclaringType!;
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var capture = commands.GetMethod("CaptureRegistryValue", flags)!;
+        var restore = commands.GetMethod("RestoreRegistryValue", flags)!;
+
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(path, writable: true, RegistryOptions.Volatile)
+                ?? throw new InvalidOperationException($"Failed to create test key: HKCU\\{path}");
+            key.SetValue(valueName, literal, RegistryValueKind.ExpandString);
+            Assert.NotEqual(literal, Assert.IsType<string>(key.GetValue(valueName)));
+            var snapshot = capture.Invoke(null, [key, valueName]);
+            var failure = new IOException("second write failed");
+            Action setApps = () => key.SetValue(valueName, 0, RegistryValueKind.DWord);
+            Action setSystem = () =>
+            {
+                Assert.Equal(0, Assert.IsType<int>(key.GetValue(valueName)));
+                throw failure;
+            };
+            Action restoreApps = () => restore.Invoke(null, [key, valueName, snapshot]);
+            Action flush = key.Flush;
+            Action unused = static () => { };
+
+            var outcome = Assert.IsType<InvalidOperationException>(Assert.Throws<TargetInvocationException>(() =>
+                apply.Invoke(null, ["light", "dark", setApps, setSystem, flush, unused, restoreApps, unused]))
+                .InnerException);
+            Assert.Same(failure, outcome.InnerException);
+            Assert.Equal((literal, RegistryValueKind.ExpandString),
+                (Assert.IsType<string>(key.GetValue(valueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames)),
+                 key.GetValueKind(valueName)));
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKey(path, throwOnMissingSubKey: false);
+        }
     }
 
     [Fact]
