@@ -21,7 +21,7 @@ import psutil
 from . import native_installed_pair as pair
 from . import native_instrumentation_runner as instrumentation
 from . import native_smoke_plan_files as smoke
-from .native_install_journey import Family
+from .native_install_journey import Family, platform_lineage
 
 LABEL = "044-smoke-state-matrix"
 DIRECT = "run_runtime_smoke"
@@ -1458,6 +1458,7 @@ async def exercise_relative_probe(peer: smoke.Peer, project: Path, evidence: Pat
 
 
 SETTLE_JOURNEY = "settle-contract"
+SETTLE_HIT_JOURNEY = "owned-settle-hit"
 TRACEPOINT_SETTLE = "tracepoint-settle"
 OWNED_TRACEPOINT_SETTLE = "owned-tracepoint-settle"
 UNARMED_TRACEPOINT_ID = "unarmed-settle-witness"
@@ -1622,6 +1623,10 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
                                   and trace["preHitDelta"]["entries"] == []
                                   and trace["preHitDelta"]["stale"] is False,
                                   "releasing the fixture satisfied settle before it reached the tracepoint")
+                    trace["preHitRemoval"] = await fixture.call("remove_function_breakpoint",
+                                                               function_name=trace["preHitBreakpoint"]["function"])
+                    smoke.require(trace["preHitRemoval"]["removed"] is True,
+                                  "the pre-hit function breakpoint was not retired before trace classification")
                     row["continueNs"] = time.monotonic_ns()
                     rows = await fixture.continue_to("first", "before-checkpoint", fixture.source,
                                                      trace["checkpoint"], "RunPass")
@@ -1654,11 +1659,29 @@ class SettleTraceWire:
         return envelope
 
 
+def settle_process_family(owned: smoke.Owned, server_pid: int) -> Family:
+    if os.name != "nt":
+        return Family(owner=server_pid)
+    owned.capture()
+    conhost = Path(os.environ["SystemRoot"]) / "System32" / "conhost.exe"
+    helpers = {pid: birth for (pid, birth), row in owned.rows.items()
+               if row["parent"][0] == server_pid and smoke.same_path(row["executable"], conhost)}
+    lineage = platform_lineage()
+
+    def fixture_children(pid):
+        for child in lineage(pid):
+            if child in helpers and owned.live((child, helpers[child])) is not None:
+                continue
+            yield child
+
+    return Family(owner=server_pid, lineage=fixture_children)
+
+
 async def exercise_owned_tracepoint_settle(peer: smoke.Peer, project: Path, evidence: Path,
-                                          row: dict, program: Path, server_pid: int) -> None:
+                                          row: dict, program: Path, owned: smoke.Owned, server_pid: int) -> None:
     source = project / instrumentation.FIXTURE / "Program.cs"
     fixture = instrumentation.Journey(SettleTraceWire(peer), project, program, source,
-                                      Family(owner=server_pid), "candidate")
+                                      settle_process_family(owned, server_pid), "candidate")
     checkpoint = instrumentation.marker(source, "CHECKPOINT")
     line = instrumentation.marker(source, "GROUP_POINT")
     function = f"{instrumentation.FIXTURE}.Program.FunctionSite"
@@ -1692,8 +1715,6 @@ async def exercise_owned_tracepoint_settle(peer: smoke.Peer, project: Path, evid
                       "settle did not preserve the caller's tracepoint with exactly one hit")
         smoke.require((await fixture.call("remove_breakpoint", file=str(source), line=checkpoint))["removed"] is True,
                       "could not remove the caller's checkpoint before natural exit")
-        smoke.require((await fixture.call("remove_function_breakpoint", function_name=function))["removed"] is True,
-                      "could not remove the caller's pre-hit stop before natural exit")
         trace["secondReleaseNs"] = time.monotonic_ns()
         fixture.release("second")
         await fixture.finish()
@@ -1779,8 +1800,8 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     elif journey == "relative-probe":
                         row = record["rows"][journey] = {}
                         await exercise_relative_probe(peer, project, evidence / journey, row)
-                    elif journey == SETTLE_JOURNEY:
-                        for mode, expected in SETTLE_EXPECTED.items():
+                    elif journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
+                        for mode, expected in settle_expectations(journey).items():
                             if side not in expected:
                                 continue
                             row = record["rows"][mode] = {"errors": []}
@@ -1794,8 +1815,8 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                                 else:
                                     smoke.require(program is not None, "missing gated fixture build")
                                     await exercise_owned_tracepoint_settle(peer, project, evidence / mode, row,
-                                                                          program, process.pid)
-                                    smoke.require(row["runId"] != record["rows"][TRACEPOINT_SETTLE].get("runId"),
+                                                                          program, owned, process.pid)
+                                    smoke.require(row["runId"] != record["rows"].get(TRACEPOINT_SETTLE, {}).get("runId"),
                                                   "the owned condition reused the unarmed run identity")
                             except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError,
                                     psutil.Error) as error:
@@ -1842,18 +1863,22 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
     return record
 
 
-async def observe_pair(candidate: Path, reference: Path, adapter: Path, scratch: Path, archive: Path,
+def settle_expectations(journey: str) -> dict:
+    return {OWNED_TRACEPOINT_SETTLE: SETTLE_EXPECTED[OWNED_TRACEPOINT_SETTLE]} if journey == SETTLE_HIT_JOURNEY else SETTLE_EXPECTED
+
+
+async def observe_pair(candidate: Path, reference: Path | None, adapter: Path, scratch: Path, archive: Path,
                        journey: str = "matrix", program: Path | None = None) -> dict:
     return {side: await observe(side, cli, adapter, scratch / side, archive / side, journey,
                                 program if side == "candidate" else None)
-            for side, cli in (("candidate", candidate), ("reference", reference))}
+            for side, cli in (("candidate", candidate), ("reference", reference)) if cli is not None}
 
 
 def run(args: argparse.Namespace) -> int:
     checkout = Path(__file__).resolve().parent.parent
     smoke.require(os.environ.get("GITHUB_ACTIONS") == "true", "an isolated hosted GitHub Actions job is required")
-    stamp = pair.admission("NCD-044", args.platform, checkout, args.source_sha,
-                           run_id=args.run_id, attempt=args.attempt, owned_children=2)
+    stamp = pair.admission("NCD-044", args.platform, checkout, args.source_sha, run_id=args.run_id,
+                           attempt=args.attempt, owned_children=1 if args.journey == SETTLE_HIT_JOURNEY else 2)
     scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
     archive.mkdir()
@@ -1866,16 +1891,21 @@ def run(args: argparse.Namespace) -> int:
             candidate = pair.unpack(package, scratch / "native-install", host)
             host_hash = pair.sha256(candidate)
             smoke.require(host_hash == pair.packaged_host_sha(package, host), "installed host differs from package")
-            wheel = smoke.fetch_wheel(scratch)
-            wheel_hash = pair.sha256(wheel)
-            smoke.require(wheel_hash == smoke.DIGEST, "wheel is not the pinned v0.23.17 release")
-            interpreter, reference = smoke.install_reference(scratch / "wheel-install", wheel,
-                                                          smoke.release_dependencies(scratch))
-            smoke.require(interpreter.is_file() and reference.is_file(), "reference public CLI not installed")
+            reference = None
+            reference_identity = {}
+            if args.journey != SETTLE_HIT_JOURNEY:
+                wheel = smoke.fetch_wheel(scratch)
+                wheel_hash = pair.sha256(wheel)
+                smoke.require(wheel_hash == smoke.DIGEST, "wheel is not the pinned v0.23.17 release")
+                interpreter, reference = smoke.install_reference(scratch / "wheel-install", wheel,
+                                                                  smoke.release_dependencies(scratch))
+                smoke.require(interpreter.is_file() and reference.is_file(), "reference public CLI not installed")
+                reference_identity = {"wheel": wheel.name, "wheelSha256": wheel_hash, "referenceVersion": "0.23.17",
+                                      "referenceReleaseCommit": smoke.RELEASE, "referenceEntrySha256": pair.sha256(reference)}
             adapter = pair.stock_adapter(args.platform, scratch)
             program = None
             fixture_hashes = {}
-            if args.journey == SETTLE_JOURNEY:
+            if args.journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
                 fixture_name = instrumentation.FIXTURE
                 fixture = scratch / "candidate" / "project" / fixture_name
                 shutil.copytree(checkout / "tests" / "fixtures" / fixture_name, fixture,
@@ -1893,8 +1923,7 @@ def run(args: argparse.Namespace) -> int:
                                   "fixturePdbSha256": pair.sha256(program.with_suffix(".pdb"))}
             pair.save(archive / "identity.json", {
                 **stamp, "package": package.name, "packageSha256": pair.sha256(package), "hostSha256": host_hash,
-                "wheel": wheel.name, "wheelSha256": wheel_hash, "referenceVersion": "0.23.17",
-                "referenceReleaseCommit": smoke.RELEASE, "referenceEntrySha256": pair.sha256(reference),
+                **reference_identity,
                 "stockRelease": pair.STOCK_RELEASE, "stockAdapterSha256": pair.sha256(adapter), **fixture_hashes,
             })
             with smoke.consumer_family() as family:
@@ -1917,16 +1946,17 @@ def run(args: argparse.Namespace) -> int:
             if args.journey == "no-operator-confidence":
                 summary["confidenceErrors"] = {side: record["rows"].get(args.journey, {}).get("errors")
                                                for side, record in observed.items()}
-            if args.journey == SETTLE_JOURNEY:
+            if args.journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
+                expected_verdicts = settle_expectations(args.journey)
                 settle_rows = {
                     name: {side: observed[side]["rows"].get(name, {}) for side in expected}
-                    for name, expected in SETTLE_EXPECTED.items()
+                    for name, expected in expected_verdicts.items()
                 }
                 summary["rows"] = {name: {side: row.get("verdict", "UNPROVEN") for side, row in peers.items()}
                                    for name, peers in settle_rows.items()}
                 summary["settleErrors"] = {name: {side: row.get("errors") for side, row in peers.items()}
                                            for name, peers in settle_rows.items()}
-                rows_verified = summary["rows"] == SETTLE_EXPECTED and all(
+                rows_verified = summary["rows"] == expected_verdicts and all(
                     errors == [] for peers in summary["settleErrors"].values() for errors in peers.values()
                 )
             else:
@@ -1955,7 +1985,7 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy", "no-operator-confidence", SETTLE_JOURNEY),
+    parser.add_argument("--journey", choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe", "action-threshold", "headless-input-policy", "no-operator-confidence", SETTLE_JOURNEY, SETTLE_HIT_JOURNEY),
                         default="matrix")
     args = parser.parse_args()
     return run(args)
