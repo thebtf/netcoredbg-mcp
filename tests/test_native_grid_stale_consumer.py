@@ -125,16 +125,22 @@ def test_later_row_commit_requires_immediate_denial_and_zero_effect(reply, chang
             verify_no_mutation(reply, before, after)
 
 
-@pytest.mark.parametrize("fault", [None, "generic-refusal", "missing-visibility-refusal", "moved-viewport", "selected-row"])
+@pytest.mark.parametrize("fault", [None, "generic-refusal", "missing-visibility-refusal", "missing-visibility-status",
+                                  "visibility-pass", "moved-viewport", "selected-row"])
 def test_retained_row_review_requires_specific_refusal_without_either_effect(fault):
     before = {"visibleIndices": [18, 19, 20], "selectionChanges": 0, "selectedRowNames": []}
     immediate, settled = before.copy(), before.copy()
+    visibility = {"status": "BLOCKED", "reason": "current grid visibility evidence is unavailable"}
     refusal = {"status": "succeeded", "result": {"status": "BLOCKED", "selection_mutated": False,
-        "action_skipped": True, "ensure_visible_result": {"reason": "current grid visibility evidence is unavailable"}}}
+        "action_skipped": True, "ensure_visible_result": visibility}}
     if fault == "generic-refusal":
         refusal = REFUSAL
     elif fault == "missing-visibility-refusal":
         del refusal["result"]["ensure_visible_result"]
+    elif fault == "missing-visibility-status":
+        del visibility["status"]
+    elif fault == "visibility-pass":
+        visibility["status"] = "PASS"
     elif fault == "moved-viewport":
         immediate["visibleIndices"] = [1, 2, 3]
     elif fault == "selected-row":

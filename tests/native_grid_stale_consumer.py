@@ -269,9 +269,11 @@ async def bridge_pipe(paths, workspace, output, ledger, label, target, *, observ
 
                 yield exchange
             finally:
+                trace["pipeCloseStartedNs"] = time.monotonic_ns()
                 writer.close()
                 await asyncio.wait_for(writer.wait_closed(), 5)
     require(exited_cleanly(trace["process"]), f"{label}: packaged helper did not exit cleanly")
+    trace["helperExitedNs"] = time.monotonic_ns()
 
 
 async def commit_with_immediate_sample(exchange, old_id, sample, before, *, scope=False):
@@ -360,6 +362,7 @@ def require_retained_row_refusal(response, before, immediate, settled):
     require(response.get("status") == "succeeded" and isinstance(result, dict) and
             result.get("status") == "BLOCKED" and result.get("selection_mutated") is False and
             result.get("action_skipped") is True and isinstance(visibility, dict) and
+            visibility.get("status") == "BLOCKED" and
             visibility.get("reason") == "current grid visibility evidence is unavailable" and
             visibility.get("viewport_effect_unconfirmed") is None,
             "the prepared row did not return an explicit pre-effect visibility refusal")
@@ -501,6 +504,14 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     require(before["detachedSelection"] is None, "receiver started with a replaced grid")
     commit = None
     post_commit = {}
+
+    async def capture_receivers(label):
+        for receiver, capture in (("owned", sample), ("decoy", sample_decoy)):
+            try:
+                post_commit[label, receiver] = await capture(label)
+            except Exception as error:
+                trace.setdefault("postCommitErrors", {})[f"{label}/{receiver}"] = f"{type(error).__name__}: {error}"
+
     try:
         async with pipe("stale") as exchange, pipe("realize-stale") as realize:
             old_id = prepared_id(await exchange("prepare", prepare))
@@ -533,15 +544,13 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
             pre_commit = ready_grid(await sample("beforeCommit"))
             require(pre_commit == after, "Realize proof changed the range commit's fixture baseline")
             commit = {"operation": "action", "elementRuntimeId": old_id}
-            response = await exchange("commit", commit)
+            try:
+                response = await exchange("commit", commit)
+            finally:
+                await capture_receivers("afterCommit")
     finally:
         if commit is not None:
-            for label in ("afterCommit", "settled"):
-                for receiver, sample in (("owned", partial(owned.sample, bound, samples)), ("decoy", sample_decoy)):
-                    try:
-                        post_commit[label, receiver] = await sample(label)
-                    except Exception as error:
-                        trace.setdefault("postCommitErrors", {})[f"{label}/{receiver}"] = f"{type(error).__name__}: {error}"
+            await capture_receivers("settled")
     require("postCommitErrors" not in trace, "could not observe both receivers after commit")
     after_commit = ready_grid(post_commit["afterCommit", "owned"])
     terminal = ready_grid(post_commit["settled", "owned"])
