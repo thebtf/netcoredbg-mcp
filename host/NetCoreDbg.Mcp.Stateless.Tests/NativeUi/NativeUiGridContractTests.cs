@@ -205,6 +205,73 @@ public sealed class NativeUiGridContractTests
         Assert.Equal(providerIndex.HasValue ? 7 : (int?)null, (int?)compact["index"]);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    [InlineData(-1)]
+    public void RangeWriteStopsWhenAnotherPreparedMemberChanges(int changedMember)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var apply = grid.GetMethod("ApplyOwnedRangeWrites", Static)!.MakeGenericMethod(typeof(string))
+            .CreateDelegate<Func<int, Func<int, Func<int, string?>?>, Func<bool>, Action<int, string>, bool>>();
+        string[] prepared = ["A", "B", "C"];
+        var current = (string[])prepared.Clone();
+        var writes = new List<string>();
+        string? BoundMember(int offset) => current[offset] == prepared[offset] ? current[offset] : null;
+        void Select(int target, string row)
+        {
+            writes.Add(row);
+            if (target == 0 && changedMember >= 0)
+                current[changedMember] = "replacement";
+        }
+
+        var completed = apply(prepared.Length, _ => BoundMember, () => true, Select);
+
+        string[] expected = changedMember < 0 ? prepared : ["A"];
+        Assert.Equal(changedMember < 0, completed);
+        Assert.Equal(expected, writes);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("grid")]
+    [InlineData("rowCount")]
+    [InlineData("bounds")]
+    [InlineData("viewportMembers")]
+    [InlineData("rowPeer")]
+    [InlineData("rowData")]
+    [InlineData("rowIndex")]
+    [InlineData("rowBounds")]
+    [InlineData("selection")]
+    [InlineData("realizedSelection")]
+    public void ViewportPreservationRejectsMixedObservations(string? changed)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var observation = grid.GetNestedType("OwnedViewportObservation", BindingFlags.NonPublic)!;
+        var rowMatch = grid.GetNestedType("RowMatch", BindingFlags.NonPublic)!;
+        var same = observation.GetMethod("Matches", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object Sample(string? change)
+        {
+            var members = Array.CreateInstance(rowMatch, change == "viewportMembers" ? 0 : 1);
+            if (members.Length > 0)
+            {
+                var row = JsonNode.Parse("""{"index":0,"row_index":2,"name":"Order A","selected":false,"bounds":{"x":0,"y":25,"width":100,"height":20},"cells":{"Name":"Order A"}}""")!.AsObject();
+                if (change == "rowIndex") row["row_index"] = 52;
+                if (change == "rowData") row["cells"]!["Name"] = "Order B";
+                if (change == "rowBounds") row["bounds"]!["y"] = 30;
+                if (change == "selection") row["selected"] = true;
+                members.SetValue(Activator.CreateInstance(rowMatch, [null, row, new[] { change == "rowPeer" ? 3 : 2 }]), 0);
+            }
+            var bounds = new JsonObject { ["x"] = 0, ["y"] = 0, ["width"] = 100, ["height"] = change == "bounds" ? 50 : 100 };
+            var selection = Array.CreateInstance(rowMatch, change == "realizedSelection" ? 1 : 0);
+            if (selection.Length > 0)
+                selection.SetValue(Activator.CreateInstance(rowMatch, [null, new JsonObject { ["name"] = "Order Z" }, new[] { 7 }]), 0);
+            return Activator.CreateInstance(observation, [new[] { change == "grid" ? 9 : 1 }, change == "rowCount" ? 99 : 100, bounds, members, selection])!;
+        }
+
+        Assert.Equal(changed is null, (bool)same.Invoke(Sample(null), [Sample(changed)])!);
+    }
+
     [Fact]
     public void ViewportComparisonExpectationsAreRefusedWithoutDispatch()
     {

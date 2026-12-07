@@ -80,24 +80,39 @@ public static partial class GridCommands
                 evidenceScope.Admit(preparedView!.Rows[index]);
                 BuildRow(preparedView.Rows[index], index, columns, headers, evidenceScope);
             }
-            for (var offset = 0; offset < range.Rows.Length; offset++)
+            JsonObject? refused = null;
+            Func<int, ISelectionItemPattern?>? BeginWrite(int offset)
             {
+                if (!gridCurrent()) return null;
                 var scope = newScope();
-                if (!gridCurrent() || !CurrentOwnedRangeView(grid, scope, range, out var view) ||
-                    !MatchesOwnedRangeRow(view!, scope, range, offset, out var item) || !gridCurrent())
-                    return Changed();
-                if (offset == 0 && (!item!.IsSelected.TryGetValue(out var firstSelected) ||
-                    firstSelected != (range.OriginalExtras is not null) ||
-                    (firstSelected && (!OriginalRangeExtrasCurrent(view!, scope, range) ||
-                        !MatchesOwnedRangeRow(view!, scope, range, offset, out item))) || !gridCurrent()))
-                    return UnboundRangeSelection();
-                attempted = true;
+                if (!CurrentOwnedRangeView(grid, scope, range, out var view)) return null;
+                ISelectionItemPattern? BindMember(int member) =>
+                    MatchesOwnedRangeRow(view!, scope, range, member, out var bound) ? bound : null;
                 if (offset == 0)
-                    item!.Select();
-                else
-                    item!.AddToSelection();
+                {
+                    if (BindMember(0) is not { } first) return null;
+                    if (!first.IsSelected.TryGetValue(out var firstSelected) ||
+                        firstSelected != (range.OriginalExtras is not null) ||
+                        (firstSelected && !OriginalRangeExtrasCurrent(view!, scope, range)))
+                    {
+                        refused = UnboundRangeSelection();
+                        return null;
+                    }
+                }
+                return BindMember;
             }
 
+            void Write(int offset, ISelectionItemPattern item)
+            {
+                attempted = true;
+                if (offset == 0)
+                    item.Select();
+                else
+                    item.AddToSelection();
+            }
+
+            if (!ApplyOwnedRangeWrites<ISelectionItemPattern>(range.Rows.Length, BeginWrite, gridCurrent, Write))
+                return refused ?? Changed();
             if (!RemoveOwnedRangeExtras(grid, newScope, range, gridCurrent))
                 return null;
             return ConfirmOwnedRange(grid, newScope, range, gridCurrent, columns);
@@ -113,6 +128,20 @@ public static partial class GridCommands
 
         JsonObject? Changed() => attempted ? null :
             OwnedRangeRefusal("BLOCKED", "grid or requested rows changed before selection");
+    }
+
+    private static bool ApplyOwnedRangeWrites<T>(int count, Func<int, Func<int, T?>?> begin,
+        Func<bool> gridCurrent, Action<int, T> write) where T : class
+    {
+        for (var target = 0; target < count; target++)
+        {
+            if (begin(target) is not { } bind) return false;
+            for (var member = 0; member < count; member++)
+                if (member != target && bind(member) is null) return false;
+            if (bind(target) is not { } item || !gridCurrent()) return false;
+            write(target, item);
+        }
+        return true;
     }
 
     private static JsonObject? ReadOwnedRangeView(AutomationElement grid, GridReadScope scope, int start, int end,
@@ -260,7 +289,7 @@ public static partial class GridCommands
         {
             var scope = newScope();
             var detached = new Dictionary<string, OwnedDetachedSelection>(StringComparer.Ordinal);
-            if (!gridCurrent() || !CurrentOwnedRange(grid, scope, range, out var view) ||
+            if (!gridCurrent() || !CurrentOwnedRangeView(grid, scope, range, out var view) ||
                 !ObserveOwnedSelectedRows(view!, scope, out var selected, detached))
                 return false;
 
@@ -289,6 +318,9 @@ public static partial class GridCommands
                 original.Name != row.Value.Name))
                 return false;
 
+            scope = newScope();
+            if (!CurrentOwnedRange(grid, scope, range, out view))
+                return false;
             ISelectionItemPattern? item;
             if (extra >= 0)
             {
