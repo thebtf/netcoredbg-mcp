@@ -1,0 +1,442 @@
+"""Capture original installed NCD-044 MCP exchanges on one isolated hosted runner."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import errno
+import json
+import os
+import shutil
+import subprocess
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from stat import S_IMODE
+from uuid import uuid4
+
+from . import native_installed_pair as pair
+from . import native_install_runner as install
+from . import native_output_parity as output
+from . import native_smoke_plan_files as plans
+from . import native_smoke_state_matrix as state
+from .installed_python_reference import DIGEST, REFERENCE, RELEASE
+from .native_expression_family import consumer_family, family_empty
+from .native_install_journey import private_env
+from .native_instrumentation_runner import FIXTURE as TRACE_FIXTURE
+from .native_smoke_probe_profiles import RUN_PROBE, VALIDATE_PROBE
+
+CARD = "NCD-044"
+MODULE = "tests.native_smoke_qualification_capture"
+SIDES = ("candidate", "reference")
+SCENARIOS = ("plan-files", "plan-file-supplement", state.PROBE_PROFILES, state.PROBE_GUARD,
+             state.PLAN_SOURCE_RETENTION, "direct-plan", "debug-preflight")
+TOOLS = (plans.VALIDATE, plans.RUN, state.DIRECT, VALIDATE_PROBE, RUN_PROBE)
+
+
+def load(path: Path):
+    return json.loads(path.read_bytes())
+
+
+def error_text(exc: Exception) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def locate_profiles(scenarios: dict, evidence: Path, failures: list) -> dict:
+    catalog = load(REFERENCE / "catalog.json")["catalog"]["tools"]
+    arguments = {name: catalog[name]["inputSchema"]["properties"] for name in TOOLS}
+    hits = {profile: {side: [] for side in SIDES}
+            for name, fields in arguments.items() for profile in (f"tool:{name}", *(f"tool:{name}/{key}" for key in fields))}
+    install.require(len(hits) == 25, "unexpected frozen NCD-044 profile inventory")
+    for scenario, record in scenarios.items():
+        for side, cell in record["sides"].items():
+            path = evidence / cell["evidence"] / "frames.json"
+            if not path.is_file():
+                continue
+            try:
+                frames = [(raw["direction"], json.loads(raw["text"])) for raw in load(path)]
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                failures.append(f"{scenario}/{side}: cannot index raw MCP frames: {error_text(exc)}")
+                continue
+            replies = {}
+            for index, (direction, message) in enumerate(frames):
+                if direction == "received" and "id" in message and ("result" in message or "error" in message):
+                    replies.setdefault(message["id"], []).append(index)
+            for index, (direction, message) in enumerate(frames):
+                if direction != "sent" or message.get("method") != "tools/call":
+                    continue
+                params = message["params"]
+                tool = params["name"]
+                if tool not in arguments:
+                    continue
+                key = message["id"]
+                locator = {"scenario": scenario, "frames": path.relative_to(evidence).as_posix(),
+                           "requestId": key,
+                           "responseObserved": len(received := replies.get(key, [])) == 1 and received[0] > index}
+                hits[f"tool:{tool}"][side].append(locator)
+                for name in params["arguments"].keys() & arguments[tool].keys():
+                    hits[f"tool:{tool}/{name}"][side].append(locator)
+    return hits
+
+
+def retained_fixture(project: Path, program: Path, archive: Path) -> dict:
+    shutil.copytree(project.parent, archive / "source", ignore=shutil.ignore_patterns("bin", "obj"))
+    files = sorted(path for path in (archive / "source").rglob("*") if path.is_file())
+    for member in (program, program.with_suffix(".pdb")):
+        files.append(Path(shutil.copy2(member, archive / member.name)))
+    return {"project": str(project), "program": str(program),
+            "files": {path.relative_to(archive).as_posix(): pair.sha256(path) for path in files}}
+
+
+def build_guard(root: Path, sdk: Path, archive: Path) -> dict:
+    fixture = install.TESTS / "fixtures" / TRACE_FIXTURE
+    project_dir = root / "project" / TRACE_FIXTURE
+    shutil.copytree(fixture, project_dir, ignore=shutil.ignore_patterns("bin", "obj"))
+    project = project_dir / f"{TRACE_FIXTURE}.csproj"
+    pair.command([str(sdk), "build", str(project), "-c", "Debug", "--disable-build-servers"], project_dir, timeout=120)
+    program = project_dir / "bin" / "Debug" / "net8.0" / f"{TRACE_FIXTURE}.dll"
+    return retained_fixture(project, program, archive)
+
+
+@contextmanager
+def deny_file_open(path: Path, witness: dict):
+    if os.name == "nt":
+        import ctypes
+
+        from .native_windows_file_open_watch import _bind_kernel32
+
+        kernel = _bind_kernel32()
+        local = f"\\\\?\\{path}"
+        invalid = ctypes.c_void_p(-1).value
+        access, open_existing = 0x80000000, 3
+        handle = kernel.CreateFileW(local, access, 0, None, open_existing, 0, None)
+        if handle == invalid:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            witness.update(method="CreateFileW", shareMode=0, path=str(path))
+            denied = kernel.CreateFileW(local, access, 7, None, open_existing, 0, None)
+            if denied != invalid:
+                kernel.CloseHandle(denied)
+                raise ValueError("independent open succeeded with the exclusive read handle held")
+            code = witness["winerror"] = ctypes.get_last_error()
+            install.require(code == 32, f"independent open did not fail with ERROR_SHARING_VIOLATION: {code}")
+            yield
+        finally:
+            if not kernel.CloseHandle(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+    else:
+        mode = S_IMODE(path.stat().st_mode)
+        path.chmod(0)
+        try:
+            witness.update(method="chmod", mode=S_IMODE(path.stat().st_mode), uid=os.geteuid(), path=str(path))
+            try:
+                with path.open("rb"):
+                    raise ValueError("independent open succeeded on mode 000 under the runner identity")
+            except PermissionError as exc:
+                witness["errno"] = exc.errno
+                install.require(exc.errno == errno.EACCES, f"independent open did not fail with EACCES: {exc}")
+            yield
+        finally:
+            path.chmod(mode)
+
+
+async def poll_opens(poll) -> None:
+    while True:
+        poll()
+        await asyncio.sleep(.02)
+
+
+async def exercise_extra_files(peer, project: Path, archive: Path, record: dict) -> None:
+    marker = project / "yaml-marker.json"
+    closed_marker = project / "unreadable-marker.json"
+    relative_yaml = project / "relative.yaml"
+    unreadable = project / "unreadable.json"
+    for path, payload in ((relative_yaml, marker), (unreadable, closed_marker)):
+        plan = plans.file_json_plan({"id": path.stem, "expression": plans.EXPRESSION}, payload)
+        plan["cases"][0]["transitions"][0]["settle"] = {"idle_ms": 0}
+        text = (f"schema: {plan['schema']}\ncases:\n  - {json.dumps(plan['cases'][0])}\n"
+                if path == relative_yaml else json.dumps(plan))
+        path.write_bytes(text.encode("utf-8"))
+        shutil.copyfile(path, archive / path.name)
+    value = uuid4().hex
+    for path, token in ((marker, value), (closed_marker, uuid4().hex)):
+        pair.save(path, {"run_id": token})
+        shutil.copyfile(path, archive / path.name)
+    observations = record["fileObservations"] = {}
+    rows = record["rows"]
+    with state.watch_relative_payloads({"relative": marker, "unreadable": closed_marker}, observations) as poll:
+        observer = asyncio.create_task(poll_opens(poll))
+        try:
+            args = {"plan_path": str(relative_yaml.relative_to(project.parent))}
+            source = plans.plan_source(relative_yaml, "yaml")
+            request, data, _ = await plans.call(peer, plans.VALIDATE, args)
+            rows["relative-yaml/validate"] = {"requestId": request, "opened": poll(),
+                                               "error": plans.validation_error(data, source)}
+            request, started, _ = await plans.call(peer, plans.RUN, args)
+            row = rows["relative-yaml/run"] = {"requestId": request}
+            run_id = plans.run_id_of(started)
+            if run_id:
+                result = await plans.durable(peer, run_id, row)
+                row["error"] = plans.validation_error(started.get("validation", {}), source) or plans.result_error(
+                    result, run_id, marker, value)
+            else:
+                row["error"] = "relative YAML returned no durable run ID"
+            row["opened"] = poll()
+            original = (archive / unreadable.name).read_bytes()
+            witness = record["unreadableSetup"] = {"readableBefore": unreadable.read_bytes() == original}
+            try:
+                with deny_file_open(unreadable, witness):
+                    for stage, tool in (("validate", plans.VALIDATE), ("run", plans.RUN)):
+                        request, data, _ = await plans.call(peer, tool, {"plan_path": str(unreadable)})
+                        refused = data.get("status") == "INVALID_SETUP" and data.get("can_run") is False
+                        refusal = rows[f"unreadable/{stage}"] = {"requestId": request, "opened": poll(), "error": None}
+                        if (not refused or not state.no_run(data) or not data.get("validation_errors")
+                                or "unreadable" in refusal["opened"]):
+                            refusal["error"] = "unreadable plan did not refuse before any probe or run"
+                        if unexpected_id := plans.run_id_of(data):
+                            await plans.durable(peer, unexpected_id, refusal)
+                            refusal["openedAfterRun"] = poll()
+            except (OSError, ValueError) as exc:
+                record["issues"].append(f"unreadable plan witness: {error_text(exc)}")
+            finally:
+                witness["readableAfter"] = unreadable.read_bytes() == original
+            if not (witness["readableBefore"] and witness["readableAfter"]):
+                record["issues"].append("the unreadable plan bytes changed during the witness")
+            request, restored, _ = await plans.call(peer, plans.VALIDATE, {"plan_path": str(unreadable)})
+            rows["unreadable-restored/validate"] = {
+                "requestId": request, "opened": poll(),
+                "error": plans.validation_error(restored, plans.plan_source(unreadable, "json")),
+            }
+            if "unreadable" in rows["unreadable-restored/validate"]["opened"]:
+                record["issues"].append("the unreadable plan marker was opened before or during restored validation")
+            if rows["relative-yaml/validate"]["opened"] or rows["relative-yaml/run"]["opened"] != ["relative"]:
+                record["issues"].append("relative YAML validation or execution had unexpected marker open evidence")
+        finally:
+            observer.cancel()
+            (outcome,) = await asyncio.gather(observer, return_exceptions=True)
+            if isinstance(outcome, Exception):
+                raise outcome
+
+
+async def observe_extra_files(side: str, entry: Path, adapter: Path, work: Path, archive: Path) -> None:
+    project = work / "project"
+    project.mkdir(parents=True)
+    archive.mkdir()
+    env = pair.environment(work, entry, adapter)
+    command = [str(entry)]
+    record = {"rows": {}, "issues": [], "cleanup": {}, "cwd": str(work), "project": str(project), "command": command}
+    frames = []
+    try:
+        if side == "candidate":
+            directories = pair.require_no_python(env)
+            lookups = {name: shutil.which(name, path=env["PATH"]) for name in sorted(pair.PYTHON_NAMES)}
+            install.require(not any(lookups.values()), "a Python entry is discoverable on candidate PATH")
+            record["pythonPathProbe"] = {"directories": directories, "lookups": lookups}
+            command.append("--legacy-compat")
+        command.extend(("--project", str(project)))
+        owned = plans.Owned(entry, adapter, project / "unused-debuggee.dll")
+        with (archive / "stderr.txt").open("xb") as stderr:
+            process = await asyncio.create_subprocess_exec(*command, cwd=work, env=env, stdin=-1, stdout=-1,
+                                                           stderr=stderr, limit=4 * 1024 * 1024, **plans.spawn_options())
+            sampler = None
+            try:
+                owned.bind(process.pid)
+                if side == "candidate":
+                    (server,) = owned.rows.values()
+                    install.require(plans.same_path(server["executable"], entry), "wrong candidate process image")
+                sampler = asyncio.create_task(plans.sample(owned))
+                peer = plans.Peer(process, project)
+                frames = peer.frames
+                async with asyncio.timeout(60):
+                    init = await peer.initialize()
+                    install.require(init.get("protocolVersion") == plans.PROTOCOL, "protocol negotiation failed")
+                    tools = await peer.load_tools()
+                    install.require({plans.VALIDATE, plans.RUN, plans.RESULT, plans.STATE} <= set(tools),
+                                    "missing required public tools")
+                    record["before"] = await plans.idle(peer)
+                    await exercise_extra_files(peer, project, archive, record)
+                    record["after"] = await plans.idle(peer)
+                    install.require(not peer.late_replies, "uncorrelated late public replies")
+            finally:
+                try:
+                    await plans.close_peer(process, owned, record["cleanup"])
+                finally:
+                    if sampler is not None:
+                        sampler.cancel()
+                        await asyncio.gather(sampler, return_exceptions=True)
+    finally:
+        cleanup = record["cleanup"]
+        if (cleanup.get("exitCode") != 0 or cleanup.get("stdoutTail") != ""
+                or cleanup.get("remaining") != 0 or cleanup.get("forced_terminations") != 0
+                or cleanup.get("unowned_suspects") != 0 or not cleanup.get("lookalike_scan", {}).get("performed")):
+            record["issues"].append("natural MCP EOF and owned process cleanup not confirmed")
+        if {"debugger", "debuggee"}.intersection(cleanup.get("roles", [])):
+            record["issues"].append("adapter or debuggee activity was observed")
+        if any(record.get(stage, {}).get("state") != "idle" for stage in ("before", "after")):
+            record["issues"].append("unexpected public debugger state before or after the file exercise")
+        pair.save(archive / "frames.json", frames)
+        pair.save(archive / "observations.json", record)
+
+
+async def observe_cell(identity: dict, scenario: str, side: str, work: Path, archive: Path,
+                       program: Path | None) -> None:
+    path_key, digest_key = ("host", "hostSha256") if side == "candidate" else ("reference", "referenceEntrySha256")
+    entry = Path(identity[path_key])
+    adapter = Path(identity["stockAdapter"])
+    install.require(pair.sha256(entry) == identity[digest_key], "installed peer entry changed")
+    install.require(pair.sha256(adapter) == identity["stockAdapterSha256"], "stock adapter changed")
+    if side == "candidate":
+        install.require(pair.sha256(Path(identity["server"])) == identity["serverSha256"], "installed server changed")
+    sdk = Path(identity["buildSdk"])
+    if scenario == "plan-files":
+        try:
+            await plans.observe_pair({side: entry}, adapter, work, archive, identity)
+        finally:
+            for name in ("sentinel.json", "safe-outside-sentinel.json"):
+                witness = work / side / "project" / name
+                if witness.is_file():
+                    shutil.copyfile(witness, archive / side / name)
+    elif scenario == "plan-file-supplement":
+        await observe_extra_files(side, entry, adapter, work / side, archive / side)
+    elif scenario == "debug-preflight":
+        cwd = work / side
+        cwd.mkdir()
+        env = private_env(cwd, identity["platform"], sdk, entry, side == "candidate")
+        if side == "candidate":
+            directories = pair.require_no_python(env)
+            lookups = {name: shutil.which(name, path=env["PATH"]) for name in sorted(pair.PYTHON_NAMES)}
+            install.require(not any(lookups.values()), "a Python entry is discoverable on candidate PATH")
+            pair.save(archive / "candidate-python-path.json", {"directories": directories, "lookups": lookups})
+        await output.observe(side, entry, adapter, env, cwd, archive / side,
+                             Path(identity["outputFixture"]["program"]), output.V2_PREFLIGHT)
+    else:
+        await state.observe_pair(entry if side == "candidate" else None, entry if side == "reference" else None,
+                                 adapter, work, archive, "matrix" if scenario == "direct-plan" else scenario,
+                                 program if side == "candidate" else None,
+                                 reference_program=program if side == "reference" else None)
+
+
+def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
+    work, archive = root / "work" / scenario, root / "evidence" / "scenarios" / scenario
+    report = {"error": None, "processFamily": None}
+    try:
+        program = None
+        if scenario == state.PROBE_GUARD:
+            fixture_dir = archive / "fixtures" / side
+            fixture = build_guard(work / side, Path(identity["buildSdk"]), fixture_dir)
+            pair.save(fixture_dir / "identity.json", fixture)
+            program = Path(fixture["program"])
+        with consumer_family() as family:
+            try:
+                asyncio.run(observe_cell(identity, scenario, side, work, archive, program))
+            finally:
+                report["processFamily"] = family()
+    except Exception as exc:
+        report["error"] = error_text(exc)
+    finally:
+        pair.save(archive / f"{side}-worker.json", report)
+    return int(report["error"] is not None or not family_empty(identity["platform"], report["processFamily"]))
+
+
+def file_row_errors(rows: dict) -> dict:
+    return {name: [row["error"]] if row.get("error") else row.get("errors", [])
+            for name, row in rows.items()}
+
+
+def capture(platform: str, stamp: dict, root: Path) -> int:
+    install.require(not root.exists(), "this hosted attempt already has an install directory")
+    evidence = root / "evidence"
+    manifest = {**stamp, "scenarios": {}, "failures": []}
+    failures = manifest["failures"]
+    try:
+        prepared, inputs = install.prepare(platform, output.FIXTURE)
+        install.require(root == prepared and inputs["sourceSha"] == stamp["sourceSha"], "install identity changed")
+        stock_dir = root / "stock-input"
+        stock_dir.mkdir()
+        stock = pair.stock_adapter(platform, stock_dir)
+        archive_name, pinned_archive, _ = pair.STOCK[platform]
+        stock_archive = stock_dir / archive_name
+        stock_member = stock.relative_to(stock_dir / "stock").as_posix()
+        stock_digest = pair.sha256(stock)
+        wheel_digest = pair.sha256(Path(inputs["wheel"]))
+        install.require(wheel_digest == DIGEST, "installed wheel does not match the frozen reference digest")
+        install.require(install.archive_member(Path(inputs["package"]), pair.HOSTS[platform]) == inputs["hostSha256"],
+                        "installed apphost is not the packaged member")
+        install.require(install.archive_member(stock_archive, stock_member) == stock_digest,
+                        "stock adapter is not the published archive member")
+        project = Path(inputs["project"])
+        program = project.parent / "bin/Debug/net8.0" / f"{output.FIXTURE}.dll"
+        identity = {**stamp, **inputs, "wheelSha256": wheel_digest, "referenceReleaseCommit": RELEASE,
+                    "referenceVersion": "0.23.17", "referenceEntrySha256": pair.sha256(Path(inputs["reference"])),
+                    "stockRelease": pair.STOCK_RELEASE, "stockAdapter": str(stock), "stockAdapterSha256": stock_digest,
+                    "stockArchive": str(stock_archive), "stockArchiveSha256": pinned_archive,
+                    "stockArchiveMember": stock_member, "stockArchiveMemberSha256": stock_digest,
+                    "outputFixture": retained_fixture(project, program, evidence / "output-fixture")}
+        pair.save(evidence / "identity.json", identity)
+        for scenario in SCENARIOS:
+            archive = evidence / "scenarios" / scenario
+            archive.mkdir(parents=True)
+            (root / "work" / scenario).mkdir(parents=True)
+            sides = {}
+            manifest["scenarios"][scenario] = {"sides": sides}
+            for side in SIDES:
+                path = archive / side
+                cell = sides[side] = {"evidence": path.relative_to(evidence).as_posix()}
+                try:
+                    with (archive / f"{side}-worker.log").open("xb") as log:
+                        child = subprocess.run([sys.executable, "-B", "-m", MODULE, platform, "--observe", scenario, side],
+                                               cwd=install.REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
+                    cell["workerExit"] = child.returncode
+                    report = load(archive / f"{side}-worker.json")
+                    cell.update(report)
+                    cell["familyEmpty"] = family_empty(platform, report["processFamily"])
+                    observation = load(path / ("observation.json" if scenario == "debug-preflight" else "observations.json"))
+                    rows = observation.get("rows", {})
+                    cell.update(rows=list(rows or observation.get("calls", {})), issues=observation.get("issues", []),
+                                rowErrors=file_row_errors(rows),
+                                differences={name: row["differences"] for name, row in rows.items() if row.get("differences")})
+                    if observation.get("failure"):
+                        cell["issues"].append(observation["failure"])
+                    if child.returncode or cell["issues"] or any(cell["rowErrors"].values()):
+                        failures.append(f"{scenario}/{side}: see the worker, observation and raw frames")
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    cell["captureError"] = error_text(exc)
+                    failures.append(f"{scenario}/{side}: {cell['captureError']}")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        failures.append(error_text(exc))
+    finally:
+        if evidence.is_dir():
+            try:
+                manifest["profiles"] = locate_profiles(manifest["scenarios"], evidence, failures)
+                manifest["missingResponses"] = {
+                    profile: missing for profile, peers in manifest["profiles"].items()
+                    if (missing := [side for side, hits in peers.items() if not any(hit["responseObserved"] for hit in hits)])
+                }
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                failures.append(f"profile indexing: {error_text(exc)}")
+            pair.save(evidence / "manifest.json", manifest)
+    return int(bool(failures or manifest.get("missingResponses")))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=tuple(pair.HOSTS))
+    parser.add_argument("--observe", nargs=2, metavar=("SCENARIO", "SIDE"), help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    root = install.admit(args.platform)
+    stamp = pair.admission(CARD, args.platform, install.REPO, os.environ["GITHUB_SHA"],
+                           run_id=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                           owned_children=1)
+    if args.observe:
+        scenario, side = args.observe
+        if scenario not in SCENARIOS or side not in SIDES:
+            parser.error("unknown capture worker cell")
+        identity = load(root / "evidence" / "identity.json")
+        install.require(all(identity[key] == stamp[key] for key in ("sourceSha", "platform", "runId", "attempt")),
+                        "worker identity differs from the installed capture")
+        return observe_worker(root, identity, scenario, side)
+    return capture(args.platform, stamp, root)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
