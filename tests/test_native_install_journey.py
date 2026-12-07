@@ -270,6 +270,8 @@ def test_cleanup_keeps_the_exact_adapter_previously_seen_alive(tmp_path):
     family.sample(program)
     assert family.current_adapters(image) == [(11, 100)]
 
+    adapter.image = ""
+    family.sample()
     adapter.zombie = True
     cleanup = asyncio.run(family.closed())
     assert cleanup['complete'] is True

@@ -297,6 +297,8 @@ class Family:
             if process.status() == psutil.STATUS_ZOMBIE:
                 return GONE
             image = process.exe()
+            if not image:
+                return None
             if program is None:
                 return image, False
             return image, any(
