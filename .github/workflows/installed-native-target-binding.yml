@@ -4,6 +4,12 @@ on:
   push:
     branches: [task/NCD-004, task/NCD-005]
   workflow_dispatch:
+    inputs:
+      journey:
+        description: Installed window journey to run
+        type: choice
+        options: [binding, raster-formats]
+        default: binding
 
 permissions:
   contents: read
@@ -28,6 +34,8 @@ jobs:
           python-version: "3.12"
       - name: Build and exercise the standalone bundle on the runner desktop
         shell: pwsh
+        env:
+          JOURNEY: ${{ inputs.journey || 'binding' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -51,8 +59,26 @@ jobs:
             $adapter = @(Get-ChildItem -LiteralPath $adapterDir -File -Recurse -Filter netcoredbg.exe)
             if ($adapter.Count -ne 1) { throw 'Expected one stock adapter.' }
             python -m pip install psutil==7.2.2 Pillow==12.2.0
-            python -m tests.native_target_binding_consumer --sha $sha --host (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe') --bridge (Join-Path $bundle 'bridge/FlaUIBridge.exe') --debugger $adapter[0].FullName --fixture (Join-Path $fixture 'ProviderAttachFixture.dll') --root (Join-Path $scratch 'oracle')
-            python -m tests.native_wpf_journey_consumer --sha $sha --host (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe') --bridge (Join-Path $bundle 'bridge/FlaUIBridge.exe') --debugger $adapter[0].FullName --fixture (Join-Path $fixture 'ProviderAttachFixture.dll') --root (Join-Path $scratch 'wpf-journey')
+            $inputs = @(
+              '--sha', $sha, '--host', (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe'),
+              '--bridge', (Join-Path $bundle 'bridge/FlaUIBridge.exe'), '--debugger', $adapter[0].FullName,
+              '--fixture', (Join-Path $fixture 'ProviderAttachFixture.dll')
+            )
+            $evidenceArgs = @()
+            if ($env:JOURNEY -eq 'raster-formats') {
+              $evidenceArgs = @('--evidence', (Join-Path $env:RUNNER_TEMP "raster-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"))
+            } else {
+              python -m tests.native_target_binding_consumer @inputs --root (Join-Path $scratch 'oracle')
+            }
+            python -m tests.native_wpf_journey_consumer @inputs --root (Join-Path $scratch 'wpf-journey') @evidenceArgs
           } finally {
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }
+      - name: Retain original raster observations
+        if: ${{ !cancelled() && inputs.journey == 'raster-formats' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-036-raster-formats-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/raster-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: false

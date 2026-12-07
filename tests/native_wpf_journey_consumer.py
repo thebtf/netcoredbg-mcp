@@ -138,7 +138,8 @@ async def next_report(root: Path, condition) -> dict:
 
 
 async def fixture_journey(
-    wire: Wire, parent: psutil.Process, args: argparse.Namespace, root: Path, seen: set
+    wire: Wire, parent: psutil.Process, args: argparse.Namespace, root: Path, seen: set,
+    captures: list[dict],
 ) -> str:
     await wire.request(
         "initialize",
@@ -200,19 +201,28 @@ async def fixture_journey(
             while not measured(original)[1]:
                 await asyncio.sleep(0.1)
 
-        async def screenshot(**kwargs):
-            return await tool_call(wire, "ui_take_screenshot", **kwargs)
-
         artifacts = root / "artifacts"
+
+        async def capture(label, report, marker, measured_size, encoding, limit, **kwargs):
+            request_id = wire.next_id
+            result = await tool_call(wire, "ui_take_screenshot", **kwargs)
+            digest, path = verify_screenshot(result, report, marker, measured_size, artifacts, encoding, limit)
+            require(measured(report) == (measured_size, True), "window state changed during screenshot")
+            if args.evidence is not None:
+                name = f"{label}.{encoding.lower()}"
+                shutil.copyfile(path, args.evidence / name)
+                captures.append({"requestId": request_id, "file": name, "sha256": digest,
+                                 "window": report, "cover": other, "windowSize": measured_size,
+                                 "covered": True})
+            return digest, path
         size, occluded = measured(original)
         require(occluded and 1568 < size[0] < 4096, "fixture must be covered and wider than the default")
         raster_paths = set()
-        cases = [({}, "WEBP", 1568), ({"format": "webp", "max_width": 113}, "WEBP", 113),
-                 ({"format": "jpeg", "max_width": 320}, "JPEG", 320),
-                 ({"format": "png", "max_width": 4096}, "PNG", 4096)]
-        for settings, encoding, max_width in cases:
-            before, path = verify_screenshot(await screenshot(**settings), original, INITIAL,
-                                             size, artifacts, encoding, max_width)
+        cases = [("default", {}, "WEBP", 1568), ("narrow", {"format": "webp", "max_width": 113}, "WEBP", 113),
+                 ("jpeg", {"format": "jpeg", "max_width": 320}, "JPEG", 320),
+                 ("png", {"format": "png", "max_width": 4096}, "PNG", 4096)]
+        for label, settings, encoding, max_width in cases:
+            before, path = await capture(label, original, INITIAL, size, encoding, max_width, **settings)
             require(path not in raster_paths, "two distinct captures reused an HD file")
             raster_paths.add(path)
         invoked = envelope(await tool_call(wire, "ui_invoke", **selector))["data"]
@@ -228,8 +238,8 @@ async def fixture_journey(
             "wrong action target",
         )
         await observation(app, changed["sequence"] + 1)
-        image_sha, path = verify_screenshot(await screenshot(format="png", max_width=4096),
-                                            changed, INVOKED, size, artifacts, "PNG", 4096)
+        image_sha, path = await capture("post-invoke", changed, INVOKED, size, "PNG", 4096,
+                                        format="png", max_width=4096)
         raster_paths.add(path)
         require(
             before != image_sha and measured(changed) == (size, True),
@@ -246,7 +256,7 @@ async def fixture_journey(
         stale = envelope(await tool_call(wire, "ui_invoke", **selector), refused=True)
         require("changed" in stale["error"].lower(), f"expected stale-window refusal: {stale}")
         inventory = set(artifacts.rglob("*"))
-        envelope(await screenshot(), refused=True)
+        envelope(await tool_call(wire, "ui_take_screenshot"), refused=True)
         require(set(artifacts.rglob("*")) == inventory, "stale screenshot retained a new file")
         watermark = await observation(app)
         fresh = await observation(app, watermark["sequence"] + 1)
@@ -260,8 +270,8 @@ async def fixture_journey(
             rebound.get("found") is True and rebound["automationId"] == ACTION,
             "replacement was not independently selectable",
         )
-        _, path = verify_screenshot(await screenshot(format="png", max_width=640), fresh, INITIAL,
-                                    measured(fresh)[0], artifacts, "PNG", 640)
+        _, path = await capture("rebound", fresh, INITIAL, measured(fresh)[0], "PNG", 640,
+                                format="png", max_width=640)
         raster_paths.add(path)
         require(all(path.is_file() for path in raster_paths), "HD retention ended before stop")
         stopped = envelope(await tool_call(wire, "stop_debug"))
@@ -280,7 +290,14 @@ async def qualify(args: argparse.Namespace) -> dict:
         setattr(args, key, path)
     root = args.root.resolve()
     require(root.is_relative_to(temp), "invalid scratch path")
+    if args.evidence is not None:
+        args.evidence = args.evidence.resolve()
+        require(args.evidence.is_relative_to(temp) and not args.evidence.is_relative_to(root)
+                and not root.is_relative_to(args.evidence), "invalid evidence directory")
+        args.evidence.mkdir()
     root.mkdir()
+    frames = [] if args.evidence is not None else None
+    captures: list[dict] = []
     try:
         artifacts = root / "artifacts"
         artifacts.mkdir()
@@ -307,11 +324,14 @@ async def qualify(args: argparse.Namespace) -> dict:
         seen = {parent}
         try:
             async with asyncio.timeout(150):
-                sha = await fixture_journey(Wire(host), parent, args, root, seen)
+                sha = await fixture_journey(Wire(host, frames=frames), parent, args, root, seen, captures)
         finally:
             host.stdin.close()
             try:
-                await asyncio.wait_for(host.wait(), 20)
+                async with asyncio.timeout(20):
+                    tail = await host.stdout.read()
+                    await host.wait()
+                require(not tail, "unclaimed data on MCP stdout after stdin EOF")
             except TimeoutError:
                 host.kill()
                 await host.wait()
@@ -333,7 +353,14 @@ async def qualify(args: argparse.Namespace) -> dict:
             )
         raise
     finally:
-        shutil.rmtree(root)
+        try:
+            if args.evidence is not None:
+                (args.evidence / "frames.json").write_text(json.dumps(frames), encoding="utf-8")
+                (args.evidence / "captures.json").write_text(json.dumps(captures), encoding="utf-8")
+                if (root / "host.stderr").is_file():
+                    shutil.copyfile(root / "host.stderr", args.evidence / "host.stderr")
+        finally:
+            shutil.rmtree(root)
     require(not root.exists(), "journey scratch remains")
     return {
         "sha": args.sha,
@@ -345,6 +372,7 @@ async def qualify(args: argparse.Namespace) -> dict:
         "stale_capture_refused": True,
         "decoy_unchanged": True,
         "clean": True,
+        "natural_eof": True,
         "image_sha256": sha,
         **{
             key + "_sha256": digest(getattr(args, key))
@@ -358,6 +386,9 @@ if __name__ == "__main__":
     parser.add_argument("--sha", required=True)
     for name in ("host", "bridge", "debugger", "fixture", "root"):
         parser.add_argument("--" + name, type=Path, required=True)
-    print(
-        "NATIVE_WPF_JOURNEY_PASS", json.dumps(asyncio.run(qualify(parser.parse_args()))), flush=True
-    )
+    parser.add_argument("--evidence", type=Path)
+    options = parser.parse_args()
+    summary = asyncio.run(qualify(options))
+    if options.evidence is not None:
+        (options.evidence / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    print("NATIVE_WPF_JOURNEY_PASS", json.dumps(summary), flush=True)
