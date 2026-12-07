@@ -17,6 +17,7 @@ from . import native_instrumentation_runner as trace_fixture
 from . import native_protocol_prompt_build as build
 from . import native_protocol_prompt_faults as faults
 from . import native_protocol_prompt_movement as movement
+from . import native_protocol_prompt_query as query
 from . import native_protocol_prompt_trace as trace
 from . import native_protocol_prompt_values as values
 from . import native_value_runner as value_fixture
@@ -28,7 +29,8 @@ from .native_protocol_prompt_examples import same_source
 JOURNEY = "prompt-remaining-console"
 COUNT_CASE = "literal-count"
 NULL_CASE = "null"
-CONSOLE_CASES = ("movement", "values", "trace", "rebuild", "compiler-correction", *faults.EPISODES)
+CONSOLE_CASES = ("movement", "values", "trace", "rebuild", "compiler-correction", *faults.EPISODES,
+                 faults.EXIT_OUTPUT_CASE, query.CASE)
 SIDES = {"candidate", "reference"}
 
 
@@ -848,6 +850,52 @@ def verify_null_rebuild(records, report, identities, journals):
         faults.require_exit(report["retirement"]["exits"][name], owner, f"Fixture survived retirement: {name}")
 
 
+def verify_exit_output(capture, before):
+    records, observed = closed_capture(capture)
+    run = observed["scenario"]
+    bindings = run["promptBindings"]
+    require(set(bindings) == {"no-exception-output"}, "Exit output case must credit only the rendered output call")
+    faults.verify_prompt_bindings(records, run)
+    owner = run["lifetimes"]["original"]
+    require({(row["pid"], row["birth"]) for row in observed["cleanup"]["observed"] if row["target"]}
+            == {(owner["pid"], owner["createTime"])}, "Exit output proof belongs to a different process")
+    faults.require_exit(run["naturalExit"], owner, "The original fixture did not exit before the read")
+    faults.require_exit(run["retirement"]["exits"]["original"], owner, "Stop did not retire the original fixture")
+    for name in ("Program.cs", f"{faults.FIXTURE}.csproj", f"{faults.FIXTURE}.dll"):
+        require(sha256(before / name) == sha256(capture / "after" / name), "Exit output fixture changed")
+    original = run["journals"]["original"]
+    rows = faults.journal_rows(capture / Path(original["file"]).name, run["nonce"], owner, closed=True)
+    require(rows == original["rows"] and tuple(row["phase"] for row in rows) == faults.EXIT_OUTPUT_PHASES,
+            "Fixture did not emit its independently recorded exit diagnostic")
+
+    def call(label, name, args=None):
+        record = records[run["calls"][label]]
+        requested(record, name, args)
+        return record
+
+    launch = call("launch", "start_debug")
+    args = launch["request"]["params"]["arguments"]
+    require(args["stop_at_entry"] is True and args["env"]["NCD043_FAULT_MODE"] == faults.EXIT_OUTPUT_CASE
+            and args["env"]["NCD043_FAULT_NONCE"] == run["nonce"], "Wrong exit-output fixture launch")
+    entry = records[run["checkpoints"]["original-entry"]["stateRequestId"]]
+    requested(entry, "get_debug_state", {})
+    faults.stop(tool_body(entry), "entry", owner["pid"])
+    configured = call("active-filter-setup", "configure_exceptions", {"filters": ["all"]})
+    setting = inspection.data(tool_body(configured), state="stopped")
+    require(setting.get("configured") is True and setting.get("filters") == ["all"], "Exception filter was not active")
+    resumed = call("resume-to-exit", "continue_execution", {})
+    read = call("exit-output", "get_output", {})
+    retired = call("retire", "stop_debug", {})
+    order = (launch, entry, configured, resumed, read, retired)
+    require(all(a["received"] < b["sent"] for a, b in zip(order, order[1:]))
+            and read["request"]["id"] == bindings["no-exception-output"]["toolRequestId"]
+            and retired["request"]["id"] == run["retirement"]["requestId"], "Output was not read after the witnessed exit")
+    faults.require_exit_output_motion(tool_body(resumed), released=observed["side"] == "reference")
+    faults.require_exit_output_text(tool_body(read), run["nonce"], rows)
+    require(inspection.data(tool_body(retired), state="idle")["success"] is True, "Exit-output debugger did not retire")
+    return {"recordedExamples": 1, "outcome": "exit-output-observed", "gaps": [], "identity": owner}
+
+
 async def capture_remaining(checkout, work, output, adapter, peers, extra_env, selection):
     require(peers.keys() == SIDES, "Remaining console proof requires both already installed peers")
     result = {}
@@ -860,6 +908,19 @@ async def capture_remaining(checkout, work, output, adapter, peers, extra_env, s
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result[label] = {"stagingError": f"{type(error).__name__}: {error}"}
     result.update(await capture_builds(checkout, work, output, adapter, peers, extra_env, selection))
+    for label, fixture, exercise, verify in (
+        (faults.EXIT_OUTPUT_CASE, faults.FIXTURE, faults.exercise_exit_output, verify_exit_output),
+        (query.CASE, query.FIXTURE, query.exercise, query.verify),
+    ):
+        if label not in selection:
+            continue
+        try:
+            result[label] = await capture_mutable_fixture(
+                checkout, work, output, adapter, peers, label=label, fixture=fixture, exercise=exercise,
+                extra_env=extra_env, verify=verify,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            result[label] = {"stagingError": f"{type(error).__name__}: {error}"}
     for label in faults.EPISODES:
         if label not in selection:
             continue
@@ -887,6 +948,10 @@ def require_remaining(result, selection=CONSOLE_CASES):
                 errors.append(f"{label}/{side}: {row['error']}")
             if label == NULL_CASE and (row.get("outcome") != "source-repaired" or row.get("gaps")):
                 errors.append(f"{label}/{side}: no verified source repair: {row.get('gaps', [])}")
+            if label == faults.EXIT_OUTPUT_CASE and row.get("outcome") != "exit-output-observed":
+                errors.append(f"{label}/{side}: no verified post-exit output")
+            if label == query.CASE and row.get("outcome") != "observed":
+                errors.append(f"{label}/{side}: {row.get('outcome', 'no verified SQL result')}")
             if label == COUNT_CASE and (row.get("outcome") != "observed" or row.get("cleanup") != "clean"):
                 errors.append(f"{label}/{side}: {row.get('outcome', 'inconclusive')}, cleanup={row.get('cleanup', 'unknown')}")
     require(not errors, "; ".join(errors))

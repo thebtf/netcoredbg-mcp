@@ -481,10 +481,50 @@ def test_historical_performance_replay_keeps_its_array_operand(tmp_path):
     assert performance_binding(records[2])["params"]["arguments"] == {"expression": "numbers.Length"}
 
 
+def test_literal_query_requires_the_same_sql_and_retains_a_stock_refusal():
+    from .native_protocol_prompt_query import evaluation_outcome
+
+    sql = 'SELECT "q"."Id"\nFROM "QueryRows" AS "q" WHERE "q"."Id" > 42'
+    reply = {"state": "stopped", "data": {"type": "string", "result": json.dumps(sql)}}
+    assert evaluation_outcome(reply, "candidate", sql) == "observed"
+    assert evaluation_outcome({"state": "stopped", "error": "DAP_EVALUATE_FAILED"}, "candidate", sql) == (
+        "stock-query-evaluation-refused"
+    )
+    with pytest.raises(ValueError, match="independently witnessed SQL"):
+        evaluation_outcome(reply, "candidate", sql.replace("42", "43"))
+    with pytest.raises(ValueError, match="owned stop"):
+        evaluation_outcome({**reply, "state": "running"}, "candidate", sql)
+    with pytest.raises(ValueError, match="mixed a refusal"):
+        evaluation_outcome({**reply, "error": "DAP_EVALUATE_FAILED"}, "candidate", sql)
+
+
+def test_post_exit_output_requires_original_marker_without_an_exception_stop():
+    from .native_protocol_prompt_faults import require_exit_output_motion, require_exit_output_text
+
+    reply = {"state": "terminated", "timed_out": False, "exit_code": 23}
+    require_exit_output_motion(reply, released=False)
+    require_exit_output_motion({**reply, "state": "running"}, released=True)
+    with pytest.raises(ValueError, match="without an exception stop"):
+        require_exit_output_motion({**reply, "state": "stopped", "reason": "exception"})
+    with pytest.raises(ValueError, match="without an exception stop"):
+        require_exit_output_motion({**reply, "exit_code": 0})
+
+    rows = [{"pid": 123, "birthUnixTicks": 12340000, "phase": phase}
+            for phase in ("exit-output-ready", "exit-with-diagnostic")]
+    output = "NCD043:this-run:123:12340000:exit-with-diagnostic\nNCD043:this-run:123:12340000:exit-output-ready"
+    require_exit_output_text({"data": {"output": output}}, "this-run", rows)
+    with pytest.raises(ValueError, match="original fixture journal"):
+        require_exit_output_text({"data": {"output": output.replace(":123:", ":124:")}}, "this-run", rows)
+    with pytest.raises(ValueError, match="original fixture journal"):
+        require_exit_output_text({"data": {"output": output.splitlines()[1]}}, "this-run", rows)
+
+
 def test_consolidated_console_diagnostic_does_not_conflate_recorded_gaps_with_missing_peers():
     record = {label: {side: {"recordedExamples": 2, "gaps": []} for side in ("candidate", "reference")}
               for label in CONSOLE_CASES}
     record["null"] = {"candidate": {"outcome": "source-repaired", "gaps": []}}
+    record["exit-output"] = {side: {"outcome": "exit-output-observed"} for side in ("candidate", "reference")}
+    record["literal-query"] = {side: {"outcome": "observed"} for side in ("candidate", "reference")}
     record["crash"]["candidate"]["gaps"] = [{"kind": "idle-crash-filter-refused"}]
     require_remaining(record)
     selected = {"crash": record["crash"]}

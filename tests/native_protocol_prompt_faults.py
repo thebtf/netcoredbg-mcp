@@ -325,11 +325,11 @@ class Episode:
         label = f"state-{next(self.poll_ids)}"
         return label, await self.call(label, "get_debug_state")
 
-    async def enter(self, lifetime, credit=None):
+    async def enter(self, lifetime, credit=None, *, mode=None):
         launched_at = time.time()
         if lifetime == "original":
             env = {"NCD043_FAULT_DIR": str(self.workspace), "NCD043_FAULT_NONCE": self.nonce,
-                   "NCD043_FAULT_MODE": self.episode}
+                   "NCD043_FAULT_MODE": mode if mode is not None else self.episode}
             reply = await self.call("launch", "start_debug", credit=credit, program=str(self.program),
                                     build_project=str(self.project), cwd=str(self.source.parent),
                                     build_configuration="Debug", pre_build=False, stop_at_entry=True, env=env,
@@ -613,6 +613,54 @@ class Episode:
         for key, record in exits.items():
             require_exit(record, self.owners[key], f"{key} fixture remained live after debugger retirement")
         self.report["retirement"] = {"requestId": self.report["calls"]["retire"], "exits": exits}
+
+
+EXIT_OUTPUT_CASE = "exit-output"
+EXIT_OUTPUT_CODE = 23
+EXIT_OUTPUT_PHASES = ("exit-output-ready", "exit-with-diagnostic")
+
+
+async def exercise_exit_output(wire, workspace, source, program, project, family):
+    probe = Episode(wire, workspace, source, program, project, family, "crash")
+    await probe.render()
+    try:
+        await probe.enter("original", mode=EXIT_OUTPUT_CASE)
+        configured = data(await probe.call("active-filter-setup", "configure_exceptions", filters=["all"]),
+                          state="stopped")
+        require(configured.get("configured") is True and configured.get("filters") == ["all"],
+                "All-exception filter was not active before the fixture returned")
+        motion = await probe.call("resume-to-exit", "continue_execution")
+        require_exit_output_motion(motion)
+        owner = probe.owners["original"]
+        exited = await observe_exit(owner)
+        require_exit(exited, owner, "Original non-exception exit is unconfirmed")
+        rows = probe.rows("original", EXIT_OUTPUT_PHASES, closed=True)
+        result = await probe.call("exit-output", "get_output", credit="no-exception-output")
+        require_exit_output_text(result, probe.nonce, rows)
+        probe.report["naturalExit"] = exited
+        probe.report["unobserved"] = [label for label in probe.anchors if label not in probe.bound]
+    finally:
+        if not wire.outstanding and "launch" in probe.report["calls"]:
+            await probe.retire()
+    return probe.report
+
+
+def require_exit_output_motion(reply, *, released=True):
+    require(not is_refusal(reply) and reply.get("state") in (
+                ("terminated", "running") if released else ("terminated",))
+            and reply.get("reason") is None and reply.get("thread_id") is None
+            and reply.get("timed_out") is False and type(reply.get("exit_code")) is int
+            and reply["exit_code"] == EXIT_OUTPUT_CODE,
+            "The continue reply does not report the fixture exit without an exception stop")
+
+
+def require_exit_output_text(body, nonce, rows):
+    output = data(body)["output"]
+    require(isinstance(output, str), "The fixture exit returned no output text")
+    prefix = f"NCD043:{nonce}:"
+    expected = sorted(f"{prefix}{row['pid']}:{row['birthUnixTicks']}:{row['phase']}" for row in rows)
+    actual = sorted(line for line in output.splitlines() if line.startswith(prefix))
+    require(actual == expected, "The exit output does not match the original fixture journal")
 
 
 async def exercise(wire, workspace, source, program, project, family, episode) -> dict:

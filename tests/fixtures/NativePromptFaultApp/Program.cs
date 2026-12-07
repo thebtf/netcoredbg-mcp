@@ -5,7 +5,7 @@ namespace NativePromptFaultApp;
 
 internal static class Program
 {
-    private static void Main()
+    private static int Main()
     {
         string mode = Environment.GetEnvironmentVariable("NCD043_FAULT_MODE")!;
         var witness = new Witness();
@@ -16,9 +16,13 @@ internal static class Program
             case "dispose": UseAfterDispose(witness); break;
             case "crash": Crash(witness); break;
             case "cancellation": CancelAndCatch(witness); break;
+            case "exit-output":
+                witness.Write("exit-with-diagnostic", standardError: true);
+                return 23;
             default: throw new ArgumentException("Unknown NCD-043 fixture mode.");
         }
         witness.Write("normal-exit");
+        return 0;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -115,11 +119,12 @@ internal static class Program
             _journal = new StreamWriter(file) { AutoFlush = true };
         }
 
-        internal void Write(string phase, bool? value = null)
+        internal void Write(string phase, bool? value = null, bool standardError = false)
         {
             string boolean = value is true ? "true" : value is false ? "false" : "null";
             _journal.WriteLine(FormattableString.Invariant($$"""{"nonce":"{{_nonce}}","sequence":{{++_sequence}},"pid":{{Environment.ProcessId}},"birthUnixTicks":{{_birth}},"phase":"{{phase}}","value":{{boolean}}}"""));
-            Console.WriteLine(FormattableString.Invariant($"NCD043:{_nonce}:{Environment.ProcessId}:{_birth}:{phase}"));
+            var output = standardError ? Console.Error : Console.Out;
+            output.WriteLine(FormattableString.Invariant($"NCD043:{_nonce}:{Environment.ProcessId}:{_birth}:{phase}"));
         }
     }
 }
