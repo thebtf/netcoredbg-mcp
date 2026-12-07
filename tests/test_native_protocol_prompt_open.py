@@ -236,7 +236,7 @@ def test_process_retirement_keeps_the_journey_failure(monkeypatch, tmp_path):
 
     class Peer:
         pid = 21
-        returncode = None
+        returncode: int | None = None
         stdin = None
 
         async def communicate(self):

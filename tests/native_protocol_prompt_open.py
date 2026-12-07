@@ -7,7 +7,6 @@ import math
 import os
 import re
 import secrets
-import stat
 from pathlib import Path, PureWindowsPath
 
 import psutil
@@ -240,7 +239,7 @@ async def capture_open(source_sha, paths, workspace, output, proof):
               "env": {**PROFILE, **ROUTE, **runner_env, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}
     label = "wpf-candidate"
     launch_attempted = False
-    cleanup = {"pid": None, "stopResponseFrameCount": None, "parentBefore": None}
+    cleanup: dict[str, object] = {"pid": None, "stopResponseFrameCount": None, "parentBefore": None}
 
     async def journey(wire, program, directory, _decoy, _framework, _side):
         nonlocal launch_attempted
@@ -275,11 +274,10 @@ async def capture_open(source_sha, paths, workspace, output, proof):
             # capture_side has finished process teardown and retained the wire, even on refusal.
             try:
                 parent_after = cleanup["parentAfter"] = path_status(target_path.parent)
-                flags = stat.FILE_ATTRIBUTE_REPARSE_POINT | stat.FILE_ATTRIBUTE_DIRECTORY
-                if parent_after is not None and parent_after["attributes"] & flags != stat.FILE_ATTRIBUTE_DIRECTORY:
-                    cleanup["readbackError"] = "refused to traverse a non-ordinary parent after retirement"
+                if parent_after is None:
+                    cleanup["fileAfter"] = None
                 else:
-                    cleanup["fileAfter"] = path_status(target_path)
+                    cleanup["readbackError"] = "parent still exists; descendant not inspected"
             except OSError as error:
                 cleanup["readbackError"] = f"{type(error).__name__}: {error}"
             try:
