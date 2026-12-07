@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
+using NetCoreDbg.Mcp.Stateless.NativeUi;
 
 namespace NetCoreDbg.Mcp.Stateless;
 
@@ -84,7 +85,7 @@ internal static partial class Program
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
-                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover" or "ui_send_system_event";
+                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or NativeProviderScroll.Tool or NativePhysicalClick.Tool;
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -101,6 +102,8 @@ internal static partial class Program
         {
             if (name == "ui_send_system_event")
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
+            if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
+            if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_clipboard_read") return args.Count == 0;
             if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
             if (name == "ui_text") return args.ContainsKey("action") && ValidTextArguments(args);
@@ -111,7 +114,7 @@ internal static partial class Program
                 "timeout_ms" => JsonIntegerInput.TryRead(pair.Value, out _),
                 _ => false,
             });
-            if (name == "ui_set_focus") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
+            if (name is "ui_set_focus" or "ui_click") return args.All(p => p.Key is ("automation_id" or "name" or "control_type" or "root_id" or "xpath") &&
                 p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Null);
             if (IsWindowStateTool(name))
             {
@@ -875,12 +878,61 @@ internal static partial class Program
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
+                if (name == NativePhysicalClick.Tool)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (!NativePhysicalClick.TryReadArguments(args, out var point)) return LegacyError("Invalid physical screen coordinates.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var stealth = slot.LegacyStealthEffective;
+                    var reply = await binding.ChangeControlAsync(name, NativePhysicalClick.Permit(point, stealth),
+                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                        stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
+                    var message = (string?)reply["message"];
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when Current() && reply["data"] is JsonObject clicked => LegacyResponse(clicked, state),
+                        "complete" or "unknown" => LegacyUncertainError(message ?? NativePhysicalClick.Uncertain, state),
+                        _ => LegacyError(message ?? NativePhysicalClick.Refused, state),
+                    };
+                }
+                if (name == NativeProviderScroll.Tool)
+                {
+                    if (state == "stopped") return WindowStateReply(state, null, "The app is stopped at a breakpoint. Resume with continue_execution() first.");
+                    if (!NativeProviderScroll.TryReadArguments(args, out var scroll)) return WindowStateReply(state, null, "Invalid scroll arguments.");
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.ChangeControlAsync(name, scroll, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, Current, handoff: null, cancellation.Token).ConfigureAwait(false);
+                    if (!Current()) return WindowStateReply(state, null, "The session changed during the scroll request; do not automatically retry.");
+                    return (string?)reply["status"] == "complete" && reply["data"] is JsonObject scrolled
+                        ? WindowStateReply(state, scrolled)
+                        : WindowStateReply(state, null, (string?)reply["message"] ?? NativeProviderScroll.Unconfirmed);
+                }
+                if (name == "ui_click")
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (!args.TryGetValue("automation_id", out var rawId) || rawId.GetString() is not { } id || !IsValidUiInvokeAutomationId(id) ||
+                        args.Any(p => p.Key != "automation_id" && !string.IsNullOrEmpty(p.Value.GetString())))
+                        return LegacyError("This click route requires only an AutomationId and does not send physical pointer input.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var window = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
+                    if (window is null || !Current()) return LegacyError("The original window could not be verified for the click.", state);
+                    var match = await binding.ObserveLegacyDiscoveryAsync("ui_find_element", new JsonObject { ["automation_id"] = id },
+                        window, scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
+                    if (match["target"] is not JsonObject target || (bool?)match["data"]?["found"] != true || (string?)match["data"]?["automationId"] != id ||
+                        !JsonNode.DeepEquals(window, match["window"]) || !Current())
+                        return LegacyError((string?)match["error"] ?? (string?)match["message"] ?? "No unique click target in the original window.", state);
+                    var result = await binding.InvokeAsync(id, Current, cancellation.Token, target).ConfigureAwait(false);
+                    if (!Current()) return LegacyError("The session changed during the click request; do not automatically retry.", state);
+                    return (string?)result["kind"] == "ui_invoke_success"
+                        ? LegacyResponse(new { clicked = true, automationId = id, method = "InvokePattern" }, state)
+                        : LegacyError((string?)result["message"] ?? "The click outcome could not be confirmed; do not automatically retry.", state);
+                }
                 if (name == "ui_set_focus")
                 {
                     var selector = new JsonObject();
                     foreach (var pair in args) if (pair.Value.GetString() is { Length: > 0 } value) selector[pair.Key] = value;
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                    var focusReply = await binding.SetControlFocusAsync(selector, scope.WindowExplicitlySelected ? scope.Window : null,
+                    var focusReply = await binding.ChangeControlAsync(name, selector, scope.WindowExplicitlySelected ? scope.Window : null,
                         scope.InitialStateWindow, Current, Handoff, cancellation.Token).ConfigureAwait(false);
                     if (!Current()) return WindowStateReply(state, null, "The session changed during the control focus request; do not automatically retry.");
                     if ((string?)focusReply["status"] == "complete" && focusReply["data"] is JsonObject focused)

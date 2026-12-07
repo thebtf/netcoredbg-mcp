@@ -89,13 +89,20 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
     internal async Task<JsonObject> ChangeWindowStateAsync(string nonce, JsonObject request,
         Func<JsonObject, CancellationToken, Task<bool>> authorizeWindow, Process helper, CancellationToken token)
     {
+        var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var theme = (string?)request["tool"] == "ui_send_system_event";
+        var physical = (string?)request["tool"] == NativePhysicalClick.Tool;
         var windowPreparationApproved = false;
-        JsonObject Failed(string message) => new()
+        JsonObject Failed(string message)
         {
-            ["message"] = windowPreparationApproved
-            ? "Window preparation was requested; the window may already have been restored or activated. " + message : message
-        };
+            var reply = new JsonObject
+            {
+                ["message"] = windowPreparationApproved
+                    ? "Window preparation was requested; the window may already have been restored or activated. " + message : message
+            };
+            if (physical) reply["status"] = "failed";
+            return reply;
+        }
         var commitStarted = false;
         if (Interlocked.Exchange(ref _started, 1) != 0) return Failed("This window operation was already used.");
         try
@@ -122,17 +129,23 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError)
                 return Failed(beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
-            if (ready.Count != (focus ? 3 : 2) || focus && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
+            var control = focus || scroll;
+            if (ready.Count != (control || physical ? 3 : 2) ||
+                physical && !JsonNode.DeepEquals(request["physicalClick"], ready["physicalClick"]) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
                 !await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
             token.ThrowIfCancellationRequested();
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
-            if (focus) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
+            if (control) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
+            if (physical) decision["physicalClick"] = ready["physicalClick"]!.DeepClone();
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
+            if (physical && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
+                reply["releaseAccepted"] is JsonValue release && release.TryGetValue<bool>(out var released))
+                return PhysicalUncertain(released);
             if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
                 IsCommittedWindowReply(request, window, body))
             {
@@ -165,10 +178,22 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
+        if (physical && commitStarted) return PhysicalUncertain();
         if (theme && commitStarted) return Failed("Theme change could not be confirmed; do not automatically retry.");
-        return Failed(commitStarted ? "Window state change could not be confirmed; do not automatically retry."
+        return Failed(commitStarted ? (scroll ? NativeProviderScroll.Unconfirmed : "Window state change could not be confirmed; do not automatically retry.")
             : "The window state provider was unavailable before dispatch.");
     }
+
+    internal static JsonObject PhysicalUncertain(bool? releaseAccepted = null) => new()
+    {
+        ["status"] = "unknown",
+        ["message"] = NativePhysicalClick.Uncertain + (releaseAccepted switch
+        {
+            true => " Only the down packet was accepted; Windows accepted one release attempt.",
+            false => " Only the down packet was accepted; Windows did not accept the release attempt.",
+            null => string.Empty,
+        })
+    };
 
     internal static bool IsCommittedWindowReply(JsonObject request, JsonObject prepared, JsonObject body)
     {
@@ -182,6 +207,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 from is ("light" or "dark") && to is ("light" or "dark") && (mode == "toggle" ? from != to : mode == to);
         }
         if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
+        if (tool == NativePhysicalClick.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativePhysicalClick.IsReport(request, body);
+        if (tool == NativeProviderScroll.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeProviderScroll.IsReport(request, body);
         if (tool == "ui_set_focus")
         {
             if (request["focusSelector"] is not JsonObject selector || (bool?)body["focused"] != true) return false;
