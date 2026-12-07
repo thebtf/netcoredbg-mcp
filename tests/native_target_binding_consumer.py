@@ -94,9 +94,9 @@ async def stop(wire: Wire, session: str, fixture: psutil.Process) -> None:
 
 
 @asynccontextmanager
-async def unbound_witness(fixture: Path, root: Path, *, role: str | None = None):
+async def unbound_witness(fixture: Path, root: Path, *, role: str | None = None, env: dict[str, str] | None = None):
     root.mkdir()
-    environment = {**os.environ, "PROVIDER_ATTACH_ORACLE_DIR": str(root)}
+    environment = {**os.environ, **(env or {}), "PROVIDER_ATTACH_ORACLE_DIR": str(root)}
     if role is not None:
         environment["NATIVE_WPF_JOURNEY_ROLE"] = role
     process = await asyncio.create_subprocess_exec(str(fixture.with_suffix(".exe")), cwd=root,
