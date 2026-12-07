@@ -343,7 +343,7 @@ def installed_process(identity, observation):
             and all(value is None for value in searches["lookups"].values()), "candidate PATH has a Python launcher")
 
 
-def named_monitor(folder, observation, side, refused, identity):
+def named_monitor(folder, observation, side, refused, identity, *, default_control=False):
     monitor = capture.state.named_monitor
     plans = capture.load(folder / "plans.json")
     original = plans["named"]
@@ -366,28 +366,41 @@ def named_monitor(folder, observation, side, refused, identity):
     require(observation["canary"]["eof"] == observation["canary"]["terminal"] and
             monitor.cleanup_confirmed(observation["cleanup"], observation["peer"],
                                       system_directory=observation.get("systemDirectory")), "named monitor cleanup did not drain naturally")
-    if refused:
-        require(observation["canary"]["watchControl"] == {**seed, "notified": True}, "refusal watcher was not armed")
+    if refused or default_control:
+        require(plans["opMutation"] is plans["reacquire"] is None,
+                "explicit desktop parity arms cannot use standalone active-peer requests")
+        desktop = observation["desktop"]
+        active = desktop["before"]
+        require(active == desktop["terminal"] == desktop["eof"] and active["station"] == "WinSta0"
+                and active["input"] == active["observer"] == {"name": "Default", "receivesInput": True},
+                "explicit launcher arm lost the active Default desktop observation")
+        target = "Default"
+        if refused:
+            private = observation["privateDesktop"]
+            created = private["created"]
+            target = created["name"]
+            require(target and "\\" not in target and target.casefold() != "default" and created["receivesInput"] is False
+                    and private["before"] == private["terminal"] == created, "non-input desktop was not held through refusal")
         launch = observation["launch"]
-        peer = observation["peer"]
-        require(launch["pid"] == peer["pid"] and Path(launch["image"]).samefile(identity["host"])
-                and launch["desktop"] and set(launch["inheritedHandles"]) == {"stdin", "stdout", "stderr"},
-                "explicit desktop launch did not bind the original installed apphost")
+        monitor.require_launch(launch, observation["peer"]["pid"], Path(identity["host"]), f"WinSta0\\{target}")
         for label in ("preValidationPeer", "preRunPeer", "peer"):
-            seen = observation["desktop"][label]
-            require(seen["live"] is True and all(seen[key] == launch[key] for key in ("pid", "image", "creationFileTime")),
-                    "private desktop monitor reply lost the original installed process birth")
-        require(observation["privateDesktop"]["closed"] is True, "private desktop did not close after the refusal")
-        control = observation["defaultLauncherControl"]
-        named_monitor(folder / "default-launcher-control", control, side, False, identity)
-        require((control["peer"]["pid"], control["peer"]["create_time"]) != (peer["pid"], peer["create_time"]),
-                "private refusal and launcher control reused a process birth")
-    else:
-        mutant = plans["opMutation"]
-        monitor.require_validation(exchange(capture.plans.VALIDATE, mutant), mutant, mutant=True)
-        if side == "candidate":
-            second = plans["reacquire"]
-            monitor.require_terminal(exchange(monitor.DIRECT, second), second, side=side)
+            monitor.require_launch_peer(desktop[label], launch)
+        if refused:
+            monitor.require_watch_control(observation["canary"]["watchControl"], seed)
+            monitor.require_refusal_pair(observation)
+            control = observation["defaultLauncherControl"]
+            control_folder = folder / "default-launcher-control"
+            require(control == capture.load(control_folder / "observations.json"), "explicit Default observation was substituted")
+            named_monitor(control_folder, control, side, False, identity, default_control=True)
+        return
+    mutant = plans["opMutation"]
+    require(isinstance(mutant, dict), "standalone active monitor needs the distinct op-dialect control")
+    monitor.require_validation(exchange(capture.plans.VALIDATE, mutant), mutant, mutant=True)
+    if side == "candidate":
+        second = plans["reacquire"]
+        require(isinstance(second, dict), "standalone active monitor did not reacquire the native registration")
+        monitor.require_validation(exchange(capture.plans.VALIDATE, second), second)
+        monitor.require_terminal(exchange(monitor.DIRECT, second), second, side=side)
 
 
 def linux_memory(folder, observation, identity):

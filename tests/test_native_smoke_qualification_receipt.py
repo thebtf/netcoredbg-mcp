@@ -5,6 +5,7 @@ import json
 import pytest
 
 from tests import native_smoke_qualification_receipt as receipt
+from tests.test_native_smoke_named_input_monitor import CANARY, PLAN, result as monitor_result
 
 
 def wire_pair(ident, tool, args, data):
@@ -75,6 +76,61 @@ def test_receipt_rejects_missing_and_duplicate_profiles_and_criteria():
         for substituted in (rows[1:], [*rows[:-1], rows[0]]):
             with pytest.raises(ValueError, match="missing or duplicate"):
                 receipt.row_sets(substituted, inventory)
+
+
+def test_explicit_default_control_cannot_stand_in_for_the_active_or_private_arm(tmp_path):
+    monitor = receipt.capture.state.named_monitor
+    entry = tmp_path / "host.exe"
+    entry.write_bytes(b"installed host identity")
+    identity = {"host": str(entry)}
+    active = {"station": "WinSta0", "input": {"name": "Default", "receivesInput": True},
+              "observer": {"name": "Default", "receivesInput": True}}
+    seed = {"path": str(CANARY.path), "bytesHex": CANARY.original.encode().hex(), "notified": False,
+            "fileId": [1, 2], "lastWriteNs": 1}
+
+    def arm(folder, target, pid, *, blocked=False):
+        peer = {"pid": pid, "executable": str(entry), "create_time": float(pid), "role": "server"}
+        launch = {"desktop": rf"WinSta0\{target}", "pid": pid, "image": str(entry), "creationFileTime": pid,
+                  "inheritedHandles": ["stdin", "stdout", "stderr"]}
+        live = {"pid": pid, "image": str(entry), "creationFileTime": pid, "live": True}
+        terminal = seed if blocked else {**seed, "bytesHex": CANARY.restored.encode().hex(), "notified": True}
+        row = {"issues": [], "launch": launch, "peer": peer, "systemDirectory": "C:\\Windows\\System32",
+               "desktop": {"before": active, "terminal": active, "eof": active, "preValidationPeer": live,
+                           "preRunPeer": live, "peer": live},
+               "canary": {"seed": seed, "validated": seed, "terminal": terminal, "eof": terminal,
+                          "watchControl": {**seed, "notified": True}},
+               "cleanup": {"exitCode": 0, "stdoutTail": "", "remaining": 0, "remaining_identities": [],
+                           "forced_terminations": 0, "unowned_suspects": 0, "roles": ["server"],
+                           "lookalike_scan": {"performed": True, "error": None, "suspects": []},
+                           "observed": [peer], "observed_total": 1}}
+        arguments = {"plan": PLAN}
+        frames = [*wire_pair(3, monitor.smoke.VALIDATE, arguments, {"status": "PASS", "can_run": True,
+                  "case_count": 0, "validation_errors": []}),
+                  *wire_pair(5, monitor.DIRECT, arguments, monitor_result(blocked=blocked))]
+        receipt.pair.save(folder / "frames.json", frames)
+        receipt.pair.save(folder / "plans.json", {"named": PLAN, "opMutation": None, "reacquire": None})
+        return row
+
+    private_folder = tmp_path / "private"
+    control_folder = private_folder / "default-launcher-control"
+    control = arm(control_folder, "Default", 10)
+    receipt.pair.save(control_folder / "observations.json", control)
+    receipt.named_monitor(control_folder, control, "candidate", False, identity, default_control=True)
+    with pytest.raises(ValueError, match="standalone active monitor needs"):
+        receipt.named_monitor(control_folder, control, "candidate", False, identity)
+
+    sample = {"name": "ncd044-private", "receivesInput": False}
+    private = arm(private_folder, sample["name"], 20, blocked=True)
+    private.update(privateDesktop={"created": sample, "before": sample, "terminal": sample, "closed": True},
+                   defaultLauncherControl=control)
+    receipt.named_monitor(private_folder, private, "candidate", True, identity)
+    for change in ({"desktop": r"WinSta0\Default"}, {"inheritedHandles": ["stdin", "stdout", "stderr", "stderr"]}):
+        with pytest.raises(ValueError, match="intended desktop, installed peer, and stdio only"):
+            receipt.named_monitor(private_folder, {**private, "launch": {**private["launch"], **change}},
+                                  "candidate", True, identity)
+    swapped = {**control, "launch": {**control["launch"], "desktop": r"WinSta0\ncd044-private"}}
+    with pytest.raises(ValueError, match="intended desktop, installed peer, and stdio only"):
+        receipt.named_monitor(control_folder, swapped, "candidate", False, identity, default_control=True)
 
 
 def test_worker_reports_cannot_be_carried_to_another_job_or_bypass_natural_cleanup(tmp_path):
