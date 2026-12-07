@@ -1,0 +1,122 @@
+using System.Linq.Expressions;
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
+using Xunit;
+
+namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
+
+public sealed class NativeTextKeysTests
+{
+    private const BindingFlags Static = BindingFlags.Static | BindingFlags.NonPublic;
+    private static readonly Type Contract = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+        Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless")).GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeTextKeys", true)!;
+
+    [Fact]
+    public void Batch_PreservesUnicodeAndEnterEncodingsWithDelayOnlyBetweenNonemptyEntries()
+    {
+        var plan = Parse("ui_send_keys_batch", true, """{"keys":["雪𐍈","","{ENTER}","{NUMPADENTER}"]}""");
+        var events = new List<string>();
+        Execute(plan, () => { }, (_, _) => false, (encoding, key, up) => events.Add(Packet(encoding, key, up)),
+            ms => events.Add($"wait:{ms}"));
+        Assert.Equal(new[] { "Unicode:96EA:down", "Unicode:96EA:up", "Unicode:D800:down", "Unicode:D800:up",
+            "Unicode:DF48:down", "Unicode:DF48:up", "wait:50", "VirtualKey:000D:down", "VirtualKey:000D:up",
+            "wait:50", "KeypadEnter:000D:down", "KeypadEnter:000D:up" }, events);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"sent":true,"count":3,"delay_ms":50,"method":"bridge_batch"}"""), Reply(plan)));
+    }
+
+    [Theory]
+    [InlineData(true, "VirtualKey:0011:down Unicode:002B:down Unicode:002B:up VirtualKey:0011:up Unicode:0073:down Unicode:0073:up")]
+    [InlineData(false, "VirtualKey:0011:down VirtualKey:0010:down VirtualKey:0053:down VirtualKey:0053:up VirtualKey:0010:up VirtualKey:0011:up")]
+    public void Shortcut_AppliesReleasedProfileGrammar(bool primary, string expected)
+    {
+        var plan = Parse("ui_send_keys", primary, """{"keys":"^+s"}""");
+        var events = new List<string>();
+        Execute(plan, () => { }, (_, _) => false, (encoding, key, up) => events.Add(Packet(encoding, key, up)), _ => { });
+        Assert.Equal(expected.Split(' '), events);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(primary ? """{"sent":true,"keys":"Ctrl++s","method":"bridge"}""" :
+            """{"sent":"^+s","method":"element_search"}"""), Reply(plan)));
+    }
+
+    [Fact]
+    public void FocusLostAfterOneChord_ReleasesOnlyOwnedKeysAndDoesNotReplay()
+    {
+        var plan = Parse("ui_send_keys_batch", true, """{"keys":["^{TAB}","x"]}""");
+        var events = new List<string>();
+        var admitted = 0;
+        Assert.Throws<InvalidOperationException>(() => Execute(plan, () =>
+        {
+            if (++admitted == 3) throw new InvalidOperationException("focus changed");
+        }, (_, _) => false, (encoding, key, up) => events.Add(Packet(encoding, key, up)), _ => { }));
+        Assert.Equal(new[] { "VirtualKey:0011:down", "VirtualKey:0009:down", "VirtualKey:0009:up", "VirtualKey:0011:up" }, events);
+        events.Clear();
+        Assert.Throws<InvalidOperationException>(() => Execute(plan, () => { }, (_, key) => key == 0x11,
+            (encoding, key, up) => events.Add(Packet(encoding, key, up)), _ => { }));
+        Assert.Empty(events);
+    }
+
+    [Fact]
+    public void FailedKeyUp_ReleasesTheAcceptedDownAndSkipsTheRemainingText()
+    {
+        var plan = Parse("ui_send_keys_focused", true, """{"keys":"^ax"}""");
+        var packets = new List<string>();
+        var oneFailure = true;
+        Assert.Throws<InvalidOperationException>(() => Execute(plan, () => { }, (_, _) => false, (encoding, key, up) =>
+        {
+            if (key == 0x41 && up && oneFailure)
+            {
+                oneFailure = false;
+                throw new InvalidOperationException("up was rejected");
+            }
+            packets.Add(Packet(encoding, key, up));
+        }, _ => { }));
+        Assert.Equal(new[] { "VirtualKey:0011:down", "VirtualKey:0041:down", "VirtualKey:0041:up", "VirtualKey:0011:up" }, packets);
+    }
+
+    [Fact]
+    public void InvalidLaterEntry_RefusesBeforeAnExecutablePlanExists()
+    {
+        var error = Assert.Throws<TargetInvocationException>(() =>
+            Parse("ui_send_keys_batch", true, """{"keys":["first","{NotAKey}"]}"""));
+        Assert.IsType<ArgumentException>(error.InnerException);
+    }
+
+    private static object Parse(string tool, bool primary, string json)
+    {
+        var arguments = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json)!;
+        Assert.True((bool)Contract.GetMethod("HasPublicShape", Static)!.Invoke(null, [tool, arguments])!);
+        var input = Contract.GetMethod("Arguments", Static)!.Invoke(null, [tool, arguments, false]);
+        return Contract.GetMethod("Parse", Static)!.Invoke(null, [tool, primary, input])!;
+    }
+
+    private static JsonObject Reply(object plan) => (JsonObject)plan.GetType().GetMethod("Reply", BindingFlags.Instance | BindingFlags.NonPublic)!
+        .Invoke(plan, [0])!;
+
+    private static string Packet(string encoding, ushort key, bool up) => $"{encoding}:{key:X4}:{(up ? "up" : "down")}";
+
+    private static void Execute(object plan, Action admit, Func<string, ushort, bool> alreadyDown, Action<string, ushort, bool> send, Action<int> wait)
+    {
+        var method = Contract.GetMethod("Execute", Static)!;
+        var types = method.GetParameters();
+        Delegate Adapt(Delegate callback, Type type)
+        {
+            var raw = type.GetGenericArguments();
+            var key = Expression.Parameter(raw[0], "key");
+            var encoding = Expression.Call(Expression.Convert(Expression.Property(key, "Encoding"), typeof(object)), nameof(ToString), Type.EmptyTypes);
+            var code = Expression.Property(key, "Value");
+            return raw.Length == 2 ? Expression.Lambda(type, Expression.Invoke(Expression.Constant(callback), encoding, code), key).Compile() :
+                Expression.Lambda(type, Expression.Invoke(Expression.Constant(callback), encoding, code, Up), key, Up).Compile();
+        }
+        try
+        {
+            method.Invoke(null, [plan, admit, Adapt(alreadyDown, types[2].ParameterType), Adapt(send, types[3].ParameterType), wait]);
+        }
+        catch (TargetInvocationException error) when (error.InnerException is not null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error.InnerException);
+        }
+    }
+
+    private static readonly ParameterExpression Up = Expression.Parameter(typeof(bool), "up");
+}

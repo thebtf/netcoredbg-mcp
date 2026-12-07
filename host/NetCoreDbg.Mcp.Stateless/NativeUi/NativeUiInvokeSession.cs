@@ -166,7 +166,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         request["windowTitle"] = null;
         request["selectedWindow"] = window?.DeepClone();
         var scroll = tool == NativeProviderScroll.Tool;
-        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : "focusSelector"] = selector;
+        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : NativeTextKeys.IsTool(tool) ? "keySend" : "focusSelector"] = selector;
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject
         {
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
@@ -185,6 +185,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
         var physical = NativePhysicalClick.IsTool(NativeUiDiscoveryContract.Text(request, "tool"));
+        var textKeys = NativeTextKeys.IsTool(NativeUiDiscoveryContract.Text(request, "tool"));
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
@@ -312,7 +313,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             result = Refused("UNAVAILABLE");
         }
 
-        if ((physical || keys) && launch is not null)
+        if ((physical || keys || textKeys) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
@@ -335,6 +336,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
             return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? NativePhysicalClick.Uncertain) + " Window helper cleanup was not confirmed." };
         if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
+        if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)

@@ -130,7 +130,7 @@ internal static partial class Program
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
                 "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or
-                NativeProviderScroll.Tool or NativeKeySequence.Tool || NativePhysicalClick.IsTool(name);
+                NativeProviderScroll.Tool or NativeKeySequence.Tool || NativePhysicalClick.IsTool(name) || NativeTextKeys.IsTool(name);
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -148,6 +148,7 @@ internal static partial class Program
             if (name == "ui_send_system_event")
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
             if (name == NativeKeySequence.Tool) return NativeKeySequence.HasPublicShape(args);
+            if (NativeTextKeys.IsTool(name)) return NativeTextKeys.HasPublicShape(name, args);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
             if (name == NativePhysicalClick.AnnotatedTool) return NativePhysicalClick.TryReadAnnotatedArguments(args, out _, out _);
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
@@ -1103,7 +1104,7 @@ internal static partial class Program
             CancellationToken cancellationToken, JsonObject? scopedKeys)
         {
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
-            using var cancellation = monitorRead
+            using var cancellation = monitorRead || NativeTextKeys.IsTool(name)
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var deadline = name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
@@ -1167,6 +1168,20 @@ internal static partial class Program
                     if (!Current()) data["activated"] = false;
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
+                }
+                if (NativeTextKeys.IsTool(name))
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var input = NativeTextKeys.Arguments(name, args, slot.LegacyStealthEffective);
+                    var reply = await binding.SendTextKeysAsync(name, input, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, Current, Handoff, cancellation.Token).ConfigureAwait(false);
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when reply["data"] is JsonObject data => LegacyResponse(data, state),
+                        "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeTextKeys.Uncertain, state),
+                        _ => LegacyError((string?)reply["message"] ?? "Keyboard delivery was refused.", state),
+                    };
                 }
                 if (scopedKeys is not null)
                 {

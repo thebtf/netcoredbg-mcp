@@ -26,11 +26,12 @@ internal sealed class KeyboardScene
     private const string EditorId = "ScopedKeysEditor";
     private const string SiblingOnlyId = "ScopedKeysSiblingOnly";
 
-    private readonly record struct Packet(string Hwnd, long Vk, long Scan, bool Extended, bool Down, long Signature, string Focus);
+    private readonly record struct Packet(string Hwnd, long Vk, long Scan, bool Extended, bool Down, long Signature, string Focus, long ObservedMs);
 
     internal void AddControls(Panel panel)
     {
         AutomationProperties.SetAutomationId(_editor, EditorId);
+        AutomationProperties.SetName(_editor, "Owned keyboard editor");
         AutomationProperties.SetAutomationId(_next, "ScopedKeysNext");
         var menu = new Menu();
         var child = new MenuItem { Header = "Run submenu action" };
@@ -109,7 +110,7 @@ internal sealed class KeyboardScene
         if (recipient == _packets && message.hwnd != _main && GetAncestor(message.hwnd, 3) != _main) return;
         var bits = message.lParam.ToInt64();
         recipient.Add(new Packet(DiscoveryContract.HandleText(message.hwnd), message.wParam.ToInt64(), (bits >> 16) & 0xFF,
-            (bits & (1L << 24)) != 0, message.message is 0x0100 or 0x0104, GetMessageExtraInfo().ToInt64(), FocusId()));
+            (bits & (1L << 24)) != 0, message.message is 0x0100 or 0x0104, GetMessageExtraInfo().ToInt64(), FocusId(), Environment.TickCount64));
     }
 
     private static string FocusId() => Keyboard.FocusedElement is DependencyObject target ? AutomationProperties.GetAutomationId(target) : "";
@@ -120,6 +121,7 @@ internal sealed class KeyboardScene
         ["foreground"] = DiscoveryContract.HandleText(GetForegroundWindow()),
         ["focus"] = FocusId(),
         ["text"] = _editor.Text,
+        ["nextText"] = _next.Text,
         ["submenuOpen"] = _parent.IsSubmenuOpen,
         ["submenuInvocations"] = _submenuInvocations,
         ["packets"] = JsonSerializer.SerializeToNode(_packets, PacketJson),
