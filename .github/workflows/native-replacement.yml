@@ -208,6 +208,8 @@ on:
             click-remaining,
             click-window-name,
             physical-click,
+            minimized-click,
+            minimized-click-corrective,
             element-gestures,
             owned-drag,
             drag-modifier-drift,
@@ -1987,6 +1989,10 @@ jobs:
             dotnet publish tests/fixtures/AvaloniaSmokeApp/AvaloniaSmokeApp.csproj -c Debug -o (Join-Path $scratch 'AvaloniaSmokeApp')
             return
           }
+          if ($env:PARITY_CARD -eq 'NCD-031' -and $env:POINTER_CASE -eq 'minimized-click-corrective') {
+            dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
+            return
+          }
           if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-offscreen-viewport','grid-stale','literal-prompt-grid') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
@@ -2142,7 +2148,7 @@ jobs:
         run: python -m tests.native_window_focus_consumer
 
       - name: Check physical click admission, partial results and lost replies without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["physical-click", "element-gestures"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["physical-click", "minimized-click-corrective", "element-gestures"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~PhysicalClick'
@@ -2166,10 +2172,20 @@ jobs:
           --filter 'FullyQualifiedName~${{ inputs.pointer_case == 'click-remaining' && 'OwnedSelectorClick_OnlyAdmittedButton' || 'OwnedSelectorClick' }}'
 
       - name: Check provider commit, selection, and window identity
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "click-remaining", "click-window-name", "physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "click-remaining", "click-window-name", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
+
+      - name: Retain the original minimized-click wheel evidence without launching the wheel
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'minimized-click-corrective'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh api repos/thebtf/netcoredbg-mcp/actions/artifacts/16091914244/zip > (Join-Path $env:PARITY_SCRATCH 'minimized-click-original.zip')
 
       - name: Compare the selected installed provider action against the WPF receiver
         if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
@@ -2357,7 +2373,7 @@ jobs:
           }
 
       - name: Retain the exact native ZIP used in the installed observation
-        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_MODE == 'literal-prompt-grid' && steps.literal-grid.outcome != 'skipped')) }}
+        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["minimized-click","minimized-click-corrective"]'), inputs.pointer_case) && env.PARITY_PACKAGE != '') || (env.PARITY_MODE == 'literal-prompt-grid' && steps.literal-grid.outcome != 'skipped')) }}
         uses: actions/upload-artifact@v7
         with:
           name: package-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
