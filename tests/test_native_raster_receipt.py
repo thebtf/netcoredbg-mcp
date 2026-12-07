@@ -87,6 +87,44 @@ class OriginalRasterReplayTests(unittest.TestCase):
 
 
 class HostedRasterAdmissionTests(unittest.TestCase):
+    def test_geometry_requires_real_non_unit_dpi_and_default_width_sentinel(self):
+        from .native_raster_qualification import geometry_admission
+
+        bounds = {"left": -400, "right": 1700, "top": 250, "bottom": 775}
+        geometry_admission((bounds, {}, 120), {"pointer": {"dpi": 120}})
+        for dpi, packet_dpi in ((96, 96), (120, 96), (0, 0)):
+            with self.subTest(dpi=dpi, packet_dpi=packet_dpi):
+                with self.assertRaisesRegex((AssertionError, ValueError), "non-unit DPI"):
+                    geometry_admission((bounds, {}, dpi), {"pointer": {"dpi": packet_dpi}})
+        with self.assertRaisesRegex((AssertionError, ValueError), "default-width sentinel"):
+            geometry_admission(({**bounds, "right": 1168}, {}, 120), {"pointer": {"dpi": 120}})
+
+    def test_unknown_affinity_requires_original_policy_attempt_without_capture(self):
+        from .native_raster_receipt import _check_stage
+
+        args = {"evidence": True, "compositor_fallback": True}
+        request = {"id": 5, "method": "tools/call", "params": {"name": SCREEN, "arguments": args}}
+        refusal = {"id": 5, "result": {"content": [{"type": "text", "text": '{"error":"Capture policy unavailable"}'}]}}
+        def receiver(hwnd, pid, seq):
+            origin = {"hwnd": hwnd, "pid": pid, "processStartTicks": "300"}
+            return {**origin, "invokeCount": 0, "pointer": {**origin, "seq": seq, "buttonClicks": 0,
+                    "lastSequence": 0, "packets": [], "dropped": 0}}
+        row = {"stage": "unknown-affinity", "requestId": 5, "arguments": args, "affinityReadSucceeded": False,
+               "nativeAttempts": [], "filesBefore": {}, "filesAfter": {}, "foregroundBefore": 100,
+               "foregroundAfter": 100, "foregroundEvents": [],
+               "before": receiver("100", 200, 11), "after": receiver("100", 200, 12),
+               "foreignBefore": receiver("101", 201, 11), "foreignAfter": receiver("101", 201, 12)}
+        members = {"captures.json": json.dumps([row]).encode(), "frames.json": json.dumps([
+            {"direction": "sent", "text": json.dumps(request)}, {"direction": "received", "text": json.dumps(refusal)}
+        ]).encode(), "controlled-affinity.log": b"policy-unknown\n"}
+        accepted = _check_stage(RasterReplay(members.__getitem__), "unknown-affinity")
+        self.assertEqual(accepted["reply"]["id"], 5)
+        for trace in (b"policy-protected\n", b"policy-unknown\nprimary\n"):
+            with self.subTest(trace=trace):
+                members["controlled-affinity.log"] = trace
+                with self.assertRaisesRegex((AssertionError, ValueError), "controlled unknown affinity"):
+                    _check_stage(RasterReplay(members.__getitem__), "unknown-affinity")
+
     def test_frozen_index_only_credits_paired_calls_with_the_actual_option(self):
         slots = {
             SCREEN: set("format max_width evidence crop_x crop_y crop_width crop_height expected_hwnd "

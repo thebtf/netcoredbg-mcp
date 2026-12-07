@@ -1,0 +1,398 @@
+"""Observe the installed NCD-036 peers once on the isolated hosted desktop."""
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from zipfile import ZipFile
+
+import psutil
+
+from . import native_installed_pair as pair
+from .installed_python_reference import DIGEST, RELEASE, fetch_wheel, install_reference, release_dependencies
+from .installed_reference_consumer import CLIENT, PROTOCOL, Wire, require
+from .native_physical_click_consumer import DesktopWitness, require_delivery, require_no_delivery
+from .native_raster_receipt import (
+    ANNOTATION, CARD, CASES, CLICK, PAIRED_NEGATIVES, PLATFORM, SCREEN, RasterReplay, _check_stage,
+)
+from .native_target_binding_consumer import ACTION, bundle_processes, observation, require_runner, unbound_witness
+from .native_wpf_journey_consumer import envelope, foreground_observer, next_report, tool_call, window_geometry
+from . import native_wpf_journey_consumer as stock_observer
+
+PREVIEW_WIDTH = 217
+
+
+def geometry_admission(geometry, receiver):
+    bounds, _, dpi = geometry
+    width = bounds["right"] - bounds["left"]
+    require(1568 < width <= 4096, f"NCD-036 BLOCKED: default-width sentinel unavailable ({width} physical pixels)")
+    require(type(dpi) is int and dpi > 0 and dpi != 96 and receiver["pointer"]["dpi"] == dpi,
+            f"NCD-036 BLOCKED: the marked fixture has no independently measured non-unit DPI ({dpi})")
+
+
+def inventory(root):
+    return {path.relative_to(root).as_posix(): pair.sha256(path) for path in root.rglob("*") if path.is_file()}
+
+
+class Observation:
+    def __init__(self, wire, output, artifacts, rows):
+        self.wire = wire
+        self.output = output
+        self.artifacts = artifacts
+        self.rows = rows
+
+    async def call(self, stage, tool, arguments, **witness):
+        row = {"stage": stage, "requestId": self.wire.next_id, "arguments": arguments, **witness}
+        self.rows.append(row)
+        return row, await tool_call(self.wire, tool, **arguments)
+
+    async def image(self, stage, tool, arguments, **witness):
+        row, result = await self.call(stage, tool, arguments, **witness)
+        preview, text = result["content"]
+        require(not result.get("isError") and preview["type"] == "image" and text["type"] == "text",
+                f"{stage}: installed peer did not return a raster")
+        meta = json.loads(text["text"])
+        row["media"] = {}
+        for role in ("hd", "raw", "crop"):
+            if field := meta.get(role + "_path"):
+                path = Path(field).resolve(strict=True)
+                require(path.is_relative_to(self.artifacts) and path.is_file(), "retained raster is outside this peer")
+                label = f"{stage}-{role}{path.suffix}"
+                shutil.copyfile(path, self.output / label)
+                row["media"][role] = label
+        return row, meta
+
+    async def stop(self, target):
+        row, result = await self.call("stop", "stop_debug", {}, filesBefore=inventory(self.artifacts))
+        require(envelope(result)["state"] == "idle", "stop_debug did not retire the session")
+        await asyncio.to_thread(target.wait, 10)
+        row.update(filesAfter=list(inventory(self.artifacts)), survivors=[])
+        require(not row["filesAfter"], "stop_debug left owned files")
+
+
+async def scenario(wire, process, fixture, adapter, root, output, artifacts, rows, reference, trace):
+    record = Observation(wire, output, artifacts, rows)
+    await wire.request("initialize", {"protocolVersion": PROTOCOL, "clientInfo": CLIENT, "capabilities": {}})
+    await wire.send(method="notifications/initialized", params={})
+    tools, _, _ = await wire.catalog("tools/list", "tools", "name")
+    require({SCREEN, ANNOTATION, CLICK} <= tools.keys(), "installed raster tools are missing")
+    app = root / "target"
+    app.mkdir()
+    settings = {"NATIVE_WPF_JOURNEY_ANNOTATIONS": "1", "NATIVE_WPF_JOURNEY_ANNOTATION_CLICK": "1"}
+    started = envelope(await tool_call(wire, "start_debug", program=str(fixture), cwd=str(fixture.parent),
+        pre_build=False, stop_at_entry=False, stealth_mode=False, env={**settings,
+        "PROVIDER_ATTACH_ORACLE_DIR": str(app), "NATIVE_WPF_JOURNEY_ROLE": "target", "NATIVE_WPF_JOURNEY_WIDE": "1"}))
+    require(started["data"]["success"] is True, "installed peer did not launch the fixture")
+    first = await observation(app)
+    target = psutil.Process(first["pid"])
+    children = process.children(recursive=True)
+    require(target in children and any(Path(p.exe()) == adapter for p in children if p.is_running()),
+            "fixture or stock adapter is not owned by the MCP peer")
+    hwnd = int(first["hwnd"])
+    cover_root = root / "cover"
+    async with unbound_witness(fixture, cover_root, role="cover", env=settings) as cover:
+        cover_hwnd = int(cover["hwnd"])
+        require(hwnd != cover_hwnd and target.pid != cover["pid"], "cover is not independent")
+        with DesktopWitness() as desktop:
+            box = window_geometry(hwnd, cover_hwnd)[0][0]
+            desktop.place(cover_hwnd, cover["pid"], (box["left"] + box["right"]) // 2 - 5, box["top"], -1)
+            geometry, covered = window_geometry(hwnd, cover_hwnd)
+            actual = {"window": first, "geometry": geometry, "covered": covered}
+            rows.append({"stage": "initial", **actual, "cover": cover})
+            require(covered, "NCD-036 BLOCKED: the owned witness did not cover the target center")
+            if trace is not None:
+                observed = inventory(artifacts)
+                target_before, foreign_before = await asyncio.gather(observation(app), observation(cover_root))
+                before = desktop.foreground()
+                with foreground_observer() as events:
+                    row, result = await record.call("unknown-affinity", SCREEN,
+                        {"evidence": True, "compositor_fallback": True}, **actual)
+                error = envelope(result, refused=True)
+                target_after, foreign_after = await asyncio.gather(
+                    observation(app, target_before["sequence"]), observation(cover_root, foreign_before["sequence"]))
+                attempts = trace.read_text(encoding="utf-8").splitlines()
+                shutil.copyfile(trace, output / "controlled-affinity.log")
+                require(attempts == ["policy-unknown"] and "policy" in error["error"].lower()
+                        and not events and before == desktop.foreground() and observed == inventory(artifacts),
+                        "controlled unknown affinity did not refuse before capture without files or foreground change")
+                row.update(affinityReadSucceeded=False, nativeAttempts=attempts[1:], filesBefore=observed,
+                           filesAfter=inventory(artifacts), foregroundBefore=before,
+                           foregroundAfter=desktop.foreground(), foregroundEvents=events,
+                           before=target_before, after=target_after, foreignBefore=foreign_before, foreignAfter=foreign_after)
+                await record.stop(target)
+                return
+
+            geometry_admission(geometry, first)
+            stages = [
+                ("omitted-width", {}),
+                ("narrow", {"format": "webp", "max_width": 113}),
+                ("jpeg", {"format": "jpeg", "max_width": 320}),
+                ("png", {"format": "png", "max_width": 4096}),
+                ("raw-with-null-crop", dict(evidence=True, max_width=PREVIEW_WIDTH,
+                    crop_x=None, crop_y=None, crop_width=None, crop_height=None)),
+            ]
+            width = geometry[0]["right"] - geometry[0]["left"]
+            height = geometry[0]["bottom"] - geometry[0]["top"]
+            crop = dict(evidence=True, format="unknown-format", max_width=PREVIEW_WIDTH,
+                        crop_x=width // 2 - 14, crop_y=height // 2 - 9, crop_width=29, crop_height=19)
+            strict = dict(evidence=True, format="jpeg", max_width=PREVIEW_WIDTH, expected_hwnd=hwnd,
+                          expected_physical_width=width, expected_physical_height=height)
+            stages.extend((("raw-and-crop", crop), ("matched-geometry", strict)))
+            for stage, arguments in stages:
+                await record.image(stage, SCREEN, arguments, **actual)
+                require(window_geometry(hwnd, cover_hwnd) == (geometry, True), f"{stage}: original geometry changed")
+            before = inventory(artifacts)
+            wrong, result = await record.call("wrong-hwnd", SCREEN, dict(strict, expected_hwnd=cover_hwnd),
+                                               **actual, filesBefore=before)
+            envelope(result, refused=True)
+            wrong["filesAfter"] = inventory(artifacts)
+            mismatch, _ = await record.image("size-only-mismatch-outside-crop", SCREEN, dict(strict,
+                expected_physical_width=width + 19, expected_physical_height=height + 11,
+                crop_x=width, crop_y=0, crop_width=1, crop_height=1), **actual, filesBefore=before)
+            mismatch["filesAfter"] = inventory(artifacts)
+            require(before == wrong["filesAfter"] == mismatch["filesAfter"], "geometry mismatch changed retained files")
+            if not reference:
+                _, printed = await record.image("opt-in-printwindow", SCREEN,
+                    dict(evidence=True, format="png", compositor_fallback=True), **actual)
+                hd = Path(printed["hd_path"]).resolve(strict=True)
+                committed = hd.parent
+                require(committed != artifacts and committed.is_relative_to(artifacts), "unexpected publication directory")
+                held = committed.with_name("held-raster-publication")
+                before = inventory(artifacts)
+                committed.rename(held)
+                try:
+                    failure, result = await record.call("failed-cohort-publication", SCREEN, crop,
+                                                        **actual, filesBefore=before)
+                    require("retain" in envelope(result, refused=True)["error"], "did not observe retained publication failure")
+                finally:
+                    held.rename(committed)
+                failure.update(publicationFailureObserved=True, filesAfter=inventory(artifacts))
+                require(before == failure["filesAfter"], "failed publication changed retained files")
+
+            await record.image("compact-default", ANNOTATION, {}, **actual)
+            await record.image("root-only", ANNOTATION, dict(compact=False, interactive_only=False, max_depth=0), **actual)
+            options = dict(compact=False, interactive_only=False, max_depth=3, format="png", max_width=PREVIEW_WIDTH)
+            _, index = await record.image("full-reduced", ANNOTATION, options, **actual)
+            (mark,) = [item for item in index["elements"] if item["automationId"] == ACTION]
+            rect = first["annotationGeometry"]["button"]
+            point = {axis: (rect[low] + rect[high]) // 2 for axis, low, high in
+                     (("x", "left", "right"), ("y", "top", "bottom"))}
+
+            async def click(stage, arguments, annotation, *, refused=False):
+                before, foreign = await asyncio.gather(observation(app), observation(cover_root))
+                retained, foreground = inventory(artifacts), desktop.foreground()
+                client, dpi = desktop.local(hwnd, point)
+                origin = [point["x"] - client[0], point["y"] - client[1]]
+                if not refused:
+                    require(desktop.hit(point) == (hwnd, target.pid) and not desktop.left_down(),
+                            "annotated point is not exclusively owned by the fixture")
+                row, reply = await record.call(stage, CLICK, arguments, annotationStage=annotation,
+                    before=before, foreignBefore=foreign, foregroundBefore=foreground, filesBefore=retained,
+                    clientOrigin=origin)
+                current, other = await asyncio.gather(observation(app, before["sequence"]), observation(cover_root, foreign["sequence"]))
+                current, other = await asyncio.gather(observation(app, current["sequence"]), observation(cover_root, other["sequence"]))
+                row.update(after=current, foreignAfter=other, foregroundAfter=desktop.foreground(), filesAfter=inventory(artifacts))
+                envelope(reply, refused=refused)
+                require(retained == row["filesAfter"], "click changed retained files")
+                require_no_delivery(foreign["pointer"], other["pointer"])
+                if refused:
+                    require_no_delivery(before["pointer"], current["pointer"])
+                elif not reference:
+                    row["signedPair"] = require_delivery(before["pointer"], current["pointer"], point, client=client, dpi=dpi)
+
+            await click("missing-number", {"element_id": max(item["id"] for item in index["elements"]) + 1}, "full-reduced", refused=True)
+            _, refreshed = await record.image("explicit-index", ANNOTATION, options, **actual)
+            (fresh_mark,) = [item for item in refreshed["elements"] if item["automationId"] == ACTION]
+            if not reference:
+                await click("explicit-stale-generation", dict(element_id=fresh_mark["id"], generation=index["generation"]),
+                            "explicit-index", refused=True)
+                overlay = app / "overlay.request"
+                overlay.touch()
+                await next_report(app, lambda row: row["annotationOverlayReceivesCenter"])
+                await click("same-bounds-different-receiver", dict(element_id=fresh_mark["id"], generation=refreshed["generation"]),
+                            "explicit-index", refused=True)
+                overlay.unlink()
+                await next_report(app, lambda row: row["annotationOverlay"] is None)
+            cover_origin = desktop.location(cover_hwnd)
+            desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
+            await click("click-explicit-generation", dict(element_id=fresh_mark["id"], generation=refreshed["generation"]), "explicit-index")
+            # Capture a fresh mark again for the separate omitted generation call.
+            desktop.place(cover_hwnd, cover["pid"], *cover_origin, -1)
+            require(window_geometry(hwnd, cover_hwnd) == (geometry, True), "cover was not restored")
+            _, published = await record.image("published-index", ANNOTATION, options, **actual)
+            (published_mark,) = [item for item in published["elements"] if item["automationId"] == ACTION]
+            desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
+            await click("click-published-mark", {"element_id": published_mark["id"]}, "published-index")
+            if not reference:
+                (app / "move-annotation.request").touch()
+                await next_report(app, lambda row: row["annotationGeometry"]["button"] != rect)
+                await click("moved-mark", dict(element_id=published_mark["id"], generation=published["generation"]),
+                            "published-index", refused=True)
+                await record.image("empty-index", ANNOTATION, dict(compact=False, max_depth=0), **actual)
+                await click("no-marks", {"element_id": 1}, "empty-index", refused=True)
+                (app / "replace.request").touch()
+                replacement = await next_report(app, lambda row: int(row["hwnd"]) != hwnd)
+                stale, result = await record.call("stale-root", ANNOTATION, {}, **actual, replacement=replacement,
+                                                   filesBefore=inventory(artifacts))
+                envelope(result, refused=True)
+                stale["filesAfter"] = inventory(artifacts)
+            await record.stop(target)
+
+
+async def observe(entry, bridge, adapter, fixture, root, output, identity, *, reference=False, controlled=False):
+    root.mkdir()
+    output.mkdir(parents=True)
+    artifacts = root / "artifacts"
+    artifacts.mkdir()
+    home = root / "home"
+    home.mkdir()
+    env = pair.environment(home, entry, adapter)
+    env.update(FLAUI_BRIDGE_PATH=str(bridge), NETCOREDBG_MCP_ARTIFACT_ROOT=str(artifacts))
+    if reference:
+        env.update(TEMP=str(artifacts), TMP=str(artifacts), TMPDIR=str(artifacts))
+    trace = None
+    if controlled:
+        trace = root / "controlled-affinity.log"
+        env.update(NETCOREDBG_TEST_COMPOSITOR_MODE="unknown", NETCOREDBG_TYPED_BITBLT_TRACE_FILE=str(trace),
+                   NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256=pair.sha256(Path(__file__).resolve().parents[1] / "bridge/Commands/ScreenshotCommands.cs"))
+    frames, rows = [], []
+    watched = {entry, bridge, adapter, fixture.with_suffix(".exe")}
+    require(not bundle_processes(watched), "installed observer processes already exist")
+    args = [str(entry), "--project", str(root)] if reference else [str(entry), "--legacy-compat"]
+    with (output / "host.stderr").open("xb") as log:
+        host = await asyncio.create_subprocess_exec(*args, cwd=root, env=env, stderr=log,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, limit=8 * 1024 * 1024,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        process = psutil.Process(host.pid)
+        children = set()
+        try:
+            async with asyncio.timeout(150):
+                await scenario(Wire(host, frames=frames), process, fixture, adapter, root, output, artifacts, rows, reference, trace)
+        finally:
+            try:
+                children.update(process.children(recursive=True))
+                host.stdin.close()
+                try:
+                    async with asyncio.timeout(20):
+                        tail = await host.stdout.read()
+                        await host.wait()
+                except TimeoutError:
+                    host.kill()
+                    await host.wait()
+                    raise
+                _, alive = await asyncio.to_thread(psutil.wait_procs, list(children), timeout=10)
+                require(host.returncode == 0 and not tail and not alive and not bundle_processes(watched),
+                        "installed peer did not drain naturally")
+            finally:
+                pair.save(output / "frames.json", frames)
+                pair.save(output / "captures.json", rows)
+    if trace is not None:
+        witness = trace.with_suffix(".log.identity.json")
+        claimed = json.loads(witness.read_bytes())
+        require(claimed["source_identity"] == env["NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256"]
+                and claimed["bridge_assembly"]["sha256"] == pair.sha256(bridge.with_name("FlaUIBridge.dll"))
+                and claimed["host_assembly"]["sha256"] == pair.sha256(bridge.with_suffix(".dll")),
+                "controlled affinity transport is not the observed test assembly")
+        shutil.copyfile(witness, output / witness.name)
+    pair.save(output / "summary.json", {**identity, "sha": identity["sourceSha"], "natural_eof": True,
+        "host_sha256": pair.sha256(entry), "bridge_sha256": pair.sha256(bridge), "controlledTransport": controlled})
+
+
+def publish(checkout, project, target, config="Debug", *properties):
+    pair.command(["dotnet", "publish", str(project), "-c", config, "-o", str(target), *properties],
+                 checkout, pair.BUILD_TIMEOUT)
+
+
+def capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity):
+    plans = {"candidate": {}, "reference": {}}
+
+    def confirm(side, journey, stages):
+        directory = output / side / journey
+        replay = RasterReplay(lambda name: (directory / name).read_bytes(), reference=side == "reference")
+        replay.cleanup(expect_retained=journey not in ("affinity", "protected"))
+        for stage in stages:
+            _check_stage(replay, stage)
+        plans[side][journey] = list(stages)
+
+    both = CASES["AC-036-1"] + PAIRED_NEGATIVES
+    asyncio.run(observe(reference, frozen_bridge, adapter, fixture, work / "reference-core",
+                        output / "reference/core", identity, reference=True))
+    confirm("reference", "core", both)
+    asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core", identity))
+    confirm("candidate", "core", (*both, "opt-in-printwindow", "failed-cohort-publication", "no-marks",
+                                   "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark", "stale-root"))
+
+    controlled = work / "controlled/TypedBitBltFallbackBridgeHost.exe"
+    publish(checkout, "tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj",
+            controlled.parent, "Release", "-p:BridgeTestHost=true")
+    asyncio.run(observe(native, controlled, adapter, fixture, work / "candidate-affinity",
+                        output / "candidate/affinity", identity, controlled=True))
+    confirm("candidate", "affinity", ("unknown-affinity",))
+
+    calibration = work / "calibration/WpfSmokeApp.dll"
+    publish(checkout, "tests/fixtures/WpfSmokeApp/WpfSmokeApp.csproj", calibration.parent)
+    for journey, supplied_bridge, compositor, stages in (
+        ("protected", bridge, "protected", ("protected-affinity",)),
+        ("stock-compositor", bridge, "stock", ("stock-compositor-frame",)),
+        ("typed-bitblt", controlled, None, ("prior-observation-typed-bitblt", "opt-in-compositor-never-bitblt")),
+    ):
+        directory = output / "candidate" / journey
+        args = argparse.Namespace(sha=identity["sourceSha"], host=native, bridge=supplied_bridge,
+            debugger=adapter, fixture=fixture, calibration_fixture=calibration, root=work / journey, evidence=directory,
+            raster_compositor=compositor, raster_bitblt_diagnostic=compositor is None,
+            raster_admission=False, raster_evidence=False, raster_geometry=False,
+            raster_annotations=False, raster_annotated_click=False)
+        summary = asyncio.run(stock_observer.qualify(args))
+        pair.save(directory / "summary.json", {**identity, **summary, "controlledTransport": compositor is None})
+        confirm("candidate", journey, stages)
+    pair.save(output / "journeys.json", plans)
+
+
+def capture(root, job):
+    checkout = Path(__file__).resolve().parents[1]
+    source, run, attempt = os.environ["GITHUB_SHA"], int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+    require_runner(source)
+    pair.admission(CARD, PLATFORM, checkout, source, run_id=run, attempt=attempt, owned_children=0)
+    require(job > 0 and root.resolve() == pair.owned_scratch("036-raster", PLATFORM, run, attempt), "wrong hosted job or scratch")
+    root.mkdir()
+    work = root / "work"
+    work.mkdir()
+    output = root / "evidence"
+    output.mkdir()
+    packages = root / "packages"
+    packages.mkdir()
+    try:
+        built = pair.build(PLATFORM, checkout, work)
+        package = built.rename(packages / built.name)
+        native = pair.unpack(package, work / "installed-native", pair.HOSTS[PLATFORM])
+        bridge = native.parent / "bridge/FlaUIBridge.exe"
+        adapter = pair.stock_adapter(PLATFORM, work)
+        fixture = work / "fixture/ProviderAttachFixture.dll"
+        publish(checkout, "tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj", fixture.parent)
+        wheel = fetch_wheel(work)
+        _, reference = install_reference(work / "installed-reference", wheel, release_dependencies(work))
+        archive = work / "frozen-bridge.zip"
+        pair.command(["git", "archive", "--format=zip", f"--output={archive}", RELEASE, "bridge"], checkout, 60)
+        with ZipFile(archive) as exported:
+            exported.extractall(work / "released-source")
+        frozen_bridge = work / "frozen-bridge/FlaUIBridge.exe"
+        publish(checkout, work / "released-source/bridge/FlaUIBridge.csproj", frozen_bridge.parent, "Release")
+        identity = dict(card=CARD, platform=PLATFORM, sourceSha=source, runId=run, attempt=attempt, jobId=job,
+                        packageSha256=pair.sha256(package), hostSha256=pair.sha256(native),
+                        bridgeSha256=pair.sha256(bridge), wheelSha256=pair.sha256(wheel))
+        require(identity["wheelSha256"] == DIGEST, "wrong frozen wheel")
+        pair.save(output / "identity.json", identity)
+        capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity)
+    finally:
+        shutil.rmtree(work)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("job", type=int)
+    args = parser.parse_args()
+    capture(args.root, args.job)

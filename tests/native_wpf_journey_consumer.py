@@ -1024,10 +1024,13 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
                 await asyncio.sleep(0.08)
 
     async def stop(target):
-        captures.append({"stage": "stop", "requestId": wire.next_id, "pid": target.pid})
+        row = {"stage": "stop", "requestId": wire.next_id, "pid": target.pid,
+               "filesBefore": sorted(path.relative_to(artifacts).as_posix() for path in files())}
+        captures.append(row)
         stopped = envelope(await tool_call(wire, "stop_debug"))
         require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left screenshot files")
         await asyncio.to_thread(target.wait, 10)
+        row.update(filesAfter=[], survivors=[])
 
     def files():
         return {path for path in artifacts.rglob("*") if path.is_file()}
@@ -1123,6 +1126,8 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
                 and metadata["sha256"] == digest and hd == raw and raw_path != hd_path, str(metadata))
         if args.evidence is not None:
             (args.evidence / f"{label}-raw.png").write_bytes(raw)
+            (args.evidence / f"{label}-hd.png").write_bytes(hd)
+            row["media"] = {"raw": f"{label}-raw.png", "hd": f"{label}-hd.png"}
         row.update(rawSha256=digest)
         return compositor["frame_time_ticks"], digest, {raw_path, hd_path}
 
@@ -1166,7 +1171,10 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
             row.update(affinity=0x11, refusal=error)
             require(error.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
                     and "policy forbids" in error["error"] and not files(), str(error))
+            row.update(filesBefore=[], filesAfter=[])
             await stop(target)
+            if args.raster_compositor == "protected":
+                return None
 
         if args.raster_compositor == "full":
             await verify_printwindow(cover)
@@ -1316,18 +1324,35 @@ async def raster_bitblt_journey(wire, parent, args, root, seen, captures):
         verify_pixels(raw, "PNG", size, INITIAL)
         if args.evidence is not None:
             (args.evidence / "diagnostic-bitblt-raw.png").write_bytes(raw)
+            (args.evidence / "diagnostic-bitblt-hd.png").write_bytes(hd)
             (args.evidence / "diagnostic-bitblt-preview.webp").write_bytes(inline)
+            captures[-1]["media"] = {"raw": "diagnostic-bitblt-raw.png", "hd": "diagnostic-bitblt-hd.png"}
+        before = sorted(path.relative_to(artifacts).as_posix() for path in files())
         compositor = await take("opt-in-compositor-never-bitblt", dict(settings, compositor_fallback=True),
                                 ["primary-black-injected", "compositor"])
         if len(compositor["content"]) == 1:
             require(envelope(compositor, refused=True)["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
                     and files() == {raw_path, hd_path}, "compositor refusal retained files")
         else:
-            compositor_response(compositor, captures[-1], args.evidence)
-        captures.append({"stage": "stop", "requestId": wire.next_id, "pid": target_pid})
+            routed, _ = compositor_response(compositor, captures[-1], args.evidence)
+            frame = routed["compositor"]["frame_content_size"]
+            captures[-1]["rasterSize"] = [frame["width"], frame["height"]]
+            if args.evidence is not None:
+                media = {}
+                for role in ("raw", "hd"):
+                    _, data = retained_raster(routed[f"{role}_path"], artifacts, "PNG")
+                    label = f"opt-in-compositor-{role}.png"
+                    (args.evidence / label).write_bytes(data)
+                    media[role] = label
+                captures[-1]["media"] = media
+        after = sorted(path.relative_to(artifacts).as_posix() for path in files())
+        captures[-1].update(filesBefore=before, filesAfter=after)
+        row = {"stage": "stop", "requestId": wire.next_id, "pid": target_pid, "filesBefore": after}
+        captures.append(row)
         stopped = envelope(await tool_call(wire, "stop_debug"))
         require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left capture files")
         await asyncio.to_thread(child.wait, 10)
+        row.update(filesAfter=[], survivors=[])
     return raw_sha
 
 

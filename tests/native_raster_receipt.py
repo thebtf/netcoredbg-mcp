@@ -132,8 +132,10 @@ class RasterReplay:
         report = row.get("window", self.initial.get("window"))
         geometry = row.get("geometry", self.initial.get("geometry"))
         bounds = geometry[0] if geometry else meta.get("window_bounds")
-        size = _dimensions(bounds) if geometry else tuple(row.get("windowSize", self.initial.get("windowSize")))
-        if bounds:
+        compositor_frame = stage in ("stock-compositor-frame", "opt-in-compositor-never-bitblt") and "rasterSize" in row
+        size = (tuple(row["rasterSize"]) if compositor_frame else _dimensions(bounds) if geometry
+                else tuple(row.get("windowSize", self.initial.get("windowSize"))))
+        if bounds and not compositor_frame:
             require(_dimensions(bounds) == size, "raster size differs from retained observation")
         for key, expected in {"hwnd": int(report["hwnd"]), "process_id": report["pid"]}.items():
             if not self.reference or key in meta:
@@ -305,15 +307,26 @@ class RasterReplay:
             require(row["foregroundBefore"] == row["foregroundAfter"], "refusal changed foreground")
         return self._record(row, request, reply, error=error)
 
-    def cleanup(self):
+    def cleanup(self, *, expect_retained=True):
         row, request, reply = self.call("stop", "stop_debug")
         require(envelope(reply["result"])["state"] == "idle" and self.load("summary.json")["natural_eof"] is True
-                and row["filesBefore"] and row["filesAfter"] == [] and row["survivors"] == [],
+                and isinstance(row["filesBefore"], (list, dict)) and bool(row["filesBefore"]) == expect_retained
+                and row["filesAfter"] == [] and row["survivors"] == [],
                 "natural EOF and observed file/process cleanup are required")
         return self._record(row, request, reply)
 
 
 def _check_stage(replay, stage):
+    if stage == "opt-in-compositor-never-bitblt":
+        row, request, reply = replay.call(stage, SCREEN)
+        require(request["params"]["arguments"]["compositor_fallback"] is True
+                and row["nativeAttempts"] == ["primary-black-injected", "compositor"]
+                and row["foregroundBefore"] == row["foregroundAfter"] and row["foregroundEvents"] == [],
+                "opt-in selected typed BitBlt or changed foreground")
+        if all(block["type"] == "text" for block in reply["result"]["content"]):
+            error = envelope(reply["result"], refused=True)
+            require(error["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE", "unexpected compositor refusal")
+            return replay.refusal(stage, SCREEN, inventory=True)
     if stage in PROFILE_CALLS[CLICK]:
         annotation = replay.rows[stage]["annotationStage"]
         replay.image(annotation, ANNOTATION)
@@ -364,8 +377,14 @@ def _check_stage(replay, stage):
         require(row["affinity"] == 0x11 and row["foregroundBefore"] == row["foregroundAfter"]
                 and row["foregroundEvents"] == [], "protected window refusal lacks affinity or focus witness")
     if stage == "unknown-affinity":
-        require(row["affinityReadSucceeded"] is False and row["nativeAttempts"] == [],
-                "unknown affinity was not separately observed before any capture attempt")
+        require(row["affinityReadSucceeded"] is False and row["nativeAttempts"] == []
+                and replay.read("controlled-affinity.log").splitlines() == [b"policy-unknown"]
+                and row["foregroundBefore"] == row["foregroundAfter"] and row["foregroundEvents"] == [],
+                "controlled unknown affinity was not observed before any capture attempt")
+        for a, b in (("before", "after"), ("foreignBefore", "foreignAfter")):
+            require(_origin(row[a]) == _origin(row[b]) and row[a]["invokeCount"] == row[b]["invokeCount"],
+                    "unknown affinity changed the observed receiver")
+            require_no_delivery(row[a]["pointer"], row[b]["pointer"])
     if stage == "failed-cohort-publication":
         require(row["publicationFailureObserved"] is True, "publication failure was not independently observed")
     if stage == "same-bounds-different-receiver":
@@ -403,6 +422,7 @@ def _receipt_inputs(output, package, source, run, attempt, job):
     package_hash = sha256(package)
     with ZipFile(package) as bundle:
         def digest_member(name):
+            require(bundle.namelist().count(name) == 1, f"missing or ambiguous package member: {name}")
             with bundle.open(name) as data:
                 return stream_sha256(data)
         host_hash = digest_member(HOSTS[PLATFORM])
@@ -442,7 +462,7 @@ def _replay_journeys(output, header, stamp, bridge_hash):
                     require(summary["bridge_sha256"] == bridge_hash, f"{prefix}: stock bridge is not from the exact package")
             else:
                 require(summary["wheelSha256"] == DIGEST, f"{prefix}: reference is not the pinned wheel")
-            cleanup = replay.cleanup()
+            cleanup = replay.cleanup(expect_retained=any(stage not in ("unknown-affinity", "protected-affinity") for stage in stages))
             for stage in stages:
                 require(stage not in observed, f"duplicate {side} case: {stage}")
                 observed[stage] = {"directory": prefix, **_check_stage(replay, stage), "cleanup": cleanup}
@@ -462,6 +482,7 @@ def assemble(output, package, *, source, run, attempt, job, store):
     header, stamp, bridge_hash = _receipt_inputs(output, package, source, run, attempt, job)
     peers = _replay_journeys(output, header, stamp, bridge_hash)
     pending, receipt = _documents(header, stamp, peers, package.name)
+    receipt["packageMembers"] = {"bridge/FlaUIBridge.exe": bridge_hash}
     if store:
         (output / "traces").mkdir()
     for path, value in pending.items():
