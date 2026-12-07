@@ -2054,7 +2054,8 @@ public sealed class RegistryShutdownContractTests
             Assert.True((bool?)result["data"]?["final"], result.ToJsonString());
             var cleanup = Assert.IsType<JsonObject>(result["data"]?["cleanup"]);
             Assert.Null(cleanup["debug_stop"]);
-            var caseFailure = Assert.Single(Assert.IsType<JsonArray>(cleanup["failures"]), row => (string?)row?["kind"] == "case.cleanup");
+            var caseFailure = Assert.Single(Assert.IsType<JsonArray>(cleanup["failures"]).OfType<JsonObject>(),
+                row => (string?)row["kind"] == "case.cleanup");
             Assert.Equal("owned-case", (string?)caseFailure?["case_id"]);
             var failure = Assert.Single(Assert.IsType<JsonArray>(caseFailure?["failures"]));
             Assert.Equal("debug.stop", (string?)failure?["kind"]);
