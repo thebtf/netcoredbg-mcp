@@ -13,7 +13,6 @@ internal enum UiActionKind
     SelectItems,
     Invoke,
     Realize,
-    FileDialog,
     GridRange,
     GridVisibility,
     GridSingle,
@@ -37,17 +36,6 @@ internal static class NativeUiActionContract
     internal const string ToolCollapse = "ui_collapse";
     internal const string ToolSetValue = "ui_set_value";
     internal const string ToolSelectItems = "ui_select_items";
-    internal const string ToolFileDialog = "ui_file_dialog";
-    internal const string SchemaFileDialog =
-        """{"properties":{"accept_button":{"default":"Open","title":"Accept Button","type":"string"},"path":{"title":"Path","type":"string"}},"required":["path"],"title":"ui_file_dialogArguments","type":"object"}""";
-    internal const string DescriptionFileDialog =
-        "\n        Complete a standard Windows Open/Save file dialog in a single call.\n\n" +
-        "        Enters the file path and clicks the accept button. Handles the standard\n" +
-        "        Win32 dialog layout (File name ComboBox + Open/Save button) with\n" +
-        "        multi-strategy fallback for different dialog variants.\n\n" +
-        "        Args:\n" +
-        "            path: Full file path to enter (e.g. \"C:/data/test.txt\")\n" +
-        "            accept_button: Name of accept button (default \"Open\", use \"Save\" for save dialogs)\n        ";
     internal const string ToolRealize = "ui_realize_virtualized_item";
     internal const string SchemaRealize =
         """{"properties":{"container_automation_id":{"title":"Container Automation Id","type":"string"},"prop_name":{"title":"Prop Name","type":"string"},"value":{"title":"Value","type":"string"}},"required":["container_automation_id","prop_name","value"],"title":"ui_realize_virtualized_itemArguments","type":"object"}""";
@@ -274,7 +262,6 @@ internal static class NativeUiActionContract
         UiActionKind.SetValue => ToolSetValue,
         UiActionKind.SelectItems => ToolSelectItems,
         UiActionKind.Realize => ToolRealize,
-        UiActionKind.FileDialog => ToolFileDialog,
         UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle => NativeUiGridContract.ToolGrid,
         _ => ToolCollapse,
     };
@@ -287,7 +274,6 @@ internal static class NativeUiActionContract
         UiActionKind.SetValue => "set_value",
         UiActionKind.SelectItems => "select_items",
         UiActionKind.Realize => "realize_virtualized_item",
-        UiActionKind.FileDialog => "file_dialog",
         UiActionKind.GridRange => "grid_select_range",
         UiActionKind.GridVisibility => "grid_ensure_visible",
         UiActionKind.GridSingle => "grid_select_row",
@@ -305,7 +291,6 @@ internal static class NativeUiActionContract
             case "set_value": kind = UiActionKind.SetValue; return true;
             case "select_items": kind = UiActionKind.SelectItems; return true;
             case "realize_virtualized_item": kind = UiActionKind.Realize; return true;
-            case "file_dialog": kind = UiActionKind.FileDialog; return true;
             case "grid_select_range": kind = UiActionKind.GridRange; return true;
             case "grid_ensure_visible": kind = UiActionKind.GridVisibility; return true;
             case "grid_select_row": kind = UiActionKind.GridSingle; return true;
@@ -325,7 +310,6 @@ internal static class NativeUiActionContract
         UiActionKind.SetValue => SetValueArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.SelectItems => SelectItemsArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.Realize => argument is "container_automation_id" or "prop_name" or "value",
-        UiActionKind.FileDialog => argument is "path" or "accept_button",
         _ => AutomationIdArguments.Contains(argument, StringComparer.Ordinal),
     };
 
@@ -350,7 +334,6 @@ internal static class NativeUiActionContract
             return true;
         }
         if (!TryReadPublicSelector(kind, selector, out request)) return false;
-        if (kind == UiActionKind.FileDialog) return selector.Count == 2 && FileDialogInputError(request) is null;
         if (kind != UiActionKind.SelectItems) return true;
         if (CanonicalSelectionMode(request.Mode) is not { } canonical) return false;
         request = request with { Mode = canonical };
@@ -369,16 +352,6 @@ internal static class NativeUiActionContract
 
         if (kind == UiActionKind.Realize)
             return TryReadRealization(selector, "prop_name", out request);
-
-        if (kind == UiActionKind.FileDialog)
-        {
-            if (!TryReadCriterion(selector, "path", out var path) || path is null ||
-                !TryReadCriterion(selector, "accept_button", out var button) ||
-                button is null && selector.ContainsKey("accept_button")) return false;
-            request = new UiActionRequest(kind, null, null, null, null, null,
-                DialogPath: path, AcceptButton: button ?? "Open");
-            return true;
-        }
 
         if (kind == UiActionKind.SetValue)
         {
@@ -441,61 +414,6 @@ internal static class NativeUiActionContract
         string.IsNullOrEmpty(request.ItemValue) ? "value is required" :
         request.ItemProperty is "AutomationId" or "Name" or "ClassName" ? null :
         $"prop_name must be one of: AutomationId, ClassName, Name. Got: '{request.ItemProperty}'";
-
-    internal static string? FileDialogInputError(UiActionRequest request)
-    {
-        if (string.IsNullOrWhiteSpace(request.AcceptButton)) return "accept_button is required";
-        if (request.DialogPath is not { } path || !IsDialogFilePath(path))
-            return "path must be a full Windows file path, not a device or directory";
-        return null;
-    }
-
-    private static bool IsDialogFilePath(string path)
-    {
-        var extended = path.StartsWith(@"\\?\", StringComparison.Ordinal);
-        if (extended && path.Contains('/')) return false;
-        const char separatorChar = '\\';
-        var normalized = extended ? path : path.Replace('/', separatorChar);
-        ReadOnlySpan<char> name = normalized.AsSpan(extended ? 4 : 0);
-        var unc = extended ? name.StartsWith(@"UNC\", StringComparison.OrdinalIgnoreCase) : name.StartsWith(@"\\");
-        if (unc)
-            name = name[(extended ? 4 : 2)..];
-        else if (name.Length >= 4 && name[0] is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') &&
-                 name[1] == ':' && name[2] == separatorChar)
-            name = name[3..];
-        else
-            return false;
-
-        var components = 0;
-        while (true)
-        {
-            var separator = name.IndexOf(separatorChar);
-            var part = separator < 0 ? name : name[..separator];
-            if (part.IsEmpty) return false;
-            var navigation = part.SequenceEqual(".") || part.SequenceEqual("..");
-            if (navigation && (extended || separator < 0 || unc && components < 2) ||
-                !navigation && !extended && part[^1] is (' ' or '.')) return false;
-            foreach (var c in part)
-                if (c < ' ' || "\"<>|:*?".Contains(c)) return false;
-            if ((!unc || components >= 2) && IsDosDeviceName(part)) return false;
-            ++components;
-            if (separator < 0) break;
-            name = name[(separator + 1)..];
-        }
-        return components >= (unc ? 3 : 1);
-    }
-
-    private static bool IsDosDeviceName(ReadOnlySpan<char> name)
-    {
-        var extension = name.IndexOf('.');
-        var stem = (extension < 0 ? name : name[..extension]).TrimEnd(' ');
-        if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) || stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
-            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
-            stem.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) || stem.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase))
-            return true;
-        return stem.Length == 4 && (stem[..3].Equals("COM", StringComparison.OrdinalIgnoreCase) ||
-            stem[..3].Equals("LPT", StringComparison.OrdinalIgnoreCase)) && stem[3] is (>= '1' and <= '9') or '¹' or '²' or '³';
-    }
 
     internal const string ReplaceMode = "replace";
     internal const string AddMode = "add";
@@ -859,8 +777,6 @@ internal static class NativeUiActionContract
                 ["value"] = request.ItemValue,
             };
         if (IsGridAction(request.Kind)) return request.GridRequest!;
-        if (request.Kind == UiActionKind.FileDialog)
-            return new JsonObject { ["path"] = request.DialogPath, ["accept_button"] = request.AcceptButton };
         var selector = new JsonObject();
         if (!string.IsNullOrEmpty(request.AutomationId))
             selector["automation_id"] = request.AutomationId;
@@ -909,8 +825,6 @@ internal readonly record struct UiActionRequest(
     string? Mode = null,
     string? ItemProperty = null,
     string? ItemValue = null,
-    string? DialogPath = null,
-    string? AcceptButton = null,
     JsonObject? GridRequest = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>

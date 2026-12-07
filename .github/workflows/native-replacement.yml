@@ -1,7 +1,10 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
+  ${{ inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
+      inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
+      inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-reply-loss' && 'Installed WPF invoke reply timeout / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-cancel' && 'Installed WPF invoke cancellation / NCD-030' ||
@@ -45,6 +48,11 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -59,10 +67,6 @@ run-name: >-
       inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && 'Authenticated stale grid refusals / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-selection' && 'Installed owned grid selection / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'grid-reads' && 'Installed read-only grid actions / NCD-034' ||
-      inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open' && inputs.state_case == 'file-dialog-pending-open' && 'Installed pending Open cancellation / NCD-034' ||
-      inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open' && 'Installed closed Open dialog comparison / NCD-034' ||
-      inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-probe' && 'Open returned path and isolated Save probe / NCD-034' ||
-      inputs.card == 'NCD-034' && inputs.scope == 'file-dialogs' && 'Installed Open and Save dialogs / NCD-034' ||
       inputs.card == 'NCD-034' && inputs.scope == 'owned-reads' && 'Installed virtualized item / NCD-034' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
@@ -85,9 +89,12 @@ on:
             NCD-027,
             NCD-028,
             NCD-008,
+            NCD-010,
             NCD-035,
             NCD-029,
+            NCD-032,
             NCD-030,
+            NCD-031,
             NCD-037,
             NCD-033,
             NCD-034,
@@ -109,9 +116,6 @@ on:
             preflight,
             winforms-modal,
             owned-reads,
-            file-dialogs,
-            file-dialog-probe,
-            file-dialog-closed-open,
             grid-reads,
             grid-selection,
             grid-row-actions,
@@ -119,6 +123,7 @@ on:
             grid-stale,
             monitor-lifetime,
             owned-window-states,
+            theme-effects,
             provider-fields,
             provider-reads,
             provider-read-close,
@@ -142,6 +147,11 @@ on:
             values-buffer,
             values-controls,
             intel-shim-diagnostic,
+            reference-attach,
+            linux-arm64-attach,
+            darwin-clr-custody,
+            posix-provision-choice,
+            posix-native-path,
           ]
         default: qualification
         required: true
@@ -156,9 +166,14 @@ on:
         description: Backends to compare in a window-read diagnostic only
         default: both
         options: [both, primary, fallback]
+      pointer_case:
+        type: choice
+        description: One owned pointer action for NCD-031 (click cases require the primary profile)
+        default: scroll
+        options: [scroll, click, physical-click]
       state_case:
         type: choice
-        description: Window state variant, or file-dialog-pending-open with NCD-034 file-dialog-closed-open
+        description: Only for window states; the initial-default case requires the primary profile
         options:
           [
             transitions,
@@ -168,7 +183,6 @@ on:
             foreground,
             foreground-denial,
             remaining-optional,
-            file-dialog-pending-open,
           ]
         default: transitions
       provider_slice:
@@ -253,6 +267,31 @@ permissions:
   contents: read
 
 jobs:
+  pointer-witness:
+    name: Pointer fixture contract / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-031' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Read two known messages at the owned window, without moving the desktop pointer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $fixture = Join-Path $env:RUNNER_TEMP pointer-fixture
+          dotnet build tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixture
+          python -m tests.native_pointer_witness_check (Join-Path $fixture ProviderAttachFixture.exe)
+
   instrumentation-preflight:
     name: Instrumentation contracts / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'preflight' || inputs.scope == 'instrumentation-ownership')
@@ -754,6 +793,141 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
+  reference-posix-attach:
+    name: ${{ inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody' || 'NCD-010 frozen reference attach' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && (inputs.scope == 'reference-attach' || inputs.scope == 'darwin-clr-custody')
+    runs-on: ${{ fromJSON('{"linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'darwin-clr-custody' && '["macos-x64","macos-arm64"]' || '["linux-arm64","macos-x64","macos-arm64"]') }}
+    env:
+      ATTACH_PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the reference driver dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Attach through the installed frozen MCP reference
+        if: inputs.scope == 'reference-attach'
+        run: python -m tests.native_posix_reference_attach "$ATTACH_PLATFORM"
+      - name: Compare empty and linked private CLR endpoint directories
+        if: inputs.scope == 'darwin-clr-custody'
+        run: python -m tests.native_darwin_clr_custody "$ATTACH_PLATFORM"
+      - name: Retain original stock output, MCP frames and CLR witness samples
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-${{ inputs.scope }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-010-${{ inputs.scope }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+  installed-linux-arm64-attach:
+    name: NCD-010 installed attach / linux-arm64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Fetch the exact frozen ARM64 observation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15966476266/zip" > "$RUNNER_TEMP/ncd010-frozen-arm64.zip"
+      - name: Exercise the installed native MCP attach route
+        run: python -m tests.native_linux_arm64_attach "$RUNNER_TEMP/ncd010-frozen-arm64.zip"
+      - name: Retain the received candidate package
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-010-linux-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.tar.gz
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Retain raw candidate and frozen reference evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-linux-arm64-attach-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+            ${{ runner.temp }}/ncd010-frozen-arm64.zip
+          if-no-files-found: error
+          overwrite: false
+
+  posix-provision-choice:
+    name: NCD-010 provisioning choice / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && (inputs.scope == 'posix-provision-choice' || inputs.scope == 'posix-native-path')
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64, macos-x64, macos-arm64]
+    env:
+      POSIX_PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install isolated observer dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe installed setup debugger selection
+        run: >-
+          python -m tests.native_posix_provision_choice "$POSIX_PLATFORM"
+          ${{ inputs.scope == 'posix-native-path' && '--native-path-only' || '' }}
+      - name: Retain original setup outputs and selected adapter identities
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-provision-choice-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-010-provision-choice-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
   verify-stock-metadata:
     name: Verify publisher metadata
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'
@@ -907,7 +1081,7 @@ jobs:
           if-no-files-found: warn
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["file-dialogs","file-dialog-probe","file-dialog-closed-open","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (inputs.state_case == 'file-dialog-pending-open' && !(inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1218,6 +1392,24 @@ jobs:
           print(f"Removed {owned}")
           PY
 
+  theme-recovery:
+    name: Theme recovery / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && (inputs.scope == 'preflight' || inputs.scope == 'theme-effects')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Exercise theme recovery without a desktop
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~ThemeRecoveryTests'
+
   clipboard-preflight:
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'
     runs-on: windows-2025
@@ -1325,9 +1517,11 @@ jobs:
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
-      ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
+      ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads') ||
+      (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
-      (inputs.card == 'NCD-034' && contains(fromJSON('["owned-reads","file-dialogs","file-dialog-probe","file-dialog-closed-open","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) ||
+      (inputs.card == 'NCD-032' && inputs.scope == 'theme-effects') ||
+      (inputs.card == 'NCD-034' && contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
@@ -1362,9 +1556,12 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -notin @('owned-reads','qualification')) {
             throw 'Invalid provider qualification scope.'
           }
-          if (($env:PARITY_MODE -eq 'owned-reads' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-034','NCD-035')) -or
-              ($env:PARITY_MODE -eq 'owned-window-states' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-035'))) {
+          if (($env:PARITY_MODE -eq 'owned-reads' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-034','NCD-035')) -or
+              ($env:PARITY_MODE -eq 'owned-window-states' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035'))) {
             throw 'Invalid scope for window qualification.'
+          }
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -eq 'theme-effects')) {
+            throw 'Theme effects require the dedicated NCD-032 scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
             throw 'Invalid scope for window qualification.'
@@ -1539,8 +1736,7 @@ jobs:
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-          FILE_DIALOG_PENDING_OPEN: ${{ inputs.card == 'NCD-034' && inputs.scope == 'file-dialog-closed-open' && inputs.state_case == 'file-dialog-pending-open' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'file-dialog-probe' || env.PARITY_MODE == 'file-dialog-closed-open' || env.PARITY_MODE == 'grid-reads' || env.PARITY_MODE == 'grid-selection' || env.PARITY_MODE == 'grid-row-actions' || env.PARITY_MODE == 'grid-offscreen-viewport' || env.PARITY_MODE == 'grid-stale'
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1551,7 +1747,7 @@ jobs:
             dotnet publish tests/fixtures/AvaloniaSmokeApp/AvaloniaSmokeApp.csproj -c Debug -o (Join-Path $scratch 'AvaloniaSmokeApp')
             return
           }
-          if ($env:PARITY_MODE -ne 'grid-offscreen-viewport' -and $env:FILE_DIALOG_PENDING_OPEN -ne 'true' -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
+          if ($env:PARITY_MODE -ne 'grid-offscreen-viewport' -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -1705,6 +1901,25 @@ jobs:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_window_focus_consumer
 
+      - name: Check physical click admission, partial results and lost replies without a desktop
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'physical-click'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~PhysicalClick'
+
+      - name: Check provider commit, selection, and window identity
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case != 'physical-click'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
+
+      - name: Compare the selected installed provider action against the WPF receiver
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case || 'scroll' }}
+        run: python -m tests.native_pointer_scroll_consumer
+
       - name: Compare the three window states on the same installed session
         if: env.PARITY_CARD == 'NCD-029' && env.PARITY_MODE == 'owned-window-states'
         env:
@@ -1721,6 +1936,10 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter
           python -m tests.native_window_state_consumer
 
+      - name: Compare both installed theme routes and verify account restoration
+        if: env.PARITY_CARD == 'NCD-032' && env.PARITY_MODE == 'theme-effects'
+        run: python -m tests.native_theme_consumer
+
       - name: Run the selected installed monitor diagnostic
         if: env.PARITY_CARD == 'NCD-035' && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime')
         env:
@@ -1735,26 +1954,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~ActionPipe_'
           python -m tests.native_virtualized_item_consumer
-
-      - name: Compare accepted Open and Save paths on owned windows
-        if: env.PARITY_CARD == 'NCD-034' && (env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'file-dialog-probe')
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~ActionPipe_'
-          if ($env:PARITY_MODE -eq 'file-dialog-probe') { python -m tests.native_file_dialog_consumer --probe }
-          else { python -m tests.native_file_dialog_consumer }
-
-      - name: Compare one Open call after the original owned dialog closes
-        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-closed-open' && inputs.state_case != 'file-dialog-pending-open'
-        run: python -m tests.native_file_dialog_consumer --closed-open
-
-      - name: Check one installed Open canceled by the original FileOk handler
-        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-closed-open' && inputs.state_case == 'file-dialog-pending-open'
-        env:
-          PARITY_STATE_CASE: ${{ inputs.state_case }}
-        run: python -m tests.native_file_dialog_consumer --pending-open
 
       - name: Compare owned grid reads, aliases and viewport through installed peers
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-reads'
@@ -1787,7 +1986,7 @@ jobs:
         run: python -m tests.native_grid_stale_consumer --mcp-positive --scope-replacement
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && (env.PARITY_MODE == 'grid-offscreen-viewport' || env.PARITY_MODE == 'grid-stale' || env.PARITY_MODE == 'grid-row-actions' || env.PARITY_MODE == 'grid-selection' || env.PARITY_MODE == 'grid-reads' || env.PARITY_MODE == 'file-dialog-closed-open' || env.PARITY_MODE == 'file-dialog-probe' || env.PARITY_MODE == 'file-dialogs' || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
+        if: always() && (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

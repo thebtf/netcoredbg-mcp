@@ -39,13 +39,12 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     private readonly UIA3Automation _automation;
     private readonly int[] _rootRuntimeId;
     private readonly int[] _elementRuntimeId;
-    private readonly DialogTarget? _fileDialog;
     private readonly GridMutation? _gridMutation;
     private int _commitStarted;
 
     private NativeUiActionCommand(
         Process process, string processIdentity, IntPtr hwnd, UiActionKind kind, UiActionRequest request,
-        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId, DialogTarget? fileDialog = null,
+        UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId,
         GridMutation? gridMutation = null)
     {
         _process = process;
@@ -56,7 +55,6 @@ internal sealed partial class NativeUiActionCommand : IDisposable
         _automation = automation;
         _rootRuntimeId = rootRuntimeId;
         _elementRuntimeId = elementRuntimeId;
-        _fileDialog = fileDialog;
         _gridMutation = gridMutation;
     }
 
@@ -102,18 +100,6 @@ internal sealed partial class NativeUiActionCommand : IDisposable
 
             var rootId = NativeUiInvokeCommand.ReadRuntimeId(main);
             if (!RuntimeIdMatches(expected["rootRuntimeId"], rootId)) return Refused(NativeUiActionContract.RefusedTargetChanged);
-
-            if (kind == UiActionKind.FileDialog)
-            {
-                if (PrepareFileDialog(main, windows, pid, handle, action, out var dialog) is { } denied)
-                    return denied;
-                if (!NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
-                    return Refused(NativeUiActionContract.RefusedTargetChanged);
-                command = new NativeUiActionCommand(process, identity, handle, kind, action, automation,
-                    rootId, dialog!.RuntimeId, dialog);
-                process = null;
-                return Ready(dialog.RuntimeId);
-            }
 
             if (NativeUiActionContract.IsGridAction(kind))
             {
@@ -188,7 +174,6 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                 !NativeUiInvokeCommand.ReadRuntimeId(main).SequenceEqual(_rootRuntimeId))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
 
-            if (_fileDialog is { } dialog) return AcceptFileDialog(dialog, main, windows);
             if (_gridMutation is { } mutation) return ApplyGridMutation(mutation, main, windows);
 
             var resolution = Resolve(_kind, main, _request, _process.Id, _hwnd, windows, _automation);

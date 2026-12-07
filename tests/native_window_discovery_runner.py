@@ -281,7 +281,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
-        if os.environ.get("PARITY_MODE") in ("owned-reads", "file-dialogs", "file-dialog-probe", "grid-row-actions") or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
+        if os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions") or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]
@@ -300,6 +300,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     **env,
                     **(decoy_environment or {}),
                     "NATIVE_DISCOVERY_ROLE": "decoy",
+                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if os.environ.get("PARITY_POINTER_CASE") == "physical-click" else {}),
                     **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),
                     "NATIVE_DISCOVERY_ORACLE_DIR": str(decoy),
                 },

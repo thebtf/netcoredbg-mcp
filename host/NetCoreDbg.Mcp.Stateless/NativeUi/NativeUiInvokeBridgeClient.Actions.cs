@@ -123,11 +123,6 @@ internal sealed partial class NativeUiInvokeBridgeClient
         if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1") return;
         var action = NativeUiActionContract.ReadText(request, "action");
         var stage = NativeUiActionContract.ReadText(reply, "stage");
-        if (action == "file_dialog" && stage is ("file-dialog-prepare-owner" or "file-dialog-prepare-controls" or
-            "file-dialog-commit-owner" or "file-dialog-other-window" or "file-dialog-commit-controls" or
-            "file-dialog-no-owned-modal" or "file-dialog-no-filename-combo" or "file-dialog-no-writable-filename" or
-            "file-dialog-no-requested-button"))
-            Console.Error.WriteLine($"native-ui-file-dialog: {stage}");
         if (action != "select_items" || NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
             return;
         if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "aggregate-read" or

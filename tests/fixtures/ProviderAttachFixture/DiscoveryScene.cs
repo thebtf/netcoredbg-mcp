@@ -25,6 +25,8 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private readonly PointerScene? _pointer;
+    private readonly DiscoveryObservationWriter? _pointerWriter;
     private PatternScene? _patterns, _otherPatterns;
     private Button? _namedButton;
     private TextBlock? _emptyReadMarker;
@@ -33,8 +35,8 @@ internal sealed class DiscoveryScene
     private int _namedInvocations, _replacementInvocations, _duplicateInvocations, _namedPointerDown, _namedKeyDown;
     private bool _replacedNamedButton;
     private int _decoyStateChanges;
+    private bool? _physicalActivationAllowed;
     private HostedForegroundGuard? _foregroundGuard;
-    private FileDialogScene? _fileDialogs;
 
     private string _rejectionReason = string.Empty;
 
@@ -48,6 +50,7 @@ internal sealed class DiscoveryScene
     private readonly bool _virtualGridEnabled;
     private VirtualGridScene? _virtualGrid;
     private readonly FocusSceneState? _focus;
+    private readonly ThemeScene? _theme;
 
     private long _sequence;
     private bool _exitRequested;
@@ -63,9 +66,19 @@ internal sealed class DiscoveryScene
         _directory = directory;
         _virtualGridEnabled = Environment.GetEnvironmentVariable(DiscoveryContract.VirtualGridVariable) == "1";
         if (decoy)
+        {
             _decoy = new DecoySceneState();
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS") == "1") _pointer = new PointerScene();
+        }
         else if (focus)
             _focus = new FocusSceneState();
+        else if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_POINTER") == "1")
+        {
+            _pointer = new PointerScene();
+            _pointerWriter = new DiscoveryObservationWriter(directory, "pointer.json");
+        }
+        if (!decoy && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OBSERVE_THEME") == "1")
+            _theme = new ThemeScene();
         _writer = new DiscoveryObservationWriter(
             directory,
             decoy ? DiscoveryContract.DecoyObservationFileName : null);
@@ -93,13 +106,13 @@ internal sealed class DiscoveryScene
         {
             _main = CreateWindow("main", DiscoveryContract.MainTitle, 520, _virtualGridEnabled ? 520 : 320);
             if (HostedForegroundGuard.Enabled("background-target")) _main.ShowActivated = false;
+            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1") _main.ShowActivated = false;
             _main.Show();
             _main.UpdateLayout();
             _focus?.Start(_main);
+            _theme?.Start(_main);
         }
 
-        if (Environment.GetEnvironmentVariable(FileDialogContract.EnableVariable) == "1")
-            _fileDialogs = new FileDialogScene(_main, _directory, decoy);
         _timer.Start();
         Publish(force: true);
     }
@@ -122,6 +135,8 @@ internal sealed class DiscoveryScene
             // this window" answer is distinguishable from "focus is on this control".
             _focus.AddMainControls(content);
         }
+        if (role == "main" && _pointer is not null)
+            _pointer.AddControls(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             var heldInvoke = Guid.TryParseExact(Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_INVOKE"), "N", out var token)
@@ -144,13 +159,14 @@ internal sealed class DiscoveryScene
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERN_DUPLICATES") == "1")
                 AddDuplicatePatterns(content);
         }
-        else if (role == "main")
+        else if (role == "main" && _pointer is null)
         {
             // NCD-028: the released ui_query(fields=["selection"]) route reads a
             // DataGrid's own selected rows, so the opt-in main window owns one grid
             // whose row is selected when the scene is built and one that never is.
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+            _theme?.Add(content);
         }
         if (role == "main" && _virtualGridEnabled)
             _virtualGrid = new VirtualGridScene(content);
@@ -220,7 +236,7 @@ internal sealed class DiscoveryScene
         var text = handle.ToInt64().ToString(CultureInfo.InvariantCulture);
         switch (role)
         {
-            case "main": _mainHandle = text; break;
+            case "main": _mainHandle = text; _pointer?.Bind(window); break;
             case "modal": _modalHandle = text; break;
             case "popup": _popupHandle = text; break;
         }
@@ -388,6 +404,7 @@ internal sealed class DiscoveryScene
             if (command.Action == DiscoveryContract.Sample)
             {
                 _decoy.AcknowledgeSample(command.Sequence);
+                _physicalActivationAllowed = _pointer?.AllowFlashActivation();
                 Publish(force: true);
                 return true;
             }
@@ -401,6 +418,10 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
+            case DiscoveryContract.PointerSample when _pointer is not null && _main is { IsVisible: true }:
+                var observation = _pointer.Snapshot();
+                observation["seq"] = command.Sequence;
+                return _pointerWriter!.Write(observation, force: true) || Refuse("could not save the pointer sample");
             case DiscoveryContract.OpenModal:
                 if (_modal is not null)
                     return Refuse("a modal dialog is already open");
@@ -668,14 +689,6 @@ internal sealed class DiscoveryScene
         _exitRequested = true;
         _foregroundGuard?.End("exit");
         _timer.Stop();
-        if (_fileDialogs is not null)
-            _fileDialogs.StopThen(FinishExit);
-        else
-            FinishExit();
-    }
-
-    private void FinishExit()
-    {
         _popup?.Close();
         _modal?.Close();
         _focus?.CloseRemainingWindow();
@@ -733,6 +746,13 @@ internal sealed class DiscoveryScene
             }
             if (_foregroundGuard is not null) snapshot["foregroundGuard"] = _foregroundGuard.Observation();
             if (_virtualGrid is not null) snapshot["virtualGrid"] = _virtualGrid.Observe();
+            if (_pointer is not null)
+            {
+                var witness = _pointer.Snapshot();
+                witness["seq"] = snapshot["seq"]!.DeepClone();
+                snapshot["pointer"] = witness;
+                snapshot["activationAllowed"] = _physicalActivationAllowed;
+            }
             _writer.Write(snapshot, force);
             return;
         }
@@ -817,6 +837,7 @@ internal sealed class DiscoveryScene
             // Acknowledge the fixture command only after WPF exposes the current receiver's peer.
             return;
         }
+        if (_theme is not null) observation["theme"] = _theme.Observation();
         _writer.Write(observation, force);
     }
 }

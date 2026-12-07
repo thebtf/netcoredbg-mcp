@@ -84,7 +84,6 @@ public sealed class NativeUiActionContractTests
                      ("ui_collapse", "SchemaCollapse", "DescriptionCollapse"),
                      ("ui_set_value", "SchemaSetValue", "DescriptionSetValue"),
                      ("ui_realize_virtualized_item", "SchemaRealize", "DescriptionRealize"),
-                     ("ui_file_dialog", "SchemaFileDialog", "DescriptionFileDialog"),
                  })
         {
             var released = Released(name);
@@ -112,7 +111,7 @@ public sealed class NativeUiActionContractTests
             tool => (string)tool.GetType().GetProperty("Name")!.GetValue(tool)!,
             tool => tool);
 
-        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_realize_virtualized_item", "ui_file_dialog" })
+        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_realize_virtualized_item" })
         {
             Assert.True(byName.ContainsKey(name), $"{name} is not registered in the legacy catalog");
             var schema = byName[name].GetType().GetProperty("InputSchema")!.GetValue(byName[name])!;
@@ -160,44 +159,6 @@ public sealed class NativeUiActionContractTests
         wire["property"] = "AutomationId";
         wire["value"] = "";
         Assert.False(Accepts("Realize", wire));
-    }
-
-    [Fact]
-    public void FileDialogOnlyAdmitsAnExplicitFileAndPreservesTheOpenDefault()
-    {
-        var parsePublic = Method("TryReadPublicSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType());
-        const string file = @"C:\fixture\file (1).txt";
-        var (accepted, request) = CallOut(parsePublic, 1, Kind("FileDialog"), Arguments(("path", file)));
-        Assert.True(accepted);
-        var wire = Assert.IsType<JsonObject>(Method("BridgeSelector", RequestType).Invoke(null, request));
-        Assert.Equal("Open", (string?)wire["accept_button"]);
-        Assert.Equal(file, (string?)wire["path"]);
-        Assert.True(Accepts("FileDialog", wire));
-        wire["path"] = "file (1).txt";
-        Assert.False(Accepts("FileDialog", wire));
-        wire["path"] = file;
-        wire["accept_button"] = "";
-        Assert.False(Accepts("FileDialog", wire));
-        wire["accept_button"] = "Save";
-        wire["hwnd"] = "1234";
-        Assert.False(Accepts("FileDialog", wire));
-    }
-
-    [Theory]
-    [InlineData(@"C:/fixture/notes (+)[1].txt", true)]
-    [InlineData(@"\\server\share\file.txt", true)]
-    [InlineData(@"\\?\UNC\server\share\file.txt", true)]
-    [InlineData(@"\\?\C:\fixture\file.txt", true)]
-    [InlineData(@"\\.\pipe\other", false)]
-    [InlineData(@"\\?\GLOBALROOT\Device\Other\file.txt", false)]
-    [InlineData(@"C:\fixture\NUL.txt", false)]
-    [InlineData(@"C:\fixture\COM¹", false)]
-    [InlineData(@"C:\fixture\*.txt", false)]
-    [InlineData(@"C:\fixture\", false)]
-    [InlineData(@"\\server\share", false)]
-    public void FileDialogDoesNotPassDeviceAndAmbiguousPathsToTheProvider(string path, bool valid)
-    {
-        Assert.Equal(valid, Accepts("FileDialog", Arguments(("path", path), ("accept_button", "Save"))));
     }
 
     [Fact]

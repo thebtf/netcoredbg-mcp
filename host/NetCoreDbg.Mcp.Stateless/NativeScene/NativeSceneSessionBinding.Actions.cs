@@ -25,7 +25,7 @@ internal sealed partial class NativeSceneSessionBinding
             return kind == UiActionKind.Invoke ? Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED")) :
                 ActOnOriginalRootAsync(bridgePath, target, kind, selector, selectedWindow, SameSession, cancellationToken);
 
-        if (kind is UiActionKind.Realize or UiActionKind.FileDialog || NativeUiActionContract.IsGridAction(kind))
+        if (kind == UiActionKind.Realize || NativeUiActionContract.IsGridAction(kind))
             return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedUnavailable));
         if (!TryGetBoundWindowHandle(out var hwnd))
             return Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE"));
