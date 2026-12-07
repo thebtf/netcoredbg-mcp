@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
+  ${{ inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian' && 'Installed Linux stock guardian / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
       inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
@@ -112,6 +113,7 @@ on:
             preflight,
             console-qualification,
             console-qualification-continue,
+            console-stock-guardian,
             winforms-modal,
             owned-reads,
             monitor-lifetime,
@@ -322,6 +324,39 @@ jobs:
         with:
           name: diagnostic-NCD-043-console-qualification-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-043-console-qualification-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}
+
+  console-stock-guardian:
+    name: Installed Linux stock guardian / NCD-043
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the proof observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Start and stop stock netcoredbg through the installed Linux MCP
+        env:
+          SCOPE: ${{ inputs.scope }}
+        run: >-
+          python -m tests.native_protocol_stock_guardian --scope "$SCOPE"
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: diagnostic-NCD-043-console-stock-guardian-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-console-stock-guardian-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}
 
   pointer-witness:
