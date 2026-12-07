@@ -120,12 +120,12 @@ internal static partial class NativePhysicalClick
 
     [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint context);
     [DllImport("user32.dll")] private static extern nint MonitorFromPoint(PhysicalClick point, uint flags);
-    [DllImport("user32.dll")] private static extern nint WindowFromPoint(PhysicalClick point);
-    [DllImport("user32.dll")] private static extern nint GetTopWindow(nint hwnd);
-    [DllImport("user32.dll")] private static extern nint GetWindow(nint hwnd, uint command);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
+
+
+
+
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out WindowRect rect);
-    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint hwnd, uint attr, out uint value, uint size);
+
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
@@ -134,6 +134,7 @@ internal static partial class NativePhysicalClick
     [DllImport("user32.dll")] private static extern bool SetPhysicalCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern bool GetPhysicalCursorPos(out PhysicalClick point);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, [In] MouseInput[] inputs, int size);
+
 
     internal static bool TryReadArguments(Dictionary<string, JsonElement> args, out PhysicalClick point)
     {
@@ -224,16 +225,8 @@ internal static partial class NativePhysicalClick
         return JsonNode.DeepEquals(Completed(gesture, new PhysicalClick(x, y)), data);
     }
 
-    internal static JsonObject Dispatch(uint count, Func<bool> admit, Func<uint> batch, Func<bool> release, Func<JsonObject> complete)
-    {
-        if (!admit()) return Failed(Refused);
-        var accepted = batch();
-        if (accepted == 0) return Failed("Windows did not accept any physical click packets.");
-        if (accepted == count) return new JsonObject { ["status"] = "complete", ["data"] = complete() };
-        var result = new JsonObject { ["status"] = "unknown" };
-        if (accepted < count && (accepted & 1) != 0) result["releaseAccepted"] = release();
-        return result;
-    }
+    internal static JsonObject Dispatch(uint count, Func<bool> admit, Func<uint> batch, Func<bool> release, Func<JsonObject> complete) =>
+        NativeOwnedPointer.DispatchBatch(count, admit, batch, release, complete);
 
     private static JsonObject Failed(string reason) => new() { ["status"] = "failed", ["message"] = reason };
 
@@ -347,25 +340,11 @@ internal static partial class NativePhysicalClick
         finally { _ = SetThreadDpiAwarenessContext(oldDpi); }
     }
 
-    private static nint OwnedHit(nint hwnd, int pid, PhysicalClick point)
-    {
-        var hit = WindowFromPoint(point);
-        return hit != 0 && GetAncestor(hit, 2) == hwnd && GetWindowThreadProcessId(hit, out var owner) != 0 && owner == (uint)pid
-            ? hit : 0;
-    }
+    private static nint OwnedHit(nint hwnd, int pid, PhysicalClick point) => NativeOwnedPointer.OwnedHit(hwnd, pid, new(point.X, point.Y));
 
-    private static bool Uncovered(nint hwnd, PhysicalClick point)
-    {
-        // WindowFromPoint skips disabled windows. A visible cover still invalidates the permit.
-        var above = GetTopWindow(0);
-        for (int visited = 0; above != 0 && above != hwnd && visited < 1024; visited++, above = GetWindow(above, 2))
-        {
-            if (IsWindowVisible(above) && GetWindowRect(above, out var rect) && rect.Contains(point) &&
-                (DwmGetWindowAttribute(above, 14, out uint cloaked, sizeof(uint)) != 0 || cloaked == 0)) return false;
-        }
-        return above == hwnd;
-    }
+    private static bool Uncovered(nint hwnd, PhysicalClick point) => NativeOwnedPointer.Uncovered(hwnd, new(point.X, point.Y));
 
     private static MouseInput Packet(uint flags) => new() { Packet = new() { Flags = flags, ExtraInfo = InputSignature.RunnerInputSignature } };
+
 
 }
