@@ -113,17 +113,30 @@ class Connection:
         return params["arguments"], data, envelope, {"id": ident, "sent": start, "received": finish}
 
 
-def candidate_connections(folder, observation, identity, observer_pid, scenario):
-    entry = Path(identity["host"])
+def live_image(image, entry):
+    return Path(image).samefile(entry)
+
+
+def stdio_process(cleanup, observer_pid):
+    peers = [row for row in cleanup["observed"]
+             if row["role"] == "server" and row["parent"][0] == observer_pid]
+    require(len(peers) == 1, "expected one original stdio peer with the observer parent")
+    return peers[0]
+
+
+def candidate_connections(folder, observation, identity, observer_pid, scenario, image_check):
+    path_type = PureWindowsPath if identity["platform"] == "windows-x64" else PurePosixPath
+    entry = identity["host"]
 
     def anchor(record, observer, *, kernel=False):
         pid = record["pid"]
         birth = record["startTicks"] if kernel else record.get("birth", record.get("create_time"))
-        image = Path(record.get("image", record.get("executable")))
+        image = record.get("image", record.get("executable"))
         require(observer == observer_pid and type(pid) is int and pid > 0 and pid != observer_pid
                 and type(birth) in (int, float) and 0 < birth < float("inf")
-                and image == entry and image.samefile(entry), "raw installed peer image, birth or observer parent differs")
-        return {"pid": pid, "birth": birth, "image": str(image), "observerPid": observer}
+                and path_type(image) == path_type(entry) and image_check(image, entry),
+                "raw installed peer image, birth or observer parent differs")
+        return {"pid": pid, "birth": birth, "image": image, "observerPid": observer}
 
     def standard(record):
         if "connection" in record:
@@ -134,7 +147,7 @@ def candidate_connections(folder, observation, identity, observer_pid, scenario)
             original, = (item for item in cleanup["observed"] if item["pid"] == connection["pid"])
             return anchor(original, connection["observerPid"])
         cleanup = record["cleanup"]
-        original, = (item for item in cleanup["observed"] if item["role"] == "server")
+        original = stdio_process(cleanup, observer_pid)
         require(record.get("peer", original) == original and cleanup.get("exitCode") == 0
                 and cleanup.get("stdoutTail") == "" and cleanup.get("remaining") == cleanup.get("forced_terminations") == 0,
                 "raw installed server or natural EOF differs")
@@ -161,7 +174,7 @@ def candidate_connections(folder, observation, identity, observer_pid, scenario)
     return result
 
 
-def peer_cell(evidence, identity, scenarios, scenario, side):
+def peer_cell(evidence, identity, scenarios, scenario, side, *, image_check=live_image):
     cell = scenarios[scenario]["sides"][side]
     require(cell.get("workerExit") == 0 and cell.get("issues") == []
             and all(not errors for errors in cell["rowErrors"].values()), f"{scenario}/{side}: installed observation failed")
@@ -193,7 +206,7 @@ def peer_cell(evidence, identity, scenarios, scenario, side):
     require(bool(streams), f"{scenario}/{side}: no original frames")
     provenance = {"worker": worker_ref, "directory": cell["evidence"], "members": files}
     if side == "candidate":
-        connections = candidate_connections(folder, original, identity, worker["processFamily"]["observerPid"], scenario)
+        connections = candidate_connections(folder, original, identity, worker["processFamily"]["observerPid"], scenario, image_check)
         require(connections.keys() == streams, f"{scenario}: each original stream needs its own installed peer birth")
         provenance["connections"] = connections
     for stream in sorted(streams):
@@ -211,27 +224,42 @@ def peer_cell(evidence, identity, scenarios, scenario, side):
     return folder, original, provenance
 
 
-def probe_profile(folder, observation, label, tool):
+def probe_profile(folder, observation, label, tool, platform):
     row = observation["rows"][capture.state.PROBE_PROFILES]
     wire = Connection(capture.load(folder / "frames.json"))
     args, body, envelope, locator = wire.take(row["calls"][label], tool)
     omitted = label.startswith("default-") or label == "plan-run-omitted"
-    if tool in (probe.VALIDATE_PROBE, probe.RUN_PROBE):
+    wrapped = tool in (probe.VALIDATE_PROBE, probe.RUN_PROBE)
+    if wrapped:
         keys = {"probe"} if omitted else {"probe", "name", "phase", "budgets", "agent_mode"}
         require(args.keys() == keys, f"{label}: optional argument substitution")
         if not omitted:
             require(args["agent_mode"] is True and args["phase"] == "before" and args["budgets"] == probe.BUDGETS,
                     f"{label}: incorrect explicit probe settings")
+        spec = args["probe"]
+        marker = row["markers"][{"probe-run": "probe-validate", "default-run": "default-validate"}.get(label, label)]
+        original = folder / capture.state.PROBE_PROFILES / marker["artifact"]
+        original_value = marker["value"]
+        require(spec["path"] == marker["path"] and capture.load(original) == {"run_id": original_value},
+                f"{label}: original file value or path differs")
+        if tool == probe.VALIDATE_PROBE:
+            require(marker["opened"] == [], f"{label}: validate-only probe opened the original file")
     else:
         require(args.keys() == ({"plan"} if omitted else {"plan", "agent_mode"})
                 and (omitted or args["agent_mode"] is True), "incorrect direct plan agent profile")
-    marker = row["markers"][label]
-    original = folder / capture.state.PROBE_PROFILES / marker["artifact"]
-    require(capture.load(original) == {"run_id": marker["value"]}, f"{label}: original file value differs")
+        (spec,) = args["plan"]["cases"][0]["transitions"][0]["probes"]
+        path_type = PureWindowsPath if platform == "windows-x64" else PurePosixPath
+        filename = f"wrapper-plan-{label.removeprefix('plan-run-')}-marker.json"
+        path = path_type(observation["project"]) / filename
+        require(path.is_absolute() and spec["path"] == str(path), f"{label}: plan points to a different marker")
+        original = folder / capture.state.PROBE_PROFILES / filename
+        seed = capture.load(original)
+        require(seed.keys() == {"run_id"} and isinstance(seed["run_id"], str) and seed["run_id"],
+                f"{label}: invalid original plan marker")
+        original_value = seed["run_id"]
     result = None
     if tool == probe.VALIDATE_PROBE:
-        require(args["probe"]["path"] == marker["path"] and marker["opened"] == []
-                and label not in row["runIds"] and not capture.plans.run_id_of(body)
+        require(label not in row["runIds"] and not capture.plans.run_id_of(body)
                 and not probe.validation_error(body, args) and not probe.admission_hints_error(envelope, running=False),
                 f"{label}: validate-only probe performed work or differed from the request")
     else:
@@ -240,20 +268,16 @@ def probe_profile(folder, observation, label, tool):
                 and not probe.admission_error(body, run_id, agent_mode=not omitted), f"{label}: wrong durable admission")
         _, terminal, _, result = wire.take(row["calls"][f"{label}-result"], capture.plans.RESULT, {"run_id": run_id})
         require(locator["received"] < result["sent"], f"{label}: result precedes admission")
-        wrapped = tool == probe.RUN_PROBE
         if wrapped:
-            require(args["probe"]["path"] == marker["path"] and body.get("run_created") is True
-                    and not probe.wrapper_error(body, args), f"{label}: wrong generated wrapper")
-        else:
-            probe_spec, = args["plan"]["cases"][0]["transitions"][0]["probes"]
-            require(probe_spec["path"] == marker["path"], f"{label}: plan points to a different marker")
+            require(body.get("run_created") is True and not probe.wrapper_error(body, args),
+                    f"{label}: wrong generated wrapper")
         phase = args.get("phase", "after")
         effect = probe.terminal_probe(terminal, run_id, "run_probe" if wrapped else "observe-file",
                                       "probe" if wrapped else "observe", phase)
         require(effect["status"] == "PASS" and effect["kind"] == "file.json"
-                and effect["name"] == (args["probe"]["name"] if wrapped else probe_spec["name"])
-                and effect["resolved_path"] == marker["path"] and effect["jsonpath"] == capture.plans.EXPRESSION
-                and effect["value"] == marker["value"] and terminal["cleanup"]["status"] == "PASS",
+                and effect["name"] == spec["name"]
+                and effect["resolved_path"] == spec["path"] and effect["jsonpath"] == capture.plans.EXPRESSION
+                and effect["value"] == original_value and terminal["cleanup"]["status"] == "PASS",
                 f"{label}: terminal evidence did not observe the original file")
         if label == "default-run":
             require(not terminal.get("baseline") and not terminal["cleanup"].get("attempted"),
@@ -262,8 +286,6 @@ def probe_profile(folder, observation, label, tool):
 
 
 def exact_profile(folder, observation, scenario, label, tool):
-    if scenario == capture.state.PROBE_PROFILES:
-        return probe_profile(folder, observation, label, tool)
     if scenario == "plan-files":
         row = observation["rows"][label]
         ident = row["requestId"]
@@ -373,19 +395,21 @@ def profile_inputs():
             for tool, fields in rows.items() for key, witness in fields.items()}
 
 
-def installed_process(identity, observation):
-    entry = Path(identity["host"])
+def installed_process(identity, observation, image_check):
+    path_type = PureWindowsPath if identity["platform"] == "windows-x64" else PurePosixPath
+    entry = path_type(identity["host"])
     process = observation["installedProcess"]
-    cwd = Path(process["cwd"])
-    require(observation["command"][0] == str(entry) and Path(process["image"]).samefile(entry)
-            and observation["cwd"] == process["cwd"] and not cwd.is_relative_to(capture.install.REPO)
+    cwd = path_type(process["cwd"])
+    require(observation["command"][0] == str(entry) and path_type(process["image"]) == entry
+            and image_check(process["image"], str(entry))
+            and observation["cwd"] == process["cwd"] and not cwd.is_relative_to(path_type(capture.install.REPO))
             and cwd.is_relative_to(entry.parent.parent / "work") and cwd.is_absolute(), "candidate bypassed the installed consumer path")
     targets = (identity["runtimeLibrary"], "NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll")
-    mapped = {os.path.normcase(path) for path in process["mapped"]}
-    require(all(os.path.normcase(str(entry.parent / name)) in mapped for name in targets), "bundled runtime, server or YAML reader not observed in the installed process")
-    observed = [row for row in observation["cleanup"]["observed"] if row["role"] == "server"]
-    require(len(observed) == 1 and (observed[0]["pid"], observed[0]["create_time"]) == (process["pid"], process["birth"])
-            and os.path.normcase(observed[0]["executable"]) == os.path.normcase(str(entry))
+    mapped = {path_type(path) for path in process["mapped"]}
+    require(all(entry.parent / name in mapped for name in targets), "bundled runtime, server or YAML reader not observed in the installed process")
+    observed = stdio_process(observation["cleanup"], process["parentPid"])
+    require((observed["pid"], observed["create_time"]) == (process["pid"], process["birth"])
+            and path_type(observed["executable"]) == entry
             and process["parentPid"] > 0, "installed process birth differs from natural cleanup")
     searches = observation["pythonPathProbe"]
     require(bool(searches["directories"]) and searches["lookups"].keys() == pair.PYTHON_NAMES
@@ -452,17 +476,19 @@ def named_monitor(folder, observation, side, refused, identity, *, default_contr
         monitor.require_terminal(exchange(monitor.DIRECT, second), second, side=side)
 
 
-def linux_memory(folder, observation, identity):
+def linux_memory(folder, observation, identity, image_check):
     from . import native_linux_owned_memory as memory
     from .native_protocol_stock_guardian import require_handoff
 
-    require_handoff(observation["explicit"]["stdoutHandoff"], Path(identity["stockAdapter"]))
+    stock = identity["stockAdapter"]
+    require_handoff(observation["explicit"]["stdoutHandoff"], PurePosixPath(stock))
     original_targets = set()
     for directory, key in (("explicit", "explicit"), ("threshold-only", "thresholdOnly"), ("nested-oracle", "nestedOracle")):
         lifetime = observation[key]
         target = lifetime["births"]["target"]
         adapter = lifetime["births"]["adapter"]
-        require(Path(adapter["image"]).samefile(identity["stockAdapter"]) and target["parent"] == adapter["pid"],
+        require(PurePosixPath(adapter["image"]) == PurePosixPath(stock) and image_check(adapter["image"], stock)
+                and target["parent"] == adapter["pid"],
                 "memory observation used a different stock adapter or target")
         original_targets.add((target["pid"], target["startTicks"]))
         cleanup, eof = lifetime["cleanup"], lifetime["eof"]
@@ -1238,7 +1264,7 @@ def replay_wrapper(folder, observation, scenario, platform):
               "probe-run": probe.RUN_PROBE, "default-run": probe.RUN_PROBE,
               "plan-run-agent": capture.plans.RUN, "plan-run-omitted": capture.plans.RUN}
     malformed = {"malformed-validate": probe.VALIDATE_PROBE, "malformed-run": probe.RUN_PROBE}
-    require(row["markers"].keys() == labels.keys() | malformed.keys()
+    require(row["markers"].keys() == {"probe-validate", "default-validate", *malformed}
             and row["runIds"].keys() == {"probe-run", "default-run", "plan-run-agent", "plan-run-omitted"},
             "wrapper omitted an explicit, malformed or default observation")
     for label, tool in malformed.items():
@@ -1252,7 +1278,7 @@ def replay_wrapper(folder, observation, scenario, platform):
     require(not watchers if platform == "windows-x64" else watchers.keys() == {"valid", "invalid", "default"}
             and not any(capture.state.receiver_events(sample) for sample in watchers.values()),
             "wrapper validation opened an independently seeded file")
-    result = {label: probe_profile(folder, observation, label, tool) for label, tool in labels.items()}
+    result = {label: probe_profile(folder, observation, label, tool, platform) for label, tool in labels.items()}
     for label, run_id in row["runIds"].items():
         _, waited, _, _ = wire.take(row["calls"][f"{label}-wait"], probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
         require(waited["run_id"] == run_id and waited["final"] is True, "wrapper wait did not settle the admitted run")
@@ -1312,13 +1338,11 @@ def row_sets(rows, expected):
             "qualification row lacks a request, actual effect or comparator")
 
 
-def prepare(evidence, manifest):
-    identity = capture.load(evidence / "identity.json")
+def replay(evidence, manifest, identity, *, image_check):
+    """Verify recorded operations without emitting or authorizing a qualification receipt."""
     platform = identity["platform"]
-    stamp = binding(identity)
-    require(all(manifest[key] == stamp[key] for key in IDENTITY[:-2])
+    require(all(manifest[key] == identity[key] for key in IDENTITY[:-2])
             and manifest["captureMode"] == identity["captureMode"] == "qualification", "mixed hosted qualification identity")
-    package_identity(evidence.parent, identity)
     scenarios = manifest["scenarios"]
     cells = {}
     errors = []
@@ -1330,7 +1354,7 @@ def prepare(evidence, manifest):
     def get(scenario, side):
         key = scenario, side
         if key not in cells:
-            result = peer_cell(evidence, identity, scenarios, scenario, side)
+            result = peer_cell(evidence, identity, scenarios, scenario, side, image_check=image_check)
             folder, observation, provenance = result
             require_subrows(scenario, side, observation, scenarios[scenario].get("rowComparison", {}))
             if scenario == "cancel":
@@ -1338,13 +1362,13 @@ def prepare(evidence, manifest):
             elif scenario == "plan-files":
                 replay_plan_files(folder, platform)
                 if side == "candidate":
-                    installed_process(identity, observation)
+                    installed_process(identity, observation, image_check)
             elif scenario == "plan-file-supplement":
                 replay_extra_files(folder, platform)
             elif scenario in (capture.WINDOWS_MONITOR, capture.state.named_monitor.REFUSAL_JOURNEY):
                 named_monitor(folder, observation, side, scenario != capture.WINDOWS_MONITOR, identity)
             elif scenario == capture.LINUX_MEMORY:
-                linux_memory(folder, observation, identity)
+                linux_memory(folder, observation, identity, image_check)
             elif scenario in (capture.memory.ATTACH_CASE_MEMORY, capture.memory.ATTACH_METRIC):
                 provenance["replay"] = capture.memory.require_observation(
                     folder, side, platform, identity["sourceSha"], scenario, qualification=True)
@@ -1438,12 +1462,20 @@ def prepare(evidence, manifest):
     require(not manifest["failures"], "one or more captured observer failures remain undisposed")
     row_sets(profiles, profile_inputs())
     row_sets(criteria, CRITERIA)
+    require(defaults.keys() == set(capture.SIDES), "missing verified omitted-wrapper defaults")
+    return profiles, criteria, defaults, comparisons
+
+
+def prepare(evidence, manifest):
+    identity = capture.load(evidence / "identity.json")
+    stamp = binding(identity)
+    package_identity(evidence.parent, identity)
+    profiles, criteria, defaults, comparisons = replay(evidence, manifest, identity, image_check=live_image)
     traces = {}
     for name, rows in (("profiles", profiles), ("criteria", criteria)):
         source = f"traces/{name}.json"
         trace = {**stamp, "records": rows}
         if name == "profiles":
-            require(defaults.keys() == set(capture.SIDES), "missing verified omitted-wrapper defaults")
             trace["omittedDefaults"] = {"installedObservations": defaults, "numericBudgetMagnitudes": {
                 "status": "SOURCE_ONLY", "max_actions": 1, "max_elapsed_seconds": 5,
                 "candidate": {"sourceSha": identity["sourceSha"],
@@ -1459,8 +1491,8 @@ def prepare(evidence, manifest):
               "packageMembers": identity["packageMembers"], "cases": traces["criteria"],
               "coverage": {"tools": list(capture.TOOLS), "prompts": [], "resources": []}})
     for scenario, comparison in comparisons.items():
-        scenarios[scenario]["sides"]["reference"].update(status="HISTORICAL_REFERENCE_VERIFIED",
-                                                          disposition=comparison.disposition)
+        manifest["scenarios"][scenario]["sides"]["reference"].update(
+            status="HISTORICAL_REFERENCE_VERIFIED", disposition=comparison.disposition)
 
 
 def verify_trace_members(evidence, rows):

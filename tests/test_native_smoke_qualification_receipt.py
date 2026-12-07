@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import stat
 from dataclasses import asdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from zipfile import ZipFile
 
 
@@ -44,13 +46,13 @@ def test_probe_profile_reads_the_same_run_and_original_file(tmp_path):
                                 "probe_name": "sentinel", "probe_phase": "after"},
              "validation": {"status": "PASS", "can_run": True, "validation_errors": [], "case_count": 1}}
     rows = {"rows": {"probe-profiles": {"calls": {"default-run": 7, "default-run-result": 9},
-            "runIds": {"default-run": "actual-run"}, "markers": {"default-run": {"artifact": marker.name,
+            "runIds": {"default-run": "actual-run"}, "markers": {"default-validate": {"artifact": marker.name,
             "path": str(marker), "value": "independent-file-value"}}}}}
 
     def replay(result_run):
         (tmp_path / "frames.json").write_text(json.dumps([*wire_pair(7, receipt.probe.RUN_PROBE, arguments, start),
                 *wire_pair(9, receipt.capture.plans.RESULT, {"run_id": result_run}, terminal)]), encoding="utf-8")
-        return receipt.probe_profile(tmp_path, rows, "default-run", receipt.probe.RUN_PROBE)
+        return receipt.probe_profile(tmp_path, rows, "default-run", receipt.probe.RUN_PROBE, "linux-x64")
 
     assert replay("actual-run")["effect"]["sha256"] == receipt.pair.sha256(marker)
     with pytest.raises(ValueError, match="original arguments"):
@@ -168,6 +170,90 @@ def test_frozen_receipt_binds_only_pending_cells_to_original_artifacts(tmp_path,
         receipt.verify_frozen_trace_members(evidence, platform, "criteria", rows)
 
 
+@pytest.mark.parametrize("platform,job,artifact,digest", [
+    ("windows-x64", 146866756780, 16089624991, "685a36afe5d5b3e6281b0c8c7bb3f9accdf937216e6b9119e6c75f7adf1e01f1"),
+    ("linux-x64", 146866756951, 16091710327, "7e69cac6258cc85317e0f6e88b2c2443f160de95d31b5d837b09975e1ecbc873"),
+])
+def test_replay_original_formal_attempt(tmp_path, monkeypatch, platform, job, artifact, digest):
+    archives = os.environ.get("NCD044_FORMAL_ARCHIVES")
+    if not archives:
+        pytest.skip("set NCD044_FORMAL_ARCHIVES to the original 47887024660/1 evidence archives")
+    path = Path(archives) / f"{artifact}.zip"
+    assert path.stat().st_size <= 4 * 1024**2 and receipt.pair.sha256(path) == digest
+    evidence = tmp_path / "evidence"
+    reserved = {"CON", "PRN", "AUX", "NUL", *(f"{prefix}{n}" for prefix in ("COM", "LPT") for n in range(10))}
+    with ZipFile(path) as archive:
+        entries = archive.infolist()
+        assert len(entries) < 2000 and sum(entry.file_size for entry in entries) <= 64 * 1024**2
+        assert len(entries) == len({entry.filename.casefold() for entry in entries})
+        for entry in entries:
+            name = entry.filename
+            relative = PurePosixPath(name)
+            assert re.fullmatch(r"[A-Za-z0-9._/-]+", name) and str(relative) == name
+            assert not relative.is_absolute() and ".." not in relative.parts
+            assert all(not part.endswith(".") and part.split(".", 1)[0].upper() not in reserved for part in relative.parts)
+            assert stat.S_IFMT(entry.external_attr >> 16) in (0, stat.S_IFREG)
+        for entry in entries:
+            output = evidence / entry.filename
+            output.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(entry) as source, output.open("xb") as target:
+                shutil.copyfileobj(source, target)
+
+    identity = receipt.capture.load(evidence / "identity.json")
+    manifest = receipt.capture.load(evidence / "manifest.json")
+    assert (identity["sourceSha"], identity["platform"], identity["runId"], identity["attempt"], identity["jobId"]) == (
+        "f2bc6a8263ebae5fd4208eebd949af14f81fa0b1", platform, 47887024660, 1, job,
+    )
+    assert manifest["failures"] == [] and manifest["productStatus"] == "NOT_QUALIFIED"
+    assert "wrapper omitted an explicit, malformed or default observation" in manifest["qualificationError"]
+    if platform == "linux-x64":
+        assert "too many values to unpack (expected 1)" in manifest["qualificationError"]
+    frozen = tmp_path / "frozen"
+    shutil.copytree(evidence / "frozen-reference", frozen)
+    monkeypatch.setenv("NCD044_FROZEN_REFERENCE_DIR", str(frozen))
+
+    path_type = PureWindowsPath if platform == "windows-x64" else PurePosixPath
+    recorded_images = {path_type(identity[key]) for key in ("host", "stockAdapter")}
+
+    def original_image(image, expected):
+        return path_type(image) == path_type(expected) and path_type(expected) in recorded_images
+
+    profiles, criteria, defaults, comparisons = receipt.replay(evidence, manifest, identity, image_check=original_image)
+    for name, rows in (("profiles", profiles), ("criteria", criteria)):
+        receipt.verify_trace_members(evidence, rows)
+        receipt.verify_frozen_trace_members(evidence, platform, name, rows)
+    assert len(profiles) == 25 and len(criteria) == 2
+    for side in receipt.capture.SIDES:
+        assert {name: row["call"]["id"] for name, row in defaults[side].items()} == {
+            "default-validate": 6, "default-run": 13, "plan-run-omitted": 19,
+        }
+    for index, (case, request) in enumerate(zip(criteria, receipt.CRITERIA.values(), strict=True)):
+        assert {*case["actual"], *case["reference"]} == {*request, *receipt.PLATFORM_CELLS[platform][index]}
+    covered = set().union(*(set(row["actual"]) | set(row["reference"]) for row in criteria))
+    assert len(manifest["scenarios"]) == 50
+    assert covered == {name for name, scenario in manifest["scenarios"].items() if scenario["sides"]}
+    preflight = {row["request"]["tool"]: row for row in profiles if row["request"]["profile"] == "debug_preflight"}
+    assert {tool: row["actual"]["call"]["id"] for tool, row in preflight.items()} == {
+        receipt.probe.VALIDATE_PROBE: 17, receipt.probe.RUN_PROBE: 19,
+    }
+    if platform == "windows-x64":
+        assert manifest["missingResponses"] == {row["id"]: ["reference"] for row in preflight.values()}
+        assert {tool: row["reference"]["call"]["id"] for tool, row in preflight.items()} == {
+            receipt.probe.VALIDATE_PROBE: 21, receipt.probe.RUN_PROBE: 23,
+        }
+        assert comparisons["debug-preflight"].disposition == receipt.Disposition.WINDOWS_PREFLIGHT_RESTOP
+    else:
+        assert manifest["missingResponses"] == {} and "debug-preflight" not in comparisons
+    assert not (evidence / "qualification.json").exists()
+
+    wrapper = evidence / "scenarios" / "probe-profiles" / "candidate"
+    original = receipt.capture.load(wrapper / "observations.json")
+    seed = wrapper / "probe-profiles" / "wrapper-plan-agent-marker.json"
+    seed.write_text(json.dumps({"run_id": "replacement-value"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="terminal evidence did not observe the original file"):
+        receipt.replay_wrapper(wrapper, original, "probe-profiles", platform)
+
+
 def test_original_exchange_rejects_a_fresh_connection_or_duplicate_request():
     request, reply = wire_pair(5, receipt.probe.VALIDATE_PROBE, {"probe": {}}, {"can_run": True})
     for raw in ([request, request, reply], [request, {"direction": "sent", "method": "initialize"}, reply],
@@ -253,6 +339,8 @@ def test_worker_reports_cannot_be_carried_to_another_job_or_bypass_natural_clean
     process = {"pid": 34, "create_time": 5.2, "parent": [33, 4.0], "role": "server", "executable": str(entry)}
     observation = {"issues": [], "cleanup": {"observed": [process], "exitCode": 0, "stdoutTail": "",
                                                 "remaining": 0, "forced_terminations": 0}}
+    helper = {**process, "pid": 35, "create_time": 6.0, "parent": [34, 5.2]}
+    observation["cleanup"]["observed"].insert(0, helper)
     receipt.pair.save(folder / "observations.json", observation)
     hello = {"id": 1, "jsonrpc": "2.0"}
     frames = [{**hello, "direction": "sent", "method": "initialize"},
@@ -295,9 +383,9 @@ def test_worker_reports_cannot_be_carried_to_another_job_or_bypass_natural_clean
         receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
     for change in ({"parent": [99, 4.0]}, {"executable": str(worker)}, {"create_time": 0}):
         observations.write_text(json.dumps({**observation, "cleanup": {**observation["cleanup"],
-                                "observed": [{**process, **change}]}}), encoding="utf-8")
+                                "observed": [helper, {**process, **change}]}}), encoding="utf-8")
         worker.write_text(json.dumps({**report, "members": receipt.members(folder)}), encoding="utf-8")
-        with pytest.raises(ValueError, match="image, birth or observer parent"):
+        with pytest.raises(ValueError, match="observer parent"):
             receipt.peer_cell(evidence, identity, scenarios, "probe", "candidate")
     observations.write_text(json.dumps(observation), encoding="utf-8")
     receipt.pair.save(folder / "copied" / "frames.json", [])
