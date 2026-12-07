@@ -536,9 +536,9 @@ public sealed class RegistryShutdownContractTests
             var text = Assert.IsType<TextResourceContents>(Assert.Single(result.Contents));
             return JsonNode.Parse(text.Text)?["state"]?.GetValue<string>();
         }
-        async Task<string?[]> ReadLifecycleAsync() => (await harness.Fixture.ReadTranscriptAsync())
+        async Task<string[]> ReadLifecycleAsync() => (await harness.Fixture.ReadTranscriptAsync())
             .Where(entry => entry.Kind == "startup" || entry.Kind == "request" && entry.Command is "launch" or "disconnect")
-            .Select(entry => entry.Kind == "startup" ? "startup" : entry.Command).ToArray();
+            .Select(entry => entry.Kind == "startup" ? "startup" : entry.Command!).ToArray();
 
         Assert.True(Content(await CallAsync("start_debug", new JsonObject
         {
