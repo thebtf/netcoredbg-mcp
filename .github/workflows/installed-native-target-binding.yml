@@ -16,6 +16,7 @@ on:
             raster-evidence,
             raster-geometry,
             raster-annotations,
+            raster-annotated-click,
             raster-compositor,
             raster-compositor-retry,
             raster-compositor-stock,
@@ -66,6 +67,8 @@ jobs:
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests.ObservedBitBlt_' --nologo
             } elseif ($env:JOURNEY -eq 'raster-compositor') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests|FullyQualifiedName~CompositorFallbackContractTests' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-annotated-click') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_AnnotatedScreenshotCatalog|FullyQualifiedName~PhysicalClick_OnlyTheSamePermitCanCommit' --nologo
             } elseif ($env:JOURNEY -eq 'raster-annotations') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_AnnotatedScreenshotCatalog|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedBitBlt_CancelledWithLostReplyPreservesUnconfirmedEffect' --nologo
             } elseif ($env:JOURNEY -eq 'raster-geometry') {
@@ -96,7 +99,7 @@ jobs:
             )
             $evidenceArgs = @()
             $compositorJourney = $env:JOURNEY -in @('raster-compositor', 'raster-compositor-retry', 'raster-compositor-stock', 'raster-compositor-diagnostic')
-            if ($compositorJourney -or $env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry', 'raster-annotations', 'raster-bitblt-diagnostic')) {
+            if ($compositorJourney -or $env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry', 'raster-annotations', 'raster-annotated-click', 'raster-bitblt-diagnostic')) {
               $evidenceArgs = @('--evidence', (Join-Path $env:RUNNER_TEMP "raster-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"))
               if ($env:JOURNEY -ne 'raster-formats') { $evidenceArgs += "--$env:JOURNEY" }
               if ($compositorJourney) {
@@ -112,7 +115,7 @@ jobs:
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }
       - name: Retain original raster observations
-        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-annotations' || inputs.journey == 'raster-compositor' || inputs.journey == 'raster-compositor-retry' || inputs.journey == 'raster-compositor-stock' || inputs.journey == 'raster-compositor-diagnostic' || inputs.journey == 'raster-bitblt-diagnostic') }}
+        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-annotations' || inputs.journey == 'raster-annotated-click' || inputs.journey == 'raster-compositor' || inputs.journey == 'raster-compositor-retry' || inputs.journey == 'raster-compositor-stock' || inputs.journey == 'raster-compositor-diagnostic' || inputs.journey == 'raster-bitblt-diagnostic') }}
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-036-${{ inputs.journey }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

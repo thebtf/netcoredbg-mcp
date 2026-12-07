@@ -27,6 +27,7 @@ internal static class NativeControlFocus
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
@@ -197,6 +198,8 @@ internal static class NativeControlFocus
             }
             if (intent is not null)
             {
+                if (intent is NativePhysicalClick.AnnotatedLeft { Mark: var permitMark } && (permitMark.Hwnd != handle || permitMark.ProcessId != launch.ProcessId))
+                    return Fail("The annotation refers to a different process or window.");
                 bool HoldsClick() => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd);
                 NativePhysicalClick.PinnedElement? PinElement(NativePhysicalClick.ElementGesture request)
                 {
@@ -248,7 +251,59 @@ internal static class NativeControlFocus
                     }
                     return new NativePhysicalClick.PinnedElement(point, idAtPrepare, StillReceives);
                 }
-                return NativePhysicalClick.Exchange(intent, PinElement, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
+                NativePhysicalClick.PinnedElement? PinAnnotation(NativePhysicalClick.AnnotatedLeft request)
+                {
+                    var mark = request.Mark;
+                    var point = mark.Bounds.Center;
+                    (IUIAutomationElement Hit, IUIAutomationElement Mark)? FindHit()
+                    {
+                        if (GetDpiForWindow(hwnd) != mark.Dpi) return null;
+                        var hit = automation.ElementFromPoint(new tagPOINT { x = point.X, y = point.Y });
+                        if (hit is null) return null;
+                        var walker = automation.RawViewWalker;
+                        var local = hit;
+                        for (var depth = 0; depth < 64 && local is not null; depth++, local = walker.GetParentElement(local))
+                        {
+                            if (local.CurrentProcessId != launch.ProcessId) return null;
+                            var native = new IntPtr(local.CurrentNativeWindowHandle);
+                            if (native != IntPtr.Zero && GetAncestor(native, 2) != hwnd) return null;
+                            var runtimeId = local.GetRuntimeId();
+                            if (mark.RuntimeId.AsSpan().SequenceEqual(runtimeId))
+                            {
+                                var box = local.CurrentBoundingRectangle;
+                                return mark.Bounds == new NativePhysicalClick.WindowRect(box.left, box.top, box.right, box.bottom) &&
+                                    local.CurrentIsEnabled != 0 && local.CurrentIsOffscreen == 0 && InPinnedRoot(local) ? (hit, local) : null;
+                            }
+                            if (local.CurrentIsKeyboardFocusable != 0 || rootId.AsSpan().SequenceEqual(runtimeId)) return null;
+                        }
+                        return null;
+                    }
+                    try
+                    {
+                        if (FindHit() is { } first && first.Hit.GetRuntimeId() is { Length: > 0 and <= 64 } hitId)
+                        {
+                            bool StillReceives()
+                            {
+                                try
+                                {
+                                    return FindHit() is { } live && hitId.AsSpan().SequenceEqual(live.Hit.GetRuntimeId()) &&
+                                        automation.CompareElements(first.Hit, live.Hit) != 0 && automation.CompareElements(first.Mark, live.Mark) != 0;
+                                }
+                                catch (COMException) { return false; }
+                            }
+                            return new NativePhysicalClick.PinnedElement(point, mark.RuntimeId, StillReceives);
+                        }
+                    }
+                    catch (COMException) { }
+                    Fail("The annotated mark or its receiver changed; no click was dispatched.");
+                    return null;
+                }
+                return NativePhysicalClick.Exchange(intent, request => request switch
+                {
+                    NativePhysicalClick.ElementGesture gestureRequest => PinElement(gestureRequest),
+                    NativePhysicalClick.AnnotatedLeft annotationRequest => PinAnnotation(annotationRequest),
+                    _ => throw new InvalidOperationException(),
+                }, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
                     () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
             }
             var minimized = primary && IsIconic(hwnd);
