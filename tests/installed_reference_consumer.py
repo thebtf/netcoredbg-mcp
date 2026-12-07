@@ -63,7 +63,6 @@ class Wire:
         self.response_timeout = response_timeout
         self.next_id = 1
         self.frames = frames
-        self.response_timeout = 15
 
     async def send(self, **fields: Any) -> None:
         payload = json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=True) + "\n"
