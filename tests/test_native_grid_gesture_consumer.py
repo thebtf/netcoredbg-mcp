@@ -156,20 +156,35 @@ def test_seeded_reveal_requires_the_original_ready_viewport(field, value):
         require_reveal_start(ready)
 
 
-@pytest.mark.parametrize("defect", [None, "unclipped", "rebound-cell", "second-reveal", "covered-button"])
+def stock_clipped_cell(observation, index):
+    item, original = at_cell(observation, index, "Name")
+    item["bounds"] = {**BOUNDS, "top": 217, "bottom": 254}
+    original["bounds"] = {**BOUNDS, "top": 217, "bottom": 247}
+    observation["virtualGrid"]["gestures"].update(
+        clipViewport={**BOUNDS, "top": 90, "bottom": 236},
+        clipHorizontalScrollBar={**BOUNDS, "top": 236, "bottom": 256},
+        clipGrid={**BOUNDS, "top": 82, "bottom": 257},
+    )
+    return original
+
+
+@pytest.mark.parametrize("defect", [None, "inclusive-edge", "row-crosses-grid", "missing-second-lane",
+                                    "rebound-cell", "second-reveal", "covered-button"])
 def test_initially_clipped_double_needs_one_alignment_and_the_original_receiver(defect):
     before, after = sample(1, realized=True), sample(2, realized=True)
-    _, original = at_cell(before, 120, "Name")
+    original = stock_clipped_cell(before, 120)
     item, landed = at_cell(after, 120, "Name")
-    original["bounds"] = {**BOUNDS, "top": 217, "bottom": 247}
-    viewport = {**BOUNDS, "top": 90, "bottom": 236}
-    before["virtualGrid"]["gestures"]["clipViewport"] = viewport
+    geometry = before["virtualGrid"]["gestures"]
     chosen = [item["name"]]
     after["virtualGrid"].update(selectionChanges=2, selectedRowNames=chosen)
     changes = [event("scroll", {"offset": 1}), down(item, landed, 1, "Left"),
                event("selection", None, selection=2, selected=chosen), down(item, landed, 2, "Left")]
-    if defect == "unclipped":
-        viewport["bottom"] = 250
+    if defect == "inclusive-edge":
+        geometry["clipViewport"]["bottom"] = 245
+    elif defect == "row-crosses-grid":
+        geometry["clipGrid"]["bottom"] = 253
+    elif defect == "missing-second-lane":
+        geometry["clipHorizontalScrollBar"]["left"] = 145
     elif defect == "rebound-cell":
         original["cellId"] += 1
     elif defect == "second-reveal":
@@ -193,9 +208,7 @@ def test_clipped_refusals_require_no_viewport_or_pointer_effect(label):
     before = sample(1, realized=True)
     gestures = before["virtualGrid"]["gestures"]
     gestures["rows"].append(row(4, True))
-    _, initial = at_cell(before, 4, "Name")
-    initial["bounds"] = {**BOUNDS, "top": 217, "bottom": 247}
-    gestures["clipViewport"] = {**BOUNDS, "top": 90, "bottom": 236}
+    stock_clipped_cell(before, 4)
     after = deepcopy(before)
     after["seq"] = after["pointer"]["seq"] = 2
     request = CLIPPED_CASES[label]

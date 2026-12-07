@@ -11,7 +11,12 @@ public static partial class GridCommands
     internal sealed record GestureCell(AutomationElement Element, string Name, int Index, int[] Id, string Text);
     internal sealed record GestureTarget(OwnedRowBinding Row, GestureCell? Cell, AutomationElement Hit, int[] HitId,
         Point Screen, Rect Bounds, Receiver Receiver, int Dpi);
-    internal sealed record GestureClip(GestureTarget Interior, Rectangle GridBounds, Rectangle RowBounds);
+    internal sealed record GestureEdgeHit(AutomationElement Element, int[] Id)
+    {
+        internal bool Matches(GestureEdgeHit other) => Element.Equals(other.Element) && Id.AsSpan().SequenceEqual(other.Id);
+    }
+    internal sealed record GestureClip(GestureTarget Interior, Rectangle GridBounds, Rectangle RowBounds,
+        GestureEdgeHit MiddleLane, GestureEdgeHit QuarterLane);
 
     internal static JsonObject? ResolveGestureRow(AutomationElement grid, GridReadScope scope, JsonObject request,
         out OwnedRowBinding? binding)
@@ -33,7 +38,8 @@ public static partial class GridCommands
             confirmInitialClip: clip is null ? null : row =>
                 InspectGestureTarget(grid, newScope(), row, request, hwnd, pid, inspectClip: true,
                     expected: clip.Interior).Clip is { } live && live.GridBounds == clip.GridBounds &&
-                    live.RowBounds == clip.RowBounds);
+                    live.RowBounds == clip.RowBounds && live.MiddleLane.Matches(clip.MiddleLane) &&
+                    live.QuarterLane.Matches(clip.QuarterLane));
 
     internal static JsonObject? ConfirmVisibleGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
         JsonObject request, OwnedRowBinding original, out (int[] Id, JsonObject Row)? visible) =>
@@ -114,29 +120,58 @@ public static partial class GridCommands
                     !ReceivesInset(new Point(rect.Right - 2, center.Y)) || !ReceivesInset(new Point(center.X, rect.Top + 1)))
                     return default;
                 var lower = new Point(center.X, rect.Bottom - 2);
-                if (ReceivesInset(lower)) return (pinned, null);
-                if (!inspectClip || !IsWpf(grid, "DataGrid") || !IsWpf(element, "DataGridRow") ||
+                if ((!inspectClip && !intersection.Contains(lower.X, lower.Y)) ||
+                    Pin(hwnd, pid, lower) != pinned.Receiver || RawHit(lower) is not { } middleHit) return default;
+                if (intersection.Contains(lower.X, lower.Y) && OwnsCell(middleHit)) return (pinned, null);
+                if (!inspectClip || lower.Y <= center.Y || !IsWpf(grid, "DataGrid") || !IsWpf(element, "DataGridRow") ||
                     !IsWpf(target, "DataGridCell") || !element.Patterns.ScrollItem.TryGetPattern(out _) ||
-                    !element.Properties.BoundingRectangle.TryGetValue(out var rowBounds) || rowBounds.Bottom <= gridBounds.Bottom ||
+                    !element.Properties.BoundingRectangle.TryGetValue(out var rowBounds) ||
                     !grid.Patterns.Scroll.TryGetPattern(out var scroll) ||
                     !scroll.VerticallyScrollable.TryGetValue(out var vertical) || !vertical)
                     return default;
 
-                // WPF's raw point lookup uses ancestor-clipped peer bounds. Require the original Grid
-                // at the lower edge in two cell lanes, rather than treating any failed cell hit as a clip.
-                var edge = Math.Min(lower.Y, gridBounds.Bottom - 1);
+                // WPF's inner clip may end above the outer Grid border. Inspect the actual lower inset.
                 var otherX = rect.Left + rect.Width / 4;
-                if (edge <= center.Y || otherX == center.X || Pin(hwnd, pid, lower) != pinned.Receiver ||
-                    !ReceivesInset(new Point(otherX, center.Y)) ||
-                    !HitsGridEdge(new Point(center.X, edge)) || !HitsGridEdge(new Point(otherX, edge))) return default;
-                return (null, new GestureClip(pinned, gridBounds, rowBounds));
+                var otherLower = new Point(otherX, lower.Y);
+                if (otherX == center.X || !rowBounds.Contains(lower.X, lower.Y) ||
+                    !rowBounds.Contains(otherLower.X, otherLower.Y) || !ReceivesInset(new Point(otherX, center.Y)) ||
+                    ReadEdge(middleHit, lower) is not { } middleEdge || Pin(hwnd, pid, otherLower) != pinned.Receiver ||
+                    RawHit(otherLower) is not { } quarterHit || ReadEdge(quarterHit, otherLower) is not { } quarterEdge)
+                    return default;
+                return (null, new GestureClip(pinned, gridBounds, rowBounds, middleEdge, quarterEdge));
 
                 bool ReceivesInset(Point p) => intersection.Contains(p.X, p.Y) &&
                     Pin(hwnd, pid, p) == pinned.Receiver && OwnedCellHit(p) is not null;
 
-                bool HitsGridEdge(Point p) => intersection.Contains(p.X, p.Y) && rowBounds.Contains(p.X, p.Y) &&
-                    Pin(hwnd, pid, p) == pinned.Receiver && RawHit(p) is { } hit && grid.Equals(hit) &&
-                    gridId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(hit));
+                GestureEdgeHit? ReadEdge(AutomationElement hit, Point p)
+                {
+                    scope.Admit(hit);
+                    var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
+                    if (grid.Equals(hit)) return gridId.AsSpan().SequenceEqual(hitId) ? new(hit, hitId) : null;
+
+                    var walker = hit.Automation.TreeWalkerFactory.GetRawViewWalker();
+                    var chrome = hit;
+                    if (hit.Properties.FrameworkId.ValueOrDefault == "WPF" &&
+                        hit.Properties.ControlType.ValueOrDefault is ControlType.Thumb or ControlType.Button)
+                    {
+                        if (walker.GetParent(hit) is not { } parent) return null;
+                        scope.Admit(parent);
+                        chrome = parent;
+                    }
+                    if (!IsWpf(chrome, "ScrollBar") || chrome.Properties.ControlType.ValueOrDefault != ControlType.ScrollBar ||
+                        chrome.Properties.AutomationId.ValueOrDefault != "PART_HorizontalScrollBar" ||
+                        !chrome.Properties.BoundingRectangle.TryGetValue(out var bar) || bar.Top <= center.Y ||
+                        !bar.Contains(p.X, p.Y) || walker.GetParent(chrome) is not { } owner) return null;
+                    scope.Admit(owner);
+                    if (IsWpf(owner, "ScrollViewer") && owner.Properties.AutomationId.ValueOrDefault == "DG_ScrollViewer")
+                    {
+                        if (walker.GetParent(owner) is not { } gridParent) return null;
+                        scope.Admit(gridParent);
+                        owner = gridParent;
+                    }
+                    return grid.Equals(owner) && gridId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(owner))
+                        ? new(hit, hitId) : null;
+                }
             }
             if (expected is not null) return (TryPoint(expected.Screen), null);
             if (target.TryGetClickablePoint(out var clickable) && TryPoint(new Point(clickable.X, clickable.Y)) is { } provider)
@@ -148,9 +183,11 @@ public static partial class GridCommands
             AutomationElement? OwnedCellHit(Point screen)
             {
                 var hit = RawHit(screen);
-                return hit is not null && OwnsGestureAncestry(hit, target, scope, passive: true,
-                    allowCell: targetCell is null ? IsRowCell : null) ? hit : null;
+                return hit is not null && OwnsCell(hit) ? hit : null;
             }
+
+            bool OwnsCell(AutomationElement hit) => OwnsGestureAncestry(hit, target, scope, passive: true,
+                allowCell: targetCell is null ? IsRowCell : null);
 
             GestureTarget? TryPoint(Point screen)
             {

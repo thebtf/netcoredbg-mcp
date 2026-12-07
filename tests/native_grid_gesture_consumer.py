@@ -125,14 +125,21 @@ def in_bounds(bounds, point):
 
 def require_clipped_start(raw, index, column):
     target = row(raw, index)
-    viewport = grid(raw)["gestures"].get("clipViewport")
+    gestures = grid(raw)["gestures"]
+    viewport, outer, chrome = (gestures.get(key) for key in ("clipViewport", "clipGrid", "clipHorizontalScrollBar"))
     require(target["containerId"] is not None and target["containerMatchesItem"] and target["visibleInViewport"] and
-            viewport is not None, "no realized row in the measured WPF viewport")
+            viewport is not None and outer is not None and chrome is not None,
+            "no realized row in the measured WPF viewport with horizontal chrome")
     bounds = cell(target, column)["bounds"]
-    x = (bounds["left"] + bounds["right"]) // 2
-    y = (bounds["top"] + bounds["bottom"]) // 2
-    require(in_bounds(viewport, (x, y)) and not in_bounds(viewport, (x, bounds["bottom"] - 2)),
-            "the original cell center and clipped lower inset are not on opposite sides of the WPF clip")
+    left, right = int(bounds["left"]), int(bounds["right"])
+    top, bottom = int(bounds["top"]), int(bounds["bottom"])
+    x, y = left + (right - left) // 2, top + (bottom - top) // 2
+    lanes = (x, left + (right - left) // 4)
+    lower = bottom - 2
+    require(target["bounds"]["bottom"] < outer["bottom"] and len(set(lanes)) == 2 and
+            viewport["bottom"] < lower and all(in_bounds(viewport, (lane, y)) and
+            in_bounds(chrome, (lane, lower)) for lane in lanes),
+            "the two lower probes do not reach horizontal chrome past the inner WPF clip inside the Grid")
     return {"x": int(x), "y": int(y)}
 
 

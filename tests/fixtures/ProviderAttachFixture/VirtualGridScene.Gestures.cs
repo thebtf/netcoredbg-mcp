@@ -112,15 +112,27 @@ internal sealed partial class VirtualGridScene
 
     internal bool ClipGestureViewport()
     {
-        if (!_observeGestures || _clippedGestureViewport ||
-            _grid.ItemContainerGenerator.ContainerFromItem(_rows[ClippedGestureIndex]) is not DataGridRow row ||
-            VisualAncestor<ScrollContentPresenter>(row) is not { } viewport) return false;
+        if (!_observeGestures || _clippedGestureViewport) return false;
+        _grid.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+        _grid.Columns[0].Width = new DataGridLength(_grid.Columns[0].ActualWidth);
+        _grid.Columns[1].Width = new DataGridLength(_grid.ActualWidth);
+        _grid.Height += _grid.RowHeight;
+        _grid.UpdateLayout();
+        if (_grid.ItemContainerGenerator.ContainerFromItem(_rows[ClippedGestureIndex]) is not DataGridRow row ||
+            VisualAncestor<ScrollContentPresenter>(row) is not { } viewport ||
+            HorizontalScrollBar(viewport) is not { IsVisible: true, Maximum: > 0 }) return false;
+        row.DetailsVisibility = Visibility.Collapsed;
+        _grid.UpdateLayout();
         var rowTop = row.TranslatePoint(new Point(), viewport).Y;
         _grid.Height += rowTop + _grid.RowHeight * 0.75 - viewport.ActualHeight;
         _grid.UpdateLayout();
         _clippedGestureViewport = true;
         return true;
     }
+
+    private static ScrollBar? HorizontalScrollBar(ScrollContentPresenter viewport) =>
+        viewport.TemplatedParent is ScrollViewer host
+            ? host.Template.FindName("PART_HorizontalScrollBar", host) as ScrollBar : null;
 
     private JsonObject ObserveGestures()
     {
@@ -140,7 +152,12 @@ internal sealed partial class VirtualGridScene
             rows.Add(GestureRow(ClippedGestureIndex));
             var row = _grid.ItemContainerGenerator.ContainerFromItem(_rows[ClippedGestureIndex]);
             if (VisualAncestor<ScrollContentPresenter>(row) is { } viewport)
+            {
+                observation["clipGrid"] = ScreenBounds(_grid);
                 observation["clipViewport"] = ScreenBounds(viewport);
+                if (HorizontalScrollBar(viewport) is { Maximum: > 0 } chrome)
+                    observation["clipHorizontalScrollBar"] = ScreenBounds(chrome);
+            }
         }
         return observation;
     }
