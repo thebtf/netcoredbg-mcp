@@ -11,6 +11,13 @@ from .installed_python_reference import DIGEST, RELEASE
 from .native_smoke_frozen_comparison import Disposition, classify_frozen_reference
 
 
+@pytest.mark.parametrize("disposition", list(Disposition))
+def test_disposition_preserves_wire_string(disposition):
+    wire = json.loads(json.dumps({"disposition": disposition}))
+    assert wire["disposition"] == disposition.value == str(disposition)
+    assert wire["disposition"] == disposition
+
+
 CASES = (
     ("debug-preflight", "windows-x64", 47746226274, 146388548191, 16027952377,
      "db18dde2f55420c6075c9bd553da0c11cefcd2e5", "49d2826b10c89a793a5f0fc586daf8a7da9e6d432fef1e93b67febd1e5c1d061",

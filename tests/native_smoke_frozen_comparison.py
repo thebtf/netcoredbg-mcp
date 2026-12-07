@@ -8,7 +8,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from zipfile import BadZipFile, ZipFile
@@ -16,7 +16,10 @@ from zipfile import BadZipFile, ZipFile
 from .installed_python_reference import DIGEST, REFERENCE, RELEASE, WHEEL
 
 
-class Disposition(StrEnum):
+class Disposition(str, Enum):
+    __str__ = str.__str__
+    __format__ = str.__format__
+
     WINDOWS_PREFLIGHT_RESTOP = "HISTORICAL_WINDOWS_PREFLIGHT_RESTOP"
     RUNNING_EVALUATE_TIMEOUT = "HISTORICAL_RUNNING_EVALUATE_TIMEOUT"
     IMPLICIT_CASE_MEMORY_PID_UNAVAILABLE = "HISTORICAL_IMPLICIT_CASE_MEMORY_PID_UNAVAILABLE"

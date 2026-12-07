@@ -217,17 +217,23 @@ def test_case_owned_cleanup_is_not_inferred_from_a_successful_reference():
     assert capture.assembled_row_status(case, name, {"candidate": row}) == "NATIVE_VERIFIED"
 
 
-@pytest.mark.parametrize("platform, active, assembled, qualification", [
-    ("windows-x64", 1, False, False), ("windows-x64", 1, True, False), ("windows-x64", 2, True, False),
-    ("linux-x64", 1, True, False), ("linux-x64", 2, True, False),
-    ("windows-x64", 1, True, True), ("linux-x64", 1, True, True),
+@pytest.mark.parametrize("platform, active, assembled, qualification, fault", [
+    ("windows-x64", 1, False, False, None), ("windows-x64", 1, True, False, None),
+    ("windows-x64", 2, True, False, None), ("linux-x64", 1, True, False, None),
+    ("linux-x64", 2, True, False, None), ("windows-x64", 1, True, True, None),
+    ("linux-x64", 1, True, True, None), ("linux-x64", 1, True, True, "missing"),
+    ("windows-x64", 1, True, False, "truncated"), ("linux-x64", 1, True, True, "invalid"),
+    ("windows-x64", 1, False, False, "mixed"), ("linux-x64", 1, True, True, "foreign"),
+    ("linux-x64", 1, True, True, "scenario-error"),
 ])
 def test_capture_retains_reference_divergence_and_stops_on_process_residue(
-    tmp_path, monkeypatch, platform, active, assembled, qualification,
+    tmp_path, monkeypatch, platform, active, assembled, qualification, fault,
 ):
     from tests import native_smoke_qualification_receipt as receipt
     root = tmp_path / "hosted"
-    stamp = {"sourceSha": "source"}
+    stamp: dict = {"sourceSha": "source"}
+    if qualification:
+        stamp.update(card="NCD-044", platform=platform, runId=1, attempt=1, jobId=2, packageSha256="package")
     prepared = []
     invoked = []
     stock = root / "stock-input" / "stock" / "netcoredbg"
@@ -255,7 +261,26 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(
                   if platform == "windows-x64" else {"observerPid": 5, "kind": "child-subreaper",
                                                      "waitStatus": "ECHILD" if active == 1 else "child-live"})
         _, _, path, worker = capture._cell_locations(root, scenario, side)
-        capture.pair.save(worker.with_suffix(".json"), {"error": None, "processFamily": family})
+        report = {"error": None, "processFamily": family}
+        if qualification:
+            report.update(receipt.binding(capture.load(evidence / "identity.json")), scenario=scenario, side=side)
+        if len(invoked) == 1 and fault:
+            if fault == "missing":
+                return SimpleNamespace(returncode=1)
+            if fault == "truncated":
+                worker.with_suffix(".json").write_text('{"processFamily":', encoding="utf-8")
+                return SimpleNamespace(returncode=1)
+            if fault == "invalid":
+                report["processFamily"] = []
+            elif fault == "mixed":
+                family["waitStatus"] = "child-live"
+            elif fault == "foreign":
+                report["side"] = "reference"
+            elif fault == "scenario-error":
+                report["error"] = "scenario failed after launch"
+                capture.pair.save(worker.with_suffix(".json"), report)
+                return SimpleNamespace(returncode=1)
+        capture.pair.save(worker.with_suffix(".json"), report)
         if scenario in (capture.memory.ATTACH_CASE_MEMORY, capture.memory.ATTACH_METRIC):
             capture.pair.save(path / capture.memory.VERDICT_FILE, {"verdict": "observed"})
         capture.pair.save(path / "observation.json", {"calls": {"launch": 1}, "failure": None})
@@ -278,6 +303,9 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(
                      "smoke-evaluation/stopped", capture.memory.ATTACH_METRIC)
 
         def require_pending(_, manifest):
+            if fault is not None:
+                assert manifest["failures"]
+                raise ValueError("missing archive")
             assert manifest["failures"] == []
             assert manifest["productStatus"] == "NOT_QUALIFIED"
             cells = manifest["scenarios"]
@@ -299,6 +327,18 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(
     result = capture.capture(platform, stamp, root, scenarios, assembled=assembled, qualification=qualification)
 
     manifest = capture.load(evidence / "manifest.json")
+    if fault is not None:
+        assert result == 1
+        cells = manifest["scenarios"][scenarios[0]]["sides"]
+        assert cells["candidate"]["familyEmpty"] is (fault == "scenario-error")
+        if fault == "scenario-error":
+            assert cells["candidate"]["error"] == "scenario failed after launch"
+            assert ("smoke-evaluation/stopped", "reference") in invoked
+        else:
+            assert invoked == [("debug-preflight", "candidate")]
+            if "historicalReference" not in cells["reference"]:
+                assert cells["reference"]["status"] == "NOT_RUN_PROCESS_RESIDUE"
+        return
     if qualification:
         assert result == 1 and manifest["qualificationError"] == "ValueError: missing archive"
         assert manifest["productStatus"] == "NOT_QUALIFIED"

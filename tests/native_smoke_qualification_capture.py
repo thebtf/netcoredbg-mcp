@@ -626,7 +626,7 @@ def observe_worker(root: Path, identity: dict, scenario: str, side: str) -> int:
     except Exception as exc:
         report["error"] = error_text(exc)
     finally:
-        if identity.get("captureMode") == "qualification" and cell.is_dir():
+        if identity.get("captureMode") == "qualification":
             from .native_smoke_qualification_receipt import binding, members
 
             report.update(binding(identity), scenario=scenario, side=side, members=members(cell))
@@ -775,20 +775,29 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                         command.append("--assembled")
                     command.extend(("--observe", scenario, side))
                     with worker.with_suffix(".log").open("xb") as log:
+                        residue = f"{scenario}/{side}"
+                        cell["familyEmpty"] = False
                         child = subprocess.run(command, cwd=install.REPO, stdout=log, stderr=subprocess.STDOUT, check=False)
                     cell["workerExit"] = child.returncode
-                    report = load(worker.with_suffix(".json"))
-                    cell.update(report)
                     if qualification:
                         cell["worker"] = worker.with_suffix(".json").relative_to(evidence).as_posix()
+                    report = load(worker.with_suffix(".json"))
+                    install.require(isinstance(report, dict) and (report.get("error") is None
+                                    or isinstance(report["error"], str)) and "error" in report, "invalid worker report")
                     family = report["processFamily"]
-                    cell["familyEmpty"] = family_empty(platform, family)
-                    if assembled and isinstance(family, dict) and (
-                        family.get("waitStatus") == "child-live"
-                        or (type(active := family.get("activeProcesses")) is int and active > 1)
-                    ):
-                        residue = f"{scenario}/{side}"
-                        failures.append(f"{residue}: live owned processes remain; no subsequent peers will start")
+                    cell.update(error=report["error"], processFamily=family)
+                    if qualification:
+                        install.require(receipt.binding(report) == receipt.binding(identity)
+                                        and report["scenario"] == scenario and report["side"] == side,
+                                        "worker report belongs to a different cell")
+                        cell.update(receipt.binding(report), scenario=scenario, side=side, members=report.get("members", {}))
+                    family_keys = ({"kind", "observerPid", "activeProcesses", "totalProcesses"} if platform == "windows-x64"
+                                   else {"kind", "observerPid", "waitStatus"})
+                    if family_empty(platform, family) and family.keys() == family_keys:
+                        cell["familyEmpty"] = True
+                        residue = None
+                    else:
+                        failures.append(f"{residue}: owned process family was not proved empty; no subsequent peers will start")
                     singular = (case is not None and case.observer in ("output", "values", "instrumentation", "attached-memory")
                                 or scenario in ("debug-preflight", "named-v1"))
                     observation = load(path / ("observation.json" if singular else "observations.json"))

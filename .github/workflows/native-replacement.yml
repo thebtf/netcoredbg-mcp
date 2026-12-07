@@ -1725,7 +1725,7 @@ jobs:
         if: always() && inputs.scope != 'smoke-relative-probe' && inputs.scope != 'smoke-settle-contract' && inputs.scope != 'smoke-owned-settle-hit' && inputs.scope != 'smoke-root-trace-cleanup' && inputs.scope != 'smoke-case-trace-cleanup'
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-044-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/smoke-plan-path
           if-no-files-found: warn
       - uses: actions/setup-python@v6
