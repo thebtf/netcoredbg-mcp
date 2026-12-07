@@ -44,9 +44,12 @@ def require_effect(before, after, direction=None, amount=0):
             'the scroll provider changed dimensions while the receiver was being observed')
 
 
-def require_click_effect(before, after, applied):
+def require_click_effect(before, after, applied, *, foreground_restored=False):
     require(after['buttonClicks'] == before['buttonClicks'] + int(applied), 'unexpected button activation count')
     require(not delta(before, after), 'provider click generated a pointer message')
+    if foreground_restored:
+        require(before['foregroundHwnd'] != before['hwnd'] and after['providerForegroundHwnd'] == after['hwnd'] and
+                after['foregroundHwnd'] == before['foregroundHwnd'], 'provider did not change and restore foreground')
     require(match_offsets(after, {k: before[k] for k in ('scrollOffset', 'horizontalOffset')}), 'click changed the viewport')
 
 
@@ -104,10 +107,13 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
             async def click(label, selector, *, route=None, counter='nonInvokeClicks', covered=False):
                 before = await sample(label + '/before')
                 other = await foreign(label + '/before')
-                point = before['nonInvokePoint' if counter == 'nonInvokeClicks' else 'buttonPoint']
+                point_key = 'nonInvokePoint' if counter == 'nonInvokeClicks' else 'buttonPoint'
+                point = before['childParentPoint' if label == 'independent-child' else point_key]
                 cover = int(other['handle'])
                 foreground = desktop.foreground()
                 require(not desktop.left_down(), 'left button held before click')
+                if label == 'independent-child':
+                    require(before['independentChildInterceptsParent'] is True, 'parent center did not hit the non-focusable child')
                 if stealth:
                     require(foreground == cover and other['activationAllowed'] is True, 'foreign foreground could not grant flash setup')
                 if covered:
@@ -132,13 +138,15 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 require(other_after['sampledSeq'] == other['sampledSeq'] + 1 and
                         all(other['events'][name] == other_after['events'][name] for name in ('key', 'mouse', 'invoke')),
                         'the foreign recipient observed an action')
-                for key in ('buttonClicks', 'nonInvokeClicks'):
+                for key in ('buttonClicks', 'nonInvokeClicks', 'independentChildClicks'):
                     require(after[key] == before[key] + int(route is not None and key == counter), f'{label}: wrong activation count')
                 rows = delta(before, after)
                 if route == 'invoke':
                     expected = {'clicked': True, 'automationId': 'PointerTarget', 'method': 'InvokePattern'}
+                    if stealth:
+                        expected['mode'] = 'stealth'
                     require(reply.body == expected, 'InvokePattern returned an unexpected route')
-                    require_click_effect(before, after, True)
+                    require_click_effect(before, after, True, foreground_restored=stealth)
                 elif route:
                     if route == 'element_search':
                         require(reply.body == {'clicked': True, 'method': route}, 'compound click returned the wrong route')
@@ -168,6 +176,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
 
             if stealth:
                 await click('flash', {'automation_id': receiver}, route='flash-focus')
+                await click('stealth-provider', {'automation_id': 'PointerTarget'}, route='invoke', counter='buttonClicks')
                 stopped = await call(wire, 'stop_debug', {})
                 require(not stopped.error, 'could not retire flash click fixture')
                 continue
@@ -186,6 +195,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
             await click('new-name', {**by_name, 'name': 'Renamed pointer receiver'}, route='element_search')
             await click('scoped-xpath', {'root_id': scope, 'xpath': "//*[@AutomationId='PointerTarget' and @Name='Pointer target']"},
                         route='element_search', counter='buttonClicks')
+            await click('independent-child', {'automation_id': 'PointerChildParent', 'control_type': 'Group'})
             await click('ambiguous', {'automation_id': 'PointerAmbiguous'}, counter='buttonClicks')
             await click('foreign', {'automation_id': 'DecoyAction'}, counter='buttonClicks')
             original = await sample('cover-setup')

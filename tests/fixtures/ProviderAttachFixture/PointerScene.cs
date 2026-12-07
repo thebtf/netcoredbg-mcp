@@ -28,6 +28,10 @@ internal sealed class PointerScene
     private int _clicks;
     private int _nonInvokeClicks;
     private TextBox? _nonInvoke;
+    private TextBox? _independentChild;
+    private GroupBox? _childParent;
+    private int _independentChildClicks;
+    private string? _providerForegroundHwnd;
     private int _menusOpened;
     private int _doubleClicks;
     private ContextMenu? _menu;
@@ -77,6 +81,17 @@ internal sealed class PointerScene
             receivers.Children.Add(_nonInvoke);
             scope.Content = receivers;
             panel.Children.Add(scope);
+
+            _independentChild = new TextBox { Text = "Independent receiver", Focusable = false, Width = 180, Height = 30 };
+            AutomationProperties.SetAutomationId(_independentChild, "PointerIndependentChild");
+            _independentChild.AddHandler(System.Windows.Input.Mouse.PreviewMouseUpEvent,
+                new System.Windows.Input.MouseButtonEventHandler((_, e) =>
+                {
+                    if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_independentChildClicks;
+                }), handledEventsToo: true);
+            _childParent = new GroupBox { Content = _independentChild, Width = 200, HorizontalContentAlignment = HorizontalAlignment.Center };
+            AutomationProperties.SetAutomationId(_childParent, "PointerChildParent");
+            panel.Children.Add(_childParent);
         }
         else panel.Children.Add(_button);
         panel.Children.Add(_scroll);
@@ -92,6 +107,12 @@ internal sealed class PointerScene
     internal void Bind(Window window, Button? observedButton = null)
     {
         if (observedButton is not null) observedButton.Click += (_, _) => ++_clicks;
+        if (_nonInvoke is not null && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1")
+            _button.Click += (_, _) =>
+            {
+                _ = window.Activate();
+                _providerForegroundHwnd = DiscoveryContract.HandleText(GetForegroundWindow());
+            };
         _hwnd = new WindowInteropHelper(window).Handle;
         var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
         source.AddHook(Receive);
@@ -180,6 +201,13 @@ internal sealed class PointerScene
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
             ["nonInvokeClicks"] = _nonInvokeClicks,
+            ["independentChildClicks"] = _independentChildClicks,
+            ["childParentPoint"] = _childParent is { IsLoaded: true } parentControl ? ControlPoint(parentControl) : null,
+            ["independentChildInterceptsParent"] = _childParent is { IsLoaded: true } parent &&
+                _independentChild is { Focusable: false } child &&
+                parent.InputHitTest(new Point(parent.ActualWidth / 2, parent.ActualHeight / 2)) is DependencyObject hit &&
+                (hit == child || child.IsAncestorOf(hit)),
+            ["providerForegroundHwnd"] = _providerForegroundHwnd,
             ["nonInvokeName"] = _nonInvoke is null ? null : AutomationProperties.GetName(_nonInvoke),
             ["nonInvokePoint"] = _nonInvoke is { IsLoaded: true } receiver ? ControlPoint(receiver) : null,
             ["drag"] = _drag?.Snapshot(),

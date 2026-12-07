@@ -70,6 +70,31 @@ internal static class NativeOwnedPointer
         GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
     internal static bool IsWithin(nint child, nint root) => GetAncestor(child, 2) == root;
 
+    internal enum InvokeCapability { Disallowed, Absent, Present }
+
+    internal static InvokeCapability ReadInvokeCapability<TPattern>(Func<object?> readCurrent, out TPattern? pattern) where TPattern : class
+    {
+        pattern = null;
+        // Unlike FlaUI's TryGetPattern, a failed native query must never authorize physical input.
+        try
+        {
+            var value = readCurrent();
+            if (value is null) return InvokeCapability.Absent;
+            pattern = value as TPattern;
+            return pattern is null ? InvokeCapability.Disallowed : InvokeCapability.Present;
+        }
+        catch (COMException) { return InvokeCapability.Disallowed; }
+        catch (InvalidCastException) { return InvokeCapability.Disallowed; }
+    }
+
+    private static bool IsOwnedActivation(nint foreground, nint target, int pid)
+    {
+        const uint ownerWindow = 4;
+        for (var depth = 0; depth < 64 && IsOwnedRoot(foreground, pid); depth++, foreground = GetWindow(foreground, ownerWindow))
+            if (foreground == target) return true;
+        return false;
+    }
+
     internal sealed class PhysicalDpi : IDisposable
     {
         private nint _previous = SetThreadDpiAwarenessContext(new nint(-4));
@@ -110,16 +135,32 @@ internal static class NativeOwnedPointer
             bool InFront() => GetForegroundWindow() == Window && IsOwnedRoot(Window, Pid);
             if (!stillResolves() || !NativeReceiverCurrent()) return Failed();
             var foreground = GetForegroundWindow();
-            using var prior = stealth && foreground != Window ? ForegroundPin.TryCapture(foreground) : null;
-            var activated = false;
-            try
+            using var prior = stealth ? ForegroundPin.TryCapture(foreground) : null;
+            if (stealth && prior is null) return Failed("The previous foreground window could not be pinned; no click was dispatched.");
+            var restoreNeeded = false;
+            var restored = true;
+            JsonObject result;
+            try { result = Apply(); }
+            finally
+            {
+                if (restoreNeeded && prior is not null) restored = prior.RestoreFrom(Window, Pid, holds);
+            }
+            if (restored) return result;
+            return (string?)result["status"] switch
+            {
+                "complete" => new JsonObject { ["status"] = "unknown" },
+                "failed" => Failed("The physical click was not dispatched and the prior foreground could not be confirmed."),
+                _ => result,
+            };
+
+            JsonObject Apply()
             {
                 if (foreground != Window)
                 {
-                    if (!(stealth ? prior is not null : mayActivate)) return Failed();
-                    activated = Activate(Window, foreground, attach: !stealth, () => NativeReceiverCurrent() &&
-                        GetForegroundWindow() == foreground && prior?.Current() != false);
-                    if (!activated) return Failed();
+                    if (!stealth && !mayActivate) return Failed();
+                    restoreNeeded = Activate(Window, foreground, attach: !stealth, () => NativeReceiverCurrent() &&
+                        GetForegroundWindow() == foreground && prior?.IsCurrentForeground() != false);
+                    if (!restoreNeeded) return Failed();
                     var settle = Stopwatch.StartNew();
                     while (GetForegroundWindow() == foreground && NativeReceiverCurrent() && settle.ElapsedMilliseconds < 750)
                         Thread.Sleep(10);
@@ -127,24 +168,26 @@ internal static class NativeOwnedPointer
                 if (!InFront() || !stillResolves() || !NativeReceiverCurrent() || !SetPhysicalCursorPos(Point.X, Point.Y)) return Failed();
                 var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
                 var size = Marshal.SizeOf<MouseInput>();
-                var result = DispatchBatch(2, () => stillResolves() && NativeReceiverCurrent() && InFront() &&
+                var dispatched = DispatchBatch(2, () => stillResolves() && NativeReceiverCurrent() && InFront() &&
                     GetGUIThreadInfo(0, ref gui) && gui.Capture == 0 && (gui.Flags & 0x1e) == 0 &&
                     GetPhysicalCursorPos(out var cursor) && cursor == Point && OwnedHit(Window, Pid, Point) == Receiver && InFront() && holds() && connected(),
-                    () => { dispatchStarting(); return SendInput(2, [Packet(0x0002), Packet(0x0004)], size); },
+                    () =>
+                    {
+                        restoreNeeded = true;
+                        dispatchStarting();
+                        return SendInput(2, [Packet(0x0002), Packet(0x0004)], size);
+                    },
                     () => SendInput(1, [Packet(0x0004)], size) == 1, () => new JsonObject());
-                if (prior is not null && (string?)result["status"] is "complete" or "unknown") Thread.Sleep(30);
-                return result;
-            }
-            finally
-            {
-                if (activated && prior is not null)
-                    _ = Activate(foreground, Window, attach: true, () => holds() && InFront() && prior.Current());
+                if (prior is not null && (string?)dispatched["status"] is "complete" or "unknown") Thread.Sleep(30);
+                return dispatched;
             }
         }
     }
 
-    private sealed class ForegroundPin(Process process, nint window, uint thread) : IDisposable
+    internal sealed class ForegroundPin(Process process, nint window, uint thread) : IDisposable
     {
+        internal static ForegroundPin? TryCapture() => TryCapture(GetForegroundWindow());
+
         internal static ForegroundPin? TryCapture(nint window)
         {
             var thread = GetWindowThreadProcessId(window, out var pid);
@@ -161,9 +204,39 @@ internal static class NativeOwnedPointer
             return null;
         }
 
-        internal bool Current() => !process.HasExited && IsWindowVisible(window) && GetAncestor(window, 2) == window &&
+        internal bool IsCurrentForeground() => Current() && GetForegroundWindow() == window;
+
+        internal bool RestoreFrom(nint target, int pid, Func<bool> holds, bool observeInvoke = false)
+        {
+            // WPF can queue the invocation on its dispatcher before the COM call returns.
+            if (observeInvoke) WaitWhileForeground(window);
+            return RestoreForeground(window, GetForegroundWindow, Current, source => holds() && IsOwnedActivation(source, target, pid),
+                (source, current) => Activate(window, source, attach: true, current), WaitWhileForeground);
+        }
+
+        private bool Current() => !process.HasExited && IsWindowVisible(window) && GetAncestor(window, 2) == window &&
             GetWindowThreadProcessId(window, out var pid) == thread && pid == (uint)process.Id;
         public void Dispose() => process.Dispose();
+    }
+
+    private static void WaitWhileForeground(nint hwnd)
+    {
+        var settle = Stopwatch.StartNew();
+        while (GetForegroundWindow() == hwnd && settle.ElapsedMilliseconds < 250) Thread.Sleep(10);
+    }
+
+    internal static bool RestoreForeground(nint destination, Func<nint> foreground, Func<bool> destinationCurrent,
+        Func<nint, bool> sourceOwned, Func<nint, Func<bool>, bool> activate, Action<nint> settle)
+    {
+        var source = foreground();
+        if (!destinationCurrent()) return false;
+        if (source != destination)
+        {
+            bool EndpointsCurrent() => sourceOwned(source) && destinationCurrent() && foreground() == source;
+            if (!EndpointsCurrent() || !activate(source, EndpointsCurrent)) return false;
+            settle(source);
+        }
+        return destinationCurrent() && foreground() == destination;
     }
 
     private static JsonObject Failed(string reason = "The physical click was not dispatched.") => new() { ["status"] = "failed", ["message"] = reason };

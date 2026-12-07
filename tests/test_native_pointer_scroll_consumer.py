@@ -35,6 +35,18 @@ def test_scroll_cannot_credit_a_click_or_movement_on_the_wrong_axis():
             require_effect(before, {**after, **wrong}, 'down', 2)
 
 
+def test_stealth_provider_observer_requires_observed_activation_and_restoration():
+    before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
+              'dropped': 0, 'packets': [], 'buttonClicks': 0, 'providerForegroundHwnd': None,
+              'foregroundHwnd': '88', 'scrollOffset': 0, 'horizontalOffset': 0}
+    after = {**before, 'seq': 2, 'buttonClicks': 1, 'providerForegroundHwnd': '77'}
+    require_click_effect(before, after, True, foreground_restored=True)
+    for wrong in ({'providerForegroundHwnd': None}, {'providerForegroundHwnd': '99'},
+                  {'foregroundHwnd': '77'}, {'foregroundHwnd': '99'}):
+        with pytest.raises(ObservationError):
+            require_click_effect(before, {**after, **wrong}, True, foreground_restored=True)
+
+
 def test_provider_click_requires_one_activation_without_pointer_input():
     before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
               'dropped': 0, 'packets': [], 'buttonClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0}

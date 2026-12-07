@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUI.Core.AutomationElements;
 using FlaUI.UIA3;
+using Interop.UIAutomationClient;
+using static FlaUIBridge.Commands.NativeOwnedPointer.InvokeCapability;
 
 namespace FlaUIBridge.Commands;
 
@@ -50,25 +51,13 @@ internal static class NativeOwnedSelectorClick
             }
             bool InRoot(AutomationElement element, AutomationElement root) => ScopedDiscoveryXPath.WithinRoot(element, root, pid,
                 node => node.Properties.NativeWindowHandle.TryGetValue(out var native) && native != 0 && !NativeOwnedPointer.IsWithin(native, hwnd));
-            bool Receives(AutomationElement target, AutomationElement root, Point point, out int[]? hitId)
-            {
-                hitId = null;
-                var hit = automation.FromPoint(point);
-                if (hit is null || !InRoot(hit, root)) return false;
-                AutomationElement? node = hit;
-                for (var depth = 0; node is not null && depth < 64; depth++, node = node.Parent)
-                {
-                    if (node.Equals(target)) { hitId = NativeUiInvokeCommand.ReadRuntimeId(hit); return true; }
-                    if (node.Equals(root) || node.Properties.IsKeyboardFocusable.ValueOrDefault) return false;
-                }
-                return false;
-            }
             using var dpi = NativeOwnedPointer.PhysicalDpi.Enter();
             if (Resolve() is not { } prepared) return Failed("No unique click target in the original window.");
             var targetId = NativeUiInvokeCommand.ReadRuntimeId(prepared.Target);
             var scopeId = NativeUiInvokeCommand.ReadRuntimeId(prepared.Scope);
-            var invoke = exact is not null && prepared.Target.Patterns.Invoke.TryGetPattern(out _);
-            if (exact is not null && !invoke && !ConfirmedNoInvoke(prepared.Target)) return Failed("The InvokePattern capability could not be verified.");
+            var capability = exact is null ? Absent : ReadInvoke(prepared.Target, out _);
+            if (capability == Disallowed) return Failed("The InvokePattern capability could not be verified.");
+            var invoke = capability == Present;
             var physical = !invoke && dpi.Established ? PinPhysical(prepared.Target, prepared.Root) : null;
             if (!invoke && physical is null) return Failed("The physical point does not hit a visible receiver in the original window.");
             var permit = new JsonObject
@@ -88,18 +77,30 @@ internal static class NativeOwnedSelectorClick
             if ((!invoke && !commitDpi.Established) || Recheck() is not { } current) return Failed("The click target changed before dispatch.");
             if (invoke)
             {
-                if (!current.Target.Patterns.Invoke.TryGetPattern(out var pattern)) return Failed("InvokePattern is no longer available.");
+                using var prior = stealth ? NativeOwnedPointer.ForegroundPin.TryCapture() : null;
+                if (stealth && prior is null) return Failed("The previous foreground window could not be pinned; no click was dispatched.");
+                if (ReadInvoke(current.Target, out var pattern) != Present || pattern is null)
+                    return Failed("InvokePattern is no longer available or could not be verified.");
                 if (!SameId(current.Root, window["runtimeId"]) || !InRoot(current.Target, current.Root) ||
                     !targetId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(current.Target)) ||
-                    !StringComparer.Ordinal.Equals(current.Target.AutomationId, exact) || !Holds() || !connected())
+                    !StringComparer.Ordinal.Equals(current.Target.AutomationId, exact) || !Holds() || !connected() ||
+                    prior?.IsCurrentForeground() == false)
                     return Failed("The click target changed before InvokePattern dispatch.");
-                mayHaveDispatched = true;
-                pattern.Invoke();
-                return Complete(NativeSelectorClickWire.InvokeResult(exact!, stealth));
+                var restored = true;
+                try
+                {
+                    mayHaveDispatched = true;
+                    pattern.Invoke();
+                }
+                finally
+                {
+                    if (prior is not null) restored = prior.RestoreFrom(hwnd, pid, Holds, observeInvoke: true);
+                }
+                return restored ? Complete(NativeSelectorClickWire.InvokeResult(exact!, stealth)) : Unknown();
             }
 
             bool RevalidatePoint() => Recheck() is { } live &&
-                (exact is null || ConfirmedNoInvoke(live.Target)) && PinPhysical(live.Target, live.Root) is { } fresh && physical!.Matches(fresh);
+                (exact is null || ReadInvoke(live.Target, out _) == Absent) && PinPhysical(live.Target, live.Root) is { } fresh && physical!.Matches(fresh);
             var clock = Stopwatch.StartNew();
             var dispatched = physical!.Dispatch(stealth, exact is null, RevalidatePoint, Holds, connected, () => mayHaveDispatched = true);
             if ((string?)dispatched["status"] != "complete") return dispatched;
@@ -118,17 +119,19 @@ internal static class NativeOwnedSelectorClick
                 if (rect.Width <= 0 || rect.Height <= 0) return null;
                 var point = exact is not null && element.TryGetClickablePoint(out var clickable) ? clickable :
                     new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
-                return rect.Contains(point) && Receives(element, root, point, out var hit) ? NativeOwnedPointer.Pin.TryCreate(hwnd, pid, point, rect, hit!) : null;
+                if (!rect.Contains(point) || automation.FromPoint(point) is not { } hit || !hit.Equals(element) || !InRoot(hit, root)) return null;
+                var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
+                return targetId.AsSpan().SequenceEqual(hitId) ? NativeOwnedPointer.Pin.TryCreate(hwnd, pid, point, rect, hitId) : null;
             }
         }
     }
 
-    private static bool ConfirmedNoInvoke(AutomationElement element)
+    private static NativeOwnedPointer.InvokeCapability ReadInvoke(AutomationElement element, out IUIAutomationInvokePattern? pattern)
     {
-        const int isInvokePatternAvailableProperty = 30031;
-        return element.FrameworkAutomationElement is UIA3FrameworkAutomationElement uia &&
-            uia.NativeElement.GetCurrentPropertyValueEx(isInvokePatternAvailableProperty, 1) is false &&
-            !element.Patterns.Invoke.TryGetPattern(out _);
+        pattern = null;
+        return element.FrameworkAutomationElement is UIA3FrameworkAutomationElement uia
+            ? NativeOwnedPointer.ReadInvokeCapability(() => uia.NativeElement.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId), out pattern)
+            : Disallowed;
     }
 
     private static bool SameId(AutomationElement element, JsonNode? expected) =>
