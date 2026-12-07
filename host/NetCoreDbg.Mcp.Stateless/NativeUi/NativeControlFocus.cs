@@ -56,6 +56,15 @@ internal static class NativeControlFocus
         return null;
     }
 
+    private static bool TryReadControlXPath(NativePhysicalClick.Intent? intent, NativePhysicalClick.Selector selector,
+        out string? attribute, out string? value)
+    {
+        attribute = value = null;
+        return intent is NativePhysicalClick.Hover || selector.XPath is not { } xpath ||
+            ((intent is null || selector.AutomationId is not null || selector.Name is not null || selector.ControlType is not null) &&
+                FlaUIBridge.Commands.ScopedDiscoveryXPath.TryReadExactAttributePredicate(xpath, out attribute, out value));
+    }
+
     internal static int Run(string[] arguments)
     {
         var mode = arguments.FirstOrDefault();
@@ -119,13 +128,11 @@ internal static class NativeControlFocus
             string? Arg(string key) => (string?)args[key] is { Length: > 0 } value ? value : null;
             var criteria = intent is NativePhysicalClick.ElementGesture gesture ? gesture.Criteria :
                 new NativePhysicalClick.Selector(Arg("automation_id"), Arg("name"), Arg("control_type"), Arg("root_id"), Arg("xpath"));
-            var (autoId, name, type, rootKey, xpath) = criteria;
+            var (autoId, name, type, rootKey, _) = criteria;
             var scopeIsWindow = autoId is null && name is null && type is null && rootKey is null;
             var xpathRefusal = physical ? "This physical gesture requires an ordinary selector and an exact XPath attribute predicate." : XPathRefusal;
             if (intent is NativePhysicalClick.ElementGesture && scopeIsWindow) return Fail(NativeUiFallbackDiscovery.EmptyCriteriaReason);
-            string? attribute = null, attributeValue = null;
-            if (xpath is not null && (physical && autoId is null && name is null && type is null ||
-                !FlaUIBridge.Commands.ScopedDiscoveryXPath.TryReadExactAttributePredicate(xpath, out attribute, out attributeValue))) return Fail(xpathRefusal);
+            if (!TryReadControlXPath(intent, criteria, out var attribute, out var attributeValue)) return Fail(xpathRefusal);
             string? refused = null;
             var missing = false;
             IUIAutomationElement? Find(IUIAutomationElement scope, string? a, string? n, string? t)
@@ -195,6 +202,13 @@ internal static class NativeControlFocus
                 if (pair is null || !SessionHolds() || !pair.Matches(anchor)) return false;
                 activation = pair;
                 return true;
+            }
+            if (intent is NativePhysicalClick.Hover hover)
+            {
+                if (!primary) return Fail("The packaged hover provider is unavailable.");
+                return NativePhysicalClick.ExchangeHover(hover, automation, root, hwnd, launch.ProcessId, window, InPinnedRoot,
+                    () => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd), Send,
+                    () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
             }
             if (intent is not null)
             {

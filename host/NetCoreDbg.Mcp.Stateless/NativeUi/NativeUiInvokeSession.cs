@@ -187,7 +187,9 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var tool = NativeUiDiscoveryContract.Text(request, "tool");
         var physical = NativePhysicalClick.IsTool(tool);
         var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"]?["arguments"] is JsonObject drag
-            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag)) : OperationTimeout;
+            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag))
+            : tool == NativePhysicalClick.HoverTool && request["hoverSelector"] is JsonObject hoverInput && NativePhysicalClick.ReadHover(hoverInput) is { } hover
+                ? OperationTimeout + TimeSpan.FromMilliseconds(hover.TimeoutMs) : OperationTimeout;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
@@ -343,6 +345,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         }
         operation.Dispose();
         completion.TrySetResult(cleaned);
+        if (!cleaned && tool == NativePhysicalClick.HoverTool && (string?)result["status"] is "complete" or "unknown")
+            return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.HoverUncertain + " Window helper cleanup was not confirmed." };
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
             return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? (tool == NativePhysicalClick.DragTool ? NativePhysicalClick.DragUnknown : NativePhysicalClick.Uncertain)) + " Window helper cleanup was not confirmed." };
         if (dragExitedNaturally == false && (string?)result["status"] is "complete" or "unknown")
