@@ -245,9 +245,14 @@ internal static class NativePhysicalClick
         {
             var gesture = intent as ElementGesture;
             var annotation = intent as AnnotatedLeft;
-            var pinned = intent is CoordinateLeft ? null : pinElement(intent);
-            if (intent is not CoordinateLeft && pinned is null) return 0;
-            var point = intent is CoordinateLeft coordinate ? coordinate.Point : pinned!.Point;
+            var pinned = gesture is null ? null : pinElement(gesture);
+            if (gesture is not null && pinned is null) return 0;
+            var point = intent switch
+            {
+                CoordinateLeft coordinate => coordinate.Point,
+                AnnotatedLeft marked => marked.Mark.Bounds.Center,
+                _ => pinned!.Point,
+            };
             var stealth = intent is CoordinateLeft { Stealth: true } or AnnotatedLeft { Stealth: true };
             nint Hit()
             {
@@ -271,8 +276,15 @@ internal static class NativePhysicalClick
             var receiver = Hit();
             if (receiver == 0 || !bounds.Contains(point) || !Uncovered())
                 return Fail("The physical point does not identify a visible receiver in the original window.");
-            if (annotation is not null && (annotation.Mark.WindowBounds != bounds || !pinned!.StillReceives()))
-                return Fail("The annotated mark or its receiver changed; no click was dispatched.");
+            if (annotation is not null)
+            {
+                if (annotation.Mark.WindowBounds != bounds)
+                    return Fail("The annotated mark or its receiver changed; no click was dispatched.");
+                pinned = pinElement(annotation);
+                if (pinned is null) return 0;
+                if (!pinned.StillReceives())
+                    return Fail("The annotated mark or its receiver changed; no click was dispatched.");
+            }
             if (gesture is not null && !pinned!.StillReceives())
                 return Fail("The physical point does not identify a visible receiver in the original window.");
             var tool = gesture is null ? (annotation is null ? Tool : AnnotatedTool) : gesture.Kind == Gesture.Right ? RightTool : DoubleTool;
