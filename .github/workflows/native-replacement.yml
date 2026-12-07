@@ -160,9 +160,9 @@ on:
         options: [both, primary, fallback]
       pointer_case:
         type: choice
-        description: One owned pointer action for NCD-031 (click cases require the primary profile)
+        description: One NCD-031 pointer scenario (decoy-exit requires preflight; click and gesture cases require the primary profile)
         default: scroll
-        options: [scroll, click, physical-click]
+        options: [scroll, click, physical-click, element-gestures, decoy-exit]
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
@@ -275,14 +275,21 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Read two known messages at the owned window, without moving the desktop pointer
+      - name: Install the owned-process observer
+        if: inputs.pointer_case == 'decoy-exit'
+        run: python -m pip install psutil==7.2.2
+      - name: Run the selected pointer fixture check
+        env:
+          POINTER_CASE: ${{ inputs.pointer_case }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $fixture = Join-Path $env:RUNNER_TEMP pointer-fixture
           dotnet build tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o $fixture
-          python -m tests.native_pointer_witness_check (Join-Path $fixture ProviderAttachFixture.exe)
+          $arguments = @((Join-Path $fixture ProviderAttachFixture.exe))
+          if ($env:POINTER_CASE -eq 'decoy-exit') { $arguments += '--decoy-exit' }
+          python -m tests.native_pointer_witness_check @arguments
 
   instrumentation-preflight:
     name: Instrumentation contracts / ${{ matrix.platform }}
@@ -1073,7 +1080,7 @@ jobs:
           if-no-files-found: warn
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (inputs.pointer_case == 'decoy-exit' && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1509,7 +1516,7 @@ jobs:
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
-      ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads') ||
+      ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
       (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
       (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining"]'), inputs.scope)) ||
@@ -1892,13 +1899,13 @@ jobs:
         run: python -m tests.native_window_focus_consumer
 
       - name: Check physical click admission, partial results and lost replies without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'physical-click'
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["physical-click", "element-gestures"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~PhysicalClick'
 
       - name: Check provider commit, selection, and window identity
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case != 'physical-click'
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["physical-click", "element-gestures"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'

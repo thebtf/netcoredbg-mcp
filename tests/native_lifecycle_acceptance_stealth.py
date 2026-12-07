@@ -24,6 +24,9 @@ from .native_stealth_launch_consumer import (
     require_settled_restore,
     state_pid,
     trace_rows,
+    verify_png_marker,
+    verify_png_provenance,
+    verify_webp_marker,
     wheel_restore_rows,
 )
 from .native_window_discovery_consumer import Call, require
@@ -236,7 +239,7 @@ def check_activation(exchange, target, foreground, *, activated):
             "Raw activation did not report the expected exact target and foreground outcome")
 
 
-def screenshot_proof(exchange, proof, target, candidate, workspace, hd_path, historical):
+def screenshot_proof(exchange, proof, target, candidate, workspace, hd_path, historical, archived_inline):
     result = exchange[0].response["result"]
     blocks = result.get("content", [])
     images = [block for block in blocks if block["type"] == "image"]
@@ -248,11 +251,30 @@ def screenshot_proof(exchange, proof, target, candidate, workspace, hd_path, his
     require(all(positive_int(n) and n <= 1568 for n in size) and metadata.get("preview_width") == size[0]
             and metadata.get("format") == "png" and (historical or list(size) == proof["coveredTargetSize"]),
             "Screenshot dimensions or format disagree with the original capture")
-    if candidate:
-        evidence = png_result(result, target, candidate=True, expected_size=size)
+    if candidate and archived_inline:
+        evidence = png_result(result, target, candidate=True, expected_size=size, archived_inline=True)
         require(evidence["status"] == "marker-decoded" and evidence == proof["png"],
                 "Candidate PNG does not match its original capture receipt")
         return {**evidence, "size": list(size), "mime": "image/png"}
+
+    if candidate:
+        path = PureWindowsPath(metadata["hd_path"])
+        require(path.is_absolute() and path.is_relative_to(workspace / "artifacts") and ".." not in path.parts
+                and re.fullmatch(r"[A-Za-z0-9_-]{43}\.png", path.name) is not None
+                and images[0].get("mimeType") == "image/webp",
+                "Candidate WebP or private HD PNG path is invalid")
+        require(hd_path.is_file(), "Missing independent candidate-positive-hd.png")
+        with hd_path.open("rb") as stream:
+            hd = stream.read(16 * 1024 * 1024 + 1)
+        require(len(hd) <= 16 * 1024 * 1024, "Candidate HD PNG exceeded the expected byte limit")
+        preview = base64.b64decode(images[0]["data"], validate=True)
+        verify_png_provenance(metadata, target, hashlib.sha256(hd).hexdigest(),
+                              hashlib.sha256(preview).hexdigest(), size)
+        evidence = {"status": "marker-decoded", "sha256": verify_png_marker(hd, size),
+                    "previewMime": "image/webp", "previewSha256": verify_webp_marker(preview, size),
+                    "hdArtifact": hd_path.name}
+        require(evidence == proof["png"], "Candidate images disagree with the original capture receipt")
+        return {**evidence, "size": list(size), "hdPath": f"stealth/{hd_path.name}"}
 
     path = PureWindowsPath(metadata["hd_path"])
     require(path.is_absolute() and path.is_relative_to(workspace) and ".." not in path.parts
@@ -462,8 +484,10 @@ def prove_cell(directory, label, case, proof, historical, identity):
         require(hover_end < png_start, "Stealth hover did not finish before PNG capture")
         png_bracket = [rows[png_start], rows[png_end]]
         require(historical or png_bracket == proof["pngBracket"], "PNG receipt replays a different foreground bracket")
+        custody_id = tuple(identity[key] for key in ("sourceSha", "runId", "attempt", "jobId"))
         controls["png"] = screenshot_proof(screenshot, proof, target, candidate, workspace,
-                                           directory / "reference-positive-hd.png", historical)
+                                           directory / f"{label}-hd.png", historical,
+                                           custody_id in LEGACY_CUSTODY)
         if candidate:
             denial, retained, activation, later = calls[5:9]
             guard_start, guard_end = bracket("before-guarded-denial", "after-guarded-denial", denial, retained)

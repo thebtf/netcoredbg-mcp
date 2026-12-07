@@ -281,6 +281,29 @@ public static class ScreenshotCommands
         StrictCaptureTarget? strictCaptureTarget)
     {
         var connectedProcessId = RequireConnectedProcessId();
+        return CaptureEvidenceWithPrintWindow(hwnd, connectedProcessId, typedBitBltFallback, strictCaptureTarget,
+            static (png, receipt) =>
+            {
+                receipt["base64"] = Convert.ToBase64String(png);
+                return receipt;
+            });
+    }
+
+    internal static JsonObject CaptureEvidenceWithPrintWindow(IntPtr hwnd, CaptureSnapshot admitted,
+        Action requireAuthority, Func<bool> originalOwnerAlive, Func<byte[], JsonObject, JsonObject> assemble)
+    {
+        void RequireAdmittedWindow() => EnsureCaptureAuthority(hwnd, admitted, 0, admitted.ProcessId, requireAuthority);
+
+        var result = CaptureEvidenceWithPrintWindow(hwnd, admitted.ProcessId, true,
+            new StrictCaptureTarget(hwnd.ToInt64(), admitted.ProcessId), assemble, RequireAdmittedWindow, originalOwnerAlive);
+        RequireAdmittedWindow();
+        return result;
+    }
+
+    private static JsonObject CaptureEvidenceWithPrintWindow(IntPtr hwnd, uint connectedProcessId,
+        bool typedBitBltFallback, StrictCaptureTarget? strictCaptureTarget, Func<byte[], JsonObject, JsonObject> assemble,
+        Action? requireAdmittedWindow = null, Func<bool>? originalOwnerAlive = null)
+    {
         if (typedBitBltFallback && strictCaptureTarget is StrictCaptureTarget expectedTarget)
         {
             if (hwnd.ToInt64() != expectedTarget.ExpectedHwnd)
@@ -292,6 +315,7 @@ public static class ScreenshotCommands
         EnsureStrictCaptureProcess(printWindowBefore, connectedProcessId);
         if (typedBitBltFallback && strictCaptureTarget is StrictCaptureTarget strictBefore)
             EnsureStrictCaptureProcess(printWindowBefore, strictBefore.ExpectedProcessId);
+        requireAdmittedWindow?.Invoke();
         var printWindowBitmap = CaptureBitmapWithPrintWindow(
             hwnd, printWindowBefore.RasterWidth, printWindowBefore.RasterHeight)
             ?? throw new InvalidOperationException("Evidence capture requires a PrintWindow raster");
@@ -311,31 +335,54 @@ public static class ScreenshotCommands
             EnsureStrictCaptureProcess(printWindowAfter, connectedProcessId);
             if (typedBitBltFallback && strictCaptureTarget is StrictCaptureTarget strictAfter)
                 EnsureStrictCaptureProcess(printWindowAfter, strictAfter.ExpectedProcessId);
+            requireAdmittedWindow?.Invoke();
             printWindowVariance = NormalizedPixelVariance(printWindowBitmap);
             if (!IsProbablyBlackFrame(printWindowBitmap))
             {
-                var printWindowResult = EncodeBitmap(printWindowBitmap);
-                printWindowResult["method"] = "PrintWindow";
-                printWindowResult["flags"] = (int)PW_RENDERFULLCONTENT;
-                printWindowResult["variance"] = printWindowVariance;
-                return AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter);
+                var printWindowResult = new JsonObject
+                {
+                    ["method"] = "PrintWindow", ["flags"] = (int)PW_RENDERFULLCONTENT,
+                    ["variance"] = printWindowVariance,
+                    ["width"] = printWindowBitmap.Width, ["height"] = printWindowBitmap.Height,
+                };
+                if (requireAdmittedWindow is not null)
+                {
+                    AddCapturePolicy(printWindowResult, 0);
+                    AddCaptureStability(printWindowResult, hwnd, printWindowBefore, printWindowAfter);
+                }
+                return assemble(EncodePng(printWindowBitmap), AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter));
             }
         }
 
         var fallbackTarget = strictCaptureTarget ?? new StrictCaptureTarget(
             hwnd.ToInt64(), connectedProcessId);
         return CaptureEvidenceWithVerifiedBitBltFallback(
-            hwnd, fallbackTarget, printWindowAfter, printWindowVariance);
+            hwnd, fallbackTarget, printWindowAfter, printWindowVariance, assemble, requireAdmittedWindow, originalOwnerAlive);
     }
 
     private static JsonObject CaptureEvidenceWithCompositorFallback(
         IntPtr hwnd,
         uint expectedProcessId)
     {
-        var connectedProcessId = checked((uint)JsonRpcHandler.RequireOriginalConnectedProcess());
-        if (expectedProcessId != connectedProcessId)
-            throw new InvalidOperationException("Capture target does not belong to the active debuggee process.");
+        void RequireConnectedOwner()
+        {
+            if (checked((uint)JsonRpcHandler.RequireOriginalConnectedProcess()) != expectedProcessId)
+                throw new InvalidOperationException("Capture target does not belong to the active debuggee process.");
+        }
 
+        return CaptureEvidenceWithCompositorFallback(hwnd, expectedProcessId, RequireConnectedOwner,
+            "retained_connected_process", static (png, receipt) =>
+            {
+                receipt["base64"] = Convert.ToBase64String(png);
+                return receipt;
+            });
+    }
+
+    internal static JsonObject CaptureEvidenceWithCompositorFallback(
+        IntPtr hwnd, uint connectedProcessId, Action requireAuthority, string processOwner,
+        Func<byte[], JsonObject, JsonObject> assemble)
+    {
+        requireAuthority();
         var before = ReadCaptureSnapshot(hwnd);
         EnsureSelectedProcess(before, connectedProcessId);
         // Policy and identity are established before any raster attempt, so an
@@ -354,6 +401,7 @@ public static class ScreenshotCommands
             EnsureStableCaptureSnapshot(before, printWindowAfter);
             EnsureSelectedProcess(printWindowAfter, connectedProcessId);
             EnsureStableCapturePolicy(hwnd, affinity);
+            requireAuthority();
             if (printWindowBitmap is not null)
             {
                 if (printWindowBitmap.Width != before.RasterWidth ||
@@ -366,18 +414,17 @@ public static class ScreenshotCommands
                 printWindowVariance = NormalizedPixelVariance(printWindowBitmap);
                 if (!IsProbablyBlackFrame(printWindowBitmap))
                 {
-                    var printWindowResult = EncodeBitmap(printWindowBitmap);
-                    printWindowResult["method"] = "PrintWindow";
-                    printWindowResult["flags"] = (int)PW_RENDERFULLCONTENT;
-                    printWindowResult["variance"] = printWindowVariance.Value;
-                    AddCompositorRouteCapturePolicy(printWindowResult, affinity);
+                    var png = EncodePng(printWindowBitmap);
+                    var printWindowResult = new JsonObject
+                    {
+                        ["method"] = "PrintWindow", ["flags"] = (int)PW_RENDERFULLCONTENT,
+                        ["variance"] = printWindowVariance.Value,
+                        ["width"] = printWindowBitmap.Width, ["height"] = printWindowBitmap.Height,
+                    };
+                    AddCapturePolicy(printWindowResult, affinity);
                     AddCaptureStability(printWindowResult, hwnd, before, printWindowAfter);
-                    var printWindowAssembled = AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter);
-                    // Policy, target identity and the retained connected owner are
-                    // rechecked after every response field is assembled, so nothing
-                    // observable follows this gate.
-                    EnsurePostEncodeCaptureAuthority(
-                        hwnd, printWindowAfter, affinity, connectedProcessId);
+                    var printWindowAssembled = assemble(png, AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter));
+                    EnsureCaptureAuthority(hwnd, printWindowAfter, affinity, connectedProcessId, requireAuthority);
                     return printWindowAssembled;
                 }
             }
@@ -390,7 +437,7 @@ public static class ScreenshotCommands
         EnsureStableCaptureSnapshot(printWindowAfter, compositorAfter);
         EnsureSelectedProcess(compositorAfter, connectedProcessId);
         EnsureStableCapturePolicy(hwnd, affinity);
-        JsonRpcHandler.RequireOriginalConnectedProcess();
+        requireAuthority();
         if (compositor.WindowClosed)
             throw new InvalidOperationException("Capture target closed during compositor capture.");
         if (compositor.FrameTimeTicks <= 0)
@@ -414,8 +461,12 @@ public static class ScreenshotCommands
         // The compositor raster covers the window's rendered content. It is accepted on
         // its own dimensions, never rescaled to window_bounds, and the physical bounds
         // stay recorded separately.
-        var result = EncodeBitmap(compositor.Bitmap);
-        result["method"] = "WindowsGraphicsCapture";
+        var compositorPng = EncodePng(compositor.Bitmap);
+        var result = new JsonObject
+        {
+            ["method"] = "WindowsGraphicsCapture",
+            ["width"] = compositor.FrameWidth, ["height"] = compositor.FrameHeight,
+        };
         result["evidence_grade"] = "compositor_window_raster";
         result["capture_authority"] = "hwnd_compositor_frame";
         result["source_api"] = "GraphicsCaptureItem.CreateForWindow";
@@ -458,19 +509,17 @@ public static class ScreenshotCommands
             {
                 ["process_id"] = checked((int)compositorAfter.ProcessId),
                 ["connected_process_id"] = checked((int)connectedProcessId),
-                ["owner"] = "retained_connected_process",
+                ["owner"] = processOwner,
             },
         };
-        AddCompositorRouteCapturePolicy(result, affinity);
+        AddCapturePolicy(result, affinity);
         AddCaptureStability(result, hwnd, printWindowAfter, compositorAfter);
-        var assembled = AddCaptureProvenance(result, hwnd, compositorAfter);
-        // Policy, target identity and the retained connected owner are rechecked after
-        // every response field is assembled, so nothing observable follows this gate.
-        EnsurePostEncodeCaptureAuthority(hwnd, compositorAfter, affinity, connectedProcessId);
+        var assembled = assemble(compositorPng, AddCaptureProvenance(result, hwnd, compositorAfter));
+        EnsureCaptureAuthority(hwnd, compositorAfter, affinity, connectedProcessId, requireAuthority);
         return assembled;
     }
 
-    private static void AddCompositorRouteCapturePolicy(JsonObject result, uint affinity)
+    private static void AddCapturePolicy(JsonObject result, uint affinity)
     {
         result["capture_policy"] = new JsonObject
         {
@@ -501,23 +550,21 @@ public static class ScreenshotCommands
     }
 
     /// <summary>
-    /// Final gate before a compositor-route raster leaves the bridge: the retained
-    /// connected owner must still be the same live process, the selected target must
-    /// still resolve to that owner and the recorded physical geometry, and capture
-    /// policy must be unchanged.
+    /// Verifies the retained owner, physical geometry and capture policy at guarded raster boundaries.
     /// </summary>
-    private static void EnsurePostEncodeCaptureAuthority(
+    private static void EnsureCaptureAuthority(
         IntPtr hwnd,
         CaptureSnapshot expected,
         uint expectedAffinity,
-        uint connectedProcessId)
+        uint connectedProcessId,
+        Action requireAuthority)
     {
-        JsonRpcHandler.RequireOriginalConnectedProcess();
+        requireAuthority();
         if (CaptureTransport.ReadSnapshot(hwnd) != expected)
-            throw new InvalidOperationException("Capture target changed before the raster left the bridge.");
+            throw new InvalidOperationException("Capture target geometry changed during guarded raster capture.");
         EnsureSelectedProcess(expected, connectedProcessId);
         EnsureStableCapturePolicy(hwnd, expectedAffinity);
-        JsonRpcHandler.RequireOriginalConnectedProcess();
+        requireAuthority();
     }
 
     private static void EnsureStableCapturePolicy(IntPtr hwnd, uint expected)
@@ -530,9 +577,16 @@ public static class ScreenshotCommands
         IntPtr hwnd,
         StrictCaptureTarget strictCaptureTarget,
         CaptureSnapshot printWindowAfter,
-        double printWindowVariance)
+        double printWindowVariance,
+        Func<byte[], JsonObject, JsonObject> assemble,
+        Action? requireAdmittedWindow,
+        Func<bool>? originalOwnerAlive)
     {
+        var guarded = requireAdmittedWindow is not null;
+        var activationPolicy = guarded ? ForegroundActivationPolicy.GuardedNative : ForegroundActivationPolicy.LegacyBridge;
         var savedForeground = CaptureTransport.GetForegroundWindow();
+        if (guarded && savedForeground == IntPtr.Zero)
+            throw new InvalidOperationException("Typed BitBlt fallback has no restorable foreground window.");
         CaptureSnapshot? savedForegroundSnapshot = savedForeground == IntPtr.Zero
             ? null
             : ReadCaptureSnapshot(savedForeground);
@@ -551,24 +605,32 @@ public static class ScreenshotCommands
             ["foreground_hwnd"] = savedForeground.ToInt64(),
             ["verified"] = false,
         };
+        using var savedOwner = guarded && savedForegroundSnapshot is { } savedIdentity
+            ? JsonRpcHandler.CaptureConnectedProcess(checked((int)savedIdentity.ProcessId)) : null;
         if (savedForegroundSnapshot is CaptureSnapshot savedForegroundIdentity)
             restoration["process_id"] = checked((int)savedForegroundIdentity.ProcessId);
 
+        requireAdmittedWindow?.Invoke();
+        if (savedOwner is not null && JsonRpcHandler.HasProcessExited(savedOwner))
+            throw new InvalidOperationException("Typed BitBlt fallback lost the original foreground owner.");
+        ForegroundTransition activationTransition = default;
         try
         {
-            var activationTransition = CaptureTransport.ActivateForegroundVerified(
+            activationTransition = CaptureTransport.ActivateForegroundVerified(
                 hwnd,
                 strictCaptureTarget.ExpectedProcessId,
-                IntPtr.Zero,
-                0);
+                guarded ? savedForeground : IntPtr.Zero,
+                guarded ? savedForegroundSnapshot?.ProcessId ?? 0 : 0,
+                activationPolicy);
             activation["set_foreground_returned"] = activationTransition.SetForegroundReturned;
-            if (!activationTransition.Verified)
+            if (!activationTransition.Verified || (guarded && !activationTransition.SetForegroundReturned))
                 throw new InvalidOperationException("Typed BitBlt fallback could not activate the capture target safely.");
             activation["verified"] = true;
 
             var fallbackBefore = ReadCaptureSnapshot(hwnd);
             EnsureStableCaptureSnapshot(printWindowAfter, fallbackBefore);
             EnsureStrictCaptureProcess(fallbackBefore, strictCaptureTarget.ExpectedProcessId);
+            requireAdmittedWindow?.Invoke();
             if (CaptureTransport.GetForegroundWindow() != hwnd)
                 throw new InvalidOperationException("Typed BitBlt fallback lost foreground before raster capture.");
             using var fallbackBitmap = CaptureBitmapWithBitBlt(
@@ -579,7 +641,12 @@ public static class ScreenshotCommands
             EnsureStableCaptureSnapshot(fallbackBefore, fallbackAfter);
             EnsureStrictCaptureProcess(fallbackAfter, strictCaptureTarget.ExpectedProcessId);
 
-            var result = EncodeBitmap(fallbackBitmap);
+            requireAdmittedWindow?.Invoke();
+            if (guarded && (fallbackBitmap.Width != fallbackBefore.RasterWidth ||
+                fallbackBitmap.Height != fallbackBefore.RasterHeight || IsProbablyBlackFrame(fallbackBitmap)))
+                throw new InvalidOperationException("Typed BitBlt fallback did not produce a trustworthy window raster.");
+
+            var result = new JsonObject { ["width"] = fallbackBitmap.Width, ["height"] = fallbackBitmap.Height };
             result["method"] = "BitBlt";
             result["fallback"] = "flash-focus";
             result["fallback_reason"] = "probable_black_printwindow";
@@ -607,7 +674,8 @@ public static class ScreenshotCommands
                 ["activation"] = activation,
                 ["restoration"] = restoration,
             };
-            return AddCaptureProvenance(result, hwnd, fallbackAfter);
+            if (guarded) AddCapturePolicy(result, 0);
+            return assemble(EncodePng(fallbackBitmap), AddCaptureProvenance(result, hwnd, fallbackAfter));
         }
         finally
         {
@@ -615,9 +683,12 @@ public static class ScreenshotCommands
             {
                 restoration["verified"] = true;
             }
-            else
+            else if (!guarded || activationTransition.Verified ||
+                (activationTransition.Attempted && savedForeground != hwnd && CaptureTransport.GetForegroundWindow() == hwnd))
             {
                 if (savedForegroundSnapshot is not CaptureSnapshot restoredForegroundIdentity ||
+                    originalOwnerAlive?.Invoke() == false ||
+                    (savedOwner is not null && JsonRpcHandler.HasProcessExited(savedOwner)) ||
                     CaptureTransport.GetForegroundWindow() != hwnd ||
                     ReadCaptureSnapshot(savedForeground).ProcessId != restoredForegroundIdentity.ProcessId)
                 {
@@ -629,16 +700,20 @@ public static class ScreenshotCommands
                     savedForeground,
                     restoredForegroundIdentity.ProcessId,
                     hwnd,
-                    printWindowAfter.ProcessId);
+                    printWindowAfter.ProcessId,
+                    activationPolicy);
                 restoration["set_foreground_returned"] = restorationTransition.SetForegroundReturned;
-                restoration["verified"] = restorationTransition.Verified;
-                if (!restorationTransition.Verified)
+                if (!restorationTransition.Verified || (guarded && !restorationTransition.SetForegroundReturned))
                     throw new InvalidOperationException("Typed BitBlt fallback could not restore foreground safely.");
+                if (guarded && (CaptureTransport.GetForegroundWindow() != savedForeground ||
+                    (savedOwner is not null && JsonRpcHandler.HasProcessExited(savedOwner))))
+                    throw new InvalidOperationException("Typed BitBlt fallback could not verify the restored foreground owner.");
+                restoration["verified"] = true;
             }
         }
     }
 
-    private static JsonObject CaptureSnapshotJson(IntPtr hwnd, CaptureSnapshot snapshot)
+    internal static JsonObject CaptureSnapshotJson(IntPtr hwnd, CaptureSnapshot snapshot)
     {
         return new JsonObject
         {
@@ -711,7 +786,7 @@ public static class ScreenshotCommands
             snapshot.Dpi);
     }
 
-    private static CaptureSnapshot ReadCaptureSnapshot(IntPtr hwnd) =>
+    internal static CaptureSnapshot ReadCaptureSnapshot(IntPtr hwnd) =>
         CaptureTransport.ReadSnapshot(hwnd);
 
     internal static uint ReadCaptureAffinity(IntPtr hwnd) => CaptureTransport.ReadCaptureAffinity(hwnd);

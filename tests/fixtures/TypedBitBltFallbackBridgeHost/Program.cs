@@ -14,15 +14,27 @@ internal static class Program
 {
     private const string TraceFileEnvironmentVariable = "NETCOREDBG_TYPED_BITBLT_TRACE_FILE";
 
-    private static void Main()
+    private const string ControlledNullPrimaryEnvironmentVariable = "NETCOREDBG_TYPED_BITBLT_CONTROLLED_NULL_PRIMARY";
+    private const string ControlledBlackPrimaryEnvironmentVariable = "NETCOREDBG_TYPED_BITBLT_CONTROLLED_BLACK_PRIMARY";
+
+    private static async Task Main(string[] args)
     {
         var traceFile = Environment.GetEnvironmentVariable(TraceFileEnvironmentVariable);
         if (string.IsNullOrWhiteSpace(traceFile))
             throw new InvalidOperationException($"Missing {TraceFileEnvironmentVariable}.");
         WriteIdentity(traceFile);
 
+        var scenePipe = args.Length > 0 && args[0] == "--native-scene-pipe";
+        var controlledNullPrimary = scenePipe && Environment.GetEnvironmentVariable(ControlledNullPrimaryEnvironmentVariable) == "1";
+        var controlledBlackPrimary = Environment.GetEnvironmentVariable(ControlledBlackPrimaryEnvironmentVariable) == "1";
         using var scope = ScreenshotCommands.PushCaptureTransportForTesting(
-            new BlackPrimaryCaptureTransport(traceFile));
+            new TestCaptureTransport(traceFile, controlledNullPrimary, scenePipe && controlledBlackPrimary));
+        if (controlledNullPrimary || controlledBlackPrimary)
+        {
+            await FlaUIBridge.Program.Main(args);
+            return;
+        }
+
         try
         {
             FlaUIBridge.Program.RunStdin();
@@ -69,17 +81,17 @@ internal static class Program
             sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant(),
         };
     }
-    private sealed class BlackPrimaryCaptureTransport(string traceFile) : IScreenshotCaptureTransport
+    private sealed class TestCaptureTransport(string traceFile, bool controlledNullPrimary, bool controlledBlackPrimary) : IScreenshotCaptureTransport
     {
-        private readonly bool _shortPrimary = string.Equals(
+        private readonly bool _shortPrimary = !controlledNullPrimary && !controlledBlackPrimary && string.Equals(
             Environment.GetEnvironmentVariable("NETCOREDBG_TYPED_BITBLT_PRIMARY_SHAPE"),
             "short",
             StringComparison.Ordinal);
-        private readonly bool _foreignSnapshotProcess = string.Equals(
+        private readonly bool _foreignSnapshotProcess = !controlledNullPrimary && !controlledBlackPrimary && string.Equals(
             Environment.GetEnvironmentVariable("NETCOREDBG_TYPED_BITBLT_SNAPSHOT_PROCESS"),
             "foreign",
             StringComparison.Ordinal);
-        private readonly string? _compositorMode =
+        private readonly string? _compositorMode = controlledNullPrimary || controlledBlackPrimary ? null :
             Environment.GetEnvironmentVariable("NETCOREDBG_TEST_COMPOSITOR_MODE");
         private readonly NativeScreenshotCaptureTransport _native = new();
         private readonly string _traceFile = Path.GetFullPath(traceFile);
@@ -99,6 +111,18 @@ internal static class Program
 
         public Bitmap? CapturePrintWindow(IntPtr hwnd, int width, int height)
         {
+            if (controlledNullPrimary)
+            {
+                AppendTrace("primary-unavailable-injected");
+                return null;
+            }
+
+            if (controlledBlackPrimary)
+            {
+                AppendTrace("primary-black-injected");
+                return CreateBlackPrimary(width, height);
+            }
+
             if (_compositorMode is not null)
                 AppendTrace("primary");
             using var actual = _native.CapturePrintWindow(hwnd, width, height);
@@ -107,7 +131,12 @@ internal static class Program
 
             if (_compositorMode is null)
                 AppendTrace("primary");
-            var black = new Bitmap(_shortPrimary ? 1 : width, _shortPrimary ? 1 : height);
+            return CreateBlackPrimary(_shortPrimary ? 1 : width, _shortPrimary ? 1 : height);
+        }
+
+        private static Bitmap CreateBlackPrimary(int width, int height)
+        {
+            var black = new Bitmap(width, height);
             using var graphics = Graphics.FromImage(black);
             graphics.Clear(Color.Black);
             return black;
@@ -170,15 +199,17 @@ internal static class Program
             IntPtr hwnd,
             uint expectedProcessId,
             IntPtr requiredForeground,
-            uint requiredForegroundProcessId) =>
+            uint requiredForegroundProcessId,
+            ForegroundActivationPolicy policy) =>
             ObserveNative("ActivateForegroundVerified", new
             {
                 hwnd = hwnd.ToInt64(),
                 expectedProcessId,
                 requiredForeground = requiredForeground.ToInt64(),
                 requiredForegroundProcessId,
+                policy = policy.ToString(),
             }, () => _native.ActivateForegroundVerified(
-                hwnd, expectedProcessId, requiredForeground, requiredForegroundProcessId));
+                hwnd, expectedProcessId, requiredForeground, requiredForegroundProcessId, policy));
 
         public bool SetForegroundWindow(IntPtr hwnd) => _native.SetForegroundWindow(hwnd);
 

@@ -91,8 +91,9 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
     {
         var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var theme = (string?)request["tool"] == "ui_send_system_event";
-        var keys = (string?)request["tool"] == NativeKeySequence.Tool;
-        var physical = (string?)request["tool"] == NativePhysicalClick.Tool;
+        var tool = (string?)request["tool"];
+        var keys = tool == NativeKeySequence.Tool;
+        var physical = NativePhysicalClick.IsTool(tool);
         var windowPreparationApproved = false;
         JsonObject Failed(string message)
         {
@@ -132,7 +133,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             var control = focus || scroll || keys;
             if (ready.Count != (control || physical ? 3 : 2) ||
-                physical && !JsonNode.DeepEquals(request["physicalClick"], ready["physicalClick"]) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
+                physical && !NativePhysicalClick.MatchesPrepared(request, ready) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
                 !(foreground ? NativeForeground.MatchesPin(request, window) : NativeUiDiscoveryContract.IsWindowIdentity(window)) ||
                 !await authorizeWindow(window, token).ConfigureAwait(false)) return Failed("The owned window changed before dispatch.");
@@ -140,7 +141,11 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
             if (control) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
-            if (physical) decision["physicalClick"] = ready["physicalClick"]!.DeepClone();
+            if (physical)
+            {
+                var key = NativePhysicalClick.PreparedKey(tool);
+                decision[key] = ready[key]!.DeepClone();
+            }
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = keys ? await ReadKeyCompletionAsync(nonce, id, token).ConfigureAwait(false)
                 : await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
@@ -213,8 +218,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         ["status"] = "unknown",
         ["message"] = NativePhysicalClick.Uncertain + (releaseAccepted switch
         {
-            true => " Only the down packet was accepted; Windows accepted one release attempt.",
-            false => " Only the down packet was accepted; Windows did not accept the release attempt.",
+            true => " A partial batch left a button down; Windows accepted one release attempt.",
+            false => " A partial batch left a button down; Windows did not accept the release attempt.",
             null => string.Empty,
         })
     };
@@ -232,7 +237,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
         if (tool == NativeKeySequence.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeKeySequence.IsReport(request, body);
-        if (tool == NativePhysicalClick.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativePhysicalClick.IsReport(request, body);
+        if (NativePhysicalClick.IsTool(tool)) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativePhysicalClick.IsReport(request, body);
         if (tool == NativeProviderScroll.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeProviderScroll.IsReport(request, body);
         if (tool == "ui_set_focus")
         {

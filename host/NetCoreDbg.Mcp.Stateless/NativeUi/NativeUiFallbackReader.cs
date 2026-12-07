@@ -188,10 +188,12 @@ internal static partial class NativeUiFallbackReader
         if (!NativeUiFallbackDiscovery.TryReadTreeLimits(envelope.Arguments, out var maxDepth, out var maxChildren))
             return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable);
         var context = new ReadContext(automation, envelope.ProcessId, new IntPtr(launch.RootHwnd));
-        var tree = BuildTree(context, top, maxDepth, maxChildren, 0);
-        return tree is null
-            ? NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedLimitExceeded)
-            : NativeUiFallbackDiscovery.Respond(window, tree, null);
+        var cache = new JsonObject();
+        var tree = BuildTree(context, top, maxDepth, maxChildren, cache);
+        if (tree is null) return NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedLimitExceeded);
+        var result = NativeUiFallbackDiscovery.Respond(window, tree, null);
+        result[FlaUIBridge.Commands.NativeGestureObservation.Key] = cache;
+        return result;
     }
 
     private static JsonObject FindWithinDeadline(CUIAutomation8Class automation, Process process,
@@ -459,17 +461,18 @@ internal static partial class NativeUiFallbackReader
     /// type of a foreign element is ever read.
     /// </summary>
     private static JsonObject? BuildTree(ReadContext context, IUIAutomationElement element, int maxDepth,
-        int maxChildren, int currentDepth)
+        int maxChildren, JsonObject cache)
     {
         if (!context.Budget.TryTake())
             return null;
-        return BuildTreeNode(context, element, maxDepth, maxChildren, currentDepth);
+        return BuildTreeNode(context, element, maxDepth, maxChildren, 0, cache);
     }
 
     private static JsonObject? BuildTreeNode(ReadContext context, IUIAutomationElement element, int maxDepth,
-        int maxChildren, int currentDepth)
+        int maxChildren, int currentDepth, JsonObject cache)
     {
         var node = BuildElementInfo(element);
+        FlaUIBridge.Commands.NativeGestureObservation.Observe(cache, node, () => ReadRuntimeId(element));
         if (currentDepth >= maxDepth)
             return node;
 
@@ -485,7 +488,7 @@ internal static partial class NativeUiFallbackReader
             var child = context.ElementAt(children, index);
             if (context.Classify(child) != ElementScope.Content)
                 continue;
-            var built = BuildTreeNode(context, child, maxDepth, maxChildren, currentDepth + 1);
+            var built = BuildTreeNode(context, child, maxDepth, maxChildren, currentDepth + 1, cache);
             if (built is null)
                 return null;
             array.Add(built);

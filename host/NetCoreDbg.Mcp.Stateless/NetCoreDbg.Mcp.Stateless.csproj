@@ -8,6 +8,16 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <DefineConstants>$(DefineConstants);NETCOREDBG_MODERN_MCP</DefineConstants>
   </PropertyGroup>
+  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
+    <DefineConstants>$(DefineConstants);WINDOWS_SCREENSHOT_CODEC</DefineConstants>
+    <_IncludeWindowsScreenshotCodec>true</_IncludeWindowsScreenshotCodec>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_IncludeWindowsScreenshotCodec)' == 'true'">
+    <PackageReference Include="SkiaSharp" Version="[3.119.4]" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="[3.119.4]" GeneratePathProperty="true" />
+    <None Include="$(PkgSkiaSharp_NativeAssets_Win32)/LICENSE.txt" Link="notices/SkiaSharp-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgSkiaSharp_NativeAssets_Win32)/THIRD-PARTY-NOTICES.txt" Link="notices/SkiaSharp-THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="ModelContextProtocol" Version="2.1.0" />
     <PackageReference Include="System.Drawing.Common" Version="8.0.10" Condition="'$(NativeBundleRuntime)' != 'true'" />
@@ -20,6 +30,7 @@
     <Compile Include="../../bridge/Commands/ProviderTextWire.cs" Link="NativeUi/ProviderTextWire.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
+    <Compile Include="../../bridge/Commands/NativeGestureObservation.cs" Link="NativeUi/NativeGestureObservation.cs" />
     <Compile Include="../../bridge/Commands/NativeTextObservation.cs" Link="NativeUi/NativeTextObservation.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
     <Compile Include="../../bridge/Commands/NativeUiPropertyContract.cs" Link="NativeUi/NativeUiPropertyContract.cs" />

@@ -1,9 +1,10 @@
 """Exercise the pointer *witness* on its own hosted window; this is not a physical-input or MCP verdict."""
+import argparse
+import asyncio
 import ctypes
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -45,15 +46,49 @@ def delta(before, after):
     return [row for row in rows if row['seq'] > start]
 
 
-def check(executable):
+async def check_decoy_exit(fixture, root):
+    from .native_window_discovery_consumer import DECOY_EXIT_SEQUENCE, decoy_observation
+    from .native_window_discovery_runner import exited_cleanly, managed
+
+    proof = {}
+    env = {**os.environ, 'NATIVE_DISCOVERY_ORACLE_DIR': str(root), 'NATIVE_DISCOVERY_ROLE': 'decoy',
+           'NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS': '1', 'NATIVE_DISCOVERY_ELEMENT_GESTURES': '1'}
+    async with managed([fixture], root, env, None, proof, decoy_dir=root) as (process, _):
+        before = await decoy_observation(root)
+        pointer = before['pointer']
+        require(before['pid'] == pointer['pid'] == process.pid and
+                before['processStartTicks'] == pointer['processStartTicks'] and before['handle'] == pointer['hwnd'],
+                'wrong live pointer decoy')
+        point = pointer['buttonPoint']
+        require(isinstance(point, dict) and set(point) == {'x', 'y'} and all(type(v) is int for v in point.values()),
+                'missing live pointer decoy point')
+
+    require(exited_cleanly(proof), 'pointer decoy left processes or failed to exit naturally')
+    require(not (root / 'decoy.json.failed.json').exists(), 'the pointer decoy failed to publish')
+    after = json.loads((root / 'decoy.json').read_bytes())
+    final = after['pointer']
+    require(after['seq'] == final['seq'] == DECOY_EXIT_SEQUENCE and after['exitRequested'] is True and
+            after['visible'] is False and final['buttonPoint'] is None, 'missing closed pointer decoy observation')
+    require(after['pid'] == final['pid'] == proof['pid'] == before['pid'] and
+            after['processStartTicks'] == final['processStartTicks'] == before['processStartTicks'] and
+            after['handle'] == final['hwnd'] == before['handle'], 'wrong closed pointer decoy')
+    print(json.dumps({'live': before, 'closed': after, 'process': proof}))
+
+
+def check(executable, *, decoy_exit=False):
     require(os.name == 'nt' and os.getenv('GITHUB_ACTIONS') == 'true' and
             os.getenv('GITHUB_REPOSITORY') == 'thebtf/netcoredbg-mcp' and
             os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getenv('RUNNER_ARCH') == 'X64',
             'only the project GitHub-hosted Windows x64 worker may start the fixture')
-    from ctypes import wintypes as wt
     temp = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
     fixture = Path(executable).resolve(strict=True)
     require(fixture == temp / 'pointer-fixture/ProviderAttachFixture.exe', 'unexpected fixture image')
+    if decoy_exit:
+        with tempfile.TemporaryDirectory(dir=temp, prefix='pointer-decoy-exit-') as work:
+            asyncio.run(check_decoy_exit(fixture, Path(work)))
+        return
+
+    from ctypes import wintypes as wt
     u = ctypes.WinDLL('user32', use_last_error=True)
     owner = u.GetWindowThreadProcessId
     owner.argtypes, owner.restype = (wt.HWND, ctypes.POINTER(wt.DWORD)), wt.DWORD
@@ -122,4 +157,8 @@ def check(executable):
 
 
 if __name__ == '__main__':
-    check(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('executable')
+    parser.add_argument('--decoy-exit', action='store_true', help='Only start and dispose the owned pointer decoy')
+    args = parser.parse_args()
+    check(args.executable, decoy_exit=args.decoy_exit)

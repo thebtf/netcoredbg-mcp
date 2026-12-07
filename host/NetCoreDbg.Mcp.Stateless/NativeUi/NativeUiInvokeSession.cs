@@ -166,7 +166,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         request["windowTitle"] = null;
         request["selectedWindow"] = window?.DeepClone();
         var scroll = tool == NativeProviderScroll.Tool;
-        request[tool == NativePhysicalClick.Tool ? "physicalClick" : scroll ? "scrollSelector" : "focusSelector"] = selector;
+        request[NativePhysicalClick.IsTool(tool) ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : "focusSelector"] = selector;
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)) return Task.FromResult(new JsonObject
         {
             ["message"] = scroll ? "The control request exceeds the private frame limit." : "The control focus request exceeds the private frame limit."
@@ -184,7 +184,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
         var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
-        var physical = NativeUiDiscoveryContract.Text(request, "tool") == NativePhysicalClick.Tool;
+        var physical = NativePhysicalClick.IsTool(NativeUiDiscoveryContract.Text(request, "tool"));
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
