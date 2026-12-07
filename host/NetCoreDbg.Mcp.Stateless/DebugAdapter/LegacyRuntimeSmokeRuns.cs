@@ -315,9 +315,16 @@ internal sealed class LegacyRuntimeSmokeRuns
     }
 
     private static bool IsConfirmedRegistryRefusal(JsonObject? cleanup) =>
-        cleanup?["debug_stop"] is null && cleanup?["failures"] is JsonArray { Count: > 0 } failures &&
-        failures.All(static failure => failure is JsonObject row && Text(row["kind"]) == "process.registry.assert_empty" &&
-            row["result"] is JsonObject result && result["count"] is JsonValue count && count.TryGetValue<int>(out int live) && live > 0);
+        cleanup?["debug_stop"] is null && cleanup?["pending_file_worker"] is null &&
+        cleanup?["failures"] is JsonArray { Count: > 0 } failures && failures.All(static failure =>
+            failure is JsonObject row && Text(row["kind"]) == "case.cleanup"
+                ? row["failures"] is JsonArray { Count: > 0 } caseFailures && caseFailures.All(IsObservedRegistryAssertionFailure)
+                : IsObservedRegistryAssertionFailure(failure));
+
+    private static bool IsObservedRegistryAssertionFailure(JsonNode? failure) =>
+        failure is JsonObject row && Text(row["kind"]) == "process.registry.assert_empty" &&
+        row["result"] is JsonObject result && Text(result["status"]) == "FAIL" &&
+        result["count"] is JsonValue count && count.TryGetValue<int>(out int live) && live > 0;
 
     internal JsonObject CleanupContract(string? owner, Action? resetEvidence)
     {
