@@ -216,6 +216,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "click", "click-remaining", "physical-click", "element-gestures",
                                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
                                                "owned-text-long-batch", "fallback-text-shortcut") else
+                        "minimized-click" if card == "NCD-031" and env.get("PARITY_POINTER_CASE") == "minimized-click" else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))
@@ -456,6 +457,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 suffix = "pins" if candidate_slice == "invoke-pins" else candidate_slice
                 save(output / f"{cell}-{suffix}.json", {"framework": framework, "profile": profile,
                                                        "calls": row["raw"], "facts": row["facts"]})
+            if stamp["journey"] == "minimized-click":
+                for side, observation in sides.items():
+                    save(output / f"{cell}-minimized-click-{side}.json",
+                         {key: {"calls": row["raw"], "facts": row["facts"]} for key, row in observation.rows.items()})
             if not provider_idle and set(sides) == {"reference", "candidate"}:
                 try:
                     if maintained_foreground:

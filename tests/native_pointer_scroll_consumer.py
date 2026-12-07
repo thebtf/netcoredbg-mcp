@@ -307,12 +307,16 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
 
 if __name__ == '__main__':
     action = os.environ.get('PARITY_POINTER_CASE', 'scroll')
+    from .native_minimized_click_consumer import CASE as MINIMIZED_CLICK, TOOL as CLICK_AT, journey as minimized_click
     from .native_owned_drag_consumer import DRIFT_CASE
     from .native_owned_hover_consumer import CASE as HOVER_CASE
 
-    require(action in ('scroll', 'click', 'click-remaining', 'physical-click', 'element-gestures', 'owned-drag', DRIFT_CASE, HOVER_CASE),
+    require(action in ('scroll', 'click', 'click-remaining', 'physical-click', MINIMIZED_CLICK, 'element-gestures', 'owned-drag', DRIFT_CASE, HOVER_CASE),
             'unknown pointer provider case')
-    if action == 'physical-click':
+    if action == MINIMIZED_CLICK:
+        require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'minimized click requires both installed primary peers')
+        run('NCD-031', (CLICK_AT,), minimized_click)
+    elif action == 'physical-click':
         from .native_physical_click_consumer import journey as physical_click
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'the physical click proof requires the installed primary profile')

@@ -188,6 +188,7 @@ on:
             click,
             click-remaining,
             physical-click,
+            minimized-click,
             element-gestures,
             owned-drag,
             drag-modifier-drift,
@@ -2117,7 +2118,7 @@ jobs:
           --filter 'FullyQualifiedName~OwnedSelectorClick'
 
       - name: Check provider commit, selection, and window identity
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "click-remaining", "physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "click-remaining", "physical-click", "minimized-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
@@ -2215,7 +2216,7 @@ jobs:
           }
 
       - name: Retain the exact native ZIP used in the comparison
-        if: ${{ !cancelled() && env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped' }}
+        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'minimized-click' && env.PARITY_PACKAGE != '')) }}
         uses: actions/upload-artifact@v7
         with:
           name: package-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
