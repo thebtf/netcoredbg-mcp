@@ -74,6 +74,9 @@ public static class DiscoveryContract
     public const string SnapshotRestore = "snapshot-restore";
     public const string VirtualGridVariable = "NATIVE_DISCOVERY_VIRTUAL_GRID";
     public const string VirtualGridSample = "virtual-grid-sample";
+    public const string CloseVirtualGridMenu = "close-virtual-grid-menu";
+    public const string ReplaceVirtualGridCell = "replace-virtual-grid-cell";
+    public const string ResetVirtualGridGestureViewport = "reset-virtual-grid-gesture-viewport";
     public const string SelectVirtualGridViewportRow = "select-virtual-grid-viewport-row";
     public const string ScrollVirtualGridViewport = "scroll-virtual-grid-viewport";
     public const string SelectVirtualGridViewportTarget = "select-virtual-grid-viewport-target";
@@ -609,6 +612,9 @@ public static class DiscoveryCommands
         DiscoveryContract.SnapshotChange,
         DiscoveryContract.SnapshotRestore,
         DiscoveryContract.VirtualGridSample,
+        DiscoveryContract.CloseVirtualGridMenu,
+        DiscoveryContract.ReplaceVirtualGridCell,
+        DiscoveryContract.ResetVirtualGridGestureViewport,
         DiscoveryContract.SelectVirtualGridViewportRow,
         DiscoveryContract.ScrollVirtualGridViewport,
         DiscoveryContract.SelectVirtualGridViewportTarget,

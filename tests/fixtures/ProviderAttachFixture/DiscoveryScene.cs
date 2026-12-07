@@ -67,6 +67,8 @@ internal sealed class DiscoveryScene
         _directory = directory;
         _virtualGridEnabled = Environment.GetEnvironmentVariable(DiscoveryContract.VirtualGridVariable) == "1";
         if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS") == "1") _keyboard = new KeyboardScene();
+        if (Environment.GetEnvironmentVariable(VirtualGridScene.GestureProfile) == "1")
+            _pointer = new PointerScene();
         if (decoy)
         {
             _decoy = new DecoySceneState();
@@ -139,7 +141,7 @@ internal sealed class DiscoveryScene
             // this window" answer is distinguishable from "focus is on this control".
             _focus.AddMainControls(content);
         }
-        if (role == "main" && _pointer is not null)
+        if (role == "main" && _pointer is not null && _pointerWriter is not null)
             _pointer.AddControls(content);
         if (role == "main") _keyboard?.AddControls(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
@@ -434,7 +436,7 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
-            case DiscoveryContract.PointerSample when _pointer is not null && _main is { IsVisible: true }:
+            case DiscoveryContract.PointerSample when _pointer is not null && _pointerWriter is not null && _main is { IsVisible: true }:
                 var observation = _pointer.Snapshot();
                 observation["seq"] = command.Sequence;
                 return _pointerWriter!.Write(observation, force: true) || Refuse("could not save the pointer sample");
@@ -508,6 +510,12 @@ internal sealed class DiscoveryScene
                 _patterns.ExpandBranch();
                 _otherPatterns.ExpandBranch();
                 return true;
+            case DiscoveryContract.CloseVirtualGridMenu:
+                return _virtualGrid?.CloseGestureMenu() == true || Refuse("no open grid menu");
+            case DiscoveryContract.ReplaceVirtualGridCell:
+                return _virtualGrid?.ReplaceGestureColumn() == true || Refuse("no original gesture column");
+            case DiscoveryContract.ResetVirtualGridGestureViewport:
+                return _virtualGrid?.ResetGestureViewport() == true || Refuse("no gesture viewport");
             case DiscoveryContract.VirtualGridSample:
                 return _virtualGrid is not null || Refuse("virtual grid scene not enabled");
             case DiscoveryContract.SelectVirtualGridViewportRow:
@@ -764,7 +772,7 @@ internal sealed class DiscoveryScene
             if (_virtualGrid is not null) snapshot["virtualGrid"] = _virtualGrid.Observe();
             if (_pointer is not null)
             {
-                var witness = _pointer.Snapshot();
+                var witness = _pointer.Snapshot(includeOrigin: _virtualGrid?.ObservesGestures == true);
                 witness["seq"] = snapshot["seq"]!.DeepClone();
                 snapshot["pointer"] = witness;
                 snapshot["activationAllowed"] = _physicalActivationAllowed;
@@ -853,6 +861,12 @@ internal sealed class DiscoveryScene
         {
             // Acknowledge the fixture command only after WPF exposes the current receiver's peer.
             return;
+        }
+        if (_virtualGrid?.ObservesGestures == true && _pointer is not null)
+        {
+            var witness = _pointer.Snapshot(includeOrigin: true);
+            witness["seq"] = _sequence;
+            observation["pointer"] = witness;
         }
         if (_theme is not null) observation["theme"] = _theme.Observation();
         if (_keyboard is not null) observation["keyboard"] = _keyboard.Snapshot();

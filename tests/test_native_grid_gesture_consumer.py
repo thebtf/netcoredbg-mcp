@@ -1,0 +1,165 @@
+"""Exercise the evidence checker with deliberate corruptions, without desktop input."""
+
+import json
+from copy import deepcopy
+
+import pytest
+
+from .native_grid_gesture_consumer import GRID, SIGNATURE, observed_case, original_gesture, pipe_messages, verified_delivery
+from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call
+
+NONCE = "gesture-replay"
+DPI = 144
+POINT = (155, 190)
+ORIGIN = {"x": 110, "y": 120}
+BOUNDS = {"left": 130, "top": 175, "right": 180, "bottom": 205}
+
+
+def row(index, ready):
+    return {"rowIndex": index, "itemId": index + 1, "name": f"Virtual row {index}", "containerId": index + 10 if ready else None,
+            "containerMatchesItem": ready, "visibleInViewport": ready, "bounds": BOUNDS}
+
+
+def sample(seq, *, realized=False):
+    marker = {"automationId": MARKER_ID, "name": MARKERS["main"], "controlType": MARKER_TYPE}
+    common = {"pid": 301, "processStartTicks": "12345", "seq": seq}
+    return {**common, "schemaVersion": 1, "exitRequested": False, "rootAutomationId": ROOT_ID,
+        "markerAutomationId": MARKER_ID, "markerNames": MARKERS, "phase": "main",
+        "windows": [{"role": "main", "title": TITLES["main"], "visible": True, "identityKind": "hwnd", "handle": "36",
+                     "automationId": "OriginalMain", "root": {"automationId": ROOT_ID}, "marker": marker}],
+        "markers": [{"windowRole": "main", **marker}],
+        "pointer": {**common, "hwnd": "36", "dpi": DPI, "clientOrigin": ORIGIN, "lastSequence": 0, "dropped": 0, "packets": []},
+        "virtualGrid": {"automationId": GRID, "gridInstance": 1, "rowCount": 160, "selectedRowNames": ["Virtual row 2"],
+                        "selectionChanges": 1, "anchor": row(0, not realized), "target": row(120, realized),
+                        "gestures": {"nonce": NONCE, "eventsDropped": 0, "events": [], "menuOpen": False,
+                                     "rows": [row(1, not realized), row(2, not realized), row(120, realized)]}}}
+
+
+def packets(*kinds):
+    x, y = POINT
+    return [{"seq": i, "kind": kind, "screenX": x, "screenY": y, "clientX": x - ORIGIN["x"], "clientY": y - ORIGIN["y"],
+             "mapped": True, "dpi": DPI, "signature": SIGNATURE, "left": kind in ("left-down", "left-double"),
+             "right": kind == "right-down", "control": False} for i, kind in enumerate(kinds, 1)]
+
+
+def event(kind, detail, *, selection=1):
+    return {"kind": kind, "detail": detail, "selectionChanges": selection, "selected": ["Virtual row 2"]}
+
+
+def at_cell(observation, index, name):
+    item = next(row for row in observation["virtualGrid"]["gestures"]["rows"] if row["rowIndex"] == index)
+    item["cells"] = [value := {"rowIndex": index, "itemId": item["itemId"], "containerId": item["containerId"],
+                              "columnId": 3, "cellId": 8, "column": name, "bounds": BOUNDS}]
+    return item, value
+
+
+def down(item, cell, click_count, button):
+    return event("down", {"row": deepcopy(item), "cell": deepcopy(cell), "button": button, "clickCount": click_count})
+
+
+@pytest.mark.parametrize("second_kind", ["left-down", "left-double"])
+@pytest.mark.parametrize(("corruption", "failure"), [
+    (None, None), ("extra-pair", "button stream"), ("signature", "input signature"), ("dpi", "DPI"),
+    ("client-map", "coordinates"), ("other-process", "wrong origin"), ("already-visible", "already present"),
+    ("no-scroll", "without a selection write"), ("early-selection", "without a selection write"),
+    ("wrong-cell", "different cell"), ("replacement-item", "wrong original WPF"), ("wpf-no-double", "requested gesture"),
+])
+def test_replayed_double_requires_actual_signed_packets_original_cell_and_scroll(second_kind, corruption, failure):
+    before, after = sample(1), sample(2, realized=True)
+    item, cell = at_cell(after, 120, "Name")
+    trace = [event("scroll", {"offset": 120}), event("row-120-visible", deepcopy(item)),
+             down(item, cell, 1, "Left"), down(item, cell, 2, "Left")]
+    packets_received = packets("left-down", "left-up", second_kind, "left-up")
+    if corruption == "extra-pair":
+        packets_received = packets("left-down", "left-up", second_kind, "left-up", "left-down", "left-up")
+    elif corruption == "signature":
+        packets_received[1]["signature"] = 0
+    elif corruption == "dpi":
+        packets_received[0]["dpi"] = 96
+    elif corruption == "client-map":
+        packets_received[2]["clientX"] += 1
+    elif corruption == "other-process":
+        after["pointer"]["pid"] += 1
+    elif corruption == "already-visible":
+        before["virtualGrid"]["gestures"]["rows"][2] = deepcopy(item)
+    elif corruption == "no-scroll":
+        trace.pop(0)
+    elif corruption == "early-selection":
+        trace.insert(1, event("selection", None, selection=2))
+    elif corruption == "wrong-cell":
+        trace[2]["detail"]["cell"]["cellId"] += 1
+    elif corruption == "replacement-item":
+        item["itemId"] += 1
+    elif corruption == "wpf-no-double":
+        trace[3]["detail"]["clickCount"] = 1
+    after["virtualGrid"]["gestures"]["events"] = trace
+    after["pointer"].update(lastSequence=len(packets_received), packets=packets_received)
+    args = "double_click_row", 120, "Name", before, after, NONCE
+    if failure:
+        with pytest.raises(ValueError, match=failure):
+            verified_delivery(*args, signed=True)
+    else:
+        assert verified_delivery(*args, signed=True) == {"row": 120, "column": "Name", "point": list(POINT), "signed": True}
+
+
+def test_wheel_success_on_the_wrong_menu_remains_a_distinct_observation():
+    before, after = sample(1), sample(2)
+    at_cell(before, 1, "Note")
+    item, target = at_cell(after, 1, "Note")
+    wrong_target = {**target, "itemId": 321}
+    after["virtualGrid"]["gestures"].update(menuOpen=True, menuTarget=wrong_target,
+        events=[down(item, target, 1, "Right"), event("menu-open", wrong_target)])
+    after["pointer"].update(lastSequence=2, packets=packets("right-down", "right-up"))
+    reply = Call("ui_grid", {"action": "right_click_row"}, {"id": 8},
+                 {"result": {"structuredContent": {"status": "PASS", "clicked": True}}})
+    result = observed_case(reply, 1, "Note", before, after, NONCE, native=False)
+    assert result["reportedSuccess"] is True and result["delivery"] is None and "original named cell" in result["receiverIssue"]
+
+
+def frame(direction, **message):
+    return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})}
+
+
+@pytest.mark.parametrize("defect", [None, "retry", "extra-reply", "cancel-before-send", "already-answered"])
+def test_cancelled_request_is_one_original_send_with_optional_late_reply(defect):
+    sent = frame("sent", id=9, method="tools/call", params={"name": "ui_grid", "arguments": {"action": "double_click_row"}})
+    cancel = frame("sent", method="notifications/cancelled", params={"requestId": 9})
+    reply = frame("received", id=9, result={})
+    wire = [sent, cancel, reply]
+    if defect == "retry":
+        wire.append(sent)
+    if defect == "extra-reply":
+        wire.append(reply)
+    if defect == "cancel-before-send":
+        wire[:2] = cancel, sent
+    if defect == "already-answered":
+        wire[1:] = reply, cancel
+    if defect:
+        with pytest.raises(ValueError, match="original"):
+            original_gesture(wire, 9, cancelled=True)
+    else:
+        assert original_gesture(wire, 9, cancelled=True) == {"action": "double_click_row"}
+
+
+@pytest.mark.parametrize("corruption", [None, "truncated", "different-envelope", "different-server", "late-frame"])
+def test_raw_helper_replay_rejects_partial_or_substituted_original(corruption):
+    message = {"nonce": "same", "correlationId": "one", "response": {"status": "blocked"}}
+    data = json.dumps(message).encode("utf-8")
+    helper = {"launchedPid": 123, "pipeServerPid": 123, "pipeCloseStartedNs": 45, "helperExitedNs": 90,
+              "process": {"pid": 123, "exit_code": 0, "forced": False, "remaining_observed_processes": 0},
+              "frames": [{"stage": "commit", "direction": "received", "monotonicNs": 40,
+                          "envelope": message, "rawHex": (len(data).to_bytes(4, "little") + data).hex()}]}
+    row = helper["frames"][0]
+    if corruption == "truncated":
+        row["rawHex"] = row["rawHex"][:-4]
+    elif corruption == "different-envelope":
+        row["envelope"] = {**message, "response": {"status": "succeeded"}}
+    elif corruption == "different-server":
+        helper["pipeServerPid"] = 999
+    elif corruption == "late-frame":
+        row["monotonicNs"] = helper["helperExitedNs"] + 1
+    if corruption:
+        with pytest.raises(ValueError, match="helper"):
+            pipe_messages(helper)
+    else:
+        assert pipe_messages(helper) == [("commit", "received", message)]

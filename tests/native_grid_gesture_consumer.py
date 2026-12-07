@@ -1,0 +1,595 @@
+"""Witness only Grid pointer gestures on the paired installed Windows products."""
+
+import argparse
+import asyncio
+import json
+import os
+import secrets
+from functools import partial
+from pathlib import Path
+from time import monotonic_ns
+
+from .native_grid_reads_consumer import action_body
+from .native_grid_stale_consumer import RangeOracle, SCOPE, bridge_pipe, incarnation, runtime_id
+from .native_pointer_witness_check import delta
+from .native_replacement_verify import load, require, save
+from .native_virtualized_item_consumer import GRID, PROFILE, grid_sample
+from .native_window_discovery_consumer import (
+    MARKER_ID, Call, DecoyOracle, Recorder, call, require_fresh_pair, state, wait_for_phase, witness_log,
+)
+from .native_window_discovery_runner import exited_cleanly
+from .native_window_read_pair import drained, run
+
+TOOL = "ui_grid"
+SCENE = {**PROFILE, "NATIVE_DISCOVERY_GRID_GESTURES": "1"}
+NONCE = "NATIVE_DISCOVERY_GRID_GESTURE_NONCE"
+SIGNATURE = 0x4E434442
+SELECTOR = {"automation_id": GRID, "columns": ["Name", "Note"], "identity": {"column": "Name"}}
+REVEAL = {"ensure_visible": True, "max_scrolls": 40, "scroll_settle_ms": 100}
+GESTURES = (
+    ("click_row", 2, None, {"row_key": "Virtual row 2"}),
+    ("right_click_row", 1, "Note", {"row_index": 1}),
+    ("double_click_row", 120, "Name", {"row_index": 120, **REVEAL}),
+)
+
+
+def grid(raw):
+    result = grid_sample(raw)
+    require(result["gridInstance"] == 1 and result["gestures"]["eventsDropped"] == 0,
+            "wrong Grid instance or incomplete WPF journal")
+    return result
+
+
+def finger(raw, nonce, *, decoy=False):
+    pid, birth, hwnd = (raw["pid"], raw["processStartTicks"], raw["handle"]) if decoy else incarnation(
+        state(raw, required=("main",)))
+    pointer = raw["pointer"]
+    require((pointer["pid"], pointer["processStartTicks"], pointer["hwnd"], pointer["seq"])
+            == (pid, birth, hwnd, raw["seq"]) and pointer["dpi"] > 0 and pointer["clientOrigin"] is not None and
+            grid(raw)["gestures"]["nonce"] == nonce, "HWND/WPF sample has the wrong origin")
+    return pointer
+
+
+def row(raw, index):
+    value, = (item for item in grid(raw)["gestures"]["rows"] if item["rowIndex"] == index)
+    return value
+
+
+def cell(item, column):
+    value, = (candidate for candidate in item.get("cells", []) if candidate["column"] == column)
+    return value
+
+
+def events(before, after):
+    start = grid(before)["gestures"]["events"]
+    end = grid(after)["gestures"]["events"]
+    require(len(end) >= len(start) and start == end[:len(start)], "WPF event history changed")
+    return end[len(start):]
+
+
+def buttons(before, after, nonce, *, decoy=False):
+    changes = delta(finger(before, nonce, decoy=decoy), finger(after, nonce, decoy=decoy))
+    return [packet for packet in changes if packet["kind"].startswith(("left-", "right-"))]
+
+
+def require_selection_same(before, after):
+    for field in ("selectedRowNames", "selectionChanges"):
+        require(grid(before)[field] == grid(after)[field], "the Grid selection changed")
+
+
+def require_no_effect(before, after, nonce):
+    require(grid(before) == grid(after) and not buttons(before, after, nonce),
+            "refused gesture changed the viewport, selection, menu or receiver")
+
+
+def in_bounds(bounds, point):
+    return bounds is not None and bounds["left"] <= point[0] < bounds["right"] and bounds["top"] <= point[1] < bounds["bottom"]
+
+
+def verified_delivery(action, index, column, before, after, nonce, *, signed):
+    packets = buttons(before, after, nonce)
+    kind = "right" if action == "right_click_row" else "left"
+    double = action == "double_click_row"
+    expected = [kind + "-down", kind + "-up"]
+    kinds = [packet["kind"] for packet in packets]
+    if double and kinds[2:3] == ["left-double"]:
+        kinds[2] = "left-down"
+    require(kinds == expected * (2 if double else 1), f"{action}: wrong physical button stream")
+    point = (packets[0]["screenX"], packets[0]["screenY"])
+    origin = after["pointer"]["clientOrigin"]
+    require(all(packet["mapped"] is True and packet["dpi"] == before["pointer"]["dpi"] == after["pointer"]["dpi"] and
+                (packet["screenX"], packet["screenY"]) == point and
+                (packet["clientX"] + origin["x"], packet["clientY"] + origin["y"]) == point and
+                packet[kind] is (ordinal % 2 == 0) and packet["left" if kind == "right" else "right"] is False and
+                packet["control"] is False for ordinal, packet in enumerate(packets)),
+            f"{action}: inconsistent physical coordinates, DPI or button flags")
+    signature = all(packet["signature"] == SIGNATURE for packet in packets)
+    require(not signed or signature, f"{action}: missing allowed input signature")
+
+    changes = events(before, after)
+    downs = [event for event in changes if event["kind"] == "down"]
+    expected_click_counts = [1, 2] if double else [1]
+    require([event["detail"]["clickCount"] for event in downs] == expected_click_counts,
+            f"{action}: the original WPF Grid did not receive the single requested gesture")
+    initial, final = row(before, index), row(after, index)
+    require(final["name"] == initial["name"] == f"Virtual row {index}" and
+            final["itemId"] == initial["itemId"] and final["visibleInViewport"], "wrong original WPF data item")
+    requested_cell = cell(final, column) if column else None
+    original_container = initial["containerId"]
+    for event in downs:
+        detail = event["detail"]
+        hit = detail["row"]
+        require(detail["button"] == kind.capitalize() and hit["rowIndex"] == index and hit["itemId"] == initial["itemId"] and
+                hit["containerMatchesItem"] is True and hit["containerId"] == final["containerId"] and
+                (double or hit["containerId"] == original_container) and in_bounds(hit["bounds"], point),
+                f"{action}: WPF pointer was delivered to a different data row")
+        if column:
+            require(detail["cell"] == requested_cell and in_bounds(requested_cell["bounds"], point),
+                    f"{action}: WPF pointer was delivered to a different cell")
+            if not double:
+                require(requested_cell == cell(initial, column), "the original named cell changed before delivery")
+
+    menu_opens = [event for event in changes if event["kind"] == "menu-open"]
+    if action == "click_row":
+        require(grid(after)["selectedRowNames"] == [initial["name"]] and
+                grid(after)["selectionChanges"] == grid(before)["selectionChanges"] + 1 and
+                [event["kind"] for event in changes if event["kind"] in ("selection", "down")] == ["down", "selection"],
+                "left click did not produce one WPF selection of the original item")
+    if kind == "right":
+        require(len(menu_opens) == 1 and menu_opens[0]["detail"] == requested_cell and
+                changes.index(menu_opens[0]) > changes.index(downs[0]) and
+                grid(after)["gestures"]["menuOpen"] is True and grid(after)["gestures"]["menuTarget"] == requested_cell,
+                "right click did not open the menu of the original named cell")
+    else:
+        require(not menu_opens and not grid(after)["gestures"]["menuOpen"], "unrequested Grid menu opened")
+    if double:
+        require(original_container is None and not initial["visibleInViewport"], "row 120 was already present")
+        prefix = changes[:changes.index(downs[0])]
+        visible = [event for event in prefix if event["kind"] == "row-120-visible"]
+        require(len(visible) == 1 and any(event["kind"] == "scroll" for event in prefix) and
+                visible[0]["detail"]["itemId"] == initial["itemId"] and
+                visible[0]["detail"]["containerId"] == final["containerId"] and
+                all(event["selectionChanges"] == grid(before)["selectionChanges"] and
+                    event["selected"] == grid(before)["selectedRowNames"] for event in [*prefix, downs[0]]),
+                "the original row did not become visible before the double click without a selection write")
+    return {"row": index, "column": column, "point": list(point), "signed": signature}
+
+
+def require_reply(reply, observed, *, native):
+    action = reply.arguments["action"]
+    result = action_body(reply, action, action)
+    require(result.get("clicked") is True and [result.get("x"), result.get("y")] == observed["point"],
+            "public success does not describe the originating receiver point")
+    flag = {"click_row": "clicked", "right_click_row": "rightClicked", "double_click_row": "doubleClicked"}[action]
+    require(result.get("click_result") == {flag: True, "x": observed["point"][0], "y": observed["point"][1]},
+            "public success lost or mixed nested gesture flags")
+    if observed["column"]:
+        require(result.get("column") == result.get("actual_column") == observed["column"], "public result named a different cell")
+    if action != "click_row":
+        prefix = "right" if action == "right_click_row" else "double"
+        require(result.get("click_kind") == prefix and result.get(prefix + "_clicked") is True,
+                "public gesture result did not preserve its own action flag")
+    if native:
+        resolved = result.get("resolved_row", {})
+        require(resolved.get("row_index") == observed["row"] and resolved.get("identity") == f"Virtual row {observed['row']}" and
+                result.get("row_index") == result.get("row", {}).get("index"), "public result named a different logical row")
+    if action == "double_click_row":
+        reveal = result.get("ensure_visible_result", {})
+        require(reveal.get("status") == "PASS" and reveal.get("already_visible") is not True,
+                "public double click did not report its verified opt-in reveal")
+
+
+def observed_case(reply, row_index, column, before, after, nonce, *, native):
+    try:
+        delivery = verified_delivery(reply.arguments["action"], row_index, column, before, after, nonce, signed=native)
+    except (ValueError, KeyError, TypeError) as error:
+        delivery, delivery_error = None, str(error)
+    else:
+        delivery_error = None
+    try:
+        reported_success = reply.body.get("status") == "PASS" and reply.body.get("clicked") is True
+        result_error = reply.error
+    except ValueError as error:
+        reported_success, result_error = False, str(error)
+    if delivery:
+        try:
+            require_reply(reply, delivery, native=native)
+        except ValueError as error:
+            result_error = str(error)
+    return {"requestId": reply.request["id"], "delivery": delivery, "receiverIssue": delivery_error,
+            "reportedSuccess": reported_success, "resultIssue": result_error}
+
+
+def compare_gestures(reference, candidate, tools):
+    require(tools == (TOOL,) and tuple(reference.rows) == tuple(candidate.rows) == tuple(row[0] for row in GESTURES),
+            "missing a paired public gesture")
+    result = {}
+    for action in candidate.rows:
+        current, frozen = (peer.rows[action] for peer in (candidate, reference))
+        native, wheel = current["facts"], frozen["facts"]
+        require(native["delivery"] is not None and native["delivery"]["signed"] and native["reportedSuccess"] and
+                native["resultIssue"] is None, f"{action}: native result lacks exact receiver evidence: {native}")
+        difference = ("wheel-refused-or-unconfirmed" if not wheel["reportedSuccess"] else
+                      "wheel-claimed-success-without-exact-effect" if wheel["delivery"] is None else
+                      "wheel-different-signature" if not wheel["delivery"]["signed"] else
+                      "wheel-result-difference" if wheel["resultIssue"] else None)
+        result[action] = {"candidate": {"facts": native, "raw": current["raw"]},
+                          "reference": {"facts": wheel, "raw": frozen["raw"]}, "difference": difference}
+    return result
+
+
+class GestureOracle(RangeOracle):
+    commands = (*RangeOracle.commands, "close-virtual-grid-menu", "replace-virtual-grid-cell",
+                "reset-virtual-grid-gesture-viewport")
+
+
+def require_refusal(response, action):
+    result = response.get("result")
+    if response.get("status") == "blocked":
+        require(isinstance(result, dict) and result.get("status") == "BLOCKED" and result.get("action_skipped") is True
+                and result.get("viewport_effect_unconfirmed") is False, f"{action}: no demonstrated pre-dispatch refusal")
+    else:
+        require(response.get("status") == "refused" and response.get("code") == "UI_ACTION_TARGET_CHANGED",
+                f"{action}: not a genuine refusal: {response}")
+
+
+def require_public_refusal(label, reply):
+    if label == "wrong-root":
+        error = reply.error
+        require(isinstance(error, str) and any(term in error.lower() for term in ("root", "grid", "scoped")) and
+                "unknown" not in error.lower() and "do not automatically retry" not in error.lower(),
+                f"wrong-root request was not refused before dispatch: {reply.response}")
+    else:
+        blocked = action_body(reply, "right_click_row", "right_click_row", "BLOCKED")
+        require(blocked.get("action_skipped") is True and blocked.get("viewport_effect_unconfirmed") is False,
+                f"{label}: not a pre-effect refusal")
+
+
+def ready(response, target, column):
+    witness = response.get("row_witness")
+    require(response.get("status") == "ready" and isinstance(witness, dict) and witness["selectedHwnd"] == target["hwnd"] and
+            witness["receiverHwnd"] == target["hwnd"] and witness["gesture"] == "right_click_row" and
+            all(runtime_id(witness[key]) for key in ("rootRuntimeId", "searchRootRuntimeId", "gridRuntimeId", "rowRuntimeId")) and
+            witness["column"]["requested"] == witness["column"]["actual"] == column and
+            runtime_id(witness["column"]["cellRuntimeId"]), f"not an original named-cell permit: {response}")
+    return witness
+
+
+def require_replacement(case, initial, replacement, old, fresh, index, column):
+    require(old["rootRuntimeId"] == fresh["rootRuntimeId"] and old["gridRuntimeId"] == fresh["gridRuntimeId"],
+            "control did not retain the original HWND root and Grid")
+    require_selection_same(initial, replacement)
+    previous, current = row(initial, index), row(replacement, index)
+    require(previous["visibleInViewport"] and current["visibleInViewport"], "control did not replace a visible target")
+    if case == "row":
+        change = replacement["virtualGridLaterRowReplacement"]
+        require(change["seq"] == replacement["seq"] and change["laterItemRemoved"] and change["replacementAtSameIndex"] and
+                previous["itemId"] != current["itemId"] and previous["name"] != current["name"] and
+                old["rowIdentityDigest"] != fresh["rowIdentityDigest"] and old["searchRootRuntimeId"] == fresh["searchRootRuntimeId"],
+                "the same-index replacement did not invalidate the original data row")
+    elif case == "cell":
+        old_cell, current_cell = cell(previous, column), cell(current, column)
+        require(current["itemId"] == previous["itemId"] and old["rowRuntimeId"] == fresh["rowRuntimeId"] and
+                old["searchRootRuntimeId"] == fresh["searchRootRuntimeId"] and
+                old_cell["columnId"] != current_cell["columnId"] and
+                old["column"]["cellRuntimeId"] != fresh["column"]["cellRuntimeId"],
+                "the same named cell was not replaced on the original row")
+    else:
+        change = replacement["virtualGridScopeReplacement"]
+        require(change["seq"] == replacement["seq"] and change["sameGridReparented"] and change["oldScopeDetached"] and
+                grid(initial)["scopeAutomationId"] == grid(replacement)["scopeAutomationId"] == SCOPE and
+                old["searchRootRuntimeId"] != fresh["searchRootRuntimeId"] and previous["itemId"] == current["itemId"],
+                "the same root_id did not resolve a replacement scope around the original Grid")
+
+
+async def stale_controls(paths, workspace, output, trace, bound, sample, foreign, nonce):
+    pid, birth, hwnd = incarnation(bound)
+    target = {"processId": pid, "processIdentity": f"process_{pid}_start_{birth}", "hwnd": int(hwnd)}
+    pipe = partial(bridge_pipe, paths, workspace, output, trace["pipes"], target=target)
+    async with pipe("grid-root", observe=True) as exchange:
+        root = await exchange("observe", {**target, "operation": "get_window_tree", "maxDepth": 0, "maxChildren": 1})
+        require(root.get("kind") == "ui_window_tree" and root["window"]["hwnd"] == hwnd and
+                root["process"] == {k: target[k] for k in ("processIdentity", "processId")} and
+                runtime_id(root["window"]["runtimeId"]), "packaged observer did not resolve the original root")
+    root_id = root["window"]["runtimeId"]
+    expected = {"processIdentity": target["processIdentity"], "hwnd": hwnd, "rootRuntimeId": root_id,
+                "anchorHwnd": hwnd, "anchorRuntimeId": root_id}
+    await sample("controls/rewind", "reset-virtual-grid-gesture-viewport")
+    await sample("controls/wrapped", "wrap-virtual-grid")
+    for case, index, command in (("row", 2, "replace-virtual-grid-later-row"),
+                                 ("cell", 1, "replace-virtual-grid-cell"),
+                                 ("scope", 1, "replace-virtual-grid-scope")):
+        prefix = "stale-" + case
+        trace["controls"][prefix] = "incomplete"
+        selector = {**SELECTOR, "action": "right_click_row", "column": "Note", "row_index": index, "root_id": SCOPE}
+        prepare = {**target, "operation": "prepare_action", "action": "grid_right_click_row", "selector": selector,
+                   "expectedTarget": expected}
+        initial = await sample(prefix + "/before")
+        old_foreign = await foreign(prefix + "/decoy-before")
+        async with pipe(prefix + "-original") as exchange:
+            old = ready(await exchange("prepare", prepare), target, "Note")
+            require_no_effect(initial, await sample(prefix + "/prepared"), nonce)
+            replaced = await sample(prefix + "/replacement", command)
+            async with pipe(prefix + "-current") as get_fresh:
+                fresh = ready(await get_fresh("prepare", prepare), target, "Note")
+            require_replacement(case, initial, replaced, old, fresh, index, "Note")
+            before = await sample(prefix + "/commit-before")
+            require_no_effect(replaced, before, nonce)
+            try:
+                result = await exchange("commit", {"operation": "action", "row_witness": old})
+            finally:
+                immediate = await sample(prefix + "/immediate")
+                immediate_foreign = await foreign(prefix + "/decoy-immediate", old_foreign)
+            require_refusal(result, prefix)
+            require_no_effect(before, immediate, nonce)
+        settled = await sample(prefix + "/settled")
+        await foreign(prefix + "/decoy-settled", immediate_foreign)
+        require_no_effect(immediate, settled, nonce)
+        trace["controls"][prefix] = "refused-without-effect"
+
+
+def cancel_arguments():
+    return {**SELECTOR, **REVEAL, "action": "double_click_row", "row_index": 0, "column": "Note",
+            "max_scrolls": 0, "scroll_settle_ms": 2500}
+
+
+async def cancel_reveal(wire, sample, foreign, trace, nonce):
+    before = await sample("cancel-reveal/before")
+    foreign_before = await foreign("cancel-reveal/decoy-before")
+    require(grid(before)["anchor"]["containerId"] is None, "the rewind target was not initially absent")
+    request_id = await wire.begin("tools/call", {"name": TOOL, "arguments": cancel_arguments()})
+    trace["cancelRequestId"] = request_id
+    try:
+        async with asyncio.timeout(12):
+            while True:
+                moved = await sample("cancel-reveal/waiting")
+                if grid(moved)["anchor"]["visibleInViewport"] and (
+                        grid(moved)["gestures"]["offset"] != grid(before)["gestures"]["offset"]):
+                    trace["cancelObservedNs"] = monotonic_ns()
+                    break
+        require_selection_same(before, moved)
+        require(not buttons(before, moved, nonce), "the reveal reached pointer input before cancellation")
+    finally:
+        await wire.abandon(request_id, "fixture observed Grid motion; do not dispatch the pointer phase")
+        trace["cancelSentNs"] = wire.frames[-1]["monotonicNs"]
+    await asyncio.sleep(5)
+    after = await sample("cancel-reveal/settled")
+    await foreign("cancel-reveal/decoy-settled", foreign_before)
+    require_no_effect(moved, after, nonce)
+    trace["controls"]["cancel-reveal"] = "motion-observed-no-click"
+
+
+def original_gesture(wire, request_id, *, cancelled=False):
+    messages = [(item["direction"], json.loads(item["text"])) for item in wire]
+    sent = [msg for direction, msg in messages if direction == "sent" and msg.get("id") == request_id]
+    replies = [msg for direction, msg in messages if direction == "received" and msg.get("id") == request_id]
+    cancels = [msg for direction, msg in messages if direction == "sent" and msg.get("method") == "notifications/cancelled"
+               and msg["params"].get("requestId") == request_id]
+    require(len(sent) == 1 and len(cancels) == int(cancelled) and
+            (len(replies) <= 1 if cancelled else len(replies) == 1) and sent[0].get("method") == "tools/call" and
+            sent[0]["params"]["name"] == TOOL, "missing, duplicated or misbound original Grid exchange")
+    if cancelled:
+        require(messages.index(("sent", sent[0])) < messages.index(("sent", cancels[0])) and
+                (not replies or messages.index(("sent", cancels[0])) < messages.index(("received", replies[0]))),
+                "cancellation did not target the original pending request")
+        return sent[0]["params"]["arguments"]
+    require(messages.index(("sent", sent[0])) < messages.index(("received", replies[0])) and
+            ("result" in replies[0]) != ("error" in replies[0]), "invalid original Grid reply")
+    return Call(TOOL, sent[0]["params"]["arguments"], sent[0], replies[0])
+
+
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, nonce):
+    require(framework == "wpf", "the Grid gesture receiver is WPF")
+    trace = {"schema": "grid-row-gestures/v1", "side": side, "nonce": nonce, "pipes": {}, "controls": {}, "public": {}}
+    try:
+        return await exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace)
+    finally:
+        save(output / f"wpf-{side}-grid-gestures.json", trace)
+
+
+async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace):
+    wire.response_timeout = 100
+    own, decoy = GestureOracle(oracle_dir), DecoyOracle(decoy_dir)
+    recorder = Recorder(framework, side)
+    started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
+        "env": {**SCENE, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)},
+        "pre_build": False, "stop_at_entry": False, "stealth_mode": False})
+    require(not started.error and started.body.get("success") is True, f"{side} did not launch the owned receiver")
+    bound = await wait_for_phase(own, "main", required=("main",))
+    debug = await call(wire, "get_debug_state")
+    require(not debug.error and debug.body.get("debuggeePid") == bound["pid"], "adapter did not attest this fixture")
+    trace["receiver"] = dict(zip(("pid", "birthTicks", "hwnd"), incarnation(bound)))
+
+    async def sample(label, command="virtual-grid-sample"):
+        ledger = {}
+        raw = await own.sample(bound, ledger, label, command)
+        trace.setdefault("receiverSamples", []).append({"label": label, "seq": raw["seq"], "monotonicNs": ledger[label]["monotonicNs"],
+                                                        "nextRequest": wire.next_id, "command": command})
+        witness_log(oracle_dir, label, raw, next_request=wire.next_id)
+        finger(raw, nonce)
+        return raw
+
+    async def foreign(label, previous=None):
+        observed = await decoy.bracket()
+        witness_log(decoy_dir, label, observed[1], next_request=wire.next_id)
+        finger(observed[1], nonce, decoy=True)
+        if previous:
+            require_fresh_pair(previous, observed, bound)
+            before, after = previous[1], observed[1]
+            require(grid(before) == grid(after) and not buttons(before, after, nonce, decoy=True), "foreign receiver changed")
+        return observed
+
+    for action, index, column, options in GESTURES:
+        before = await sample(action + "/before")
+        foreign_before = await foreign(action + "/decoy-before")
+        initial = row(before, index)
+        require(not grid(before)["gestures"]["menuOpen"] and
+                (initial["containerId"] is None and not initial["visibleInViewport"] if index == 120 else initial["visibleInViewport"]),
+                f"{action}: not the initial owned receiver")
+        args = {**SELECTOR, **options, "action": action, **({"column": column} if column else {})}
+        request_id = wire.next_id
+        trace["public"][action] = {"requestId": request_id}
+        try:
+            await call(wire, TOOL, args)
+        finally:
+            after = await sample(action + "/after")
+            foreign_after = await foreign(action + "/decoy-after", foreign_before)
+        reply = original_gesture(wire.frames, request_id)
+        require(reply.arguments == args, "public Grid request did not match the fixture phase")
+        result = observed_case(reply, index, column, before, after, nonce, native=side == "candidate")
+        trace["public"][action] = result
+        recorder.record(action, "Public gesture bracketed by the original and foreign receivers", result, [reply])
+        issue = (result["resultIssue"] or "").lower()
+        require(not any(marker in issue for marker in ("outcome is unknown", "do not automatically retry")),
+                "original gesture outcome is unknown; no further writes authorized")
+        if action == "right_click_row" and grid(after)["gestures"]["menuOpen"]:
+            closed = await sample("right_click_row/menu-closed", "close-virtual-grid-menu")
+            require(not grid(closed)["gestures"]["menuOpen"] and
+                    [event["kind"] for event in events(after, closed)] == ["menu-close"] and not buttons(after, closed, nonce),
+                    "the original fixture menu did not close on its own control")
+            await foreign("right_click_row/decoy-closed", foreign_after)
+    points = [tuple(value["delivery"]["point"]) for value in trace["public"].values() if value["delivery"]]
+    require(len(set(points)) == len(points), "separate gestures used the same physical point")
+    if side == "candidate":
+        require(all(row["delivery"] is not None and row["reportedSuccess"] and row["resultIssue"] is None
+                    for row in trace["public"].values()), "candidate gesture proof incomplete; no additional writes authorized")
+        await cancel_reveal(wire, sample, foreign, trace, nonce)
+        original_gesture(wire.frames, trace["cancelRequestId"], cancelled=True)
+        await stale_controls(paths, oracle_dir.parent, output, trace, bound, sample, foreign, nonce)
+        for label, args in (("bad-column", {"row_index": 1, "column": "Missing named cell"}),
+                            ("wrong-root", {"row_index": 1, "column": "Note", "root_id": MARKER_ID}),
+                            ("no-opt-in", {"row_index": 120, "column": "Name", "ensure_visible": False})):
+            before = await sample(label + "/before")
+            foreign_before = await foreign(label + "/decoy-before")
+            deny = {**SELECTOR, "action": "right_click_row", **args}
+            try:
+                reply = await call(wire, TOOL, deny)
+            finally:
+                after = await sample(label + "/after")
+                await foreign(label + "/decoy-after", foreign_before)
+            require_no_effect(before, after, nonce)
+            require_public_refusal(label, reply)
+            trace["controls"][label] = {"requestId": reply.request["id"], "status": "refused-without-effect"}
+    return recorder
+
+
+def journal(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def replay_public(wire, receiver, trace):
+    nonce = trace["nonce"]
+    native = trace["side"] == "candidate"
+    for action, number, column, options in GESTURES:
+        i = trace["public"][action]["requestId"]
+        actual = original_gesture(wire, i)
+        args = {**SELECTOR, **options, "action": action, **({"column": column} if column else {})}
+        require(actual.arguments == args, "raw MCP request does not match the original gesture")
+        before, after = (next(row for row in receiver if row["label"] == action + suffix)
+                         for suffix in ("/before", "/after"))
+        require(sum(row["label"] in (action + "/before", action + "/after") for row in receiver) == 2 and
+                before["nextRequest"] == i and after["nextRequest"] == i + 1 and
+                receiver.index(before) < receiver.index(after), "fixture observations did not bracket this request")
+        assert_observed = observed_case(actual, number, column, before["observation"], after["observation"], nonce, native=native)
+        require(assert_observed == trace["public"][action], "replayed gesture differs from its original MCP and WPF observations")
+    attempts = [json.loads(frame["text"]) for frame in wire if frame["direction"] == "sent"]
+    actions = [msg["params"]["arguments"]["action"] for msg in attempts if msg.get("method") == "tools/call"
+               and msg["params"].get("name") == TOOL]
+    require(actions == ([case[0] for case in GESTURES] + ["double_click_row"] + ["right_click_row"] * 3 if native
+                        else [case[0] for case in GESTURES]), "a gesture was missing, replayed or added to the installed journey")
+    if native:
+        pending = original_gesture(wire, trace["cancelRequestId"], cancelled=True)
+        require(pending == cancel_arguments(), "the original cancellation did not target the bounded rewind")
+        require(trace["cancelObservedNs"] < trace["cancelSentNs"], "cancellation was not after fixture-observed movement")
+
+
+def pipe_messages(trace):
+    require(trace["launchedPid"] == trace["pipeServerPid"] == trace["process"]["pid"] and exited_cleanly(trace["process"]),
+            "wrong packaged helper or incomplete drain")
+    rows = []
+    for frame in trace["frames"]:
+        raw = bytes.fromhex(frame["rawHex"])
+        require(4 < len(raw) and int.from_bytes(raw[:4], "little", signed=True) == len(raw) - 4,
+                "lost or partial authenticated helper frame")
+        original = json.loads(raw[4:])
+        require(original == frame["envelope"] and frame["monotonicNs"] < trace["pipeCloseStartedNs"],
+                "helper trace disagrees with original frames")
+        rows.append((frame["stage"], frame["direction"], original))
+    require(len({(row[2]["nonce"], row[2]["correlationId"]) for row in rows}) == 1 and
+            trace["pipeCloseStartedNs"] < trace["helperExitedNs"], "helper protocol lifetime changed")
+    return rows
+
+
+def replay_controls(wire, receiver, trace):
+    nonce = trace["nonce"]
+    samples = {entry["label"]: entry["observation"] for entry in receiver if entry["label"] != "cancel-reveal/waiting"}
+    pipes = {label: pipe_messages(pipe) for label, pipe in trace["pipes"].items()}
+    require(set(pipes) == {"grid-root", *(f"stale-{case}-{version}" for case in ("row", "cell", "scope")
+                                          for version in ("original", "current"))}, "missing or extra packaged action exchange")
+    for case, index in (("row", 2), ("cell", 1), ("scope", 1)):
+        prefix = "stale-" + case
+        original, current = (pipes[f"{prefix}-{version}"] for version in ("original", "current"))
+        separate = [("prepare", "sent"), ("prepare", "received")]
+        require([row[:2] for row in original] == [*separate, ("commit", "sent"), ("commit", "received")] and
+                [row[:2] for row in current] == separate, "a stale or current permit was sent out of order or replayed")
+        old, fresh = (ready(rows[1][2]["response"], trace["pipes"][f"{prefix}-{version}"]["target"], "Note")
+                      for rows, version in ((original, "original"), (current, "current")))
+        require(original[2][2]["request"] == {"operation": "action", "row_witness": old},
+                "final commit did not use the exact original one-shot permit")
+        require_replacement(case, samples[prefix + "/before"], samples[prefix + "/replacement"], old, fresh, index, "Note")
+        for name, later in (("before", "prepared"), ("replacement", "commit-before"),
+                            ("commit-before", "immediate"), ("immediate", "settled")):
+            require_no_effect(samples[prefix + "/" + name], samples[prefix + "/" + later], nonce)
+        require_refusal(original[3][2]["response"], prefix)
+    for label in ("bad-column", "wrong-root", "no-opt-in"):
+        ident = trace["controls"][label]["requestId"]
+        reply = original_gesture(wire, ident)
+        require_public_refusal(label, reply)
+        require_no_effect(samples[label + "/before"], samples[label + "/after"], nonce)
+    before = samples["cancel-reveal/before"]
+    moved = [row["observation"] for row in receiver if row["label"] == "cancel-reveal/waiting"][-1]
+    require(grid(before)["anchor"]["containerId"] is None and grid(moved)["anchor"]["visibleInViewport"] and
+            grid(before)["gestures"]["offset"] != grid(moved)["gestures"]["offset"], "no original observed rewind")
+    require_selection_same(before, moved)
+    require(not buttons(before, moved, nonce), "cancelled rewind already dispatched physical input")
+    require_no_effect(moved, samples["cancel-reveal/settled"], nonce)
+    cancellations = [frame for frame in wire if frame["direction"] == "sent" and
+                     json.loads(frame["text"]).get("method") == "notifications/cancelled"]
+    require(len(cancellations) == 1 and cancellations[0]["monotonicNs"] == trace["cancelSentNs"],
+            "cancellation timing is not from the original MCP notification")
+
+
+def replay_archive(output):
+    stamp = load(output / "identity.json")
+    require(stamp["scope"] == "grid-row-gestures" and stamp["card"] == "NCD-034" and stamp["productStatus"] == "NOT_QUALIFIED" and
+            stamp["requestedReferenceFrameworks"] == ["wpf"], "not original paired Grid gesture evidence")
+    for side in ("reference", "candidate"):
+        label = "wpf-" + side
+        trace = load(output / f"{label}-grid-gestures.json")
+        require(trace["side"] == side and drained(load(output / f"{label}-processes.json")),
+                "wrong paired installation or unnatural cleanup")
+        wire = load(output / f"{label}-wire.json")
+        receiver = journal(output / f"{label}-fixture-witnesses.jsonl")
+        decoy = journal(output / f"{label}-decoy-witnesses.jsonl")
+        replay_public(wire, receiver, trace)
+        if side == "candidate":
+            replay_controls(wire, receiver, trace)
+        bound = state(receiver[0]["observation"], required=("main",))
+        pairs = [row["observation"] for row in decoy]
+        for before, after in zip(pairs, pairs[1:]):
+            require_fresh_pair((before["seq"], before), (after["seq"], after), bound)
+            require(grid(before) == grid(after) and not buttons(before, after, trace["nonce"], decoy=True),
+                    "replay detected a foreign Grid or pointer effect")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replay", type=Path, help="read and verify an extracted original diagnostic archive without opening any window")
+    args = parser.parse_args()
+    if args.replay:
+        replay_archive(args.replay)
+    else:
+        nonce = secrets.token_hex(16)
+        run("NCD-034", (TOOL,), partial(journey, nonce=nonce), profiles=("primary",), scope="grid-row-gestures",
+            decoy_environment={**SCENE, NONCE: nonce}, compare_observations=compare_gestures)
+        replay_archive(Path(os.environ["PARITY_SCRATCH"]) / "grid-row-gestures-raw")

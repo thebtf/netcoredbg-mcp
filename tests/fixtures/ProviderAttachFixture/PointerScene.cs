@@ -121,7 +121,7 @@ internal sealed class PointerScene
         return IntPtr.Zero;
     }
 
-    internal JsonObject Snapshot()
+    internal JsonObject Snapshot(bool includeOrigin = false)
     {
         var rows = new JsonArray();
         foreach (var p in _packets)
@@ -141,7 +141,7 @@ internal sealed class PointerScene
                 ["signature"] = p.Signature,
                 ["control"] = p.Control
             });
-        return new JsonObject
+        var snapshot = new JsonObject
         {
             ["pid"] = Environment.ProcessId,
             ["processStartTicks"] = DiscoveryContract.ProcessStartTicks(),
@@ -169,6 +169,13 @@ internal sealed class PointerScene
             ["horizontalExtent"] = _scroll.ScrollableWidth,
             ["horizontalViewport"] = _scroll.ViewportWidth
         };
+        if (includeOrigin)
+        {
+            var origin = new PixelPoint();
+            snapshot["clientOrigin"] = ClientToScreen(_hwnd, ref origin)
+                ? new JsonObject { ["x"] = origin.X, ["y"] = origin.Y } : null;
+        }
+        return snapshot;
     }
 
     private JsonObject ButtonPoint()
