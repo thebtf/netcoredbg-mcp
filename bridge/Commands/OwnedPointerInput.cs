@@ -76,11 +76,12 @@ internal static class OwnedPointerInput
     internal static JsonObject Apply(Gesture gesture, nint hwnd, int pid, Point point, Receiver receiver,
         Func<bool> stillReceives, Func<bool> prepareActivation, Func<bool> connected, Func<JsonObject> complete,
         nint? pinnedForeground = null, Func<nint, bool>? priorCurrent = null, Action? activationRequested = null,
-        bool requireBothButtons = true, Effects? effects = null)
+        bool requireBothButtons = true, Effects? effects = null, Func<bool>? restoredStealthCurrent = null)
     {
         bool ButtonsFree() => GetAsyncKeyState(1) >= 0 && (!requireBothButtons || GetAsyncKeyState(2) >= 0);
         bool BeforeInput() => connected() && stillReceives() && Pin(hwnd, pid, point) == receiver && ButtonsFree();
-        if (!BeforeInput() || !PrepareForeground(hwnd, pinnedForeground, GetForegroundWindow, ActivateFrom)) return Failed(Refused);
+        if (!PrepareForeground(hwnd, pinnedForeground, BeforeInput, GetForegroundWindow, ActivateFrom, restoredStealthCurrent))
+            return Failed(Refused);
         if (!BeforeInput() || !InputUncaptured() || !InFront() || !ButtonsFree()) return Failed(Refused);
         Point priorCursor = default;
         if (effects is not null && !GetPhysicalCursorPos(out priorCursor)) return Failed(Refused);
@@ -103,7 +104,8 @@ internal static class OwnedPointerInput
         {
             if (!prepareActivation() || !BeforeInput() || GetForegroundWindow() != foreground ||
                 priorCurrent?.Invoke(foreground) == false) return false;
-            if (!Activate(hwnd, foreground, attach: pinnedForeground is null, () => GetForegroundWindow() == foreground &&
+            if (!Activate(hwnd, foreground, attach: pinnedForeground is null && restoredStealthCurrent is null,
+                () => GetForegroundWindow() == foreground &&
                 GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected() &&
                 priorCurrent?.Invoke(foreground) != false)) return false;
             if (effects is not null) effects.ForegroundRequested = true;
@@ -130,10 +132,13 @@ internal static class OwnedPointerInput
         }
     }
 
-    private static bool PrepareForeground(nint hwnd, nint? pinnedForeground, Func<nint> readForeground, Func<nint, bool> activate)
+    private static bool PrepareForeground(nint hwnd, nint? pinnedForeground, Func<bool> admit,
+        Func<nint> readForeground, Func<nint, bool> activate, Func<bool>? restoredStealthCurrent)
     {
+        if (!admit()) return false;
         var foreground = readForeground();
         if (pinnedForeground is nint original && foreground != original) return false;
+        if (restoredStealthCurrent is not null && (!restoredStealthCurrent() || readForeground() != foreground)) return false;
         return foreground == hwnd || activate(foreground);
     }
 

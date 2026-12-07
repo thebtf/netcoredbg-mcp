@@ -277,18 +277,58 @@ public sealed class LegacyWindowStateContractTests
     {
         var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
         var prepare = type.GetMethod("PrepareForeground", BindingFlags.Static | BindingFlags.NonPublic)!
-            .CreateDelegate<Func<nint, nint?, Func<nint>, Func<nint, bool>, bool>>();
+            .CreateDelegate<Func<nint, nint?, Func<bool>, Func<nint>, Func<nint, bool>, Func<bool>?, bool>>();
         List<nint> activations = [];
 
-        var result = prepare(101, pinned is int hwnd ? (nint)hwnd : null, () => observed, previous =>
+        var result = prepare(101, pinned is int hwnd ? (nint)hwnd : null, () => true, () => observed, previous =>
         {
             activations.Add(previous);
             return true;
-        });
+        }, null);
 
         Assert.Equal(admitted, result);
         if (activates)
             Assert.Equal((nint)observed, Assert.Single(activations));
+        else
+            Assert.Empty(activations);
+    }
+
+    [Theory]
+    [InlineData(true, 101, 101, true, false)]
+    [InlineData(true, 202, 202, true, true)]
+    [InlineData(true, 303, 303, false, false)]
+    [InlineData(true, 101, 202, false, false)]
+    [InlineData(true, 202, 101, false, false)]
+    [InlineData(true, 202, 303, false, false)]
+    [InlineData(false, 101, 101, false, false)]
+    public void PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation(
+        bool validRecipient, int afterValidation, int afterSnapshot, bool admitted, bool activates)
+    {
+        var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
+        var prepare = type.GetMethod("PrepareForeground", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<nint, nint?, Func<bool>, Func<nint>, Func<nint, bool>, Func<bool>?, bool>>();
+        const nint target = 101;
+        const nint previous = 202;
+        nint foreground = previous;
+        List<nint> activations = [];
+
+        var result = prepare(target, null, () =>
+        {
+            foreground = afterValidation;
+            return validRecipient && (foreground == target || foreground == previous);
+        }, () => foreground, source =>
+        {
+            activations.Add(source);
+            return true;
+        }, () =>
+        {
+            foreground = afterSnapshot;
+            return foreground == target || foreground == previous;
+        });
+
+        Assert.Equal(admitted, result);
+        if (activates)
+            Assert.Equal(previous, Assert.Single(activations));
         else
             Assert.Empty(activations);
     }

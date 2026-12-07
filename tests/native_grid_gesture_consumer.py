@@ -77,9 +77,17 @@ def require_selection_same(before, after):
         require(grid(before)[field] == grid(after)[field], "the Grid selection changed")
 
 
-def require_no_effect(before, after, nonce):
+def require_no_grid_effect(before, after, nonce):
     require(grid(before) == grid(after) and not buttons(before, after, nonce),
             "refused gesture changed the viewport, selection, menu or receiver")
+
+
+def require_no_effect(before, after, nonce):
+    require_no_grid_effect(before, after, nonce)
+    initial, final = before["pointer"], after["pointer"]
+    require(all(initial.get(field) is not None and initial[field] == final.get(field)
+                for field in ("cursor", "foregroundHwnd")),
+            "refused gesture changed the cursor or foreground, or the observer could not read them")
 
 
 def in_bounds(bounds, point):
@@ -355,7 +363,7 @@ async def cancel_reveal(wire, sample, foreign, trace, nonce):
     await asyncio.sleep(5)
     after = await sample("cancel-reveal/settled")
     await foreign("cancel-reveal/decoy-settled", foreign_before)
-    require_no_effect(moved, after, nonce)
+    require_no_grid_effect(moved, after, nonce)
     trace["controls"]["cancel-reveal"] = "motion-observed-no-click"
 
 
@@ -552,7 +560,7 @@ def replay_controls(wire, receiver, trace):
             grid(before)["gestures"]["offset"] != grid(moved)["gestures"]["offset"], "no original observed rewind")
     require_selection_same(before, moved)
     require(not buttons(before, moved, nonce), "cancelled rewind already dispatched physical input")
-    require_no_effect(moved, samples["cancel-reveal/settled"], nonce)
+    require_no_grid_effect(moved, samples["cancel-reveal/settled"], nonce)
     cancellations = [frame for frame in wire if frame["direction"] == "sent" and
                      json.loads(frame["text"]).get("method") == "notifications/cancelled"]
     require(len(cancellations) == 1 and cancellations[0]["monotonicNs"] == trace["cancelSentNs"],

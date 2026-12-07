@@ -5,7 +5,9 @@ from copy import deepcopy
 
 import pytest
 
-from .native_grid_gesture_consumer import GRID, SIGNATURE, observed_case, original_gesture, pipe_messages, verified_delivery
+from .native_grid_gesture_consumer import (
+    GRID, SIGNATURE, observed_case, original_gesture, pipe_messages, require_no_effect, verified_delivery,
+)
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call
 
 NONCE = "gesture-replay"
@@ -28,11 +30,22 @@ def sample(seq, *, realized=False):
         "windows": [{"role": "main", "title": TITLES["main"], "visible": True, "identityKind": "hwnd", "handle": "36",
                      "automationId": "OriginalMain", "root": {"automationId": ROOT_ID}, "marker": marker}],
         "markers": [{"windowRole": "main", **marker}],
-        "pointer": {**common, "hwnd": "36", "dpi": DPI, "clientOrigin": ORIGIN, "lastSequence": 0, "dropped": 0, "packets": []},
+        "pointer": {**common, "hwnd": "36", "dpi": DPI, "clientOrigin": ORIGIN, "lastSequence": 0, "dropped": 0,
+                    "packets": [], "foregroundHwnd": "36", "cursor": {"x": POINT[0], "y": POINT[1]}},
         "virtualGrid": {"automationId": GRID, "gridInstance": 1, "rowCount": 160, "selectedRowNames": ["Virtual row 2"],
                         "selectionChanges": 1, "anchor": row(0, not realized), "target": row(120, realized),
                         "gestures": {"nonce": NONCE, "eventsDropped": 0, "events": [], "menuOpen": False,
                                      "rows": [row(1, not realized), row(2, not realized), row(120, realized)]}}}
+
+
+@pytest.mark.parametrize(("field", "value"), [("cursor", {"x": 156, "y": 190}), ("cursor", None),
+                                              ("foregroundHwnd", "48"), ("foregroundHwnd", None)])
+def test_refusal_requires_unchanged_observed_pointer_state(field, value):
+    before, after = sample(1), sample(2)
+    require_no_effect(before, after, NONCE)
+    after["pointer"][field] = value
+    with pytest.raises(ValueError, match="cursor or foreground"):
+        require_no_effect(before, after, NONCE)
 
 
 def packets(*kinds):

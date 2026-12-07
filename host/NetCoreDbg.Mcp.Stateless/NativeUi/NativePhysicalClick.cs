@@ -338,14 +338,18 @@ internal static partial class NativePhysicalClick
             if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
                 !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit[key], permit)) return 1;
 
-            var foreground = GetForegroundWindow();
-            bool flash = stealth && (foreground != hwnd || restoredForeground is not null);
+            var restoredStealth = stealth ? restoredForeground : null;
+            var foreground = restoredStealth is null ? GetForegroundWindow() : 0;
+            bool flash = restoredStealth is not null || stealth && foreground != hwnd;
             using var prior = flash && restoredForeground is null ? NativeForeground.PinnedForeground.TryCapture() : null;
             if (flash && restoredForeground is null && (prior is null || !prior.IsCurrentForeground(foreground)))
                 return Fail("The previous foreground window could not be pinned; no click was dispatched.");
             bool StillReceives() => holds() && pinned?.StillReceives() != false && restoredForeground?.Invoke() != false;
-            bool ActivationSourceCurrent(nint source) => restoredForeground is not null
-                ? source == foreground && restoredForeground() : prior?.IsCurrentForeground(source) != false;
+            bool ActivationSourceCurrent(nint source) => restoredStealth is not null
+                ? restoredStealth() && GetForegroundWindow() == source
+                : restoredForeground is not null
+                    ? source == foreground && restoredForeground()
+                    : prior?.IsCurrentForeground(source) != false;
             var requested = false;
             JsonObject result;
             try
@@ -358,8 +362,9 @@ internal static partial class NativePhysicalClick
                 }, hwnd, pid, screen, receiver,
                     StillReceives, prepareActivation, connected,
                     () => gesture is null ? Completed(point) : Completed(gesture, point),
-                    pinnedForeground: stealth ? foreground : null, priorCurrent: ActivationSourceCurrent,
-                    activationRequested: () => requested = true, requireBothButtons: gesture is not null);
+                    pinnedForeground: stealth && restoredStealth is null ? foreground : null, priorCurrent: ActivationSourceCurrent,
+                    activationRequested: () => requested = true, requireBothButtons: gesture is not null,
+                    restoredStealthCurrent: restoredStealth);
                 // Let the queued batch settle before voluntarily changing foreground. This is not a delivery receipt.
                 if (flash && (string?)result["status"] is "complete" or "unknown") Thread.Sleep(30);
             }

@@ -2283,7 +2283,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridGestureRequiresItsOwnWriteKindAndCannotCrossObservationPipe|FullyQualifiedName~PointerPermitRejectsAnUnboundWindowRowColumnOrPoint|FullyQualifiedName~AGridWriteNeverDropsXPathAndMutatesTheFirstGrid|FullyQualifiedName~PhysicalClick_OnlyAcceptedDownOwnsASingleRelease|FullyQualifiedName~GridGestureReturnsBothReleasedClickFlags|FullyQualifiedName~GridViewportDoesNotSubmitAfterDisconnectDuringScopeValidation|FullyQualifiedName~PhysicalClick_ActivatesOnlyFromTheStealthRestorationSource'
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridGestureRequiresItsOwnWriteKindAndCannotCrossObservationPipe|FullyQualifiedName~PointerPermitRejectsAnUnboundWindowRowColumnOrPoint|FullyQualifiedName~AGridWriteNeverDropsXPathAndMutatesTheFirstGrid|FullyQualifiedName~PhysicalClick_OnlyAcceptedDownOwnsASingleRelease|FullyQualifiedName~GridGestureReturnsBothReleasedClickFlags|FullyQualifiedName~GridViewportDoesNotSubmitAfterDisconnectDuringScopeValidation|FullyQualifiedName~PhysicalClick_ActivatesOnlyFromTheStealthRestorationSource|FullyQualifiedName~PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation'
           python -m tests.native_grid_gesture_consumer
 
       - name: Retain original Grid gesture observations and wires
