@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
@@ -20,8 +19,7 @@ internal sealed partial class NetCoreDbgSession
     private PassiveStockAdapterStage? _passiveAdapterStage;
     private volatile bool _passiveAdapterStopped;
 
-    internal static bool SupportsProcessBoundAttach => OperatingSystem.IsWindows() ||
-        OperatingSystem.IsLinux() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+    internal static bool SupportsProcessBoundAttach => OperatingSystem.IsWindows() || LinuxClrAttachTarget.Supported;
 
     internal bool PassiveAdapterStopped => _passiveAdapterStopped;
 

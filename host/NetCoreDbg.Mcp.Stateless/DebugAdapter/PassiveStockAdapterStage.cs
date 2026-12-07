@@ -45,6 +45,14 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         .. ManagedDependencies,
     ];
 
+    private static readonly Component[] LinuxArm64Package =
+    [
+        new("netcoredbg", 2403976, "d2ea6a92951c1e7db6554568000c43017f4e5328cbb1157e92d7e9fef7ae198e"),
+        new("libdbgshim.so", 313136, "d5a795efac5db08c9a7485a33a03ec40335caa71e239f35557faebcbbb0a2b15"),
+        new("ManagedPart.dll", 54784, "7cde88a436db711be6158e2f7fbf1b055f395baf73e85cc2cc5db9ee72105d47"),
+        .. ManagedDependencies,
+    ];
+
     private const UnixFileMode OwnerDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private readonly List<string> _files = [];
     private readonly List<FileStream> _windowsReadGuards = [];
@@ -69,6 +77,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         {
             "win64" => WindowsPackage,
             "linux-amd64" => LinuxPackage,
+            "linux-arm64" => LinuxArm64Package,
             _ => null,
         };
         return package is null ? null : TryCreatePinned(debuggerPath, package, cancellationToken);
