@@ -8,5 +8,5 @@ internal static class NativeUiReadContract
         NativeUiSelectionContract.ToolSelectedItem;
 
     internal static bool SupportsObservation(string name) => Supports(name) ||
-        name is NativeTextObservation.Extract or NativeTextObservation.State;
+        name is NativeTextObservation.Extract or NativeTextObservation.State or NativeUiGridContract.ToolGrid;
 }

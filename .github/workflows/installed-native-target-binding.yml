@@ -11,6 +11,7 @@ on:
         options:
           [
             binding,
+            helper-owner-drain,
             raster-formats,
             raster-admission,
             raster-evidence,
@@ -44,9 +45,16 @@ jobs:
             8.0.x
             10.0.x
       - uses: actions/setup-python@v6
+        if: inputs.journey != 'helper-owner-drain'
         with:
           python-version: "3.12"
+      - name: Check mux holder recovery around owned UI helper cleanup
+        if: inputs.journey == 'helper-owner-drain'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release
+          --filter 'FullyQualifiedName~LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement|FullyQualifiedName~StopDebug_RealUiHelperDrainRetainsOwnerUntilRetry' --nologo
       - name: Build and exercise the standalone bundle on the runner desktop
+        if: inputs.journey != 'helper-owner-drain'
         shell: pwsh
         env:
           JOURNEY: ${{ inputs.journey || 'binding' }}

@@ -25,6 +25,8 @@ internal sealed partial class NativeSceneSessionBinding
             return kind == UiActionKind.Invoke ? Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED")) :
                 ActOnOriginalRootAsync(bridgePath, target, kind, selector, selectedWindow, SameSession, cancellationToken);
 
+        if (kind == UiActionKind.Realize || NativeUiActionContract.IsGridAction(kind))
+            return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedUnavailable));
         if (!TryGetBoundWindowHandle(out var hwnd))
             return Task.FromResult(NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE"));
         bool Current() => SameSession() && TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
@@ -64,7 +66,18 @@ internal sealed partial class NativeSceneSessionBinding
         }
         bool Current() => sameSession() && root.Target.Equals(target) &&
             GetWindowThreadProcessId(new IntPtr(root.Handle), out var pid) != 0 && pid == (uint)target.ProcessId;
-        if (!Current() || !NativeUiFallbackDiscovery.SelectedWindowHolds(selectedWindow, root.Handle, root.RuntimeId))
+        if (!Current()) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
+        if (NativeUiActionContract.IsGridAction(kind) && selectedWindow is not null)
+        {
+            if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selectedWindow, out var selectedHwnd, out var selectedId))
+                return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
+            bool SelectedCurrent() => Current() && GetWindowThreadProcessId(new IntPtr(selectedHwnd), out var owner) != 0 &&
+                owner == (uint)target.ProcessId;
+            if (!SelectedCurrent()) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
+            return await _uiInvoke.ActAsync(bridgePath, target, selectedHwnd, selectedId, kind, selector, SelectedCurrent, token)
+                .ConfigureAwait(false);
+        }
+        if (!NativeUiFallbackDiscovery.SelectedWindowHolds(selectedWindow, root.Handle, root.RuntimeId))
             return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
         return await _uiInvoke.ActAsync(bridgePath, target, root.Handle, root.RuntimeId, kind, selector, Current, token).ConfigureAwait(false);
     }

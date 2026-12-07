@@ -70,6 +70,28 @@ internal static class NativeOwnedPointer
         GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
     internal static bool IsWithin(nint child, nint root) => GetAncestor(child, 2) == root;
 
+    internal static T? PinSelectorPoint<T>(Rectangle bounds, Point initial, bool allowInterior,
+        Func<Point, (T? Pin, bool DifferentHit)> check) where T : class
+    {
+        var (pin, differentHit) = check(initial);
+        if (pin is not null || !allowInterior || !differentHit) return pin;
+
+        var insetX = Math.Max(1, bounds.Width / 8);
+        var insetY = Math.Max(1, bounds.Height / 8);
+        ReadOnlySpan<Point> candidates = stackalloc Point[]
+        {
+            new(bounds.Left + insetX, initial.Y), new(bounds.Right - 1 - insetX, initial.Y),
+            new(initial.X, bounds.Top + insetY), new(initial.X, bounds.Bottom - 1 - insetY),
+        };
+        foreach (var point in candidates)
+        {
+            if (point == initial || point.X <= bounds.Left || point.X >= bounds.Right - 1 ||
+                point.Y <= bounds.Top || point.Y >= bounds.Bottom - 1) continue;
+            if (check(point).Pin is { } candidate) return candidate;
+        }
+        return null;
+    }
+
     internal enum InvokeCapability { Disallowed, Absent, Present }
 
     internal static InvokeCapability ReadInvokeCapability<TPattern>(Func<object?> readCurrent, out TPattern? pattern) where TPattern : class

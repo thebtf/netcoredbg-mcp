@@ -191,7 +191,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
-        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, TimeSpan scheduledWait = default)
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
@@ -241,7 +241,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             if (!TryFinishRetainedCleanup())
                 return Refused("CLEANUP_UNCONFIRMED");
             operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            operation.CancelAfter(operationTimeout);
+            if (!callerOwnsDeadline) operation.CancelAfter(operationTimeout);
             completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _activeCancellation = operation;
             _activeCompletion = completion;
@@ -404,6 +404,12 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         lock (_gate)
             if (_activeCompletion is not null || !TryFinishRetainedCleanup())
                 throw new InvalidOperationException("Owned UI helper cleanup is unconfirmed.");
+    }
+
+    internal bool TryClearRetainedHelper()
+    {
+        lock (_gate)
+            return _pendingCleanup is null || (_pendingDrains.IsCompletedSuccessfully && TryFinishRetainedCleanup());
     }
 
     private bool IsRetired()

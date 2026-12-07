@@ -33,17 +33,17 @@ internal sealed partial class NativeUiInvokeBridgeClient
         }
 
         var dispatchStarted = false;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_timeout);
+        var grid = NativeUiActionContract.IsGridActionRequest(request);
+        var maximumBytes = grid ? NativeUiGridContract.MaximumActionResponseBytes : MaximumActionFrameBytes;
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(authorizationNonce);
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-            await _pipe.ConnectAsync(deadline.Token).ConfigureAwait(false);
-            await WriteRequestAsync(authorizationNonce, correlationId, request, deadline.Token).ConfigureAwait(false);
-            var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
+            await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
+            var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, cancellationToken, maximumBytes)
                 .ConfigureAwait(false);
-            TraceSelectionRefusal(request, prepared);
+            TraceProviderRefusal(request, prepared);
             var status = NativeUiActionContract.ReadStatus(prepared);
             if (status is "refused" or "blocked" || (status == "failed" && NativeUiActionContract.ReadMessage(prepared) is { Length: > 0 }))
                 return prepared;
@@ -54,10 +54,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
             // Preparation cannot dispatch. Authorize the commit only after the potentially
             // slow UIA reads, and name the prepared element so the commit cannot be replayed
             // against a different one.
-            deadline.Token.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             if (!authorizeDispatch())
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
-            deadline.Token.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             dispatchStarted = true;
             await WriteRequestAsync(
                 authorizationNonce,
@@ -68,11 +68,11 @@ internal sealed partial class NativeUiInvokeBridgeClient
                     ["elementRuntimeId"] = new JsonArray(
                         elementRuntimeId.Select(value => (JsonNode)JsonValue.Create(value)!).ToArray()),
                 },
-                deadline.Token).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(false);
 
-            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
+            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, cancellationToken, maximumBytes)
                 .ConfigureAwait(false);
-            TraceSelectionRefusal(request, response);
+            TraceProviderRefusal(request, response);
             return NativeUiActionContract.ReadStatus(response) switch
             {
                 "succeeded" when response["result"] is JsonObject => response,
@@ -81,8 +81,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
                 _ => Unknown(),
             };
         }
-        catch (Exception)
+        catch (Exception error)
         {
+            if (grid && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                Console.Error.WriteLine($"native-ui-grid: {(dispatchStarted ? "commit" : "prepare")} {error.GetType().Name}");
             // A partial commit write, cancellation, lost reply or provider exception can hide
             // a completed action; only a failure before the commit write is a refusal.
             return dispatchStarted ? Unknown() : Refused(NativeUiActionContract.RefusedTargetChanged);
@@ -94,12 +96,12 @@ internal sealed partial class NativeUiInvokeBridgeClient
     }
 
     private async Task<JsonObject> ReadActionResponseAsync(string nonce, string correlationId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, int maximumBytes)
     {
         var header = new byte[sizeof(int)];
         await _pipe.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
-        if (length is < 1 or > MaximumActionFrameBytes)
+        if (length < 1 || length > maximumBytes)
             throw new InvalidDataException("The action helper response frame is invalid.");
         var payload = new byte[length];
         await _pipe.ReadExactlyAsync(payload, cancellationToken).ConfigureAwait(false);
@@ -114,13 +116,13 @@ internal sealed partial class NativeUiInvokeBridgeClient
         return response;
     }
 
-    private static void TraceSelectionRefusal(JsonObject request, JsonObject reply)
+    private static void TraceProviderRefusal(JsonObject request, JsonObject reply)
     {
-        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1" ||
-            NativeUiActionContract.ReadText(request, "action") != "select_items" ||
-            NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
-            return;
+        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1") return;
+        var action = NativeUiActionContract.ReadText(request, "action");
         var stage = NativeUiActionContract.ReadText(reply, "stage");
+        if (action != "select_items" || NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
+            return;
         if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "aggregate-read" or
             "row-container-pattern" or "row-container-provider-pid-unreadable" or
             "row-container-provider-other-process" or "row-container-provider-other-element" or

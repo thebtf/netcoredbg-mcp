@@ -222,6 +222,8 @@ internal sealed class PointerScene
             ["focusChanges"] = _focusChanges,
             ["mouseOverTarget"] = _button.IsMouseOver,
             ["buttonPoint"] = _button.IsLoaded && PresentationSource.FromVisual(_button) is not null ? ButtonPoint() : null,
+            ["buttonBounds"] = _nonInvoke is not null && _button.IsLoaded && PresentationSource.FromVisual(_button) is not null
+                ? ButtonBounds() : null,
             ["scrollOffset"] = _scroll.VerticalOffset,
             ["scrollExtent"] = _scroll.ScrollableHeight,
             ["scrollViewport"] = _scroll.ViewportHeight,
@@ -232,6 +234,17 @@ internal sealed class PointerScene
     }
 
     private JsonObject ButtonPoint() => ControlPoint(_button);
+
+    private JsonObject ButtonBounds()
+    {
+        var start = _button.PointToScreen(new Point(0, 0));
+        var end = _button.PointToScreen(new Point(_button.ActualWidth, _button.ActualHeight));
+        return new JsonObject
+        {
+            ["left"] = (int)Math.Round(start.X), ["top"] = (int)Math.Round(start.Y),
+            ["right"] = (int)Math.Round(end.X), ["bottom"] = (int)Math.Round(end.Y),
+        };
+    }
 
     private static JsonObject ControlPoint(FrameworkElement control)
     {

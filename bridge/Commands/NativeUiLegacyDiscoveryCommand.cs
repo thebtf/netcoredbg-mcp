@@ -110,6 +110,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiPropertyContract.ToolText => ObserveText(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiGridContract.ToolGrid => ObserveGrid(boundProcessId, windows, scope, envelope.Arguments),
                 NativeTextObservation.Extract or NativeTextObservation.State => ObserveTextField(envelope.Tool, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
@@ -192,6 +193,9 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         {
             return false;
         }
+
+        if (tool == NativeUiGridContract.ToolGrid && (selectedWindow is null || !NativeUiGridContract.IsReadObservation(arguments)))
+            return false;
 
         envelope = new LegacyDiscoveryEnvelope(tool, identity, hwnd, arguments, selectedWindow);
         return true;
@@ -543,7 +547,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         }
         var boundary = new NativeRootBoundary(windows, root);
         var walk = DiscoveryWalk.For(windows.Count);
-        var scope = rootId is null || StringComparer.Ordinal.Equals(rootId, root.AutomationId) ? root :
+        var scope = rootId is null || MatchesSelectedRootIdentity(root, rootId) ? root :
             FirstBoundMatch(root, rootId, null, null, pid, boundary, walk, requireUnique: true, requireReadable: true);
         if (scope is null) return null;
         if (selector.Count != 0)
@@ -1360,6 +1364,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 $"Element not found. Search: {ElementCommands.DescribeSearch(new JsonObject { ["xpath"] = xpath })}");
     }
 
+    private static bool MatchesSelectedRootIdentity(AutomationElement root, string rootId) =>
+        StringComparer.Ordinal.Equals(SafeText(() => root.Properties.AutomationId.ValueOrDefault), rootId) ||
+        StringComparer.Ordinal.Equals(SafeText(() => root.Name), rootId);
+
     private static string? ResolveSearchRoot(
         WindowScope scope, string? rootId, int pid, List<AutomationElement> windows, out AutomationElement root,
         out string? error, bool releasedFocusError = false)
@@ -1368,9 +1376,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         error = null;
         if (rootId is null)
             return null;
-        if (string.Equals(SafeText(() => scope.Root.Properties.AutomationId.ValueOrDefault), rootId,
-                StringComparison.Ordinal) ||
-            string.Equals(SafeText(() => scope.Root.Name), rootId, StringComparison.Ordinal))
+        if (MatchesSelectedRootIdentity(scope.Root, rootId))
         {
             return null;
         }
