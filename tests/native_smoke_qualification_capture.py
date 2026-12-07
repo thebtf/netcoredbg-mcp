@@ -24,6 +24,8 @@ from .installed_python_reference import DIGEST, REFERENCE, RELEASE
 from .native_expression_family import consumer_family, family_empty
 from .native_install_journey import private_env
 from .native_instrumentation_runner import FIXTURE as TRACE_FIXTURE
+from .native_smoke_app_diagnostics import exercise_declared_diagnostics
+from .native_value_runner import FIXTURE as VALUE_FIXTURE
 from .native_smoke_plan_replay import replay_extra_files, replay_plan_files
 from .native_smoke_probe_profiles import RUN_PROBE, VALIDATE_PROBE
 
@@ -32,6 +34,7 @@ MODULE = "tests.native_smoke_qualification_capture"
 SIDES = ("candidate", "reference")
 SCENARIOS = ("plan-files", "plan-file-supplement", state.PROBE_PROFILES, state.PROBE_GUARD,
              state.PLAN_SOURCE_RETENTION, "direct-plan", "debug-preflight")
+OPERATION_SCENARIOS = ("declared-diagnostics", "named-v1")
 TOOLS = (plans.VALIDATE, plans.RUN, state.DIRECT, VALIDATE_PROBE, RUN_PROBE)
 
 
@@ -219,13 +222,17 @@ async def exercise_extra_files(peer, project: Path, archive: Path, record: dict)
                 raise outcome
 
 
-async def observe_extra_files(side: str, entry: Path, adapter: Path, work: Path, archive: Path) -> None:
+async def observe_extra_files(side: str, entry: Path, adapter: Path, work: Path, archive: Path,
+                              *, declared=False) -> None:
     project = work / "project"
+    cwd = project / "consumer" if declared else work
     project.mkdir(parents=True)
+    if declared:
+        cwd.mkdir()
     archive.mkdir()
     env = pair.environment(work, entry, adapter)
     command = [str(entry)]
-    record = {"rows": {}, "issues": [], "cleanup": {}, "cwd": str(work), "project": str(project), "command": command}
+    record = {"rows": {}, "issues": [], "cleanup": {}, "cwd": str(cwd), "project": str(project), "command": command}
     frames = []
     try:
         if side == "candidate":
@@ -237,7 +244,7 @@ async def observe_extra_files(side: str, entry: Path, adapter: Path, work: Path,
         command.extend(("--project", str(project)))
         owned = plans.Owned(entry, adapter, project / "unused-debuggee.dll")
         with (archive / "stderr.txt").open("xb") as stderr:
-            process = await asyncio.create_subprocess_exec(*command, cwd=work, env=env, stdin=-1, stdout=-1,
+            process = await asyncio.create_subprocess_exec(*command, cwd=cwd, env=env, stdin=-1, stdout=-1,
                                                            stderr=stderr, limit=4 * 1024 * 1024, **plans.spawn_options())
             sampler = None
             try:
@@ -255,7 +262,8 @@ async def observe_extra_files(side: str, entry: Path, adapter: Path, work: Path,
                     install.require({plans.VALIDATE, plans.RUN, plans.RESULT, plans.STATE} <= set(tools),
                                     "missing required public tools")
                     record["before"] = await plans.idle(peer)
-                    await exercise_extra_files(peer, project, archive, record)
+                    exercise = exercise_declared_diagnostics if declared else exercise_extra_files
+                    await exercise(peer, project, archive, record)
                     record["after"] = await plans.idle(peer)
                     install.require(not peer.late_replies, "uncorrelated late public replies")
             finally:
@@ -297,8 +305,23 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
                 witness = work / side / "project" / name
                 if witness.is_file():
                     shutil.copyfile(witness, archive / side / name)
-    elif scenario == "plan-file-supplement":
-        await observe_extra_files(side, entry, adapter, work / side, archive / side)
+    elif scenario in ("plan-file-supplement", "declared-diagnostics"):
+        await observe_extra_files(side, entry, adapter, work / side, archive / side,
+                                  declared=scenario == "declared-diagnostics")
+    elif scenario == "named-v1":
+        from . import native_value_runner as values
+
+        directory = work / side
+        directory.mkdir()
+        source = Path(identity["valueFixture"]["project"]).with_name("Program.cs")
+        marker, = (i for i, line in enumerate(source.read_text(encoding="utf-8-sig").splitlines(), 1)
+                   if line.endswith("// NCD040_VALUE_STOP"))
+        env = private_env(directory, identity["platform"], sdk, entry, side == "candidate")
+        if side == "candidate":
+            pair.require_no_python(env)
+        await values.observe(side, entry, adapter, env, directory, archive / side,
+                             Path(identity["valueFixture"]["program"]), source, marker,
+                             smoke_evaluation="named-v1")
     elif scenario == "debug-preflight":
         cwd = work / side
         cwd.mkdir()
@@ -344,13 +367,14 @@ def file_row_errors(rows: dict) -> dict:
             for name, row in rows.items()}
 
 
-def capture(platform: str, stamp: dict, root: Path) -> int:
+def capture(platform: str, stamp: dict, root: Path, *, operations: bool) -> int:
     install.require(not root.exists(), "this hosted attempt already has an install directory")
     evidence = root / "evidence"
     manifest = {**stamp, "scenarios": {}, "failures": []}
     failures = manifest["failures"]
     try:
-        prepared, inputs = install.prepare(platform, output.FIXTURE)
+        fixture = VALUE_FIXTURE if operations else output.FIXTURE
+        prepared, inputs = install.prepare(platform, fixture)
         install.require(root == prepared and inputs["sourceSha"] == stamp["sourceSha"], "install identity changed")
         stock_dir = root / "stock-input"
         stock_dir.mkdir()
@@ -366,15 +390,16 @@ def capture(platform: str, stamp: dict, root: Path) -> int:
         install.require(install.archive_member(stock_archive, stock_member) == stock_digest,
                         "stock adapter is not the published archive member")
         project = Path(inputs["project"])
-        program = project.parent / "bin/Debug/net8.0" / f"{output.FIXTURE}.dll"
+        program = project.parent / "bin/Debug/net8.0" / f"{fixture}.dll"
+        fixture_key = "valueFixture" if operations else "outputFixture"
         identity = {**stamp, **inputs, "wheelSha256": wheel_digest, "referenceReleaseCommit": RELEASE,
                     "referenceVersion": "0.23.17", "referenceEntrySha256": pair.sha256(Path(inputs["reference"])),
                     "stockRelease": pair.STOCK_RELEASE, "stockAdapter": str(stock), "stockAdapterSha256": stock_digest,
                     "stockArchive": str(stock_archive), "stockArchiveSha256": pinned_archive,
                     "stockArchiveMember": stock_member, "stockArchiveMemberSha256": stock_digest,
-                    "outputFixture": retained_fixture(project, program, evidence / "output-fixture")}
+                    fixture_key: retained_fixture(project, program, evidence / ("value-fixture" if operations else "output-fixture"))}
         pair.save(evidence / "identity.json", identity)
-        for scenario in SCENARIOS:
+        for scenario in OPERATION_SCENARIOS if operations else SCENARIOS:
             archive = evidence / "scenarios" / scenario
             archive.mkdir(parents=True)
             (root / "work" / scenario).mkdir(parents=True)
@@ -392,7 +417,8 @@ def capture(platform: str, stamp: dict, root: Path) -> int:
                     report = load(archive / f"{side}-worker.json")
                     cell.update(report)
                     cell["familyEmpty"] = family_empty(platform, report["processFamily"])
-                    observation = load(path / ("observation.json" if scenario == "debug-preflight" else "observations.json"))
+                    singular = scenario in ("debug-preflight", "named-v1")
+                    observation = load(path / ("observation.json" if singular else "observations.json"))
                     rows = observation.get("rows", {})
                     cell.update(rows=list(rows or observation.get("calls", {})), issues=observation.get("issues", []),
                                 rowErrors=file_row_errors(rows),
@@ -414,10 +440,11 @@ def capture(platform: str, stamp: dict, root: Path) -> int:
         if evidence.is_dir():
             try:
                 manifest["profiles"] = locate_profiles(manifest["scenarios"], evidence, failures)
-                manifest["missingResponses"] = {
-                    profile: missing for profile, peers in manifest["profiles"].items()
-                    if (missing := [side for side, hits in peers.items() if not any(hit["responseObserved"] for hit in hits)])
-                }
+                if not operations:
+                    manifest["missingResponses"] = {
+                        profile: missing for profile, peers in manifest["profiles"].items()
+                        if (missing := [side for side, hits in peers.items() if not any(hit["responseObserved"] for hit in hits)])
+                    }
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 failures.append(f"profile indexing: {error_text(exc)}")
             pair.save(evidence / "manifest.json", manifest)
@@ -427,6 +454,7 @@ def capture(platform: str, stamp: dict, root: Path) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=tuple(pair.HOSTS))
+    parser.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
     parser.add_argument("--observe", nargs=2, metavar=("SCENARIO", "SIDE"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = install.admit(args.platform)
@@ -435,13 +463,13 @@ def main() -> int:
                            owned_children=1)
     if args.observe:
         scenario, side = args.observe
-        if scenario not in SCENARIOS or side not in SIDES:
+        if scenario not in (*SCENARIOS, *OPERATION_SCENARIOS) or side not in SIDES:
             parser.error("unknown capture worker cell")
         identity = load(root / "evidence" / "identity.json")
         install.require(all(identity[key] == stamp[key] for key in ("sourceSha", "platform", "runId", "attempt")),
                         "worker identity differs from the installed capture")
         return observe_worker(root, identity, scenario, side)
-    return capture(args.platform, stamp, root)
+    return capture(args.platform, stamp, root, operations=args.operations)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 from uuid import uuid4
@@ -410,6 +411,119 @@ async def inspect_running_smoke_evaluation(wire, witness, source):
     return result
 
 
+NAMED_V1_OPERATIONS = ("debug.evaluate", "process.registry.count", "debug.stop", "process.registry.count")
+
+
+def require_named_v1_smoke(result, *, side, target_value, thread, frame, registry_pids):
+    require(result["status"] == "PASS" and type(result["action_count"]) is int and result["action_count"] == 4
+            and result["failed_assertions"] == [], f"Named v1 plan did not pass all four assertions: {result}")
+    steps = result["completed_steps"]
+    require([(step["phase"], step["name"], step["status"]) for step in steps] ==
+            [("assertion", name, "PASS") for name in NAMED_V1_OPERATIONS], "Wrong ordered named assertions")
+    evaluated, before, stop, after = (step["result"] for step in steps)
+    actual = str(target_value + 1)
+    # v0.23.17 reads the current stopped frame and ignores selector arguments.
+    # The candidate retains the exact frame ID inside result and mirrors positive IDs outside.
+    inner_selector = {"thread_id": thread, "frame_id": frame} if side == "candidate" else {}
+    outer_selector = {key: value for key, value in inner_selector.items() if value > 0}
+    inner = evaluated["result"]
+    expected = {"status": "PASS", "value": actual, "type": "int", **outer_selector,
+                "result": {"result": actual, "type": "int", "variablesReference": 0, **inner_selector}}
+    require(evaluated == expected and type(inner["variablesReference"]) is int
+            and all(type(evaluated[key]) is int for key in outer_selector)
+            and all(type(inner[key]) is int for key in inner_selector),
+            f"The {side} evaluation did not bind the stopped local to its public result: {evaluated}")
+    rows = before["alive"]
+    require(before["status"] == "PASS" and type(before["count"]) is int and before["count"] == len(rows) == len(registry_pids)
+            and type(before["remaining_owners"]) is int and before["remaining_owners"] == 1
+            and all(row["alive"] is True and type(row["pid"]) is int for row in rows)
+            and {(row["role"], row["pid"]) for row in rows} == set(registry_pids.items()),
+            f"The pre-stop count did not report the original registry identities: {before}")
+    require(stop == {"status": "PASS", "mode": "graceful", "result": {"success": True}}
+            and stop["result"]["success"] is True, f"The named graceful stop returned the wrong receipt: {stop}")
+    require(after == {"status": "PASS", "count": 0, "alive": [], "remaining_owners": 0}
+            and type(after["count"]) is type(after["remaining_owners"]) is int,
+            f"The named stop did not leave an empty registry: {after}")
+    require(result["cleanup"] == {"status": "PASS", "attempted": ["runtime_smoke_reset"], "failures": [],
+                                 "restored_files": [], "debug_stop": None, "reset_failures": [],
+                                 "remaining_runtime_smoke_state": {"instrumentation_groups": [], "output_checkpoints": []}},
+            f"Expected exact cleanup without another stop: {result['cleanup']}")
+
+
+async def inspect_named_v1_smoke(wire, witness, source, marker, adapter, out, *, side):
+    selected, _ = await select_value_frame(wire, witness, source, marker)
+    stopped = data(await wire.tool("named-v1-context", "get_stop_context", include_output_tail=0), state="stopped")
+    thread, frame = stopped["threadId"], selected["id"]
+    require(stopped["reason"] == "breakpoint" and type(thread) is int and thread > 0 and type(frame) is int
+            and stopped["frames"][0]["id"] == frame, "The fixture breakpoint lost its stopped thread or Inspect frame")
+    frames = data(await wire.tool("named-v1-thread-frames", "get_call_stack", thread_id=thread, levels=32), state="stopped")["frames"]
+    require(only(frames, "name", selected["name"])["id"] == frame, "The Inspect frame was not unique on the stopped thread")
+    raw_before = witness.path.read_bytes()
+    target = witness.target
+    target_value = only(fixture_rows(raw_before, witness.nonce, target, closed=True), "phase", "before")["value"]
+    require(only(stopped["locals"], "name", "selectedValue")["value"] == str(target_value) == "41",
+            "The original stopped local disagrees with the fixture bytes")
+
+    family = witness.family
+    witness.sample()
+    adapter_identity, = family.current_adapters(str(adapter))
+    originals = {"target": target, "stockAdapter": adapter_identity}
+    registry_pids = {"debuggee": target[0]}
+    if side == "candidate" and os.name == "posix":
+        guardian = family.process(adapter_identity[0]).ppid()
+        originals["adapterGuardian"] = (guardian, family.process(guardian).create_time())
+        require(originals["adapterGuardian"] in family.seen, "The registry guardian was not an observed stock-adapter parent")
+        registry_pids["adapter_guardian"] = guardian
+    else:
+        registry_pids["netcoredbg"] = adapter_identity[0]
+
+    def alive(identity):
+        pid, birth = identity
+        try:
+            process = family.process(pid)
+            return process.create_time() == birth and process.status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            return False
+
+    plan = {"schema": "netcoredbg.runtime_smoke.v1", "assertions": [
+        {"name": name, "args": args} for name, args in zip(NAMED_V1_OPERATIONS, (
+            {"expression": "selectedValue + 1", "thread_id": thread, "frame_name": selected["name"]},
+            {}, {"mode": "graceful"}, {},
+        ), strict=True)
+    ]}
+    validated = data(await wire.tool("named-v1-validate", "runtime_smoke_validate_plan", plan=plan), state="stopped")
+    require(validated["status"] == "PASS" and validated["can_run"] is True and validated["validation_errors"] == []
+            and not any(field in validated for field in ("run_id", "completed_steps", "action_count", "cleanup")),
+            f"Validation did not return a validate-only v1 receipt: {validated}")
+    after_validation = data(await wire.tool("named-v1-validated-context", "get_stop_context", include_output_tail=0), state="stopped")
+    require(after_validation["threadId"] == thread and after_validation["reason"] == "breakpoint"
+            and after_validation["frames"][0] == stopped["frames"][0]
+            and only(after_validation["locals"], "name", "selectedValue") == only(stopped["locals"], "name", "selectedValue")
+            and all(alive(identity) for identity in originals.values()) and witness.path.read_bytes() == raw_before,
+            "Validation changed the original stopped frame, local, fixture bytes or debugger lifetime")
+
+    async with family.monitor_shutdown():
+        reply = await wire.tool("named-v1-result", "run_runtime_smoke", plan=plan)
+    raw_after = witness.path.read_bytes()
+    after_liveness = {role: alive(identity) for role, identity in originals.items()}
+    finish_exists = witness.path.with_suffix(".finish").exists()
+    family_complete = family.sample(witness.program)
+    stdin_open = not wire.process.stdin.is_closing() and wire.process.returncode is None
+    save(out / "named-v1.json", {"identities": originals, "registryPids": registry_pids,
+         "threadId": thread, "frameId": frame, "frameName": selected["name"], "localValue": target_value,
+         "validationRequestId": wire.calls["named-v1-validate"], "resultRequestId": wire.calls["named-v1-result"],
+         "witnessBeforeHex": raw_before.hex(), "witnessAfterHex": raw_after.hex(),
+         "aliveBeforeEof": after_liveness, "familyCompleteBeforeEof": family_complete,
+         "stdinOpen": stdin_open, "finishMarkerExists": finish_exists})
+    result = data(reply, state="idle")
+    require(stdin_open and family_complete and not any(after_liveness.values()) and family.current_targets() == [target]
+            and family.current_adapters(str(adapter)) == [adapter_identity],
+            "The original stopped target, stock adapter or its owner did not drain before EOF without replacement")
+    require(raw_after == raw_before and not finish_exists, "The named plan advanced the fixture or used a separate finish signal")
+    require_named_v1_smoke(result, side=side, target_value=target_value, thread=thread, frame=frame, registry_pids=registry_pids)
+    return result
+
+
 async def observe(side, entry, adapter, environment, cwd, out, program, source, marker, *, smoke_evaluation=None):
     family = Family()
     nonce = uuid4().hex
@@ -432,6 +546,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             family.begin()
             if smoke_evaluation == "running":
                 evaluation = await inspect_running_smoke_evaluation(wire, witness, source)
+            elif smoke_evaluation == "named-v1":
+                evaluation = await inspect_named_v1_smoke(wire, witness, source, marker, adapter, out, side=side)
             elif smoke_evaluation == "stopped":
                 evaluation = await inspect_smoke_evaluation(wire, witness, source, marker)
             elif smoke_evaluation in ("nested", "nested-diagnostic"):
@@ -510,7 +626,7 @@ async def capture_stock(root, inputs, evidence, *, smoke_evaluation=None):
             failures.append(str(exc))
     save(evidence / "summary.json", {"card": "NCD-044" if smoke_evaluation else "NCD-040",
          "diagnostic": {"running": "smoke-running-evaluation", "stopped": "smoke-evaluation", "nested": "nested-oracles",
-                        "nested-diagnostic": "nested-diagnostic"}.get(smoke_evaluation, "stock-values"),
+                        "nested-diagnostic": "nested-diagnostic", "named-v1": "smoke-named-v1"}.get(smoke_evaluation, "stock-values"),
          "failures": failures,
          ("smokeEvaluations" if smoke_evaluation else "runningEvaluations"): evaluations, "receipt": None})
     require(not failures, "; ".join(failures))
@@ -545,6 +661,8 @@ if __name__ == "__main__":
                          help="Compare nested smoke sources on one original stopped Windows target")
     journey.add_argument("--smoke-nested-diagnostic", dest="smoke_evaluation", action="store_const", const="nested-diagnostic",
                          help="Compare only the nested app diagnostic on the original stopped Windows target")
+    journey.add_argument("--smoke-named-v1", dest="smoke_evaluation", action="store_const", const="named-v1",
+                         help="Compare the named v1 stopped evaluation and graceful registry shutdown")
     args = parser.parse_args()
     if args.smoke_evaluation in ("nested", "nested-diagnostic") and args.platform != "windows-x64":
         parser.error("The nested oracle stock launch proof requires Windows x64")

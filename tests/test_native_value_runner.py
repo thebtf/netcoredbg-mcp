@@ -7,7 +7,7 @@ import pytest
 
 from .native_inspection_runner import InspectionWire
 from .native_value_runner import (
-    NUMBERS, SMOKE_EVALUATION_PATH, fixture_rows, require_collection, require_object_depth,
+    NUMBERS, SMOKE_EVALUATION_PATH, fixture_rows, require_collection, require_named_v1_smoke, require_object_depth,
     require_running_smoke_evaluation, require_smoke_evaluation, require_snapshot_effect, running_evaluation_outcome,
 )
 
@@ -114,6 +114,50 @@ def test_running_smoke_requires_the_actual_calculation_and_a_successful_run(muta
         result["status"] = "BLOCKED"
     with pytest.raises(ValueError):
         require_running_smoke_evaluation(result, "137")
+
+
+@pytest.mark.parametrize(("side", "adapter_role", "frame"), [
+    ("reference", "netcoredbg", 8), ("candidate", "netcoredbg", 8), ("candidate", "adapter_guardian", 0),
+])
+def test_named_v1_smoke_rejects_false_positive_receipts(side, adapter_role, frame):
+    nested_selectors = {"thread_id": 4, "frame_id": frame} if side == "candidate" else {}
+    visible_selectors = {key: value for key, value in nested_selectors.items() if value > 0}
+    evaluation = {"status": "PASS", "value": "42", "type": "int", **visible_selectors,
+                  "result": {"result": "42", "type": "int", "variablesReference": 0, **nested_selectors}}
+    rows = [{"pid": pid, "role": role, "alive": True, "program": None, "session_id": "owned", "registered_at": 1.0}
+            for role, pid in ((adapter_role, 7001), ("debuggee", 7002))]
+    before = {"status": "PASS", "count": 2, "alive": rows, "remaining_owners": 1}
+    stop = {"status": "PASS", "mode": "graceful", "result": {"success": True}}
+    after = {"status": "PASS", "count": 0, "alive": [], "remaining_owners": 0}
+    cleanup = {"status": "PASS", "attempted": ["runtime_smoke_reset"], "failures": [],
+               "restored_files": [], "debug_stop": None, "reset_failures": [],
+               "remaining_runtime_smoke_state": {"instrumentation_groups": [], "output_checkpoints": []}}
+    steps = [{"phase": "assertion", "name": name, "status": "PASS", "result": value}
+             for name, value in (("debug.evaluate", evaluation), ("process.registry.count", before),
+                                 ("debug.stop", stop), ("process.registry.count", after))]
+    result = {"status": "PASS", "action_count": 4, "failed_assertions": [], "completed_steps": steps, "cleanup": cleanup}
+    args = {"side": side, "target_value": 41, "thread": 4, "frame": frame,
+            "registry_pids": {adapter_role: 7001, "debuggee": 7002}}
+    require_named_v1_smoke(result, **args)
+
+    for obj, key, wrong, diagnostic in (
+        (steps[1], "name", "process_registry_count", "ordered named assertions"),
+        (evaluation["result"], "result", "41", "stopped local"),
+        (evaluation["result"], "variablesReference", False, "stopped local"),
+        (rows[0], "pid", 9999, "original registry identities"),
+        (before, "remaining_owners", 0, "original registry identities"),
+        (stop, "mode", "force", "graceful stop"),
+        (after, "remaining_owners", 1, "empty registry"),
+        (cleanup, "debug_stop", stop, "exact cleanup"),
+    ):
+        original = obj[key]
+        obj[key] = wrong
+        with pytest.raises(ValueError, match=diagnostic):
+            require_named_v1_smoke(result, **args)
+        obj[key] = original
+    wrong_side = "candidate" if side == "reference" else "reference"
+    with pytest.raises(ValueError, match="stopped local"):
+        require_named_v1_smoke(result, **{**args, "side": wrong_side})
 
 
 def test_ignoring_nondefault_collection_sample_cannot_pass_even_with_correct_statistics():

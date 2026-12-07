@@ -255,3 +255,85 @@ async def exercise_directory_poll(call, project: Path, evidence: Path):
         require_directory_poll_result(result, directory, since, run_id=run_id, winner=winner)
     finally:
         save(evidence / "diagnostic-directory-observations.json", proof)
+
+
+async def exercise_declared_diagnostics(peer, project: Path, archive: Path, record: dict) -> None:
+    from . import native_smoke_plan_files as smoke
+    from .native_smoke_state_matrix import watch_relative_payloads
+
+    cwd = project / "consumer"
+    report_directory = cwd / "external-reports"
+    report = report_directory / "diagnostic-report.json"
+    ignored = cwd / "ignored" / report.name
+    project_decoy = project / report_directory.name / report.name
+    literal = cwd / "snapshots" / "diagnostic-latest.json"
+    literal_decoy = literal.with_name("diagnostic-newer.json")
+    paths = {"report": report, "ignored": ignored, "project-decoy": project_decoy,
+             "literal": literal, "literal-decoy": literal_decoy}
+    markers = {label: uuid4().hex for label in paths}
+    evidence = archive / "declared-inputs"
+    evidence.mkdir()
+    for label, path in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save(path, {"observations": [{"status": "PASS", "value": {"marker": markers[label]}}]})
+        copyfile(path, evidence / f"{label}.json")
+    os.utime(literal, (1_750_000_000, 1_750_000_000))
+    os.utime(literal_decoy, (1_750_000_001, 1_750_000_001))
+
+    declaration = {"evidence": {"directory": "external-reports", "path": "ignored/diagnostic-report.json"}}
+    app = {"kind": "app_diagnostics", "name": "declaration", "phase": "after", "schema": SCHEMA,
+           "app": {"name": "headless"}, "status": "PASS", "observations": [], "redaction": {"omit_fields": []},
+           "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32768}}
+    alias_probes = [{"kind": "file.json", "name": label, "phase": "after", "path": str(path),
+                     "path_expr": "$.observations[0].value.marker"}
+                    for label, path in (("latest-sibling", report.with_name("diagnostic-latest.json")), ("literal", literal))]
+    plan = {"schema": "netcoredbg.runtime_smoke.v2", "name": "declared-inputs", "diagnostics": {
+        "app_diagnostics": {"diagnostic_launch": declaration}}, "cases": [{"id": "declarations", "transitions": [
+        {"id": "read", "action": {"kind": "ui.noop"}, "settle": {"idle_ms": 0}, "probes": [app, *alias_probes]}]}]}
+    save(evidence / "plan.json", plan)
+    arguments = {"plan": plan}
+    observed = record["fileObservations"] = {}
+    rows = record["rows"]
+    with watch_relative_payloads(paths, observed) as poll:
+        async def monitor():
+            while True:
+                poll()
+                await asyncio.sleep(.02)
+
+        watcher = asyncio.create_task(monitor())
+        try:
+            ident, validation, _ = await smoke.call(peer, smoke.VALIDATE, arguments)
+            rows["declared/validate"] = {"requestId": ident, "opened": poll()}
+            require(not smoke.validation_error(validation, None) and not rows["declared/validate"]["opened"],
+                    "Declaration was not admitted without opening an artifact")
+            ident, admission, envelope = await smoke.call(peer, smoke.RUN, arguments)
+            row: dict = {"requestId": ident}
+            rows["declared/run"] = row
+            run_id = smoke.run_id_of(admission)
+            if run_id is None or smoke.validation_error(admission.get("validation") or {}, None):
+                raise ValueError("Declared diagnostic plan did not start")
+            next_actions = [action for action in envelope["next_actions"] if action.startswith("runtime_smoke_")]
+            require(next_actions == ["runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result",
+                                     "runtime_smoke_tail_events", "runtime_smoke_get_result", "runtime_smoke_stop"],
+                    "Missing actionable evidence or event read after admission")
+            result = await smoke.durable(peer, run_id, row)
+            row["opened"] = poll()
+            require(set(row["opened"]) == {"report", "literal"}, "A declared probe used an unexpected payload")
+        finally:
+            watcher.cancel()
+            (outcome,) = await asyncio.gather(watcher, return_exceptions=True)
+            if isinstance(outcome, Exception):
+                raise outcome
+    require(result.get("run_id") == run_id and result.get("final") is True and result.get("status") == "PASS"
+            and result.get("action_count") == 1 and result["cleanup"]["status"] == "PASS",
+            "Declared diagnostic plan did not complete cleanly on its original ID")
+    report_case, = result["cases"]
+    transition, = report_case["transitions"]
+    diagnostic, newest, explicit = transition["probes"]["after"]
+    payload = diagnostic["value"]
+    require(diagnostic["status"] == "PASS" and payload["wait_json"]["matched_path"] == str(report)
+            and payload["observations"][0]["value"]["marker"] == markers["report"],
+            "Released diagnostic declaration did not use the real server-CWD report")
+    for item, key in ((newest, "report"), (explicit, "literal")):
+        require(item["status"] == "PASS" and item["resolved_path"] == str(paths[key]) and item["value"] == markers[key],
+                "file.json path_expr did not resolve the expected latest alias or literal")

@@ -70,6 +70,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-oracle' && 'Installed file oracle pack / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-transitions' && 'Installed ordered smoke transitions / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-operations' && 'Installed smoke operations / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-compatibility-controls' && 'Smoke compatibility controls / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-case-trace-cleanup' && 'Installed native case trace guard / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-root-trace-cleanup' && 'Installed exact-ID root trace cleanup / NCD-044' ||
@@ -162,6 +163,7 @@ on:
             smoke-plan-files,
             smoke-compatibility-controls,
             smoke-package-profiles,
+            smoke-package-operations,
             smoke-fixture-restore,
             smoke-fixture-restore-v2,
             smoke-state-matrix,
@@ -1089,10 +1091,10 @@ jobs:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-compatibility-controls:
-    name: ${{ inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles')
+    name: ${{ inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
-    timeout-minutes: ${{ inputs.scope == 'smoke-package-profiles' && 20 || 8 }}
+    timeout-minutes: ${{ inputs.scope == 'smoke-compatibility-controls' && 8 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1101,7 +1103,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
-          fetch-depth: ${{ inputs.scope == 'smoke-package-profiles' && '0' || '1' }}
+          fetch-depth: ${{ inputs.scope == 'smoke-compatibility-controls' && '1' || '0' }}
           persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
@@ -1123,35 +1125,35 @@ jobs:
           name: smoke-compatibility-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/smoke-compatibility-controls/
           if-no-files-found: warn
-      - name: Verify the corrected v1 trace ownership controls
+      - name: Verify the selected smoke behavior controls
         id: package-controls
-        if: inputs.scope == 'smoke-package-profiles'
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
         continue-on-error: true
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs'
+          --filter '${{ inputs.scope == 'smoke-package-operations' && 'FullyQualifiedName~LegacyRuntimeSmoke_V1AgentModeAdmitsDataOnlyRunAndReturnsEvidenceRequest|FullyQualifiedName~LegacyRuntimeSmoke_V1AgentModeValidatesProbeWithoutRunningIt' || 'FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs' }}'
           --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
           --logger 'trx;LogFileName=smoke-package-profiles-controls.trx'
       - name: Retain only the affected managed controls
-        if: always() && inputs.scope == 'smoke-package-profiles'
+        if: always() && (inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
         uses: actions/upload-artifact@v7
         with:
           name: smoke-package-profiles-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/smoke-compatibility-controls/
           if-no-files-found: warn
       - uses: actions/setup-python@v6
-        if: inputs.scope == 'smoke-package-profiles'
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
-        if: inputs.scope == 'smoke-package-profiles'
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
-      - name: Capture only the installed smoke profiles
-        if: inputs.scope == 'smoke-package-profiles'
-        run: python -m tests.native_smoke_qualification_capture ${{ matrix.platform }}
+      - name: Capture only the selected installed smoke scenarios
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
+        run: python -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'smoke-package-operations' && '--operations' || '' }}
       - name: Retain profile observations without a qualification receipt
-        if: always() && inputs.scope == 'smoke-package-profiles'
+        if: always() && (inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-044-profiles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
