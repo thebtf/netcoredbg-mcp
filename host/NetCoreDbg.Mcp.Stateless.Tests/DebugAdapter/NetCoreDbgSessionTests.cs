@@ -301,7 +301,7 @@ public sealed class NetCoreDbgSessionTests
         var name = OperatingSystem.IsWindows() ? "DapBuildWindowsRunner" : "DapBuildUnixRunner";
         var type = Assert.IsAssignableFrom<Type>(assembly.GetType($"NetCoreDbg.Mcp.Stateless.DebugAdapter.{name}"));
         var method = Assert.IsAssignableFrom<MethodInfo>(type.GetMethod("RunAsync", BindingFlags.Static | BindingFlags.NonPublic));
-        var task = Assert.IsAssignableFrom<Task>(method.Invoke(null, [executable, arguments, directory, TimeSpan.FromSeconds(30), cancellationToken]));
+        var task = Assert.IsAssignableFrom<Task>(method.Invoke(null, [executable, arguments, directory, TimeSpan.FromSeconds(30), cancellationToken, null]));
         await task;
         return Assert.IsAssignableFrom<object>(task.GetType().GetProperty("Result")!.GetValue(task));
     }

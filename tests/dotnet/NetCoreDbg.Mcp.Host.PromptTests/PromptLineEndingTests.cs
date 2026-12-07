@@ -89,12 +89,8 @@ public sealed class PromptLineEndingTests
 
         AssertNoCarriageReturn(nativeResult);
         AssertNoCarriageReturn(pythonResult);
-        for (var i = 0; i < pythonResult.Messages.Count; i++)
-        {
-            var expectedText = ((TextContentBlock)pythonResult.Messages[i].Content).Text;
-            var actualText = ((TextContentBlock)nativeResult.Messages[i].Content).Text;
-            Assert.Equal(expectedText, actualText);
-        }
+        PromptRenderingTests.AssertResultsEqual(pythonResult, nativeResult,
+            name == "debug-exception" ? 2 : -1, [PromptRenderingTests.ExceptionOutput]);
     }
 
     /// <summary>
