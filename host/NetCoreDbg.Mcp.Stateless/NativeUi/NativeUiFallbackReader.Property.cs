@@ -142,7 +142,7 @@ internal static partial class NativeUiFallbackReader
             }
 
             if (string.IsNullOrEmpty(automationId) && string.IsNullOrEmpty(name) && string.IsNullOrEmpty(controlType))
-                return new ResolvedElement(SearchOutcome.Unique, scope, 1, null);
+                return new ResolvedElement(SearchOutcome.Unique, scope, 1, null, SelectorRoot: scope);
         }
         else if (string.IsNullOrEmpty(automationId) && string.IsNullOrEmpty(name) && string.IsNullOrEmpty(controlType))
         {
@@ -154,7 +154,8 @@ internal static partial class NativeUiFallbackReader
         return found.Outcome == SearchOutcome.Unobservable
             ? new ResolvedElement(SearchOutcome.Unobservable, null, found.Matches,
                 NativeUiFallbackDiscovery.Refused(NativeUiFallbackDiscovery.RefusedUnreadable))
-            : new ResolvedElement(found.Outcome, found.Element, found.Matches, null);
+            : new ResolvedElement(found.Outcome, found.Element, found.Matches, null,
+                SelectorRoot: string.IsNullOrEmpty(rootId) ? null : scope);
     }
 
     /// <summary>
@@ -239,5 +240,6 @@ internal static partial class NativeUiFallbackReader
     }
 
     private readonly record struct ResolvedElement(
-        SearchOutcome Outcome, IUIAutomationElement? Element, int Matches, JsonObject? Response, bool RootMissing = false);
+        SearchOutcome Outcome, IUIAutomationElement? Element, int Matches, JsonObject? Response, bool RootMissing = false,
+        IUIAutomationElement? SelectorRoot = null);
 }

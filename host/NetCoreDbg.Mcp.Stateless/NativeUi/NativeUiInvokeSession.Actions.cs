@@ -13,7 +13,7 @@ internal sealed partial class NativeUiInvokeSession
     internal Task<JsonObject> ActAsync(
         string bridgePath, NativeSceneTargetIdentity target, long hwnd, int[] rootRuntimeId, UiActionKind kind,
         UiActionRequest selector, Func<bool> authorizeDispatch, CancellationToken cancellationToken,
-        long anchorHwnd = 0, int[]? anchorRuntimeId = null)
+        long anchorHwnd = 0, int[]? anchorRuntimeId = null, JsonObject? selectedDialog = null)
     {
         var request = TargetRequest(NativeUiActionContract.OperationPrepare, target, hwnd);
         request["action"] = NativeUiActionContract.Name(kind);
@@ -30,6 +30,8 @@ internal sealed partial class NativeUiInvokeSession
             request["expectedTarget"]!["anchorRuntimeId"] = new JsonArray(
                 (anchorRuntimeId ?? rootRuntimeId).Select(i => (JsonNode)JsonValue.Create(i)!).ToArray());
         }
+        if (selectedDialog is not null)
+            request["expectedTarget"]!["selectedDialog"] = selectedDialog.DeepClone();
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
             return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedInvalidArguments));
         return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken,

@@ -6,12 +6,14 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
 internal static partial class NativeUiFallbackReader
 {
+    internal sealed record InvokeSelection(int[] ElementId, int[]? SelectorRootId);
+
     // Invoked only by the separately authorized action pipe, never by Observe().
     internal static JsonObject BoundInvoke(CUIAutomation8Class automation, IUIAutomationElement top,
         NativeUiFallbackLaunch launch, JsonObject window, JsonObject selector, Func<bool> current,
-        int[]? observedElement, int[]? prepared, out int[] runtimeId)
+        int[]? observedElement, InvokeSelection? prepared, out InvokeSelection? selection)
     {
-        runtimeId = [];
+        selection = null;
         if (!NativeUiActionContract.TryReadSelector(UiActionKind.Invoke, selector, out var request) ||
             !NativeUiActionContract.HasCriterion(request) || !string.IsNullOrEmpty(request.XPath))
             return RefusedAction(NativeUiActionContract.RefusedInvalidArguments);
@@ -35,10 +37,13 @@ internal static partial class NativeUiFallbackReader
             (id.Length == 0 ? !ExactName() : string.IsNullOrWhiteSpace(id)))
             return RefusedAction(NativeUiActionContract.RefusedSelectionUnreadable);
         var identity = ReadRuntimeId(element);
+        var selectorRoot = resolved.SelectorRoot is { } root ? ReadRuntimeId(root) : null;
         if (identity is not { Length: >= 1 and <= 64 } ||
+            (request.RootId is not null && selectorRoot is not { Length: >= 1 and <= 64 }) ||
             (observedElement is not null && !identity.AsSpan().SequenceEqual(observedElement)) ||
-            (prepared is not null && !identity.AsSpan().SequenceEqual(prepared)) ||
-            !InvokeBelongsToRoot(automation, element, launch, window))
+            (prepared is not null && (!identity.AsSpan().SequenceEqual(prepared.ElementId) ||
+                !selectorRoot.AsSpan().SequenceEqual(prepared.SelectorRootId))) ||
+            !InvokeBelongsToRoot(automation, element, launch, window, request.RootId, selectorRoot))
             return RefusedAction(NativeUiActionContract.RefusedTargetChanged);
         if (id.Length != 0)
         {
@@ -49,9 +54,11 @@ internal static partial class NativeUiFallbackReader
         }
         if (element.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId) is not IUIAutomationInvokePattern invoke)
             return RefusedAction(NativeUiActionContract.RefusedPatternUnsupported);
-        runtimeId = identity;
         if (prepared is null)
+        {
+            selection = new InvokeSelection(identity, selectorRoot);
             return new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = new JsonArray(identity.Select(i => (JsonNode)JsonValue.Create(i)!).ToArray()) };
+        }
 
         var data = new JsonObject
         {
@@ -61,9 +68,10 @@ internal static partial class NativeUiFallbackReader
             ["name"] = ReadString(element, UiaName),
             ["controlType"] = ControlTypeName(ReadInt(element, UiaControlType))
         };
-        if (!current() || ReadRuntimeId(element) is not { } last || !last.AsSpan().SequenceEqual(prepared) ||
-            !TryReadString(element, UiaAutomationId, out var finalId) || !StringComparer.Ordinal.Equals(finalId, id) ||
-            (id.Length == 0 && !ExactName()) || !InvokeBelongsToRoot(automation, element, launch, window))
+        if (!current() || ReadRuntimeId(element) is not { } last || !last.AsSpan().SequenceEqual(prepared.ElementId) ||
+            NativeUiFallbackSelection.Judge(id, request.Name, request.ControlType,
+                ReadMatchFacts(element, id, request.Name, request.ControlType, SearchMode.Visible), visibleOnly: true) != FallbackMatch.Confirmed ||
+            !InvokeBelongsToRoot(automation, element, launch, window, request.RootId, prepared.SelectorRootId) || !current())
             return RefusedAction(NativeUiActionContract.RefusedTargetChanged);
         try { invoke.Invoke(); }
         catch (Exception e) when (e is not OutOfMemoryException) { return new JsonObject { ["status"] = "unknown" }; }
@@ -71,18 +79,22 @@ internal static partial class NativeUiFallbackReader
     }
 
     private static bool InvokeBelongsToRoot(CUIAutomation8Class automation, IUIAutomationElement element,
-        NativeUiFallbackLaunch launch, JsonObject window)
+        NativeUiFallbackLaunch launch, JsonObject window, string? selectorRoot, int[]? selectorRootId)
     {
         if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out var hwnd, out var rootId) || hwnd != launch.RootHwnd)
             return false;
         var handle = new IntPtr(hwnd);
         var walker = automation.RawViewWalker;
+        var inScope = selectorRootId is null;
         for (var depth = 0; element is not null && depth < 128; ++depth, element = walker.GetParentElement(element))
         {
             if (element.GetCurrentPropertyValue(UiaProcessId) is not int pid || pid != launch.ProcessId ||
                 element.GetCurrentPropertyValue(UiaNativeWindowHandle) is not int native) return false;
             if (ReadRuntimeId(element) is not { } current) return false;
-            if (current.AsSpan().SequenceEqual(rootId)) return new IntPtr(native) == handle;
+            if (!inScope && current.AsSpan().SequenceEqual(selectorRootId))
+                inScope = NativeUiFallbackSelection.Judge(selectorRoot, null, null,
+                    ReadMatchFacts(element, selectorRoot, null, null, SearchMode.Visible), visibleOnly: true) == FallbackMatch.Confirmed;
+            if (current.AsSpan().SequenceEqual(rootId)) return inScope && new IntPtr(native) == handle;
             if (native != 0 && GetAncestor(new IntPtr(native), GetAncestorRoot) != handle) return false;
         }
         return false;

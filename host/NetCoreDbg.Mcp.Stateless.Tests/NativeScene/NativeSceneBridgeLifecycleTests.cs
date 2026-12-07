@@ -249,15 +249,50 @@ public sealed class NativeSceneBridgeLifecycleTests
         await observer.AssertClientDisconnectedAsync(deadline.Token);
     }
 
-    private static ModelContextProtocol.Protocol.CallToolResult PublicToggleCompletion(JsonObject transport, bool current)
+    private static ModelContextProtocol.Protocol.CallToolResult PublicActionCompletion(JsonObject transport, bool current, string action = "Toggle")
     {
         const string assemblyName = "NetCoreDbg.Mcp.Stateless";
         var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
             RepositoryLayout.Root, Path.Combine("host", assemblyName), assemblyName));
         var type = assembly.GetType(assemblyName + ".Program+DebugSessionRegistry", throwOnError: true)!;
         var method = type.GetMethod("LegacyActionCompletionIssue", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var kind = Enum.Parse(method.GetParameters()[0].ParameterType, "Toggle");
+        var kind = Enum.Parse(method.GetParameters()[0].ParameterType, action);
         return (ModelContextProtocol.Protocol.CallToolResult)method.Invoke(null, [kind, transport, current, "running"])!;
+    }
+
+    [Fact]
+    public async Task ActionPipe_LostFileDialogReplyRetainsPossibleDispatchWithoutAcknowledgment()
+    {
+        using var deadline = new CancellationTokenSource(TestTimeout);
+        await using var observer = new LocalNamedPipeObserver();
+        await using var client = NativeUiInvokeBridgeClientDriver.Create(observer.PipeName);
+        var request = new JsonObject
+        {
+            ["operation"] = "prepare_action",
+            ["action"] = "file_dialog",
+            ["selector"] = new JsonObject { ["path"] = @"C:\evidence\owned.txt", ["accept_button"] = "Open" },
+        };
+        var pending = client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        var prepare = await observer.ReadRequestAsync(deadline.Token);
+        var id = new JsonArray(3, 17);
+        await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = id }), deadline.Token);
+        var commit = await observer.ReadRequestAsync(deadline.Token);
+        Assert.Equal(AuthorizationNonce, prepare.Nonce);
+        Assert.Equal(prepare.Nonce, commit.Nonce);
+        Assert.Equal(prepare.CorrelationId, commit.CorrelationId);
+        Assert.Equal("action", Text(commit.Request["operation"]));
+        Assert.True(JsonNode.DeepEquals(id, commit.Request["elementRuntimeId"]));
+        await observer.DisposeAsync();
+
+        var response = PublicActionCompletion(await pending, current: true, action: "FileDialog").StructuredContent!.Value;
+        Assert.Contains("do not automatically retry", response.GetProperty("error").GetString());
+        var data = response.GetProperty("data");
+        Assert.Equal("unknown", data.GetProperty("input_status").GetString());
+        Assert.Equal("unconfirmed", data.GetProperty("application_outcome").GetString());
+        Assert.False(data.TryGetProperty("completed", out _));
+        Assert.False(data.TryGetProperty("path", out _));
+        Assert.Equal("refused", Text((await client.SendActionAsync(AuthorizationNonce, request, deadline.Token))["status"]));
+        Assert.Equal(2, observer.RequestsObserved);
     }
 
     [Theory]
@@ -281,7 +316,7 @@ public sealed class NativeSceneBridgeLifecycleTests
         var transport = await pending;
         Assert.Equal("unknown", Text(transport["status"]));
         if (cleanupUnconfirmed) transport["cleanupUnconfirmed"] = true;
-        var completion = PublicToggleCompletion(transport, current);
+        var completion = PublicActionCompletion(transport, current);
         var body = completion.StructuredContent!.Value;
         var message = body.GetProperty("message").GetString()!;
         Assert.Contains("TogglePattern may have run", message);
@@ -327,7 +362,7 @@ public sealed class NativeSceneBridgeLifecycleTests
     [Fact]
     public void ActionPipe_PreDispatchCancellationDoesNotClaimTheProviderRan()
     {
-        var result = PublicToggleCompletion(new JsonObject { ["status"] = "refused" }, current: false);
+        var result = PublicActionCompletion(new JsonObject { ["status"] = "refused" }, current: false);
         Assert.Equal("Request cancelled", LegacyCancellationMessage(result));
     }
 
@@ -337,7 +372,7 @@ public sealed class NativeSceneBridgeLifecycleTests
     public void ActionPipe_CleanupDoesNotEraseAnAcknowledgedResponseOrExposeItAcrossSessions(bool current)
     {
         var transport = new JsonObject { ["status"] = "succeeded", ["result"] = new JsonObject { ["toggleState"] = "On" }, ["cleanupUnconfirmed"] = true };
-        var completion = PublicToggleCompletion(transport, current);
+        var completion = PublicActionCompletion(transport, current);
         var body = completion.StructuredContent!.Value;
         Assert.Equal(body.GetProperty("error").GetString(), LegacyCancellationMessage(completion));
         Assert.Equal(current, body.TryGetProperty("data", out var data));

@@ -38,6 +38,7 @@ internal sealed class DiscoveryScene
     private int _decoyStateChanges;
     private bool? _physicalActivationAllowed;
     private HostedForegroundGuard? _foregroundGuard;
+    private FileDialogScene? _fileDialogs;
 
     private string _rejectionReason = string.Empty;
 
@@ -120,6 +121,8 @@ internal sealed class DiscoveryScene
             _theme?.Start(_main);
         }
 
+        if (Environment.GetEnvironmentVariable(FileDialogContract.EnableVariable) == "1")
+            _fileDialogs = new FileDialogScene(_main, _directory, decoy, OpenPopup, () => _popup);
         _timer.Start();
         Publish(force: true);
     }
@@ -731,6 +734,14 @@ internal sealed class DiscoveryScene
         _exitRequested = true;
         _foregroundGuard?.End("exit");
         _timer.Stop();
+        if (_fileDialogs is not null)
+            _fileDialogs.StopThen(FinishExit);
+        else
+            FinishExit();
+    }
+
+    private void FinishExit()
+    {
         _popup?.Close();
         _modal?.Close();
         _focus?.CloseRemainingWindow();
