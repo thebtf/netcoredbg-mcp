@@ -91,12 +91,12 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
         using var cancellation = new CancellationTokenSource();
         var direct = (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
-            .Invoke(registry, [plan, observer, effect, cancellation.Token])!;
+            .Invoke(registry, [plan, observer, "test", effect, cancellation.Token])!;
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => direct);
 
-        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test", null])!;
         Assert.Equal(!resolved, (bool?)cleanup["contaminated"]);
         Assert.Equal(resolved ? "PASS" : "FAIL", (string?)cleanup["status"]);
     }
@@ -135,11 +135,11 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal(confirmed ? "runtime smoke run stopped" : "runtime smoke stopped; evaluation may have executed. Do not retry automatically.",
             (string?)stopped["reason"]);
         Assert.Equal(!confirmed, ((JsonArray?)stopped["cleanup"]!["failures"])?.Any(node => Text(node) == "evaluation outcome is unconfirmed") == true);
-        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test", null])!;
         Assert.Equal(!confirmed, (bool?)cleanup["contaminated"]);
         // A confirmed evaluation leaves no effect behind: the next admission is not held.
         var next = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
-            .Invoke(registry, [plan, null, null, CancellationToken.None])!;
+            .Invoke(registry, [plan, null, "test", null, CancellationToken.None])!;
         Assert.Equal(!confirmed, ((string?)next["reason"])!.Contains("cleanup is unconfirmed", StringComparison.Ordinal));
     }
 
@@ -176,13 +176,13 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         };
         var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
         var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
-            .Invoke(registry, [plan, observer, effect, CancellationToken.None])!;
+            .Invoke(registry, [plan, observer, "test", effect, CancellationToken.None])!;
 
         Assert.Equal("IMPASSE", (string?)result["status"]);
         Assert.Equal("elapsed time budget exhausted", (string?)result["reason"]);
         Assert.Equal("PASS", (string?)result["cleanup"]!["status"]);
         Assert.Equal("PASS", (string?)result["cases"]![0]!["cleanup"]!["status"]);
-        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test"])!;
+        var cleanup = (JsonObject)Runs.GetMethod("CleanupContract", Any)!.Invoke(registry, ["test", null])!;
         Assert.False((bool?)cleanup["contaminated"]);
     }
 
@@ -206,6 +206,153 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal("debug.evaluate.evaluation", Runner.GetMethod("ProbeKey", BindingFlags.Static | BindingFlags.NonPublic)!
             .Invoke(null, [Evaluate("6 * 7")]));
     }
+
+    [Theory]
+    [InlineData(70UL, true)]
+    [InlineData(71UL, false)]
+    public async Task ProcessMetricDeltaRequiresTheSameProcessBirth(ulong afterBirth, bool sameLifetime)
+    {
+        var plan = Plan(new JsonObject
+        {
+            ["kind"] = "process.metric", ["name"] = "owned", ["phases"] = "both", ["pid"] = 17,
+        });
+        var admission = (JsonObject)Runner.GetMethod("Validate", Any)!.Invoke(null, [plan])!;
+        Assert.Equal("PASS", (string?)admission["status"]);
+
+        var samples = new Queue<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)>(
+            [(17, 70, 4_194_304, 2_097_152), (17, afterBirth, 9_437_184, 4_194_304)]);
+        Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>> capture =
+            (pid, _) => ValueTask.FromResult<(int, ulong, ulong, ulong?)?>(pid == 17 ? samples.Dequeue() : null);
+        var effect = NewEffect();
+        Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, "test", effect, CancellationToken.None])!;
+
+        Assert.Equal(sameLifetime ? "PASS" : "BLOCKED", (string?)result["status"]);
+        var probes = result["cases"]![0]!["transitions"]![0]!["probes"]!;
+        Assert.Equal(4, (double?)probes["before"]![0]!["value"]!["working_set_mb"]);
+        var observed = probes["after"]![0]!;
+        if (sameLifetime)
+        {
+            Assert.Equal(5, (double?)observed["value"]!["working_set_delta_mb"]);
+            Assert.Equal(2, (double?)observed["value"]!["private_bytes_delta_mb"]);
+        }
+        else Assert.Null(observed["value"]);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task LegacyRuntimeSmoke_CaseMemoryThresholdUsesTheSumOfSameBirthTransitions(bool sameBirth, bool hasPrivate)
+    {
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2",
+             "metrics_thresholds":{"working_set_delta_mb":{"max":5.5},"private_bytes_delta_mb":{"min":4}},
+             "cases":[{"id":"memory-limits","transitions":[
+               {"id":"first","action":{"kind":"wait","idle_ms":1},"settle":{"idle_ms":0},"probes":[]},
+               {"id":"second","action":{"kind":"noop"},"settle":{"idle_ms":0},"probes":[]}
+             ]}]}
+            """)!;
+        const ulong mb = 1024 * 1024;
+        ulong? Private(ulong value) => hasPrivate ? value * mb : null;
+        var samples = new Queue<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)>(
+            [(17, 70, 4 * mb, Private(4)), (17, 70, 7 * mb, Private(6)),
+             (17, 70, 7 * mb, Private(6)), (17, sameBirth ? 70UL : 71UL, 11 * mb, Private(7))]);
+        Func<int?, CancellationToken, ValueTask<(int, ulong, ulong, ulong?)?>> capture =
+            (pid, _) => ValueTask.FromResult<(int, ulong, ulong, ulong?)?>(pid is null ? samples.Dequeue() : null);
+        var effect = NewEffect();
+        Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var result = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, "test", effect, CancellationToken.None])!;
+
+        Assert.Equal(sameBirth ? "FAIL" : "PASS", (string?)result["status"]);
+        Assert.Equal(2, (int?)result["action_count"]);
+        var row = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        Assert.Equal(sameBirth ? 7d : (double?)null, (double?)row?["metrics"]?["working_set_delta_mb"]);
+        Assert.Equal(hasPrivate ? 3d : (double?)null, (double?)row?["metrics"]?["private_bytes_delta_mb"]);
+        Assert.Equal(!hasPrivate, (bool?)row?["metrics"]?["partial"]);
+        var transitions = Assert.IsType<JsonArray>(row?["transitions"]);
+        Assert.Equal(3d, (double?)transitions[0]?["metrics"]?["working_set_delta_mb"]);
+        Assert.Equal(sameBirth ? 4d : (double?)null, (double?)transitions[1]?["metrics"]?["working_set_delta_mb"]);
+        var violations = Assert.IsType<JsonArray>(row?["failed_assertions"]);
+        Assert.Equal(sameBirth ? (hasPrivate ? 2 : 1) : 0, violations.Count);
+        if (sameBirth)
+        {
+            Assert.Equal("metric threshold exceeded", (string?)result["reason"]);
+            Assert.Contains(violations, v => (string?)v?["metric"] == "working_set_delta_mb" &&
+                (double?)v?["value"] == 7d && (double?)v?["threshold"]?["max"] == 5.5d);
+        }
+        if (hasPrivate)
+            Assert.Contains(violations, v => (string?)v?["metric"] == "private_bytes_delta_mb" &&
+                (double?)v?["value"] == 3d && (double?)v?["threshold"]?["min"] == 4d);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_OraclePackStopsBeforeDispatchingAfterAnUnknownEvaluation()
+    {
+        var pack = OraclePack("after", ("first", Evaluate("first effect")), ("second", Evaluate("second effect")));
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var effect = NewEffect();
+        var dispatched = new List<string>();
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observer = (probe, _) =>
+        {
+            dispatched.Add((string)probe["expression"]!);
+            Invoke("MarkEvaluationDispatched", effect);
+            return Task.FromResult(new JsonObject
+            {
+                ["kind"] = "debug.evaluate", ["status"] = "IMPASSE", ["outcome_unknown"] = true,
+                ["reason"] = "Evaluation may have executed. Do not retry automatically.",
+            });
+        };
+        var response = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [Plan(pack), observer, "owner", effect, CancellationToken.None])!;
+        Assert.Equal(["first effect"], dispatched);
+        Assert.Equal("IMPASSE", (string?)response["status"]);
+        Assert.Contains("Do not retry automatically", (string?)response["reason"], StringComparison.Ordinal);
+        Assert.Equal("FAIL", (string?)response["cleanup"]?["status"]);
+        var observation = response["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.True((bool?)observation?["outcome_unknown"]);
+        var retained = Assert.Single(Assert.IsType<JsonArray>(observation?["value"]?["sources"]));
+        Assert.Equal("first", (string?)retained?["id"]);
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_OraclePackDoesNotShareBaselinesBetweenSameNamedSources()
+    {
+        JsonObject Probe() => new() { ["kind"] = "process.metric", ["pid"] = 17, ["name"] = "same", ["phase"] = "after" };
+        var plan = Plan(OraclePack("both", ("first", Probe()), ("second", Probe())));
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var effect = NewEffect();
+        const ulong mb = 1024 * 1024;
+        var samples = new Queue<ulong>([4 * mb, 8 * mb, 9 * mb, 11 * mb]);
+        Func<int?, CancellationToken, ValueTask<(int, ulong, ulong, ulong?)?>> capture =
+            (pid, _) => ValueTask.FromResult<(int, ulong, ulong, ulong?)?>(pid == 17 ? (17, 70, samples.Dequeue(), null) : null);
+        Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
+        var response = await (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, "owner", effect, CancellationToken.None])!;
+        var phases = response["cases"]?[0]?["transitions"]?[0]?["probes"];
+        var before = phases?["before"]?[0]?["value"]?["sources"];
+        var after = phases?["after"]?[0]?["value"]?["sources"];
+        Assert.Equal(4d, (double?)before?[0]?["value"]?["working_set_mb"]);
+        Assert.Equal(8d, (double?)before?[1]?["value"]?["working_set_mb"]);
+        Assert.Equal(5d, (double?)after?[0]?["value"]?["working_set_delta_mb"]);
+        Assert.Equal(3d, (double?)after?[1]?["value"]?["working_set_delta_mb"]);
+    }
+
+    private static JsonObject OraclePack(string phase, params (string Id, JsonObject Probe)[] sources) => new()
+    {
+        ["kind"] = "oracle_pack", ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["id"] = "pack",
+        ["phase"] = phase, ["status"] = "PASS", ["checks"] = new JsonArray(),
+        ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 },
+        ["sources"] = new JsonArray(sources.Select(source => (JsonNode)new JsonObject
+        {
+            ["id"] = source.Id, ["probe"] = source.Probe,
+        }).ToArray()),
+    };
 
     private static object NewEffect() => Activator.CreateInstance(Effect, nonPublic: true)!;
 

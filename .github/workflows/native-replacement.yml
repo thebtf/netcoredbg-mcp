@@ -49,6 +49,50 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-launch' && (inputs.mode == 'preflight' && 'Controlled legacy smoke launch / NCD-044' || inputs.mode == 'diagnostic' && 'Linux durable legacy smoke launch diagnostic / NCD-044' || 'Installed legacy smoke launch / NCD-044') ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-running-evaluation-stock' && 'Installed running smoke evaluation / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-evaluation-stock' && 'Installed smoke evaluation / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-nested-oracles' && 'Installed nested smoke oracles / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-evaluation' && 'Controlled smoke evaluation / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-relative-probe' && 'Installed relative file.json probe / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-fixture-restore-v2' && 'Installed v2 baseline restore / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-fixture-restore' && 'Installed fixture restore / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && 'Windows diagnostic publication / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostic boundary / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-action-threshold' && 'Owned smoke action thresholds / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-linux-launch-startup' && 'Installed Linux startup discriminator / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-linux-owned-memory' && 'Installed Linux launch memory / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-case-memory' && 'Owned smoke case memory / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics-poll' && 'Installed diagnostic directory poll / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics' && 'Installed explicit application diagnostics / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-output-oracle' && 'Installed mixed output oracle / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-output-phases' && 'Owned output probe phases / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-no-operator-confidence' && 'Installed smoke input confidence / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-oracle' && 'Installed file oracle pack / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-transitions' && 'Installed ordered smoke transitions / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-operations' && 'Installed smoke operations / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-assembled' && 'Assembled installed smoke diagnostic / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-assertions' && 'Smoke file assertions / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-compatibility-controls' && 'Smoke compatibility controls / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-case-trace-cleanup' && 'Installed native case trace guard / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-root-trace-cleanup' && 'Installed exact-ID root trace cleanup / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-settle-hit' && 'Installed owned settle hit / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-settle-contract' && 'Installed smoke settle contract / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'linux-exec-bootstrap' && 'Stock Linux exec launch discriminator / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-phases' && 'Installed before and after smoke probes / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-cancel' && 'Installed owned smoke cancellation / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-nested-tracepoint' && 'Nested smoke tracepoint / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-tracepoint' && 'Smoke tracepoint / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-process-metric' && 'Installed owned process metrics / NCD-044' ||
       inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
@@ -133,10 +177,54 @@ on:
             source-boundary,
             source-wheel-compiler,
             output-stock,
-            smoke-plan-files,
             values-stock,
             values-buffer,
             values-controls,
+            smoke-plan-files,
+            smoke-compatibility-controls,
+            smoke-file-assertions,
+            smoke-package-profiles,
+            smoke-package-operations,
+            smoke-package-assembled,
+            smoke-package-file-effects,
+            smoke-fixture-restore,
+            smoke-fixture-restore-v2,
+            smoke-state-matrix,
+            smoke-settle-contract,
+            smoke-owned-settle-hit,
+            smoke-root-trace-cleanup,
+            smoke-case-trace-cleanup,
+            smoke-relative-probe,
+            smoke-evaluation,
+            smoke-evaluation-stock,
+            smoke-nested-oracles,
+            smoke-running-evaluation-stock,
+            smoke-action-threshold,
+            smoke-case-memory,
+            smoke-linux-owned-memory,
+            smoke-linux-launch-startup,
+            smoke-transitions,
+            smoke-file-oracle,
+            smoke-output-oracle,
+            smoke-output-phases,
+            smoke-headless-input-policy,
+            smoke-no-operator-confidence,
+            smoke-app-diagnostics,
+            smoke-app-diagnostics-poll,
+            smoke-launch-diagnostics,
+            smoke-owned-cleanup,
+            smoke-baseline-launch,
+            smoke-baseline-build,
+            smoke-v1-output,
+            smoke-v1-launch,
+            smoke-v1-scope,
+            smoke-v2-preflight,
+            smoke-file-phases,
+            linux-exec-bootstrap,
+            smoke-cancel,
+            smoke-tracepoint,
+            smoke-nested-tracepoint,
+            smoke-process-metric,
             intel-shim-diagnostic,
             reference-attach,
             linux-arm64-attach,
@@ -221,9 +309,9 @@ on:
         default: normal
       mode:
         type: choice
-        description: Expression check mode (auto checks without starting installed peers)
+        description: Check mode; diagnostic with smoke-v1-launch runs only the installed Linux native durable file cell
         default: auto
-        options: [auto, preflight, qualification]
+        options: [auto, preflight, qualification, diagnostic]
       lifecycle_journey:
         description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
@@ -324,14 +412,14 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearQuarantinesDirectSourceMutations|FullyQualifiedName~LegacyCompat_InstrumentationGroups_IncompatibleOwnerAdmissionPreservesFirst|FullyQualifiedName~LegacyCompat_InstrumentationGroups_SharedConditionalBreakpointIsPreservedOrRefused|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_CancelledStartupRemainsCancelled'
 
   instrumentation-stock:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')
+    name: ${{ inputs.scope == 'smoke-process-metric' && 'Installed owned process metrics' || inputs.scope == 'smoke-tracepoint' && inputs.mode == 'preflight' && 'Controlled smoke tracepoint' || inputs.scope == 'smoke-nested-tracepoint' && 'Installed nested smoke tracepoint' || inputs.scope == 'smoke-tracepoint' && 'Installed smoke tracepoint' || inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-nested-tracepoint' || inputs.scope == 'smoke-process-metric')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
-    timeout-minutes: 18
+    timeout-minutes: ${{ inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64' && 60 || 18 }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'instrumentation-stop-diagnostic' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
+        platform: ${{ fromJSON((inputs.scope == 'smoke-process-metric' && inputs.install_platform == 'linux-x64') && '["linux-x64"]' || (inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'smoke-process-metric' || (inputs.scope == 'smoke-tracepoint' && inputs.install_platform == 'windows-x64')) && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -344,13 +432,36 @@ jobs:
             8.0.x
             10.0.x
       - uses: actions/setup-python@v6
+        if: inputs.scope != 'smoke-tracepoint' || inputs.mode != 'preflight'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
+        if: inputs.scope != 'smoke-tracepoint' || inputs.mode != 'preflight'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe only the selected real stock instrumentation profile
-        if: inputs.scope != 'qualification'
-        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+        if: inputs.scope != 'qualification' && (inputs.scope != 'smoke-tracepoint' || inputs.mode != 'preflight') && (inputs.scope != 'smoke-process-metric' || matrix.platform == 'windows-x64')
+        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'smoke-process-metric' && 'smoke-process-metric' || inputs.scope == 'smoke-nested-tracepoint' && 'smoke-nested-tracepoint' || inputs.scope == 'smoke-tracepoint' && 'smoke-tracepoint' || inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+      - name: Observe installed metrics during and after an independent Linux attach
+        if: inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64'
+        run: >-
+          python -m tests.native_lifecycle_driver --journey attach-metric --platform linux-x64
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Check controlled tracepoint retirement after stop
+        if: (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-nested-tracepoint') && always() && !cancelled()
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard${{ inputs.scope == 'smoke-nested-tracepoint' && '|FullyQualifiedName~LegacyRuntimeSmoke_OraclePack' || '' }}'
+          --results-directory "${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/managed"
+          --logger 'trx;LogFileName=tracepoint-stop.trx'
+      - name: Check metric projection and target birth guards
+        if: inputs.scope == 'smoke-process-metric' && matrix.platform == 'windows-x64' && always() && !cancelled()
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~ProcessMetricDeltaRequiresTheSameProcessBirth'
+          --results-directory "${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/managed"
+          --logger 'trx;LogFileName=process-metric.trx'
       - name: Observe stock traces and programmable breakpoints on one exact installed version
         if: inputs.scope == 'qualification'
         run: python -m tests.native_instrumentation_qualification exercise ${{ matrix.platform }}
@@ -393,10 +504,19 @@ jobs:
           INSTRUMENTATION_PLATFORM: ${{ matrix.platform }}
           INSTRUMENTATION_ARCHIVE_DIGEST: ${{ steps.instrumentation-archive.outputs.artifact-digest }}
         run: python -m tests.native_instrumentation_qualification receipt $env:INSTRUMENTATION_PLATFORM $env:INSTRUMENTATION_JOB_ID
-      - uses: actions/upload-artifact@v7
-        if: always() && (inputs.scope != 'qualification' || steps.instrumentation-archive.outcome != 'success')
+      - name: Retain exact attached-process observations and MCP frames
+        if: always() && inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64'
+        uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-039-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-044-attach-metric-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-044-metric-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-044-metric-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always() && (inputs.scope != 'qualification' || steps.instrumentation-archive.outcome != 'success') && (inputs.scope != 'smoke-process-metric' || matrix.platform == 'windows-x64')
+        with:
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
@@ -528,14 +648,14 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
 
   output-stock:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')
+    name: ${{ inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight' || inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene' || inputs.scope == 'smoke-v1-launch' && 'Installed legacy smoke launch' || inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-launch-diagnostics' && 'Installed launch diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' && 'Diagnostic directory poll' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || (inputs.scope == 'smoke-output-phases' && inputs.mode != 'preflight') || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || ((inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-launch-diagnostics') && inputs.mode != 'preflight'))))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 14
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-x64, linux-x64]
+        platform: ${{ fromJSON(inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && '["windows-x64"]' || inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic' && '["linux-x64"]' || (inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-launch-diagnostics') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -553,7 +673,62 @@ jobs:
       - name: Install external observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe stock output and checkpoint boundaries
+        if: inputs.card == 'NCD-042'
         run: python -m tests.native_output_parity ${{ matrix.platform }}
+      - name: Compare file and owned debugger output through the installed MCP peers
+        if: inputs.scope == 'smoke-output-oracle'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey mixed-output-oracle
+      - name: Compare owned output in both phases through installed MCP peers
+        if: inputs.scope == 'smoke-output-phases'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey output-phases
+      - name: Acquire a scoped diagnostic and verify its PID through installed MCP peers
+        if: inputs.scope == 'smoke-app-diagnostics'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey app-diagnostics
+      - name: Compare selection from an actual diagnostic directory
+        if: inputs.scope == 'smoke-app-diagnostics-poll'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey app-diagnostics-poll
+      - name: Observe the real launch diagnostics publisher in both installed peers
+        if: inputs.scope == 'smoke-launch-diagnostics'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-launch-diagnostics
+      - name: Cancel a pending plan and observe only its owned debugger family exit
+        if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-owned-cleanup
+      - name: Run and stop the baseline-owned console through installed MCP peers
+        if: inputs.card == 'NCD-044' && (inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build')
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey ${{ inputs.scope }} ${{ inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && '--diagnostic' || '' }}
+      - name: Compare legacy inline and durable file plans on real output through installed MCP peers
+        if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-output
+      - name: Compare owned breakpoint cleanup and freshness in one installed fixture lifetime
+        if: inputs.scope == 'smoke-v1-scope'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-scope
+      - name: Compare generated v2 preflight against original installed breakpoint and output
+        if: inputs.scope == 'smoke-v2-preflight'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v2-preflight
+      - name: Compare plan-owned legacy launches through installed MCP peers
+        if: inputs.scope == 'smoke-v1-launch' && inputs.mode != 'diagnostic'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-launch
+      - name: Observe the original durable launch and its stop without retrying cleanup
+        if: inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic'
+        run: python -m tests.native_output_parity linux-x64 --journey smoke-v1-launch --diagnostic
+      - name: Check the shared explicit diagnostic file caller
+        if: always() && (inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll')
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
+          --logger 'trx;LogFileName=app-diagnostics.trx'
+      - name: Check mixed oracle and owned output under controlled DAP
+        if: always() && inputs.scope == 'smoke-output-oracle'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_OraclePack|FullyQualifiedName~LegacyRuntimeSmoke_Output'
+          --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
+          --logger 'trx;LogFileName=mixed-oracle.trx'
       - name: Check controlled diagnostic categories and owner interruption
         if: inputs.scope == 'qualification'
         shell: pwsh
@@ -596,7 +771,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && (inputs.scope != 'qualification' || steps.output-archive.outcome != 'success')
         with:
-          name: diagnostic-NCD-042-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
@@ -628,14 +803,14 @@ jobs:
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyCompat_MemoryInspection_UnsupportedCapabilitiesDoNotWrite|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~LegacyCompat_WriteMemory_UnsupportedCapabilityDoesNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_InvalidInputAndForeignOwnerDoNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_ChangedStoppedEpochIsNotReportedOrReplayed|FullyQualifiedName~LegacyCompat_InspectionUtilities_InvalidatedSnapshotIsNotStored'
 
   value-installed:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-040' || inputs.scope == 'values-buffer' && 'Installed synthetic buffer' || 'Installed stock values' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && (inputs.scope == 'qualification' || inputs.scope == 'values-stock' || inputs.scope == 'values-buffer')
+    name: ${{ inputs.scope == 'qualification' && 'NCD-040' || inputs.scope == 'values-buffer' && 'Installed synthetic buffer' || inputs.scope == 'smoke-evaluation-stock' && 'Installed smoke evaluation' || inputs.scope == 'smoke-running-evaluation-stock' && 'Installed running smoke evaluation' || inputs.scope == 'smoke-nested-oracles' && 'Nested smoke oracles' || 'Installed stock values' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-040' && (inputs.scope == 'qualification' || inputs.scope == 'values-stock' || inputs.scope == 'values-buffer')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-evaluation-stock' || inputs.scope == 'smoke-running-evaluation-stock' || inputs.scope == 'smoke-nested-oracles')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-x64, linux-x64]
+        platform: ${{ fromJSON(inputs.scope == 'smoke-nested-oracles' && inputs.mode == 'diagnostic' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -647,14 +822,48 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+      - name: Check nested source effects and affected smoke callers
+        if: inputs.scope == 'smoke-nested-oracles' && inputs.mode != 'diagnostic'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_OraclePack|FullyQualifiedName~ProcessMetricDeltaRequiresTheSameProcessBirth|FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhasesAssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluationPreservesOrderAndStopsOnUnknownOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --logger 'trx;LogFileName=nested-oracles.trx'
+          --results-directory "${{ runner.temp }}/nested-oracle-managed"
+      - name: Check scoped app diagnostic artifact limits
+        if: inputs.scope == 'smoke-nested-oracles' && inputs.mode == 'diagnostic'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --logger 'trx;LogFileName=nested-diagnostic.trx'
+          --results-directory "${{ runner.temp }}/nested-oracle-managed"
+      - name: Retain original focused nested source tests
+        if: always() && inputs.scope == 'smoke-nested-oracles'
+        uses: actions/upload-artifact@v7
+        with:
+          name: managed-NCD-044-nested-oracles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nested-oracle-managed
+          if-no-files-found: warn
       - uses: actions/setup-python@v6
+        if: inputs.scope != 'smoke-nested-oracles' || matrix.platform == 'windows-x64'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
+        if: inputs.scope != 'smoke-nested-oracles' || matrix.platform == 'windows-x64'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe stock values and target effects through the installed peers
         if: inputs.scope == 'values-stock'
         run: python -m tests.native_value_runner ${{ matrix.platform }}
+      - name: Compare stopped smoke probes through both installed peers
+        if: inputs.scope == 'smoke-evaluation-stock'
+        run: python -m tests.native_value_runner ${{ matrix.platform }} --smoke-evaluation
+      - name: Compare three nested smoke sources on one stopped target per installed peer
+        if: inputs.scope == 'smoke-nested-oracles' && matrix.platform == 'windows-x64'
+        run: python -m tests.native_value_runner windows-x64 ${{ inputs.mode == 'diagnostic' && '--smoke-nested-diagnostic' || '--smoke-nested-oracles' }}
+      - name: Compare a running smoke probe through both installed peers
+        if: inputs.scope == 'smoke-running-evaluation-stock'
+        run: python -m tests.native_value_runner ${{ matrix.platform }} --smoke-running-evaluation
       - name: Observe guarded bytes on both installed peers using a synthetic console adapter
         if: inputs.scope == 'values-buffer'
         run: python -m tests.native_value_memory ${{ matrix.platform }}
@@ -695,7 +904,7 @@ jobs:
         if: always() && (inputs.scope != 'qualification' || steps.value-archive.outcome != 'success')
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-040-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
@@ -1083,6 +1292,367 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
+
+  smoke-compatibility-controls:
+    name: ${{ inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
+    timeout-minutes: ${{ (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls') && 8 || 20 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.install_platform == 'windows-x64' && '["windows-x64"]' || inputs.install_platform == 'linux-x64' && '["linux-x64"]' || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls') && '1' || '0' }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Verify the changed v1 and v2 plan behavior and shared consumers
+        if: (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls')
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter '${{ inputs.scope == 'smoke-file-assertions' && 'FullyQualifiedName~LegacySmokeFileOperandTests.FileJson_AssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges' || 'FullyQualifiedName~LegacySmokeFileOperandTests|FullyQualifiedName~LegacySmokeHeadlessAppDiagnosticsTests|FullyQualifiedName~LegacyRuntimeSmoke_V1NamedOperationsObserveAndStopOriginalDebugger|FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateUsesCurrentFrameAndReportsCancelledOutcomeUnknown|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateBudgetExpiryDoesNotClaimCleanOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LinuxFileObservationWorkerTests' }}'
+          --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
+          --logger 'trx;LogFileName=smoke-compatibility-controls.trx'
+      - name: Retain the exact scoped test result
+        if: always() && (inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls')
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-compatibility-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-compatibility-controls/
+          if-no-files-found: warn
+      - name: Verify the selected smoke behavior controls
+        id: package-controls
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
+        continue-on-error: true
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter '${{ inputs.scope == 'smoke-package-operations' && 'FullyQualifiedName~LegacyRuntimeSmoke_V1AgentModeAdmitsDataOnlyRunAndReturnsEvidenceRequest|FullyQualifiedName~LegacyRuntimeSmoke_V1AgentModeValidatesProbeWithoutRunningIt' || 'FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs' }}'
+          --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
+          --logger 'trx;LogFileName=smoke-package-profiles-controls.trx'
+      - name: Retain only the affected managed controls
+        if: always() && (inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-package-profiles-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-compatibility-controls/
+          if-no-files-found: warn
+      - uses: actions/setup-python@v6
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Capture only the selected installed smoke scenarios
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations'
+        run: python -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'smoke-package-operations' && '--operations' || '' }}
+      - name: Retain profile observations without a qualification receipt
+        if: always() && (inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations')
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-profiles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+      - name: Fail the diagnostic if the managed controls failed
+        if: ${{ !cancelled() && steps.package-controls.outcome == 'failure' }}
+        shell: bash
+        run: exit 1
+
+  smoke-assembled-diagnostic:
+    name: ${{ inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-package-assembled' || inputs.scope == 'smoke-package-file-effects')
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe the installed headless smoke journeys from one package
+        run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'smoke-package-file-effects' && '--file-effects' || '--assembled' }}
+      - name: Retain the exact package installed by the observer
+        if: always() && inputs.scope == 'smoke-package-assembled'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.*
+          if-no-files-found: warn
+      - name: Retain raw diagnostic observations without a qualification receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-assembled-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+
+  smoke-compatibility-plans:
+    name: ${{ inputs.scope == 'smoke-case-trace-cleanup' && 'Native case trace guard' || inputs.scope == 'smoke-root-trace-cleanup' && 'Exact-ID root trace cleanup' || inputs.scope == 'smoke-owned-settle-hit' && 'Owned settle hit' || inputs.scope == 'smoke-settle-contract' && 'Headless settle contract' || inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostics' || inputs.scope == 'smoke-no-operator-confidence' && 'No-operator confidence' || inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-evaluation' || inputs.scope == 'smoke-launch-diagnostics' || inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory' || inputs.scope == 'smoke-output-phases' || inputs.scope == 'smoke-headless-input-policy' || inputs.scope == 'smoke-no-operator-confidence' || ((inputs.scope == 'smoke-settle-contract' || inputs.scope == 'smoke-owned-settle-hit' || inputs.scope == 'smoke-root-trace-cleanup' || inputs.scope == 'smoke-case-trace-cleanup') && inputs.mode == 'diagnostic' && inputs.install_platform == 'all') || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.install_platform == 'windows-x64' && '["windows-x64"]' || (inputs.scope == 'smoke-cancel' || inputs.install_platform == 'linux-x64') && '["linux-x64"]' || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Exercise native smoke plan and result contracts without a desktop
+        if: inputs.scope == 'preflight' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.scope == 'smoke-file-phases' && 'FullyQualifiedName~LegacySmokeFileOperandTests.FileJson_AssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges' || 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise only native plan path contracts
+        if: inputs.scope == 'smoke-plan-files'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check baseline ordering and affected file restore callers
+        if: inputs.scope == 'smoke-fixture-restore-v2'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_V2CaseCleanupStopsOriginalOwnerBeforeAssertingEmptyRegistry|FullyQualifiedName~LegacyRuntimeSmoke_TraceLogCleanup|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal|FullyQualifiedName~LegacyRuntimeSmoke_V1StopBeforeFirstStep|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise only the fixture file handle boundary
+        if: inputs.scope == 'smoke-fixture-restore' && inputs.mode == 'preflight'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise fixture writing, plan admission and affected legacy cleanup callers
+        if: inputs.scope == 'smoke-fixture-restore' && inputs.mode != 'preflight'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LegacyRuntimeSmoke_PlanPath|FullyQualifiedName~LegacyRuntimeSmoke_V1|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1|FullyQualifiedName~LegacyRuntimeSmoke_DurableV1|FullyQualifiedName~LegacyCompat_InstrumentationGroups_|FullyQualifiedName~LinuxFileObservationWorkerTests'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise legacy launch and the affected launch and stop callers
+        if: inputs.scope == 'smoke-v1-launch'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_V1|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1|FullyQualifiedName~LegacyRuntimeSmoke_DurableV1|FullyQualifiedName~LegacyRuntimeSmoke_BaselineLaunch|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyCompat_Freshness_|FullyQualifiedName~LegacyCompat_Hygiene_|FullyQualifiedName~LegacyCompat_InstrumentationGroups_'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check phase-aware evaluation and unknown-outcome callers
+        if: inputs.scope == 'smoke-evaluation'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause' || inputs.mode == 'diagnostic' && 'FullyQualifiedName~LegacyCompat_QuickEvaluate_PreHeaderVeto' || 'FullyQualifiedName~LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause|FullyQualifiedName~LegacyCompat_QuickEvaluate|FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhases|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluation|FullyQualifiedName~LegacyRuntimeSmoke_Evaluate|FullyQualifiedName~LegacyRuntimeSmoke_CancelledEvaluation' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check stale and fresh original launch diagnostics
+        if: inputs.scope == 'smoke-launch-diagnostics'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch|FullyQualifiedName~LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check case latency thresholds and adjacent transition outcomes
+        if: inputs.scope == 'smoke-action-threshold'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase' || 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThreshold|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanupRetainsRefusalAndHonorsCaseStopPolicy' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check case memory limits on the original target
+        if: inputs.scope == 'smoke-case-memory'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_CaseMemoryThreshold' || 'FullyQualifiedName~LegacyRuntimeSmoke_CaseMemoryThreshold|FullyQualifiedName~ProcessMetricDeltaRequiresTheSameProcessBirth|FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThreshold' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise output before and after its transition
+        if: inputs.scope == 'smoke-output-phases'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_OutputProbePhasesPreserve' || 'FullyQualifiedName~LegacyRuntimeSmoke_OutputProbePhasesPreserve|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~LegacyRuntimeSmoke_OutputFieldReadsTheFirstMatchingOwnedOutputValue|FullyQualifiedName~LegacyRuntimeSmoke_OraclePackComparesOwnedOutputWithFileValue' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check headless input policy and adjacent actions without a desktop
+        if: inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_HeadlessInputPolicy' || 'FullyQualifiedName~LegacyRuntimeSmoke_HeadlessInputPolicy|FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check the confidence window and affected headless action paths
+        if: inputs.scope == 'smoke-no-operator-confidence'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_HeadlessInputPolicy|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Retain the original focused results
+        if: always() && inputs.scope != 'smoke-relative-probe' && inputs.scope != 'smoke-settle-contract' && inputs.scope != 'smoke-owned-settle-hit' && inputs.scope != 'smoke-root-trace-cleanup' && inputs.scope != 'smoke-case-trace-cleanup'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-plan-path
+          if-no-files-found: warn
+      - uses: actions/setup-python@v6
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && !(inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic') && !((inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory') && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        with:
+          python-version: "3.12"
+      - name: Install isolated comparison dependencies
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && !(inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic') && !((inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory') && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
+      - name: Observe the installed memory limit on the original attached target
+        if: inputs.scope == 'smoke-case-memory' && inputs.mode != 'preflight'
+        run: >-
+          python -m tests.native_lifecycle_driver --journey attach-case-memory --platform ${{ matrix.platform }}
+          --source-sha ${{ github.sha }} --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+      - name: Retain the original allocation, measured result and cleanup
+        if: always() && inputs.scope == 'smoke-case-memory' && inputs.mode != 'preflight'
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-case-memory-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-044-case-memory-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-044-case-memory-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
+          if-no-files-found: warn
+      - name: Check the diagnostic failure controls
+        if: ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_plan_files.py
+      - name: Validate and run plan files through the two installed MCP peers
+        if: ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
+        run: >-
+          python -m tests.native_smoke_plan_files --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+          ${{ inputs.scope == 'smoke-fixture-restore-v2' && '--fixture-restore-v2' || inputs.scope == 'smoke-fixture-restore' && '--fixture-restore' || '' }}
+      - name: Retain original plan sources, MCP frames and cleanup observations
+        if: always() && (((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight'))
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-plans${{ inputs.scope == 'smoke-fixture-restore-v2' && '-fixture-restore-v2' || inputs.scope == 'smoke-fixture-restore' && '-fixture-restore' || '' }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+      - name: Check the matrix evidence failure controls
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py ${{ inputs.scope == 'smoke-file-phases' && '-k phase' || '' }}
+      - name: Check the action threshold evidence failure controls
+        if: inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k action_threshold
+      - name: Compare action thresholds through the installed MCP peers
+        if: inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey action-threshold
+      - name: Compare smoke execution through the installed MCP peers
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+          --journey ${{ inputs.scope == 'smoke-file-phases' && 'phases' || inputs.scope == 'smoke-cancel' && 'cancel' || inputs.scope == 'smoke-transitions' && 'transitions' || inputs.scope == 'smoke-file-oracle' && 'file-oracle' || inputs.scope == 'smoke-relative-probe' && 'relative-probe' || 'matrix' }}
+      - name: Compare headless input policy through the installed MCP peers
+        if: inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey headless-input-policy
+      - name: Check the no-operator confidence controls
+        if: inputs.scope == 'smoke-no-operator-confidence'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k no_operator_confidence
+      - name: Observe no-operator confidence through the installed MCP peers
+        if: inputs.scope == 'smoke-no-operator-confidence'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey no-operator-confidence
+      - name: Compare installed unarmed settle and prove the native owned tracepoint hit
+        if: (inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all')
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey settle-contract
+      - name: Verify only the installed native owned settle hit
+        if: inputs.scope == 'smoke-owned-settle-hit'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey owned-settle-hit
+      - name: Check exact-ID root trace cleanup evidence controls
+        if: inputs.scope == 'smoke-root-trace-cleanup'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k root_trace_cleanup
+      - name: Compare exact-ID root trace cleanup through both installed MCP peers
+        if: inputs.scope == 'smoke-root-trace-cleanup'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey root-trace-cleanup
+      - name: Check native case trace guard evidence controls
+        if: inputs.scope == 'smoke-case-trace-cleanup'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k case_trace_cleanup
+      - name: Observe the installed native case trace guard on cancellation
+        if: inputs.scope == 'smoke-case-trace-cleanup'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey case-trace-cleanup
+      - name: Retain original matrix plans, public frames and file witness values
+        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-no-operator-confidence' || ((inputs.scope == 'smoke-settle-contract' || inputs.scope == 'smoke-owned-settle-hit' || inputs.scope == 'smoke-root-trace-cleanup' || inputs.scope == 'smoke-case-trace-cleanup') && inputs.mode == 'diagnostic' && inputs.install_platform == 'all') || (inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight') || (inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'))
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-state-matrix-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+      - name: Verify current tracepoint ownership, settle budget and stop
+        if: ${{ !cancelled() && inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all' }}
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence'
+
+      - name: Verify exact-ID cleanup without changing other instrumentation
+        if: ${{ !cancelled() && inputs.scope == 'smoke-root-trace-cleanup' }}
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanCleanupRemovesOnlyExactOwnedTracepoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopRetiresAcknowledgedArmBeforeDisconnect'
 
   smoke-plan-files:
     name: ${{ inputs.mode == 'preflight' && 'Smoke plan guidance' || 'Installed smoke plan files' }} / ${{ matrix.platform }}
@@ -2114,6 +2684,75 @@ jobs:
           }
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
+
+  linux-owned-memory:
+    name: Installed Linux ${{ inputs.scope == 'smoke-linux-launch-startup' && 'startup diagnostic' || 'owned memory' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && contains(fromJSON('["smoke-linux-owned-memory","smoke-linux-launch-startup"]'), inputs.scope) && inputs.mode == 'diagnostic'
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm"}')[matrix.platform] }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'smoke-linux-launch-startup' && '["linux-x64"]' || '["linux-x64","linux-arm64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Run the selected installed Linux observation
+        run: >-
+          python -m tests.native_linux_owned_memory --platform ${{ matrix.platform }}
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          ${{ inputs.scope == 'smoke-linux-launch-startup' && '--startup-only' || '' }}
+      - name: Retain original observations and the package for qualification only
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-owned-rss-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-owned-rss-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+  linux-exec-bootstrap:
+    name: NCD-044 stock exec launch discriminator / linux-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && inputs.scope == 'linux-exec-bootstrap' && inputs.mode == 'diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the pinned observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Compare the direct and same-process exec launches
+        run: >-
+          python -m tests.native_linux_exec_launch
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Retain both original DAP wires and the fixture observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-exec-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-exec-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
 
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64

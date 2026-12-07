@@ -16,10 +16,20 @@ internal static class LinuxRegularJsonFile
     // after classifying that inode do we open it for reading, through our own fd.
     private const int PathOnly = 0x200000;
     private const int CloseOnExec = 0x80000;
+    private const int WriteOnly = 1;
+    private const int Create = 0x40;
+    private const int Exclusive = 0x80;
+    private static ulong DirectoryFlag => RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000UL : 0x10000UL;
     private const uint StatType = 0x1;
     private const uint StatSize = 0x200;
 
-    internal static FileStream Open(string path, int maximumBytes, out string resolvedPath)
+    internal static FileStream Open(string path, int maximumBytes, out string resolvedPath) =>
+        OpenRegular(path, maximumBytes, out resolvedPath);
+
+    internal static FileStream OpenFixtureBaseline(string path, out string resolvedPath) =>
+        OpenRegular(path, long.MaxValue, out resolvedPath);
+
+    private static FileStream OpenRegular(string path, long maximumBytes, out string resolvedPath)
     {
         using var identity = OpenDescriptor(path, PathOnly | CloseOnExec);
         RequireRegular(identity, path, maximumBytes, singleLink: false);
@@ -31,8 +41,7 @@ internal static class LinuxRegularJsonFile
 
     internal static SafeFileHandle OpenScopedDirectory(string path)
     {
-        var directoryFlag = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 0x4000UL : 0x10000UL;
-        var directory = OpenScopedDescriptor(-100, path, directoryFlag, NoSymlinks);
+        var directory = OpenScopedDescriptor(-100, path, PathOnly | DirectoryFlag, NoSymlinks);
         try { RequireLocalVolume(directory, path); return directory; }
         catch { directory.Dispose(); throw; }
     }
@@ -44,7 +53,7 @@ internal static class LinuxRegularJsonFile
         try
         {
             directory.DangerousAddRef(ref retain);
-            identity = OpenScopedDescriptor(directory.DangerousGetHandle().ToInt32(), relative, 0, Beneath | NoSymlinks | NoMounts);
+            identity = OpenScopedDescriptor(directory.DangerousGetHandle().ToInt32(), relative, PathOnly, ScopedResolution);
         }
         finally { if (retain) directory.DangerousRelease(); }
         using (identity)
@@ -54,7 +63,126 @@ internal static class LinuxRegularJsonFile
         }
     }
 
-    private static FileStream OpenReader(string descriptor, StatInfo? admitted, int maximumBytes)
+    internal static SafeFileHandle OpenScopedDiagnosticDirectory(SafeFileHandle root, string relative) =>
+        OpenDestinationDescriptor(root, relative, PathOnly | DirectoryFlag);
+
+    internal static void VerifyDiagnosticDirectoryIdentity(SafeFileHandle original, SafeFileHandle current)
+    {
+        const int emptyPath = 0x1000;
+        if (Stat(original, "", emptyPath, StatInode, out var first) != 0 ||
+            Stat(current, "", emptyPath, StatInode, out var second) != 0 || (first.Mask & second.Mask & StatInode) == 0 ||
+            first.Inode != second.Inode || first.Device != second.Device)
+            throw new IOException("The admitted diagnostic directory is no longer at the requested project path.");
+    }
+
+    internal static IEnumerable<string> EnumerateScopedDiagnosticNames(SafeFileHandle directory) =>
+        Directory.EnumerateFileSystemEntries(DescriptorName(directory)).Select(static path => Path.GetFileName(path));
+
+    internal static SafeFileHandle? PinScopedDiagnosticFile(SafeFileHandle directory, string name)
+    {
+        SafeFileHandle identity;
+        try { identity = OpenDestinationDescriptor(directory, name, PathOnly); }
+        catch (FileNotFoundException) { return null; }
+        catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 18 or 40 }) { return null; }
+        try { RequireRegular(identity, name, long.MaxValue, singleLink: true); return identity; }
+        catch (NotRegularJsonFileException) { identity.Dispose(); return null; }
+        catch { identity.Dispose(); throw; }
+    }
+
+    internal static FileStream OpenPinnedDiagnosticFile(SafeFileHandle identity, string name, int maximumBytes)
+    {
+        var admitted = RequireRegular(identity, name, maximumBytes, singleLink: true);
+        return OpenReader(DescriptorName(identity), admitted, maximumBytes);
+    }
+
+    internal static decimal DiagnosticWriteNanoseconds(SafeFileHandle file)
+    {
+        const uint statMtime = 0x40;
+        if (Stat(file, "", 0x1000, statMtime, out var info) != 0) throw Error("diagnostic artifact");
+        if ((info.Mask & statMtime) == 0) throw new IOException("Diagnostic modification time is unavailable.");
+        return (decimal)info.MtimeSeconds * 1_000_000_000 + info.MtimeNanoseconds;
+    }
+
+    internal static FileStream CreateFixtureSpool()
+    {
+        const string scratch = "/tmp";
+        using var directory = OpenScopedDescriptor(-100, scratch, PathOnly | DirectoryFlag, NoSymlinks);
+        RequireLocalVolume(directory, scratch, allowOverlay: true);
+        const ulong anonymousFile = 0x400000;
+        const ulong readWrite = 2;
+        var handle = OpenDestinationDescriptor(directory, ".", anonymousFile | DirectoryFlag | Exclusive | readWrite, mode: 384);
+        try { return new FileStream(handle, FileAccess.ReadWrite, 8192, isAsync: false); }
+        catch { handle.Dispose(); throw; }
+    }
+
+    internal static SafeFileHandle OpenScopedDestinationParent(SafeFileHandle root, string relative) =>
+        OpenDestinationDescriptor(root, relative, PathOnly | DirectoryFlag);
+
+    internal static SafeFileHandle? PinScopedDestinationFile(SafeFileHandle parent, string name)
+    {
+        SafeFileHandle identity;
+        try { identity = OpenDestinationDescriptor(parent, name, PathOnly); }
+        catch (FileNotFoundException) { return null; }
+
+        try { RequireRegular(identity, name, long.MaxValue, singleLink: true); return identity; }
+        catch { identity.Dispose(); throw; }
+    }
+
+    internal static FileStream OpenScopedDestination(SafeFileHandle parent, string name, ref SafeFileHandle? identity)
+    {
+        if (identity is { } admitted)
+        {
+            var expected = RequireRegular(admitted, name, long.MaxValue, singleLink: true);
+            // Reopen the admitted descriptor, not the path, so only that regular file is opened for I/O.
+            var writer = OpenDescriptor(DescriptorName(admitted), WriteOnly | CloseOnExec);
+            try
+            {
+                RequireDestinationIdentity(writer, name, expected);
+                using var current = OpenDestinationDescriptor(parent, name, PathOnly);
+                RequireDestinationIdentity(current, name, expected);
+                return new FileStream(writer, FileAccess.Write, 8192, isAsync: false);
+            }
+            catch { writer.Dispose(); throw; }
+        }
+
+        var created = OpenDestinationDescriptor(parent, name, WriteOnly | Create | Exclusive, mode: 438); // 0666 before umask
+        SafeFileHandle? createdIdentity = null;
+        try
+        {
+            var expected = RequireRegular(created, name, long.MaxValue, singleLink: true);
+            createdIdentity = OpenDestinationDescriptor(parent, name, PathOnly);
+            RequireDestinationIdentity(createdIdentity, name, expected);
+            var stream = new FileStream(created, FileAccess.Write, 8192, isAsync: false);
+            identity = createdIdentity;
+            return stream;
+        }
+        catch (Exception exception)
+        {
+            createdIdentity?.Dispose();
+            created.Dispose();
+            throw new LegacyFixtureWriteUnconfirmedException("Fixture was created but could not be bound for writing; do not retry automatically.", exception);
+        }
+    }
+
+    private static void RequireDestinationIdentity(SafeFileHandle handle, string name, StatInfo expected)
+    {
+        var actual = RequireRegular(handle, name, long.MaxValue, singleLink: true);
+        if (actual.Inode != expected.Inode || actual.Device != expected.Device)
+            throw new IOException("The admitted destination no longer identifies the writable file.");
+    }
+
+    private static SafeFileHandle OpenDestinationDescriptor(SafeFileHandle parent, string name, ulong flags, ulong mode = 0)
+    {
+        var retain = false;
+        try
+        {
+            parent.DangerousAddRef(ref retain);
+            return OpenScopedDescriptor(parent.DangerousGetHandle().ToInt32(), name, flags, ScopedResolution, mode);
+        }
+        finally { if (retain) parent.DangerousRelease(); }
+    }
+
+    private static FileStream OpenReader(string descriptor, StatInfo? admitted, long maximumBytes)
     {
         var reader = OpenDescriptor(descriptor, CloseOnExec);
         try
@@ -73,7 +201,7 @@ internal static class LinuxRegularJsonFile
     private static string DescriptorName(SafeFileHandle identity) =>
         "/proc/self/fd/" + identity.DangerousGetHandle().ToInt64().ToString(CultureInfo.InvariantCulture);
 
-    private static StatInfo RequireRegular(SafeFileHandle identity, string path, int maximumBytes, bool singleLink)
+    private static StatInfo RequireRegular(SafeFileHandle identity, string path, long maximumBytes, bool singleLink)
     {
         var required = StatType | StatSize | (singleLink ? StatInode | StatLinks : 0);
         if (Stat(identity, "", 0x1000 /* AT_EMPTY_PATH */, required, out var info) != 0)
@@ -84,10 +212,12 @@ internal static class LinuxRegularJsonFile
         return info;
     }
 
-    private static void RequireLocalVolume(SafeFileHandle identity, string path)
+    private static void RequireLocalVolume(SafeFileHandle identity, string path, bool allowOverlay = false)
     {
         if (FileSystem(identity, out var fs) != 0) throw Error(path);
-        if (!LocalVolume(fs.Type)) throw new IOException("The JSON input file is not on a supported local file system.");
+        if (LocalVolume(fs.Type) || (allowOverlay && fs.Type == 0x794c7630)) return;
+        throw new IOException(allowOverlay ? "The fixture spool is not on a supported local file system."
+            : "The JSON input file is not on a supported local file system.");
     }
 
     private const uint StatInode = 0x100;
@@ -96,10 +226,12 @@ internal static class LinuxRegularJsonFile
     private const ulong NoSymlinks = 0x4;
     private const ulong Beneath = 0x8;
 
-    private static SafeFileHandle OpenScopedDescriptor(int directory, string path, ulong flags, ulong resolve)
+    private const ulong ScopedResolution = Beneath | NoSymlinks | NoMounts;
+
+    private static SafeFileHandle OpenScopedDescriptor(int directory, string path, ulong flags, ulong resolve, ulong mode = 0)
     {
         // openat2 has the same syscall number on the supported Linux x64 and arm64 hosts.
-        var how = new OpenHow { Flags = PathOnly | CloseOnExec | flags, Mode = 0, Resolve = resolve };
+        var how = new OpenHow { Flags = CloseOnExec | flags, Mode = mode, Resolve = resolve };
         var fd = OpenAt2(437, directory, path, in how, 24);
         if (fd < 0) throw Error(path);
         return new SafeFileHandle(fd, ownsHandle: true);
@@ -153,6 +285,8 @@ internal static class LinuxRegularJsonFile
         [FieldOffset(28)] internal ushort Mode;
         [FieldOffset(32)] internal ulong Inode;
         [FieldOffset(40)] internal ulong Size;
+        [FieldOffset(112)] internal long MtimeSeconds;
+        [FieldOffset(120)] internal uint MtimeNanoseconds;
         [FieldOffset(136)] internal ulong Device;
     }
 

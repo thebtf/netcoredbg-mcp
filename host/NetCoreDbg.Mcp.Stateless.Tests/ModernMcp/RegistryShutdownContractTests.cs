@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
@@ -754,6 +755,1217 @@ public sealed class RegistryShutdownContractTests
         Assert.Contains(result["accepted_schema_values"]!.AsArray(), item => item?.GetValue<string>() == "netcoredbg.runtime_smoke.v2");
     }
 
+    [Theory]
+    [InlineData("inline-pass", "PASS", 3)]
+    [InlineData("file-fail", "FAIL", 2)]
+    [InlineData("inline-budget", "IMPASSE", 1)]
+    public async Task LegacyRuntimeSmoke_V1OutputRunsInOrderAndAlwaysStops(string scenario, string status, int attempted)
+    {
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject { ["category"] = "stdout", ["output"] = "legacy-v1 original nonce\n" }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        const string owner = "legacy-v1-output-owner";
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(deadline.Token));
+        var checkpoint = await Call("output_checkpoint", new JsonObject { ["name"] = "original-output" }, "v1-before-launch");
+        Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-start");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-output-published");
+        var required = scenario == "file-fail" ? new JsonArray("legacy-v1 original nonce", "never printed") : new JsonArray("legacy-v1 original nonce");
+        var plan = new JsonObject
+        {
+            ["actions"] = new JsonArray(new JsonObject { ["op"] = "debug.output_checkpoint", ["name"] = "new-output" }),
+            ["assertions"] = new JsonArray(new JsonObject
+            {
+                ["name"] = "output_assert_since",
+                ["args"] = new JsonObject { ["checkpoint"] = "original-output", ["required"] = required, ["regex"] = false },
+            }),
+            ["evidence"] = new JsonArray(new JsonObject
+            {
+                ["name"] = "output_checkpoint", ["args"] = new JsonObject { ["name"] = "must-skip-on-failure" },
+            }),
+            ["teardown"] = new JsonObject { ["stop_debug"] = true, ["reset_runtime_smoke"] = false },
+            ["cleanup"] = new JsonObject { ["reset_runtime_smoke"] = true },
+        };
+        if (scenario == "inline-pass") plan["schema"] = "netcoredbg.runtime_smoke.v1";
+        if (scenario == "inline-budget") plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
+        var path = Path.Combine(root, "legacy-v1-plan.json");
+        if (scenario == "file-fail") await File.WriteAllTextAsync(path, plan.ToJsonString(), deadline.Token);
+        JsonObject Input() => scenario == "file-fail" ? new() { ["plan_path"] = path } : new() { ["plan"] = plan.DeepClone() };
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Command == "disconnect");
+        var premature = await Call("output_assert_since", new JsonObject { ["checkpoint"] = "new-output" }, "v1-before-execution");
+        Assert.Equal("output checkpoint not found", (string?)premature["data"]?["reason"]);
+
+        var reply = await Call(scenario == "file-fail" ? "runtime_smoke_run_plan" : "run_runtime_smoke", Input(), "v1-run");
+        if (scenario == "file-fail")
+        {
+            var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
+            _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "v1-wait");
+            reply = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "v1-final");
+            Assert.True((bool?)reply["data"]?["final"]);
+        }
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal(attempted, (int?)result["action_count"]);
+        var steps = Assert.IsType<JsonArray>(result["completed_steps"]);
+        Assert.Equal(new[] { "action", "assertion", "evidence" }.Take(attempted), steps.Select(step => (string?)step?["phase"]));
+        Assert.Equal("new-output", (string?)steps[0]?["result"]?["checkpoint"]);
+        if (attempted > 1)
+        {
+            var assertion = steps[1]?["result"];
+            Assert.Equal("legacy-v1 original nonce", (string?)assertion?["matches"]?[0]?["text"]);
+            Assert.Equal(scenario == "file-fail" ? new[] { "never printed" } : Array.Empty<string>(), assertion?["missing_required"]?.Deserialize<string[]>());
+        }
+        var failures = Assert.IsType<JsonArray>(result["failed_assertions"]);
+        if (status == "FAIL") Assert.Equal("output_assert_since", (string?)Assert.Single(failures)?["name"]);
+        else Assert.Empty(failures);
+        if (status == "IMPASSE") Assert.Equal("action budget exhausted", (string?)result["reason"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Equal(new[] { "stop_debug:graceful", "runtime_smoke_reset" }, result["cleanup"]?["attempted"]?.Deserialize<string[]>());
+        Assert.Equal("PASS", (string?)result["cleanup"]?["debug_stop"]?["status"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["cleanup"]?["remaining_runtime_smoke_state"]?["output_checkpoints"]));
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+        Assert.Equal("idle", (string?)(await Call("get_debug_state", new JsonObject(), "v1-idle"))["state"]);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task LegacyRuntimeSmoke_V1PreflightClearsOwnedBreakpointAndOnlyRequestedExceptionFilters(bool clearExceptionFilters, bool cleanupHygiene)
+    {
+        const string owner = "v1-preflight-owner";
+        const int breakpointLine = 6;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", ExceptionBreakpointFilters: "supported"));
+        harness.EnableLegacyCompat();
+        var source = harness.ProgramPath;
+        harness.SetProjectRoot(Path.GetDirectoryName(source)!);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller).WaitAsync(deadline.Token));
+        static JsonObject DapArguments(FixtureTranscriptEntry request) =>
+            Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(request.Arguments)));
+
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-preflight-start");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-preflight-publish");
+        var beforeSetup = (await harness.Fixture.ReadTranscriptAsync()).Count;
+        var added = await Call("add_breakpoint", new JsonObject { ["file"] = source, ["line"] = breakpointLine }, "v1-preflight-breakpoint");
+        Assert.True((bool?)added["data"]?["verified"], added.ToJsonString());
+        var configured = await Call("configure_exceptions", new JsonObject { ["filters"] = new JsonArray("all") }, "v1-preflight-filter");
+        Assert.True((bool?)configured["data"]?["configured"], configured.ToJsonString());
+        var before = await harness.Fixture.ReadTranscriptAsync();
+        var setup = before.Skip(beforeSetup).Where(static entry => entry.Kind == "request").ToArray();
+        var armed = DapArguments(Assert.Single(setup, static entry => entry.Command == "setBreakpoints"));
+        var originalSource = Assert.IsType<string>((string?)armed["source"]?["path"]);
+        Assert.Equal(breakpointLine, (int?)Assert.Single(Assert.IsType<JsonArray>(armed["breakpoints"]))?["line"]);
+        var filters = DapArguments(Assert.Single(setup, static entry => entry.Command == "setExceptionBreakpoints"));
+        Assert.Equal("all", (string?)Assert.Single(Assert.IsType<JsonArray>(filters["filters"])));
+        var cleanup = new JsonObject { ["reset_runtime_smoke"] = false };
+        var plan = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v1", ["cleanup"] = cleanup };
+        if (cleanupHygiene) cleanup["debug_hygiene"] = true;
+        else plan["preflight"] = clearExceptionFilters ? new JsonObject { ["clear_exception_filters"] = true } : JsonValue.Create(true);
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-preflight-validate");
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+
+        var reply = await Call("run_runtime_smoke", Input(), "v1-preflight-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(cleanupHygiene ? 0 : 1, (int?)result["action_count"]);
+        var completed = Assert.IsType<JsonArray>(result["completed_steps"]);
+        if (cleanupHygiene)
+        {
+            Assert.Empty(completed);
+            var cleanupResult = Assert.IsType<JsonObject>(result["cleanup"]);
+            Assert.Equal("PASS", (string?)cleanupResult["status"]);
+            Assert.Equal(new[] { "debug_hygiene_preflight" }, cleanupResult["attempted"]?.Deserialize<string[]>());
+            Assert.Empty(Assert.IsType<JsonArray>(cleanupResult["failures"]));
+            Assert.True(cleanupResult.TryGetPropertyValue("debug_stop", out var debugStop));
+            Assert.Null(debugStop);
+        }
+        else
+        {
+            var step = Assert.Single(completed);
+            Assert.Equal("preflight", (string?)step?["phase"]);
+            Assert.Equal("debug_hygiene_preflight", (string?)step?["name"]);
+            Assert.Equal(1, (int?)step?["result"]?["cleared"]?["breakpoints"]);
+            Assert.Equal(clearExceptionFilters ? 1 : 0, (int?)step?["result"]?["cleared"]?["exception_filters"]);
+        }
+        var listed = await Call("list_breakpoints", new JsonObject { ["file"] = source }, "v1-preflight-list");
+        Assert.Empty(Assert.IsType<JsonArray>(listed["data"]?[source]));
+        var foreign = await Call("stop_debug", new JsonObject(), "v1-preflight-foreign-stop", "v1-preflight-other");
+        Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count)
+            .Where(static entry => entry.Kind == "request").ToArray();
+        var replacement = DapArguments(Assert.Single(effects, static entry => entry.Command == "setBreakpoints"));
+        Assert.Equal(originalSource, (string?)replacement["source"]?["path"]);
+        Assert.Empty(Assert.IsType<JsonArray>(replacement["breakpoints"]));
+        if (clearExceptionFilters)
+        {
+            var cleared = DapArguments(Assert.Single(effects, static entry => entry.Command == "setExceptionBreakpoints"));
+            Assert.Empty(Assert.IsType<JsonArray>(cleared["filters"]));
+        }
+        else Assert.DoesNotContain(effects, static entry => entry.Command == "setExceptionBreakpoints");
+        Assert.DoesNotContain(effects, static entry => entry.Command is "launch" or "terminate" or "disconnect");
+
+        var stopped = await Call("stop_debug", new JsonObject(), "v1-preflight-owner-stop");
+        Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        var after = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Single(after, static entry => entry.Kind == "startup");
+        Assert.Single(after, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+    }
+
+    [Theory]
+    [InlineData("canonical-action", "FAIL", "teardown failed")]
+    [InlineData("legacy-action", "PASS", "runtime smoke scenario passed")]
+    [InlineData("merged-cleanup", "PASS", "runtime smoke scenario passed")]
+    [InlineData("missing-action", "FAIL", "instrumentation group not found")]
+    [InlineData("missing-cleanup", "FAIL", "teardown failed")]
+    public async Task LegacyRuntimeSmoke_V1ClearsOnlyNamedInstrumentationGroupsAndStops(string scenario, string status, string reason)
+    {
+        const string owner = "v1-group-owner";
+        const string operation = "instrumentation_group_clear";
+        const string target = "v1-target";
+        const string other = "v1-other";
+        const string missing = "v1-missing";
+        const int callerLine = 4;
+        const int targetLine = 6;
+        const int otherLine = 8;
+        bool cleanupGroups = scenario is "merged-cleanup" or "missing-cleanup";
+        bool hasOther = scenario == "canonical-action" || cleanupGroups;
+        bool missingAction = scenario == "missing-action";
+        bool missingCleanup = scenario == "missing-cleanup";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        var source = harness.ProgramPath;
+        harness.SetProjectRoot(Path.GetDirectoryName(source)!);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner, deadline.Token));
+        static JsonObject DapArguments(FixtureTranscriptEntry request) =>
+            Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(request.Arguments)));
+        static IEnumerable<int?> BreakpointLines(JsonObject request) =>
+            Assert.IsType<JsonArray>(request["breakpoints"]).Select(point => (int?)point?["line"]).Order();
+
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-group-start");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-group-publish");
+        using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(deadline.Token));
+        var caller = await Call("add_breakpoint", new JsonObject { ["file"] = source, ["line"] = callerLine }, "v1-group-add-caller-point");
+        Assert.True((bool?)caller["data"]?["verified"], caller.ToJsonString());
+        async Task CreateGroup(string name, int line)
+        {
+            var group = await Call("instrumentation_group_create", new JsonObject
+            {
+                ["name"] = name,
+                ["breakpoints"] = new JsonArray(new JsonObject { ["file"] = source, ["line"] = line }),
+            }, name);
+            Assert.Equal("PASS", (string?)group["data"]?["status"]);
+        }
+        await CreateGroup(target, targetLine);
+        if (hasOther) await CreateGroup(other, otherLine);
+        var before = await harness.Fixture.ReadTranscriptAsync();
+        var armed = DapArguments(before.Last(static entry => entry.Kind == "request" && entry.Command == "setBreakpoints"));
+        var originalSource = Assert.IsType<string>((string?)armed["source"]?["path"]);
+        Assert.Equal(hasOther ? new int?[] { callerLine, targetLine, otherLine } : new int?[] { callerLine, targetLine }, BreakpointLines(armed));
+
+        var cleanup = new JsonObject { ["stop_debug"] = true, ["reset_runtime_smoke"] = false };
+        var plan = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v1", ["cleanup"] = cleanup };
+        if (cleanupGroups)
+        {
+            plan["teardown"] = new JsonObject
+            {
+                ["instrumentation_groups"] = missingCleanup ? new JsonArray(missing, target) : new JsonArray(target),
+            };
+            cleanup["instrumentation_groups"] = new JsonArray(other);
+        }
+        else if (scenario == "legacy-action")
+            plan["actions"] = new JsonArray(new JsonObject { ["name"] = operation, ["args"] = new JsonObject { ["name"] = target } });
+        else
+        {
+            var actions = new JsonArray(new JsonObject { ["op"] = "instrumentation.group_clear", ["name"] = missingAction ? missing : target });
+            if (missingAction) actions.Add(new JsonObject { ["op"] = "instrumentation.group_clear", ["name"] = target });
+            plan["actions"] = actions;
+        }
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-group-validate");
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var reply = await Call("run_runtime_smoke", Input(), "v1-group-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal(reason, (string?)result["reason"]);
+        Assert.Equal(cleanupGroups ? 0 : 1, (int?)result["action_count"]);
+        var completed = Assert.IsType<JsonArray>(result["completed_steps"]);
+        if (cleanupGroups) Assert.Empty(completed);
+        else
+        {
+            var step = Assert.Single(completed);
+            Assert.Equal("action", (string?)step?["phase"]);
+            Assert.Equal(operation, (string?)step?["name"]);
+            Assert.Equal(missingAction ? "FAIL" : "PASS", (string?)step?["status"]);
+            Assert.Equal(missingAction ? missing : target, (string?)step?["result"]?["group"]);
+            if (!missingAction) Assert.Equal(1, (int?)step?["result"]?["removed"]?["breakpoints"]);
+        }
+        var cleanupResult = Assert.IsType<JsonObject>(result["cleanup"]);
+        var attempted = new List<string>();
+        if (missingCleanup) attempted.Add($"{operation}:{missing}");
+        if (cleanupGroups) attempted.AddRange([$"{operation}:{target}", $"{operation}:{other}"]);
+        attempted.Add("stop_debug:graceful");
+        Assert.Equal(attempted, cleanupResult["attempted"]?.Deserialize<string[]>());
+        Assert.Equal("PASS", (string?)cleanupResult["debug_stop"]?["status"]);
+        var failures = Assert.IsType<JsonArray>(cleanupResult["failures"]);
+        if (missingCleanup)
+        {
+            var failure = Assert.Single(failures);
+            Assert.Equal(operation, (string?)failure?["operation"]);
+            Assert.Equal(missing, (string?)failure?["name"]);
+            Assert.Equal("instrumentation group not found", (string?)failure?["reason"]);
+        }
+        else if (scenario == "canonical-action" || missingAction)
+        {
+            var residue = Assert.Single(failures);
+            Assert.Equal("runtime_smoke_residue", (string?)residue?["operation"]);
+            Assert.Equal(new[] { missingAction ? target : other }, residue?["remaining_runtime_smoke_state"]?["instrumentation_groups"]?.Deserialize<string[]>());
+        }
+        else Assert.Empty(failures);
+        Assert.Equal(failures.Count == 0 ? "PASS" : "FAIL", (string?)cleanupResult["status"]);
+
+        await adapter.WaitForExitAsync(deadline.Token);
+        var after = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Equal(adapter.Id, Assert.Single(after, static entry => entry.Kind == "startup").ProcessId);
+        var effects = after.Skip(before.Count).Where(static entry => entry.Kind == "request" &&
+            entry.Command is "setBreakpoints" or "disconnect" or "launch" or "terminate").ToArray();
+        int?[][] expectedReplacements = scenario switch
+        {
+            "canonical-action" => [[callerLine, otherLine]],
+            "legacy-action" => [[callerLine]],
+            "missing-action" => [],
+            _ => [[callerLine, otherLine], [callerLine]],
+        };
+        Assert.Equal(Enumerable.Repeat("setBreakpoints", expectedReplacements.Length).Append("terminate").Append("disconnect"),
+            effects.Select(entry => entry.Command));
+        for (int index = 0; index < expectedReplacements.Length; index++)
+        {
+            var replacement = DapArguments(effects[index]);
+            Assert.Equal(originalSource, (string?)replacement["source"]?["path"]);
+            Assert.Equal(expectedReplacements[index], BreakpointLines(replacement));
+        }
+        Assert.Equal("idle", (string?)(await Call("get_debug_state", new JsonObject(), "v1-group-idle"))["state"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_V1ConfirmedFixtureRefusalDoesNotPermanentlyBlockLaterPlans(bool durable)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        const string owner = "v1-fixture-recovery-owner";
+        var baseline = Path.Combine(root, "baseline.txt");
+        var destination = Path.Combine(root, "original.txt");
+        await File.WriteAllTextAsync(baseline, "restored");
+        await File.WriteAllTextAsync(destination, "original");
+        var cleanupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.SetLegacySmokeTestSynchronization(() =>
+        {
+            cleanupEntered.TrySetResult();
+            return allowCleanup.Task;
+        }, static () => { });
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, id, owner, deadline.Token));
+        JsonObject Request() => new()
+        {
+            ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v1",
+                ["cleanup"] = new JsonObject
+                {
+                    ["restore_files"] = new JsonArray(new JsonObject { ["path"] = destination, ["baseline_file"] = baseline }),
+                    ["reset_runtime_smoke"] = false,
+                },
+            },
+        };
+        var validation = await Call("runtime_smoke_validate_plan", Request(), "fixture-recovery-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        var running = Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", Request(), "fixture-recovery-run");
+        try
+        {
+            await cleanupEntered.Task.WaitAsync(deadline.Token);
+            File.Move(baseline, baseline + ".moved");
+        }
+        finally { allowCleanup.TrySetResult(); }
+        var run = await running;
+        if (durable)
+        {
+            string runId = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+            var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "fixture-recovery-wait");
+            Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+            run = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "fixture-recovery-result");
+        }
+        var outcome = Assert.IsType<JsonObject>(run["data"]);
+        Assert.Equal("FAIL", (string?)outcome["status"]);
+        Assert.Equal("teardown failed", (string?)outcome["reason"]);
+        var failure = Assert.Single(Assert.IsType<JsonArray>(outcome["cleanup"]?["failures"]));
+        Assert.Equal("fixture.restore", (string?)failure?["operation"]);
+        Assert.Equal(destination, (string?)failure?["path"]);
+        Assert.Equal("original", await File.ReadAllTextAsync(destination));
+        JsonObject Successor() => new()
+        {
+            ["plan"] = JsonNode.Parse("""
+                {"schema":"netcoredbg.runtime_smoke.v1","steps":[{"op":"debug.output_checkpoint","name":"after-refusal"}]}
+                """),
+        };
+        if (durable)
+        {
+            var guided = Successor();
+            guided["agent_mode"] = true;
+            var held = await Call("runtime_smoke_run_plan", guided, "fixture-recovery-held");
+            Assert.Null(held["data"]?["run_id"]);
+            Assert.Equal("BLOCKED", (string?)held["data"]?["status"]);
+            var nextRequest = Assert.IsType<JsonObject>(held["data"]?["agent_mode"]?["next_request"]);
+            Assert.Equal("runtime_smoke_cleanup_contract", (string?)nextRequest["tool"]);
+            Assert.Empty(Assert.IsType<JsonObject>(nextRequest["arguments"]));
+            var reset = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "fixture-recovery-reset");
+            Assert.True((string?)reset["data"]?["status"] == "PASS", reset.ToJsonString());
+            Assert.Equal(new[] { "runtime_smoke_reset" }, reset["data"]?["cleanup_contract"]?["attempted"]?.Deserialize<string[]>());
+        }
+        var next = await Call("run_runtime_smoke", Successor(), "fixture-recovery-next");
+        Assert.True((string?)next["data"]?["status"] == "PASS", next.ToJsonString());
+        Assert.Single(Assert.IsType<JsonArray>(next["data"]?["completed_steps"]));
+        Assert.Equal("original", await File.ReadAllTextAsync(destination));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1ConfirmedFixtureRefusalCountsMissingParentAsAction()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var marker = Path.Combine(root, "action-marker.txt");
+        var missingParent = Path.Combine(root, "absent-action-parent");
+        var missingTarget = Path.Combine(missingParent, "restore-target.txt");
+        var baseline = Path.Combine(root, "action-baseline.txt");
+        const string markerBefore = "before action";
+        const string markerAfter = "restored by first action";
+        await File.WriteAllTextAsync(marker, markerBefore);
+        await File.WriteAllTextAsync(baseline, "would restore under an existing parent");
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["steps"] = new JsonArray(
+                new JsonObject { ["op"] = "fixture.restore", ["path"] = marker, ["baseline_text"] = markerAfter },
+                new JsonObject { ["op"] = "fixture.restore", ["path"] = missingTarget, ["baseline_file"] = baseline }),
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "v1-missing-action-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(markerBefore, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "v1-missing-action-run"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        var reason = $"restore parent directory does not exist: {missingParent}";
+        Assert.Equal("BLOCKED", (string?)result["status"]);
+        Assert.Equal(reason, (string?)result["reason"]);
+        Assert.Equal(2, (int?)result["action_count"]);
+        Assert.Collection(Assert.IsType<JsonArray>(result["completed_steps"]),
+            step =>
+            {
+                Assert.Equal("step", (string?)step?["phase"]);
+                Assert.Equal("fixture.restore", (string?)step?["name"]);
+                Assert.Equal("PASS", (string?)step?["status"]);
+                Assert.Equal(marker, (string?)step?["result"]?["path"]);
+            },
+            step =>
+            {
+                Assert.Equal("step", (string?)step?["phase"]);
+                Assert.Equal("fixture.restore", (string?)step?["name"]);
+                Assert.Equal("BLOCKED", (string?)step?["status"]);
+                Assert.Equal("BLOCKED", (string?)step?["result"]?["status"]);
+                Assert.Equal(reason, (string?)step?["result"]?["reason"]);
+            });
+        Assert.Equal(markerAfter, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1ConfirmedFixtureRefusalRecordsMissingParentAndContinuesTeardown()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var missingParent = Path.Combine(root, "absent-teardown-parent");
+        var missingTarget = Path.Combine(missingParent, "restore-target.txt");
+        var marker = Path.Combine(root, "teardown-marker.txt");
+        const string markerBefore = "before teardown";
+        const string markerAfter = "restored after the refusal";
+        await File.WriteAllTextAsync(marker, markerBefore);
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["teardown"] = new JsonObject
+            {
+                ["reset_runtime_smoke"] = false,
+                ["restore_files"] = new JsonArray(
+                    new JsonObject { ["path"] = missingTarget, ["baseline_text"] = "would restore under an existing parent" },
+                    new JsonObject { ["path"] = marker, ["baseline_text"] = markerAfter }),
+            },
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "v1-missing-teardown-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(markerBefore, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "v1-missing-teardown-run"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("FAIL", (string?)result["status"]);
+        Assert.Equal("teardown failed", (string?)result["reason"]);
+        Assert.Equal(0, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["completed_steps"]));
+        var cleanup = Assert.IsType<JsonObject>(result["cleanup"]);
+        Assert.Equal("FAIL", (string?)cleanup["status"]);
+        Assert.Equal(new[] { $"restore_file:{missingTarget}", $"restore_file:{marker}" }, cleanup["attempted"]?.Deserialize<string[]>());
+        var failure = Assert.Single(Assert.IsType<JsonArray>(cleanup["failures"]));
+        Assert.Equal("fixture.restore", (string?)failure?["operation"]);
+        Assert.Equal(missingTarget, (string?)failure?["path"]);
+        Assert.Equal($"Restore parent directory does not exist: {missingParent}", (string?)failure?["reason"]);
+        var restored = Assert.Single(Assert.IsType<JsonArray>(cleanup["restored_files"]));
+        Assert.Equal(marker, (string?)restored?["path"]);
+        Assert.Equal(markerAfter, await File.ReadAllTextAsync(marker));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData("run_runtime_smoke")]
+    [InlineData("runtime_smoke_run_plan")]
+    [InlineData("runtime_smoke_run_probe")]
+    public async Task LegacyRuntimeSmoke_V2PreflightClearsOwnedBreakpointBeforeObservingOriginalOutput(string tool)
+    {
+        const string owner = "v2-preflight-owner";
+        const string checkpointName = "before-owned-launch";
+        const string originalValue = "original-v2-preflight-nonce";
+        const int breakpointLine = 6;
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject
+            {
+                ["category"] = "stdout",
+                ["output"] = $"source=fixture reason=ready nonce={originalValue}\nsource=fixture reason=ready nonce=decoy\n",
+            }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop",
+            ExceptionBreakpointFilters: "supported", SetBreakpointsResponseMode: "hold-first-runtime"), outputScript: script);
+        harness.EnableLegacyCompat();
+        var source = harness.ProgramPath;
+        harness.SetProjectRoot(Path.GetDirectoryName(source)!);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string name, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(name, args, id, caller, deadline.Token));
+        static JsonObject DapArguments(FixtureTranscriptEntry request) =>
+            Assert.IsType<JsonObject>(JsonNode.Parse(Assert.IsType<string>(request.Arguments)));
+
+        var checkpoint = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "v2-preflight-checkpoint");
+        Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+        var queued = await Call("add_breakpoint", new JsonObject { ["file"] = source, ["line"] = breakpointLine }, "v2-preflight-queue-breakpoint");
+        Assert.False((bool?)queued["data"]?["verified"], queued.ToJsonString());
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v2-preflight-launch");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v2-preflight-publish");
+        var configured = await Call("configure_exceptions", new JsonObject { ["filters"] = new JsonArray("all") }, "v2-preflight-filter");
+        Assert.True((bool?)configured["data"]?["configured"], configured.ToJsonString());
+        var before = await harness.Fixture.ReadTranscriptAsync();
+        var armRequest = Assert.Single(before, static entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+        var armed = DapArguments(armRequest);
+        var originalSource = Assert.IsType<string>((string?)armed["source"]?["path"]);
+        Assert.Equal(breakpointLine, (int?)Assert.Single(Assert.IsType<JsonArray>(armed["breakpoints"]))?["line"]);
+        var listedBefore = await Call("list_breakpoints", new JsonObject { ["file"] = source }, "v2-preflight-list-before");
+        var originalBreakpoint = Assert.Single(Assert.IsType<JsonArray>(listedBefore["data"]?[source]));
+        Assert.True((bool?)originalBreakpoint?["verified"], listedBefore.ToJsonString());
+        var filterRequest = before.Last(static entry => entry.Kind == "request" && entry.Command == "setExceptionBreakpoints");
+        Assert.Equal("all", (string?)Assert.Single(Assert.IsType<JsonArray>(DapArguments(filterRequest)["filters"])));
+
+        bool generated = tool == "runtime_smoke_run_probe";
+        string baselineId = generated ? "debug_preflight" : "clear-original";
+        JsonObject Input()
+        {
+            var probe = new JsonObject
+            {
+                ["kind"] = "output.field", ["phase"] = "after", ["name"] = "original",
+                ["checkpoint"] = checkpointName, ["source"] = "fixture", ["reason"] = "ready", ["field"] = "nonce",
+            };
+            if (generated) return new() { ["probe"] = probe, ["debug_preflight"] = true };
+            return new() { ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v2",
+                ["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = baselineId, ["kind"] = "debug_hygiene_preflight", ["file"] = source,
+                }) },
+                ["cases"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "output", ["transitions"] = new JsonArray(new JsonObject
+                    {
+                        ["settle"] = new JsonObject { ["idle_ms"] = 0 }, ["probes"] = new JsonArray(probe),
+                    }),
+                }),
+            } };
+        }
+
+        var validation = await Call(generated ? "runtime_smoke_validate_probe" : "runtime_smoke_validate_plan", Input(), "v2-preflight-validate");
+        Assert.Null(validation["data"]?["run_id"]);
+        if (generated) Assert.False((bool?)validation["data"]?["run_created"]);
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var foreign = await Call(tool, Input(), "v2-preflight-foreign", "v2-preflight-other");
+        Assert.NotNull(foreign["error"]);
+        Assert.Null(foreign["data"]?["run_id"]);
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+
+        async Task<JsonObject> Finish()
+        {
+            var reply = await Call(tool, Input(), "v2-preflight-run");
+            if (tool == "run_runtime_smoke") return reply;
+            var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
+            var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "v2-preflight-wait");
+            Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+            return await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "v2-preflight-result");
+        }
+        var running = Finish();
+        try
+        {
+            var held = harness.Fixture.WaitForTranscriptKindAsync("runtime-breakpoints-response-gated", deadline.Token);
+            if (await Task.WhenAny(held, running) == running)
+                Assert.Fail($"Smoke completed without waiting for the original breakpoint replacement: {(await running).ToJsonString()}");
+            await held;
+            var change = Assert.Single((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count),
+                static entry => entry.Kind == "request");
+            Assert.Equal("setBreakpoints", change.Command);
+            var replacement = DapArguments(change);
+            Assert.Equal(originalSource, (string?)replacement["source"]?["path"]);
+            Assert.Empty(Assert.IsType<JsonArray>(replacement["breakpoints"]));
+            Assert.False(running.IsCompleted);
+            harness.Fixture.ReleaseNextResponse();
+            await harness.Fixture.WaitForTranscriptKindAsync("runtime-breakpoints-response-releasing", deadline.Token);
+        }
+        finally { harness.Fixture.ReleaseNextResponse(); }
+
+        var result = Assert.IsType<JsonObject>((await running)["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal("PASS", (string?)result["baseline"]?["status"]);
+        var step = Assert.Single(Assert.IsType<JsonArray>(result["baseline"]?["steps"]));
+        Assert.Equal(baselineId, (string?)step?["id"]);
+        Assert.Equal("debug_hygiene_preflight", (string?)step?["kind"]);
+        Assert.Equal("PASS", (string?)step?["status"]);
+        Assert.Equal(1, (int?)step?["result"]?["cleared"]?["breakpoints"]);
+        Assert.Equal(0, (int?)step?["result"]?["cleared"]?["exception_filters"]);
+        var observation = Assert.Single(Assert.IsType<JsonArray>(result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]));
+        Assert.Equal("output.field.original", (string?)observation?["path"]);
+        Assert.Equal("PASS", (string?)observation?["status"]);
+        Assert.Equal(originalValue, (string?)observation?["value"]);
+        var listed = await Call("list_breakpoints", new JsonObject { ["file"] = source }, "v2-preflight-list");
+        Assert.Empty(Assert.IsType<JsonArray>(listed["data"]?[source]));
+        var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count).Where(static entry => entry.Kind == "request");
+        Assert.Equal("setBreakpoints", Assert.Single(effects).Command);
+        var stopped = await Call("stop_debug", new JsonObject(), "v2-preflight-owner-stop");
+        Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        var after = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Single(after, static entry => entry.Kind == "startup");
+        Assert.Single(after, static entry => entry.Kind == "request" && entry.Command == "disconnect");
+    }
+
+    [Theory]
+    [InlineData(true, "PASS", "runtime smoke scenario passed")]
+    [InlineData(false, "FAIL", "debug freshness mismatch")]
+    public async Task LegacyRuntimeSmoke_V1FreshnessChecksOriginalOwnedProcess(bool matchingPid, string status, string reason)
+    {
+        const string owner = "v1-freshness-owner";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SpawnDescendant: true, LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        harness.SetProjectRoot(Path.GetDirectoryName(harness.ProgramPath)!);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller).WaitAsync(deadline.Token));
+
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-freshness-start");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("process", deadline.Token);
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-freshness-publish");
+        var before = await harness.Fixture.ReadTranscriptAsync();
+        var child = Assert.Single(before, static entry => entry.Kind == "descendant");
+        var adapter = Assert.Single(before, static entry => entry.Kind == "startup");
+        int actualPid = Assert.IsType<int>(child.ProcessId);
+        int adapterPid = Assert.IsType<int>(adapter.ProcessId);
+        Assert.NotEqual(actualPid, adapterPid);
+        int expectedPid = matchingPid ? actualPid : adapterPid;
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["freshness"] = new JsonObject { ["expected_process_id"] = expectedPid },
+            ["cleanup"] = new JsonObject { ["reset_runtime_smoke"] = false },
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "v1-freshness-validate");
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+
+        var reply = await Call("run_runtime_smoke", Input(), "v1-freshness-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal(reason, (string?)result["reason"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["failed_assertions"]));
+        var step = Assert.Single(Assert.IsType<JsonArray>(result["completed_steps"]));
+        Assert.Equal("freshness", (string?)step?["phase"]);
+        Assert.Equal("verify_debug_freshness", (string?)step?["name"]);
+        Assert.Equal(status, (string?)step?["status"]);
+        var evidence = Assert.IsType<JsonObject>(step?["result"]);
+        Assert.Equal(status, (string?)evidence["status"]);
+        Assert.Equal(actualPid, (int?)evidence["process"]?["process_id"]);
+        Assert.Equal(expectedPid, (int?)evidence["process"]?["expected_process_id"]);
+        Assert.Empty(Assert.IsType<JsonArray>(evidence["warnings"]));
+        Assert.Equal(0, (int?)evidence["modules"]?["count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(evidence["modules"]?["records"]));
+        var mismatches = Assert.IsType<JsonArray>(evidence["mismatches"]);
+        if (matchingPid) Assert.Empty(mismatches);
+        else
+        {
+            var mismatch = Assert.Single(mismatches);
+            Assert.Equal("process_id_mismatch", (string?)mismatch?["kind"]);
+            Assert.Equal(expectedPid, (int?)mismatch?["expected"]);
+            Assert.Equal(actualPid, (int?)mismatch?["actual"]);
+        }
+
+        var foreign = await Call("stop_debug", new JsonObject(), "v1-freshness-foreign-stop", "v1-freshness-other");
+        Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+        Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(before.Count), static entry => entry.Kind == "request");
+        var stopped = await Call("stop_debug", new JsonObject(), "v1-freshness-owner-stop");
+        Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        var after = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Equal(adapterPid, Assert.Single(after, static entry => entry.Kind == "startup").ProcessId);
+        Assert.Equal(new[] { "launch", "disconnect" }, after
+            .Where(static entry => entry.Kind == "request" && entry.Command is "launch" or "disconnect").Select(static entry => entry.Command));
+    }
+
+    [Theory]
+    [InlineData(false, "launch", null)]
+    [InlineData(true, "step", null)]
+    [InlineData(false, "launch", "pre_build")]
+    [InlineData(true, "step", "stop_at_entry")]
+    [InlineData(true, "step", "build_configuration")]
+    public async Task LegacyRuntimeSmoke_V1PlanLaunchesAndStopsItsOriginalDebugger(bool durable, string launchPhase, string? legacyDefaultField)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string checkpointName = "before-v1-owned-launch";
+        const string launchOutput = "v1 plan-owned launch nonce";
+        const string owner = "v1-plan-launch-owner";
+        var script = new JsonObject
+        {
+            ["acknowledgeLaunchBeforeConfiguration"] = false,
+            ["launch"] = new JsonArray(new JsonObject { ["category"] = "stdout", ["output"] = launchOutput + "\n" }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(deadline.Token));
+
+        var checkpoint = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "owned-launch-checkpoint");
+        Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["assertions"] = new JsonArray(new JsonObject
+            {
+                ["name"] = "output_assert_since",
+                ["args"] = new JsonObject { ["checkpoint"] = checkpointName, ["required"] = new JsonArray(launchOutput), ["regex"] = false },
+            }),
+            ["teardown"] = new JsonObject { ["stop_debug"] = "graceful" },
+        };
+        var planPath = Path.Combine(root, "v1-owned-launch.json");
+        string[] argv = ["--fixture-mode", "argument with spaces"];
+        var launchPlanArgs = new JsonObject { ["program"] = harness.ProgramPath };
+        switch (legacyDefaultField)
+        {
+            case "pre_build": launchPlanArgs[legacyDefaultField] = null; break;
+            case "stop_at_entry": launchPlanArgs[legacyDefaultField] = 0; break;
+            case "build_configuration": launchPlanArgs[legacyDefaultField] = false; break;
+        }
+        if (durable)
+        {
+            launchPlanArgs["program"] = Path.Combine(root, "must-not-launch.dll");
+            launchPlanArgs["args"] = new JsonArray(argv[0], argv[1]);
+            plan["steps"] = new JsonArray(new JsonObject
+            {
+                ["op"] = "launch",
+                ["program"] = harness.ProgramPath,
+                ["args"] = launchPlanArgs,
+            });
+            await File.WriteAllTextAsync(planPath, plan.ToJsonString(), deadline.Token);
+        }
+        else plan["launch"] = launchPlanArgs;
+
+        JsonObject Input() => durable ? new() { ["plan_path"] = planPath } : new() { ["plan"] = plan.DeepClone() };
+        var validation = await Call("runtime_smoke_validate_plan", Input(), "owned-launch-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", Input(), "owned-launch-run");
+        if (durable)
+        {
+            var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
+            _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "owned-launch-wait");
+            reply = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "owned-launch-final");
+            Assert.True((bool?)reply["data"]?["final"], reply.ToJsonString());
+            Assert.Equal(runId, (string?)reply["data"]?["run_id"]);
+        }
+
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+        Assert.Equal(2, (int?)result["action_count"]);
+        var steps = Assert.IsType<JsonArray>(result["completed_steps"]);
+        Assert.Equal(new[] { launchPhase, "assertion" }, steps.Select(step => (string?)step?["phase"]));
+        Assert.Equal(new[] { "launch", "output_assert_since" }, steps.Select(step => (string?)step?["name"]));
+        var launch = Assert.IsType<JsonObject>(steps[0]?["result"]?["result"]);
+        Assert.True((bool?)launch["success"]);
+        Assert.Equal(harness.ProgramPath, (string?)launch["program"]);
+        var matches = Assert.IsType<JsonArray>(steps[1]?["result"]?["matches"]);
+        Assert.Equal(launchOutput, (string?)Assert.Single(matches)?["text"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        var stop = Assert.IsType<JsonObject>(result["cleanup"]?["debug_stop"]);
+        Assert.Equal("graceful", (string?)stop["mode"]);
+        Assert.True((bool?)stop["result"]?["success"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync())
+            .Where(static entry => entry.Kind == "request" && entry.Command is "launch" or "disconnect").ToArray();
+        Assert.Equal(new[] { "launch", "disconnect" }, effects.Select(entry => entry.Command));
+        using var launchArguments = JsonDocument.Parse(Assert.IsType<string>(effects[0].Arguments));
+        Assert.Equal(harness.ProgramPath, launchArguments.RootElement.GetProperty("program").GetString());
+        if (durable) Assert.Equal(argv, launchArguments.RootElement.GetProperty("args").Deserialize<string[]>());
+        var idle = await Call("get_debug_state", new JsonObject(), "owned-launch-idle");
+        Assert.Equal("idle", (string?)idle["state"]);
+    }
+
+    [Theory]
+    [InlineData(false, "unique")]
+    [InlineData(true, "unique")]
+    [InlineData(false, "duplicate")]
+    [InlineData(true, "duplicate")]
+    [InlineData(false, "stale")]
+    public async Task LegacyRuntimeSmoke_V1NamedOperationsObserveAndStopOriginalDebugger(bool running, string stackCase)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const int thread = 2;
+        var stackMode = stackCase switch
+        {
+            "duplicate" => "full-stack-with-total-frames",
+            "stale" => "hold-then-continued-restop",
+            _ => "empty-name-source-reference",
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop",
+            StackTraceResponseMode: stackMode,
+            PauseResponseMode: "ack-before-stopped-held", PauseEventThreadId: thread, NextResponseMode: "continue-ack-only",
+            SuppressLifecycleEvents: running));
+        harness.EnableLegacyCompat();
+        const string owner = "v1-named-operations-owner";
+        const int frame = 2;
+        var frameName = stackCase == "unique" ? "source-reference-only" : "frame";
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(deadline.Token));
+        static JsonObject Input(params JsonObject[] steps) => new()
+        {
+            ["plan"] = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v1", ["assertions"] = new JsonArray(steps) },
+        };
+        static JsonObject Named(string name, JsonObject? args = null) => new()
+        {
+            ["name"] = name,
+            ["args"] = args ?? new JsonObject(),
+        };
+        static JsonObject Evaluate(int thread, string frameName) => Named("debug.evaluate", new JsonObject
+        {
+            ["expression"] = "6 * 7", ["thread_id"] = thread, ["frame_name"] = frameName,
+        });
+
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = !running,
+        }, "v1-named-launch");
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        if (running) harness.Fixture.ReleasePauseStoppedEvent();
+        else await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        _ = await Call("get_threads", new JsonObject(), "v1-named-barrier");
+        var startup = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "startup");
+        using var adapter = Process.GetProcessById(Assert.IsType<int>(startup.ProcessId));
+
+        foreach (var invalid in new[]
+        {
+            Named("debug.stop", new JsonObject { ["mode"] = "force" }),
+            new JsonObject { ["op"] = "debug.stop" },
+            Named("debug.evaluate", new JsonObject { ["expression"] = "6 * 7", ["thread_id"] = thread, ["frame_id"] = frame }),
+            Named("debug.evaluate", new JsonObject { ["expression"] = "6 * 7", ["frame_name"] = frameName }),
+            Evaluate(0, frameName),
+            Named("debug.evaluate", new JsonObject { ["expression"] = "6 * 7", ["thread_id"] = 2.5, ["frame_name"] = frameName }),
+        })
+        {
+            var validation = await Call("runtime_smoke_validate_plan", Input(invalid), "v1-named-invalid");
+            Assert.False((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        }
+        var mismatches = new List<(JsonObject Step, string Reason)> { (Evaluate(thread + 1, frameName), "was not observed") };
+        if (stackCase == "stale")
+        {
+            harness.Fixture.ReleaseStackTraceResponse();
+            mismatches.Add((Evaluate(thread, frameName), "context changed before frame selection"));
+        }
+        else
+        {
+            mismatches.Add((Evaluate(thread, frameName.ToUpperInvariant()), "found 0 in the first 32 frames"));
+            if (stackCase == "duplicate") mismatches.Add((Evaluate(thread, frameName), "found 32 in the first 32 frames"));
+        }
+        foreach (var (mismatch, reason) in mismatches)
+        {
+            var refused = await Call("run_runtime_smoke", Input(mismatch, Named("debug.stop")), "v1-named-refused");
+            Assert.Equal("FAIL", (string?)refused["data"]?["status"]);
+            var failed = Assert.Single(Assert.IsType<JsonArray>(refused["data"]?["failed_assertions"]));
+            Assert.Equal("BLOCKED", (string?)failed?["result"]?["status"]);
+            Assert.Contains(reason, (string?)failed?["result"]?["reason"]);
+        }
+        var refusedEffects = await harness.Fixture.ReadTranscriptAsync();
+        Assert.DoesNotContain(refusedEffects, entry => entry.Kind == "request" && entry.Command is "evaluate" or "disconnect");
+        int expectedPauses = !running ? 0 : stackCase == "duplicate" ? 2 : 1;
+        Assert.Equal(expectedPauses, refusedEffects.Count(entry => entry.Kind == "request" && entry.Command == "pause"));
+        Assert.Equal(expectedPauses, refusedEffects.Count(entry => entry.Kind == "request" && entry.Command == "continue"));
+        if (stackCase != "unique")
+        {
+            var cleanup = await Call("run_runtime_smoke", Input(Named("debug.stop")), "v1-named-refused-cleanup");
+            Assert.Equal("PASS", (string?)cleanup["data"]?["status"]);
+            return;
+        }
+
+        var input = Input(Evaluate(thread, frameName), Named("process.registry.count"),
+            Named("debug.stop", new JsonObject { ["mode"] = "graceful" }), Named("process.registry.count"));
+        var reply = await Call("run_runtime_smoke", input, "v1-named-run");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+        Assert.Equal(4, (int?)result["action_count"]);
+        var completed = Assert.IsType<JsonArray>(result["completed_steps"]);
+        Assert.Equal(new[] { "debug.evaluate", "process.registry.count", "debug.stop", "process.registry.count" },
+            completed.Select(step => (string?)step?["name"]));
+        Assert.All(completed, step => Assert.Equal("PASS", (string?)step?["status"]));
+        var evaluated = completed[0]?["result"];
+        Assert.Equal("42", (string?)evaluated?["value"]);
+        Assert.Equal("int", (string?)evaluated?["type"]);
+        Assert.Equal(0, (int?)evaluated?["result"]?["variablesReference"]);
+        Assert.Equal(thread, (int?)evaluated?["thread_id"]);
+        Assert.Equal(frame, (int?)evaluated?["frame_id"]);
+        Assert.Equal(thread, (int?)evaluated?["result"]?["thread_id"]);
+        Assert.Equal(frame, (int?)evaluated?["result"]?["frame_id"]);
+        var before = completed[1]?["result"];
+        Assert.True((int?)before?["count"] > 0);
+        Assert.Equal(1, (int?)before?["remaining_owners"]);
+        Assert.Contains(Assert.IsType<JsonArray>(before?["alive"]), entry => (bool?)entry?["alive"] == true &&
+            (OperatingSystem.IsWindows() ? (int?)entry?["pid"] == adapter.Id : (string?)entry?["role"] == "adapter_guardian"));
+        Assert.True((bool?)completed[2]?["result"]?["result"]?["success"]);
+        Assert.True(adapter.HasExited);
+        var after = completed[3]?["result"];
+        Assert.Equal(0, (int?)after?["count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(after?["alive"]));
+        Assert.Equal(0, (int?)after?["remaining_owners"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync())
+            .Where(entry => entry.Kind == "request" && entry.Command is "evaluate" or "disconnect").ToArray();
+        Assert.Equal(new[] { "evaluate", "disconnect" }, effects.Select(entry => entry.Command));
+        using var evaluation = JsonDocument.Parse(Assert.IsType<string>(effects[0].Arguments));
+        Assert.Equal(frame, evaluation.RootElement.GetProperty("frameId").GetInt32());
+        Assert.Equal("6 * 7", evaluation.RootElement.GetProperty("expression").GetString());
+        var selection = (await harness.Fixture.ReadTranscriptAsync())
+            .Where(entry => entry.Kind == "request" && entry.Command is "pause" or "stackTrace" or "continue").ToArray();
+        Assert.Equal(running ? new[] { "pause", "stackTrace", "continue", "pause", "stackTrace", "continue" }
+            : new[] { "stackTrace", "stackTrace" }, selection.Select(entry => entry.Command));
+        Assert.All(selection, entry =>
+        {
+            using var arguments = JsonDocument.Parse(Assert.IsType<string>(entry.Arguments));
+            Assert.Equal(thread, arguments.RootElement.GetProperty("threadId").GetInt32());
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke(bool expireOwner)
+    {
+        const string firstOwner = "v1-direct-stop-owner";
+        const string nextOwner = "v1-direct-next-owner";
+        const string nextMarker = "next-session-output";
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject { ["category"] = "stdout", ["output"] = "fixture launch nonce\n" }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        var beforeCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drainPending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.SetLegacySmokeTestSynchronization(() =>
+        {
+            beforeCleanup.TrySetResult();
+            return releaseCleanup.Task;
+        }, () => drainPending.TrySetResult());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string owner = firstOwner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(deadline.Token));
+        JsonObject LaunchArgs() => new() { ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true };
+        var launch = await Call("start_debug", LaunchArgs(), "v1-direct-launch");
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        var directPlan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v1",
+             "actions":[{"op":"debug.output_checkpoint","name":"original-session-output"}],
+             "teardown":{"stop_debug":true}}
+            """)!.AsObject();
+        var run = Call("run_runtime_smoke", new JsonObject { ["plan"] = directPlan }, "v1-direct-run");
+        Task<JsonObject>? stop = null;
+        try
+        {
+            await beforeCleanup.Task.WaitAsync(deadline.Token);
+            var checkpoint = await Call("output_assert_since", new JsonObject { ["checkpoint"] = "original-session-output" }, "v1-direct-checkpoint");
+            Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+            if (expireOwner) harness.ExpireLegacyDebuggerLease();
+            var foreign = await Call("stop_debug", new JsonObject(), "v1-direct-foreign-stop", nextOwner);
+            Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            stop = Call("stop_debug", new JsonObject(), "v1-direct-public-stop");
+            await Task.WhenAny(drainPending.Task, stop).WaitAsync(deadline.Token);
+            releaseCleanup.TrySetResult();
+
+            var stopped = await stop;
+            Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+            var cancelled = await run;
+            Assert.Equal("IMPASSE", (string?)cancelled["data"]?["status"]);
+            Assert.True((bool?)cancelled["data"]?["stopped"]);
+            Assert.Equal("PASS", (string?)cancelled["data"]?["cleanup"]?["debug_stop"]?["status"]);
+            Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            var nextCheckpoint = await Call("output_checkpoint", new JsonObject { ["name"] = nextMarker }, "v1-direct-next-marker", nextOwner);
+            Assert.Equal("PASS", (string?)nextCheckpoint["data"]?["status"]);
+            var nextLaunch = await Call("start_debug", LaunchArgs(), "v1-direct-next-launch", nextOwner);
+            Assert.True((bool?)nextLaunch["data"]?["success"], nextLaunch.ToJsonString());
+            _ = await Call("get_threads", new JsonObject(), "v1-direct-next-output-barrier", nextOwner);
+            var nextPlan = JsonNode.Parse("""
+                {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"successor","transitions":[{"settle":{"idle_ms":0},
+                 "probes":[{"kind":"output.since","phase":"after","name":"marker","checkpoint":"next-session-output",
+                            "required":["fixture launch nonce"],"regex":false}]}]}]}
+                """)!.AsObject();
+            var next = await Call("run_runtime_smoke", new JsonObject { ["plan"] = nextPlan }, "v1-direct-next-v2", nextOwner);
+            Assert.True((string?)next["data"]?["status"] == "PASS", next.ToJsonString());
+            var probe = next["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal("output:" + nextMarker, (string?)probe?["evidence_ref"]);
+            Assert.Equal(1, (int?)probe?["value"]?["matched_line_count"]);
+            Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            if (expireOwner)
+            {
+                harness.ExpireLegacyDebuggerLease();
+                var acquired = await Call("stop_debug", new JsonObject(), "v1-direct-next-expired-stop");
+                Assert.True((bool?)acquired["data"]?["success"], acquired.ToJsonString());
+                Assert.Equal(2, (await harness.Fixture.ReadTranscriptAsync()).Count(static entry => entry.Kind == "request" && entry.Command == "disconnect"));
+            }
+        }
+        finally
+        {
+            releaseCleanup.TrySetResult();
+            await Record.ExceptionAsync(async () => await run);
+            if (stop is not null) await Record.ExceptionAsync(async () => await stop);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_DurableV1StopOmitsCompletedStepsAndFailedAssertions()
+    {
+        var script = new JsonObject
+        {
+            ["disconnect"] = new JsonObject { ["entries"] = new JsonArray(), ["waitForRelease"] = true },
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        const string owner = "v1-durable-stop-owner";
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(deadline.Token));
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "v1-durable-launch");
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v1",
+             "actions":[{"op":"debug.output_checkpoint","name":"before-stop"}],
+             "assertions":[{"name":"output_assert_since","args":{"checkpoint":"before-stop","required":["never printed"],"regex":false}}],
+             "teardown":{"stop_debug":true}}
+            """)!.AsObject();
+        Task<JsonObject>? stop = null;
+        try
+        {
+            var started = await Call("runtime_smoke_run_plan", new JsonObject { ["plan"] = plan }, "v1-durable-admit");
+            string runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            JsonObject RunArgs() => new() { ["run_id"] = runId };
+            await harness.Fixture.WaitForTranscriptKindAsync("output-disconnect-gated", deadline.Token);
+            stop = Call("runtime_smoke_stop", RunArgs(), "v1-durable-stop");
+            while (true)
+            {
+                var tail = await Call("runtime_smoke_tail_events", RunArgs(), "v1-durable-stop-events");
+                Assert.False((bool?)tail["data"]?["final"], tail.ToJsonString());
+                var requested = Assert.IsType<JsonArray>(tail["data"]?["events"])
+                    .SingleOrDefault(item => (string?)item?["kind"] == "stop_requested");
+                if (requested is not null)
+                {
+                    Assert.Equal("STOPPING", (string?)requested["status"]);
+                    Assert.Equal(runId, (string?)requested["run_id"]);
+                    break;
+                }
+                await Task.Yield();
+            }
+            harness.Fixture.ReleaseThreadsResponse();
+
+            var stopped = await stop;
+            Assert.True((bool?)stopped["data"]?["final"], stopped.ToJsonString());
+            var reply = await Call("runtime_smoke_get_result", RunArgs(), "v1-durable-final");
+            var result = Assert.IsType<JsonObject>(reply["data"]);
+            Assert.True((bool?)result["final"], result.ToJsonString());
+            Assert.Equal("STOPPED", (string?)result["lifecycle_status"]);
+            Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+            Assert.Equal("PASS", (string?)result["cleanup"]?["debug_stop"]?["status"]);
+            Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            Assert.Equal(0, (int?)result["action_count"]);
+            Assert.Empty(Assert.IsType<JsonArray>(result["completed_steps"]));
+            Assert.Empty(Assert.IsType<JsonArray>(result["failed_assertions"]));
+            var compact = Assert.IsType<JsonObject>(result["compact"]);
+            Assert.Equal(0, (int?)compact["action_count"]);
+            Assert.Empty(Assert.IsType<JsonArray>(compact["completed_steps"]));
+            Assert.Empty(Assert.IsType<JsonArray>(compact["failed_assertions"]));
+        }
+        finally
+        {
+            harness.Fixture.ReleaseThreadsResponse();
+            if (stop is not null) await Record.ExceptionAsync(async () => await stop);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_OutputProbePhasesPreserveBeforeObservationAndAssertAfter()
+    {
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject
+            {
+                ["category"] = "stdout", ["output"] = "source=oracle reason=ready marker=original\n",
+            }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-output-phases";
+        var mark = Content(await harness.CallLegacyWithMetaAsync("output_checkpoint", new JsonObject { ["name"] = "before" }, "phase-mark", owner));
+        Assert.Equal("PASS", (string?)mark["data"]?["status"]);
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "phase-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"]);
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+            _ = await harness.CallLegacyWithMetaAsync("get_threads", new JsonObject(), "phase-barrier", owner);
+            var args = new JsonObject { ["plan"] = JsonNode.Parse("""
+                {"schema":"netcoredbg.runtime_smoke.v2", "cases":[{"id":"output", "transitions":[{
+                    "settle":{"idle_ms":0}, "probes":[
+                        {"kind":"output.since", "name":"implicit", "checkpoint":"before",
+                         "required":["marker=original"], "regex":false},
+                        {"kind":"output.field", "name":"explicit", "phases":["before","after"],
+                         "checkpoint":"before", "source":"oracle", "reason":"ready", "field":"marker", "expected":"different"}
+                    ]}]}]}
+                """) };
+            var validation = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", args, "phase-validate", owner));
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            var response = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", args, "phase-run", owner));
+            Assert.Equal("FAIL", (string?)response["data"]?["status"]);
+            var probes = response["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"];
+            foreach (var phase in new[] { "before", "after" })
+            {
+                var rows = Assert.IsType<JsonArray>(probes?[phase]);
+                Assert.Equal(2, rows.Count);
+                Assert.Equal("output.since.implicit", (string?)rows[0]?["path"]);
+                Assert.Equal("PASS", (string?)rows[0]?["status"]);
+                Assert.Equal(1, (int?)rows[0]?["value"]?["matched_line_count"]);
+                Assert.Equal("output.field.explicit", (string?)rows[1]?["path"]);
+                Assert.Equal(phase == "before" ? "PASS" : "FAIL", (string?)rows[1]?["status"]);
+                Assert.Equal("original", (string?)rows[1]?["value"]);
+                Assert.Equal("different", (string?)rows[1]?["expected"]);
+            }
+        }
+        finally
+        {
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "phase-stop", owner).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults()
     {
@@ -888,6 +2100,7 @@ public sealed class RegistryShutdownContractTests
             finally { harness.LegacyGate.Release(); }
             var retainedOutput = Content(await harness.CallLegacyWithMetaAsync("search_output",
                 new JsonObject { ["pattern"] = "fatal", ["context_lines"] = 0 }, "output-search-after-cancellation", owner));
+            Assert.Null(retainedOutput["error"]);
             Assert.Equal("fatal [x]", Assert.Single(Assert.IsType<JsonArray>(retainedOutput["data"]?["matches"]))?["match"]?.GetValue<string>());
             _ = await harness.CallLegacyWithMetaAsync("get_output", new JsonObject { ["clear"] = true }, "output-clear", owner);
             var trimmed = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke",
@@ -1138,6 +2351,891 @@ public sealed class RegistryShutdownContractTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_TraceLogCleanupClearsOnlyTheOwnedLog(bool planCleanup)
+    {
+        const string owner = "smoke-trace-cleanup-owner";
+        const string traceSourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
+        const string cleanupKind = "debug.trace_log.clear";
+        const string caseId = "clear-trace-log";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop",
+            StopReason: "breakpoint", StackTraceResponseMode: "legacy-breakpoint-frame", NextResponseMode: "continue-ack-only"));
+        harness.EnableLegacyCompat();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller, deadline.Token));
+        async Task<JsonArray> ReadLog(string id) =>
+            Assert.IsType<JsonArray>((await Call("get_trace_log", new JsonObject(), id))["data"]?["entries"]);
+        JsonObject Input()
+        {
+            var steps = new JsonArray(new JsonObject { ["kind"] = cleanupKind });
+            var item = new JsonObject
+            {
+                ["id"] = caseId,
+                ["transitions"] = new JsonArray(new JsonObject
+                {
+                    ["action"] = new JsonObject { ["kind"] = "noop" },
+                    ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                }),
+            };
+            var plan = new JsonObject { ["schema"] = "netcoredbg.runtime_smoke.v2", ["cases"] = new JsonArray(item) };
+            if (planCleanup) plan["cleanup"] = new JsonObject { ["steps"] = steps };
+            else item["cleanup"] = steps;
+            return new JsonObject { ["plan"] = plan };
+        }
+
+        var source = harness.ProgramPath;
+        var previousSource = Environment.GetEnvironmentVariable(traceSourceVariable);
+        Environment.SetEnvironmentVariable(traceSourceVariable, source);
+        try
+        {
+            var trace = await Call("add_tracepoint", new JsonObject
+            {
+                ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7",
+            }, "trace-cleanup-arm");
+            var traceId = Assert.IsType<string>((string?)trace["data"]?["id"]);
+            var launch = await Call("start_debug", new JsonObject
+            {
+                ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+            }, "trace-cleanup-launch");
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+            await harness.Fixture.WaitForTranscriptKindAsync("continue-acknowledged", deadline.Token);
+            JsonArray original;
+            while ((original = await ReadLog("trace-cleanup-original")).Count == 0)
+                await Task.Delay(25, deadline.Token);
+            var entry = Assert.Single(original);
+            Assert.Equal(traceId, (string?)entry?["tracepoint_id"]);
+            Assert.Equal("42", (string?)entry?["value"]);
+
+            var validation = await Call("runtime_smoke_validate_plan", Input(), "trace-cleanup-validate");
+            Assert.Null(validation["data"]?["run_id"]);
+            Assert.True(JsonNode.DeepEquals(original, await ReadLog("trace-cleanup-after-validate")));
+            var foreign = await Call("run_runtime_smoke", Input(), "trace-cleanup-foreign", "smoke-trace-cleanup-foreign");
+            Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+            Assert.Null(foreign["data"]?["run_id"]);
+            Assert.True(JsonNode.DeepEquals(original, await ReadLog("trace-cleanup-after-foreign")));
+
+            var run = await Call("run_runtime_smoke", Input(), "trace-cleanup-run");
+            Assert.True((string?)run["data"]?["status"] == "PASS", run.ToJsonString());
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            var cleanup = Assert.IsType<JsonObject>(run["data"]?["cleanup"]);
+            Assert.Equal("PASS", (string?)cleanup["status"]);
+            Assert.Equal(new[] { planCleanup ? cleanupKind : $"case:{caseId}:{cleanupKind}" }, cleanup["attempted"]?.Deserialize<string[]>());
+            Assert.Empty(await ReadLog("trace-cleanup-after-run"));
+            var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = traceId }, "trace-cleanup-remove-original");
+            Assert.Equal(traceId, (string?)removed["data"]?["removed"]);
+            var stopped = await Call("stop_debug", new JsonObject(), "trace-cleanup-stop");
+            Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        }
+        finally { Environment.SetEnvironmentVariable(traceSourceVariable, previousSource); }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_TracepointGuardReportsBothCleanupAttemptsForAbsoluteSource()
+    {
+        const string owner = "absolute-tracepoint-guard-owner";
+        const string traceSourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
+        const string remove = "debug.tracepoint.remove";
+        const string clear = "debug.trace_log.clear";
+        const int originalLine = 2;
+        const int probeLine = 8;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop",
+            StopReason: "breakpoint", StackTraceResponseMode: "legacy-breakpoint-frame", NextResponseMode: "continue-ack-only"));
+        harness.EnableLegacyCompat();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var source = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "GuardProbe.cs");
+        await File.WriteAllLinesAsync(source, Enumerable.Repeat("// Controlled DAP source", probeLine), deadline.Token);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller, deadline.Token));
+        async Task<JsonArray> ReadLog(string id) =>
+            Assert.IsType<JsonArray>((await Call("get_trace_log", new JsonObject(), id))["data"]?["entries"]);
+        JsonObject Trace(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        var probe = Trace(probeLine);
+        probe["kind"] = "debug.tracepoint";
+        probe["expected_hit_count"] = 0;
+        var input = new JsonObject
+        {
+            ["probe"] = probe,
+            ["tracepoint_guard"] = new JsonObject
+            {
+                ["cleanup"] = new JsonObject { ["operations"] = new JsonArray(remove, clear) },
+            },
+        };
+        var previousSource = Environment.GetEnvironmentVariable(traceSourceVariable);
+        Environment.SetEnvironmentVariable(traceSourceVariable, source);
+        try
+        {
+            var original = await Call("add_tracepoint", Trace(originalLine), "absolute-guard-original");
+            var originalId = Assert.IsType<string>((string?)original["data"]?["id"]);
+            var launch = await Call("start_debug", new JsonObject
+            {
+                ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+            }, "absolute-guard-launch");
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+            await harness.Fixture.WaitForTranscriptKindAsync("continue-acknowledged", deadline.Token);
+            JsonArray originalLog;
+            while ((originalLog = await ReadLog("absolute-guard-original-log")).Count == 0)
+                await Task.Delay(25, deadline.Token);
+            Assert.Equal(originalId, (string?)Assert.Single(originalLog)?["tracepoint_id"]);
+            var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            async Task<FixtureTranscriptEntry[]> Changes() => (await harness.Fixture.ReadTranscriptAsync()).Skip(before)
+                .Where(static entry => entry.Kind == "request" && entry.Command is "setBreakpoints" or "disconnect").ToArray();
+
+            var validation = await Call("runtime_smoke_validate_probe", input, "absolute-guard-validate");
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            Assert.False((bool?)validation["data"]?["run_created"]);
+            Assert.Null(validation["data"]?["run_id"]);
+            Assert.Empty(await Changes());
+            Assert.True(JsonNode.DeepEquals(originalLog, await ReadLog("absolute-guard-validated-log")));
+
+            var foreign = await Call("runtime_smoke_run_probe", input, "absolute-guard-foreign", "absolute-tracepoint-foreign");
+            Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+            Assert.Null(foreign["data"]?["run_id"]);
+            Assert.Empty(await Changes());
+            Assert.True(JsonNode.DeepEquals(originalLog, await ReadLog("absolute-guard-foreign-log")));
+
+            var started = await Call("runtime_smoke_run_probe", input, "absolute-guard-run");
+            Assert.True((bool?)started["data"]?["run_created"], started.ToJsonString());
+            var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            var terminal = await Call("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "absolute-guard-wait");
+            Assert.Equal("PASS", (string?)terminal["data"]?["status"]);
+            var changes = await Changes();
+            Assert.Equal(new[] { "setBreakpoints", "setBreakpoints" }, changes.Select(change => change.Command));
+            AssertReplacement(changes[0], [originalLine, probeLine]);
+            AssertReplacement(changes[1], [originalLine]);
+            foreach (var change in changes)
+                await harness.Fixture.WaitForDapResponseAsync("setBreakpoints", Assert.IsType<int>(change.Sequence), deadline.Token);
+
+            var result = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "absolute-guard-result");
+            Assert.Equal(runId, (string?)result["data"]?["run_id"]);
+            Assert.Equal("PASS", (string?)result["data"]?["status"]);
+            var cleanup = Assert.IsType<JsonObject>(result["data"]?["cleanup"]);
+            Assert.Equal("PASS", (string?)cleanup["status"]);
+            Assert.Equal(1, (int?)cleanup["tracepoints_removed"]);
+            Assert.Empty(await ReadLog("absolute-guard-cleaned-log"));
+            var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = originalId }, "absolute-guard-remove-original");
+            Assert.Equal(originalId, (string?)removed["data"]?["removed"]);
+            Assert.Equal(new[] { $"case:run_probe:{remove}:GuardProbe.cs:{probeLine}", $"case:run_probe:{clear}" },
+                cleanup["attempted"]?.Deserialize<string[]>());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(traceSourceVariable, previousSource);
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "absolute-guard-stop", owner);
+        }
+
+        void AssertReplacement(FixtureTranscriptEntry request, int[] lines)
+        {
+            using var frame = JsonDocument.Parse(Assert.IsType<string>(request.RawPayload));
+            var arguments = frame.RootElement.GetProperty("arguments");
+            Assert.Equal(source, arguments.GetProperty("source").GetProperty("path").GetString());
+            Assert.Equal(lines, arguments.GetProperty("breakpoints").EnumerateArray()
+                .Select(static point => point.GetProperty("line").GetInt32()).Order());
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint(bool publicStop)
+    {
+        // The fixture's continued-ack mode records raw responses, including setBreakpoints.
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop", NextResponseMode: "continue-ack-only"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-tracepoint-owner";
+        const int originalLine = 6;
+        const int probeLine = 8;
+        var source = harness.ProgramPath;
+        JsonObject TraceArguments(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        JsonObject GuardedProbe(int line)
+        {
+            var probe = TraceArguments(line);
+            probe["kind"] = "debug.tracepoint";
+            probe["expected_hit_count"] = 0;
+            return new JsonObject
+            {
+                ["probe"] = probe,
+                ["tracepoint_guard"] = new JsonObject
+                {
+                    ["cleanup"] = new JsonObject { ["operations"] = new JsonArray("debug.tracepoint.remove") },
+                },
+            };
+        }
+        async Task<JsonObject> RunAsync(int line, string request)
+        {
+            var started = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe", GuardedProbe(line), request, owner));
+            var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            _ = await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, request + "-wait", owner);
+            return Assert.IsType<JsonObject>(Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = runId }, request + "-result", owner))["data"]);
+        }
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug",
+            new JsonObject { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true }, "guard-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"]);
+        try
+        {
+            var user = Content(await harness.CallLegacyWithMetaAsync("add_tracepoint", TraceArguments(originalLine), "user-trace", owner));
+            Assert.True((bool?)user["data"]?["breakpoint_verified"]);
+            var userId = Assert.IsType<string>((string?)user["data"]?["id"]);
+            var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            var fresh = await RunAsync(probeLine, "guard-owned");
+            Assert.Equal("PASS", (string?)fresh["status"]);
+            Assert.Equal(1, (int?)fresh["cleanup"]?["tracepoints_removed"]);
+            var evidence = Assert.IsType<string>((string?)fresh["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["evidence_ref"]);
+            Assert.StartsWith("tracepoint:", evidence, StringComparison.Ordinal);
+            Assert.NotEqual($"tracepoint:{userId}", evidence);
+            var occupied = await RunAsync(originalLine, "guard-user");
+            Assert.Equal("BLOCKED", (string?)occupied["status"]);
+            Assert.Equal(0, (int?)occupied["cleanup"]?["tracepoints_removed"]);
+
+            var changes = (await harness.Fixture.ReadTranscriptAsync()).Skip(before)
+                .Where(static entry => entry.Kind == "request" && entry.Command == "setBreakpoints").ToArray();
+            Assert.Equal(2, changes.Length);
+            using var arm = JsonDocument.Parse(Assert.IsType<string>(changes[0].RawPayload));
+            using var retire = JsonDocument.Parse(Assert.IsType<string>(changes[1].RawPayload));
+            static int[] Lines(JsonDocument request) => request.RootElement.GetProperty("arguments").GetProperty("breakpoints")
+                .EnumerateArray().Select(static point => point.GetProperty("line").GetInt32()).Order().ToArray();
+            Assert.Equal(new[] { originalLine, probeLine }, Lines(arm));
+            Assert.Equal(new[] { originalLine }, Lines(retire));
+            var beforeStop = await harness.Fixture.ReadTranscriptAsync();
+            var requested = TraceArguments(probeLine);
+            requested["kind"] = "debug.tracepoint";
+            var plan = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v2",
+                ["cases"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "held-tracepoint",
+                    ["transitions"] = new JsonArray(new JsonObject
+                    {
+                        ["action"] = new JsonObject { ["kind"] = "wait", ["idle_ms"] = 30_000 },
+                        ["probes"] = new JsonArray(new JsonObject
+                        {
+                            ["kind"] = "oracle_pack", ["phase"] = "before", ["id"] = "owned-trace",
+                            ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["status"] = "PASS",
+                            ["checks"] = new JsonArray(),
+                            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+                            ["sources"] = new JsonArray(new JsonObject { ["id"] = "trace", ["probe"] = requested }),
+                        }),
+                    }),
+                    ["cleanup"] = new JsonArray(new JsonObject { ["kind"] = "debug.tracepoint.remove", ["file"] = source, ["line"] = probeLine }),
+                }),
+            };
+            var held = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan",
+                new JsonObject { ["plan"] = plan }, "hold-guard", owner));
+            var heldId = Assert.IsType<string>((string?)held["data"]?["run_id"]);
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await harness.Fixture.WaitForDapRequestCountAsync("setBreakpoints",
+                beforeStop.Count(item => item.Kind == "request" && item.Command == "setBreakpoints") + 1, budget.Token);
+            var armRequest = Assert.Single((await harness.Fixture.ReadTranscriptAsync()).Skip(beforeStop.Count),
+                item => item.Kind == "request" && item.Command == "setBreakpoints");
+            await harness.Fixture.WaitForDapResponseAsync("setBreakpoints", Assert.IsType<int>(armRequest.Sequence), budget.Token);
+            if (publicStop)
+            {
+                var debugStop = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "stop-guard-debug", owner, budget.Token));
+                Assert.True((bool?)debugStop["data"]?["success"], debugStop.ToJsonString());
+            }
+            var stopped = Content(await harness.CallLegacyWithMetaAsync(publicStop ? "runtime_smoke_get_result" : "runtime_smoke_stop",
+                new JsonObject { ["run_id"] = heldId }, "stop-guard", owner, budget.Token));
+            Assert.Equal("STOPPED", (string?)stopped["data"]?["lifecycle_status"]);
+            Assert.Equal("PASS", (string?)stopped["data"]?["cleanup"]?["status"]);
+            Assert.Equal(1, (int?)stopped["data"]?["cleanup"]?["tracepoints_removed"]);
+            var stopUpdates = (await harness.Fixture.ReadTranscriptAsync()).Skip(beforeStop.Count)
+                .Where(item => item.Kind == "request" && item.Command == "setBreakpoints").ToArray();
+            Assert.Equal(2, stopUpdates.Length);
+            using var stoppedReplacement = JsonDocument.Parse(Assert.IsType<string>(stopUpdates[1].RawPayload));
+            Assert.Equal(new[] { originalLine }, Lines(stoppedReplacement));
+
+            if (!publicStop)
+            {
+                var removed = Content(await harness.CallLegacyWithMetaAsync("remove_tracepoint",
+                    new JsonObject { ["tracepoint_id"] = userId }, "remove-user-trace", owner));
+                Assert.Equal(userId, (string?)removed["data"]?["removed"]);
+            }
+        }
+        finally { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "guard-cleanup", owner); }
+    }
+
+    [Theory]
+    [InlineData("id")]
+    [InlineData("file-line")]
+    [InlineData("location-id")]
+    [InlineData("basename-id")]
+    public async Task LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs(string selector)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", StopReason: "entry", NextResponseMode: "continue-trace-then-user-stop",
+            StackTraceResponseMode: "legacy-breakpoint-frame-hold-first-hit"));
+        harness.EnableLegacyCompat();
+        const string owner = "v1-trace-owner", foreign = "v1-trace-foreign";
+        const string sourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
+        var source = harness.ProgramPath;
+        var previous = Environment.GetEnvironmentVariable(sourceVariable);
+        Environment.SetEnvironmentVariable(sourceVariable, source);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        async Task<JsonObject> Call(string tool, JsonObject args, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, $"v1-trace-{Guid.NewGuid():N}", caller, deadline.Token));
+        JsonObject Location(int line) => new() { ["file"] = source, ["line"] = line };
+        JsonObject Trace(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        static JsonObject Named(string name, JsonObject? args = null) => new() { ["name"] = name, ["args"] = args ?? new JsonObject() };
+        static JsonObject Input(params JsonObject[] steps) => new()
+        {
+            ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v1", ["steps"] = new JsonArray(steps),
+                ["cleanup"] = new JsonObject { ["reset_runtime_smoke"] = false },
+            },
+        };
+        async Task<JsonArray> Run(params JsonObject[] steps)
+        {
+            var result = Assert.IsType<JsonObject>((await Call("run_runtime_smoke", Input(steps)))["data"]);
+            Assert.True((string?)result["status"] == "PASS", result.ToJsonString());
+            Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+            return Assert.IsType<JsonArray>(result["completed_steps"]);
+        }
+        static JsonObject ById(string id) => new() { ["tracepoint_id"] = id };
+        JsonObject Removal(string id) => Named("debug.tracepoint.remove", selector switch
+        {
+            "file-line" => Location(2),
+            "location-id" => ById($"{source}:2"),
+            "basename-id" => ById($"{Path.GetFileName(source)}:2"),
+            _ => ById(id),
+        });
+        JsonObject Observe()
+        {
+            var args = Trace(2);
+            args["phase"] = "after";
+            return Named("debug.tracepoint", args);
+        }
+        try
+        {
+            var foreignId = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace(3), foreign))["data"]?["id"]);
+            Assert.Null((await Call("add_breakpoint", Location(3)))["error"]);
+            var launch = await Call("start_debug", new JsonObject
+                { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true });
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+            await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+            _ = await Call("get_threads", new JsonObject());
+            int baseline = (await harness.Fixture.ReadTranscriptAsync()).Count;
+
+            var validation = await Call("runtime_smoke_validate_plan", Input(Observe(), Removal("tp-missing"), Named("debug.trace_log.clear")));
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(baseline),
+                entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+            var armed = Assert.Single(await Run(Observe()))?["result"];
+            var id = Assert.IsType<string>((string?)armed?["tracepoint_id"]);
+            Assert.Equal($"tracepoint:{id}", (string?)armed?["evidence_ref"]);
+            Assert.Equal("after", (string?)armed?["phase"]);
+            Assert.Equal(0, (int?)armed?["hit_count"]);
+
+            var continuing = Call("continue_execution", new JsonObject());
+            await harness.Fixture.WaitForTranscriptKindAsync("hit-stack-held", deadline.Token);
+            harness.Fixture.ReleaseStackTraceResponse();
+            await continuing;
+            var before = Assert.IsType<JsonArray>((await Call("get_trace_log", new JsonObject()))["data"]?["entries"]);
+            Assert.Equal(new[] { id, foreignId }, before.Select(entry => (string?)entry?["tracepoint_id"]));
+            Assert.All(before, entry => Assert.Equal("42", (string?)entry?["value"]));
+
+            var wrongSource = Path.Combine(Path.GetDirectoryName(source)!, "other-source", Path.GetFileName(source));
+            var wrongPath = Assert.Single(await Run(Named("debug.tracepoint.remove", ById($"{wrongSource}:2"))));
+            Assert.False((bool?)wrongPath?["result"]?["removed"]);
+            var steps = await Run(Observe(), Removal(id), Removal(id));
+            Assert.Equal(new[] { "debug.tracepoint", "debug.tracepoint.remove", "debug.tracepoint.remove" },
+                steps.Select(step => (string?)step?["name"]));
+            Assert.Equal(id, (string?)steps[0]?["result"]?["tracepoint_id"]);
+            Assert.Equal(1, (int?)steps[0]?["result"]?["hit_count"]);
+            Assert.True(JsonNode.DeepEquals(before[0], Assert.Single(Assert.IsType<JsonArray>(steps[0]?["result"]?["logs"]))));
+            Assert.True((bool?)steps[1]?["result"]?["removed"]);
+            Assert.Equal(id, (string?)steps[1]?["result"]?["tracepoint_id"]);
+            Assert.Equal(1, (int?)steps[1]?["result"]?["hit_count"]);
+            Assert.False((bool?)steps[2]?["result"]?["removed"]);
+            foreach (var protectedPoint in new[] { ById(foreignId), Location(3) })
+            {
+                var rejected = (await Call("run_runtime_smoke", Input(Named("debug.tracepoint.remove", protectedPoint))))["data"];
+                Assert.Equal("BLOCKED", (string?)rejected?["status"]);
+                Assert.Equal("PASS", (string?)rejected?["cleanup"]?["status"]);
+                var refusedStep = Assert.Single(Assert.IsType<JsonArray>(rejected?["completed_steps"]));
+                Assert.Equal("BLOCKED", (string?)refusedStep?["result"]?["status"]);
+            }
+            var afterRemoval = (await Call("get_trace_log", new JsonObject()))["data"]?["entries"];
+            Assert.True(JsonNode.DeepEquals(before, afterRemoval));
+            var clears = await Run(Named("debug.trace_log.clear"), Named("debug.trace_log.clear"));
+            Assert.Equal(new int?[] { 1, 0 }, clears.Select(step => (int?)step?["result"]?["cleared"]));
+            var afterClear = Assert.IsType<JsonArray>((await Call("get_trace_log", new JsonObject()))["data"]?["entries"]);
+            Assert.True(JsonNode.DeepEquals(before[1], Assert.Single(afterClear)));
+            var createdAndRemoved = await Run(Named("debug.tracepoint", Trace(5)), Named("debug.tracepoint.remove", Location(5)));
+            var createdId = Assert.IsType<string>((string?)createdAndRemoved[0]?["result"]?["tracepoint_id"]);
+            Assert.Equal(createdId, (string?)createdAndRemoved[1]?["result"]?["tracepoint_id"]);
+            Assert.True((bool?)createdAndRemoved[1]?["result"]?["removed"]);
+
+            var created = (await Call("instrumentation_group_create", new JsonObject
+            {
+                ["name"] = "separate-group", ["tracepoints"] = new JsonArray(Trace(8)),
+            }))["data"];
+            Assert.Equal("PASS", (string?)created?["status"]);
+            var groupedId = Assert.IsType<string>((string?)created?["tracepoints"]?[0]?["id"]);
+            var protectedInput = Input();
+            var protectedPlan = protectedInput["plan"]!.AsObject();
+            protectedPlan["stop_on_first_failed_assertion"] = false;
+            protectedPlan["assertions"] = new JsonArray(
+                Named("debug.tracepoint.remove", ById(groupedId)),
+                Named("debug.tracepoint.remove", ById($"{source}:8")));
+            var protectedResult = (await Call("run_runtime_smoke", protectedInput))["data"];
+            Assert.Equal("FAIL", (string?)protectedResult?["status"]);
+            var refused = Assert.IsType<JsonArray>(protectedResult?["completed_steps"]);
+            Assert.Equal(new[] { "BLOCKED", "BLOCKED" }, refused.Select(row => (string?)row?["result"]?["status"]));
+            var residue = Assert.Single(Assert.IsType<JsonArray>(protectedResult?["cleanup"]?["failures"]));
+            Assert.Equal("runtime_smoke_residue", (string?)residue?["operation"]);
+            Assert.Equal(new[] { "separate-group" },
+                residue?["remaining_runtime_smoke_state"]?["instrumentation_groups"]?.Deserialize<string[]>());
+            var inspectedGroup = (await Call("instrumentation_group_inspect", new JsonObject { ["name"] = "separate-group" }))["data"];
+            Assert.Equal(groupedId, (string?)inspectedGroup?["tracepoints"]?[0]?["id"]);
+
+            var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(baseline)
+                .Where(entry => entry.Kind == "request" && entry.Command is "setBreakpoints" or "evaluate" or "continue" or "disconnect").ToArray();
+            Assert.Equal(new[] { "setBreakpoints", "continue", "evaluate", "continue", "evaluate", "setBreakpoints", "setBreakpoints", "setBreakpoints", "setBreakpoints" },
+                effects.Select(entry => entry.Command));
+            Assert.Equal(new[] { 2, 3 }, ReplacementLines(effects[0].Arguments));
+            Assert.Equal(new[] { 3 }, ReplacementLines(effects[5].Arguments));
+            Assert.Equal(new[] { 3, 5 }, ReplacementLines(effects[6].Arguments));
+            Assert.Equal(new[] { 3 }, ReplacementLines(effects[7].Arguments));
+            Assert.Equal(new[] { 3, 8 }, ReplacementLines(effects[8].Arguments));
+        }
+        finally
+        {
+            harness.Fixture.ReleaseStackTraceResponse();
+            try { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "v1-trace-stop", owner); }
+            finally { Environment.SetEnvironmentVariable(sourceVariable, previous); }
+        }
+
+        int[] ReplacementLines(string? arguments)
+        {
+            using var json = JsonDocument.Parse(Assert.IsType<string>(arguments));
+            Assert.Equal(source, json.RootElement.GetProperty("source").GetProperty("path").GetString());
+            return json.RootElement.GetProperty("breakpoints").EnumerateArray()
+                .Select(point => point.GetProperty("line").GetInt32()).Order().ToArray();
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1TraceOperationsDoNotRetryLostRemoval()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", SetBreakpointsResponseMode: "reader-failure-first-runtime"));
+        harness.EnableLegacyCompat();
+        const string owner = "v1-lost-removal-owner";
+        var source = harness.ProgramPath;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject args) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, $"v1-lost-remove-{Guid.NewGuid():N}", owner, deadline.Token));
+        JsonObject Trace(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        var selected = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace(2)))["data"]?["id"]);
+        Assert.Null((await Call("add_tracepoint", Trace(8)))["error"]);
+        Assert.True((bool?)(await Call("start_debug", new JsonObject
+            { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true }))["data"]?["success"]);
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+        JsonObject Remove() => new()
+        {
+            ["name"] = "debug.tracepoint.remove", ["args"] = new JsonObject { ["tracepoint_id"] = selected },
+        };
+        var response = await Call("run_runtime_smoke", new JsonObject
+        {
+            ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v1", ["assertions"] = new JsonArray(Remove(), Remove()),
+                ["stop_on_first_failed_assertion"] = false,
+            },
+        });
+        Assert.Equal("IMPASSE", (string?)response["data"]?["status"]);
+        var removal = Assert.Single(Assert.IsType<JsonArray>(response["data"]?["completed_steps"]))?["result"];
+        Assert.True((bool?)removal?["outcome_unknown"]);
+        Assert.Equal(selected, (string?)removal?["tracepoint_id"]);
+        Assert.Null(removal?["removed"]);
+        var sent = Assert.Single((await harness.Fixture.ReadTranscriptAsync()).Skip(before),
+            entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+        using var payload = JsonDocument.Parse(Assert.IsType<string>(sent.Arguments));
+        Assert.Equal(8, Assert.Single(payload.RootElement.GetProperty("breakpoints").EnumerateArray()).GetProperty("line").GetInt32());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_PlanCleanupRemovesOnlyExactOwnedTracepoint()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop", StopReason: "entry"));
+        harness.EnableLegacyCompat();
+        const string owner = "plan-trace-cleanup-owner";
+        var source = harness.ProgramPath;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        async Task<JsonObject> Call(string tool, JsonObject arguments) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, $"plan-retire-{Guid.NewGuid():N}", owner, deadline.Token));
+        JsonObject Trace(int line) => new() { ["file"] = source, ["line"] = line, ["expression"] = "6 * 7" };
+        JsonObject Input(string key, string id) => new()
+        {
+            ["plan"] = new JsonObject
+            {
+                ["schema"] = "netcoredbg.runtime_smoke.v2",
+                ["cases"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "retire-one",
+                    ["transitions"] = new JsonArray(new JsonObject
+                    {
+                        ["action"] = new JsonObject { ["kind"] = "noop" },
+                        ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                    }),
+                }),
+                ["cleanup"] = new JsonObject
+                {
+                    ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.tracepoint.remove", [key] = id }),
+                },
+            },
+        };
+        var selected = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace(2)))["data"]?["id"]);
+        var direct = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace(6)))["data"]?["id"]);
+        var group = await Call("instrumentation_group_create", new JsonObject
+        {
+            ["name"] = "separate-owner",
+            ["tracepoints"] = new JsonArray(Trace(8)),
+        });
+        var grouped = Assert.IsType<string>((string?)group["data"]?["tracepoints"]?[0]?["id"]);
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        });
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        try
+        {
+            var baseline = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            var validation = await Call("runtime_smoke_validate_plan", Input("id", selected));
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            var ambiguous = Input("id", selected);
+            ambiguous["plan"]!["cleanup"]!["steps"]![0]!["tracepoint_id"] = direct;
+            var rejected = await Call("runtime_smoke_validate_plan", ambiguous);
+            Assert.False((bool?)rejected["data"]?["can_run"]);
+            Assert.DoesNotContain((await harness.Fixture.ReadTranscriptAsync()).Skip(baseline),
+                static item => item.Kind == "request" && item.Command == "setBreakpoints");
+
+            var cleaned = await Call("run_runtime_smoke", Input("id", selected));
+            Assert.Equal("PASS", (string?)cleaned["data"]?["status"]);
+            Assert.Equal(1, (int?)cleaned["data"]?["cleanup"]?["tracepoints_removed"]);
+            Assert.Equal($"debug.tracepoint.remove:{selected}",
+                (string?)Assert.Single(Assert.IsType<JsonArray>(cleaned["data"]?["cleanup"]?["attempted"])));
+            var repeated = await Call("run_runtime_smoke", Input("tracepoint_id", selected));
+            Assert.Equal("PASS", (string?)repeated["data"]?["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)repeated["data"]?["cleanup"]?["tracepoints_removed"]);
+            var protectedPoint = await Call("run_runtime_smoke", Input("id", grouped));
+            Assert.Equal("FAIL", (string?)protectedPoint["data"]?["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)protectedPoint["data"]?["cleanup"]?["tracepoints_removed"]);
+
+            var replace = Assert.Single((await harness.Fixture.ReadTranscriptAsync()).Skip(baseline),
+                static item => item.Kind == "request" && item.Command == "setBreakpoints");
+            using var envelope = JsonDocument.Parse(Assert.IsType<string>(replace.RawPayload));
+            Assert.Equal(new[] { 6, 8 }, envelope.RootElement.GetProperty("arguments").GetProperty("breakpoints")
+                .EnumerateArray().Select(static point => point.GetProperty("line").GetInt32()).Order().ToArray());
+            var stillOwned = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = direct });
+            Assert.Equal(direct, (string?)stillOwned["data"]?["removed"]);
+        }
+        finally { await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "retire-plan-trace", owner); }
+    }
+
+    [Theory]
+    [InlineData("hit")]
+    [InlineData("condition-timeout")]
+    [InlineData("failed-before")]
+    [InlineData("elapsed-timeout")]
+    [InlineData("stop")]
+    [InlineData("foreign-point")]
+    [InlineData("foreign-group")]
+    public async Task LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence(string mode)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", StopReason: "entry", NextResponseMode: "continue-trace-then-user-stop",
+            StackTraceResponseMode: "legacy-breakpoint-frame-hold-first-hit"));
+        harness.EnableLegacyCompat();
+        const string owner = "settle-owner";
+        const string sourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
+        var source = harness.ProgramPath;
+        var previous = Environment.GetEnvironmentVariable(sourceVariable);
+        Environment.SetEnvironmentVariable(sourceVariable, source);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var witness = Path.Combine(Path.GetDirectoryName(source)!, "settle-witness.json");
+        await File.WriteAllTextAsync(witness, """{"run_id":"original"}""", deadline.Token);
+        async Task<JsonObject> Call(string tool, JsonObject args, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, $"settle-{Guid.NewGuid():N}", caller, deadline.Token));
+        JsonObject Trace() => new() { ["file"] = source, ["line"] = 2, ["expression"] = "6 * 7" };
+        JsonObject Input(string id, JsonNode? milliseconds = null, bool witnessProbes = false)
+        {
+            var plan = FileJsonSmokePlan(witness, "original");
+            var transition = plan["cases"]![0]!["transitions"]![0]!;
+            transition["action"] = new JsonObject { ["kind"] = "noop" };
+            var settle = new JsonObject { ["await_tracepoint_id"] = id, ["idle_ms"] = "ignored for a condition" };
+            if (milliseconds is not null) settle["tracepoint_timeout_ms"] = milliseconds;
+            transition["settle"] = settle;
+            if (witnessProbes)
+            {
+                var probes = transition["probes"]!.AsArray();
+                var before = probes[0]!.DeepClone();
+                before["phase"] = "before";
+                if (mode == "failed-before") before["path"] = Path.ChangeExtension(witness, "missing.json");
+                probes.Add(before);
+            }
+            else transition["probes"] = new JsonArray();
+            return new JsonObject { ["plan"] = plan };
+        }
+        async Task StartDebug()
+        {
+            var launch = await Call("start_debug", new JsonObject
+                { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true });
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        }
+        try
+        {
+            JsonObject armed;
+            if (mode == "foreign-group")
+                armed = await Call("instrumentation_group_create", new JsonObject
+                    { ["name"] = "group", ["tracepoints"] = new JsonArray(Trace()) }, "other-owner");
+            else armed = await Call("add_tracepoint", Trace(), mode == "foreign-point" ? "other-owner" : owner);
+            var id = Assert.IsType<string>(mode == "foreign-group"
+                ? (string?)armed["data"]?["tracepoints"]?[0]?["id"] : (string?)armed["data"]?["id"]);
+            var stopping = await Call("add_breakpoint", new JsonObject { ["file"] = source, ["line"] = 3 });
+            Assert.Null(stopping["error"]);
+            await StartDebug();
+            await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+            _ = await Call("get_threads", new JsonObject());
+            int before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            var input = Input(id, mode switch { "hit" or "stop" or "elapsed-timeout" => 15_000, "failed-before" => 0, _ => (JsonNode?)null }, witnessProbes: true);
+            if (mode == "elapsed-timeout") input["plan"]!["budgets"] = new JsonObject { ["max_elapsed_seconds"] = 1 };
+            var validation = await Call("runtime_smoke_validate_plan", (JsonObject)input.DeepClone());
+            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+            Assert.Null(validation["data"]?["run_id"]);
+            if (mode == "hit")
+            {
+                foreach (var invalid in new[] { Input(""), Input(id, -1), Input(id, 1.5) })
+                {
+                    var rejected = await Call("runtime_smoke_validate_plan", invalid);
+                    Assert.False((bool?)rejected["data"]?["can_run"], rejected.ToJsonString());
+                }
+            }
+            Task<JsonObject>? continuing = null;
+            if (mode is "hit" or "foreign-point" or "foreign-group")
+            {
+                continuing = Call("continue_execution", new JsonObject());
+                await harness.Fixture.WaitForTranscriptKindAsync("hit-stack-held", deadline.Token);
+                if (mode != "hit") harness.Fixture.ReleaseStackTraceResponse();
+            }
+            var started = await Call("runtime_smoke_run_plan", input);
+            var run = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            JsonObject ById() => new() { ["run_id"] = run };
+            if (mode is "hit" or "stop")
+            {
+                var pending = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = run, ["timeout_ms"] = 100 });
+                Assert.Equal("RUNNING", (string?)pending["data"]?["lifecycle_status"]);
+            }
+            if (mode == "stop")
+            {
+                var stopped = await Call("runtime_smoke_stop", ById());
+                Assert.Equal("STOPPED", (string?)stopped["data"]?["lifecycle_status"]);
+                Assert.True((bool?)stopped["data"]?["stopped"]);
+            }
+            if (mode == "hit") harness.Fixture.ReleaseStackTraceResponse();
+            if (continuing is not null)
+            {
+                await continuing;
+                var log = await Call("get_trace_log", new JsonObject());
+                Assert.Contains(Assert.IsType<JsonArray>(log["data"]?["entries"]), entry => (string?)entry?["tracepoint_id"] == id);
+            }
+            _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = run, ["timeout_ms"] = 5000 });
+            var final = Assert.IsType<JsonObject>((await Call("runtime_smoke_get_result", ById()))["data"]);
+            if (mode != "stop")
+            {
+                var status = mode switch { "hit" => "PASS", "elapsed-timeout" => "IMPASSE", "failed-before" => "FAIL", _ => "BLOCKED" };
+                Assert.Equal(status, (string?)final["status"]);
+                Assert.Equal(1, (int?)final["action_count"]);
+                var transition = Assert.IsType<JsonObject>(final["cases"]?[0]?["transitions"]?[0]);
+                var beforeProbe = Assert.Single(Assert.IsType<JsonArray>(transition["probes"]?["before"]));
+                if (mode == "failed-before")
+                {
+                    Assert.Null(beforeProbe?["value"]);
+                    Assert.Equal("file", (string?)beforeProbe?["missing_side"]);
+                }
+                else Assert.Equal("original", (string?)beforeProbe?["value"]);
+                var after = Assert.IsType<JsonArray>(transition["probes"]?["after"]);
+                if (mode == "hit")
+                {
+                    Assert.Equal("original", (string?)Assert.Single(after)?["value"]);
+                    var sameHit = await Call("run_runtime_smoke", Input(id, "0"));
+                    Assert.Equal("PASS", (string?)sameHit["data"]?["status"]);
+                    Assert.Equal(0, (int?)sameHit["data"]?["cases"]?[0]?["transitions"]?[0]?["settle"]?["tracepoint_timeout_ms"]);
+                    var wrongId = await Call("run_runtime_smoke", Input(id.ToUpperInvariant(), 0));
+                    Assert.Equal("BLOCKED", (string?)wrongId["data"]?["status"]);
+                }
+                else
+                {
+                    Assert.Empty(after);
+                    Assert.Empty(Assert.IsType<JsonObject>(transition["diff"]));
+                    if (mode == "elapsed-timeout")
+                    {
+                        Assert.Equal("elapsed time budget exhausted", (string?)final["reason"]);
+                        Assert.Null(transition["settle"]);
+                    }
+                    else if (mode == "failed-before")
+                    {
+                        Assert.Equal("json file missing", (string?)final["reason"]);
+                        Assert.Equal("BLOCKED", (string?)transition["settle"]?["status"]);
+                        Assert.Null(final["blocked"]);
+                    }
+                    else
+                    {
+                        const string reason = "settle condition not met";
+                        Assert.Equal(reason, (string?)final["reason"]);
+                        Assert.Equal(reason, (string?)final["blocked"]?["reason"]);
+                        Assert.Equal(reason, (string?)final["cases"]?[0]?["blocked"]?["reason"]);
+                        Assert.Equal(id, (string?)transition["settle"]?["await_tracepoint_id"]);
+                        Assert.Equal(2000, (int?)transition["settle"]?["tracepoint_timeout_ms"]);
+                    }
+                }
+            }
+            var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(before).Where(entry => entry.Kind == "request").ToArray();
+            Assert.DoesNotContain(effects, entry => entry.Command is "setBreakpoints" or "pause" or "disconnect");
+            if (continuing is null)
+                Assert.DoesNotContain(effects, entry => entry.Command is "continue" or "evaluate");
+            if (mode != "foreign-group")
+            {
+                if (mode == "hit")
+                {
+                    var stopped = await Call("stop_debug", new JsonObject());
+                    Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+                    await StartDebug();
+                    var stale = await Call("run_runtime_smoke", Input(id, 0));
+                    Assert.Equal("BLOCKED", (string?)stale["data"]?["status"]);
+                }
+                var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = id });
+                Assert.Equal(id, (string?)removed["data"]?["removed"]);
+                if (mode == "hit")
+                {
+                    var retired = await Call("run_runtime_smoke", Input(id, 0));
+                    Assert.Equal("BLOCKED", (string?)retired["data"]?["status"]);
+                }
+            }
+        }
+        finally
+        {
+            harness.Fixture.ReleaseStackTraceResponse();
+            Environment.SetEnvironmentVariable(sourceVariable, previous);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_PublicStopRetiresAcknowledgedArmBeforeDisconnect()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", SetBreakpointsResponseMode: "hold-first-runtime"));
+        harness.EnableLegacyCompat();
+        const string owner = "acknowledged-arm-owner";
+        var source = harness.ProgramPath;
+        using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner, observation.Token));
+        var started = await Call("start_debug", new JsonObject
+        {
+            ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "ack-arm-launch");
+        Assert.True((bool?)started["data"]?["success"], started.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+        var program = new JsonObject
+        {
+            ["probe"] = new JsonObject { ["kind"] = "debug.tracepoint", ["file"] = source, ["line"] = 8, ["expression"] = "6 * 7" },
+            ["tracepoint_guard"] = new JsonObject { ["cleanup"] = new JsonObject { ["operations"] = new JsonArray("debug.tracepoint.remove") } },
+        };
+        int before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+        var run = await Call("runtime_smoke_run_probe", program, "ack-arm-run");
+        string runId = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+        await harness.Fixture.WaitForTranscriptKindAsync("runtime-breakpoints-response-gated", observation.Token);
+        var breakpointGate = harness.LegacyBreakpointUpdateGate;
+        Task<JsonObject> stop;
+        await harness.LegacyGate.WaitAsync(observation.Token);
+        try
+        {
+            stop = Call("stop_debug", new JsonObject(), "ack-arm-stop");
+            Assert.False(stop.IsCompleted);
+            harness.Fixture.ReleaseNextResponse();
+            await breakpointGate.WaitAsync(observation.Token);
+            breakpointGate.Release();
+        }
+        finally
+        {
+            harness.Fixture.ReleaseNextResponse();
+            harness.LegacyGate.Release();
+        }
+        var stopped = await stop.WaitAsync(observation.Token);
+        Assert.True((bool?)stopped["data"]?["success"], stopped.ToJsonString());
+        var result = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "ack-arm-result");
+        Assert.Equal("STOPPED", (string?)result["data"]?["lifecycle_status"]);
+        Assert.Equal("PASS", (string?)result["data"]?["cleanup"]?["status"]);
+        Assert.Equal(1, (int?)result["data"]?["cleanup"]?["tracepoints_removed"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync()).Skip(before)
+            .Where(static item => item.Kind == "request" && item.Command is "setBreakpoints" or "disconnect").ToArray();
+        Assert.Equal(new[] { "setBreakpoints", "setBreakpoints", "disconnect" }, effects.Select(item => item.Command));
+        using var removal = JsonDocument.Parse(Assert.IsType<string>(effects[1].RawPayload));
+        Assert.Equal(0, removal.RootElement.GetProperty("arguments").GetProperty("breakpoints").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_TracepointGuardRetainsUnacknowledgedArmOnStop()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+            LifecycleMode: "all-stop", SetBreakpointsResponseMode: "hold-first-runtime"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-tracepoint-unacknowledged-owner";
+        var source = harness.ProgramPath;
+        var request = new JsonObject
+        {
+            ["probe"] = new JsonObject { ["kind"] = "debug.tracepoint", ["file"] = source, ["line"] = 8, ["expression"] = "6 * 7" },
+            ["tracepoint_guard"] = new JsonObject
+            {
+                ["cleanup"] = new JsonObject { ["operations"] = new JsonArray("debug.tracepoint.remove") },
+            },
+            ["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 30 },
+        };
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug",
+            new JsonObject { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true }, "trace-held-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"]);
+        try
+        {
+            var before = (await harness.Fixture.ReadTranscriptAsync()).Count;
+            var admitted = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe", request, "trace-held-run", owner));
+            var runId = Assert.IsType<string>((string?)admitted["data"]?["run_id"]);
+            using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await harness.Fixture.WaitForTranscriptKindAsync("runtime-breakpoints-response-gated", budget.Token);
+            var byId = new JsonObject { ["run_id"] = runId };
+            _ = await harness.CallLegacyWithMetaAsync("runtime_smoke_stop", byId, "trace-held-stop", owner, budget.Token);
+            _ = await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "trace-held-wait", owner, budget.Token);
+            var final = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result", byId, "trace-held-result", owner, budget.Token));
+            Assert.Equal("STOPPED", (string?)final["data"]?["lifecycle_status"]);
+            Assert.Equal("FAIL", (string?)final["data"]?["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)final["data"]?["cleanup"]?["tracepoints_removed"]);
+            Assert.Contains("outcome is unknown", (string?)final["data"]?["cleanup"]?["failures"]?[0]);
+            var reset = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_cleanup_contract", new JsonObject(), "trace-held-reset", owner, budget.Token));
+            Assert.Equal("FAIL", (string?)reset["data"]?["status"]);
+
+            var refused = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_probe", request, "trace-held-retry", owner, budget.Token));
+            Assert.Equal("BLOCKED", (string?)refused["data"]?["status"]);
+            Assert.Null(refused["data"]?["run_id"]);
+            var traffic = (await harness.Fixture.ReadTranscriptAsync()).Skip(before).ToArray();
+            Assert.Single(traffic, entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+            Assert.DoesNotContain(traffic, entry => entry.Kind == "runtime-breakpoints-response-releasing");
+        }
+        finally
+        {
+            harness.Fixture.ReleaseNextResponse();
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "trace-held-debug-cleanup", owner);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task LegacyRuntimeSmoke_EvaluateBudgetExpiryDoesNotClaimCleanOutcome(bool direct)
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
@@ -1325,6 +3423,96 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_EvaluationPhasesAssertExpectedOnlyAfter(bool declarePhases)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-evaluation-phases";
+        var launch = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "evaluation-phases-launch", owner));
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+            _ = await harness.CallLegacyWithMetaAsync("get_threads", new JsonObject(), "evaluation-phases-threads", owner);
+            var stack = Content(await harness.CallLegacyWithMetaAsync("get_call_stack", new JsonObject(), "evaluation-phases-stack", owner));
+            Assert.NotEmpty(Assert.IsType<JsonArray>(stack["data"]?["frames"]));
+            var probe = new JsonObject
+            {
+                ["kind"] = "debug.evaluate", ["name"] = "actual", ["expression"] = "6 * 7", ["expected"] = "wrong",
+            };
+            if (declarePhases) probe["phases"] = new JsonArray("before", "after");
+            var args = new JsonObject
+            {
+                ["plan"] = new JsonObject
+                {
+                    ["schema"] = "netcoredbg.runtime_smoke.v2",
+                    ["cases"] = new JsonArray(new JsonObject
+                    {
+                        ["id"] = "evaluation-phases",
+                        ["transitions"] = new JsonArray(new JsonObject
+                        {
+                            ["action"] = new JsonObject { ["kind"] = "noop" },
+                            ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                            ["probes"] = new JsonArray(probe),
+                        }),
+                    }),
+                },
+            };
+            var validated = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", args, "evaluation-phases-validate", owner));
+            Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "evaluate");
+
+            JsonObject response;
+            if (declarePhases)
+            {
+                var started = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan", args, "evaluation-phases-start", owner));
+                var id = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+                var waited = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                    new JsonObject { ["run_id"] = id, ["timeout_ms"] = 10_000 }, "evaluation-phases-wait", owner)
+                    .WaitAsync(TimeSpan.FromSeconds(15)));
+                Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+                response = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result",
+                    new JsonObject { ["run_id"] = id }, "evaluation-phases-result", owner));
+            }
+            else response = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", args, "evaluation-phases-run", owner)
+                .WaitAsync(TimeSpan.FromSeconds(15)));
+            var run = Assert.IsType<JsonObject>(response["data"]);
+            Assert.Equal("FAIL", (string?)run["status"]);
+            Assert.Equal(1, (int?)run["action_count"]);
+            Assert.Equal("PASS", (string?)run["cleanup"]?["status"]);
+            var result = run["cases"]?[0]?["transitions"]?[0];
+            var before = Assert.Single(Assert.IsType<JsonArray>(result?["probes"]?["before"]));
+            var after = Assert.Single(Assert.IsType<JsonArray>(result?["probes"]?["after"]));
+            Assert.Equal("PASS", (string?)before?["status"]);
+            Assert.Null(before?["reason"]);
+            Assert.Equal("FAIL", (string?)after?["status"]);
+            Assert.Equal("expected value did not match", (string?)after?["reason"]);
+            Assert.Equal("42", (string?)result?["before"]?["debug.evaluate.actual"]);
+            Assert.Equal("42", (string?)result?["after"]?["debug.evaluate.actual"]);
+            Assert.Empty(Assert.IsType<JsonObject>(result?["diff"]));
+            foreach (var observed in new[] { before, after })
+            {
+                Assert.Equal("actual", (string?)observed?["name"]);
+                Assert.Equal("debug.evaluate.actual", (string?)observed?["path"]);
+                Assert.Equal("42", (string?)observed?["value"]);
+                Assert.Equal("wrong", (string?)observed?["expected"]);
+            }
+            Assert.Equal(2, (await harness.Fixture.ReadTranscriptAsync()).Count(item => item.Kind == "request" && item.Command == "evaluate"));
+        }
+        finally
+        {
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "evaluation-phases-stop", owner)
+                .WaitAsync(TimeSpan.FromSeconds(15));
+        }
+    }
+
+    [Theory]
     [InlineData("ready", "PASS")]
     [InlineData("not-ready", "FAIL")]
     public async Task LegacyRuntimeSmoke_FileJsonAfterOnlyReportsObservedAndExpected(string expected, string status)
@@ -1359,6 +3547,681 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("file.json.run_id", probe["path"]?.GetValue<string>());
         Assert.Equal($"file:{Path.GetFileName(path)}:$.run_id", probe["evidence_ref"]?.GetValue<string>());
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData(0, "PASS")]
+    [InlineData(40, "PASS")]
+    [InlineData(60_000, "IMPASSE")]
+    public async Task LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget(int settleMs, string status)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var beforePath = Path.Combine(root, "settle-before.json");
+        var afterPath = Path.Combine(root, "settle-after.json");
+        var planPath = Path.Combine(root, "wait-settle-plan.json");
+        const int baselineWaitMs = 25;
+        var beforeValue = Guid.NewGuid().ToString("N");
+        var afterValue = Guid.NewGuid().ToString("N");
+        var plan = FileJsonSmokePlan(afterPath, "unused");
+        plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+        {
+            ["id"] = "baseline-wait",
+            ["kind"] = "control_set",
+            ["action"] = new JsonObject { ["kind"] = "wait", ["idle_ms"] = baselineWaitMs },
+        }) };
+        plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 5 };
+        var transition = plan["cases"]![0]!["transitions"]![0]!.AsObject();
+        transition["action"] = new JsonObject { ["kind"] = "noop" };
+        transition["settle"]!["idle_ms"] = settleMs;
+        var probes = transition["probes"]!.AsArray();
+        probes[0]!.AsObject().Remove("expected");
+        var before = probes[0]!.DeepClone();
+        before["phase"] = "before";
+        before["path"] = beforePath;
+        probes.Insert(0, before);
+        await File.WriteAllTextAsync(planPath, plan.ToJsonString());
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan_path"] = planPath }, "wait-settle-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        await File.WriteAllTextAsync(beforePath, JsonSerializer.Serialize(new { run_id = beforeValue }));
+        await File.WriteAllTextAsync(afterPath, JsonSerializer.Serialize(new { run_id = afterValue }));
+
+        var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan",
+            new JsonObject { ["plan_path"] = planPath }, "wait-settle-start"));
+        var runId = Assert.IsType<string>(started["data"]?["run_id"]?.GetValue<string>());
+        var wait = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 10_000 }, "wait-settle-wait").WaitAsync(TimeSpan.FromSeconds(12)));
+        Assert.True((bool?)wait["data"]?["final"], wait.ToJsonString());
+        var reply = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+            new JsonObject { ["run_id"] = runId }, "wait-settle-result"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        Assert.Equal("PASS", (string?)result["baseline"]?["status"]);
+        var step = Assert.Single(Assert.IsType<JsonArray>(result["baseline"]?["steps"]));
+        Assert.Equal("baseline-wait", (string?)step?["id"]);
+        Assert.Equal("control_set", (string?)step?["kind"]);
+        Assert.Equal("PASS", (string?)step?["result"]?["status"]);
+        Assert.Equal("wait", (string?)step?["result"]?["route"]);
+        Assert.Equal(baselineWaitMs, (int?)step?["result"]?["idle_ms"]);
+        var row = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        var observed = Assert.Single(Assert.IsType<JsonArray>(row?["transitions"]));
+        var action = Assert.Single(Assert.IsType<JsonArray>(observed?["actions"]));
+        Assert.Equal("noop", (string?)action?["route"]);
+        const string probe = "file.json.run_id";
+        Assert.Equal(beforeValue, (string?)observed?["before"]?[probe]);
+        if (status == "IMPASSE")
+        {
+            Assert.Equal("elapsed time budget exhausted", (string?)observed?["reason"]);
+            Assert.Null(observed?["settle"]);
+            Assert.Empty(Assert.IsType<JsonObject>(observed?["after"]));
+            Assert.Empty(Assert.IsType<JsonArray>(observed?["probes"]?["after"]));
+        }
+        else
+        {
+            Assert.Equal("PASS", (string?)observed?["settle"]?["status"]);
+            Assert.Equal(settleMs, (int?)observed?["settle"]?["idle_ms"]);
+            Assert.Equal(afterValue, (string?)observed?["after"]?[probe]);
+        }
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task LegacyRuntimeSmoke_HeadlessInputPolicyPreservesScope(bool planPolicy, bool actionPolicy)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2",
+             "baseline":{"steps":[{"id":"prepare","kind":"control_set","action":{"kind":"ui.noop"}}]},
+             "cases":[{"id":"policy","transitions":[{"id":"sample","settle":{"idle_ms":0},
+               "action":{"kind":"wait","idle_ms":1}}]}]}
+            """)!.AsObject();
+        plan["input_policy"] = new JsonObject { ["no_global_input"] = planPolicy };
+        plan["cases"]![0]!["transitions"]![0]!["action"]!["input_policy"] = new JsonObject { ["no_global_input"] = actionPolicy };
+        var args = new JsonObject { ["plan"] = plan };
+        var admission = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", args, "policy-validate", "policy"));
+        Assert.True((bool?)admission["data"]?["can_run"], admission.ToJsonString());
+        Assert.Null(admission["data"]?["run_id"]);
+        var envelope = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", args, "policy-run", "policy"));
+        var result = Assert.IsType<JsonObject>(envelope["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        Assert.Equal(planPolicy ? true : (bool?)null, (bool?)result["input_policy"]?["no_global_input"]);
+        Assert.Equal(planPolicy ? true : (bool?)null, (bool?)result["operator_isolated"]);
+        Assert.Equal((bool?)result["input_policy"]?["no_global_input"], (bool?)result["compact"]?["input_policy"]?["no_global_input"]);
+        Assert.Equal((bool?)result["operator_isolated"], (bool?)result["compact"]?["operator_isolated"]);
+        Assert.Null(result["run_confidence"]);
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]?["steps"]?[0]?["result"]);
+        Assert.Equal("noop", (string?)baseline["route"]);
+        CheckPolicy(baseline, planPolicy);
+        var action = Assert.IsType<JsonObject>(result["cases"]?[0]?["transitions"]?[0]?["actions"]?[0]);
+        Assert.Equal("wait", (string?)action["route"]);
+        Assert.Equal(1, (int?)action["idle_ms"]);
+        CheckPolicy(action, planPolicy || actionPolicy);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        static void CheckPolicy(JsonObject action, bool expected)
+        {
+            Assert.Equal(expected ? true : (bool?)null, (bool?)action["input_policy"]?["no_global_input"]);
+            Assert.Equal(expected ? "BACKGROUND_SAFE" : null, (string?)action["input_classification"]);
+            Assert.Equal(expected ? false : (bool?)null, (bool?)action["physical_fallback_attempted"]);
+            Assert.Equal(expected ? true : (bool?)null, (bool?)action["operator_isolated"]);
+        }
+    }
+
+    [Theory]
+    [InlineData("{\"max\":0}", false, false, "FAIL", "max")]
+    [InlineData("{\"min\":1000000.5}", false, false, "FAIL", "min")]
+    [InlineData("{\"max\":\"0\",\"min\":null}", false, true, "PASS", null)]
+    [InlineData("{\"max\":0}", true, false, "IMPASSE", "max")]
+    public async Task LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase(string bounds, bool actionLimit,
+        bool durable, string expectedStatus, string? breachedSide)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var plan = JsonNode.Parse("""
+            {
+              "schema": "netcoredbg.runtime_smoke.v2",
+              "cases": [{"id":"threshold-case", "transitions":[
+                {"id":"wait", "action":{"kind":"wait", "idle_ms":60}, "settle":{"idle_ms":0}, "probes":[]},
+                {"id":"settle", "action":{"kind":"noop"}, "settle":{"idle_ms":80}, "probes":[]}
+              ]}]
+            }
+            """)!.AsObject();
+        var limits = new JsonObject { ["action_latency_ms"] = JsonNode.Parse(bounds) };
+        plan["metrics_thresholds"] = limits;
+        if (actionLimit) plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
+        var arguments = new JsonObject { ["plan"] = plan };
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", arguments, "clock-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        JsonNode? result;
+        if (durable)
+        {
+            var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan", arguments, "clock-start"));
+            var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            var waited = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 10_000 }, "clock-wait"));
+            Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+            result = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = runId }, "clock-result"))["data"];
+            Assert.Equal(runId, (string?)result?["run_id"]);
+        }
+        else result = Content(await harness.CallLegacyAsync("run_runtime_smoke", arguments, "clock-run"))["data"];
+
+        Assert.Equal(expectedStatus, (string?)result?["status"]);
+        if (expectedStatus == "FAIL") Assert.Equal("metric threshold exceeded", (string?)result?["reason"]);
+        if (actionLimit) Assert.Equal("action budget exhausted", (string?)result?["reason"]);
+        Assert.True(JsonNode.DeepEquals(limits, result?["metrics_thresholds"]));
+        var row = Assert.Single(Assert.IsType<JsonArray>(result?["cases"]));
+        Assert.Equal(expectedStatus, (string?)row?["status"]);
+        var transitions = Assert.IsType<JsonArray>(row?["transitions"]);
+        Assert.Equal(actionLimit ? 1 : 2, transitions.Count);
+        var times = transitions.Select(transition => (long)transition!["metrics"]!["action_latency_ms"]!).ToArray();
+        Assert.True(times[0] >= 40);
+        if (!actionLimit) Assert.True(times[1] >= 60);
+        Assert.All(transitions, transition => Assert.Equal("PASS", (string?)transition?["status"]));
+        long latency = times.Sum();
+        Assert.Equal(latency, (long?)row?["metrics"]?["action_latency_ms"]);
+        var assertions = Assert.IsType<JsonArray>(row?["failed_assertions"]);
+        if (breachedSide is null) Assert.Empty(assertions);
+        else
+        {
+            var violation = Assert.Single(assertions);
+            Assert.Equal("metric_threshold", (string?)violation?["kind"]);
+            Assert.Equal("action_latency_ms", (string?)violation?["metric"]);
+            Assert.Equal(latency, (long?)violation?["value"]);
+            Assert.True(JsonNode.DeepEquals(limits["action_latency_ms"]?[breachedSide], violation?["threshold"]?[breachedSide]));
+        }
+        Assert.Equal("PASS", (string?)result?["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_CaseMemoryThresholdDoesNotTreatAnUnboundTargetAsZero()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var arguments = new JsonObject { ["plan"] = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2",
+             "metrics_thresholds":{"working_set_delta_mb":{"max":-1},"private_bytes_delta_mb":{"min":1}},
+             "cases":[{"transitions":[{"action":{"kind":"noop"},"settle":{"idle_ms":0},"probes":[]}]}]}
+            """) };
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", arguments, "memory-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        var envelope = Content(await harness.CallLegacyAsync("run_runtime_smoke", arguments, "memory-run"));
+        var result = Assert.IsType<JsonObject>(envelope["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal(1, (int?)result["action_count"]);
+        var row = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        Assert.Empty(Assert.IsType<JsonArray>(row?["failed_assertions"]));
+        Assert.True((bool?)row?["metrics"]?["partial"]);
+        foreach (var field in new[] { "working_set_delta_mb", "private_bytes_delta_mb" })
+        {
+            Assert.Null(row?["metrics"]?[field]);
+            Assert.Equal("BLOCKED", (string?)row?["metrics"]?["field_status"]?[field]?["status"]);
+        }
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_ActionLatencyThresholdRejectsAnUnreportablePlanBeforeAdmission()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(), noDebugger: true);
+        harness.EnableLegacyCompat();
+        var plan = JsonNode.Parse("""
+            {"schema": "netcoredbg.runtime_smoke.v2",
+             "metrics_thresholds": {"action_latency_ms": {"max": 0}},
+             "cases": [{"transitions": [{"action": {"kind": "noop"}, "probes": []}]}]}
+            """)!.AsObject();
+        plan["metrics_thresholds"]!["action_latency_ms"]!["large_ignored_field"] = new string('x', 250_000);
+        var steps = new JsonArray();
+        for (int index = 0; index < 16; index++)
+            steps.Add(new JsonObject { ["kind"] = "process.registry.assert_empty" });
+        plan["cleanup"] = new JsonObject { ["steps"] = steps };
+        var args = new JsonObject { ["plan"] = plan };
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", args, "oversized-limit-validate"));
+        Assert.False((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Equal("metric thresholds exceed the native response budget", (string?)validation["data"]?["reason"]);
+        var start = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan", args, "oversized-limit-start"));
+        Assert.Null(start["data"]?["run_id"]);
+        Assert.Equal("BLOCKED", (string?)start["data"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData("complete", "PASS", 3, 3, "third")]
+    [InlineData("failed-probe", "FAIL", 2, 2, "second")]
+    [InlineData("action-limit", "IMPASSE", 1, 1, "first")]
+    [InlineData("elapsed-limit", "IMPASSE", 2, 1, "first")]
+    public async Task LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence(
+        string mode, string status, int transitionCount, int actionCount, string lastComplete)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var plan = FileJsonSmokePlan(Path.Combine(root, "first-after.json"), "first-after");
+        var transitions = plan["cases"]![0]!["transitions"]!.AsArray();
+        var template = transitions[0]!.DeepClone();
+        transitions.Clear();
+        string[] names = ["first", "second", "third"];
+        foreach (var name in names)
+        {
+            var beforePath = Path.Combine(root, name + "-before.json");
+            var afterPath = Path.Combine(root, name + "-after.json");
+            await File.WriteAllTextAsync(beforePath, JsonSerializer.Serialize(new { run_id = name + "-before" }));
+            await File.WriteAllTextAsync(afterPath, JsonSerializer.Serialize(new { run_id = name + "-after" }));
+            var transition = template.DeepClone().AsObject();
+            transition["id"] = name;
+            var second = name == "second";
+            if (second && mode == "elapsed-limit")
+                transition["action"] = new JsonObject { ["kind"] = "wait", ["idle_ms"] = 60_000 };
+            else if (!second || mode != "action-limit")
+                transition["action"] = new JsonObject { ["kind"] = "noop" };
+            var probes = transition["probes"]!.AsArray();
+            var after = probes[0]!.AsObject();
+            after["path"] = afterPath;
+            after["expected"] = second && mode == "failed-probe" ? "wrong" : name + "-after";
+            var before = after.DeepClone().AsObject();
+            before["phase"] = "before";
+            before["path"] = beforePath;
+            before["expected"] = name + "-before";
+            probes.Insert(0, before);
+            transitions.Add(transition);
+        }
+        if (mode == "action-limit") plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
+        if (mode == "elapsed-limit") plan["budgets"] = new JsonObject { ["max_elapsed_seconds"] = 2 };
+        var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "ordered-validate"));
+        Assert.True(validated["data"]?["can_run"]?.GetValue<bool>(), validated.ToJsonString());
+        var response = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "ordered-run"));
+        var data = Assert.IsType<JsonObject>(response["data"]);
+        var row = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(data["cases"])));
+        var results = Assert.IsType<JsonArray>(row["transitions"]);
+        const string probe = "file.json.run_id";
+        Assert.Equal(status, (string?)data["status"]);
+        Assert.Equal(status, (string?)row["status"]);
+        Assert.Equal(actionCount, (int?)data["action_count"]);
+        Assert.Equal(names.Take(transitionCount), results.Select(result => (string?)result?["id"]));
+        Assert.Equal("first-before", (string?)results[0]?["before"]?[probe]);
+        Assert.Equal("first-after", (string?)results[0]?["after"]?[probe]);
+        Assert.Equal(lastComplete + "-after", (string?)row["after"]?[probe]);
+        Assert.Equal(lastComplete + "-before", (string?)row["diff"]?[probe]?["from"]);
+        Assert.Equal(lastComplete + "-after", (string?)row["diff"]?[probe]?["to"]);
+        if (mode == "action-limit") Assert.Equal("action budget exhausted", (string?)row["reason"]);
+        if (mode == "elapsed-limit")
+        {
+            Assert.Equal("elapsed time budget exhausted", (string?)row["reason"]);
+            Assert.Equal("second-before", (string?)row["before"]?[probe]);
+            Assert.Empty(Assert.IsType<JsonObject>(results[1]?["after"]));
+            Assert.Empty(Assert.IsType<JsonObject>(results[1]?["diff"]));
+        }
+        if (mode == "failed-probe")
+            Assert.Equal("wrong", (string?)results[1]?["probes"]?["after"]?[0]?["expected"]);
+        Assert.Equal("PASS", (string?)data["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData("{\"ready\":true,\"rows\":3}", "PASS", "PASS", "ORACLE_SOURCE_PASS", null, 32_768)]
+    [InlineData("{\"rows\":4,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES", 32_768)]
+    [InlineData("{\"rows\":3.0,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES", 32_768)]
+    [InlineData(null, "PASS", "FAIL", "ORACLE_SOURCE_FAILED", "oracle source failed", 32_768)]
+    [InlineData("{\"rows\":4,\"ready\":true}", "FAIL", "FAIL", "ORACLE_SOURCE_PASS", "oracle pack reported FAIL", 32_768)]
+    [InlineData("{\"rows\":4,\"ready\":true}", "PASS", "BLOCKED", "DISAGREEING_SOURCES", "DISAGREEING_SOURCES", 128)]
+    public async Task LegacyRuntimeSmoke_OraclePackComparesActualFileSources(
+        string? rightValue, string declared, string status, string rightClassification, string? reason, int maxBytes)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var left = Path.Combine(root, "left.json");
+        var right = Path.Combine(root, "right.json");
+        await File.WriteAllTextAsync(left, """{"value":{"rows":3,"ready":true}}""");
+        if (rightValue is not null) await File.WriteAllTextAsync(right, "{\"value\":" + rightValue + "}");
+        static JsonObject Source(string id, string path) => new()
+        {
+            ["id"] = id,
+            ["probe"] = new JsonObject { ["kind"] = "file.json", ["path"] = path, ["jsonpath"] = "$.value" },
+        };
+        var plan = FileJsonSmokePlan(left, "unused");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "oracle_pack",
+            ["phase"] = "after",
+            ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1",
+            ["id"] = "sample",
+            ["status"] = declared,
+            ["checks"] = new JsonArray(),
+            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = maxBytes },
+            ["sources"] = new JsonArray(Source("left", left), Source("right", right)),
+        });
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "oracle-pack-files"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(status, (string?)result["status"]);
+        var observed = Assert.IsType<JsonObject>(result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]);
+        Assert.Equal(status, (string?)observed["status"]);
+        Assert.Equal(reason, (string?)observed["reason"]);
+        var value = Assert.IsType<JsonObject>(observed["value"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        if (maxBytes == 128)
+        {
+            Assert.True((int?)value["json_bytes"] > maxBytes);
+            Assert.Null(value["sources"]);
+            Assert.Equal("diagnostic_value", (string?)Assert.Single(value["omitted_fields"]!.AsArray()));
+            Assert.Null(observed["requested"]?["source_values"]);
+            Assert.Equal("source_values", (string?)Assert.Single(observed["requested"]!["omitted_fields"]!.AsArray()));
+            return;
+        }
+        Assert.Equal(new[] { "left", "right" }, value["sources"]!.AsArray().Select(item => (string?)item?["id"]));
+        Assert.Equal(3, (int?)value["sources"]?[0]?["value"]?["rows"]);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(rightValue ?? "null"), value["sources"]?[1]?["value"]));
+        Assert.Equal("file:left.json:$.value", (string?)value["manifest"]?["sources"]?[0]?["evidence_ref"]);
+        Assert.Equal(rightClassification, (string?)value["manifest"]?["sources"]?[1]?["classification"]);
+        if (status == "BLOCKED")
+        {
+            Assert.Equal("DISAGREEING_SOURCES", (string?)observed["classification"]);
+            Assert.True(JsonNode.DeepEquals(value["source_values"], observed["requested"]?["source_values"]));
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_OraclePackComparesOwnedOutputWithFileValue()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string marker = "actual-from-owned-output";
+        const string owner = "oracle-output-owner";
+        var script = new JsonObject
+        {
+            ["launch"] = new JsonArray(new JsonObject
+            {
+                ["category"] = "stdout", ["output"] = $"source=oracle reason=ready value={marker}\n",
+            }),
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        var file = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "output-oracle.json");
+        await File.WriteAllTextAsync(file, JsonSerializer.Serialize(new { value = marker }));
+        var plan = FileJsonSmokePlan(file, marker);
+        var output = new JsonObject
+        {
+            ["kind"] = "output.field", ["checkpoint"] = "before", ["source"] = "oracle", ["reason"] = "ready", ["field"] = "value",
+        };
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "oracle_pack",
+            ["phase"] = "after",
+            ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1",
+            ["id"] = "output-oracle",
+            ["status"] = "PASS",
+            ["checks"] = new JsonArray(),
+            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+            ["sources"] = new JsonArray(
+                new JsonObject { ["id"] = "file", ["probe"] = new JsonObject { ["kind"] = "file.json", ["path"] = file, ["jsonpath"] = "$.value" } },
+                new JsonObject { ["id"] = "output", ["probe"] = output }),
+        });
+        var checkpoint = Content(await harness.CallLegacyWithMetaAsync("output_checkpoint", new JsonObject { ["name"] = "before" }, "oracle-output-checkpoint", owner));
+        Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+        var launched = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "oracle-output-launch", owner));
+        Assert.True((bool?)launched["data"]?["success"]);
+        try
+        {
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+            _ = await harness.CallLegacyWithMetaAsync("get_threads", new JsonObject(), "oracle-output-barrier", owner);
+
+            JsonObject Args() => new() { ["plan"] = plan.DeepClone() };
+            var denied = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan", Args(), "oracle-output-foreign", "other-owner"));
+            Assert.NotNull(denied["error"]);
+            var direct = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", Args(), "oracle-output-agree", owner));
+            Assert.Equal("PASS", (string?)direct["data"]?["status"]);
+            var sources = direct["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["sources"];
+            Assert.Equal(marker, (string?)sources?[0]?["value"]);
+            Assert.Equal("output.field", (string?)sources?[1]?["kind"]);
+            Assert.Equal(marker, (string?)sources?[1]?["value"]);
+
+            const string changed = "different-file-value";
+            await File.WriteAllTextAsync(file, JsonSerializer.Serialize(new { value = changed }));
+            var started = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_run_plan", Args(), "oracle-output-disagree", owner));
+            var id = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            var finished = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result", new JsonObject
+            {
+                ["run_id"] = id, ["timeout_ms"] = 5000,
+            }, "oracle-output-wait", owner).WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.True((bool?)finished["data"]?["final"]);
+            Assert.Equal("BLOCKED", (string?)finished["data"]?["status"]);
+            var retained = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = id }, "oracle-output-result", owner));
+            var result = retained["data"];
+            Assert.Equal(id, (string?)result?["run_id"]);
+            var observed = result?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal("DISAGREEING_SOURCES", (string?)observed?["classification"]);
+            Assert.Equal(changed, (string?)observed?["requested"]?["source_values"]?["file"]);
+            Assert.Equal(marker, (string?)observed?["requested"]?["source_values"]?["output"]);
+
+            await File.WriteAllTextAsync(file, """{"value":{"matched_line_count":1,"missing_required":[],"forbidden_matches":[]}}""");
+            output.Clear();
+            output["kind"] = "output.since";
+            output["checkpoint"] = "before";
+            output["required"] = new JsonArray(marker);
+            output["regex"] = false;
+            var counted = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", Args(), "oracle-output-count", owner));
+            Assert.Equal("PASS", (string?)counted["data"]?["status"]);
+            var value = counted["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["sources"]?[1]?["value"];
+            Assert.Equal(1, (int?)value?["matched_line_count"]);
+
+            var before = Args();
+            before["plan"]!["cases"]![0]!["transitions"]![0]!["probes"]![0]!["phase"] = "before";
+            var beforeRun = Content(await harness.CallLegacyWithMetaAsync("run_runtime_smoke", before, "oracle-output-before", owner));
+            Assert.Equal("PASS", (string?)beforeRun["data"]?["status"]);
+            var observedBefore = beforeRun["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["before"]?[0];
+            Assert.Equal(1, (int?)observedBefore?["value"]?["sources"]?[1]?["value"]?["matched_line_count"]);
+        }
+        finally
+        {
+            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "oracle-output-stop", owner).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string schema = "netcoredbg.runtime_smoke.diagnostics.v1";
+        const string marker = "from-diagnostic-file-only";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var scratch = Path.GetDirectoryName(harness.ProgramPath)!;
+        var root = Directory.CreateDirectory(Path.Combine(scratch, "diagnostic-project")).FullName;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "app-diagnostic.json");
+        var plan = FileJsonSmokePlan(path, "unused");
+        plan["cases"]![0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "app_diagnostics",
+            ["phase"] = "after",
+            ["schema"] = schema,
+            ["app"] = new JsonObject { ["name"] = "Declared" },
+            ["status"] = "PASS",
+            ["observations"] = new JsonArray(),
+            ["redaction"] = new JsonObject { ["omit_fields"] = new JsonArray("raw_tree") },
+            ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32_768 },
+            ["wait_json"] = new JsonObject
+            {
+                ["path"] = path,
+                ["condition"] = new JsonObject { ["jsonpath"] = "$.observations[0].value.ready", ["expected"] = true },
+                ["timeout_ms"] = 0,
+            },
+        });
+        JsonObject Args() => new() { ["plan"] = plan.DeepClone() };
+        var admitted = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Args(), "validate-diagnostics"));
+        Assert.Equal("PASS", (string?)admitted["data"]?["status"]);
+        Assert.True((bool?)admitted["data"]?["can_run"]);
+        Assert.Null(admitted["data"]?["run_id"]);
+
+        async Task<JsonNode?> Observe(bool ready)
+        {
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
+            {
+                schema, app = new { name = "ReportingFixture" }, status = "PASS",
+                observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { ready, marker, items = new[] { "retained", "omitted" } } } },
+                limits = new { max_text_length = 240, max_list_items = 1, max_json_bytes = 32_768 },
+            }));
+            var response = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), ready ? "diagnostics-ready" : "diagnostics-unready"));
+            return response["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        }
+        var blocked = await Observe(false);
+        Assert.Equal("BLOCKED", (string?)blocked?["status"]);
+        Assert.Equal("diagnostic JSON condition not satisfied", (string?)blocked?["reason"]);
+        Assert.False((bool?)blocked?["value"]?["wait_json"]?["condition"]?["value"]);
+        var observed = await Observe(true);
+        Assert.Equal("PASS", (string?)observed?["status"]);
+        Assert.Equal("diagnostic:app_diagnostics:ReportingFixture", (string?)observed?["evidence_ref"]);
+        Assert.True((bool?)observed?["value"]?["wait_json"]?["condition"]?["matched"]);
+        Assert.Equal(marker, (string?)observed?["value"]?["observations"]?[0]?["value"]?["marker"]);
+        Assert.Equal("app-diagnostic.json", (string?)observed?["value"]?["manifest"]?["sources"]?[0]?["artifact_path"]);
+        var items = Assert.IsType<JsonArray>(observed?["value"]?["observations"]?[0]?["value"]?["items"]);
+        Assert.Equal(2, items.Count);
+        Assert.Equal("retained", (string?)items[0]);
+        Assert.Equal(1, (int?)items[1]?["omitted_count"]);
+
+        var probe = plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!;
+        var run = Content(await harness.CallLegacyAsync("runtime_smoke_run_probe",
+            new JsonObject { ["probe"] = probe.DeepClone() }, "diagnostics-probe"));
+        var id = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+        var wait = Content(await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = id, ["timeout_ms"] = 5000 }, "diagnostics-wait").WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal("PASS", (string?)wait["data"]?["status"]);
+        var retained = Content(await harness.CallLegacyAsync("runtime_smoke_get_result", new JsonObject { ["run_id"] = id }, "diagnostics-retained"));
+        Assert.Equal(marker, (string?)retained["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]?["observations"]?[0]?["value"]?["marker"]);
+
+        var rival = Path.Combine(scratch, "other-diagnostic.json");
+        File.Copy(path, rival);
+        probe["wait_json"]!["path"] = rival;
+        var refused = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-outside"));
+        var rejected = refused["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("BLOCKED", (string?)rejected?["status"]);
+        Assert.Equal("diagnostic JSON path is invalid", (string?)rejected?["reason"]);
+        Assert.Equal(0, (int?)rejected?["value"]?["observation_count"]);
+
+        var original = probe["wait_json"]!.DeepClone();
+        probe.AsObject().Remove("wait_json");
+        probe["poll"] = new JsonObject { ["path"] = scratch, ["pattern"] = "other-diagnostic.json" };
+        var outsideDirectory = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-poll-outside"));
+        var directoryRefusal = outsideDirectory["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("BLOCKED", (string?)directoryRefusal?["status"]);
+        Assert.Equal("diagnostic JSON path is invalid", (string?)directoryRefusal?["reason"]);
+        Assert.Equal(0, (int?)directoryRefusal?["value"]?["observation_count"]);
+        Assert.Null(directoryRefusal?["value"]?["poll"]?["matched_path"]);
+
+        probe["poll"] = new JsonObject { ["path"] = path, ["pattern"] = "different-name.json" };
+        var explicitPoll = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-poll-file"));
+        var pollResult = explicitPoll["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("PASS", (string?)pollResult?["status"]);
+        Assert.Equal(path, (string?)pollResult?["value"]?["poll"]?["matched_path"]);
+        Assert.Equal(marker, (string?)pollResult?["value"]?["observations"]?[0]?["value"]?["marker"]);
+
+        if (OperatingSystem.IsWindows())
+        {
+            string alias = Path.Combine(scratch, "DIAGNOSTIC-PROJECT");
+            probe["poll"] = new JsonObject { ["path"] = alias, ["pattern"] = "app-diagnostic.json" };
+            var aliasPoll = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-poll-root-alias"));
+            var aliasResult = aliasPoll["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal("PASS", (string?)aliasResult?["status"]);
+            Assert.Equal(marker, (string?)aliasResult?["value"]?["observations"]?[0]?["value"]?["marker"]);
+        }
+
+        probe.AsObject().Remove("poll");
+        probe["wait_json"] = original;
+        probe["wait_json"]!["path"] = path;
+        await File.WriteAllTextAsync(path, """{"status":"unrecognized","observations":[{"value":{"ready":true}}]}""");
+        var malformed = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-malformed-file"));
+        var missing = malformed["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("invalid app_diagnostics diagnostic", (string?)missing?["reason"]);
+        Assert.Equal(schema, (string?)missing?["accepted"]?["schema"]);
+        Assert.Equal("app_diagnostics", (string?)missing?["requested"]?["kind"]);
+
+        await File.WriteAllTextAsync(path, """
+            {"status":"BLOCKED","observations":[{"value":{"ready":true},"status":"BLOCKED",
+            "reason":"awaiting report","requested":{"sequence":2},"accepted":{"sequence":1},"next_step":"Read the next report."}]}
+            """);
+        var reportsBlocked = Content(await harness.CallLegacyAsync("run_runtime_smoke", Args(), "diagnostics-reported-blocked"));
+        var reported = reportsBlocked["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        Assert.Equal("awaiting report", (string?)reported?["reason"]);
+        Assert.Equal(2, (int?)reported?["requested"]?["sequence"]);
+        Assert.Equal("Read the next report.", (string?)reported?["next_step"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_LargeSelectionErrorKeepsEarlierDurableEvidence()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        var path = Path.Combine(root, "selection-budget.json");
+        var marker = new string('a', 51_200);
+        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { run_id = marker }));
+        var plan = FileJsonSmokePlan(path, "unused");
+        var transitions = plan["cases"]![0]!["transitions"]!.AsArray();
+        var first = transitions[0]!.AsObject();
+        first["id"] = "completed";
+        first["action"] = new JsonObject { ["kind"] = "noop" };
+        first["probes"]![0]!.AsObject().Remove("expected");
+        var second = first.DeepClone().AsObject();
+        second["id"] = "error";
+        var index = "-" + new string('9', 4_000);
+        second["probes"]![0]!["jsonpath"] = "$[" + index + "]";
+        transitions.Add(second);
+
+        var started = Content(await harness.CallLegacyAsync("runtime_smoke_run_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "selection-budget-start"));
+        var runId = Assert.IsType<string>(started["data"]?["run_id"]?.GetValue<string>());
+        await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+            new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "selection-budget-wait").WaitAsync(TimeSpan.FromSeconds(10));
+        var final = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+            new JsonObject { ["run_id"] = runId }, "selection-budget-result"));
+        var data = Assert.IsType<JsonObject>(final["data"]);
+        Assert.True((bool?)data["final"]);
+        Assert.Equal("FAIL", (string?)data["status"]);
+        Assert.Equal("PASS", (string?)data["cleanup"]?["status"]);
+        var exception = Assert.IsType<JsonObject>(data["exception"]);
+        Assert.Equal("KeyError", (string?)exception["type"]);
+        var result = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(data["cases"])));
+        Assert.Null(exception["message"]);
+        Assert.Equal(index.Length, (int?)exception["message_length"]);
+        Assert.Equal("message", (string?)Assert.Single(Assert.IsType<JsonArray>(exception["omitted_fields"])));
+        var retained = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(result["transitions"])));
+        Assert.Equal("completed", (string?)retained["id"]);
+        Assert.Equal(marker, (string?)retained["after"]?["file.json.run_id"]);
+        Assert.Equal(1, (int?)data["action_count"]);
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(data.ToJsonString()), 1, 256 * 1024);
+
+        var direct = await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "selection-budget-direct");
+        Assert.False(direct.IsError);
+        Assert.Null(direct.StructuredContent);
+        var error = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(direct.Content)).Text)!;
+        Assert.Equal(index, (string?)error["error"]);
     }
 
     [Theory]
@@ -1465,7 +4328,7 @@ public sealed class RegistryShutdownContractTests
                 transition["action"] = new JsonObject { ["kind"] = "ui.invoke", ["selector"] = new JsonObject { ["automation_id"] = Guid.NewGuid().ToString("N") } };
                 break;
             case "cleanup":
-                plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" }) };
+                plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "fixture.restore", ["path"] = path }) };
                 break;
             case "baseline":
                 plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" }) };
@@ -1861,14 +4724,52 @@ public sealed class RegistryShutdownContractTests
         {
             // The client deadline runs outside the process doing the file observation.
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            var reply = Content(await driver.CallToolAsync("run_runtime_smoke", new JsonObject { ["plan"] = FileJsonSmokePlan(pipe, "ready") },
-                cancellationToken: deadline.Token));
-            var probe = reply["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            var reply = await driver.CallToolAsync("run_runtime_smoke", new JsonObject { ["plan"] = FileJsonSmokePlan(pipe, "ready") },
+                cancellationToken: deadline.Token);
+            Assert.False(reply.IsError);
+            Assert.Null(reply.StructuredContent);
+            var body = JsonNode.Parse(Assert.IsType<TextContentBlock>(Assert.Single(reply.Content)).Text);
+            var probe = body?["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
             Assert.Equal("FAIL", probe?["status"]?.GetValue<string>());
             Assert.Equal("path is not a file", probe?["reason"]?.GetValue<string>());
             Assert.Equal("file", probe?["missing_side"]?.GetValue<string>());
         }
         finally { File.Delete(pipe); }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        using var before = new LocalJsonFixture();
+        using var after = new LocalJsonFixture();
+        await File.WriteAllTextAsync(before.Name, """{"run_id":"before"}""");
+        await File.WriteAllTextAsync(after.Name, """{"run_id":"after"}""");
+        var plan = FileJsonSmokePlan(before.Name, "after");
+        var probes = plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray();
+        probes[0]!["phase"] = "before";
+        var afterProbe = probes[0]!.DeepClone();
+        afterProbe["phase"] = "after";
+        afterProbe["path"] = after.Name;
+        afterProbe["expected"] = "after";
+        probes.Add(afterProbe);
+
+        var response = Content(await harness.CallLegacyAsync("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "two-file-phases"));
+        var result = Assert.IsType<JsonObject>(response["data"]);
+        Assert.Equal("PASS", (string?)result["status"]);
+        var row = result["cases"]![0]!;
+        var transition = row["transitions"]![0]!;
+        var observedBefore = transition["probes"]!["before"]![0]!;
+        Assert.Equal(before.Name, (string?)observedBefore["resolved_path"]);
+        Assert.Equal(("PASS", "before", "after"),
+            ((string?)observedBefore["status"], (string?)observedBefore["value"], (string?)observedBefore["expected"]));
+        Assert.Equal(after.Name, (string?)transition["probes"]!["after"]![0]!["resolved_path"]);
+        Assert.Equal("before", (string?)row["before"]!["file.json.run_id"]);
+        Assert.Equal("after", (string?)row["after"]!["file.json.run_id"]);
+        Assert.Equal("before", (string?)row["diff"]!["file.json.run_id"]!["from"]);
+        Assert.Equal("after", (string?)row["diff"]!["file.json.run_id"]!["to"]);
     }
 
     private static JsonObject FileJsonSmokePlan(string path, string expected) => new()
@@ -1892,6 +4793,124 @@ public sealed class RegistryShutdownContractTests
             }),
         }),
     };
+
+    [Theory]
+    [InlineData("runtime_smoke_run_plan")]
+    [InlineData("runtime_smoke_run_probe")]
+    public async Task LegacyRuntimeSmoke_V1AgentModeAdmitsDataOnlyRunAndReturnsEvidenceRequest(string tool)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var runIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (bool? agentMode in new bool?[] { null, false, true })
+        {
+            const string jsonPath = "$.sentinel";
+            var fileName = $"agent-mode-{agentMode?.ToString() ?? "omitted"}.json";
+            var path = Path.Combine(root, fileName);
+            var sentinel = Guid.NewGuid().ToString("N");
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { sentinel }));
+            var probe = new JsonObject
+            {
+                ["kind"] = "file.json", ["name"] = "sentinel", ["path"] = path, ["jsonpath"] = jsonPath,
+            };
+            JsonObject arguments;
+            if (tool == "runtime_smoke_run_probe")
+                arguments = new JsonObject { ["probe"] = probe };
+            else
+            {
+                var plan = FileJsonSmokePlan(path, "unused");
+                var transition = plan["cases"]![0]!["transitions"]![0]!;
+                transition["action"] = new JsonObject { ["kind"] = "ui.noop" };
+                probe["phase"] = "after";
+                transition["probes"] = new JsonArray(probe);
+                arguments = new JsonObject { ["plan"] = plan };
+            }
+            if (agentMode.HasValue) arguments["agent_mode"] = agentMode.Value;
+
+            var started = Content(await harness.CallLegacyAsync(tool, arguments, fileName + "-start"));
+            var data = Assert.IsType<JsonObject>(started["data"]);
+            Assert.True((string?)data["status"] == "RUNNING", started.ToJsonString());
+            Assert.False((bool?)data["final"]);
+            var runId = Assert.IsType<string>((string?)data["run_id"]);
+            Assert.False(string.IsNullOrWhiteSpace(runId));
+            Assert.True(runIds.Add(runId), $"The durable run ID was reused: {runId}");
+            Assert.True((bool?)data["validation"]?["can_run"]);
+            Assert.Equal(new[] { "runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result", "runtime_smoke_tail_events",
+                                  "runtime_smoke_get_result", "runtime_smoke_stop" },
+                Assert.IsType<JsonArray>(started["next_actions"]).Select(action => (string?)action)
+                    .Where(action => action?.StartsWith("runtime_smoke_", StringComparison.Ordinal) == true));
+            if (tool == "runtime_smoke_run_probe")
+            {
+                Assert.True((bool?)data["run_created"]);
+                Assert.Equal("file.json", (string?)data["probe"]?["kind"]);
+                Assert.Equal("sentinel", (string?)data["probe"]?["name"]);
+                Assert.Equal("run-probe-sentinel", (string?)data["generated_plan"]?["plan_name"]);
+                Assert.Equal("file.json", (string?)data["generated_plan"]?["probe_kind"]);
+                Assert.Equal("after", (string?)data["generated_plan"]?["probe_phase"]);
+            }
+            else
+            {
+                Assert.False(data.ContainsKey("run_created"));
+                Assert.False(data["validation"]!.AsObject().ContainsKey("plan_source"));
+            }
+
+            if (agentMode == true)
+            {
+                var request = Assert.IsType<JsonObject>(data["agent_mode"]?["next_request"]);
+                Assert.Equal("runtime_smoke_evidence_bundle", (string?)request["tool"]);
+                Assert.True(JsonNode.DeepEquals(request["arguments"], new JsonObject
+                {
+                    ["run_id"] = runId, ["agent_mode"] = true, ["event_limit"] = 20,
+                }), request.ToJsonString());
+            }
+            else
+                Assert.False(data.ContainsKey("agent_mode"));
+
+            await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
+                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, fileName + "-wait").WaitAsync(TimeSpan.FromSeconds(10));
+            var retained = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = runId }, fileName + "-result"));
+            var result = Assert.IsType<JsonObject>(retained["data"]);
+            Assert.True((bool?)result["final"], retained.ToJsonString());
+            Assert.Equal("PASS", (string?)result["status"]);
+            Assert.Equal(runId, (string?)result["run_id"]);
+            var observed = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+            Assert.Equal(sentinel, (string?)observed?["value"]);
+            Assert.Equal($"file:{fileName}:{jsonPath}", (string?)observed?["evidence_ref"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyRuntimeSmoke_V1AgentModeValidatesProbeWithoutRunningIt(bool valid)
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "not-written.json");
+        var probe = FileJsonSmokeProbe(path);
+        if (!valid) probe["kind"] = "unknown-probe";
+
+        var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_probe",
+            new JsonObject { ["probe"] = probe, ["agent_mode"] = true }, "agent-mode-probe-validate"));
+        var data = Assert.IsType<JsonObject>(validated["data"]);
+        Assert.Equal(valid, (bool?)data["can_run"]);
+        Assert.False((bool?)data["run_created"]);
+        Assert.Null(data["run_id"]);
+        var request = Assert.IsType<JsonObject>(data["agent_mode"]?["next_request"]);
+        Assert.Equal(valid ? "runtime_smoke_run_probe" : "runtime_smoke_validate_probe", (string?)request["tool"]);
+        Assert.True(JsonNode.DeepEquals(request["arguments"], new JsonObject
+        {
+            ["probe"] = probe.DeepClone(), ["agent_mode"] = true,
+        }), request.ToJsonString());
+        Assert.False(File.Exists(path));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
 
     [Fact]
     public async Task LegacyRuntimeSmokeProbe_ValidatesFileObservationWithoutCreatingRun()
@@ -1980,6 +4999,1180 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(first["data"]?["status"]?.GetValue<string>(), second["data"]?["status"]?.GetValue<string>());
         Assert.Equal(runId, second["data"]?["run_id"]?.GetValue<string>());
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData("direct")]
+    [InlineData("durable")]
+    [InlineData("stop")]
+    [InlineData("budget")]
+    [InlineData("registry")]
+    [InlineData("registry-direct")]
+    [InlineData("public-stop")]
+    [InlineData("restart")]
+    public async Task LegacyRuntimeSmoke_RootCleanupStopsOwnerBeforeAssertingEmptyRegistry(string mode)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        const string owner = "root-cleanup-owner";
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string step, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, "root-cleanup-" + step, caller).WaitAsync(TimeSpan.FromSeconds(15)));
+
+        var path = Path.Combine(Path.GetDirectoryName(harness.ProgramPath)!, "root-cleanup-state.json");
+        await File.WriteAllTextAsync(path, """{"run_id":"ready"}""");
+        var plan = FileJsonSmokePlan(path, "ready");
+        var transition = plan["cases"]![0]!["transitions"]![0]!.AsObject();
+        bool interrupted = mode is "stop" or "public-stop" or "restart";
+        transition["action"] = interrupted
+            ? new JsonObject { ["kind"] = "wait", ["idle_ms"] = 60_000 }
+            : new JsonObject { ["kind"] = "noop" };
+        if (mode == "budget")
+        {
+            plan["budgets"] = new JsonObject { ["max_actions"] = 1 };
+            transition.Remove("probes");
+            var later = (JsonObject)transition.DeepClone();
+            later["id"] = "later";
+            plan["cases"]![0]!["transitions"]!.AsArray().Add(later);
+        }
+        bool assertionOnly = mode is "registry" or "registry-direct";
+        var steps = new JsonArray(new JsonObject { ["kind"] = "process.registry.assert_empty" });
+        if (!assertionOnly) steps.Add(new JsonObject { ["kind"] = "debug.stop" });
+        plan["cleanup"] = new JsonObject { ["steps"] = steps };
+        JsonObject PlanArguments() => new() { ["plan"] = plan.DeepClone() };
+
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath,
+            ["pre_build"] = false,
+            ["stop_at_entry"] = true,
+        }, "launch");
+        Assert.True(launch["data"]?["success"]?.GetValue<bool>(), launch.ToJsonString());
+        using (var observation = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+        var inventory = await Call("cleanup_processes", new JsonObject(), "before");
+        Assert.True((int?)inventory["data"]?["alive"] > 0, inventory.ToJsonString());
+
+        var originalSession = harness.LegacySessionId;
+        const string checkpointName = "pre-recovery";
+        if (assertionOnly)
+        {
+            var checkpoint = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "checkpoint");
+            Assert.Equal("PASS", (string?)checkpoint["data"]?["status"]);
+        }
+        bool direct = mode is "direct" or "registry-direct";
+        var tool = direct ? "run_runtime_smoke" : "runtime_smoke_run_plan";
+        var denied = await Call(tool, PlanArguments(), "foreign", "root-cleanup-other");
+        Assert.True(denied["error"] is not null || (string?)denied["data"]?["status"] == "BLOCKED", denied.ToJsonString());
+        Assert.Null(denied["data"]?["run_id"]);
+        Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+
+        var result = await Call(tool, PlanArguments(), "start");
+        if (!direct)
+        {
+            Assert.True((string?)result["data"]?["status"] == "RUNNING", result.ToJsonString());
+            var runId = Assert.IsType<string>((string?)result["data"]?["run_id"]);
+            JsonObject RunArguments() => new() { ["run_id"] = runId };
+            if (interrupted)
+            {
+                var pending = await Call("runtime_smoke_get_result", RunArguments(), "pending");
+                Assert.Equal("RUNNING", (string?)pending["data"]?["status"]);
+                Assert.False((bool?)pending["data"]?["final"]);
+                JsonObject? stopped = null;
+                if (mode == "stop")
+                {
+                    stopped = await Call("runtime_smoke_stop", RunArguments(), "stop");
+                    Assert.True((bool?)stopped["data"]?["final"], stopped.ToJsonString());
+                    Assert.Equal("STOPPED", (string?)stopped["data"]?["lifecycle_status"]);
+                    Assert.Equal("IMPASSE", (string?)stopped["data"]?["status"]);
+                }
+                else
+                {
+                    var lifecycle = mode == "restart"
+                        ? await Call("restart_debug", new JsonObject { ["rebuild"] = false }, "restart")
+                        : await Call("stop_debug", new JsonObject(), "public-stop");
+                    Assert.True((bool?)lifecycle["data"]?["success"], lifecycle.ToJsonString());
+                }
+                result = await Call("runtime_smoke_get_result", RunArguments(), "result");
+                Assert.Equal("STOPPED", (string?)result["data"]?["lifecycle_status"]);
+                if (stopped is not null) Assert.True(JsonNode.DeepEquals(stopped["data"]?["cleanup"], result["data"]?["cleanup"]));
+            }
+            else
+            {
+                var wait = RunArguments();
+                wait["timeout_ms"] = 10_000;
+                var waited = await Call("runtime_smoke_wait_for_result", wait, "wait");
+                Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+                result = await Call("runtime_smoke_get_result", RunArguments(), "result");
+            }
+            Assert.True((bool?)result["data"]?["final"]);
+        }
+
+        Assert.Null(result["error"]);
+        var data = Assert.IsType<JsonObject>(result["data"]);
+        var cleanup = Assert.IsType<JsonObject>(data["cleanup"]);
+        if (assertionOnly)
+        {
+            Assert.Equal("FAIL", (string?)data["status"]);
+            Assert.Equal("teardown failed", (string?)data["reason"]);
+            Assert.Equal("FAIL", (string?)cleanup["status"]);
+            Assert.Equal("process registry not empty", (string?)cleanup["failures"]?[0]?["reason"]);
+            Assert.True((int?)cleanup["process_registry_after"] > 0, cleanup.ToJsonString());
+            JsonObject NextPlan() => new() { ["plan"] = FileJsonSmokePlan(path, "ready") };
+            if (!direct)
+            {
+                var blocked = await Call("runtime_smoke_run_plan", NextPlan(), "before-reset");
+                Assert.Equal("BLOCKED", (string?)blocked["data"]?["status"]);
+                var foreign = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "foreign-reset", "root-cleanup-other");
+                Assert.NotNull(foreign["error"]);
+                var reset = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "reset");
+                Assert.Equal("PASS", (string?)reset["data"]?["status"]);
+                Assert.True((bool?)reset["data"]?["cleanup_contract"]?["required_before"]);
+                Assert.Equal("runtime_smoke_reset", (string?)reset["data"]?["cleanup_contract"]?["attempted"]?[0]);
+                var again = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "reset-again");
+                Assert.Equal("PASS", (string?)again["data"]?["status"]);
+                Assert.False((bool?)again["data"]?["cleanup_contract"]?["required_before"]);
+                var renewed = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "checkpoint-after-reset");
+                Assert.Equal("PASS", (string?)renewed["data"]?["status"]);
+            }
+            else
+            {
+                var retained = await Call("output_checkpoint", new JsonObject { ["name"] = checkpointName }, "checkpoint-retained");
+                Assert.Equal("output checkpoint already exists", (string?)retained["data"]?["reason"]);
+            }
+            var resumed = await Call("run_runtime_smoke", NextPlan(), "after-reset");
+            Assert.Equal("PASS", (string?)resumed["data"]?["status"]);
+            Assert.Equal(originalSession, harness.LegacySessionId);
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+            return;
+        }
+        Assert.Equal(interrupted || mode == "budget" ? "IMPASSE" : "PASS", (string?)data["status"]);
+        if (mode == "budget") Assert.Equal("action budget exhausted", (string?)data["reason"]);
+        if (mode is "direct" or "durable")
+            Assert.Equal("ready", (string?)data["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]);
+        Assert.Equal("PASS", (string?)cleanup["status"]);
+        Assert.Equal(new[] { "debug.stop:graceful", "process.registry.assert_empty" },
+            Assert.IsType<JsonArray>(cleanup["attempted"]).Select(item => (string?)item));
+        Assert.Equal("PASS", (string?)cleanup["debug_stop"]?["status"]);
+        Assert.Equal(0, (int?)cleanup["process_registry_after"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+        if (mode == "restart")
+        {
+            Assert.NotEqual(originalSession, harness.LegacySessionId);
+            var replacement = await Call("cleanup_processes", new JsonObject(), "replacement-inventory");
+            Assert.True((int?)replacement["data"]?["alive"] > 0, replacement.ToJsonString());
+        }
+        else
+        {
+            var idle = await Call("get_debug_state", new JsonObject(), "idle");
+            Assert.Equal("idle", (string?)idle["state"]);
+            Assert.Equal("idle", (string?)idle["data"]?["state"]);
+        }
+        if (mode is "public-stop" or "restart")
+        {
+            var nextPlan = FileJsonSmokePlan(path, "ready");
+            var next = await Call("run_runtime_smoke", new JsonObject { ["plan"] = nextPlan }, "recovery");
+            Assert.True((string?)next["data"]?["status"] == "PASS", next.ToJsonString());
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V2FixtureRestoreCleanupRestoresBetweenCasesAndAfterPlan()
+    {
+        const string initial = """{"run_id":"initial"}""";
+        const string afterCase = """{"run_id":"after-case"}""";
+        const string afterPlan = "{\"run_id\":\"after-plan\"}\r\n";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "cleanup-state.json");
+        var caseBaseline = Path.Combine(root, "case-cleanup-baseline.json");
+        var planBaseline = Path.Combine(root, "plan-cleanup-baseline.json");
+        await File.WriteAllTextAsync(path, initial);
+        await File.WriteAllTextAsync(caseBaseline, afterCase);
+        await File.WriteAllTextAsync(planBaseline, afterPlan);
+
+        var plan = FileJsonSmokePlan(path, "initial");
+        var cases = plan["cases"]!.AsArray();
+        cases[0]!["id"] = "before-case-cleanup";
+        cases[0]!["cleanup"] = new JsonArray(Restore(caseBaseline));
+        var nextCase = FileJsonSmokePlan(path, "after-case")["cases"]![0]!.DeepClone();
+        nextCase["id"] = "after-case-cleanup";
+        cases.Add(nextCase);
+        plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(Restore(planBaseline)) };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "v2-fixture-cleanup-validate"));
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(initial, await File.ReadAllTextAsync(path));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "v2-fixture-cleanup-run").WaitAsync(TimeSpan.FromSeconds(10)));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+        Assert.Collection(Assert.IsType<JsonArray>(result["cases"]),
+            first =>
+            {
+                Assert.Equal("before-case-cleanup", (string?)first?["id"]);
+                Assert.Equal("initial", (string?)first?["after"]?["file.json.run_id"]);
+            },
+            second =>
+            {
+                Assert.Equal("after-case-cleanup", (string?)second?["id"]);
+                Assert.Equal("after-case", (string?)second?["after"]?["file.json.run_id"]);
+            });
+        Assert.Equal(new[] { $"case:before-case-cleanup:fixture.restore:{path}", $"fixture.restore:{path}" },
+            result["cleanup"]?["attempted"]?.Deserialize<string[]>());
+        var expected = afterPlan.Replace("\r\n", Environment.NewLine, StringComparison.Ordinal);
+        Assert.Equal(System.Text.Encoding.UTF8.GetBytes(expected), await File.ReadAllBytesAsync(path));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        JsonObject Restore(string baseline) => new() { ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baseline };
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(null, false)]
+    [InlineData(true, true)]
+    public async Task LegacyRuntimeSmoke_V2FixtureRestoreCleanupRetainsRefusalAndHonorsCaseStopPolicy(bool? stopOnFailure, bool threshold)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "v2-restore-policy-owner";
+        const string firstId = "first-case";
+        const string nextId = "next-case";
+        const string initial = """{"run_id":"before-cleanup"}""";
+        const string restoredValue = "read-from-restored-fixture";
+        const string restoredBytes = """{"run_id":"read-from-restored-fixture"}""";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var fixture = Path.Combine(root, "case-fixture.json");
+        var baseline = Path.Combine(root, "case-baseline.json");
+        var missingParent = Path.Combine(root, "absent-case-cleanup-parent");
+        var refused = Path.Combine(missingParent, "cannot-restore.json");
+        var nextWitness = Path.Combine(root, "next-case-ran.json");
+        await File.WriteAllTextAsync(fixture, initial);
+        await File.WriteAllTextAsync(baseline, restoredBytes);
+
+        var plan = FileJsonSmokePlan(fixture, "before-cleanup");
+        if (stopOnFailure is bool flag) plan["stop_on_first_failed_assertion"] = flag;
+        if (threshold) plan["metrics_thresholds"] = JsonNode.Parse("""{"action_latency_ms":{"max":-1}}""");
+        var cases = plan["cases"]!.AsArray();
+        var first = cases[0]!.AsObject();
+        first["id"] = firstId;
+        first["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        first["cleanup"] = new JsonArray(Restore(fixture), Restore(refused));
+        var next = FileJsonSmokePlan(fixture, "unused")["cases"]![0]!.DeepClone().AsObject();
+        next["id"] = nextId;
+        next["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        next["transitions"]![0]!["probes"]![0]!.AsObject().Remove("expected");
+        next["cleanup"] = new JsonArray(Restore(nextWitness));
+        cases.Add(next);
+
+        var validation = await Call("runtime_smoke_validate_plan", PlanInput(), "validate");
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(initial, await File.ReadAllTextAsync(fixture));
+        Assert.False(Path.Exists(missingParent));
+        Assert.False(Path.Exists(nextWitness));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var started = await Call("runtime_smoke_run_plan", PlanInput(), "start");
+        Assert.Equal("RUNNING", (string?)started["data"]?["status"]);
+        var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+        var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 10_000 }, "wait");
+        Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+        var reply = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "result");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(runId, (string?)result["run_id"]);
+        Assert.True((bool?)result["final"], reply.ToJsonString());
+        Assert.Equal("FAIL", (string?)result["status"]);
+        bool stopped = threshold || stopOnFailure == true;
+        Assert.Equal(threshold ? "metric threshold exceeded" : stopped ? "case cleanup failed" : "teardown failed", (string?)result["reason"]);
+        Assert.Equal(stopped ? 1 : 2, (int?)result["action_count"]);
+        Assert.False(Path.Exists(missingParent));
+        Assert.Equal(restoredBytes, await File.ReadAllTextAsync(fixture));
+
+        var executed = Assert.IsType<JsonArray>(result["cases"]);
+        Assert.Equal(stopped ? new[] { firstId } : new[] { firstId, nextId }, executed.Select(item => (string?)item?["id"]));
+        Assert.Equal(threshold ? "FAIL" : "PASS", (string?)executed[0]?["status"]);
+        if (threshold)
+        {
+            var violation = Assert.Single(Assert.IsType<JsonArray>(executed[0]?["failed_assertions"]));
+            Assert.Equal("metric_threshold", (string?)violation?["kind"]);
+            var transition = Assert.Single(Assert.IsType<JsonArray>(executed[0]?["transitions"]));
+            Assert.Equal("PASS", (string?)transition?["status"]);
+        }
+        Assert.Equal("before-cleanup", (string?)executed[0]?["after"]?["file.json.run_id"]);
+        var caseCleanup = Assert.IsType<JsonObject>(executed[0]?["cleanup"]);
+        Assert.Equal(firstId, (string?)caseCleanup["case_id"]);
+        Assert.Equal("FAIL", (string?)caseCleanup["status"]);
+        Assert.Equal(new[] { $"fixture.restore:{refused}", $"fixture.restore:{fixture}" }, caseCleanup["attempted"]?.Deserialize<string[]>());
+        var refusal = Assert.Single(Assert.IsType<JsonArray>(caseCleanup["failures"]));
+        Assert.Equal("fixture.restore", (string?)refusal?["kind"]);
+        Assert.Equal($"restore parent directory does not exist: {missingParent}", (string?)refusal?["reason"]);
+        Assert.Equal("BLOCKED", (string?)refusal?["result"]?["status"]);
+
+        var cleanup = Assert.IsType<JsonObject>(result["cleanup"]);
+        Assert.Equal("FAIL", (string?)cleanup["status"]);
+        var attempts = new List<string> { $"case:{firstId}:fixture.restore:{refused}", $"case:{firstId}:fixture.restore:{fixture}" };
+        if (stopped)
+        {
+            Assert.False(Path.Exists(nextWitness));
+        }
+        else
+        {
+            Assert.Equal("PASS", (string?)executed[1]?["status"]);
+            Assert.Equal(restoredValue, (string?)executed[1]?["after"]?["file.json.run_id"]);
+            Assert.Equal(restoredBytes, await File.ReadAllTextAsync(nextWitness));
+            attempts.Add($"case:{nextId}:fixture.restore:{nextWitness}");
+        }
+        Assert.Equal(attempts, cleanup["attempted"]?.Deserialize<string[]>());
+        var aggregate = Assert.Single(Assert.IsType<JsonArray>(cleanup["failures"]));
+        Assert.Equal("case.cleanup", (string?)aggregate?["kind"]);
+        Assert.Equal(firstId, (string?)aggregate?["case_id"]);
+        Assert.Equal("case cleanup failed", (string?)aggregate?["reason"]);
+        Assert.True(JsonNode.DeepEquals(caseCleanup["failures"], aggregate?["failures"]));
+        var retained = Assert.Single(Assert.IsType<JsonArray>(cleanup["failed_case_cleanups"]));
+        Assert.Equal(firstId, (string?)retained?["case_id"]);
+        Assert.True(JsonNode.DeepEquals(caseCleanup["failures"], retained?["failures"]));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        JsonObject Restore(string path) => new() { ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baseline };
+        JsonObject PlanInput() => new() { ["plan"] = plan.DeepClone() };
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string step) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, "v2-restore-policy-" + step, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V2CaseCleanupStopsOriginalOwnerBeforeAssertingEmptyRegistry()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "v2-case-stop-owner";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var witness = Path.Combine(root, "before-case-stop.json");
+        var plan = FileJsonSmokePlan(witness, "while-original-owner-alive");
+        var first = plan["cases"]![0]!.AsObject();
+        first["id"] = "stop-original";
+        first["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        first["cleanup"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop", ["mode"] = "graceful" },
+            new JsonObject { ["kind"] = "process.registry.assert_empty" });
+
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "launch");
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(deadline.Token));
+        var before = await Call("cleanup_processes", new JsonObject(), "before");
+        Assert.True((int?)before["data"]?["alive"] > 0, before.ToJsonString());
+
+        var validation = await Call("runtime_smoke_validate_plan", PlanInput(), "validate");
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.False(adapter.HasExited);
+        Assert.False(Path.Exists(witness));
+        Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command is "terminate" or "disconnect");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        await File.WriteAllTextAsync(witness, """{"run_id":"while-original-owner-alive"}""");
+
+        var started = await Call("runtime_smoke_run_plan", PlanInput(), "start");
+        Assert.Equal("RUNNING", (string?)started["data"]?["status"]);
+        var runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+        var waited = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 10_000 }, "wait");
+        Assert.True((bool?)waited["data"]?["final"], waited.ToJsonString());
+        var reply = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "result");
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(runId, (string?)result["run_id"]);
+        Assert.True((bool?)result["final"], reply.ToJsonString());
+        Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+        var executed = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        Assert.Equal("while-original-owner-alive", (string?)executed?["after"]?["file.json.run_id"]);
+        var cleanup = Assert.IsType<JsonObject>(executed?["cleanup"]);
+        Assert.Equal("stop-original", (string?)cleanup["case_id"]);
+        Assert.Equal("PASS", (string?)cleanup["status"]);
+        Assert.Equal(new[] { "debug.stop:graceful", "process.registry.assert_empty" }, cleanup["attempted"]?.Deserialize<string[]>());
+        Assert.Equal("PASS", (string?)cleanup["debug_stop"]?["status"]);
+        Assert.Equal(0, (int?)cleanup["process_registry_after"]);
+        var summary = Assert.IsType<JsonObject>(result["cleanup"]);
+        Assert.Equal(new[] { "case:stop-original:debug.stop:graceful", "case:stop-original:process.registry.assert_empty" },
+            summary["attempted"]?.Deserialize<string[]>());
+        Assert.Null(summary["debug_stop"]);
+        Assert.Null(summary["process_registry_after"]);
+
+        await adapter.WaitForExitAsync(deadline.Token);
+        var transcript = await harness.Fixture.ReadTranscriptAsync();
+        Assert.Equal(adapter.Id, Assert.Single(transcript, item => item.Kind == "startup").ProcessId);
+        Assert.Single(transcript, item => item.Kind == "request" && item.Command == "disconnect");
+        var after = await Call("cleanup_processes", new JsonObject(), "after");
+        Assert.Null(after["error"]);
+        Assert.True((bool?)after["data"]?["observations_complete"], after.ToJsonString());
+        Assert.Equal(0, (int?)after["data"]?["alive"]);
+        Assert.Empty(Assert.IsType<JsonArray>(after["data"]?["processes"]));
+
+        JsonObject PlanInput() => new() { ["plan"] = plan.DeepClone() };
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string step) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, "v2-case-stop-" + step, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V2FixtureRestoreCleanupRunsInOrderOnStopBeforeFirstCase()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "v2-stopped-restore-owner";
+        const string startId = "v2-stopped-restore-start";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var caseTarget = Path.Combine(root, "stopped-case-target.txt");
+        var planTarget = Path.Combine(root, "stopped-plan-target.txt");
+        var planBaseline = Path.Combine(root, "stopped-plan-baseline.txt");
+        var mutatedCaseBytes = "mutated case fixture"u8.ToArray();
+        var originalCaseBytes = "original case fixture"u8.ToArray();
+        var originalPlanBytes = "original plan fixture"u8.ToArray();
+        await File.WriteAllBytesAsync(caseTarget, mutatedCaseBytes);
+        await File.WriteAllBytesAsync(planTarget, originalCaseBytes);
+        await File.WriteAllBytesAsync(planBaseline, originalPlanBytes);
+
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"unstarted","transitions":[{
+              "action":{"kind":"noop"},"settle":{"idle_ms":0},"probes":[{"kind":"output.since","phase":"after"}]
+            }]}]}
+            """)!.AsObject();
+        // The case must read its original bytes from the plan target before plan cleanup overwrites them.
+        plan["cases"]![0]!["cleanup"] = new JsonArray(Restore(caseTarget, planTarget));
+        plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(Restore(planTarget, planBaseline)) };
+        var validation = await Call("runtime_smoke_validate_plan", new JsonObject { ["plan"] = plan.DeepClone() }, "v2-stopped-restore-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+
+        var effect = harness.CaptureSmokeEffect(plan, owner, startId, root);
+        var execute = effect.GetType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner", throwOnError: true)!
+            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Single(method => method.Name == "RunAsync" && method.GetParameters().Length == 4);
+        int probeCalls = 0;
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observe = (_, _) =>
+        {
+            probeCalls++;
+            return Task.FromResult(new JsonObject { ["status"] = "PASS" });
+        };
+        var (runs, type) = ControlledSmokeRuns(Run);
+        harness.ReplaceSmokeRuns(runs);
+        Task<JsonObject> stopping;
+        string runId;
+        try
+        {
+            var started = Assert.IsType<JsonObject>(type.GetMethod("StartWithRunner", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(runs, [plan, owner, (Func<JsonObject, CancellationToken, Task<JsonObject>>)Run, effect]));
+            Assert.Equal("RUNNING", (string?)started["status"]);
+            runId = Assert.IsType<string>((string?)started["run_id"]);
+            await entered.Task.WaitAsync(ObservationTimeout);
+            Assert.Equal(mutatedCaseBytes, await File.ReadAllBytesAsync(caseTarget));
+            Assert.Equal(originalCaseBytes, await File.ReadAllBytesAsync(planTarget));
+            stopping = Call("runtime_smoke_stop", new JsonObject { ["run_id"] = runId }, "v2-stopped-restore-stop");
+            await cancelled.Task.WaitAsync(ObservationTimeout);
+        }
+        finally { release.TrySetResult(); }
+
+        var stopped = await stopping;
+        Assert.Null(stopped["error"]);
+        var final = Assert.IsType<JsonObject>(stopped["data"]);
+        Assert.Equal(runId, (string?)final["run_id"]);
+        Assert.True((bool?)final["final"], stopped.ToJsonString());
+        Assert.Equal("STOPPED", (string?)final["lifecycle_status"]);
+        Assert.Equal("IMPASSE", (string?)final["status"]);
+        Assert.Equal(0, (int?)final["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(final["cases"]));
+        Assert.Equal(0, probeCalls);
+        Assert.Equal(originalCaseBytes, await File.ReadAllBytesAsync(caseTarget));
+        Assert.Equal(originalPlanBytes, await File.ReadAllBytesAsync(planTarget));
+        var cleanup = Assert.IsType<JsonObject>(final["cleanup"]);
+        Assert.Equal("PASS", (string?)cleanup["status"]);
+        Assert.Equal(new[] { $"case:unstarted:fixture.restore:{caseTarget}", $"fixture.restore:{planTarget}" },
+            cleanup["attempted"]?.Deserialize<string[]>());
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        async Task<JsonObject> Run(JsonObject admitted, CancellationToken token)
+        {
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task;
+            return await Assert.IsAssignableFrom<Task<JsonObject>>(execute.Invoke(null, [admitted, token, observe, effect]));
+        }
+
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+
+        static JsonObject Restore(string path, string baseline) =>
+            new() { ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baseline };
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_BaselineRestoresPreviousFilesInReverseOnLaterRefusal()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var first = Path.Combine(root, "baseline-first.txt");
+        var second = Path.Combine(root, "baseline-second.txt");
+        var destination = Path.Combine(root, "restore-original.txt");
+        var outside = Path.GetFullPath(Path.Combine(root, "..", $"outside-{Guid.NewGuid():N}.txt"));
+        await File.WriteAllTextAsync(first, "first baseline");
+        await File.WriteAllTextAsync(second, "second baseline");
+        await File.WriteAllTextAsync(destination, "original fixture");
+        await File.WriteAllTextAsync(outside, "outside fixture");
+        try
+        {
+            var plan = FileJsonSmokePlan(destination, "the case must not run");
+            plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(
+                Restore("first", destination, first), Restore("second", destination, second), Restore("refused", outside, first)) };
+            JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+            var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "baseline-restore-validate"));
+            Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+            Assert.Null(validated["data"]?["run_id"]);
+            Assert.Equal("original fixture", await File.ReadAllTextAsync(destination));
+
+            var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "baseline-restore-refused"));
+            var result = Assert.IsType<JsonObject>(reply["data"]);
+            Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+            Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+            var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+            Assert.Equal("refused", (string?)baseline["failed_step_id"]);
+            Assert.Equal(new[] { "PASS", "PASS", "BLOCKED" }, baseline["steps"]!.AsArray().Select(step => (string?)step?["status"]));
+            Assert.Equal("PASS", (string?)baseline["cleanup"]?["status"]);
+            Assert.Equal(new[] { $"fixture.restore:{destination}", $"fixture.restore:{destination}" },
+                baseline["cleanup"]?["attempted"]?.Deserialize<string[]>());
+            Assert.Equal("first baseline", await File.ReadAllTextAsync(destination));
+            Assert.Equal("outside fixture", await File.ReadAllTextAsync(outside));
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+        finally { File.Delete(outside); }
+
+        static JsonObject Restore(string id, string target, string baseline) =>
+            new() { ["id"] = id, ["kind"] = "fixture.restore", ["path"] = target, ["baseline_file"] = baseline };
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_BaselineMissingParentRefusesNamedStepAndRestoresPriorBytes()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var original = Path.Combine(root, "original-baseline.json");
+        var temporary = Path.Combine(root, "temporary-baseline.json");
+        var destination = Path.Combine(root, "baseline-target.json");
+        var missingParent = Path.Combine(root, "absent-baseline-parent");
+        var missingTarget = Path.Combine(missingParent, "restore-target.json");
+        var originalBytes = """{"run_id":"original"}"""u8.ToArray();
+        var temporaryBytes = """{"run_id":"temporary baseline"}"""u8.ToArray();
+        var dirtyBytes = """{"run_id":"before validation"}"""u8.ToArray();
+        await File.WriteAllBytesAsync(original, originalBytes);
+        await File.WriteAllBytesAsync(temporary, temporaryBytes);
+        await File.WriteAllBytesAsync(destination, dirtyBytes);
+        var plan = FileJsonSmokePlan(destination, "temporary baseline");
+        plan["cases"]![0]!["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(Restore("original", destination, original),
+                Restore("temporary", destination, temporary), Restore("missing-parent", missingTarget, original)),
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan", Input(), "v2-missing-baseline-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.Equal(dirtyBytes, await File.ReadAllBytesAsync(destination));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke", Input(), "v2-missing-baseline-run"));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+        Assert.Equal("baseline setup failed", (string?)result["reason"]);
+        Assert.Equal(0, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+        Assert.Equal("missing-parent", (string?)baseline["failed_step_id"]);
+        var steps = Assert.IsType<JsonArray>(baseline["steps"]);
+        Assert.Equal(new[] { "original", "temporary", "missing-parent" }, steps.Select(step => (string?)step?["id"]));
+        Assert.Equal(new[] { "PASS", "PASS", "BLOCKED" }, steps.Select(step => (string?)step?["status"]));
+        Assert.Equal(originalBytes.Length, (int?)steps[0]?["result"]?["byte_count"]);
+        Assert.Equal(temporaryBytes.Length, (int?)steps[1]?["result"]?["byte_count"]);
+        var failedStep = Assert.IsType<JsonObject>(baseline["failed_step"]);
+        Assert.Equal("missing-parent", (string?)failedStep["id"]);
+        Assert.Equal("fixture.restore", (string?)failedStep["kind"]);
+        Assert.Equal("BLOCKED", (string?)failedStep["status"]);
+        Assert.Equal($"restore parent directory does not exist: {missingParent}", (string?)failedStep["result"]?["reason"]);
+        Assert.Equal("PASS", (string?)baseline["cleanup"]?["status"]);
+        Assert.Equal(new[] { $"fixture.restore:{destination}", $"fixture.restore:{destination}" },
+            baseline["cleanup"]?["attempted"]?.Deserialize<string[]>());
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(destination));
+        Assert.False(Path.Exists(missingParent));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        static JsonObject Restore(string id, string path, string baselineFile) =>
+            new() { ["id"] = id, ["kind"] = "fixture.restore", ["path"] = path, ["baseline_file"] = baselineFile };
+    }
+
+    [Theory]
+    [InlineData(-1, false, true)]
+    [InlineData(1, false, true)]
+    [InlineData(4, true, true)]
+    [InlineData(4, true, false)]
+    public async Task LegacyRuntimeSmoke_BaselineRestoreValidatesEntireUtf8BeforeWriting(
+        int bytesPastJsonLimit, bool malformed, bool destinationExists)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const int jsonLimit = 16 * 1024 * 1024;
+        const string stepId = "restore-utf8-fixture";
+        const string witnessValue = "case-read-small-file";
+        var sourceLength = jsonLimit + bytesPastJsonLimit;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var source = Path.Combine(root, "utf8-baseline.txt");
+        var destination = Path.Combine(root, "utf8-destination.txt");
+        var witness = Path.Combine(root, "utf8-case-witness.json");
+        var sentinel = "original fixture\r\n"u8.ToArray();
+        DateTime? sentinelWriteTime = null;
+        if (destinationExists)
+        {
+            await File.WriteAllBytesAsync(destination, sentinel);
+            File.SetLastWriteTimeUtc(destination, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            sentinelWriteTime = File.GetLastWriteTimeUtc(destination);
+        }
+        await File.WriteAllTextAsync(witness, new JsonObject { ["run_id"] = witnessValue }.ToJsonString());
+        var windowsNewlines = OperatingSystem.IsWindows();
+        var expectedDigest = WriteFixtureBaseline(source, sourceLength, malformed, windowsNewlines);
+        Assert.Equal(sourceLength, new FileInfo(source).Length);
+
+        var plan = FileJsonSmokePlan(witness, witnessValue);
+        plan["cases"]![0]!["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["id"] = stepId,
+                ["kind"] = "fixture.restore",
+                ["path"] = destination,
+                ["baseline_file"] = source,
+            }),
+        };
+
+        var validation = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "baseline-utf8-validate"));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        await AssertDestinationUntouchedAsync();
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "baseline-utf8-run").WaitAsync(TimeSpan.FromSeconds(15)));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+        var step = Assert.IsType<JsonObject>(Assert.Single(Assert.IsType<JsonArray>(baseline["steps"])));
+        Assert.Equal(stepId, (string?)step["id"]);
+        Assert.Equal("fixture.restore", (string?)step["kind"]);
+        var restore = Assert.IsType<JsonObject>(step["result"]);
+        var cases = Assert.IsType<JsonArray>(result["cases"]);
+        if (malformed)
+        {
+            Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+            Assert.Equal("baseline setup failed", (string?)result["reason"]);
+            Assert.Equal("BLOCKED", (string?)baseline["status"]);
+            Assert.Equal(stepId, (string?)baseline["failed_step_id"]);
+            Assert.Equal("BLOCKED", (string?)step["status"]);
+            Assert.Equal(0, (int?)result["action_count"]);
+            Assert.Empty(cases);
+            Assert.Empty(Assert.IsType<JsonArray>(baseline["cleanup"]?["attempted"]));
+            await AssertDestinationUntouchedAsync();
+            Assert.Equal("fixture baseline read failed: invalid UTF-8 bytes", (string?)restore["reason"]);
+        }
+        else
+        {
+            Assert.True((string?)result["status"] == "PASS", reply.ToJsonString());
+            Assert.Equal("PASS", (string?)baseline["status"]);
+            Assert.Equal("PASS", (string?)step["status"]);
+            Assert.Equal("baseline_file", (string?)restore["source"]);
+            Assert.Equal(1, (int?)result["action_count"]);
+            Assert.Equal(witnessValue, (string?)Assert.Single(cases)?["after"]?["file.json.run_id"]);
+            // The BOM and supplementary scalar use five extra UTF-8 bytes. CRLF adds one byte before normalization.
+            Assert.Equal(sourceLength - 6L, (long?)restore["char_count"]);
+            Assert.Equal(sourceLength - 1L, (long?)restore["byte_count"]);
+            using var actual = File.OpenRead(destination);
+            Assert.Equal(sourceLength + (windowsNewlines ? 2L : -1L), actual.Length);
+            Assert.Equal(expectedDigest, SHA256.HashData(actual));
+        }
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        async Task AssertDestinationUntouchedAsync()
+        {
+            if (sentinelWriteTime is DateTime writeTime)
+            {
+                Assert.Equal(sentinel, await File.ReadAllBytesAsync(destination));
+                Assert.Equal(writeTime, File.GetLastWriteTimeUtc(destination));
+            }
+            else Assert.False(Path.Exists(destination));
+        }
+    }
+
+    private static byte[] WriteFixtureBaseline(string path, int length, bool malformed, bool windowsNewlines)
+    {
+        const int chunkSize = 64 * 1024;
+        var padding = new byte[chunkSize];
+        Array.Fill(padding, (byte)'x');
+        using var source = File.Create(path);
+        using var expected = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        ReadOnlySpan<byte> outputNewline = windowsNewlines ? "\r\n"u8 : "\n"u8;
+
+        WriteSame("\uFEFF"u8);
+        PadTo(chunkSize - 1);
+        Write("\r\n"u8, outputNewline);
+        PadTo(2 * chunkSize - 1);
+        WriteSame("\U0001F642a"u8);
+        Write("\r"u8, outputNewline);
+        WriteSame("b"u8);
+        Write("\n"u8, outputNewline);
+        ReadOnlySpan<byte> incompleteScalar = [0xF0, 0x9F, 0x99];
+        PadTo(malformed ? length - incompleteScalar.Length : length);
+        if (malformed) source.Write(incompleteScalar);
+        return expected.GetHashAndReset();
+
+        void Write(ReadOnlySpan<byte> input, ReadOnlySpan<byte> expectedOutput)
+        {
+            source.Write(input);
+            expected.AppendData(expectedOutput);
+        }
+
+        void WriteSame(ReadOnlySpan<byte> bytes) => Write(bytes, bytes);
+
+        void PadTo(int offset)
+        {
+            for (var remaining = offset - (int)source.Position; remaining > 0;)
+            {
+                var count = Math.Min(remaining, padding.Length);
+                WriteSame(padding.AsSpan(0, count));
+                remaining -= count;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_BaselineRestoreSurvivesExpiredCaseBudget()
+    {
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var baselineFile = Path.Combine(root, "elapsed-baseline.txt");
+        var destination = Path.Combine(root, "elapsed-target.txt");
+        var witness = Path.Combine(root, "elapsed-case-witness.json");
+        var originalBytes = "before restoration"u8.ToArray();
+        var baselineBytes = "restored baseline"u8.ToArray();
+        var witnessBytes = """{"run_id":"untouched"}"""u8.ToArray();
+        await File.WriteAllBytesAsync(baselineFile, baselineBytes);
+        await File.WriteAllBytesAsync(destination, originalBytes);
+        await File.WriteAllBytesAsync(witness, witnessBytes);
+
+        var plan = FileJsonSmokePlan(witness, "case must not reach this probe");
+        plan["cases"]![0]!["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
+        // Positive for validation and shorter than one elapsed clock tick.
+        plan["budgets"] = new JsonObject { ["max_actions"] = 1, ["max_elapsed_seconds"] = 1e-20 };
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "restore-before-cases",
+                ["kind"] = "fixture.restore",
+                ["path"] = destination,
+                ["baseline_file"] = baselineFile,
+            }),
+        };
+
+        var validated = Content(await harness.CallLegacyAsync("runtime_smoke_validate_plan",
+            new JsonObject { ["plan"] = plan.DeepClone() }, "baseline-elapsed-validate"));
+        Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(destination));
+
+        var reply = Content(await harness.CallLegacyAsync("run_runtime_smoke",
+            new JsonObject { ["plan"] = plan }, "baseline-elapsed-run").WaitAsync(ObservationTimeout));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal("IMPASSE", (string?)result["status"]);
+        Assert.Equal("elapsed time budget exhausted", (string?)result["reason"]);
+        Assert.Equal(0, (int?)result["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+        var baseline = Assert.IsType<JsonObject>(result["baseline"]);
+        Assert.Equal("PASS", (string?)baseline["status"]);
+        var step = Assert.Single(Assert.IsType<JsonArray>(baseline["steps"]));
+        Assert.Equal("restore-before-cases", (string?)step?["id"]);
+        Assert.Equal("fixture.restore", (string?)step?["kind"]);
+        Assert.Equal("PASS", (string?)step?["status"]);
+        Assert.Equal(baselineBytes, await File.ReadAllBytesAsync(destination));
+        Assert.Equal(witnessBytes, await File.ReadAllBytesAsync(witness));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+    }
+
+    [Theory]
+    [InlineData(false, "owned")]
+    [InlineData(true, "owned")]
+    [InlineData(false, "empty-configuration")]
+    [InlineData(true, "empty-configuration")]
+    [InlineData(false, "missing")]
+    [InlineData(true, "missing")]
+    [InlineData(false, "busy")]
+    [InlineData(true, "busy")]
+    [InlineData(false, "preflight-order")]
+    [InlineData(true, "preflight-order")]
+    [InlineData(false, "preflight-refusal")]
+    [InlineData(true, "preflight-refusal")]
+    public async Task LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession(bool durable, string scenario)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        const string owner = "smoke-baseline-launch-owner";
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var path = Path.Combine(root, "baseline-observation.json");
+        var program = scenario == "missing" ? Path.Combine(root, "missing-smoke-program.dll") : harness.ProgramPath;
+        await File.WriteAllTextAsync(path, """{"run_id":"ready"}""");
+        var plan = FileJsonSmokePlan(path, "ready");
+        plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray().Add(new JsonObject
+        {
+            ["kind"] = "output.since",
+            ["phase"] = "after",
+        });
+        plan["baseline"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["kind"] = "isolated_profile.launch",
+                ["launch"] = scenario == "empty-configuration"
+                    ? new JsonObject { ["program"] = program, ["build_configuration"] = "" }
+                    : new JsonObject { ["program"] = program },
+            }),
+        };
+        bool hasPreflight = scenario is "preflight-order" or "preflight-refusal";
+        if (hasPreflight)
+        {
+            var queued = await Call("add_breakpoint", new JsonObject { ["file"] = program, ["line"] = 6 }, "baseline-queue-breakpoint");
+            Assert.False((bool?)queued["data"]?["verified"], queued.ToJsonString());
+            var baseline = plan["baseline"]!["steps"]!.AsArray();
+            baseline.Insert(0, new JsonObject { ["kind"] = "debug_hygiene_preflight", ["file"] = program });
+            baseline.Add(new JsonObject
+            {
+                ["kind"] = "debug_hygiene_preflight", ["id"] = "check-launched",
+                ["file"] = scenario == "preflight-refusal" ? Path.Combine(root, "..", "outside.cs") : program,
+            });
+        }
+        plan["cleanup"] = new JsonObject
+        {
+            ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
+                new JsonObject { ["kind"] = "process.registry.assert_empty" }),
+        };
+        JsonObject PlanArguments() => new() { ["plan"] = plan.DeepClone() };
+        var validated = await Call("runtime_smoke_validate_plan", PlanArguments(), "baseline-validate");
+        Assert.True((bool?)validated["data"]?["can_run"], validated.ToJsonString());
+        Assert.Null(validated["data"]?["run_id"]);
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        if (scenario == "busy")
+        {
+            var originalLaunch = await Call("start_debug", new JsonObject { ["program"] = harness.ProgramPath, ["pre_build"] = false }, "original-launch");
+            Assert.True((bool?)originalLaunch["data"]?["success"], originalLaunch.ToJsonString());
+        }
+        var reply = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", PlanArguments(), "baseline-run");
+        if (scenario == "busy")
+        {
+            Assert.Equal("Runtime smoke baseline launch requires an idle debugger.", (string?)reply["error"]);
+            Assert.Null(reply["data"]?["run_id"]);
+            var existing = (await harness.Fixture.ReadTranscriptAsync()).Where(static item => item.Kind == "request").ToArray();
+            Assert.Single(existing, static item => item.Command == "launch");
+            Assert.DoesNotContain(existing, static item => item.Command == "disconnect");
+            var stopped = await Call("stop_debug", new JsonObject(), "stop-original");
+            Assert.Equal("idle", (string?)stopped["state"]);
+            return;
+        }
+        if (durable)
+        {
+            var runId = Assert.IsType<string>((string?)reply["data"]?["run_id"]);
+            _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "baseline-wait");
+            reply = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "baseline-result");
+            Assert.True((bool?)reply["data"]?["final"]);
+        }
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        if (scenario == "missing")
+        {
+            Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+            Assert.Equal("baseline setup failed", (string?)result["reason"]);
+            Assert.Equal("baseline-1", (string?)result["baseline"]?["failed_step_id"]);
+            Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+            Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+            var recovery = await Call("run_runtime_smoke", new JsonObject { ["plan"] = FileJsonSmokePlan(path, "ready") }, "empty-recovery");
+            Assert.Equal("PASS", (string?)recovery["data"]?["status"]);
+            return;
+        }
+        var baselineSteps = Assert.IsType<JsonArray>(result["baseline"]?["steps"]);
+        if (hasPreflight)
+        {
+            Assert.Equal(new[] { "baseline-1", "baseline-2", "check-launched" }, baselineSteps.Select(entry => (string?)entry?["id"]));
+            Assert.Equal(1, (int?)baselineSteps[0]?["result"]?["cleared"]?["breakpoints"]);
+            var requests = (await harness.Fixture.ReadTranscriptAsync()).Where(static item => item.Kind == "request").ToArray();
+            Assert.DoesNotContain(requests, static item => item.Command == "setBreakpoints");
+            if (scenario == "preflight-refusal")
+            {
+                Assert.Equal("INVALID_SETUP", (string?)result["status"]);
+                Assert.Equal("check-launched", (string?)result["baseline"]?["failed_step_id"]);
+                Assert.Equal("Path outside project root.", (string?)result["baseline"]?["failed_step"]?["result"]?["validation_error"]);
+                Assert.Empty(Assert.IsType<JsonArray>(result["cases"]));
+                Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+                Assert.Single(requests, static item => item.Command == "launch");
+                Assert.Single(requests, static item => item.Command == "disconnect");
+                return;
+            }
+            Assert.Equal("PASS", (string?)baselineSteps[2]?["status"]);
+        }
+        Assert.Equal("PASS", (string?)result["status"]);
+        Assert.Equal("PASS", (string?)result["baseline"]?["status"]);
+        var step = hasPreflight ? baselineSteps[1] : Assert.Single(baselineSteps);
+        Assert.Equal(hasPreflight ? "baseline-2" : "baseline-1", (string?)step?["id"]);
+        Assert.Equal("isolated_profile.launch", (string?)step?["kind"]);
+        Assert.Equal("launch completed", (string?)step?["result"]?["reason"]);
+        var launch = Assert.IsType<JsonObject>(step?["result"]?["result"]);
+        Assert.True((bool?)launch["success"]);
+        Assert.Equal(harness.ProgramPath, (string?)launch["program"]);
+        Assert.Null(launch["debugSessionId"]);
+        Assert.Equal("ready", (string?)result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"]);
+        var after = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"];
+        Assert.Equal("PASS", (string?)after?[1]?["status"]);
+        Assert.Equal("output:default", (string?)after?[1]?["evidence_ref"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+        var effects = (await harness.Fixture.ReadTranscriptAsync())
+            .Where(static item => item.Kind == "request" && item.Command is "launch" or "disconnect").ToArray();
+        Assert.Equal(new[] { "launch", "disconnect" }, effects.Select(item => item.Command));
+        var idle = await Call("get_debug_state", new JsonObject(), "baseline-final-state");
+        Assert.Equal("idle", (string?)idle["state"]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch(bool publishFresh)
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string schema = "netcoredbg.runtime_smoke.diagnostics.v1";
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"),
+            holdLaunchResponse: true);
+        harness.EnableLegacyCompat();
+        var project = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(project);
+        const string directory = "launch-diagnostics";
+        const string advertised = directory + "/app-diagnostics.json";
+        const string owner = "smoke-launch-diagnostics";
+        var files = Directory.CreateDirectory(Path.Combine(project, directory)).FullName;
+        var stale = Path.Combine(files, "older.json");
+        var fresh = Path.Combine(files, "new-report.json");
+        var independentMarker = Guid.NewGuid().ToString("N");
+        async Task Write(string path, string marker) => await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
+        {
+            schema, app = new { name = "AppDiagnosticFixture" }, status = "PASS",
+            observations = new[] { new { kind = "app.snapshot", status = "PASS", value = new { marker } } },
+        }));
+        await Write(stale, "stale-before-launch");
+        File.SetLastWriteTimeUtc(stale, DateTime.UnixEpoch.AddDays(20_000));
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v2",
+            ["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+            {
+                ["kind"] = "isolated_profile.launch",
+                ["app_diagnostics"] = new JsonObject { ["evidence_dir"] = directory },
+                ["launch"] = new JsonObject { ["program"] = harness.ProgramPath, ["cwd"] = project, ["pre_build"] = false },
+            }) },
+            ["cases"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "launch-diagnostics",
+                ["transitions"] = new JsonArray(new JsonObject
+                {
+                    ["settle"] = new JsonObject { ["idle_ms"] = 0 },
+                    ["probes"] = new JsonArray(new JsonObject
+                    {
+                        ["kind"] = "app_diagnostics", ["phase"] = "after", ["schema"] = schema,
+                        ["app"] = new JsonObject { ["name"] = "Placeholder" }, ["status"] = "PASS",
+                        ["observations"] = new JsonArray(), ["redaction"] = new JsonObject { ["omit_fields"] = new JsonArray("raw_tree") },
+                        ["limits"] = new JsonObject { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 },
+                    }),
+                }),
+            }),
+            ["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
+                new JsonObject { ["kind"] = "process.registry.assert_empty" }) },
+        };
+        JsonObject Input() => new() { ["plan"] = plan.DeepClone() };
+        var validation = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_validate_plan", Input(), "launch-diagnostic-validate", owner));
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Null(validation["data"]?["run_id"]);
+        Assert.False(File.Exists(fresh));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        var execution = harness.CallLegacyWithMetaAsync("run_runtime_smoke", Input(), "launch-diagnostic-run", owner);
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        try
+        {
+            var reached = harness.Fixture.WaitForTranscriptKindAsync("launch-response-gated", deadline.Token);
+            if (await Task.WhenAny(execution, reached) == execution)
+                Assert.Fail(Content(await execution).ToJsonString());
+            await reached;
+            var launch = Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "request" && entry.Command == "launch");
+            var payload = JsonNode.Parse(Assert.IsType<string>(launch.Arguments));
+            Assert.Equal(directory, (string?)payload?["env"]?["NETCOREDBG_MCP_APP_DIAGNOSTICS_DIR"]);
+            Assert.Equal(advertised, (string?)payload?["env"]?["NETCOREDBG_MCP_APP_DIAGNOSTICS_PATH"]);
+            Assert.Equal(schema, (string?)payload?["env"]?["NETCOREDBG_MCP_APP_DIAGNOSTICS_SCHEMA"]);
+            if (publishFresh) await Write(fresh, independentMarker);
+        }
+        finally { harness.Fixture.ReleaseThreadsResponse(); }
+
+        var reply = Content(await execution.WaitAsync(deadline.Token));
+        var result = Assert.IsType<JsonObject>(reply["data"]);
+        Assert.Equal(publishFresh ? "PASS" : "BLOCKED", (string?)result["status"]);
+        Assert.Equal(advertised, (string?)result["diagnostic_launch"]?["evidence"]?["path"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Equal(0, (int?)result["cleanup"]?["process_registry_after"]);
+        var probe = result["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
+        if (publishFresh)
+        {
+            Assert.Equal(fresh, (string?)probe?["value"]?["poll"]?["matched_path"]);
+            Assert.Equal(independentMarker, (string?)probe?["value"]?["observations"]?[0]?["value"]?["marker"]);
+        }
+        else
+        {
+            Assert.Equal("diagnostic JSON not observed after since cursor", (string?)probe?["reason"]);
+            Assert.Null(probe?["value"]?["poll"]?["matched_path"]);
+        }
+        Assert.Equal("older.json", (string?)probe?["value"]?["poll"]?["since"]?["name"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Kind == "request" && entry.Command == "disconnect");
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_DurableBaselineStopCancelsTheUnpublishedLaunch()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(SuppressLifecycleEvents: true),
+            holdLaunchResponse: true);
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        const string owner = "baseline-owner";
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string mux = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, mux).WaitAsync(deadline.Token));
+        var plan = FileJsonSmokePlan(Path.Combine(root, "must-not-observe.json"), "unused");
+        plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "isolated_profile.launch",
+            ["launch"] = new JsonObject { ["program"] = harness.ProgramPath },
+        }) };
+        plan["cleanup"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject { ["kind"] = "debug.stop" },
+            new JsonObject { ["kind"] = "process.registry.assert_empty" }) };
+        try
+        {
+            var admitted = await Call("runtime_smoke_run_plan", new JsonObject { ["plan"] = plan }, "held-admit");
+            var runId = Assert.IsType<string>((string?)admitted["data"]?["run_id"]);
+            await harness.Fixture.WaitForTranscriptKindAsync("launch-response-gated", deadline.Token);
+            using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(deadline.Token));
+            JsonObject RunArgs() => new() { ["run_id"] = runId };
+            var foreign = await Call("runtime_smoke_stop", RunArgs(), "held-foreign-stop", "other-owner");
+            Assert.True((string?)foreign["data"]?["reason"] == "runtime smoke run not found", foreign.ToJsonString());
+            var running = await Call("runtime_smoke_get_result", RunArgs(), "held-owner-read");
+            Assert.Equal("RUNNING", (string?)running["data"]?["status"]);
+            Assert.False(adapter.HasExited);
+            var stopped = await Call("runtime_smoke_stop", RunArgs(), "held-owner-stop");
+            Assert.Null(stopped["error"]);
+            var waitArgs = RunArgs();
+            waitArgs["timeout_ms"] = 8000;
+            var terminal = await Call("runtime_smoke_wait_for_result", waitArgs, "held-owner-wait");
+            Assert.True((bool?)terminal["data"]?["final"], terminal.ToJsonString());
+            var final = await Call("runtime_smoke_get_result", RunArgs(), "held-owner-final");
+            Assert.Equal("STOPPED", (string?)final["data"]?["lifecycle_status"]);
+            Assert.Equal("PASS", (string?)final["data"]?["cleanup"]?["status"]);
+            Assert.Equal(0, (int?)final["data"]?["cleanup"]?["process_registry_after"]);
+            Assert.True(adapter.HasExited);
+            var transcript = await harness.Fixture.ReadTranscriptAsync();
+            Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "launch");
+            Assert.DoesNotContain(transcript, static entry => entry.Kind == "launch-released");
+        }
+        finally { harness.Fixture.ReleaseThreadsResponse(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_BaselineReportsRetainedStartupStageWithoutDeclaredCleanup(bool durable)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var layout = new NativeShimStageTests.Fixture();
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(),
+            debuggerPathFactory: _ => layout.DebuggerPath,
+            provisioner: _ => throw new InvalidOperationException("The debugger is already staged."),
+            diagnostic: text =>
+            {
+                if (text.StartsWith("Debugger shim stage is owned at ", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Controlled failure before session creation.");
+            });
+        harness.SetProjectRoot(layout.Scratch);
+        harness.EnableLegacyCompat();
+        string? retained = null;
+        layout.OnCleanup(path =>
+        {
+            retained = path;
+            throw new IOException("Controlled stage retention.");
+        });
+        var plan = FileJsonSmokePlan(Path.Combine(layout.Scratch, "unused.json"), "unused");
+        plan["baseline"] = new JsonObject { ["steps"] = new JsonArray(new JsonObject
+        {
+            ["kind"] = "isolated_profile.launch",
+            ["launch"] = new JsonObject { ["program"] = layout.ProgramPath },
+        }) };
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyAsync(tool, args, id).WaitAsync(ObservationTimeout));
+        try
+        {
+            var result = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", new JsonObject { ["plan"] = plan }, "retained-baseline");
+            if (durable)
+            {
+                var runId = Assert.IsType<string>((string?)result["data"]?["run_id"]);
+                _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "retained-wait");
+                result = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "retained-result");
+            }
+            Assert.Equal("INVALID_SETUP", (string?)result["data"]?["status"]);
+            Assert.NotNull(retained);
+            Assert.True(Directory.Exists(retained));
+            Assert.True((string?)result["data"]?["cleanup"]?["status"] == "FAIL", result.ToJsonString());
+            var contract = await Call("runtime_smoke_cleanup_contract", new JsonObject(), "retained-contract");
+            Assert.Equal("FAIL", (string?)contract["data"]?["status"]);
+            Assert.True((bool?)contract["data"]?["contaminated"]);
+            Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+        }
+        finally { layout.OnCleanup(null); }
+        await harness.StopAsync(CancellationToken.None);
+        Assert.False(Directory.Exists(retained));
     }
 
     [Fact]
@@ -2332,6 +6525,154 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "pending-cleanup-owner";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        object? effect = null;
+        MethodInfo? execute = null;
+        async Task<JsonObject> Run(JsonObject plan, CancellationToken token)
+        {
+            entered.TrySetResult();
+            await release.Task;
+            return await Assert.IsAssignableFrom<Task<JsonObject>>(execute!.Invoke(null, [plan, token, null, effect]));
+        }
+        var (runs, type) = ControlledSmokeRuns(Run);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"));
+        harness.EnableLegacyCompat();
+        harness.ReplaceSmokeRuns(runs);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+        var launched = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "pending-cleanup-launch");
+        Assert.True((bool?)launched["data"]?["success"], launched.ToJsonString());
+        using (var observation = new CancellationTokenSource(ObservationTimeout))
+            await harness.Fixture.WaitForEventAsync("stopped", observation.Token);
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"held","transitions":[{"action":{"kind":"noop"}}]}],
+             "cleanup":{"steps":[{"kind":"debug.stop"},{"kind":"process.registry.assert_empty"}]}}
+            """)!.AsObject();
+        effect = harness.CaptureSmokeEffect(plan, owner, "pending-cleanup-start");
+        execute = type.Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner", throwOnError: true)!
+            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Single(method => method.Name == "RunAsync" && method.GetParameters().Length == 4);
+        var start = Assert.IsType<JsonObject>(type.GetMethod("StartWithRunner", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(runs, [plan, owner, (Func<JsonObject, CancellationToken, Task<JsonObject>>)Run, effect]));
+        string runId = Assert.IsType<string>((string?)start["run_id"]);
+        try
+        {
+            await entered.Task.WaitAsync(ObservationTimeout);
+            var pending = await Call("stop_debug", new JsonObject(), "pending-cleanup-public-stop");
+            Assert.Contains("debugger stop was not attempted", (string?)pending["error"]);
+            Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+            var live = await Call("cleanup_processes", new JsonObject(), "pending-cleanup-still-live");
+            Assert.True((int?)live["data"]?["alive"] > 0, live.ToJsonString());
+        }
+        finally { release.TrySetResult(); }
+        _ = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "pending-cleanup-wait");
+        var final = await Call("runtime_smoke_get_result", new JsonObject { ["run_id"] = runId }, "pending-cleanup-result");
+        Assert.Equal("STOPPED", (string?)final["data"]?["lifecycle_status"]);
+        Assert.Equal("PASS", (string?)final["data"]?["cleanup"]?["status"]);
+        Assert.Equal(0, (int?)final["data"]?["cleanup"]?["process_registry_after"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+        var again = await Call("run_runtime_smoke", new JsonObject { ["plan"] = plan }, "pending-cleanup-next-run");
+        Assert.Equal("PASS", (string?)again["data"]?["status"]);
+        Assert.Single(await harness.Fixture.ReadTranscriptAsync(), item => item.Kind == "request" && item.Command == "disconnect");
+    }
+
+    [Fact]
+    public async Task LegacyRuntimeSmoke_V1StopBeforeFirstStepRestoresDeclaredFixtureExactlyOnce()
+    {
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
+        const string owner = "v1-stopped-restore-owner";
+        const string startId = "v1-stopped-restore-start";
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
+        harness.EnableLegacyCompat();
+        var root = Path.GetDirectoryName(harness.ProgramPath)!;
+        harness.SetProjectRoot(root);
+        var baseline = Path.Combine(root, "restore-baseline.txt");
+        var destination = Path.Combine(root, "restore-target.txt");
+        var stepTarget = Path.Combine(root, "first-step-target.txt");
+        var originalBytes = "mutated fixture before stop"u8.ToArray();
+        var expectedBytes = "restored fixture"u8.ToArray();
+        var stepBytes = "first step did not run"u8.ToArray();
+        await File.WriteAllBytesAsync(baseline, expectedBytes);
+        await File.WriteAllBytesAsync(destination, originalBytes);
+        await File.WriteAllBytesAsync(stepTarget, stepBytes);
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            ["steps"] = new JsonArray(new JsonObject
+            {
+                ["op"] = "fixture.restore",
+                ["path"] = stepTarget,
+                ["baseline_text"] = "first step ran",
+            }),
+            ["cleanup"] = new JsonObject
+            {
+                ["restore_files"] = new JsonArray(new JsonObject { ["path"] = destination, ["baseline_file"] = baseline }),
+                ["reset_runtime_smoke"] = false,
+            },
+        };
+        var validation = await Call("runtime_smoke_validate_plan", new JsonObject { ["plan"] = plan }, "v1-stopped-restore-validate");
+        Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
+        Assert.Equal("idle", (string?)validation["state"]);
+        var effect = harness.CaptureSmokeEffect(plan, owner, startId, root);
+        var execute = effect.GetType().Assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeFileRunner", throwOnError: true)!
+            .GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Single(method => method.Name == "RunAsync" && method.GetParameters().Length == 4);
+        var (runs, type) = ControlledSmokeRuns(Run);
+        harness.ReplaceSmokeRuns(runs);
+        Task<JsonObject> stopping;
+        string runId;
+        try
+        {
+            var started = Assert.IsType<JsonObject>(type.GetMethod("StartWithRunner", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(runs, [plan, owner, (Func<JsonObject, CancellationToken, Task<JsonObject>>)Run, effect]));
+            Assert.Equal("RUNNING", (string?)started["status"]);
+            runId = Assert.IsType<string>((string?)started["run_id"]);
+            await entered.Task.WaitAsync(ObservationTimeout);
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(destination));
+            stopping = Call("runtime_smoke_stop", new JsonObject { ["run_id"] = runId }, "v1-stopped-restore-stop");
+            await cancelled.Task.WaitAsync(ObservationTimeout);
+        }
+        finally { release.TrySetResult(); }
+        var stopped = await stopping;
+        Assert.Equal("idle", (string?)stopped["state"]);
+        var final = Assert.IsType<JsonObject>(stopped["data"]);
+        Assert.Equal(runId, (string?)final["run_id"]);
+        Assert.True((bool?)final["final"], stopped.ToJsonString());
+        Assert.Equal("STOPPED", (string?)final["lifecycle_status"]);
+        Assert.Equal("IMPASSE", (string?)final["status"]);
+        Assert.Equal(0, (int?)final["action_count"]);
+        Assert.Empty(Assert.IsType<JsonArray>(final["completed_steps"]));
+        var cleanup = Assert.IsType<JsonObject>(final["cleanup"]);
+        Assert.Equal(new[] { $"restore_file:{destination}" }, cleanup["attempted"]?.Deserialize<string[]>());
+        Assert.Equal("PASS", (string?)cleanup["status"]);
+        var restored = Assert.Single(Assert.IsType<JsonArray>(cleanup["restored_files"]));
+        Assert.Equal(destination, (string?)restored?["path"]);
+        Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(destination));
+        Assert.Equal(stepBytes, await File.ReadAllBytesAsync(stepTarget));
+        Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
+
+        async Task<JsonObject> Run(JsonObject admitted, CancellationToken token)
+        {
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            entered.TrySetResult();
+            await release.Task;
+            return await Assert.IsAssignableFrom<Task<JsonObject>>(execute.Invoke(null, [admitted, token, null, effect]));
+        }
+
+        async Task<JsonObject> Call(string tool, JsonObject arguments, string id) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, arguments, id, owner).WaitAsync(TimeSpan.FromSeconds(15)));
+    }
+
+    [Fact]
     public async Task LegacyRuntimeSmoke_StoppedRunWaitsForActualDrain()
     {
         var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2410,10 +6751,11 @@ public sealed class RegistryShutdownContractTests
             RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless");
         var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(assemblyPath);
         var type = assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LegacyRuntimeSmokeRuns", throwOnError: true)!;
+        var ownership = assembly.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxFileObservationOwnership", throwOnError: true)!;
         var constructor = type.GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null,
-            [typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>)], null);
+            [typeof(Func<JsonObject, CancellationToken, Task<JsonObject>>), ownership], null);
         Assert.NotNull(constructor);
-        return (constructor.Invoke([runner]), type);
+        return (constructor.Invoke([runner, Activator.CreateInstance(ownership, nonPublic: true)]), type);
     }
 
     private static JsonObject FileJsonSmokeProbe(string path) => new()
@@ -6237,6 +10579,11 @@ public sealed class RegistryShutdownContractTests
             return name => observe.Invoke(generation, [name]);
         }
         public void EnableLegacyCompat() => registry.GetType().GetProperty("LegacyCompat", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(registry, true);
+        public void ExpireLegacyDebuggerLease() => registry.GetType().GetField("_legacyOwnerActivity", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(registry, Stopwatch.GetTimestamp() - 120 * Stopwatch.Frequency);
+        public void SetLegacySmokeTestSynchronization(Func<Task> beforeV1Cleanup, Action drainPending) => registry.GetType()
+            .GetField("_legacySmokeTestSynchronization", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(registry, (beforeV1Cleanup, drainPending));
         public void SetProjectRoot(string root)
         {
             var field = registry.GetType().GetField("_projectRootResolver", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -6258,22 +10605,33 @@ public sealed class RegistryShutdownContractTests
                 .Invoke(registry, [resourceServer, uri, true, cancellationToken])!;
         public string LegacySessionId => Assert.IsType<string>(registry.GetType()
             .GetField("_legacySessionId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
+        public object CaptureSmokeEffect(JsonObject plan, string owner, string requestId, string? projectRoot = null)
+        {
+            var type = registry.GetType();
+            var generation = Assert.IsType<long>(type.GetField("_legacySessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
+            var sessionId = (string?)type.GetField("_legacySessionId", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry);
+            var bindings = Assert.IsAssignableFrom<System.Runtime.CompilerServices.ITuple>(type.GetMethod("CreateLegacySmokeBindings", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(registry, [plan, generation, sessionId, owner, projectRoot, new RequestId(requestId)]));
+            var effect = bindings[0];
+            Assert.NotNull(effect);
+            return effect;
+        }
         public Func<JsonObject, CancellationToken, Task<JsonObject>> CaptureSmokeOutputObserver(JsonObject plan, string owner)
         {
             var type = registry.GetType();
             var generation = Assert.IsType<long>(type.GetField("_legacySessionGeneration", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
             var method = type.GetMethod("CreateLegacySmokeObserver", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.NotNull(method);
-            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner, null]));
+            return Assert.IsAssignableFrom<Func<JsonObject, CancellationToken, Task<JsonObject>>>(method.Invoke(registry, [plan, generation, LegacySessionId, owner, null, null]));
         }
-        public SemaphoreSlim LegacySessionAdmissionGate
+        public SemaphoreSlim LegacySessionAdmissionGate => LegacySessionGate("_callStackAdmissionGate");
+        public SemaphoreSlim LegacyBreakpointUpdateGate => LegacySessionGate("_breakpointUpdateGate");
+
+        private SemaphoreSlim LegacySessionGate(string field)
         {
-            get
-            {
-                var sessions = registry.GetType().GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
-                var session = sessions.GetType().GetProperty("Item")!.GetValue(sessions, [LegacySessionId])!;
-                return Assert.IsType<SemaphoreSlim>(session.GetType().GetField("_callStackAdmissionGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session));
-            }
+            var sessions = registry.GetType().GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
+            var session = sessions.GetType().GetProperty("Item")!.GetValue(sessions, [LegacySessionId])!;
+            return Assert.IsType<SemaphoreSlim>(session.GetType().GetField(field, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session));
         }
 
         public async Task WaitForLegacyCompositeEvaluationAsync(CancellationToken cancellationToken)

@@ -518,9 +518,14 @@ internal static partial class Program
             internal int? BreakpointId { get; set; }
             internal bool Verified { get; set; }
             internal long HitCount { get; set; }
+            internal string? Caller { get; set; }
+            internal (long Generation, string? Owner)? LastOwnedHit { get; set; }
             internal double LastHit { get; set; } = double.NegativeInfinity;
         }
-        private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id);
+        private sealed record LegacyTraceEntry(double timestamp, string file, int line, string expression, string value, int thread_id, string tracepoint_id)
+        {
+            internal string? Caller { get; init; }
+        }
         private readonly List<LegacyTracepoint> _legacyTracepoints = [];
         private readonly Queue<LegacyTraceEntry> _legacyTraceLog = new();
         private long _legacyTraceCounter;
@@ -544,7 +549,10 @@ internal static partial class Program
         private string? _legacyBreakpointSessionId;
         private long _legacySessionGeneration;
         private bool _legacyStarting;
-        private bool _legacyStopping;
+        private bool _legacySessionStopActive;
+        private bool _legacyDrainingSmoke;
+        private (Func<Task> BeforeV1Cleanup, Action DrainPending)? _legacySmokeTestSynchronization = null;
+        private bool _legacyStopping => _legacySessionStopActive || _legacyDrainingSmoke;
         private bool _legacyHasOwner;
         private int _legacyCompositeEvaluations;
         private string? _legacySessionId;
@@ -560,6 +568,7 @@ internal static partial class Program
         private string? _legacyInspectionContextId;
         private string? _legacyInspectionMuxId;
         private int? _legacyCurrentFrameId;
+        private int? _legacyInspectionThreadId;
         private long _legacyInspectionRevision;
         private readonly LegacyResourceOwner _legacyResources = new();
 
@@ -997,24 +1006,8 @@ internal static partial class Program
             {
                 var root = await ProjectRootResolver.ResolveAsync(context.Server, cancellationToken,
                     requestProtocolVersion: context.JsonRpcRequest.Context?.ProtocolVersion).ConfigureAwait(false);
-                if (root is null || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(root, out var normalizedRoot, requireExistingFile: false))
-                    hygieneValidationError = "Project root unavailable.";
-                else
-                {
-                    string candidate;
-                    try { candidate = Path.GetFullPath(hygieneFile.GetString()!, normalizedRoot); }
-                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
-                    { candidate = string.Empty; }
-                    if (candidate.Length == 0 || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(candidate, out var normalizedFile, requireExistingFile: false))
-                        hygieneValidationError = "Invalid file scope.";
-                    else
-                    {
-                        var prefix = Path.EndsInDirectorySeparator(normalizedRoot) ? normalizedRoot : normalizedRoot + Path.DirectorySeparatorChar;
-                        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-                        if (!normalizedFile.StartsWith(prefix, comparison)) hygieneValidationError = "Path outside project root.";
-                        else { breakpointFile = normalizedFile; breakpointSourceValid = true; }
-                    }
-                }
+                (breakpointFile, hygieneValidationError) = LegacyHygieneFile(hygieneFile.GetString()!, root);
+                breakpointSourceValid = hygieneValidationError is null;
             }
             var lifecycleHeld = false;
             var gateHeld = false;
@@ -1059,10 +1052,9 @@ internal static partial class Program
                 var muxId = mux?.GetValue<string>();
                 if (name is (StartDebug or AttachDebug) && _legacySessionId is not null)
                     return LegacyError("A debug session is already active; stop it before starting another.");
-                if (mutation && _legacyStarting)
-                    return LegacyError("A debug session is starting.");
-                if (mutation && _legacyStopping)
-                    return LegacyError("A debug session is stopping.");
+                if (mutation && (_legacyStarting || _legacyStopping) &&
+                    name != "runtime_smoke_stop" && !LegacyRuntimeSmokeFacade.IsReadOnly(name))
+                    return LegacyError(_legacyStarting ? "A debug session is starting." : "A debug session is stopping.");
                 if ((mutation || (name is (DebuggeeActivity or VerifyDebugFreshness) && muxId is not null)) && name is not (StartDebug or AttachDebug) && _legacySessionId is not null)
                 {
                     var timeout = 60.0;
@@ -1075,7 +1067,8 @@ internal static partial class Program
                         launchCleanupClosing = _legacySessionId is { } ownedSession
                             && _ownedSlots.TryGetValue(ownedSession, out var ownership) && ownership.Slot.IsClosing;
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
-                        && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout)
+                        && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout
+                        && !_legacySmoke.HasOwnedDebuggerCleanup(_legacyOwner))
                     {
                         if (_legacySessionId is { } expiredId && _slots.TryGetValue(expiredId, out var expiredSlot))
                             _ = expiredSlot.RevokeStealthRestore();
@@ -1174,18 +1167,12 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } stoppingId && _slots.TryGetValue(stoppingId, out var stoppingSlot))
                         _ = stoppingSlot.RevokeStealthRestore();
-                    JsonObject? smokeStop = null;
-                    _legacyStopping = true;
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    try { smokeStop = await _legacySmoke.StopActiveAsync(muxId, CancellationToken.None).ConfigureAwait(false); }
-                    finally
-                    {
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        _legacyStopping = false;
-                    }
+                    var (smokeStop, hasPlanCleanup) = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
+                    if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
+                        return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     smokeDrainPending = smokeStop?["final"]?.GetValue<bool>() == false;
+                    if (smokeDrainPending && hasPlanCleanup)
+                        return LegacyError("The runtime smoke is still draining; debugger stop was not attempted.");
                 }
                 if (cleanupRequested)
                 {
@@ -1203,167 +1190,17 @@ internal static partial class Program
                     var clearPoints = !arguments.TryGetValue("clear_breakpoints", out var clearPointsValue) || clearPointsValue.ValueKind == JsonValueKind.True;
                     var clearLog = !arguments.TryGetValue("clear_trace_log", out var clearLogValue) || clearLogValue.ValueKind == JsonValueKind.True;
                     var clearFilters = arguments.TryGetValue("clear_exception_filters", out var clearFiltersValue) && clearFiltersValue.ValueKind == JsonValueKind.True;
-                    var errors = new List<object>();
-                    var remaining = new List<object>();
-                    var clearedPoints = 0;
-                    var clearedLog = 0;
-                    var clearedFilters = 0;
-                    var clearedTraces = 0;
-                    CallToolResult HygieneResult(string status, string reason, string? validationError = null)
+                    var validationError = hygieneValidationError ?? (breakpointSourceValid ? null : "Invalid file scope.");
+                    var data = await RunLegacyHygieneUnderGateAsync(breakpointFile, validationError, clearPoints, clearLog, clearFilters,
+                        context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
+                    var state = LegacySnapshot().State;
+                    return Result(new
                     {
-                        var data = new Dictionary<string, object?>
-                        {
-                            ["status"] = status,
-                            ["reason"] = reason,
-                            ["cleared"] = new { breakpoints = clearedPoints, trace_log_entries = clearedLog, exception_filters = clearedFilters },
-                            ["remaining_breakpoints"] = remaining,
-                            ["cleanup_errors"] = errors,
-                        };
-                        if (validationError is not null) data["validation_error"] = validationError;
-                        if (clearedTraces != 0) data["tracepoints_removed"] = clearedTraces;
-                        var state = LegacySnapshot().State;
-                        return Result(new
-                        {
-                            state,
-                            next_actions = LegacyActions(state).Append(HygienePreflight).Distinct(StringComparer.Ordinal).ToArray(),
-                            message = status == "PASS" ? "Hygiene preflight passed." : "Hygiene preflight failed.",
-                            data
-                        }, false);
-                    }
-                    if (!breakpointSourceValid || hygieneValidationError is not null)
-                        return HygieneResult("FAIL", "invalid file scope", hygieneValidationError ?? "Invalid file scope.");
-                    if (clearLog)
-                    {
-                        clearedLog = _legacyTraceLog.Count;
-                        _legacyTraceDropCount += clearedLog;
-                        _legacyTraceLog.Clear();
-                    }
-                    bool InScope(string file) => breakpointFile is null || _legacyBreakpointPathComparer.Equals(file, breakpointFile);
-                    var stoppedOnFailure = false;
-                    if (clearPoints)
-                    {
-                        if (_legacySessionId is not null)
-                        {
-                            if (!_legacyBreakpointGate.Wait(0))
-                                errors.Add(new { operation = "clear_breakpoints", error = "A breakpoint update is already in progress." });
-                            else { breakpointHeld = true; _legacyBreakpointSessionId = _legacySessionId; }
-                            stoppedOnFailure = !breakpointHeld;
-                        }
-                        var session = _legacySessionId;
-                        async Task<bool> ApplyFileAsync(string file, string operation)
-                        {
-                            if (session is null) return true;
-                            var lines = SnapshotLegacyBreakpointLines(file);
-                            MarkLegacyBreakpointUnconfirmed(file);
-                            var replacementRequest = LegacyRequest(RemoveBreakpoint, session, new Dictionary<string, JsonElement>
-                            {
-                                ["file"] = JsonSerializer.SerializeToElement(file),
-                                ["line"] = JsonSerializer.SerializeToElement(1),
-                            });
-                            _legacyGate.Release();
-                            gateHeld = false;
-                            var update = await UpdateBreakpointAsync(replacementRequest, context.JsonRpcRequest.Id, cancellationToken, remove: true, lines).ConfigureAwait(false);
-                            await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                            gateHeld = true;
-                            if (_legacySessionId != session || update.IsError == true)
-                            {
-                                errors.Add(new { operation, error = "Breakpoint application was refused or is unconfirmed; do not retry automatically." });
-                                return false;
-                            }
-                            _legacyUnconfirmedBreakpointFiles.Remove(file);
-                            return true;
-                        }
-                        var directTraces = _legacyTracepoints.Where(point => InScope(point.File)
-                            && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point))).ToArray();
-                        foreach (var point in directTraces)
-                        {
-                            if (stoppedOnFailure) break;
-                            if (!IsLegacyTraceSourceConfirmed(point.File))
-                            {
-                                errors.Add(new { operation = "clear_tracepoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
-                                stoppedOnFailure = true;
-                                break;
-                            }
-                            _legacyTraceRevision++;
-                            _legacyTracepoints.Remove(point);
-                            _legacyResources.SignalBreakpoints();
-                            if (!await ApplyFileAsync(point.File, "clear_tracepoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
-                            clearedTraces++;
-                        }
-                        var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer).ToArray();
-                        foreach (var file in files)
-                        {
-                            if (stoppedOnFailure) break;
-                            if (!IsLegacyTraceSourceConfirmed(file))
-                            {
-                                errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
-                                stoppedOnFailure = true;
-                                break;
-                            }
-                            var removed = WithLegacyBreakpointState(() =>
-                            {
-                                var matches = _legacyBreakpoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
-                                foreach (var point in matches) { _legacyBreakpointObservations.Remove(point.Incarnation); _legacyBreakpoints.Remove(point); }
-                                if (matches.Length != 0) { _legacyTraceRevision++; _legacyResources.SignalBreakpoints(); }
-                                return matches.Length;
-                            });
-                            if (!await ApplyFileAsync(file, "clear_breakpoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
-                            clearedPoints += removed;
-                        }
-                        if (!stoppedOnFailure && breakpointFile is null && _legacyFunctionBreakpoints.Count != 0)
-                        {
-                            ReconcileLegacyFunctionBreakpoints();
-                            var functions = _legacyFunctionBreakpoints.ToArray();
-                            _legacyFunctionBreakpoints.Clear();
-                            if (session is not null && _legacyBreakpointObserverSession is { SupportsFunctionBreakpoints: true })
-                            {
-                                _legacyGate.Release(); gateHeld = false;
-                                var update = await UpdateFunctionBreakpointsAsync(session, [], context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
-                                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
-                                if (_legacySessionId != session || update is not { Outcome: DapBreakpointUpdateOutcome.Added or DapBreakpointUpdateOutcome.Unsupported })
-                                {
-                                    _legacyFunctionBreakpoints.AddRange(functions);
-                                    errors.Add(new { operation = "clear_breakpoints", error = "Function breakpoint application was refused or is unconfirmed; do not retry automatically." });
-                                    stoppedOnFailure = true;
-                                }
-                            }
-                            if (!stoppedOnFailure) clearedPoints += functions.Length;
-                        }
-                    }
-                    if (clearFilters && _legacySessionId is { } filterSession)
-                    {
-                        var filterRequest = LegacyRequest(ConfigureExceptions, filterSession, new Dictionary<string, JsonElement> { ["filters"] = JsonSerializer.SerializeToElement(Array.Empty<string>()) });
-                        _legacyGate.Release(); gateHeld = false;
-                        var update = await ConfigureExceptionsAsync(filterRequest, context.JsonRpcRequest.Id, cancellationToken).ConfigureAwait(false);
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
-                        if (_legacySessionId != filterSession || update.IsError == true)
-                            errors.Add(new { operation = "clear_exception_filters", error = "Exception filter clear failed or is unconfirmed; do not retry automatically." });
-                        else clearedFilters = 1;
-                    }
-                    if (_legacyUnconfirmedBreakpointOverflow || _legacyUnconfirmedBreakpointFiles.Any(InScope) || _legacyGroupUnconfirmedFiles.Any(InScope))
-                        errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
-                    WithLegacyBreakpointState(() =>
-                    {
-                        foreach (var point in _legacyBreakpoints.Where(point => InScope(point.File)))
-                        {
-                            _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
-                            remaining.Add(new { file = point.File, line = point.Line, dap_line = observed?.DapLine, condition = point.Condition, verified = observed?.Verified ?? false });
-                        }
-                        foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints).Where(point => InScope(point.File)))
-                            remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });
-                        foreach (var point in _legacyTracepoints.Where(point => InScope(point.File)))
-                            remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = (string?)null, verified = point.Verified });
-                        if (breakpointFile is null)
-                        {
-                            ReconcileLegacyFunctionBreakpoints();
-                            foreach (var point in _legacyFunctionBreakpoints)
-                                remaining.Add(new { function = point.Name, condition = point.Condition, hit_condition = point.HitCondition, verified = point.Verified });
-                        }
-                        return true;
-                    });
-                    if (remaining.Count != 0) return HygieneResult("FAIL", "targeted breakpoints remain after hygiene preflight");
-                    if (errors.Count != 0) return HygieneResult("FAIL", "hygiene cleanup failed");
-                    return HygieneResult("PASS", "no targeted breakpoints remain after hygiene preflight");
+                        state,
+                        next_actions = LegacyActions(state).Append(HygienePreflight).Distinct(StringComparer.Ordinal).ToArray(),
+                        message = (string?)data["status"] == "PASS" ? "Hygiene preflight passed." : "Hygiene preflight failed.",
+                        data
+                    }, false);
                 }
                 if (name is MarkTraceCursor or GetTraceDelta)
                     return LegacyTraceCursorOperation(name, arguments);
@@ -1384,10 +1221,7 @@ internal static partial class Program
                 }
                 if (name == ClearTraceLog)
                 {
-                    var cleared = _legacyTraceLog.Count;
-                    _legacyTraceDropCount += cleared;
-                    _legacyTraceLog.Clear();
-                    return LegacyResponse(new { cleared });
+                    return LegacyResponse(new { cleared = ClearLegacyTraceLogUnderGate() });
                 }
                 if (name is GroupCreate or GroupInspect or GroupClear)
                 {
@@ -1398,83 +1232,24 @@ internal static partial class Program
                         return LegacyGroupFailure(groupName, "invalid group name");
                     if (name == GroupCreate && _legacyGroups.ContainsKey(groupName))
                         return LegacyGroupFailure(groupName, "group already exists");
-                    if (name != GroupCreate && !_legacyGroups.ContainsKey(groupName))
+                    if (name != GroupCreate && (groupName.StartsWith(LegacySmokeTraceGroupPrefix, StringComparison.Ordinal) || !_legacyGroups.ContainsKey(groupName)))
                         return LegacyGroupFailure(groupName, "group not found");
                     if (name == GroupInspect)
                         return WithLegacyBreakpointState(() => LegacyGroupResponse(_legacyGroups[groupName], inspect: true));
-                    if (_legacyStarting || _legacyStopping || (_legacySessionId is null && _legacyBreakpointSessionId is not null))
-                        return LegacyError("A breakpoint or lifecycle operation is still settling.");
-
+                    if (LegacyGroupLifecycleSettling()) return LegacyError("A breakpoint or lifecycle operation is still settling.");
                     LegacyInstrumentationGroup group;
                     if (name == GroupCreate)
                     {
                         if (!TryCreateLegacyGroup(groupName, arguments, out group))
                             return LegacyGroupFailure(groupName, "invalid or empty instrumentation group");
+                        foreach (var point in group.Tracepoints) point.Caller = muxId;
                         if (group.Breakpoints.Any(point => !LegacyOwnersCompatible(point.File, point.Line, group))
                             || group.Tracepoints.Any(point => !LegacyOwnersCompatible(point.File, point.Line, group)))
                             return LegacyGroupFailure(groupName, "unsupported overlapping breakpoint predicates or tracepoint");
                     }
                     else group = _legacyGroups[groupName];
-                    var files = group.Breakpoints.Select(static point => point.File)
-                        .Concat(group.Tracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer).ToArray();
-                    if (files.Any(file => !IsLegacyGroupMutationSourceConfirmed(file)))
-                        return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this group.", "unknown");
-                    if (_legacySessionId is not null)
-                    {
-                        if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
-                        breakpointHeld = true;
-                        _legacyBreakpointSessionId = _legacySessionId;
-                    }
-                    cancellationToken.ThrowIfCancellationRequested();
-                    _legacyTraceRevision++;
-                    if (name == GroupCreate)
-                    {
-                        _legacyGroups.Add(groupName, group);
-                        _legacyTracepoints.AddRange(group.Tracepoints);
-                        if (group.Tracepoints.Count != 0) _legacyTraceManagerCreated = true;
-                    }
-                    if (_legacySessionId is { } groupSession)
-                    {
-                        var replacements = files.Select(file => (File: file,
-                            Lines: SnapshotLegacyBreakpointLines(file, name == GroupClear ? group : null))).ToArray();
-                        foreach (var file in files)
-                        {
-                            MarkLegacyBreakpointUnconfirmed(file);
-                            _legacyGroupUnconfirmedFiles.Add(file);
-                        }
-                        _legacyGate.Release();
-                        gateHeld = false;
-                        CallToolResult? failed = null;
-                        foreach (var replacement in replacements)
-                        {
-                            var groupRequest = LegacyRequest(name == GroupClear ? RemoveBreakpoint : AddBreakpoint, groupSession, new Dictionary<string, JsonElement>
-                            {
-                                ["file"] = JsonSerializer.SerializeToElement(replacement.File),
-                                ["line"] = JsonSerializer.SerializeToElement(name == GroupClear ? 1 : replacement.Lines[0].Line),
-                            });
-                            var groupUpdate = await UpdateBreakpointAsync(groupRequest, context.JsonRpcRequest.Id, cancellationToken,
-                                remove: name == GroupClear, replacement.Lines).ConfigureAwait(false);
-                            if (groupUpdate.IsError == true) { failed = groupUpdate; break; }
-                        }
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        if (_legacySessionId != groupSession || failed is not null)
-                            return LegacyUncertainError("Group retained; breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
-                        foreach (var file in files)
-                        {
-                            _legacyGroupUnconfirmedFiles.Remove(file);
-                            _legacyUnconfirmedBreakpointFiles.Remove(file);
-                        }
-                    }
-                    if (name == GroupClear)
-                    {
-                        _legacyGroups.Remove(groupName);
-                        foreach (var point in group.Tracepoints) _legacyTracepoints.Remove(point);
-                        _legacyResources.SignalBreakpoints();
-                        return LegacyGroupCleared(group);
-                    }
-                    _legacyResources.SignalBreakpoints();
-                    return WithLegacyBreakpointState(() => LegacyGroupResponse(group, inspect: false));
+                    return await ApplyLegacyGroupUnderGateAsync(group, name == GroupClear, context.JsonRpcRequest.Id, cancellationToken)
+                        .ConfigureAwait(false);
                 }
                 if (name is AddTracepoint or RemoveTracepoint)
                 {
@@ -1494,7 +1269,8 @@ internal static partial class Program
                             return LegacyError("Breakpoint limit reached.");
                         var incarnation = ++_legacyBreakpointIncarnation;
                         var identity = LegacyPhysicalIdentity(breakpointFile!, (int)lineNumber) ?? incarnation;
-                        point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", breakpointFile!, (int)lineNumber, expressionText, incarnation, identity);
+                        point = new LegacyTracepoint($"tp-{++_legacyTraceCounter}", breakpointFile!, (int)lineNumber, expressionText, incarnation, identity)
+                        { Caller = muxId };
                     }
                     else
                     {
@@ -1784,17 +1560,9 @@ internal static partial class Program
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } restartingId && _slots.TryGetValue(restartingId, out var restartingSlot))
                         _ = restartingSlot.RevokeStealthRestore();
-                    JsonObject? smokeStop = null;
-                    _legacyStopping = true;
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    try { smokeStop = await _legacySmoke.StopActiveAsync(muxId, CancellationToken.None).ConfigureAwait(false); }
-                    finally
-                    {
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        _legacyStopping = false;
-                    }
+                    var (smokeStop, _) = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
+                    if (_legacySessionStopActive || SmokeGracefulStopUnconfirmed(smokeStop))
+                        return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
                     if (smokeStop?["final"]?.GetValue<bool>() == false)
                         return LegacyError("Runtime smoke is still draining; restart was not attempted.");
                     var restartArguments = new Dictionary<string, JsonElement>(_legacyLaunchConfig, StringComparer.Ordinal);
@@ -1805,7 +1573,7 @@ internal static partial class Program
                         RetireLegacyWpfScope();
                         if (_sessions.TryGetValue(previous, out var restartSession)) restartSession.VetoQuickPause();
                         _legacySessionGeneration++;
-                        _legacyStopping = true;
+                        _legacySessionStopActive = true;
                         _legacyInspectionSessionId = null;
                         _legacyInspectionContextId = null;
                         _legacyInspectionMuxId = null;
@@ -1825,7 +1593,7 @@ internal static partial class Program
                         {
                             await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                             gateHeld = true;
-                            _legacyStopping = false;
+                            _legacySessionStopActive = false;
                         }
                         if (stopped.IsError == true) { _legacyResources.Restore(retired); return LegacyNativeError(stopped); }
                         _legacyOutputEvidence.Clear();
@@ -2020,174 +1788,7 @@ internal static partial class Program
                     }, false);
                 }
                 if (name == StartDebug)
-                {
-                    if (!arguments.TryGetValue("program", out var program) || program.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(program.GetString()))
-                        return LegacyError("A program is required.");
-                    if (arguments.TryGetValue("stealth_mode", out var stealth) && stealth.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                        return LegacyError("Invalid stealth_mode.");
-                    var requestedStealth = stealth.ValueKind == JsonValueKind.True;
-                    if (arguments.TryGetValue("pre_build", out var preBuild) && preBuild.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                        return LegacyError("Invalid pre_build.");
-                    if (arguments.TryGetValue("stop_at_entry", out var stopAtEntry) && stopAtEntry.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                        return LegacyError("Invalid stop_at_entry.");
-                    if (!arguments.ContainsKey("pre_build")) arguments["pre_build"] = JsonSerializer.SerializeToElement(true);
-                    if (!arguments.ContainsKey("stop_at_entry")) arguments["stop_at_entry"] = JsonSerializer.SerializeToElement(false);
-                    if (arguments["pre_build"].ValueKind == JsonValueKind.True)
-                    {
-                        lock (_lifetimeGate)
-                        {
-                            _legacyBuildSnapshot = null;
-                            _legacyBuildUnavailable = "The latest build attempt has not completed.";
-                        }
-                    }
-                    var launchConfig = new Dictionary<string, JsonElement>(arguments, StringComparer.Ordinal);
-                    arguments.Remove("stealth_mode");
-                    using var foreground = requestedStealth && OperatingSystem.IsWindows() ? new NativeForeground.LaunchSnapshot() : null;
-                    arguments["justMyCode"] = JsonSerializer.SerializeToElement(false);
-                    var startupFiles = _legacyBreakpoints.Select(static point => point.File).Concat(_legacyGroups.Values.SelectMany(static group => group.Breakpoints.Select(static point => point.File))).Concat(_legacyTracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
-                    var startupBreakpoints = startupFiles.SelectMany(file => SnapshotLegacyBreakpointLines(file).Select(line => (File: file, Line: line))).ToArray();
-                    arguments["breakpoints"] = JsonSerializer.SerializeToElement(startupBreakpoints.Select(static point => new { file = point.File, line = point.Line.Line }).ToArray());
-                    for (var index = 0; index < _legacyFunctionBreakpoints.Count; index++)
-                        _legacyFunctionBreakpoints[index] = _legacyFunctionBreakpoints[index] with { Verified = false };
-                    var breakpointOptions = startupBreakpoints.Select(static point => point.Line).ToArray();
-                    _legacyHasOwner = true;
-                    _legacyOwner = muxId;
-                    _legacyOwnerActivity = Stopwatch.GetTimestamp();
-                    _legacySessionGeneration++;
-                    var traceGeneration = _legacySessionGeneration;
-                    _legacyTraceLastContext = null;
-                    _legacyTracePauseVeto = false;
-                    foreach (var point in _legacyTracepoints) { point.Verified = false; point.DapLine = null; point.BreakpointId = null; point.ObservedIncarnation = 0; }
-                    foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
-                    { point.Verified = false; point.DapLine = null; point.Id = null; point.ObservedIncarnation = 0; }
-                    _legacyStarting = true;
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    CallToolResult started;
-                    var startCompleted = false;
-                    var adapterStartAttempted = false;
-                    LegacyResourceOwner.Generation? generation = null;
-                    LegacyResolvedLaunch? resolvedLaunch = null;
-                    try
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        generation = _legacyResources.Begin();
-                        started = await StartAsync(context, cancellationToken, arguments, eventName =>
-                        {
-                            generation.Observe(eventName);
-                            if (eventName == "stopped") ScheduleLegacyTrace(traceGeneration);
-                        }, breakpointOptions, _legacyFunctionBreakpoints.ToArray(), restarting ? _legacyResolvedLaunch : null, value => resolvedLaunch = value,
-                            () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), requestedStealth,
-                            foreground is null ? null : foreground.Capture).ConfigureAwait(false);
-                        startCompleted = true;
-                    }
-                    finally
-                    {
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        _legacyStarting = false;
-                        lock (_lifetimeGate)
-                            if (_legacyBuildSnapshot is null && _legacyBuildUnavailable == "The latest build attempt has not completed.")
-                                _legacyBuildUnavailable = "No build result is available for the latest attempt.";
-                        if (!startCompleted && adapterStartAttempted) _legacyOutputEvidence.InvalidateForUnpublishedStart();
-                        if (!startCompleted && generation is not null) _legacyResources.Discard(generation);
-                        if (!startCompleted) { _legacyHasOwner = false; _legacyOwner = null; }
-                    }
-                    if (started.IsError == true || started.StructuredContent is not { } startContent
-                        || !startContent.TryGetProperty("debugSessionId", out var tokenElement)
-                        || tokenElement.GetString() is not { } token)
-                    {
-                        if (adapterStartAttempted) _legacyOutputEvidence.InvalidateForUnpublishedStart();
-                        _legacyResources.Discard(generation!);
-                        _legacyHasOwner = false;
-                        _legacyOwner = null;
-                        return LegacyNativeError(started);
-                    }
-                    _legacySessionId = token;
-                    lock (_lifetimeGate)
-                        if (_outputs.TryGetValue(token, out var legacyOutput)) _legacyBreakpointObserverSession = legacyOutput.LegacySession;
-                    ReconcileLegacyFunctionBreakpoints();
-                    var published = false;
-                    var launchRequestId = context.JsonRpcRequest.Id.ToString();
-                    lock (_lifetimeGate)
-                    {
-                        if (!_shutdownRequested && !cancellationToken.IsCancellationRequested &&
-                            _slots.TryGetValue(token, out var publishedSlot) && _sessions.TryGetValue(token, out var publishedSession))
-                        {
-                            bool WhileCurrent(Func<bool> action)
-                            {
-                                lock (_lifetimeGate)
-                                {
-                                    return !_shutdownRequested && !cancellationToken.IsCancellationRequested &&
-                                        Volatile.Read(ref _legacyHasOwner) && Volatile.Read(ref _legacyOwner) == muxId &&
-                                        Volatile.Read(ref _legacySessionId) == token && Interlocked.Read(ref _legacySessionGeneration) == traceGeneration &&
-                                        _slots.TryGetValue(token, out var liveSlot) && ReferenceEquals(liveSlot, publishedSlot) &&
-                                        _sessions.TryGetValue(token, out var liveSession) && ReferenceEquals(liveSession, publishedSession) &&
-                                        publishedSlot.TryRestoreStealthForeground(action);
-                                }
-                            }
-                            published = publishedSlot.TryPublishLegacyLaunch(() =>
-                            {
-                                _legacyBreakpointObservationsIncomplete = false;
-                                _legacyUnconfirmedBreakpointFiles.Clear();
-                                _legacyUnconfirmedBreakpointOverflow = false;
-                                _legacyResources.Publish(generation!, token);
-                                _legacyLaunchConfig = launchConfig;
-                                _legacyResolvedLaunch = resolvedLaunch;
-                            }, foreground is null ? null : CreateRestore);
-
-                            Func<CancellationToken, Task>? CreateRestore()
-                            {
-                                if (foreground?.Take() is not { } pin) return null;
-                                var publishedAt = Stopwatch.GetTimestamp();
-                                return async stop =>
-                                {
-                                    void Terminal(NetCoreDbgSession _) => publishedSlot.RevokeStealthRestore();
-                                    publishedSession.NativeUiInvokeAuthorityRevoked += Terminal;
-                                    try { await pin.RestoreAsync(publishedSession, WhileCurrent, launchRequestId, token, publishedAt, stop).ConfigureAwait(false); }
-                                    finally { publishedSession.NativeUiInvokeAuthorityRevoked -= Terminal; }
-                                };
-                            }
-                        }
-                    }
-                    if (!published)
-                    {
-                        _legacyOutputEvidence.InvalidateForUnpublishedStart();
-                        _legacyResources.Discard(generation!);
-                        _legacyStopping = true;
-                        _legacyGate.Release();
-                        gateHeld = false;
-                        CallToolResult cleanup;
-                        try { cleanup = await StopAsync(LegacyRequest(StopDebug, token, null), CancellationToken.None).ConfigureAwait(false); }
-                        finally
-                        {
-                            await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                            gateHeld = true;
-                            _legacyStopping = false;
-                        }
-                        if (cleanup.IsError != true)
-                        {
-                            _legacySessionId = null;
-                            _legacyBreakpointObserverSession = null;
-                            _legacyHasOwner = false;
-                            _legacyOwner = null;
-                        }
-                        cancellationToken.ThrowIfCancellationRequested();
-                        return LegacyError("The debug session closed before launch was published.");
-                    }
-                    ScheduleLegacyTrace(traceGeneration);
-                    var appType = resolvedLaunch!.AppType;
-                    var launchState = LegacySnapshot().State;
-                    if (restarting)
-                        return LegacyResponseWithMessage(
-                            LegacyLaunchSummary.BuildRestartData(resolvedLaunch.Program, appType, resolvedLaunch.Warning),
-                            launchState, LegacyLaunchSummary.RestartMessage(appType));
-                    return LegacyResponseWithMessage(
-                        LegacyLaunchSummary.BuildLaunchData(resolvedLaunch.Program, appType, resolvedLaunch.Warning,
-                            resolvedLaunch.Profile.Metadata),
-                        launchState,
-                        LegacyLaunchSummary.StartMessage(appType) ?? LegacyStateMessage(launchState));
-                }
+                    return await StartLegacyUnderGateAsync(context, arguments, muxId, restarting, cancellationToken).ConfigureAwait(false);
                 if (name == GetBuildDiagnostics)
                 {
                     if (arguments.TryGetValue("include_warnings", out var include) && include.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -2248,14 +1849,18 @@ internal static partial class Program
                         if (readOnly) data = prepared.Data;
                         else
                         {
-                            var effect = LegacyRuntimeSmokeFileRunner.UsesEvaluation(prepared.Plan) ? new LegacyRuntimeSmokeEffect() : null;
-                            var observer = CreateLegacySmokeObserver(prepared.Plan, generation, _legacySessionId, muxId, effect);
-                            Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = observer is null ? null :
+                            if (_legacySessionId is not null && LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(prepared.Plan))
+                                return LegacyError("Runtime smoke baseline launch requires an idle debugger.");
+                            var (effect, observer) = CreateLegacySmokeBindings(prepared.Plan, generation, _legacySessionId, muxId, prepared.ProjectRoot, context.JsonRpcRequest.Id);
+                            Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = observer is null && effect is null ? null :
                                 (plan, token) => LegacyRuntimeSmokeFileRunner.RunAsync(plan, token, observer, effect);
                             data = _legacySmoke.Start(name, prepared, muxId, runner, effect);
                         }
+                        LegacyRuntimeSmokeAgentGuidance.ApplyAdmission(name, arguments, data);
                     }
-                    else if (name is "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events" or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta" or "runtime_smoke_cleanup_contract")
+                    else if (name == "runtime_smoke_cleanup_contract")
+                        data = _legacySmoke.CleanupContract(muxId, _legacyGroups.Count == 0 && _legacyBreakpointSessionId is null ? _legacyOutputEvidence.Clear : null);
+                    else if (name is "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events" or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta")
                         data = _legacySmoke.Observe(name, arguments, muxId);
                     else
                     {
@@ -2279,6 +1884,9 @@ internal static partial class Program
                     var state = LegacySnapshot().State;
                     var next = data["next_actions"] is JsonArray proposed
                         ? proposed.Select(static item => item!.GetValue<string>()).ToArray()
+                        : (name is "runtime_smoke_run_plan" or "runtime_smoke_run_probe") && data["status"]?.GetValue<string>() == "RUNNING"
+                            ? [.. LegacyActions(state), "runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result",
+                                "runtime_smoke_tail_events", "runtime_smoke_get_result", "runtime_smoke_stop"]
                         : name == RuntimeSmokeValidatePlan
                             ? data["can_run"]?.GetValue<bool>() != true
                                 ? new[] { RuntimeSmokeValidatePlan }
@@ -2310,13 +1918,32 @@ internal static partial class Program
                     else
                     {
                         var plan = JsonNode.Parse(value.GetRawText());
-                        var effect = LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) ? new LegacyRuntimeSmokeEffect() : null;
-                        var observer = CreateLegacySmokeObserver(plan, _legacySessionGeneration, _legacySessionId, muxId, effect);
+                        var generation = _legacySessionGeneration;
+                        var sessionIdAtAdmission = _legacySessionId;
+                        string? projectRoot = null;
+                        var needsLaunch = LegacyRuntimeSmokeFileRunner.UsesOwnedLaunch(plan);
+                        if (LegacyRuntimeSmokeFileRunner.RequiresProjectRoot(plan) &&
+                            (bool?)LegacyRuntimeSmokeFileRunner.Validate(plan)["can_run"] == true)
+                        {
+                            if (needsLaunch && sessionIdAtAdmission is not null)
+                                return LegacyError("Runtime smoke baseline launch requires an idle debugger.");
+                            _legacyGate.Release();
+                            gateHeld = false;
+                            projectRoot = await ProjectRootResolver.ResolveAsync(context.Server, cancellationToken,
+                                context.Params.InputResponses, context.JsonRpcRequest.Context?.ProtocolVersion).ConfigureAwait(false);
+                            await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                            gateHeld = true;
+                            if (generation != _legacySessionGeneration || sessionIdAtAdmission != _legacySessionId || _legacyStarting ||
+                                _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != muxId))
+                                return LegacyError("Debug session changed before runtime smoke admission.");
+                        }
+                        var (effect, observer) = CreateLegacySmokeBindings(plan, generation, sessionIdAtAdmission, muxId, projectRoot, context.JsonRpcRequest.Id);
+                        var run = _legacySmoke.RunDirectAsync(plan, observer, muxId, effect, cancellationToken);
                         _legacyGate.Release();
                         gateHeld = false;
                         try
                         {
-                            data = await _legacySmoke.RunDirectAsync(plan, observer, effect, cancellationToken).ConfigureAwait(false);
+                            data = await run.ConfigureAwait(false);
                         }
                         catch (LegacyJsonPathException ex) when (ex.Kind == LegacyJsonPathErrorKind.Evaluation)
                         {
@@ -2370,44 +1997,8 @@ internal static partial class Program
                             context.Params.InputResponses, context.JsonRpcRequest.Context?.ProtocolVersion).ConfigureAwait(false);
                     await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     gateHeld = true;
-                    if (freshnessGeneration != _legacySessionGeneration || freshnessSessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing)
-                        return LegacyError("Debug session changed before freshness observation.");
-                    if (muxId is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != muxId)
-                        return LegacyError("Debug session is owned by another agent.");
-                    NetCoreDbgSession? freshnessSession = null;
-                    if (freshnessSessionId is not null && (!_sessions.TryGetValue(freshnessSessionId, out freshnessSession) || !_isUsable(freshnessSession)))
-                        return LegacyError("Debug session state is unavailable.");
-                    var snapshot = freshnessSession?.GetLegacyResourceState();
-                    if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
-                        return LegacyError("Debug session evidence is incomplete.");
-                    var inventory = freshnessSession?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
-                    if (inventory is { } observedInventory && observedInventory.Status != DapRuntimeInventoryStatus.Success)
-                        return LegacyError("Runtime inventory state is unavailable or too large.");
-                    var moduleContent = inventory?.SerializedContent ?? "{\"modules\":[]}";
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    object? data = null;
-                    string? error = null;
-                    try
-                    {
-                        data = await Task.Run(() =>
-                        {
-                            using var moduleDocument = JsonDocument.Parse(moduleContent);
-                            return LegacyDebugFreshness.Verify(freshnessArguments!, projectPath, snapshot?.ProcessId, snapshot?.ProcessName,
-                                snapshot?.Sources, moduleDocument.RootElement.GetProperty("modules"));
-                        }, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
-                    {
-                        error = "Invalid or unavailable freshness path.";
-                    }
-                    await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-                    gateHeld = true;
-                    if (freshnessGeneration != _legacySessionGeneration || freshnessSessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing
-                        || (freshnessSessionId is not null && (!_sessions.TryGetValue(freshnessSessionId, out var currentFreshnessSession) || !ReferenceEquals(currentFreshnessSession, freshnessSession))))
-                        return LegacyError("Debug session changed before freshness observation.");
-                    if (muxId is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != muxId)
-                        return LegacyError("Debug session is owned by another agent.");
+                    var (data, error) = await VerifyLegacyFreshnessUnderGateAsync(freshnessArguments!, projectPath, freshnessGeneration,
+                        freshnessSessionId, muxId, planOwned: false, cancellationToken).ConfigureAwait(false);
                     if (error is not null) return LegacyError(error);
                     cancellationToken.ThrowIfCancellationRequested();
                     return LegacyBoundedUtilityResponse(data!, LegacySnapshot().State);
@@ -2648,7 +2239,7 @@ internal static partial class Program
                     }
                     if (foreignRetained || (orphaned.Length > 0 && (!_legacyHasOwner || _legacyOwner != muxId)))
                         return LegacyCleanupResult(cleanupObservations!, false, "Cleanup owner is unavailable or belongs to another agent.");
-                    _legacyStopping = true;
+                    _legacySessionStopActive = true;
                     _legacyGate.Release();
                     gateHeld = false;
                     try
@@ -2701,7 +2292,7 @@ internal static partial class Program
                     {
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         gateHeld = true;
-                        _legacyStopping = false;
+                        _legacySessionStopActive = false;
                     }
                     return smokeDrainPending
                         ? LegacyCleanupResult(cleanupObservations!, false, "Debugger cleanup finished; runtime smoke is still draining.")
@@ -2711,14 +2302,10 @@ internal static partial class Program
                 {
                     if (_legacyBreakpointSessionId is not null)
                         return LegacyError("A breakpoint update is still settling.");
-                    lock (_lifetimeGate)
-                    {
-                        if (_shutdownRequested || HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _buildActive
-                            || _starts != 0 || _ownedSlots.Count != 0 || _outputs.Count != 0 || !_sessions.IsEmpty || !_slots.IsEmpty)
-                            return LegacyUncertainError("Debug session cleanup is unconfirmed.", LegacySnapshot().State);
-                        cancellationToken.ThrowIfCancellationRequested();
-                        _legacyOutputEvidence.Clear();
-                    }
+                    if (!LegacyIdleCleanupConfirmed())
+                        return LegacyUncertainError("Debug session cleanup is unconfirmed.", LegacySnapshot().State);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    _legacyOutputEvidence.Clear();
                     ClearLegacyGroupsAfterConfirmedStop();
                     if (smokeDrainPending) return LegacyError("Debugger is idle; runtime smoke is still draining.", "idle");
                     return LegacyResponse(new { success = true });
@@ -2757,18 +2344,10 @@ internal static partial class Program
                     if (quickLease is null) return LegacyError("No active debug session.");
                     using var quickCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     _stepOverRequests.TryAdd(context.JsonRpcRequest.Id, quickCancellation);
-                    _legacyInspectionSessionId = null;
-                    _legacyInspectionContextId = null;
-                    _legacyInspectionMuxId = null;
-                    _legacyCurrentFrameId = null;
-                    _legacyInspectionRevision++;
-                    _legacyTracePauseVeto = true;
-                    _legacyTraceRevision++;
-                    var quickPauseRevision = ++_legacyTracePauseRevision;
-                    _legacyCompositeEvaluations++;
+                    var quickPauseRevision = BeginLegacyQuickEvaluation();
                     compositeEvaluationHeld = true;
                     var close = false;
-                    (DapEvaluateResult? Value, string? Error, bool Drain) evaluated;
+                    (DapEvaluateResult? Value, string? Error, bool Drain, bool Uncertain) evaluated;
                     try
                     {
                         using var operation = CancellationTokenSource.CreateLinkedTokenSource(quickCancellation.Token, quickLease.AbortToken);
@@ -2783,7 +2362,7 @@ internal static partial class Program
                         close = quickSession.RequiresInspectionDrain() || exception is DapPauseCanceledException { RequiresDrain: true }
                             or DapContinueCanceledException { RequiresDrain: true } || exception is not OperationCanceledException;
                         if (exception is OperationCanceledException && quickCancellation.IsCancellationRequested) throw;
-                        evaluated = (null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close);
+                        evaluated = (null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close, true);
                     }
                     finally
                     {
@@ -2812,7 +2391,7 @@ internal static partial class Program
                     if (lease is null) return LegacyError("No active debug session.");
                     cancellationToken.ThrowIfCancellationRequested();
                     var restore = terminatingSlot.RevokeStealthRestore();
-                    _legacyStopping = true;
+                    _legacySessionStopActive = true;
                     _legacyGate.Release();
                     gateHeld = false;
                     string outcome;
@@ -2826,7 +2405,7 @@ internal static partial class Program
                     {
                         await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                         gateHeld = true;
-                        _legacyStopping = false;
+                        _legacySessionStopActive = false;
                     }
                     if (_legacySessionId != sessionId)
                         return LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", "unknown");
@@ -3015,30 +2594,9 @@ internal static partial class Program
                 if (name == StopDebug)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (_sessions.TryGetValue(sessionId, out var stopSession)) stopSession.VetoQuickPause();
-                    _legacySessionGeneration++;
-                    _legacyStopping = true;
-                    OutputLifetime? retiringOutput;
-                    lock (_lifetimeGate) _outputs.TryGetValue(sessionId, out retiringOutput);
-                    var breakpointSession = _legacyBreakpointObserverSession;
-                    _legacyGate.Release();
-                    gateHeld = false;
-                    CallToolResult stopped;
-                    LegacyResourceOwner.Generation? retired = null;
-                    try
-                    {
-                        retired = _legacyResources.Retire();
-                        stopped = await StopAsync(request, CancellationToken.None).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-                        gateHeld = true;
-                        _legacyStopping = false;
-                    }
+                    var stopped = await StopLegacyLaunchUnderGateAsync(sessionId, request).ConfigureAwait(false);
                     if (stopped.IsError == true)
                     {
-                        _legacyResources.Restore(retired);
                         if (cleanupForce)
                         {
                             var error = stopped.StructuredContent is { } failure && failure.TryGetProperty("error", out var value)
@@ -3047,25 +2605,6 @@ internal static partial class Program
                         }
                         return LegacyNativeError(stopped);
                     }
-                    _legacyOutputEvidence.Clear();
-                    if (breakpointSession is not null)
-                        breakpointSession.WithLegacyBreakpointLock(() =>
-                        {
-                            ReconcileLegacyBreakpointObservations(breakpointSession);
-                            _legacyBreakpointObservationsIncomplete = LegacyHasStoppingBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
-                            return true;
-                        });
-                    ClearLegacyGroupsAfterConfirmedStop();
-                    foreach (var key in _legacyBreakpointObservations.Keys.ToArray())
-                        _legacyBreakpointObservations[key] = _legacyBreakpointObservations[key] with { HitCount = 0 };
-                    _legacySessionId = null;
-                    _legacyBreakpointObserverSession = null;
-                    _legacyHasOwner = false;
-                    _legacyOwner = null;
-                    var idleGeneration = _legacyResources.Begin();
-                    if (retiringOutput?.Buffer.Snapshot(false, null).Length > 0) idleGeneration.Observe("output");
-                    idleGeneration.Observe("thread");
-                    _legacyResources.Publish(idleGeneration);
                     if (smokeDrainPending)
                         return cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "Debugger stopped; runtime smoke is still draining.", "idle")
@@ -3292,6 +2831,8 @@ internal static partial class Program
                         _legacyInspectionContextId = stackContext;
                         _legacyInspectionMuxId = muxId;
                         _legacyCurrentFrameId = frames[0].GetProperty("id").GetInt32();
+                        _legacyInspectionThreadId = arguments.TryGetValue("thread_id", out var stackThread) &&
+                            JsonIntegerInput.TryRead(stackThread, out var threadNumber) ? (int)threadNumber : stackState.CurrentThreadId;
                         _legacyResources.SignalSession(sessionId, "state");
                     }
                     return content.TryGetProperty("source_context", out var sourceContext)
@@ -3624,7 +3165,11 @@ internal static partial class Program
                             mayContinue = false;
                         else condition = user.Condition;
                     }
-                    foreach (var point in points) point.HitCount++;
+                    foreach (var point in points)
+                    {
+                        point.HitCount++;
+                        point.LastOwnedHit = _legacyHasOwner ? (generation, _legacyOwner) : null;
+                    }
                 }
                 finally { _legacyGate.Release(); }
 
@@ -3655,7 +3200,8 @@ internal static partial class Program
                         else value = result.Result ?? string.Empty;
                         if (Encoding.UTF8.GetByteCount(value) > 16 * 1024) value = "<result exceeds limit>";
                     }
-                    entries.Add(new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency, point.File, point.Line, point.Expression, value, threadId, point.Id));
+                    entries.Add(new LegacyTraceEntry((double)Stopwatch.GetTimestamp() / Stopwatch.Frequency,
+                        point.File, point.Line, point.Expression, value, threadId, point.Id) { Caller = point.Caller });
                 }
 
                 await _legacyGate.WaitAsync(operation).ConfigureAwait(false);
@@ -3902,14 +3448,15 @@ internal static partial class Program
             return _legacyTracepoints.FirstOrDefault(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))?.Identity;
         }
 
-        private LegacyRequestedLine[] SnapshotLegacyBreakpointLines(string file, LegacyInstrumentationGroup? excluding = null)
+        private LegacyRequestedLine[] SnapshotLegacyBreakpointLines(string file, LegacyInstrumentationGroup? excluding = null,
+            LegacyTracepoint? excludingPoint = null)
         {
             var lines = new List<LegacyRequestedLine>();
             var grouped = _legacyGroups.Values.Where(group => !ReferenceEquals(group, excluding))
                 .SelectMany(static group => group.Breakpoints).Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
             var excludedTraces = excluding?.Tracepoints;
             var traces = _legacyTracepoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)
-                && (excludedTraces is null || !excludedTraces.Contains(point))).ToArray();
+                && !ReferenceEquals(point, excludingPoint) && (excludedTraces is null || !excludedTraces.Contains(point))).ToArray();
             foreach (var breakpoint in _legacyBreakpoints)
             {
                 if (!_legacyBreakpointPathComparer.Equals(breakpoint.File, file)) continue;
@@ -3985,6 +3532,102 @@ internal static partial class Program
                     group.Breakpoints.Add(new LegacyGroupBreakpoint(spec.File, spec.Line, spec.Condition, spec.HitCondition, incarnation, identity));
             }
             return true;
+        }
+
+        private bool LegacyGroupLifecycleSettling() => _legacyStarting || _legacyStopping ||
+            _legacySessionId is null && _legacyBreakpointSessionId is not null;
+
+        private async Task<CallToolResult> ApplyLegacyGroupUnderGateAsync(LegacyInstrumentationGroup group, bool clear,
+            RequestId requestId, CancellationToken cancellationToken)
+        {
+            var files = group.Breakpoints.Select(static point => point.File)
+                .Concat(group.Tracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer).ToArray();
+            if (files.Any(file => !IsLegacyGroupMutationSourceConfirmed(file)))
+                return LegacyUncertainError("Breakpoint application is unconfirmed; stop the session before changing this group.", "unknown");
+            var groupSession = _legacySessionId;
+            if (groupSession is not null)
+            {
+                if (!_legacyBreakpointGate.Wait(0)) return LegacyError("A breakpoint update is already in progress.");
+                _legacyBreakpointSessionId = groupSession;
+            }
+            bool gateHeld = true;
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _legacyTraceRevision++;
+                if (!clear)
+                {
+                    _legacyGroups.Add(group.Name, group);
+                    _legacyTracepoints.AddRange(group.Tracepoints);
+                    if (group.Tracepoints.Count != 0) _legacyTraceManagerCreated = true;
+                }
+                if (groupSession is not null)
+                {
+                    var replacements = files.Select(file => (File: file,
+                        Lines: SnapshotLegacyBreakpointLines(file, clear ? group : null))).ToArray();
+                    foreach (var file in files)
+                    {
+                        MarkLegacyBreakpointUnconfirmed(file);
+                        _legacyGroupUnconfirmedFiles.Add(file);
+                    }
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    bool failed = false;
+                    foreach (var replacement in replacements)
+                    {
+                        var request = LegacyRequest(clear ? RemoveBreakpoint : AddBreakpoint, groupSession, new Dictionary<string, JsonElement>
+                        {
+                            ["file"] = JsonSerializer.SerializeToElement(replacement.File),
+                            ["line"] = JsonSerializer.SerializeToElement(clear ? 1 : replacement.Lines[0].Line),
+                        });
+                        var update = await UpdateBreakpointAsync(request, requestId, cancellationToken, remove: clear, replacement.Lines)
+                            .ConfigureAwait(false);
+                        if (update.IsError == true) { failed = true; break; }
+                    }
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    gateHeld = true;
+                    if (_legacySessionId != groupSession || failed)
+                        return LegacyUncertainError("Group retained; breakpoint application is unconfirmed. Do not retry automatically.", "unknown");
+                    foreach (var file in files)
+                    {
+                        _legacyGroupUnconfirmedFiles.Remove(file);
+                        _legacyUnconfirmedBreakpointFiles.Remove(file);
+                    }
+                }
+                if (clear)
+                {
+                    _legacyGroups.Remove(group.Name);
+                    foreach (var point in group.Tracepoints) _legacyTracepoints.Remove(point);
+                }
+                _legacyResources.SignalBreakpoints();
+                return clear ? LegacyGroupCleared(group) : WithLegacyBreakpointState(() => LegacyGroupResponse(group, inspect: false));
+            }
+            finally
+            {
+                if (!gateHeld) await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                if (groupSession is not null)
+                {
+                    _legacyBreakpointSessionId = null;
+                    _legacyBreakpointGate.Release();
+                }
+            }
+        }
+
+        private async Task<JsonObject> ClearLegacySmokeGroupUnderGateAsync(string name, RequestId requestId, CancellationToken cancellationToken)
+        {
+            if (name.StartsWith(LegacySmokeTraceGroupPrefix, StringComparison.Ordinal) || !_legacyGroups.TryGetValue(name, out var group))
+                return new JsonObject { ["status"] = "FAIL", ["reason"] = "instrumentation group not found", ["group"] = name };
+            if (LegacyGroupLifecycleSettling())
+                return new JsonObject { ["status"] = "FAIL", ["reason"] = "A breakpoint or lifecycle operation is still settling.", ["group"] = name };
+            var reply = await ApplyLegacyGroupUnderGateAsync(group, clear: true, requestId, cancellationToken).ConfigureAwait(false);
+            if (reply.StructuredContent is { } body)
+            {
+                if (body.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+                    return new JsonObject { ["status"] = "FAIL", ["reason"] = error.GetString(), ["group"] = name };
+                if (body.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+                    return JsonNode.Parse(data.GetRawText())!.AsObject();
+            }
+            return new JsonObject { ["status"] = "FAIL", ["reason"] = "Instrumentation group cleanup outcome is unconfirmed.", ["group"] = name };
         }
 
         private CallToolResult LegacyGroupEnvelope(object data, params string[] actions)
@@ -4400,13 +4043,899 @@ internal static partial class Program
             catch (InvalidOperationException ex) { return LegacyError(ex.Message); }
         }
 
-        private Func<JsonObject, CancellationToken, Task<JsonObject>>? CreateLegacySmokeObserver(
-            JsonNode? plan, long generation, string? sessionId, string? owner, LegacyRuntimeSmokeEffect? effect)
+        private async Task<CallToolResult> StartLegacyUnderGateAsync(
+            RequestContext<CallToolRequestParams>? context, Dictionary<string, JsonElement> arguments,
+            string? muxId, bool restarting, CancellationToken cancellationToken,
+            string? resolvedProjectRoot = null, Action<long, string>? onPublished = null)
         {
-            if (!LegacyRuntimeSmokeFileRunner.UsesOutput(plan) && effect is null) return null;
-            return (probe, token) => probe["kind"]?.GetValue<string>() == "debug.evaluate" && effect is not null
-                ? ObserveLegacySmokeEvaluationAsync(probe, generation, sessionId, owner, effect, token)
-                : ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token);
+            if (!arguments.TryGetValue("program", out var program) || program.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(program.GetString()))
+                return LegacyError("A program is required.");
+            if (arguments.TryGetValue("stealth_mode", out var stealth) && stealth.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return LegacyError("Invalid stealth_mode.");
+            var requestedStealth = stealth.ValueKind == JsonValueKind.True;
+            if (arguments.TryGetValue("pre_build", out var preBuild) && preBuild.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return LegacyError("Invalid pre_build.");
+            if (arguments.TryGetValue("stop_at_entry", out var stopAtEntry) && stopAtEntry.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return LegacyError("Invalid stop_at_entry.");
+            if (!arguments.ContainsKey("pre_build")) arguments["pre_build"] = JsonSerializer.SerializeToElement(true);
+            if (!arguments.ContainsKey("stop_at_entry")) arguments["stop_at_entry"] = JsonSerializer.SerializeToElement(false);
+            if (arguments["pre_build"].ValueKind == JsonValueKind.True)
+            {
+                lock (_lifetimeGate)
+                {
+                    _legacyBuildSnapshot = null;
+                    _legacyBuildUnavailable = "The latest build attempt has not completed.";
+                }
+            }
+            var launchConfig = new Dictionary<string, JsonElement>(arguments, StringComparer.Ordinal);
+            arguments.Remove("stealth_mode");
+            using var foreground = requestedStealth && OperatingSystem.IsWindows() ? new NativeForeground.LaunchSnapshot() : null;
+            arguments["justMyCode"] = JsonSerializer.SerializeToElement(false);
+            var startupFiles = _legacyBreakpoints.Select(static point => point.File).Concat(_legacyGroups.Values.SelectMany(static group => group.Breakpoints.Select(static point => point.File))).Concat(_legacyTracepoints.Select(static point => point.File)).Distinct(_legacyBreakpointPathComparer);
+            var startupBreakpoints = startupFiles.SelectMany(file => SnapshotLegacyBreakpointLines(file).Select(line => (File: file, Line: line))).ToArray();
+            arguments["breakpoints"] = JsonSerializer.SerializeToElement(startupBreakpoints.Select(static point => new { file = point.File, line = point.Line.Line }).ToArray());
+            for (var index = 0; index < _legacyFunctionBreakpoints.Count; index++)
+                _legacyFunctionBreakpoints[index] = _legacyFunctionBreakpoints[index] with { Verified = false };
+            var breakpointOptions = startupBreakpoints.Select(static point => point.Line).ToArray();
+            _legacyHasOwner = true;
+            _legacyOwner = muxId;
+            _legacyOwnerActivity = Stopwatch.GetTimestamp();
+            _legacySessionGeneration++;
+            var traceGeneration = _legacySessionGeneration;
+            _legacyTraceLastContext = null;
+            _legacyTracePauseVeto = false;
+            foreach (var point in _legacyTracepoints) { point.Verified = false; point.DapLine = null; point.BreakpointId = null; point.ObservedIncarnation = 0; }
+            foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints))
+            { point.Verified = false; point.DapLine = null; point.Id = null; point.ObservedIncarnation = 0; }
+            _legacyStarting = true;
+            _legacyGate.Release();
+            CallToolResult started;
+            var startCompleted = false;
+            var adapterStartAttempted = false;
+            LegacyResourceOwner.Generation? generation = null;
+            LegacyResolvedLaunch? resolvedLaunch = null;
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                generation = _legacyResources.Begin();
+                started = await StartAsync(context, cancellationToken, arguments, eventName =>
+                {
+                    generation.Observe(eventName);
+                    if (eventName == "stopped") ScheduleLegacyTrace(traceGeneration);
+                }, breakpointOptions, _legacyFunctionBreakpoints.ToArray(), restarting ? _legacyResolvedLaunch : null, value => resolvedLaunch = value,
+                    () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), requestedStealth,
+                    foreground is null ? null : foreground.Capture, resolvedProjectRoot).ConfigureAwait(false);
+                startCompleted = true;
+            }
+            finally
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                _legacyStarting = false;
+                lock (_lifetimeGate)
+                    if (_legacyBuildSnapshot is null && _legacyBuildUnavailable == "The latest build attempt has not completed.")
+                        _legacyBuildUnavailable = "No build result is available for the latest attempt.";
+                if (!startCompleted && adapterStartAttempted) _legacyOutputEvidence.InvalidateForUnpublishedStart();
+                if (!startCompleted && generation is not null) _legacyResources.Discard(generation);
+                if (!startCompleted) { _legacyHasOwner = false; _legacyOwner = null; }
+            }
+            if (started.IsError == true || started.StructuredContent is not { } startContent
+                || !startContent.TryGetProperty("debugSessionId", out var tokenElement)
+                || tokenElement.GetString() is not { } token)
+            {
+                if (adapterStartAttempted) _legacyOutputEvidence.InvalidateForUnpublishedStart();
+                _legacyResources.Discard(generation!);
+                _legacyHasOwner = false;
+                _legacyOwner = null;
+                return LegacyNativeError(started);
+            }
+            _legacySessionId = token;
+            lock (_lifetimeGate)
+                if (_outputs.TryGetValue(token, out var legacyOutput)) _legacyBreakpointObserverSession = legacyOutput.LegacySession;
+            ReconcileLegacyFunctionBreakpoints();
+            var published = false;
+            var launchRequestId = context?.JsonRpcRequest.Id.ToString() ?? string.Empty;
+            lock (_lifetimeGate)
+            {
+                if (!_shutdownRequested && !cancellationToken.IsCancellationRequested &&
+                    _slots.TryGetValue(token, out var publishedSlot) && _sessions.TryGetValue(token, out var publishedSession))
+                {
+                    bool WhileCurrent(Func<bool> action)
+                    {
+                        lock (_lifetimeGate)
+                        {
+                            return !_shutdownRequested && !cancellationToken.IsCancellationRequested &&
+                                Volatile.Read(ref _legacyHasOwner) && Volatile.Read(ref _legacyOwner) == muxId &&
+                                Volatile.Read(ref _legacySessionId) == token && Interlocked.Read(ref _legacySessionGeneration) == traceGeneration &&
+                                _slots.TryGetValue(token, out var liveSlot) && ReferenceEquals(liveSlot, publishedSlot) &&
+                                _sessions.TryGetValue(token, out var liveSession) && ReferenceEquals(liveSession, publishedSession) &&
+                                publishedSlot.TryRestoreStealthForeground(action);
+                        }
+                    }
+                    published = publishedSlot.TryPublishLegacyLaunch(() =>
+                    {
+                        _legacyBreakpointObservationsIncomplete = false;
+                        _legacyUnconfirmedBreakpointFiles.Clear();
+                        _legacyUnconfirmedBreakpointOverflow = false;
+                        _legacyResources.Publish(generation!, token);
+                        _legacyLaunchConfig = launchConfig;
+                        _legacyResolvedLaunch = resolvedLaunch;
+                    }, foreground is null ? null : CreateRestore);
+
+                    Func<CancellationToken, Task>? CreateRestore()
+                    {
+                        if (foreground?.Take() is not { } pin) return null;
+                        var publishedAt = Stopwatch.GetTimestamp();
+                        return async stop =>
+                        {
+                            void Terminal(NetCoreDbgSession _) => publishedSlot.RevokeStealthRestore();
+                            publishedSession.NativeUiInvokeAuthorityRevoked += Terminal;
+                            try { await pin.RestoreAsync(publishedSession, WhileCurrent, launchRequestId, token, publishedAt, stop).ConfigureAwait(false); }
+                            finally { publishedSession.NativeUiInvokeAuthorityRevoked -= Terminal; }
+                        };
+                    }
+                }
+            }
+            if (!published)
+            {
+                _legacyOutputEvidence.InvalidateForUnpublishedStart();
+                _legacyResources.Discard(generation!);
+                _legacySessionStopActive = true;
+                _legacyGate.Release();
+                CallToolResult cleanup;
+                try { cleanup = await StopAsync(LegacyRequest(StopDebug, token, null), CancellationToken.None).ConfigureAwait(false); }
+                finally
+                {
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    _legacySessionStopActive = false;
+                }
+                if (cleanup.IsError != true)
+                {
+                    _legacySessionId = null;
+                    _legacyBreakpointObserverSession = null;
+                    _legacyHasOwner = false;
+                    _legacyOwner = null;
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                return LegacyError("The debug session closed before launch was published.");
+            }
+            onPublished?.Invoke(traceGeneration, token);
+            ScheduleLegacyTrace(traceGeneration);
+            var appType = resolvedLaunch!.AppType;
+            var launchState = LegacySnapshot().State;
+            if (restarting)
+                return LegacyResponseWithMessage(
+                    LegacyLaunchSummary.BuildRestartData(resolvedLaunch.Program, appType, resolvedLaunch.Warning),
+                    launchState, LegacyLaunchSummary.RestartMessage(appType));
+            return LegacyResponseWithMessage(
+                LegacyLaunchSummary.BuildLaunchData(resolvedLaunch.Program, appType, resolvedLaunch.Warning,
+                    resolvedLaunch.Profile.Metadata),
+                launchState,
+                LegacyLaunchSummary.StartMessage(appType) ?? LegacyStateMessage(launchState));
+        }
+
+        private (LegacyRuntimeSmokeEffect? Effect, Func<JsonObject, CancellationToken, Task<JsonObject>>? Observer) CreateLegacySmokeBindings(
+            JsonNode? plan, long generation, string? sessionId, string? owner, string? projectRoot, RequestId requestId)
+        {
+            var v1 = LegacyRuntimeSmokeV1.IsPlan(plan);
+            var hasHygiene = LegacyRuntimeSmokeFileRunner.UsesBaselineHygiene(plan);
+            var fixtureProjectRoot = LegacyRuntimeSmokeFileRunner.UsesFixtureRestore(plan) ? projectRoot : null;
+            if (!v1 && !LegacyRuntimeSmokeFileRunner.UsesBaselineLaunch(plan))
+            {
+                var current = CreateLegacySmokeEffect(plan, generation, sessionId, owner, hasHygiene ? RunHygiene : null, fixtureProjectRoot);
+                return (current, CreateLegacySmokeObserver(plan, generation, sessionId, owner, current, projectRoot));
+            }
+
+            var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
+            var v1Points = LegacyRuntimeSmokeV1.UsesTrace(plan) ? AdmitLegacySmokeV1Tracepoints(owner) : null;
+            var runV1Trace = v1Points is null ? null : CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
+            var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan)
+                ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId) : default;
+            LegacyRuntimeSmokeTracepointScope? tracepoints = null;
+            Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
+            var effect = new LegacyRuntimeSmokeEffect
+            {
+                V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup.Scope.FinishV1!(teardown, fixtures)) : null,
+                BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
+                BaselineHygiene = hasHygiene ? RunHygiene : null,
+                FixtureProjectRoot = fixtureProjectRoot,
+                DiagnosticProjectRoot = projectRoot,
+                PlanCleanup = cleanup.Scope is not null && (!v1 || LegacyRuntimeSmokeV1.RequestsStop(plan))
+                    ? new(() => cleanup.Scope.Stop(), () => cleanup.Scope.ObserveRegistry(), () => cleanup.Scope.ClearTraceLog()) : null,
+                Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
+                    id => tracepoints?.HasHit(id) == true, probes => tracepoints!.Remove(probes),
+                    id => tracepoints?.RemoveExact(id) ?? Task.FromResult(new LegacyRuntimeSmokeTracepointCleanup(0, "The plan has no original debug session for tracepoint cleanup.")),
+                    () => tracepoints!.Cleanup()) : null,
+                ProcessMetric = v1 ? null : (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token),
+            };
+            return (effect, v1 ? null : Observe);
+
+            async Task<JsonObject> RunV1Step(LegacySmokeV1Step step, LegacyRuntimeSmokeEffect runEffect, CancellationToken token)
+            {
+                if (step is LegacySmokeV1OutputStep output)
+                    return await RunLegacySmokeV1OutputAsync(output, generation, sessionId, owner, token).ConfigureAwait(false);
+                if (step is LegacySmokeV1HygieneStep hygiene)
+                    return await RunHygiene(hygiene.Hygiene, token).ConfigureAwait(false);
+                if (step is LegacySmokeV1GroupClearStep clear)
+                {
+                    await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        if (!MatchesSmokeSession())
+                            return new JsonObject { ["status"] = "FAIL", ["reason"] = "Debug session changed before instrumentation cleanup.", ["group"] = clear.Group };
+                        return await ClearLegacySmokeGroupUnderGateAsync(clear.Group, requestId, token).ConfigureAwait(false);
+                    }
+                    finally { _legacyGate.Release(); }
+                }
+                if (step is LegacySmokeV1FreshnessStep freshness)
+                {
+                    await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        var root = sessionId is not null && _legacyAttachSession is null ? _legacyResolvedLaunch?.ProjectRoot ?? projectRoot : projectRoot;
+                        var (verified, failure) = await VerifyLegacyFreshnessUnderGateAsync(freshness.Arguments, root, generation, sessionId,
+                            owner, planOwned: true, token).ConfigureAwait(false);
+                        return failure is null ? JsonSerializer.SerializeToNode(verified)!.AsObject()
+                            : new JsonObject { ["status"] = "FAIL", ["reason"] = failure };
+                    }
+                    finally { _legacyGate.Release(); }
+                }
+                if (step is LegacySmokeV1StopStep)
+                {
+                    var stopError = await cleanup.StopV1!(token).ConfigureAwait(false);
+                    return stopError is null
+                        ? new JsonObject { ["status"] = "PASS", ["mode"] = "graceful", ["result"] = new JsonObject { ["success"] = true } }
+                        : new JsonObject { ["status"] = "FAIL", ["mode"] = "graceful", ["reason"] = stopError };
+                }
+                if (step is LegacySmokeV1RegistryCountStep)
+                    return await cleanup.CountV1!(token).ConfigureAwait(false);
+                if (step is LegacySmokeV1EvaluateStep evaluation)
+                    return await ObserveLegacySmokeEvaluationAsync(evaluation.Expression, null, generation, sessionId, owner,
+                        runEffect, token, evaluation).ConfigureAwait(false);
+                if (step is LegacySmokeV1TraceStep trace)
+                    return await runV1Trace!(trace, token).ConfigureAwait(false);
+                var launch = (LegacySmokeV1LaunchStep)step;
+                var (data, error) = await Launch(launch.Arguments, runEffect, token).ConfigureAwait(false);
+                return error is null
+                    ? new JsonObject { ["status"] = "PASS", ["reason"] = "launch completed", ["result"] = data }
+                    : new JsonObject { ["status"] = "BLOCKED", ["reason"] = error, ["operation"] = "launch" };
+            }
+
+            async Task<JsonObject> RunHygiene(LegacySmokeHygiene hygiene, CancellationToken token)
+            {
+                (string? file, string? scopeError) = hygiene.File is { } requested ? LegacyHygieneFile(requested, projectRoot) : (null, null);
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (!MatchesSmokeSession())
+                        return new JsonObject { ["status"] = "FAIL", ["reason"] = "Debug session changed before runtime smoke hygiene." };
+                    var result = await RunLegacyHygieneUnderGateAsync(file, scopeError, hygiene.ClearBreakpoints, hygiene.ClearTraceLog,
+                        hygiene.ClearExceptionFilters, requestId, token).ConfigureAwait(false);
+                    return JsonSerializer.SerializeToNode(result)!.AsObject();
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            bool MatchesSmokeSession() => generation == _legacySessionGeneration && sessionId == _legacySessionId &&
+                !_legacyStarting && !_legacyStopping && !_legacyAttachClosing && (sessionId is null || _legacyHasOwner && _legacyOwner == owner);
+
+            Task<JsonObject> Observe(JsonObject probe, CancellationToken token)
+            {
+                observer ??= CreateLegacySmokeObserver(plan, generation, sessionId, owner, effect, projectRoot)!;
+                return observer(probe, token);
+            }
+
+            async Task<(JsonObject? Data, string? Error)> Launch(Dictionary<string, JsonElement> arguments,
+                LegacyRuntimeSmokeEffect runEffect, CancellationToken token)
+            {
+                if (projectRoot is null) return (null, "Resolved project root is required for runtime smoke launch.");
+                arguments.TryAdd("pre_build", JsonSerializer.SerializeToElement(false));
+                if (arguments.TryGetValue("build_configuration", out var configuration) &&
+                    configuration.ValueKind == JsonValueKind.String && configuration.GetString() == string.Empty)
+                    arguments.Remove("build_configuration");
+                await _legacyLifecycle.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        if (generation != _legacySessionGeneration || _legacySessionId is not null || _legacyHasOwner ||
+                            _legacyStarting || _legacyStopping || _legacyAttachClosing || _legacyBreakpointSessionId is not null || !LegacyIdleCleanupConfirmed())
+                            return (null, "Runtime smoke baseline launch no longer has an idle debugger.");
+                        RetireLegacyWpfScope();
+                        CallToolResult started;
+                        try
+                        {
+                            started = await StartLegacyUnderGateAsync(null, arguments, owner, restarting: false, token, projectRoot, Publish)
+                                .ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            if (sessionId is null && generation != _legacySessionGeneration)
+                            {
+                                runEffect.BaselineCleanupUnconfirmed = _legacySessionId is not null || !LegacyIdleCleanupConfirmed();
+                                if (cleanup.Scope is not null && !runEffect.BaselineCleanupUnconfirmed)
+                                    cleanup = CreateLegacySmokeCleanupScope(_legacySessionGeneration, null, owner, sequential: v1, requestId);
+                            }
+                        }
+                        if (started.StructuredContent is not { } body)
+                            return (null, "Runtime smoke launch did not return an observed result.");
+                        if (body.TryGetProperty("error", out var error)) return (null, error.GetString());
+                        var data = body.GetProperty("data");
+                        if (v1) return (JsonNode.Parse(data.GetRawText())!.AsObject(), null);
+                        var projection = new JsonObject { ["success"] = data.GetProperty("success").GetBoolean(), ["program"] = data.GetProperty("program").GetString() };
+                        if (data.TryGetProperty("warning", out var warning)) projection["warning"] = warning.GetString();
+                        return (projection, null);
+                    }
+                    finally { _legacyGate.Release(); }
+                }
+                finally { _legacyLifecycle.Release(); }
+            }
+
+            void Publish(long publishedGeneration, string publishedSessionId)
+            {
+                generation = publishedGeneration;
+                sessionId = publishedSessionId;
+                if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId);
+                if (v1)
+                {
+                    if (v1Points is not null)
+                        runV1Trace = CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
+                    return;
+                }
+                if (hasTracepoints) tracepoints = CreateLegacySmokeTracepointScope(generation, sessionId, owner).V2;
+                lock (_lifetimeGate)
+                    if (_outputs.TryGetValue(publishedSessionId, out var output))
+                        _legacyOutputEvidence.Checkpoint("default", output.Buffer);
+            }
+        }
+
+        private LegacyRuntimeSmokeEffect? CreateLegacySmokeEffect(JsonNode? plan, long generation, string? sessionId, string? owner,
+            Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? hygiene, string? fixtureProjectRoot)
+        {
+            var tracepoints = LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
+            var processMetrics = sessionId is not null;
+            var planCleanup = LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan);
+            if (hygiene is null && fixtureProjectRoot is null && !tracepoints && !processMetrics && !planCleanup && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
+            return new LegacyRuntimeSmokeEffect
+            {
+                BaselineHygiene = hygiene,
+                FixtureProjectRoot = fixtureProjectRoot,
+                PlanCleanup = planCleanup ? CreateLegacySmokeCleanupScope(generation, sessionId, owner).Scope : null,
+                Tracepoints = tracepoints ? CreateLegacySmokeTracepointScope(generation, sessionId, owner).V2 : null,
+                ProcessMetric = processMetrics ? (pid, token) => CaptureLegacySmokeProcessMetricAsync(generation, sessionId, owner, pid, token) : null,
+            };
+        }
+
+        private static (string? File, string? Error) LegacyHygieneFile(string requested, string? root)
+        {
+            if (root is null || !NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(root, out var normalizedRoot, requireExistingFile: false))
+                return (null, "Project root unavailable.");
+            string candidate;
+            try { candidate = Path.GetFullPath(requested, normalizedRoot); }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException)
+            { return (null, "Invalid file scope."); }
+            if (!NetCoreDbgSession.TryNormalizeLegacyBreakpointSource(candidate, out var file, requireExistingFile: false))
+                return (null, "Invalid file scope.");
+            var prefix = Path.EndsInDirectorySeparator(normalizedRoot) ? normalizedRoot : normalizedRoot + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return file.StartsWith(prefix, comparison) ? (file, null) : (null, "Path outside project root.");
+        }
+
+        private async Task<Dictionary<string, object?>> RunLegacyHygieneUnderGateAsync(string? breakpointFile, string? validationError,
+            bool clearPoints, bool clearLog, bool clearFilters, RequestId requestId, CancellationToken cancellationToken)
+        {
+            var session = _legacySessionId;
+            bool gateHeld = true, breakpointHeld = false;
+            try
+            {
+                var errors = new List<object>();
+                var remaining = new List<object>();
+                var clearedPoints = 0;
+                var clearedLog = 0;
+                var clearedFilters = 0;
+                var clearedTraces = 0;
+                Dictionary<string, object?> HygieneResult(string status, string reason, string? validationError = null)
+                {
+                    var data = new Dictionary<string, object?>
+                    {
+                        ["status"] = status,
+                        ["reason"] = reason,
+                        ["cleared"] = new { breakpoints = clearedPoints, trace_log_entries = clearedLog, exception_filters = clearedFilters },
+                        ["remaining_breakpoints"] = remaining,
+                        ["cleanup_errors"] = errors,
+                    };
+                    if (validationError is not null) data["validation_error"] = validationError;
+                    if (clearedTraces != 0) data["tracepoints_removed"] = clearedTraces;
+                    return data;
+                }
+                if (validationError is not null) return HygieneResult("FAIL", "invalid file scope", validationError);
+                if (clearLog) clearedLog = ClearLegacyTraceLogUnderGate();
+                bool InScope(string file) => breakpointFile is null || _legacyBreakpointPathComparer.Equals(file, breakpointFile);
+                var stoppedOnFailure = false;
+                if (clearPoints)
+                {
+                    if (session is not null)
+                    {
+                        if (!_legacyBreakpointGate.Wait(0))
+                            errors.Add(new { operation = "clear_breakpoints", error = "A breakpoint update is already in progress." });
+                        else { breakpointHeld = true; _legacyBreakpointSessionId = session; }
+                        stoppedOnFailure = !breakpointHeld;
+                    }
+                    async Task<bool> ApplyFileAsync(string file, string operation)
+                    {
+                        if (session is null) return true;
+                        var lines = SnapshotLegacyBreakpointLines(file);
+                        MarkLegacyBreakpointUnconfirmed(file);
+                        var replacementRequest = LegacyRequest(RemoveBreakpoint, session, new Dictionary<string, JsonElement>
+                        {
+                            ["file"] = JsonSerializer.SerializeToElement(file),
+                            ["line"] = JsonSerializer.SerializeToElement(1),
+                        });
+                        _legacyGate.Release();
+                        gateHeld = false;
+                        var update = await UpdateBreakpointAsync(replacementRequest, requestId, cancellationToken, remove: true, lines).ConfigureAwait(false);
+                        await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                        gateHeld = true;
+                        if (_legacySessionId != session || update.IsError == true)
+                        {
+                            errors.Add(new { operation, error = "Breakpoint application was refused or is unconfirmed; do not retry automatically." });
+                            return false;
+                        }
+                        _legacyUnconfirmedBreakpointFiles.Remove(file);
+                        return true;
+                    }
+                    var directTraces = _legacyTracepoints.Where(point => InScope(point.File)
+                        && !_legacyGroups.Values.Any(group => group.Tracepoints.Contains(point))).ToArray();
+                    foreach (var point in directTraces)
+                    {
+                        if (stoppedOnFailure) break;
+                        if (!IsLegacyTraceSourceConfirmed(point.File))
+                        {
+                            errors.Add(new { operation = "clear_tracepoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
+                            stoppedOnFailure = true;
+                            break;
+                        }
+                        _legacyTraceRevision++;
+                        _legacyTracepoints.Remove(point);
+                        _legacyResources.SignalBreakpoints();
+                        if (!await ApplyFileAsync(point.File, "clear_tracepoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
+                        clearedTraces++;
+                    }
+                    var files = _legacyBreakpoints.Where(point => InScope(point.File)).Select(static point => point.File).Distinct(_legacyBreakpointPathComparer).ToArray();
+                    foreach (var file in files)
+                    {
+                        if (stoppedOnFailure) break;
+                        if (!IsLegacyTraceSourceConfirmed(file))
+                        {
+                            errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
+                            stoppedOnFailure = true;
+                            break;
+                        }
+                        var removed = WithLegacyBreakpointState(() =>
+                        {
+                            var matches = _legacyBreakpoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
+                            foreach (var point in matches) { _legacyBreakpointObservations.Remove(point.Incarnation); _legacyBreakpoints.Remove(point); }
+                            if (matches.Length != 0) { _legacyTraceRevision++; _legacyResources.SignalBreakpoints(); }
+                            return matches.Length;
+                        });
+                        if (!await ApplyFileAsync(file, "clear_breakpoints").ConfigureAwait(false)) { stoppedOnFailure = true; break; }
+                        clearedPoints += removed;
+                    }
+                    if (!stoppedOnFailure && breakpointFile is null && _legacyFunctionBreakpoints.Count != 0)
+                    {
+                        ReconcileLegacyFunctionBreakpoints();
+                        var functions = _legacyFunctionBreakpoints.ToArray();
+                        _legacyFunctionBreakpoints.Clear();
+                        if (session is not null && _legacyBreakpointObserverSession is { SupportsFunctionBreakpoints: true })
+                        {
+                            _legacyGate.Release(); gateHeld = false;
+                            var update = await UpdateFunctionBreakpointsAsync(session, [], requestId, cancellationToken).ConfigureAwait(false);
+                            await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
+                            if (_legacySessionId != session || update is not { Outcome: DapBreakpointUpdateOutcome.Added or DapBreakpointUpdateOutcome.Unsupported })
+                            {
+                                _legacyFunctionBreakpoints.AddRange(functions);
+                                errors.Add(new { operation = "clear_breakpoints", error = "Function breakpoint application was refused or is unconfirmed; do not retry automatically." });
+                                stoppedOnFailure = true;
+                            }
+                        }
+                        if (!stoppedOnFailure) clearedPoints += functions.Length;
+                    }
+                }
+                if (clearFilters && session is not null && _legacySessionId == session)
+                {
+                    var filterRequest = LegacyRequest(ConfigureExceptions, session, new Dictionary<string, JsonElement> { ["filters"] = JsonSerializer.SerializeToElement(Array.Empty<string>()) });
+                    _legacyGate.Release(); gateHeld = false;
+                    var update = await ConfigureExceptionsAsync(filterRequest, requestId, cancellationToken).ConfigureAwait(false);
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); gateHeld = true;
+                    if (_legacySessionId != session || update.IsError == true)
+                        errors.Add(new { operation = "clear_exception_filters", error = "Exception filter clear failed or is unconfirmed; do not retry automatically." });
+                    else clearedFilters = 1;
+                }
+                if (_legacyUnconfirmedBreakpointOverflow || _legacyUnconfirmedBreakpointFiles.Any(InScope) || _legacyGroupUnconfirmedFiles.Any(InScope))
+                    errors.Add(new { operation = "clear_breakpoints", error = "Breakpoint application is unconfirmed; do not retry automatically." });
+                WithLegacyBreakpointState(() =>
+                {
+                    foreach (var point in _legacyBreakpoints.Where(point => InScope(point.File)))
+                    {
+                        _legacyBreakpointObservations.TryGetValue(point.Incarnation, out var observed);
+                        remaining.Add(new { file = point.File, line = point.Line, dap_line = observed?.DapLine, condition = point.Condition, verified = observed?.Verified ?? false });
+                    }
+                    foreach (var point in _legacyGroups.Values.SelectMany(static group => group.Breakpoints).Where(point => InScope(point.File)))
+                        remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = point.Condition, verified = point.Verified });
+                    foreach (var point in _legacyTracepoints.Where(point => InScope(point.File)))
+                        remaining.Add(new { file = point.File, line = point.Line, dap_line = point.DapLine, condition = (string?)null, verified = point.Verified });
+                    if (breakpointFile is null)
+                    {
+                        ReconcileLegacyFunctionBreakpoints();
+                        foreach (var point in _legacyFunctionBreakpoints)
+                            remaining.Add(new { function = point.Name, condition = point.Condition, hit_condition = point.HitCondition, verified = point.Verified });
+                    }
+                    return true;
+                });
+                if (remaining.Count != 0) return HygieneResult("FAIL", "targeted breakpoints remain after hygiene preflight");
+                if (errors.Count != 0) return HygieneResult("FAIL", "hygiene cleanup failed");
+                return HygieneResult("PASS", "no targeted breakpoints remain after hygiene preflight");
+            }
+            finally
+            {
+                if (!gateHeld) await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                if (breakpointHeld)
+                {
+                    _legacyBreakpointSessionId = null;
+                    _legacyBreakpointGate.Release();
+                }
+            }
+        }
+
+        private async Task<(object? Data, string? Error)> VerifyLegacyFreshnessUnderGateAsync(LegacyDebugFreshness.Arguments arguments,
+            string? projectPath, long generation, string? sessionId, string? owner, bool planOwned, CancellationToken token)
+        {
+            var scopeError = ScopeError();
+            if (scopeError is not null) return (null, scopeError);
+            NetCoreDbgSession? session = null;
+            if (sessionId is not null && (!_sessions.TryGetValue(sessionId, out session) || !_isUsable(session)))
+                return (null, "Debug session state is unavailable.");
+            var snapshot = session?.GetLegacyResourceState();
+            if (snapshot is { Complete: false } || snapshot is { DetailsComplete: false })
+                return (null, "Debug session evidence is incomplete.");
+            var inventory = session?.GetRuntimeInventory(true, MaximumSerializedInspectionBytes);
+            if (inventory is { } observed && observed.Status != DapRuntimeInventoryStatus.Success)
+                return (null, "Runtime inventory state is unavailable or too large.");
+            var moduleContent = inventory?.SerializedContent ?? "{\"modules\":[]}";
+            _legacyGate.Release();
+            object? data = null;
+            string? error = null;
+            try
+            {
+                data = await Task.Run(() =>
+                {
+                    using var moduleDocument = JsonDocument.Parse(moduleContent);
+                    return LegacyDebugFreshness.Verify(arguments, projectPath, snapshot?.ProcessId, snapshot?.ProcessName,
+                        snapshot?.Sources, moduleDocument.RootElement.GetProperty("modules"));
+                }, token).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (exception is ArgumentException or NotSupportedException or PathTooLongException or IOException or UnauthorizedAccessException)
+            {
+                error = "Invalid or unavailable freshness path.";
+            }
+            finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
+            token.ThrowIfCancellationRequested();
+            if (sessionId is not null && (!_sessions.TryGetValue(sessionId, out var current) || !ReferenceEquals(current, session)))
+                return (null, "Debug session changed before freshness observation.");
+            return (data, ScopeError() ?? error);
+
+            string? ScopeError()
+            {
+                if (generation != _legacySessionGeneration || sessionId != _legacySessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing)
+                    return "Debug session changed before freshness observation.";
+                bool ownerMismatch = planOwned && sessionId is not null ? !_legacyHasOwner || _legacyOwner != owner
+                    : owner is not null && _legacyHasOwner && _legacyOwner is not null && _legacyOwner != owner;
+                return ownerMismatch ? "Debug session is owned by another agent." : null;
+            }
+        }
+
+        private async Task<JsonObject> RunLegacySmokeV1OutputAsync(LegacySmokeV1OutputStep step, long generation, string? sessionId,
+            string? owner, CancellationToken token)
+        {
+            await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (_legacySessionGeneration != generation || _legacySessionId != sessionId || _legacyStarting ||
+                    _legacyStopping || _legacyAttachClosing || (sessionId is not null && (!_legacyHasOwner || _legacyOwner != owner)))
+                    return Failure("Debug session changed before runtime smoke output.");
+                DapOutputBuffer? buffer = null;
+                if (sessionId is null)
+                {
+                    if (!LegacyIdleCleanupConfirmed()) return Failure("Debug session cleanup is unconfirmed.");
+                }
+                else
+                {
+                    lock (_lifetimeGate)
+                    {
+                        if (!_outputs.TryGetValue(sessionId, out var output)) return Failure("Debug output is unavailable.");
+                        buffer = output.Buffer;
+                    }
+                }
+                token.ThrowIfCancellationRequested();
+                object data;
+                if (step.Name == "output_checkpoint") data = _legacyOutputEvidence.Checkpoint(step.Checkpoint, buffer);
+                else
+                {
+                    try { data = _legacyOutputEvidence.Assert(step.Checkpoint, step.Required, step.Forbidden, step.Regex, step.MaxMatches, buffer, token); }
+                    catch (InvalidOperationException exception) { return Failure(exception.Message); }
+                }
+                return JsonSerializer.SerializeToNode(data)!.AsObject();
+            }
+            finally { _legacyGate.Release(); }
+
+            JsonObject Failure(string reason) => new() { ["status"] = "FAIL", ["reason"] = reason, ["checkpoint"] = step.Checkpoint };
+        }
+
+        private int ClearLegacyTraceLogUnderGate()
+        {
+            int cleared = _legacyTraceLog.Count;
+            _legacyTraceDropCount += cleared;
+            _legacyTraceLog.Clear();
+            return cleared;
+        }
+
+        private (LegacyRuntimeSmokeCleanupScope Scope, Func<CancellationToken, Task<string?>>? StopV1, Func<CancellationToken, Task<JsonObject>>? CountV1)
+            CreateLegacySmokeCleanupScope(long generation, string? sessionId, string? owner, bool sequential = false, RequestId requestId = default)
+        {
+            const string uncertain = "Debug session cleanup is unconfirmed.";
+            const string changed = "Debug session changed before runtime smoke cleanup.";
+            string? stopFailure = null;
+            bool stoppedOriginal = false;
+
+            bool HasScope() => generation == _legacySessionGeneration && sessionId == _legacySessionId &&
+                !_legacyStarting && !_legacySessionStopActive && !_legacyAttachClosing &&
+                (sessionId is null || _legacyHasOwner && _legacyOwner == owner);
+
+            async Task<string?> Stop(CancellationToken token)
+            {
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    return await StopUnderGate().ConfigureAwait(false);
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            async Task<string?> StopUnderGate()
+            {
+                if (stopFailure is not null) return stopFailure;
+                if (!HasScope()) return changed;
+                if (_legacyBreakpointSessionId is not null) return "A breakpoint update is still settling.";
+                if (sessionId is null)
+                {
+                    if (!LegacyIdleCleanupConfirmed()) return uncertain;
+                    _legacyOutputEvidence.Clear();
+                    ClearLegacyGroupsAfterConfirmedStop();
+                    return null;
+                }
+                if (_legacyAttachSession is not null) return "CLR detach is unconfirmed; use the explicit attached-session stop.";
+                RetireLegacyWpfScope();
+                if (_slots.TryGetValue(sessionId, out var slot)) _ = slot.RevokeStealthRestore();
+                CallToolResult stopped;
+                try
+                {
+                    stopped = await StopLegacyLaunchUnderGateAsync(sessionId, LegacyRequest(StopDebug, sessionId, null)).ConfigureAwait(false);
+                }
+                catch (Exception) when (sequential)
+                {
+                    return stopFailure = uncertain;
+                }
+                generation = _legacySessionGeneration;
+                if (stopped.IsError == true)
+                {
+                    var error = stopped.StructuredContent is { } failure && failure.TryGetProperty("error", out var code)
+                        ? code.GetString() ?? uncertain : uncertain;
+                    if (sequential) stopFailure = error;
+                    return error;
+                }
+                stoppedOriginal = true;
+                sessionId = null;
+                return null;
+            }
+
+            async Task<LegacySmokeV1CleanupObservation> FinishV1(LegacySmokeV1Teardown teardown, LegacyFixtureRestoreExecution? fixtures)
+            {
+                if (_legacySmokeTestSynchronization is { } synchronization)
+                    await synchronization.BeforeV1Cleanup().ConfigureAwait(false);
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    string? scopeError = !HasScope() ? changed : sessionId is null && !LegacyIdleCleanupConfirmed() ? uncertain : null;
+                    if (scopeError is not null)
+                        return new(stopFailure ?? (teardown.Stop ? scopeError : null), teardown.Reset ? scopeError : null, scopeError, null, null, null);
+
+                    JsonObject[]? groupClears = null;
+                    if (teardown.Groups is { } groups)
+                    {
+                        groupClears = new JsonObject[groups.Length];
+                        for (int index = 0; index < groups.Length; index++)
+                            groupClears[index] = HasScope()
+                                ? await ClearLegacySmokeGroupUnderGateAsync(groups[index], requestId, CancellationToken.None).ConfigureAwait(false)
+                                : new JsonObject { ["status"] = "FAIL", ["reason"] = changed, ["group"] = groups[index] };
+                    }
+                    var groupsBefore = _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray();
+                    var stopError = teardown.Stop ? await StopUnderGate().ConfigureAwait(false) : stopFailure;
+                    LegacyFixtureRestoreOutcome[]? restored = null;
+                    if (fixtures is not null && teardown.Restores is { } requests)
+                    {
+                        _legacyGate.Release();
+                        try { restored = await fixtures.RestoreCleanupAsync(requests).ConfigureAwait(false); }
+                        finally { await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false); }
+                        if (!HasScope())
+                            return new(stopError, null, changed, groupsBefore, null, null) { GroupClears = groupClears, Restores = restored };
+                    }
+                    JsonObject? hygiene = null;
+                    if (teardown.Hygiene)
+                    {
+                        if (stopError is null)
+                        {
+                            var result = await RunLegacyHygieneUnderGateAsync(null, null, clearPoints: true, clearLog: true,
+                                clearFilters: false, requestId, CancellationToken.None).ConfigureAwait(false);
+                            hygiene = JsonSerializer.SerializeToNode(result)!.AsObject();
+                        }
+                        else hygiene = new JsonObject { ["status"] = "FAIL", ["reason"] = stopError };
+                    }
+                    string? resetError = null;
+                    if (teardown.Reset)
+                    {
+                        if (stopError is not null || _legacyBreakpointSessionId is not null || _legacyGroups.Count != 0)
+                            resetError = "Runtime smoke reset could not safely clear the retained debugger state.";
+                        else _legacyOutputEvidence.Clear();
+                    }
+                    return new(stopError, resetError, null, groupsBefore,
+                        _legacyGroups.Keys.Order(StringComparer.Ordinal).ToArray(), _legacyOutputEvidence.CheckpointNames()) { Hygiene = hygiene, GroupClears = groupClears, Restores = restored };
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            async Task<(int? Count, string? Error)> ObserveRegistry()
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    var (observations, owners, error) = ObserveRegistryUnderGate();
+                    if (error is not null) return (null, error);
+                    int alive = observations!.Count(static process => process.Alive == true);
+                    return alive == 0 && owners != 0 ? (null, uncertain) : (alive, null);
+                }
+                finally { _legacyGate.Release(); }
+            }
+            async Task<JsonObject> Count(CancellationToken token)
+            {
+                await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    // A completed retirement proves zero for the original owner, even if a successor is admitted.
+                    var (observations, owners, error) = stoppedOriginal ? (Array.Empty<LegacyObservedProcess>(), 0, (string?)null)
+                        : ObserveRegistryUnderGate();
+                    if (error is not null) return new JsonObject { ["status"] = "BLOCKED", ["reason"] = error };
+                    var alive = observations!.Where(process => process.Alive == true).Select(process =>
+                        new LegacyProcessEntry(process.Pid, process.Role, process.Program, sessionId, process.RegisteredAt, true)).ToArray();
+                    bool retained = alive.Length == 0 && owners != 0;
+                    var result = new JsonObject
+                    {
+                        ["status"] = retained ? "FAIL" : "PASS", ["count"] = alive.Length,
+                        ["alive"] = JsonSerializer.SerializeToNode(alive), ["remaining_owners"] = owners,
+                    };
+                    if (retained) result["reason"] = "No live observations, but trusted process owners remain registered";
+                    return result;
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            (LegacyObservedProcess[]? Observations, int Owners, string? Error) ObserveRegistryUnderGate()
+            {
+                if (!HasScope()) return (null, 0, changed);
+                if (sessionId is null)
+                    return LegacyIdleCleanupConfirmed() ? ([], 0, null) : (null, 0, uncertain);
+                NetCoreDbgSession session;
+                lock (_lifetimeGate)
+                {
+                    if (_shutdownRequested || HasUnconfirmedStartCleanup || _buildCleanupUnconfirmed || _buildActive || _starts != 0 ||
+                        !_ownedSlots.TryGetValue(sessionId, out var owned)) return (null, 0, uncertain);
+                    session = owned.Session;
+                }
+                var observations = session.CaptureLegacyProcessObservations(out var complete);
+                if (!complete || observations.Any(static process => process.Alive is null)) return (null, 0, uncertain);
+                lock (_lifetimeGate)
+                    return (observations, _ownedSlots.ContainsKey(sessionId) ? 1 : 0, null);
+            }
+
+            async Task<string?> ClearOwnedTraceLog()
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    if (!HasScope()) return changed;
+                    if (sessionId is null && !LegacyIdleCleanupConfirmed()) return uncertain;
+                    ClearLegacyTraceLogUnderGate();
+                    return null;
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            var scope = new LegacyRuntimeSmokeCleanupScope(() => Stop(CancellationToken.None), ObserveRegistry, ClearOwnedTraceLog)
+            {
+                FinishV1 = sequential ? FinishV1 : null,
+            };
+            return (scope, sequential ? Stop : null, sequential ? Count : null);
+        }
+
+        private async ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?> CaptureLegacySmokeProcessMetricAsync(
+            long generation, string? sessionId, string? owner, int? pid, CancellationToken cancellationToken)
+        {
+            await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (sessionId is null || _legacySessionGeneration != generation || _legacySessionId != sessionId || !_legacyHasOwner
+                    || _legacyOwner != owner || _legacyStarting || _legacyStopping || _legacyAttachClosing
+                    || !_sessions.TryGetValue(sessionId, out var session) || !_slots.TryGetValue(sessionId, out var slot)
+                    || slot.IsClosing) return null;
+                return OperatingSystem.IsWindows()
+                    ? session.CaptureWindowsSmokeProcessMetric(pid)
+                    : session.CaptureLinuxSmokeProcessMetric(pid);
+            }
+            finally { _legacyGate.Release(); }
+        }
+
+        private Func<JsonObject, CancellationToken, Task<JsonObject>>? CreateLegacySmokeObserver(
+            JsonNode? plan, long generation, string? sessionId, string? owner, LegacyRuntimeSmokeEffect? effect, string? diagnosticProject)
+        {
+            if (!LegacyRuntimeSmokeFileRunner.UsesOutput(plan) && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)
+                && !LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan)) return null;
+            return (probe, token) => (string?)probe["kind"] switch
+            {
+                "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
+                    (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken),
+                    token, effect?.DiagnosticLaunch),
+                "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe["expression"]!.GetValue<string>(),
+                    probe["name"]?.GetValue<string>(), generation, sessionId, owner, effect, token),
+                _ => ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token),
+            };
+        }
+
+        private async Task<JsonObject> ObserveLegacyDiagnosticFreshnessAsync(LegacyDebugFreshness.Arguments expected,
+            string? diagnosticProject, long generation, string? sessionId, string? owner, CancellationToken token)
+        {
+            bool SameGeneration() => _legacySessionGeneration == generation && _legacySessionId == sessionId &&
+                !_legacyStarting && !_legacyStopping && !_legacyAttachClosing && (!_legacyHasOwner || _legacyOwner == owner);
+
+            static JsonObject Unavailable(string status, string kind, string reason) => new()
+            {
+                ["status"] = status,
+                ["reason"] = status == "WARN" ? "debug freshness evidence incomplete" : "debug freshness mismatch",
+                ["warnings"] = status == "WARN" ? new JsonArray(new JsonObject { ["kind"] = kind, ["reason"] = reason }) : new JsonArray(),
+                ["mismatches"] = status == "FAIL" ? new JsonArray(new JsonObject { ["kind"] = kind, ["reason"] = reason }) : new JsonArray(),
+            };
+
+            await _legacyGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                if (!SameGeneration()) return Unavailable("FAIL", "session_changed", "The original diagnostic session is no longer available.");
+                if (sessionId is null || !_sessions.TryGetValue(sessionId, out var session) || !_isUsable(session))
+                    return Unavailable("WARN", "session_unavailable", "app diagnostics freshness expectations declared but no session is available");
+                var snapshot = session.GetLegacyResourceState();
+                var inventory = expected.Modules.Length > 0 ? session.GetRuntimeInventory(true, MaximumSerializedInspectionBytes) : default;
+                using var document = JsonDocument.Parse(inventory.SerializedContent ?? """{"modules":[]}""");
+                var project = _legacyAttachSession is null ? _legacyResolvedLaunch?.ProjectRoot ?? diagnosticProject : diagnosticProject;
+                try
+                {
+                    return JsonSerializer.SerializeToNode(LegacyDebugFreshness.Verify(expected, project, snapshot.ProcessId,
+                        snapshot.ProcessName, snapshot.Sources, document.RootElement.GetProperty("modules")))!.AsObject();
+                }
+                catch (Exception exception) when (exception is ArgumentException or NotSupportedException or IOException)
+                {
+                    return Unavailable("FAIL", "invalid_path", "Invalid or unavailable freshness path.");
+                }
+            }
+            finally { _legacyGate.Release(); }
         }
 
         private async Task<JsonObject> ObserveLegacySmokeOutputAsync(JsonObject probe, long generation,
@@ -4465,21 +4994,6 @@ internal static partial class Program
                         return observed;
                     }
                     foreach (var item in fieldResult) observed[item.Key] = item.Value?.DeepClone();
-                    if (fieldResult["status"]?.GetValue<string>() == "PASS" && (probe.ContainsKey("expected") || probe.ContainsKey("expect")))
-                    {
-                        var expected = probe.ContainsKey("expected") ? probe["expected"] : probe["expect"];
-                        observed["expected"] = expected?.DeepClone();
-                        var actual = fieldResult["value"]!.GetValue<string>();
-                        var matches = expected is JsonValue expectedValue && expectedValue.TryGetValue<string>(out var expectedText) &&
-                            (expectedText.StartsWith("contains:", StringComparison.Ordinal)
-                                ? actual.Contains(expectedText[9..], StringComparison.Ordinal)
-                                : string.Equals(actual, expectedText, StringComparison.Ordinal));
-                        if (!matches)
-                        {
-                            observed["status"] = "FAIL";
-                            observed["reason"] = "expected value did not match";
-                        }
-                    }
                     return observed;
                 }
                 var required = probe["required"] is JsonArray requiredItems ? requiredItems.Select(item => item!.GetValue<string>()).ToArray() : [];
@@ -4514,42 +5028,186 @@ internal static partial class Program
         }
 
 
-        private async Task<JsonObject> ObserveLegacySmokeEvaluationAsync(JsonObject probe, long generation,
-            string? sessionId, string? owner, LegacyRuntimeSmokeEffect effect, CancellationToken cancellationToken)
+        private async Task<JsonObject> ObserveLegacySmokeEvaluationAsync(string expression, string? name, long generation,
+            string? sessionId, string? owner, LegacyRuntimeSmokeEffect effect, CancellationToken cancellationToken,
+            LegacySmokeV1EvaluateStep? legacyStep = null)
         {
-            var expression = probe["expression"]!.GetValue<string>();
-            var name = probe["name"]?.GetValue<string>();
-            var observed = new JsonObject
+            var observed = new JsonObject { ["status"] = "BLOCKED", ["value"] = null };
+            if (legacyStep is null)
             {
-                ["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate",
-                ["kind"] = "debug.evaluate",
-                ["status"] = "BLOCKED",
-                ["value"] = null,
-            };
+                observed["name"] = !string.IsNullOrEmpty(name) ? name : expression.Length > 0 ? expression : "debug.evaluate";
+                observed["kind"] = "debug.evaluate";
+            }
             await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             var gateHeld = true;
             var compositeHeld = false;
             try
             {
                 if (_legacySessionGeneration != generation || _legacySessionId != sessionId || sessionId is null ||
-                    _legacyStarting || _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != owner))
+                    _legacyStarting || _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != owner) ||
+                    (legacyStep is not null && (!_legacyHasOwner || _legacySessionStopActive)))
                 {
                     observed["reason"] = "No current owned debug session.";
                     return observed;
                 }
-                if (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId is null || _legacyCurrentFrameId is null ||
-                    !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner) || !_sessions.TryGetValue(sessionId, out var session))
+                if (LegacySnapshot(sessionId).State == "running")
                 {
-                    observed["reason"] = "Call get_call_stack for the current stopped context first.";
+                    if (_legacyTracePauseVeto || !_sessions.TryGetValue(sessionId, out var runningSession) ||
+                        !_slots.TryGetValue(sessionId, out var slot) || slot.TryAcquire() is not { } lease)
+                    {
+                        observed["reason"] = "No running debug session is available for evaluation.";
+                        return observed;
+                    }
+
+                    var pauseRevision = BeginLegacyQuickEvaluation();
+                    compositeHeld = true;
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    var close = false;
+                    DapQuickEvaluationResult evaluated;
+                    try
+                    {
+                        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
+                        evaluated = await runningSession.QuickEvaluateForSmokeAsync(expression, legacyStep?.ThreadId, legacyStep?.FrameName,
+                            operation.Token, effect.MarkEvaluationDispatched).ConfigureAwait(false);
+                        close = evaluated.Drain;
+                    }
+                    catch (Exception exception)
+                    {
+                        close = runningSession.RequiresInspectionDrain() || exception is DapPauseCanceledException { RequiresDrain: true }
+                            or DapContinueCanceledException { RequiresDrain: true } || exception is not OperationCanceledException;
+                        if (exception is OperationCanceledException && cancellationToken.IsCancellationRequested) throw;
+                        evaluated = new(null, "Quick evaluation failed or its outcome is unknown; do not retry automatically.", close, true);
+                    }
+                    finally
+                    {
+                        lease.Dispose();
+                        if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+                    }
+
+                    await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    gateHeld = true;
+                    if (evaluated.Uncertain || _legacySessionGeneration != generation || _legacySessionId != sessionId ||
+                        _legacyStarting || _legacyStopping || _legacyAttachClosing || (_legacyHasOwner && _legacyOwner != owner) ||
+                        (legacyStep is not null && (!_legacyHasOwner || _legacySessionStopActive)) ||
+                        !_sessions.TryGetValue(sessionId, out var currentRunning) || !ReferenceEquals(currentRunning, runningSession))
+                    {
+                        observed["status"] = "IMPASSE";
+                        observed["reason"] = legacyStep?.ThreadId is not null && !effect.EvaluationUnresolved
+                            ? evaluated.Error ?? "Debug session changed during thread selection. Do not retry automatically."
+                            : "Evaluation outcome is unknown; it may have executed. Do not retry automatically.";
+                        observed["outcome_unknown"] = true;
+                        return observed;
+                    }
+                    if (pauseRevision == _legacyTracePauseRevision && evaluated.PauseSettled)
+                        _legacyTracePauseVeto = false;
+                    if (evaluated.Error is { } error)
+                    {
+                        if (legacyStep?.ThreadId is not null && effect.EvaluationUnresolved)
+                        {
+                            observed["status"] = "IMPASSE";
+                            observed["reason"] = "Evaluation failed and may have executed. Do not retry automatically.";
+                            observed["outcome_unknown"] = true;
+                        }
+                        else observed["reason"] = error;
+                        return observed;
+                    }
+                    var quickValue = evaluated.Value!;
+                    return Success(quickValue.Result!, quickValue.Type, quickValue.VariablesReference,
+                        legacyStep?.ThreadId is null ? null : evaluated.ThreadId, evaluated.FrameId);
+                }
+                if (!_sessions.TryGetValue(sessionId, out var session))
+                {
+                    observed["reason"] = "No current owned debug session.";
                     return observed;
                 }
-                var context = _legacyInspectionContextId;
-                var frame = _legacyCurrentFrameId.Value;
                 var revision = _legacyInspectionRevision;
-                if (session.CaptureInspectionState(context) is null)
+                int? observedThread = null;
+                string context;
+                int frame;
+                if (legacyStep is { ThreadId: { } thread, FrameName: { } frameName })
                 {
-                    observed["reason"] = "No current stopped frame.";
-                    return observed;
+                    if (session.CaptureStoppedContext() is not { } stopped ||
+                        !_slots.TryGetValue(sessionId, out var slot) || slot.TryAcquire() is not { } lease)
+                    {
+                        observed["reason"] = "No current stopped stack is available for evaluation.";
+                        return observed;
+                    }
+                    context = stopped.Context;
+                    _legacyCompositeEvaluations++;
+                    compositeHeld = true;
+                    _legacyGate.Release();
+                    gateHeld = false;
+                    DapCallStackResult stack;
+                    var close = false;
+                    try
+                    {
+                        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lease.AbortToken);
+                        var threads = await session.GetThreadsAsync(operation.Token).ConfigureAwait(false);
+                        if (threads.IsRefused || !threads.Threads.Any(candidate => candidate.Id == thread))
+                        {
+                            observed["reason"] = $"Thread {thread} was not observed by the adapter.";
+                            return observed;
+                        }
+                        if (session.CaptureInspectionState(context) is null)
+                        {
+                            observed["reason"] = "The stopped context changed before frame selection.";
+                            return observed;
+                        }
+                        stack = await session.GetCallStackAsync(thread, 0, DapCallStackResult.NamedEvaluationFrameLimit, true,
+                            operation.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception)
+                    {
+                        close = true;
+                        observed["reason"] = "The adapter did not return a usable stopped stack.";
+                        return observed;
+                    }
+                    finally
+                    {
+                        lease.Dispose();
+                        if (close) await DrainAfterUncertainOperationAsync(slot).ConfigureAwait(false);
+                    }
+                    await _legacyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    gateHeld = true;
+                    if (!CurrentStoppedSession(context) || stack.IsRefused || stack.InspectionContextId != context)
+                    {
+                        observed["reason"] = "The requested thread has no current stopped stack or the context changed before frame selection.";
+                        return observed;
+                    }
+                    var (selectedFrame, selectionError) = stack.ResolveNamedEvaluationFrame(frameName, thread);
+                    if (selectedFrame is not { } selected)
+                    {
+                        observed["reason"] = selectionError;
+                        return observed;
+                    }
+                    frame = selected;
+                    observedThread = thread;
+                }
+                else
+                {
+                    if (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId is null || _legacyCurrentFrameId is null ||
+                        !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner))
+                    {
+                        observed["reason"] = "Call get_call_stack for the current stopped context first.";
+                        return observed;
+                    }
+                    context = _legacyInspectionContextId;
+                    frame = _legacyCurrentFrameId.Value;
+                    if (legacyStep?.ThreadId is { } requested && requested != _legacyInspectionThreadId)
+                    {
+                        observed["reason"] = "The requested thread does not match the current stopped stack.";
+                        return observed;
+                    }
+                    if (session.CaptureInspectionState(context) is null)
+                    {
+                        observed["reason"] = "No current stopped frame.";
+                        return observed;
+                    }
                 }
                 var request = LegacyRequest(EvaluateExpression, sessionId, new Dictionary<string, JsonElement>
                 {
@@ -4557,19 +5215,25 @@ internal static partial class Program
                     ["frameId"] = JsonSerializer.SerializeToElement(frame),
                     ["expression"] = JsonSerializer.SerializeToElement(expression),
                 });
-                _legacyCompositeEvaluations++;
-                compositeHeld = true;
+                if (!compositeHeld)
+                {
+                    _legacyCompositeEvaluations++;
+                    compositeHeld = true;
+                }
                 _legacyGate.Release();
                 gateHeld = false;
                 var result = await EvaluateExpressionCoreAsync(request, cancellationToken, effect).ConfigureAwait(false);
                 await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
                 gateHeld = true;
-                if (_legacySessionGeneration != generation || _legacySessionId != sessionId || _legacyStarting || _legacyStopping || _legacyAttachClosing ||
-                    (_legacyHasOwner && _legacyOwner != owner) || _legacyInspectionRevision != revision ||
-                    _legacyInspectionSessionId != sessionId || _legacyInspectionContextId != context || _legacyCurrentFrameId != frame ||
-                    !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner) || !_sessions.TryGetValue(sessionId, out var current) ||
-                    !ReferenceEquals(current, session) || session.CaptureInspectionState(context) is null)
+                if (!CurrentStoppedSession(context) || (observedThread is null &&
+                    (_legacyInspectionSessionId != sessionId || _legacyInspectionContextId != context || _legacyCurrentFrameId != frame ||
+                     !StringComparer.Ordinal.Equals(_legacyInspectionMuxId, owner))))
                 {
+                    if (observedThread is not null && !effect.EvaluationUnresolved)
+                    {
+                        observed["reason"] = "The stopped context changed before evaluation dispatch.";
+                        return observed;
+                    }
                     observed["status"] = "IMPASSE";
                     observed["reason"] = "Evaluation outcome is unknown; it may have executed. Do not retry automatically.";
                     observed["outcome_unknown"] = true;
@@ -4608,18 +5272,15 @@ internal static partial class Program
                     observed["outcome_unknown"] = true;
                     return observed;
                 }
-                observed["status"] = "PASS";
-                observed["value"] = value.GetString();
-                if (probe.ContainsKey("expected"))
-                {
-                    observed["expected"] = probe["expected"]?.DeepClone();
-                    if (!JsonNode.DeepEquals(observed["value"], probe["expected"]))
-                    {
-                        observed["status"] = "FAIL";
-                        observed["reason"] = "expected value did not match";
-                    }
-                }
-                return observed;
+                return Success(value.GetString()!, content.GetProperty("type").GetString(),
+                    content.GetProperty("variablesReference").GetInt32(), observedThread, frame);
+
+                bool CurrentStoppedSession(string inspectionContext) =>
+                    _legacySessionGeneration == generation && _legacySessionId == sessionId && !_legacyStarting && !_legacyStopping &&
+                    !_legacyAttachClosing && (!_legacyHasOwner || _legacyOwner == owner) && _legacyInspectionRevision == revision &&
+                    (legacyStep is null || _legacyHasOwner && !_legacySessionStopActive) &&
+                    _sessions.TryGetValue(sessionId, out var current) && ReferenceEquals(current, session) &&
+                    session.CaptureInspectionState(inspectionContext) is not null;
             }
             finally
             {
@@ -4632,6 +5293,40 @@ internal static partial class Program
                 }
                 _legacyGate.Release();
             }
+
+            JsonObject Success(string result, string? type, int variablesReference, int? threadId, int? frameId)
+            {
+                observed["status"] = "PASS";
+                observed["value"] = result;
+                if (legacyStep is not null)
+                {
+                    effect.MarkEvaluationResolved();
+                    observed["type"] = type;
+                    var value = new JsonObject { ["result"] = result, ["type"] = type, ["variablesReference"] = variablesReference };
+                    if (threadId is > 0)
+                    {
+                        value["thread_id"] = threadId.Value;
+                        observed["thread_id"] = threadId.Value;
+                        if (frameId is { } selectedFrame) value["frame_id"] = selectedFrame;
+                        if (frameId is > 0) observed["frame_id"] = frameId.Value;
+                    }
+                    observed["result"] = value;
+                }
+                return observed;
+            }
+        }
+
+        private long BeginLegacyQuickEvaluation()
+        {
+            _legacyInspectionSessionId = null;
+            _legacyInspectionContextId = null;
+            _legacyInspectionMuxId = null;
+            _legacyCurrentFrameId = null;
+            _legacyInspectionRevision++;
+            _legacyTracePauseVeto = true;
+            _legacyTraceRevision++;
+            _legacyCompositeEvaluations++;
+            return ++_legacyTracePauseRevision;
         }
 
         private static bool TryReadLegacyEncArguments(Dictionary<string, JsonElement> arguments,
@@ -5399,6 +6094,90 @@ internal static partial class Program
                 ? result : LegacyError("Output evidence result exceeds 256 KiB.", state);
         }
 
+        private async Task<(JsonObject? Result, bool HasPlanCleanup)> DrainLegacySmokeUnderGateAsync(string? owner)
+        {
+            _legacyDrainingSmoke = true;
+            _legacyGate.Release();
+            try
+            {
+                var drain = _legacySmoke.StopActiveAsync(owner, CancellationToken.None);
+                if (!drain.IsCompleted && _legacySmokeTestSynchronization is { } synchronization)
+                    synchronization.DrainPending();
+                return await drain.ConfigureAwait(false);
+            }
+            finally
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                _legacyDrainingSmoke = false;
+            }
+        }
+
+        private static bool SmokeGracefulStopUnconfirmed(JsonObject? result)
+        {
+            var cleanup = result?["cleanup"];
+            return FailedGracefulStop(cleanup?["debug_stop"]) ||
+                cleanup?["failures"] is JsonArray failures && failures.OfType<JsonObject>().Any(static failure =>
+                    (string?)failure["kind"] == "debug.stop" && FailedGracefulStop(failure["result"]));
+
+            static bool FailedGracefulStop(JsonNode? stop) => stop is JsonObject details &&
+                (string?)details["mode"] == "graceful" && (string?)details["status"] == "FAIL";
+        }
+
+        private async Task<CallToolResult> StopLegacyLaunchUnderGateAsync(string sessionId, CallToolRequestParams request)
+        {
+            if (_sessions.TryGetValue(sessionId, out var stopSession)) stopSession.VetoQuickPause();
+            _legacySessionGeneration++;
+            _legacySessionStopActive = true;
+            OutputLifetime? retiringOutput;
+            lock (_lifetimeGate) _outputs.TryGetValue(sessionId, out retiringOutput);
+            var breakpointSession = _legacyBreakpointObserverSession;
+            _legacyGate.Release();
+            CallToolResult stopped;
+            LegacyResourceOwner.Generation? retired = null;
+            try
+            {
+                retired = _legacyResources.Retire();
+                stopped = await StopAsync(request, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                _legacySessionStopActive = false;
+            }
+            if (stopped.IsError == true)
+            {
+                _legacyResources.Restore(retired);
+                return stopped;
+            }
+            _legacyOutputEvidence.Clear();
+            if (breakpointSession is not null)
+                breakpointSession.WithLegacyBreakpointLock(() =>
+                {
+                    ReconcileLegacyBreakpointObservations(breakpointSession);
+                    _legacyBreakpointObservationsIncomplete = LegacyHasStoppingBreakpoints() && !breakpointSession.LegacyBreakpointEventsComplete;
+                    return true;
+                });
+            ClearLegacyGroupsAfterConfirmedStop();
+            foreach (var key in _legacyBreakpointObservations.Keys.ToArray())
+                _legacyBreakpointObservations[key] = _legacyBreakpointObservations[key] with { HitCount = 0 };
+            _legacySessionId = null;
+            _legacyBreakpointObserverSession = null;
+            _legacyHasOwner = false;
+            _legacyOwner = null;
+            var idleGeneration = _legacyResources.Begin();
+            if (retiringOutput?.Buffer.Snapshot(false, null).Length > 0) idleGeneration.Observe("output");
+            idleGeneration.Observe("thread");
+            _legacyResources.Publish(idleGeneration);
+            return stopped;
+        }
+
+        private bool LegacyIdleCleanupConfirmed()
+        {
+            lock (_lifetimeGate)
+                return !_shutdownRequested && !HasUnconfirmedStartCleanup && !_buildCleanupUnconfirmed && !_buildActive &&
+                    _starts == 0 && _ownedSlots.Count == 0 && _outputs.Count == 0 && _sessions.IsEmpty && _slots.IsEmpty;
+        }
+
         private sealed record LegacyProcessEntry(int pid, string role, string? program, string? session_id, double registered_at, bool? alive);
         private sealed record LegacyCleanupSnapshot(LegacyProcessEntry[] Processes, (NetCoreDbgSession Session, int ForcedBefore)[] Owners, bool ObservationsComplete);
 
@@ -5868,13 +6647,13 @@ internal static partial class Program
         }
 
         private async ValueTask<CallToolResult> StartAsync(
-            RequestContext<CallToolRequestParams> context,
+            RequestContext<CallToolRequestParams>? context,
             CancellationToken cancellationToken, IDictionary<string, JsonElement>? argumentsOverride = null, Action<string>? resourceObserver = null, LegacyRequestedLine[]? breakpointOptions = null,
             LegacyFunctionBreakpoint[]? functionBreakpoints = null, LegacyResolvedLaunch? resolvedLaunch = null, Action<LegacyResolvedLaunch>? captureResolvedLaunch = null,
             Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default,
-            bool requestedStealth = false, Action? captureForeground = null)
+            bool requestedStealth = false, Action? captureForeground = null, string? resolvedProjectRoot = null)
         {
-            var arguments = argumentsOverride ?? context.Params.Arguments;
+            var arguments = argumentsOverride ?? context?.Params.Arguments;
             if (!TryReadProgram(arguments, out var program, out var hasProgram)
                 || !TryReadBreakpoints(arguments, out var breakpoints)
                 || !TryReadLaunchOptions(arguments, out var launchOptions)
@@ -5883,6 +6662,7 @@ internal static partial class Program
             {
                 return InvalidArguments(StartDebug);
             }
+            projectRoot ??= resolvedProjectRoot;
             if (resolvedLaunch is not null)
             {
                 projectRoot = resolvedLaunch.ProjectRoot;
@@ -5906,6 +6686,7 @@ internal static partial class Program
 
             if (!hasProgram)
             {
+                if (context is null) return Error("start_debug_input_unavailable", "START_DEBUG_PROGRAM_REQUIRED");
                 program = ReadElicitedProgram(context.Params.InputResponses, out var hasElicitedResponse);
                 if (program is null)
                 {
@@ -6014,6 +6795,7 @@ internal static partial class Program
                 startupCancellation.Token.ThrowIfCancellationRequested();
                 if (projectRoot is null)
                 {
+                    if (context is null) return Error("start_debug_project_unavailable", "START_DEBUG_PROJECT_UNAVAILABLE");
                     projectRoot = await ProjectRootResolver.ResolveAsync(context.Server, startupCancellation.Token,
                         context.Params.InputResponses, context.JsonRpcRequest.Context?.ProtocolVersion).ConfigureAwait(false);
                     if (projectRoot is null)
@@ -8764,7 +9546,8 @@ internal static partial class Program
         }
 
         private static bool IsRetryableOwnerCleanup(Exception? failure) =>
-            failure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException or NetCoreDbgSession.AttachResourceCleanupUnconfirmedException;
+            failure is NetCoreDbgSession.WindowsJobCleanupUnconfirmedException or NetCoreDbgSession.AttachResourceCleanupUnconfirmedException
+                or NetCoreDbgSession.LinuxLaunchCleanupUnconfirmedException;
 
         private void RetainShimStage(NativeShimStage stage, CleanupAuthority authority)
         {
@@ -10287,16 +11070,16 @@ internal static partial class Program
                 Tool("ui_take_screenshot", "Return a full-window inline WebP preview and a session-owned HD file of the original main window or the explicitly selected main window. Both honor max_width without upscaling (default 1568). Unrecognized format names use WebP. NETCOREDBG_SCREENSHOT_QUALITY sets lossy HD quality (default 80); preview quality is always 80. Eligible evidence capture may briefly activate the original owned window for one verified BitBlt after a probable-black PrintWindow and restore the previous foreground window.", ObservedWindowScreenshot.InputSchema, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_plan", "Validate a supported native after-probe plan without running it. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("run_runtime_smoke", "Run an admitted native file.json or output.since or output.field or debug.evaluate after-probe plan without UI actions; debug.evaluate can execute code. Other scenarios are blocked.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan without running it. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. file.json, debug.evaluate, debug.tracepoint and process.metric accept before and after. process.metric samples a supported live owned Windows or Linux debug target. oracle_pack accepts file, output, evaluation, tracepoints, process metrics and app diagnostic sources. Output probes and oracle packs also accept before and after.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("run_runtime_smoke", "Run a supported inline runtime-smoke plan. debug.evaluate and debug.tracepoint can execute code in the owned debug session.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("ui_send_system_event", "Send a supported system event through the active UI backend.", """{"properties":{"event":{"title":"Event","type":"string"},"mode":{"default":"toggle","title":"Mode","type":"string"}},"required":["event"],"title":"ui_send_system_eventArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_probe", "Validate a file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_probe", "Start a durable file.json or output.since or output.field or debug.evaluate after-probe; other probes and agent_mode are blocked.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_plan", "Start a durable native after-probe plan using file.json, output.since, output.field, or debug.evaluate. Evaluation can execute code. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. agent_mode is blocked.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_probe", "Validate a supported runtime-smoke probe without taking debugger actions. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_probe", "Start a durable runtime-smoke probe. Tracepoint guards remove only points created by their case. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_plan", "Start a supported native runtime-smoke plan. Evaluation can execute code. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_result", "Get a retained native runtime-smoke result owned by this mux client.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned native runtime-smoke result; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_stop", "Cancel or join an owned native runtime-smoke run; an undrained run stays nonfinal.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_start", "Start an admitted native file.json or output.since or output.field or debug.evaluate runtime-smoke plan.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_start", "Start a supported inline runtime-smoke plan as a durable run.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_evidence_bundle", "Read bounded lifecycle evidence for an owned native runtime-smoke run; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":128}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_mark_event_cursor", "Mark an owned native lifecycle cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),

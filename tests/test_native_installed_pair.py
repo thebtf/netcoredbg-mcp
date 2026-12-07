@@ -76,6 +76,16 @@ def admitted(monkeypatch, tmp_path, **overrides):
     )
 
 
+def test_admission_accepts_the_native_arm64_runner(monkeypatch, tmp_path):
+    monkeypatch.setattr(pair.os, "environ", {**HOSTED, "RUNNER_ARCH": "ARM64"})
+    monkeypatch.setattr(pair.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(pair.sys, "platform", "linux")
+    monkeypatch.setattr(pair.subprocess, "check_output", lambda *a, **k: "a" * 40 + "\n")
+    stamp = pair.admission("NCD-044", "linux-arm64", tmp_path, "a" * 40,
+                           run_id=77, attempt=2, owned_children=3)
+    assert stamp["platform"] == "linux-arm64" and stamp["runnerArch"] == "ARM64"
+
+
 def test_admission_accepts_the_matching_hosted_run(monkeypatch, tmp_path):
     stamp = admitted(monkeypatch, tmp_path)
     assert stamp["sourceSha"] == "a" * 40
@@ -120,7 +130,7 @@ def test_admission_refuses_a_checkout_that_is_not_the_run_source(monkeypatch, tm
 
 def test_admission_refuses_an_unsupported_platform(monkeypatch, tmp_path):
     monkeypatch.setattr(pair.os, "environ", dict(HOSTED))
-    with pytest.raises(ValueError, match="only windows-x64 and linux-x64"):
+    with pytest.raises(ValueError, match="unsupported native platform"):
         pair.admission(
             "NCD-037",
             "macos-arm64",
@@ -234,6 +244,19 @@ def test_unpack_refuses_a_symbolic_link_member(tmp_path):
         archive.writestr(info, b"/etc/passwd")
     with pytest.raises(ValueError, match="unexpected link"):
         pair.unpack(package, tmp_path / "install", pair.HOSTS["linux-x64"])
+
+
+def test_unpack_refuses_a_nonexecutable_launch_helper(tmp_path):
+    package = tmp_path / "native.zip"
+    with zipfile.ZipFile(package, "x") as archive:
+        archive.writestr(pair.HOSTS["linux-x64"], b"host")
+        info = zipfile.ZipInfo(pair.LINUX_LAUNCH_HELPER)
+        info.external_attr = 0o100644 << 16
+        archive.writestr(info, b"helper")
+    root = tmp_path / "install"
+    with pytest.raises(ValueError, match="regular mode-755 member"):
+        pair.unpack(package, root, pair.HOSTS["linux-x64"])
+    assert not (root / pair.LINUX_LAUNCH_HELPER).exists()
 
 
 def test_unpack_refuses_an_install_that_already_exists(tmp_path):

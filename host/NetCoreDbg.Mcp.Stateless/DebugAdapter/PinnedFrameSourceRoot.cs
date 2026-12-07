@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 using NetCoreDbg.Mcp.CodeSearch.Core;
 
@@ -52,6 +54,122 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
 
     internal FileStream OpenFile(string full, int maximumBytes)
     {
+        var relative = RelativeWorkspacePath(full);
+        return OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedSourceFile(directory, relative)
+            : OperatingSystem.IsLinux() ? LinuxRegularJsonFile.OpenScopedSource(directory, relative, maximumBytes)
+            : OpenDarwinSource(relative);
+    }
+
+    internal (FileStream? File, string Path, decimal Modified)? FindNewestDiagnostic(string full, Func<string, bool> matches,
+        (decimal Modified, string Name)? since, int maximumBytes, bool open, CancellationToken token)
+    {
+        full = Path.TrimEndingDirectorySeparator(full);
+        SafeFileHandle? folder = null;
+        SafeFileHandle? winner = null;
+        try
+        {
+            string? explicitName = null;
+            string parent = full;
+            var rootPath = prefix[..^1];
+            string? relativeParent = null;
+            if (OperatingSystem.IsWindows() && string.Equals(full, rootPath, StringComparison.OrdinalIgnoreCase))
+            {
+                folder = NativeShimStage.OpenScopedSourceDirectory(full, list: true);
+                NativeShimStage.VerifyDiagnosticDirectoryIdentity(directory, folder);
+            }
+            else if (full != rootPath)
+            {
+                try
+                {
+                    relativeParent = RelativeWorkspacePath(full);
+                    folder = OpenDirectory(relativeParent);
+                }
+                catch (Exception error) when (error is DirectoryNotFoundException ||
+                    error is IOException { InnerException: Win32Exception { NativeErrorCode: 267 } })
+                {
+                    parent = Path.GetDirectoryName(full)!;
+                    explicitName = Path.GetFileName(full);
+                    string relative = RelativeWorkspacePath(full);
+                    int lastSeparator = relative.Length - explicitName.Length - 1;
+                    relativeParent = lastSeparator < 0 ? null : relative[..lastSeparator];
+                }
+            }
+            var parentHandle = folder ?? directory;
+            IEnumerable<string> names = explicitName is not null ? [explicitName] : OperatingSystem.IsWindows()
+                ? NativeShimStage.EnumerateScopedDiagnosticNames(parentHandle)
+                : LinuxRegularJsonFile.EnumerateScopedDiagnosticNames(parentHandle);
+            var best = since;
+            foreach (var name in names)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!OrdinaryComponents(name) || (explicitName is null && !matches(name))) continue;
+                string entry = relativeParent is null ? name : Path.Combine(relativeParent, name);
+                var candidate = OperatingSystem.IsWindows() ? NativeShimStage.PinScopedDiagnosticFile(directory, entry)
+                    : LinuxRegularJsonFile.PinScopedDiagnosticFile(directory, entry);
+                if (candidate is null) continue;
+                try
+                {
+                    decimal modified = DiagnosticWriteNanoseconds(candidate);
+                    if (best is { } boundary && (modified < boundary.Modified ||
+                        modified == boundary.Modified && CompareDiagnosticNames(name, boundary.Name) <= 0)) continue;
+                    winner?.Dispose();
+                    winner = candidate;
+                    candidate = null;
+                    best = (modified, name);
+                }
+                finally { candidate?.Dispose(); }
+            }
+            if (winner is null || best is not { } selected) return null;
+            token.ThrowIfCancellationRequested();
+            string selectedEntry = relativeParent is null ? selected.Name : Path.Combine(relativeParent, selected.Name);
+            if (folder is not null && relativeParent is not null)
+            {
+                using var current = OpenDirectory(relativeParent);
+                if (OperatingSystem.IsWindows()) NativeShimStage.VerifyDiagnosticDirectoryIdentity(folder, current);
+                else LinuxRegularJsonFile.VerifyDiagnosticDirectoryIdentity(folder, current);
+            }
+            if (!open) return (null, Path.Combine(parent, selected.Name), selected.Modified);
+            var file = OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedDiagnosticFile(directory, selectedEntry, winner)
+                : LinuxRegularJsonFile.OpenPinnedDiagnosticFile(winner, selectedEntry, maximumBytes);
+            try
+            {
+                if (DiagnosticWriteNanoseconds(file.SafeFileHandle) != selected.Modified)
+                    throw new IOException("Diagnostic artifact changed during selection.");
+                return (file, Path.Combine(parent, selected.Name), selected.Modified);
+            }
+            catch { file.Dispose(); throw; }
+        }
+        finally { winner?.Dispose(); folder?.Dispose(); }
+
+        SafeFileHandle OpenDirectory(string relative) => OperatingSystem.IsWindows()
+            ? NativeShimStage.OpenScopedDiagnosticDirectory(directory, relative)
+            : LinuxRegularJsonFile.OpenScopedDiagnosticDirectory(directory, relative);
+    }
+
+    internal static decimal DiagnosticWriteNanoseconds(SafeFileHandle file) => OperatingSystem.IsLinux()
+        ? LinuxRegularJsonFile.DiagnosticWriteNanoseconds(file)
+        : ((decimal)File.GetLastWriteTimeUtc(file).Ticks - DateTime.UnixEpoch.Ticks) * 100;
+
+    internal void RequireDiagnosticPathWithinProject(string full)
+    {
+        if (full != prefix[..^1]) _ = RelativeWorkspacePath(full);
+    }
+
+    internal static int CompareDiagnosticNames(string left, string right)
+    {
+        var a = left.EnumerateRunes();
+        var b = right.EnumerateRunes();
+        while (a.MoveNext())
+        {
+            if (!b.MoveNext()) return 1;
+            int order = a.Current.Value - b.Current.Value;
+            if (order != 0) return order;
+        }
+        return b.MoveNext() ? -1 : 0;
+    }
+
+    private string RelativeWorkspacePath(string full)
+    {
         if (!Path.IsPathFullyQualified(full) || Path.GetPathRoot(full) is not { } volume ||
             !OrdinaryComponents(full.AsSpan(volume.Length)) || full.Length <= prefix.Length)
             throw new ArgumentException("Path does not identify an ordinary workspace file.");
@@ -62,10 +180,7 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             try { NativeShimStage.VerifyScopedSourceDirectoryAlias(directory, full[..(prefix.Length - 1)]); }
             catch (IOException exception) { throw new ArgumentException("Plan path outside project root", exception); }
         }
-        var relative = full[prefix.Length..];
-        return OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedSourceFile(directory, relative)
-            : OperatingSystem.IsLinux() ? LinuxRegularJsonFile.OpenScopedSource(directory, relative, maximumBytes)
-            : OpenDarwinSource(relative);
+        return full[prefix.Length..];
     }
 
     public void Dispose() => directory.Dispose();

@@ -6,7 +6,10 @@ import json
 import pytest
 
 from .native_inspection_runner import InspectionWire
-from .native_value_runner import NUMBERS, fixture_rows, require_collection, require_object_depth, require_snapshot_effect, running_evaluation_outcome
+from .native_value_runner import (
+    NUMBERS, SMOKE_EVALUATION_PATH, fixture_rows, require_collection, require_named_v1_smoke, require_object_depth,
+    require_running_smoke_evaluation, require_smoke_evaluation, require_snapshot_effect, running_evaluation_outcome,
+)
 
 
 def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection():
@@ -69,6 +72,92 @@ def test_mutated_value_cannot_retroactively_change_the_before_snapshot():
     require_snapshot_effect(diff, snapshots)
     with pytest.raises(ValueError, match="old and new selected values"):
         require_snapshot_effect({**diff, "changed": [{**row, "old_value": "73"}]}, snapshots)
+
+
+@pytest.mark.parametrize("mutation", ["asserted-before", "echoed-expected", "unbound-value", "missing-before"])
+def test_smoke_evaluation_requires_both_actual_phase_results(mutation):
+    path = SMOKE_EVALUATION_PATH
+    sample = {"kind": "debug.evaluate", "path": path, "name": "answer", "value": "42", "expected": "43"}
+    probes = {"before": [{**sample, "status": "PASS"}],
+              "after": [{**sample, "status": "FAIL", "reason": "expected value did not match"}]}
+    transition = {"id": "sample", "status": "FAIL", "probes": probes, "before": {path: "42"},
+                  "after": {path: "42"}, "diff": {}}
+    result = {"status": "FAIL", "action_count": 0, "cleanup": {"status": "PASS"},
+              "cases": [{"id": "stopped", "status": "FAIL", "transitions": [transition]}]}
+    require_smoke_evaluation(result, 41)
+    if mutation == "asserted-before":
+        probes["before"][0]["status"] = "FAIL"
+    elif mutation == "echoed-expected":
+        probes["after"][0]["value"] = "43"
+    elif mutation == "unbound-value":
+        transition["before"][path] = "43"
+    else:
+        probes["before"].clear()
+    with pytest.raises(ValueError):
+        require_smoke_evaluation(result, 41)
+
+
+@pytest.mark.parametrize("mutation", ["wrong-answer", "missing-after", "timed-out"])
+def test_running_smoke_requires_the_actual_calculation_and_a_successful_run(mutation):
+    path = SMOKE_EVALUATION_PATH
+    sample = {"kind": "debug.evaluate", "path": path, "name": "answer", "value": "137", "status": "PASS"}
+    transition = {"id": "sample", "status": "PASS", "probes": {"before": [], "after": [sample]},
+                  "before": {}, "after": {path: "137"}}
+    result = {"status": "PASS", "action_count": 0, "cleanup": {"status": "PASS"},
+              "cases": [{"id": "running", "status": "PASS", "transitions": [transition]}]}
+    require_running_smoke_evaluation(result, "137")
+    if mutation == "wrong-answer":
+        sample["value"] = transition["after"][path] = "42"
+    elif mutation == "missing-after":
+        transition["after"].clear()
+    else:
+        result["status"] = "BLOCKED"
+    with pytest.raises(ValueError):
+        require_running_smoke_evaluation(result, "137")
+
+
+@pytest.mark.parametrize(("side", "adapter_role", "frame"), [
+    ("reference", "netcoredbg", 8), ("candidate", "netcoredbg", 8), ("candidate", "adapter_guardian", 0),
+])
+def test_named_v1_smoke_rejects_false_positive_receipts(side, adapter_role, frame):
+    nested_selectors = {"thread_id": 4, "frame_id": frame} if side == "candidate" else {}
+    visible_selectors = {key: value for key, value in nested_selectors.items() if value > 0}
+    evaluation = {"status": "PASS", "value": "42", "type": "int", **visible_selectors,
+                  "result": {"result": "42", "type": "int", "variablesReference": 0, **nested_selectors}}
+    rows = [{"pid": pid, "role": role, "alive": True, "program": None, "session_id": "owned", "registered_at": 1.0}
+            for role, pid in ((adapter_role, 7001), ("debuggee", 7002))]
+    before = {"status": "PASS", "count": 2, "alive": rows, "remaining_owners": 1}
+    stop = {"status": "PASS", "mode": "graceful", "result": {"success": True}}
+    after = {"status": "PASS", "count": 0, "alive": [], "remaining_owners": 0}
+    cleanup = {"status": "PASS", "attempted": ["runtime_smoke_reset"], "failures": [],
+               "restored_files": [], "debug_stop": None, "reset_failures": [],
+               "remaining_runtime_smoke_state": {"instrumentation_groups": [], "output_checkpoints": []}}
+    steps = [{"phase": "assertion", "name": name, "status": "PASS", "result": value}
+             for name, value in (("debug.evaluate", evaluation), ("process.registry.count", before),
+                                 ("debug.stop", stop), ("process.registry.count", after))]
+    result = {"status": "PASS", "action_count": 4, "failed_assertions": [], "completed_steps": steps, "cleanup": cleanup}
+    args = {"side": side, "target_value": 41, "thread": 4, "frame": frame,
+            "registry_pids": {adapter_role: 7001, "debuggee": 7002}}
+    require_named_v1_smoke(result, **args)
+
+    for obj, key, wrong, diagnostic in (
+        (steps[1], "name", "process_registry_count", "ordered named assertions"),
+        (evaluation["result"], "result", "41", "stopped local"),
+        (evaluation["result"], "variablesReference", False, "stopped local"),
+        (rows[0], "pid", 9999, "original registry identities"),
+        (before, "remaining_owners", 0, "original registry identities"),
+        (stop, "mode", "force", "graceful stop"),
+        (after, "remaining_owners", 1, "empty registry"),
+        (cleanup, "debug_stop", stop, "exact cleanup"),
+    ):
+        original = obj[key]
+        obj[key] = wrong
+        with pytest.raises(ValueError, match=diagnostic):
+            require_named_v1_smoke(result, **args)
+        obj[key] = original
+    wrong_side = "candidate" if side == "reference" else "reference"
+    with pytest.raises(ValueError, match="stopped local"):
+        require_named_v1_smoke(result, **{**args, "side": wrong_side})
 
 
 def test_ignoring_nondefault_collection_sample_cannot_pass_even_with_correct_statistics():
