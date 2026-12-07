@@ -72,6 +72,16 @@ public static class DiscoveryContract
     public const string SnapshotSample = "snapshot-sample";
     public const string SnapshotChange = "snapshot-change";
     public const string SnapshotRestore = "snapshot-restore";
+    public const string VirtualGridVariable = "NATIVE_DISCOVERY_VIRTUAL_GRID";
+    public const string VirtualGridSample = "virtual-grid-sample";
+    public const string SelectVirtualGridViewportRow = "select-virtual-grid-viewport-row";
+    public const string ScrollVirtualGridViewport = "scroll-virtual-grid-viewport";
+    public const string SelectVirtualGridViewportTarget = "select-virtual-grid-viewport-target";
+    public const string ReplaceVirtualGrid = "replace-virtual-grid";
+    public const string ReplaceVirtualGridLaterRow = "replace-virtual-grid-later-row";
+    public const string RestoreVirtualGridLaterRow = "restore-virtual-grid-later-row";
+    public const string WrapVirtualGrid = "wrap-virtual-grid";
+    public const string ReplaceVirtualGridScope = "replace-virtual-grid-scope";
     public const string Exit = "exit";
 
     /// <summary>
@@ -599,6 +609,15 @@ public static class DiscoveryCommands
         DiscoveryContract.SnapshotSample,
         DiscoveryContract.SnapshotChange,
         DiscoveryContract.SnapshotRestore,
+        DiscoveryContract.VirtualGridSample,
+        DiscoveryContract.SelectVirtualGridViewportRow,
+        DiscoveryContract.ScrollVirtualGridViewport,
+        DiscoveryContract.SelectVirtualGridViewportTarget,
+        DiscoveryContract.ReplaceVirtualGrid,
+        DiscoveryContract.ReplaceVirtualGridLaterRow,
+        DiscoveryContract.RestoreVirtualGridLaterRow,
+        DiscoveryContract.WrapVirtualGrid,
+        DiscoveryContract.ReplaceVirtualGridScope,
         DiscoveryContract.Exit,
         DiscoveryContract.Sample,
         DiscoveryContract.FocusControlA,
@@ -623,11 +642,27 @@ public static class DiscoveryCommands
     public static DiscoveryCommand? TryRead(string directory, long appliedSequence, bool decoy = false)
     {
         var fileName = decoy ? DiscoveryContract.DecoyCommandFileName : DiscoveryContract.CommandFileName;
+        var command = Read(Path.Combine(directory, fileName), appliedSequence);
+        if (command is null || Array.IndexOf(KnownActions, command.Action) < 0)
+            return null;
+
+        // Only the decoy may sample at all, and never at the reserved exit sequence.
+        if (decoy ? command.Action is not (DiscoveryContract.Sample or DiscoveryContract.Exit)
+                  : command.Action == DiscoveryContract.Sample)
+            return null;
+        return command.Sequence == DiscoveryContract.ExitSequence && command.Action != DiscoveryContract.Exit
+            ? null : command;
+    }
+
+    internal static DiscoveryCommand? Read(string path, long appliedSequence, bool rejectReparsePoint = false)
+    {
         string text;
         try
         {
+            if (rejectReparsePoint && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                return null;
             // The producer atomically replaces the published command while this handle is open.
-            using var source = new FileStream(Path.Combine(directory, fileName), FileMode.Open,
+            using var source = new FileStream(path, FileMode.Open,
                 FileAccess.Read, FileShare.Read | FileShare.Delete);
             using var reader = new StreamReader(source);
             text = reader.ReadToEnd();
@@ -654,18 +689,7 @@ public static class DiscoveryCommands
                 return null;
 
             var action = actionProperty.GetString();
-            if (action is null || Array.IndexOf(KnownActions, action) < 0 || sequence <= appliedSequence)
-                return null;
-            // Only the decoy may sample at all, and never at the reserved exit sequence: the
-            // runner writes that sequence to stop the decoy, so it stays the exit's alone.
-            if (decoy ? action is not (DiscoveryContract.Sample or DiscoveryContract.Exit)
-                      : action == DiscoveryContract.Sample)
-                return null;
-            if (sequence == DiscoveryContract.ExitSequence &&
-                !string.Equals(action, DiscoveryContract.Exit, StringComparison.Ordinal))
-                return null;
-
-            return new DiscoveryCommand(sequence, action);
+            return action is null || sequence <= appliedSequence ? null : new DiscoveryCommand(sequence, action);
         }
         catch (JsonException)
         {

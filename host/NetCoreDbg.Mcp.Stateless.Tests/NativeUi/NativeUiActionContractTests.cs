@@ -83,6 +83,7 @@ public sealed class NativeUiActionContractTests
                      ("ui_expand", "SchemaExpand", "DescriptionExpand"),
                      ("ui_collapse", "SchemaCollapse", "DescriptionCollapse"),
                      ("ui_set_value", "SchemaSetValue", "DescriptionSetValue"),
+                     ("ui_realize_virtualized_item", "SchemaRealize", "DescriptionRealize"),
                  })
         {
             var released = Released(name);
@@ -110,7 +111,7 @@ public sealed class NativeUiActionContractTests
             tool => (string)tool.GetType().GetProperty("Name")!.GetValue(tool)!,
             tool => tool);
 
-        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse", "ui_set_value" })
+        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_realize_virtualized_item" })
         {
             Assert.True(byName.ContainsKey(name), $"{name} is not registered in the legacy catalog");
             var schema = byName[name].GetType().GetProperty("InputSchema")!.GetValue(byName[name])!;
@@ -134,6 +135,30 @@ public sealed class NativeUiActionContractTests
             ("control_type", "CheckBox"), ("root_id", "Root"), ("xpath", "//Button"))));
         Assert.False(Accepts("Toggle", Arguments(("automationId", "Cue"))));
         Assert.False(Accepts("Toggle", Arguments(("automation_id", 42))));
+    }
+
+    [Fact]
+    public void RealizationDoesNotConfuseThePublicPropertyWithWireAuthority()
+    {
+        var publicSelector = Arguments(("container_automation_id", "Orders"), ("prop_name", "Name"), ("value", "Order 160"));
+        var parsePublic = Method("TryReadPublicSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType());
+        var parsed = CallOut(parsePublic, 1, Kind("Realize"), publicSelector);
+        Assert.True(parsed.Result);
+        Assert.False(Accepts("Realize", publicSelector));
+        var wire = Assert.IsType<JsonObject>(Method("BridgeSelector", RequestType).Invoke(null, parsed.Out));
+        Assert.False(CallOut(parsePublic, 1, Kind("Realize"), wire).Result);
+        Assert.True(Accepts("Realize", wire));
+        var request = Parse("Realize", wire);
+        Assert.Equal("Orders", Read(request, "AutomationId"));
+        Assert.Equal("Name", Read(request, "ItemProperty"));
+        Assert.Equal("Order 160", Read(request, "ItemValue"));
+        wire["property"] = "name";
+        Assert.False(Accepts("Realize", wire));
+        wire.Remove("property");
+        Assert.False(Accepts("Realize", wire));
+        wire["property"] = "AutomationId";
+        wire["value"] = "";
+        Assert.False(Accepts("Realize", wire));
     }
 
     [Fact]

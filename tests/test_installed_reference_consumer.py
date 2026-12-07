@@ -1,6 +1,8 @@
 """Protocol controls for the installed Python reference collector."""
 
+import asyncio
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -95,6 +97,19 @@ async def test_response_must_have_exactly_one_outcome(members):
     wire.receive = AsyncMock(return_value={"id": 9, **members})
     with pytest.raises(ValueError, match="outcome"):
         await wire.response(9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options, expected_timeout", [({}, 15), ({"response_timeout": 40}, 40)])
+async def test_wire_uses_supplied_timeout_for_reading_response(monkeypatch, options, expected_timeout):
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b'{"jsonrpc":"2.0","id":1,"result":{}}\n')
+    timed_read = AsyncMock(wraps=asyncio.wait_for)
+    monkeypatch.setattr(asyncio, "wait_for", timed_read)
+    wire = Wire(SimpleNamespace(stdout=stdout), **options)
+
+    assert (await wire.response(1))["result"] == {}
+    assert timed_read.await_args.args[1] == expected_timeout
 
 
 @pytest.mark.asyncio

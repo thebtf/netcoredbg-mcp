@@ -110,6 +110,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 NativeUiPropertyContract.ToolProperty => ObserveProperty(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiPropertyContract.ToolText => ObserveText(automation, boundProcessId, windows, scope, envelope.Arguments),
                 NativeUiSelectionContract.ToolSelectedItem => ObserveSelectedItem(automation, boundProcessId, windows, scope, envelope.Arguments),
+                NativeUiGridContract.ToolGrid => ObserveGrid(boundProcessId, windows, scope, envelope.Arguments),
                 NativeTextObservation.Extract or NativeTextObservation.State => ObserveTextField(envelope.Tool, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocus => ObserveFocus(automation, boundProcessId, windows, scope, envelope.Arguments),
                 ToolFocusedElement => ObserveFocusedElement(automation, boundProcessId, windows, scope, envelope.Arguments, envelope.SelectedWindow is null),
@@ -192,6 +193,9 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         {
             return false;
         }
+
+        if (tool == NativeUiGridContract.ToolGrid && (selectedWindow is null || !NativeUiGridContract.IsReadObservation(arguments)))
+            return false;
 
         envelope = new LegacyDiscoveryEnvelope(tool, identity, hwnd, arguments, selectedWindow);
         return true;
