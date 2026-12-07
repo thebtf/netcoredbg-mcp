@@ -174,6 +174,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
         require(not tree.error and 'gestureCache' not in json.dumps(tree.envelope), 'could not populate private drag cache')
         calls.append(tree)
         cached = await drag({**SELECTORS, 'speed_ms': 350, 'hold_modifiers': [' Ctrl ', 'ctrl']}, 'cache-copy', True)
+        mixed = await drag({'from_x': coords['from_x'], 'from_y': coords['from_y'],
+                            'to_automation_id': SELECTORS['to_automation_id']}, 'absolute-to-cache', False)
 
         before, foreign_before = await sample('cancel/before'), await foreign('cancel/before')
         request = wire.next_id
@@ -206,6 +208,6 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
         recovered = await drag(coords, 'after-cancel', False)
 
     recorder.record('tool:' + TOOL, 'the original WPF endpoint observed signed movement, owned release, and an independent drop effect',
-                    {'coordinates': coordinates, 'cache': cached, 'cancel': aborted, 'afterCancel': recovered,
+                    {'coordinates': coordinates, 'cache': cached, 'mixed': mixed, 'cancel': aborted, 'afterCancel': recovered,
                      'refused': ['cache-not-observed', 'interior-foreign-cover']}, calls)
     return recorder

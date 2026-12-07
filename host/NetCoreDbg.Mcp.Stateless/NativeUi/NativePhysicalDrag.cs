@@ -12,7 +12,8 @@ internal static partial class NativePhysicalClick
     internal const string DragTool = "ui_drag";
     internal const string DragSchema = """{"properties":{"from_automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"From Automation Id"},"from_x":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"From X"},"from_y":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"From Y"},"hold_modifiers":{"anyOf":[{"items":{"type":"string"},"type":"array"},{"type":"null"}],"default":null,"title":"Hold Modifiers"},"speed_ms":{"default":200,"title":"Speed Ms","type":"integer"},"to_automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"To Automation Id"},"to_x":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"To X"},"to_y":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"To Y"}},"title":"ui_dragArguments","type":"object"}""";
     internal const string DragDescription = "Drag inside the selected owned window using signed physical input. " +
-        "Provide two absolute screen points or two AutomationIds from a fresh ui_get_window_tree. " +
+        "For each endpoint, provide an absolute screen coordinate pair or an AutomationId from a fresh ui_get_window_tree. " +
+        "A complete coordinate pair takes precedence over the AutomationId for that endpoint. " +
         "speed_ms defaults to 200 and must be at least 20. Optional hold_modifiers: ctrl, shift, alt, win. " +
         "Do not automatically retry an unknown outcome.";
     internal const string DragUnknown = "The physical drag outcome is unknown; do not automatically retry.";
@@ -21,92 +22,110 @@ internal static partial class NativePhysicalClick
     private const int MinimumDragMs = 20;
     private enum Modifier : ushort { Ctrl = 0xa2, Shift = 0xa0, Alt = 0xa4, Win = 0x5b }
 
-    private sealed record DragEndpoint(PhysicalClick Point, string? AutomationId = null, CachePin? Cache = null);
+    private abstract record DragEndpointArgument
+    {
+        private DragEndpointArgument() { }
+        internal sealed record Coordinates(PhysicalClick Point) : DragEndpointArgument;
+        internal sealed record AutomationId(string Id) : DragEndpointArgument;
+    }
+
+    private sealed record DragArguments(DragEndpointArgument From, DragEndpointArgument To, int Duration, Modifier[] Modifiers);
+    private sealed record ObservedDragEndpoint(string Id, CachePin Cache);
+    private sealed record DragEndpoint(PhysicalClick Point, ObservedDragEndpoint? Observation = null);
     private sealed record Drag(DragEndpoint From, DragEndpoint To, int Duration, Modifier[] Modifiers, JsonObject Request) : Intent;
 
     internal static int DragDuration(JsonObject args) => (int?)args["speed_ms"] ?? DefaultDragMs;
 
     internal static bool ValidDragArguments(Dictionary<string, JsonElement> args) =>
-        TryReadDragArguments(JsonSerializer.SerializeToNode(args)!.AsObject(), out _, out _, out _, out _, out _, out _);
+        ReadDragArguments(JsonSerializer.SerializeToNode(args)!.AsObject()) is not null;
 
-    private static bool TryReadDragArguments(JsonObject args, out PhysicalClick? from, out PhysicalClick? to,
-        out string? fromId, out string? toId, out int duration, out Modifier[] modifiers)
+    private static DragArguments? ReadDragArguments(JsonObject args)
     {
-        from = to = null;
-        fromId = toId = null;
-        duration = DefaultDragMs;
-        modifiers = [];
+        int duration = DefaultDragMs;
+        Modifier[] modifiers = [];
         foreach (var (key, value) in args)
         {
             switch (key)
             {
                 case "from_x" or "from_y" or "to_x" or "to_y":
-                    if (value is not null && (value is not JsonValue number || !number.TryGetValue<int>(out _))) return false;
+                    if (value is not null && (value is not JsonValue number || !number.TryGetValue<int>(out _))) return null;
                     break;
                 case "from_automation_id" or "to_automation_id":
-                    if (value is not null && (value is not JsonValue text || !text.TryGetValue<string>(out _))) return false;
+                    if (value is not null && (value is not JsonValue text || !text.TryGetValue<string>(out _))) return null;
                     break;
                 case "speed_ms":
-                    if (value is not JsonValue time || !time.TryGetValue(out duration) || duration < MinimumDragMs) return false;
+                    if (value is not JsonValue time || !time.TryGetValue(out duration) || duration < MinimumDragMs) return null;
                     break;
                 case "hold_modifiers":
                     if (value is null) break;
-                    if (value is not JsonArray keys) return false;
+                    if (value is not JsonArray keys) return null;
                     var normalized = new List<Modifier>(4);
                     foreach (var candidate in keys)
                     {
-                        if (candidate is not JsonValue raw || !raw.TryGetValue<string>(out var name)) return false;
+                        if (candidate is not JsonValue raw || !raw.TryGetValue<string>(out var name)) return null;
                         Modifier? keyCode = name.Trim().ToLowerInvariant() switch
                         {
                             "ctrl" => Modifier.Ctrl, "shift" => Modifier.Shift, "alt" => Modifier.Alt, "win" => Modifier.Win, _ => null,
                         };
-                        if (keyCode is not { } modifier) return false;
+                        if (keyCode is not { } modifier) return null;
                         if (!normalized.Contains(modifier)) normalized.Add(modifier);
                     }
                     modifiers = normalized.ToArray();
                     break;
-                default: return false;
+                default: return null;
             }
         }
-        PhysicalClick? Point(string x, string y) => (int?)args[x] is int px && (int?)args[y] is int py ? new(px, py) : null;
-        from = Point("from_x", "from_y");
-        to = Point("to_x", "to_y");
-        fromId = (string?)args["from_automation_id"];
-        toId = (string?)args["to_automation_id"];
-        return (from, to) switch
+        DragEndpointArgument? Endpoint(string x, string y, string id)
         {
-            (not null, not null) => from != to,
-            (null, null) => !string.IsNullOrEmpty(fromId) && !string.IsNullOrEmpty(toId),
-            _ => false,
-        };
+            if ((int?)args[x] is int px && (int?)args[y] is int py)
+                return new DragEndpointArgument.Coordinates(new(px, py));
+            return (string?)args[id] is { Length: > 0 } automationId
+                ? new DragEndpointArgument.AutomationId(automationId) : null;
+        }
+
+        var from = Endpoint("from_x", "from_y", "from_automation_id");
+        var to = Endpoint("to_x", "to_y", "to_automation_id");
+        if (from is null || to is null ||
+            from is DragEndpointArgument.Coordinates source && to is DragEndpointArgument.Coordinates target && source.Point == target.Point)
+            return null;
+        return new(from, to, duration, modifiers);
     }
 
     internal static JsonObject? PrepareDragArguments(Dictionary<string, JsonElement> arguments, JsonObject? sameWindowCache)
     {
         var args = JsonSerializer.SerializeToNode(arguments)!.AsObject();
-        if (!TryReadDragArguments(args, out var from, out _, out var fromId, out var toId, out _, out _)) return null;
-        var request = new JsonObject { ["arguments"] = args, ["fromCache"] = null, ["toCache"] = null };
-        if (from is null && sameWindowCache is not null)
+        if (ReadDragArguments(args) is not { } drag) return null;
+        JsonNode? Observation(DragEndpointArgument endpoint) => endpoint is DragEndpointArgument.AutomationId id
+            ? sameWindowCache?[id.Id]?.DeepClone() : null;
+        var request = new JsonObject
         {
-            request["fromCache"] = sameWindowCache[fromId!]?.DeepClone();
-            request["toCache"] = sameWindowCache[toId!]?.DeepClone();
-        }
-        return ReadDrag(request) is null ? null : request;
+            ["arguments"] = args,
+            ["fromCache"] = Observation(drag.From),
+            ["toCache"] = Observation(drag.To),
+        };
+        return ResolveDrag(drag, request) is null ? null : request;
     }
 
-    private static Drag? ReadDrag(JsonObject input)
+    private static Drag? ReadDrag(JsonObject input) =>
+        input.Count == 3 && input.ContainsKey("fromCache") && input.ContainsKey("toCache") &&
+        input["arguments"] is JsonObject args && ReadDragArguments(args) is { } drag ? ResolveDrag(drag, input) : null;
+
+    private static Drag? ResolveDrag(DragArguments drag, JsonObject input)
     {
-        if (input.Count != 3 || !input.ContainsKey("fromCache") || !input.ContainsKey("toCache") ||
-            input["arguments"] is not JsonObject args ||
-            !TryReadDragArguments(args, out var from, out var to, out var fromId, out var toId, out var duration, out var modifiers)) return null;
-        if (from is { } source && to is { } destination && input["fromCache"] is null && input["toCache"] is null)
-            return new(new(source), new(destination), duration, modifiers, input);
-        if (from is not null || !NativeGestureObservation.TryRead(input["fromCache"], out var sourceBox, out var sourceId) ||
-            !NativeGestureObservation.TryRead(input["toCache"], out var targetBox, out var targetId) || sourceBox.CacheCenter == targetBox.CacheCenter) return null;
-        var (sx, sy) = sourceBox.CacheCenter;
-        var (tx, ty) = targetBox.CacheCenter;
-        return new(new(new(sx, sy), fromId, new(sourceBox, sourceId)),
-            new(new(tx, ty), toId, new(targetBox, targetId)), duration, modifiers, input);
+        var from = Resolve(drag.From, input["fromCache"]);
+        var to = Resolve(drag.To, input["toCache"]);
+        return from is not null && to is not null && from.Point != to.Point
+            ? new(from, to, drag.Duration, drag.Modifiers, input) : null;
+
+        static DragEndpoint? Resolve(DragEndpointArgument endpoint, JsonNode? observation)
+        {
+            if (endpoint is DragEndpointArgument.Coordinates point)
+                return observation is null ? new(point.Point) : null;
+            if (endpoint is not DragEndpointArgument.AutomationId id ||
+                !NativeGestureObservation.TryRead(observation, out var box, out var runtimeId)) return null;
+            var (x, y) = box.CacheCenter;
+            return new(new(x, y), new(id.Id, new(box, runtimeId)));
+        }
     }
 
     private static long Distance(PhysicalClick a, PhysicalClick b) => Math.Max(Math.Abs((long)a.X - b.X), Math.Abs((long)a.Y - b.Y));
@@ -202,12 +221,12 @@ internal static partial class NativePhysicalClick
         int Fail(string reason = DragRefused) { send(Failed(reason)); return 0; }
         var route = DragRoute(drag);
         if (Distance(route[0], route[^1]) < 5) return Fail("Drag distance is below the WPF drag threshold; use ui_click for a short action.");
-        PinnedElement? Pin(DragEndpoint endpoint) => endpoint.Cache is { } cache
-            ? pinElement(new(endpoint.AutomationId, null, null, null, null), cache) : null;
+        PinnedElement? Pin(DragEndpoint endpoint) => endpoint.Observation is { } observed
+            ? pinElement(new(observed.Id, null, null, null, null), observed.Cache) : null;
         var from = Pin(drag.From);
-        if (drag.From.Cache is not null && from is null) return 0;
+        if (drag.From.Observation is not null && from is null) return 0;
         var to = Pin(drag.To);
-        if (drag.To.Cache is not null && to is null) return 0;
+        if (drag.To.Observation is not null && to is null) return 0;
         if (!holds() || !GetWindowRect(hwnd, out var bounds) || !bounds.Contains(route[0]) || !bounds.Contains(route[^1])) return Fail();
         var desktop = Desktop.Read();
         var receiver = OwnedHit(hwnd, pid, route[0]);

@@ -12,18 +12,61 @@ public sealed class NativePhysicalDragContractTests
         Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"))
         .GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativePhysicalClick", true)!;
     private const string Coordinates = """{"from_x":-20,"from_y":31,"to_x":-10,"to_y":31}""";
+    private const string CachedSource = """{"from_automation_id":"Source","from_x":100,"to_x":-10,"to_y":31,"to_automation_id":"Missing"}""";
+    private const string CachedTarget = """{"from_x":-20,"from_y":31,"from_automation_id":"Missing","to_automation_id":"Target","to_y":100}""";
+    private const string Cache = """
+        {"Source":{"left":-23,"top":29,"right":-16,"bottom":33,"runtimeId":[7,1]},
+         "Target":{"left":-13,"top":29,"right":-6,"bottom":33,"runtimeId":[7,2]}}
+        """;
 
     [Theory]
     [InlineData(Coordinates, true)]
     [InlineData("""{"from_automation_id":"Source","to_automation_id":"Target","speed_ms":20,"hold_modifiers":[" CTRL ","ctrl","shift","Alt","Win"]}""", true)]
     [InlineData("""{"from_x":-20,"from_y":31,"to_x":-10,"to_y":31,"speed_ms":19}""", false)]
     [InlineData("""{"from_x":-20,"from_y":31,"to_x":-20,"to_y":31}""", false)]
-    [InlineData("""{"from_automation_id":"Source","to_x":50,"to_y":80}""", false)]
+    [InlineData(CachedSource, true)]
+    [InlineData(CachedTarget, true)]
+    [InlineData("""{"from_automation_id":"Source","to_x":50}""", false)]
+    [InlineData("""{"from_y":31,"from_automation_id":"","to_x":50,"to_y":80}""", false)]
     [InlineData("""{"from_automation_id":"Source","to_automation_id":"Target","hold_modifiers":["escape"]}""", false)]
-    public void PublicArgumentsRequireTwoEndpointsInTheSameMode(string input, bool expected)
+    public void PublicArgumentsRequireTwoIndependentlySpecifiedEndpoints(string input, bool expected)
     {
         var args = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(input);
         Assert.Equal(expected, (bool)Invoke("ValidDragArguments", args)!);
+    }
+
+    [Theory]
+    [InlineData(Coordinates, null, null)]
+    [InlineData(CachedSource, "Source", null)]
+    [InlineData(CachedTarget, null, "Target")]
+    [InlineData("""{"from_automation_id":"Source","to_automation_id":"Target"}""", "Source", "Target")]
+    public void PreparedDragUsesOnlyTheSelectedEndpointObservations(string input, string? source, string? target)
+    {
+        var args = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(input);
+        var cache = JsonNode.Parse(Cache)!.AsObject();
+        var prepared = Assert.IsType<JsonObject>(Invoke("PrepareDragArguments", args, cache));
+        Assert.True(JsonNode.DeepEquals(prepared["fromCache"], source is null ? null : cache[source]));
+        Assert.True(JsonNode.DeepEquals(prepared["toCache"], target is null ? null : cache[target]));
+
+        var request = new JsonObject { ["tool"] = "ui_drag", ["dragRequest"] = prepared };
+        var ready = new JsonObject { ["physicalDrag"] = new JsonObject
+        {
+            ["request"] = prepared.DeepClone(), ["receiver"] = 100L,
+            ["route"] = new JsonArray(Enumerable.Range(-20, 11)
+                .Select(x => (JsonNode)new JsonObject { ["x"] = x, ["y"] = 31 }).ToArray()),
+        } };
+        Assert.True((bool)Invoke("MatchesPrepared", request, ready)!);
+    }
+
+    [Theory]
+    [InlineData(CachedSource, null)]
+    [InlineData(CachedTarget, """{"Source":{"left":-23,"top":29,"right":-16,"bottom":33,"runtimeId":[7,1]}}""")]
+    [InlineData(CachedTarget, """{"Target":{"left":-13,"top":29,"right":-6,"bottom":33,"runtimeId":[]}}""")]
+    [InlineData("""{"from_automation_id":"Source","to_x":-20,"to_y":31}""", Cache)]
+    public void UnobservedOrCoincidentEndpointsCannotBePrepared(string input, string? cache)
+    {
+        var args = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(input);
+        Assert.Null(Invoke("PrepareDragArguments", args, cache is null ? null : JsonNode.Parse(cache)!.AsObject()));
     }
 
     [Theory]
