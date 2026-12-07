@@ -72,7 +72,8 @@ internal static class NativeScopedKeys
         var initialForeground = GetForegroundWindow();
         bool Owned() => NativeUiInvokeCommand.IsTargetCurrent(retained, birth, anchor) &&
             ElementCommands.GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
-        bool InWindow(AutomationElement element) => ElementCommands.TryResolveOwningTopLevelHwnd(element, [hwnd], out var owner) && owner == hwnd;
+        bool InWindow(AutomationElement element, AutomationElement root, NativeRootBoundary boundary) =>
+            ScopedDiscoveryXPath.WithinRoot(element, root, pid, node => !boundary.IsContentOfRoot(node));
         AutomationElement Root()
         {
             var root = automation.FromHandle(hwnd);
@@ -80,18 +81,25 @@ internal static class NativeScopedKeys
                 throw new InvalidOperationException("The original window changed before key dispatch.");
             return root;
         }
-        AutomationElement Resolve(AutomationElement root)
+        AutomationElement Resolve(AutomationElement root, out NativeRootBoundary boundary)
         {
+            var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+            if (!windows.Any(candidate => ElementCommands.SafeHandle(candidate) == hwnd))
+                throw new InvalidOperationException("The original window is no longer an owned top-level window.");
+            var roots = new NativeRootBoundary(windows, root);
+            boundary = roots;
+            bool Excluded(AutomationElement element) => !roots.IsContentOfRoot(element);
             AutomationElement Unique(AutomationElement scope, JsonObject criteria)
             {
-                var found = ElementCommands.ResolveUniqueBoundElement(scope, criteria, pid, 4096, excluded: e => !InWindow(e));
+                var found = ElementCommands.ResolveUniqueBoundElement(scope, criteria, pid, 4096,
+                    excluded: Excluded, maximumExcludedRoots: windows.Count);
                 return found.Outcome == GuardedSelectorOutcome.Unique ? found.Element! :
                     throw new InvalidOperationException("The scoped key selector did not identify one control in the original window.");
             }
             var scope = selector.RootId is { } requestedRoot && root.AutomationId != requestedRoot && root.Name != requestedRoot
                 ? Unique(root, new JsonObject { ["automationId"] = requestedRoot }) : root;
             if (selector.XPath is null) return selector.Criteria.Count == 0 ? scope : Unique(scope, selector.Criteria);
-            var matches = ScopedDiscoveryXPath.Select(scope, pid, selector.XPath, e => !InWindow(e));
+            var matches = ScopedDiscoveryXPath.Select(scope, pid, selector.XPath, Excluded);
             if (selector.Criteria.Count != 0) matches = ElementCommands.MatchGuardedCandidates(matches, selector.Criteria);
             if (matches.Count == 1) return matches[0];
             throw new InvalidOperationException("The scoped key XPath did not identify the requested control.");
@@ -99,18 +107,20 @@ internal static class NativeScopedKeys
 
         AutomationElement original;
         AutomationElement target;
+        NativeRootBoundary preparedBoundary;
         JsonNode? targetId;
         try
         {
             if (!Owned()) { await Fail("The original process or window is no longer available."); return; }
             original = Root();
-            target = Resolve(original);
-            if (!InWindow(target) || !Owned()) { await Fail("The scoped key target is outside the original window."); return; }
+            target = Resolve(original, out preparedBoundary);
+            if (!InWindow(target, original, preparedBoundary) || !Owned()) { await Fail("The scoped key target is outside the original window."); return; }
             targetId = Id(target);
         }
         catch (Exception error) { await Fail(error.Message); return; }
         if (GetForegroundWindow() != initialForeground) { await Fail("Foreground changed during key preparation."); return; }
-        var initialFocus = initialForeground == hwnd && automation.FocusedElement() is { } focusedAtPrepare && InWindow(focusedAtPrepare)
+        var initialFocus = initialForeground == hwnd && automation.FocusedElement() is { } focusedAtPrepare &&
+            InWindow(focusedAtPrepare, original, preparedBoundary)
             ? Id(focusedAtPrepare) : null;
         await send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = targetId?.DeepClone() });
         if (await read() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
@@ -126,16 +136,16 @@ internal static class NativeScopedKeys
         var failures = new JsonArray();
         string? reason = null;
         bool QuickCheck() => !token.IsCancellationRequested && Owned() && GetForegroundWindow() == hwnd;
-        bool ProviderFocusMatches()
+        bool ProviderFocusMatches(NativeRootBoundary boundary)
         {
-            _ = Root();
+            var root = Root();
             var focused = automation.FocusedElement();
-            return focused is not null && InWindow(focused) && JsonNode.DeepEquals(Id(focused), targetId);
+            return focused is not null && JsonNode.DeepEquals(Id(focused), targetId) && InWindow(focused, root, boundary);
         }
-        async Task AdmitAsync()
+        async Task AdmitAsync(NativeRootBoundary boundary)
         {
             token.ThrowIfCancellationRequested();
-            if (!QuickCheck() || !await Task.Run(ProviderFocusMatches).WaitAsync(FocusDeadline, token) || !QuickCheck())
+            if (!QuickCheck() || !await Task.Run(() => ProviderFocusMatches(boundary)).WaitAsync(FocusDeadline, token) || !QuickCheck())
                 throw new InvalidOperationException("The original window or exact keyboard focus changed before the next key down.");
         }
         void Down(Key key)
@@ -150,18 +160,18 @@ internal static class NativeScopedKeys
             owed.RemoveAt(owed.Count - 1);
         }
 
-        AutomationElement FocusOriginalReceiver()
+        AutomationElement FocusOriginalReceiver(out NativeRootBoundary boundary)
         {
             if (!Owned() || GetForegroundWindow() != initialForeground)
                 throw new InvalidOperationException("Foreground changed before the key sequence was committed.");
             var currentRoot = Root();
-            var pinned = Resolve(currentRoot);
-            if (!JsonNode.DeepEquals(Id(pinned), targetId) || !InWindow(pinned) || !Owned() || GetForegroundWindow() != initialForeground)
+            var pinned = Resolve(currentRoot, out boundary);
+            if (!JsonNode.DeepEquals(Id(pinned), targetId) || !InWindow(pinned, currentRoot, boundary) || !Owned() || GetForegroundWindow() != initialForeground)
                 throw new InvalidOperationException("The scoped key target or foreground changed before focus.");
             if (initialForeground == hwnd)
             {
                 var liveFocus = automation.FocusedElement();
-                var liveId = liveFocus is not null && InWindow(liveFocus) ? Id(liveFocus) : null;
+                var liveId = liveFocus is not null && InWindow(liveFocus, currentRoot, boundary) ? Id(liveFocus) : null;
                 if (!JsonNode.DeepEquals(initialFocus, liveId) || !QuickCheck())
                     throw new InvalidOperationException("Keyboard focus changed before the sequence was committed.");
             }
@@ -174,8 +184,8 @@ internal static class NativeScopedKeys
 
         try
         {
-            var pinned = FocusOriginalReceiver();
-            await AdmitAsync();
+            var pinned = FocusOriginalReceiver(out var boundary);
+            await AdmitAsync(boundary);
             focus["focused"] = true;
             focus["foreground_verified"] = true;
             focus["target_focus_verified"] = true;
@@ -183,13 +193,13 @@ internal static class NativeScopedKeys
             focus["name"] = pinned.Properties.Name.ValueOrDefault ?? "";
             foreach (var modifier in modifiers)
             {
-                await AdmitAsync();
+                await AdmitAsync(boundary);
                 if (GetAsyncKeyState((int)modifier.Code) >= 0) Down(modifier);
             }
             if (owed.Count != 0) await Task.Delay(30, token);
             foreach (var key in keys)
             {
-                await AdmitAsync();
+                await AdmitAsync(boundary);
                 if (modifiers.Any(modifier => GetAsyncKeyState((int)modifier.Code) >= 0))
                     throw new InvalidOperationException("A requested modifier was released before the next key down.");
                 if (GetAsyncKeyState((int)key.Code) < 0)

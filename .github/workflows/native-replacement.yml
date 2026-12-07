@@ -3,6 +3,7 @@ name: Native replacement
 run-name: >-
   ${{ inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
       inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
@@ -116,6 +117,7 @@ on:
             theme-effects,
             scoped-keys,
             scoped-keys-remaining,
+            scoped-keys-boundary,
             provider-fields,
             provider-reads,
             provider-read-close,
@@ -1519,7 +1521,7 @@ jobs:
       ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
       (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
-      (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining"]'), inputs.scope)) ||
+      (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary"]'), inputs.scope)) ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
@@ -1557,7 +1559,7 @@ jobs:
           if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035')) {
             throw 'Invalid scope for window qualification.'
           }
-          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining'))) {
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary'))) {
             throw 'Use the dedicated NCD-032 theme or key scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
@@ -1934,7 +1936,7 @@ jobs:
           python -m tests.native_window_state_consumer
 
       - name: Build and exercise the installed WPF keyboard receiver and its independent decoy
-        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining"]'), env.PARITY_MODE)
+        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining","scoped-keys-boundary"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1954,7 +1956,7 @@ jobs:
         run: python -m tests.native_snapshot_consumer
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining"]'), env.PARITY_MODE)
+        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary"]'), env.PARITY_MODE)
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

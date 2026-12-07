@@ -4,13 +4,16 @@ import asyncio
 import ctypes
 import os
 
-from .native_window_discovery_consumer import DecoyOracle, Recorder, call, read_observation, require, witness_log
+from .native_window_discovery_consumer import (
+    TITLES, DecoyOracle, Recorder, call, read_observation, require, switch_facts, witness_log,
+)
 
 TOOL = 'ui_key_sequence'
 EDITOR = 'ScopedKeysEditor'
 MENU = 'ScopedKeysMenu'
 CHILD = 'ScopedKeysMenuAction'
 SIGNATURE = 0x4E434442
+BOUNDARY_SCOPE = 'scoped-keys-boundary'
 
 
 def suffix(before, after):
@@ -79,17 +82,53 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
         calls.append(reply)
         return reply
 
+    boundary = os.environ['PARITY_MODE'] == BOUNDARY_SCOPE
+    fixture_env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1'}
+    if boundary:
+        fixture_env['NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY'] = '1'
     started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                          'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False,
-                         'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1'}})
+                         'env': fixture_env})
     require(not started.error and started.body.get('success') is True, 'keyboard receiver did not start')
-    before = await target('before')
+    before = await target('before', lambda k: not boundary or (k.get('sibling') or {}).get('topology') is not None)
     state = await call(wire, 'get_debug_state')
     require(state.body.get('debuggeePid') == birth[0], 'not the installed session’s owned receiver')
     other = await foreign('before')
     async_key = ctypes.WinDLL('user32', use_last_error=True).GetAsyncKeyState
     async_key.argtypes, async_key.restype = (ctypes.c_int,), ctypes.c_short
     require(all(async_key(vk) >= 0 for vk in (0x10, 0x11, 0x76, 0x77, 0x78)), 'a checked keyboard key was already held')
+
+    if boundary:
+        sibling = before['sibling']
+        topology = sibling['topology']
+        require(sibling['hwnd'] != hwnd and topology == {
+            'separateNativeRoots': True, 'ownedByPrimary': True, 'sameProcess': True,
+            'nestedInPrimaryUia': True, 'duplicateEditors': 2, 'siblingEditors': 1,
+        }, f'fixture did not expose a separate nested same-process keyboard recipient: {topology}')
+        selected = await call(wire, 'ui_switch_window', {'name': TITLES['main']})
+        calls.append(selected)
+        require(switch_facts(selected).get('title') == TITLES['main'], 'the original window was not explicitly selected')
+        abstained = await target('primary-selected')
+        missed = await keys({'xpath': "//*[@AutomationId='ScopedKeysSiblingOnly']"}, ['F8'])
+        require(not missed.error and missed.body.get('status') == 'FAIL' and missed.body.get('sent_count') == 0 and
+                'focused' not in missed.body and
+                missed.body.get('reason') == 'The scoped key XPath did not identify the requested control.',
+                f'the sibling-only selector did not refuse before focus: {missed.envelope}')
+        refused = await target('sibling-refused')
+        require(refused == abstained, 'a sibling-only selector changed focus or delivered input')
+
+        delivered = await keys({'automation_id': EDITOR, 'control_type': 'Edit'}, ['F8'])
+        require(not delivered.error and delivered.body.get('status') == 'PASS' and delivered.body.get('sent_keys') == ['F8'],
+                f'the duplicate editor ID did not resolve within the primary HWND: {delivered.envelope}')
+        final = await target('primary-keys', lambda k: len(k['packets']) >= len(refused['packets']) + 2)
+        received = suffix(refused['packets'], final['packets'])
+        require(transitions(received, hwnd) == pair(0x77, 0x42) and all(p['focus'] == EDITOR for p in received) and
+                final['foreground'] == hwnd and final['sibling'] == sibling,
+                'exact signed F8 down/up did not reach only the original HWND and editor')
+        untouched(other, await foreign('after-boundary'))
+        recorder.record(f'tool:{TOOL}', 'same-process sibling refused; signed F8 reached only the original HWND',
+                        {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd, 'siblingHwnd': sibling['hwnd'], 'topology': topology}, calls)
+        return recorder
 
     remaining = os.environ['PARITY_MODE'] == 'scoped-keys-remaining'
     menu_baseline = before
