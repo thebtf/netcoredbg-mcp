@@ -38,6 +38,43 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
+    [InlineData(true, "{\"scrolled\":true,\"direction\":\"down\",\"amount\":3}", true)]
+    [InlineData(false, "{\"scrolled\":true,\"direction\":\"down\",\"amount\":3}", false)]
+    [InlineData(true, "{\"scrolled\":true,\"direction\":\"right\",\"amount\":3}", false)]
+    [InlineData(true, "{\"scrolled\":true,\"direction\":\"down\",\"amount\":2}", false)]
+    [InlineData(true, "{\"scrolled\":false,\"direction\":\"down\",\"amount\":3}", false)]
+    public void ScrollReceiptMustMatchThePinnedWindowAndRequestedMovement(bool sameRoot, string body, bool expected)
+    {
+        var request = new JsonObject
+        {
+            ["tool"] = "ui_scroll",
+            ["selectedWindow"] = Window(7),
+            ["scrollSelector"] = new JsonObject { ["automation_id"] = "list", ["direction"] = "down", ["amount"] = 3 }
+        };
+        Assert.Equal(expected, (bool)Client.GetMethod("IsCommittedWindowReply", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [request, Window(sameRoot ? 7 : 9), JsonNode.Parse(body)])!);
+    }
+
+    [Theory]
+    [InlineData("{\"automation_id\":\"list\"}", "down", 3L)]
+    [InlineData("{\"automation_id\":\"list\",\"direction\":\"left\",\"amount\":2e0}", "left", 2L)]
+    [InlineData("{\"automation_id\":\"list\",\"amount\":2.1}", null, 0L)]
+    [InlineData("{\"automation_id\":\"list\",\"direction\":\"diagonal\"}", null, 0L)]
+    [InlineData("{\"automation_id\":\"list\",\"hwnd\":31}", null, 0L)]
+    [InlineData("{\"direction\":\"down\"}", null, 0L)]
+    public void ScrollWithoutOptionsMeansThreePagesDownAndNeverAcceptsForeignTargetOverrides(string body, string? direction, long amount)
+    {
+        var method = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeProviderScroll", true)!
+            .GetMethod("TryReadArguments", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object?[] parameters = [JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(body), null];
+        Assert.Equal(direction is not null, (bool)method.Invoke(null, parameters)!);
+        if (direction is null) return;
+        var normalized = Assert.IsType<JsonObject>(parameters[1]);
+        Assert.Equal(direction, (string?)normalized["direction"]);
+        Assert.Equal(amount, (long?)normalized["amount"]);
+    }
+
+    [Theory]
     [InlineData(false, "{}", "At least one search criterion must be provided")]
     [InlineData(false, "{\"xpath\":\"//Edit\"}", "At least one search criterion must be provided")]
     [InlineData(false, "{\"root_id\":\"Root\",\"xpath\":\"//Edit\"}", "cannot confirm the requested XPath")]
@@ -228,6 +265,80 @@ public sealed class LegacyWindowStateContractTests
             .GetMethod("MatchesWindowStateRequest", BindingFlags.Static | BindingFlags.NonPublic)!;
         var request = new JsonObject { ["windowTitle"] = title, ["selectedWindow"] = pinned ? Window(7) : null };
         Assert.Equal(expected, (bool)method.Invoke(null, [request, Window(preparedId)])!);
+    }
+
+    [Theory]
+    [InlineData(false, 2U, true, "failed", 0, 0)]
+    [InlineData(true, 0U, true, "failed", 1, 0)]
+    [InlineData(true, 2U, true, "complete", 1, 0)]
+    [InlineData(true, 1U, true, "unknown", 1, 1)]
+    [InlineData(true, 1U, false, "unknown", 1, 1)]
+    public void PhysicalClick_OnlyAcceptedDownOwnsASingleRelease(bool admit, uint accepted, bool released, string outcome, int batches, int releases)
+    {
+        var type = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativePhysicalClick", true)!;
+        var point = Activator.CreateInstance(type.GetNestedType("PhysicalClick", BindingFlags.NonPublic)!, -2048, 56)!;
+        var submitted = 0;
+        var releaseAttempts = 0;
+        Func<bool> valid = () => admit;
+        Func<uint> submit = () => { submitted++; return accepted; };
+        Func<bool> release = () => { releaseAttempts++; return released; };
+        var result = (JsonObject)type.GetMethod("Dispatch", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [point, valid, submit, release])!;
+        Assert.Equal(batches, submitted);
+        Assert.Equal(releases, releaseAttempts);
+        Assert.Equal(outcome, (string?)result["status"]);
+        if (outcome == "complete")
+            Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""{"clicked":true,"position":{"x":-2048,"y":56}}"""), result["data"]));
+        else
+            Assert.Null(result["data"]);
+        if (releases > 0) Assert.Equal(released, (bool?)result["releaseAccepted"]);
+    }
+
+    [WindowsPipeTheory]
+    [InlineData("altered-point")]
+    [InlineData("cancel-before-commit")]
+    [InlineData("no-reply-after-commit")]
+    public async Task PhysicalClick_OnlyTheSamePointCanCommitAndLostRepliesNeverReplay(string scenario)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var aborted = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [key, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var permit = new JsonObject { ["x"] = -300, ["y"] = 29, ["stealth"] = true };
+        var request = new JsonObject { ["tool"] = "ui_click_at", ["operation"] = "prepare_window_state",
+            ["selectedWindow"] = Window(7), ["physicalClick"] = permit.DeepClone() };
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) =>
+        {
+            if (scenario == "cancel-before-commit") aborted.Cancel();
+            return Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
+        };
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["physical-click-nonce", request, authorize, helper, aborted.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var prepared = await ReadFrameAsync(server, deadline.Token);
+        if (scenario == "altered-point") permit["x"] = 300;
+        await SendFrameAsync(server, prepared, new JsonObject { ["status"] = "ready", ["window"] = Window(7),
+            ["physicalClick"] = permit.DeepClone() }, deadline.Token);
+        if (scenario == "no-reply-after-commit")
+        {
+            var received = await ReadFrameAsync(server, deadline.Token);
+            Assert.True(JsonNode.DeepEquals(prepared["correlationId"], received["correlationId"]));
+            Assert.True(JsonNode.DeepEquals(received["request"], new JsonObject { ["operation"] = "commit_window_state",
+                ["window"] = Window(7), ["physicalClick"] = permit }));
+            server.Dispose();
+            var unknown = await exchange.WaitAsync(deadline.Token);
+            Assert.Equal("unknown", (string?)unknown["status"]);
+            Assert.Contains("do not automatically retry", (string?)unknown["message"]);
+        }
+        else
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            var refused = await exchange.WaitAsync(deadline.Token);
+            Assert.Equal("failed", (string?)refused["status"]);
+            Assert.Contains("before dispatch", (string?)refused["message"]);
+        }
     }
 
     [WindowsPipeTheory]
