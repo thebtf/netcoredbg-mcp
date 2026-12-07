@@ -133,7 +133,7 @@ internal sealed class PointerScene
             ["doubleClicks"] = _doubleClicks,
             ["dpi"] = GetDpiForWindow(_hwnd),
             ["foregroundHwnd"] = DiscoveryContract.HandleText(GetForegroundWindow()),
-            ["buttonPoint"] = _button.IsLoaded ? ButtonPoint() : null,
+            ["buttonPoint"] = _button.IsLoaded && PresentationSource.FromVisual(_button) is not null ? ButtonPoint() : null,
             ["scrollOffset"] = _scroll.VerticalOffset,
             ["scrollExtent"] = _scroll.ScrollableHeight,
             ["scrollViewport"] = _scroll.ViewportHeight,

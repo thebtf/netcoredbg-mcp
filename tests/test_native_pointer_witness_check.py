@@ -25,10 +25,11 @@ def test_a_gap_or_replaced_receiver_cannot_prove_an_interval(changed):
         delta(sample(2, 4, 0, range(1, 5)), {**sample(3, 6, 4, (5, 6)), **changed})
 
 
-def test_off_worker_refusal_precedes_looking_for_the_executable(monkeypatch):
+@pytest.mark.parametrize('decoy_exit', [False, True])
+def test_off_worker_refusal_precedes_looking_for_the_executable(monkeypatch, decoy_exit):
     monkeypatch.setenv('RUNNER_ENVIRONMENT', 'self-hosted')
     with pytest.raises(ValueError, match='GitHub-hosted'):
-        check('not-a-fixture.exe')
+        check('not-a-fixture.exe', decoy_exit=decoy_exit)
 
 
 def physical_interval():
