@@ -66,6 +66,29 @@ public sealed class NativePhysicalHoverContractTests
         Assert.Equal(accepted, (bool)Invoke("IsHoverReport", request, permit, window, data)!);
     }
 
+    [Theory]
+    [InlineData("ui_hover", "//Button[@AutomationId='PointerTarget']", false, true, null)]
+    [InlineData("ui_hover", "//Pane/Button[1]", false, true, null)]
+    [InlineData("ui_hover", "//*[@Name='Target']", true, true, null)]
+    [InlineData("ui_double_click", "//Button[@AutomationId='PointerTarget']", true, false, null)]
+    [InlineData("ui_double_click", "//*[@Name='Target']", false, false, null)]
+    [InlineData("ui_double_click", "//*[@Name='Target']", true, true, "Name")]
+    public void HoverOwnsScopedXPathWhileClickStillRequiresAnOrdinarySelectorAndExactPredicate(
+        string tool, string xpath, bool ordinary, bool accepted, string? attribute)
+    {
+        var selector = new JsonObject { ["xpath"] = xpath, ["root_id"] = "DiscoveryMainWindow" };
+        if (ordinary) selector["automation_id"] = "PointerTarget";
+        var wire = tool == "ui_hover" ? selector : new JsonObject { ["selector"] = selector, ["cache"] = null };
+        var intent = Invoke("ReadIntent", tool, wire);
+        Assert.NotNull(intent);
+        var criteria = intent.GetType().GetProperty("Criteria")!.GetValue(intent);
+        var focus = Hover.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeControlFocus", true)!;
+        var read = focus.GetMethod("TryReadControlXPath", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object?[] args = [intent, criteria, null, null];
+        Assert.Equal(accepted, (bool)read.Invoke(null, args)!);
+        if (accepted) Assert.Equal(attribute, args[2]);
+    }
+
     private static JsonObject Parse(string text) => JsonNode.Parse(text)!.AsObject();
 
     private static object? Invoke(string name, params object?[] args) =>
