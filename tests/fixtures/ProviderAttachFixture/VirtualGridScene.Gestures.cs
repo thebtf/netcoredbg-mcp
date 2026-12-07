@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -22,6 +23,8 @@ internal sealed partial class VirtualGridScene
     private bool _replacedGestureColumn;
     private double _gestureOffset;
     private bool _gestureTargetVisible;
+    private bool _clippedGestureViewport;
+    private const int ClippedGestureIndex = 4;
 
     internal bool ObservesGestures => _observeGestures;
 
@@ -107,16 +110,40 @@ internal sealed partial class VirtualGridScene
         return true;
     }
 
-    private JsonObject ObserveGestures() => new()
+    internal bool ClipGestureViewport()
     {
-        ["nonce"] = _gestureNonce,
-        ["offset"] = _gestureOffset,
-        ["menuOpen"] = _gestureMenu?.IsOpen == true,
-        ["menuTarget"] = _gestureMenu is { IsOpen: true } menu ? CellFact(menu.PlacementTarget as DataGridCell) : null,
-        ["eventsDropped"] = _gestureEventsDropped,
-        ["events"] = _gestureEvents.DeepClone(),
-        ["rows"] = new JsonArray(GestureRow(1), GestureRow(2), GestureRow(TargetIndex)),
-    };
+        if (!_observeGestures || _clippedGestureViewport ||
+            _grid.ItemContainerGenerator.ContainerFromItem(_rows[ClippedGestureIndex]) is not DataGridRow row ||
+            VisualAncestor<ScrollContentPresenter>(row) is not { } viewport) return false;
+        var rowTop = row.TranslatePoint(new Point(), viewport).Y;
+        _grid.Height += rowTop + _grid.RowHeight * 0.75 - viewport.ActualHeight;
+        _grid.UpdateLayout();
+        _clippedGestureViewport = true;
+        return true;
+    }
+
+    private JsonObject ObserveGestures()
+    {
+        var rows = new JsonArray(GestureRow(1), GestureRow(2), GestureRow(TargetIndex));
+        var observation = new JsonObject
+        {
+            ["nonce"] = _gestureNonce,
+            ["offset"] = _gestureOffset,
+            ["menuOpen"] = _gestureMenu?.IsOpen == true,
+            ["menuTarget"] = _gestureMenu is { IsOpen: true } menu ? CellFact(menu.PlacementTarget as DataGridCell) : null,
+            ["eventsDropped"] = _gestureEventsDropped,
+            ["events"] = _gestureEvents.DeepClone(),
+            ["rows"] = rows,
+        };
+        if (_clippedGestureViewport)
+        {
+            rows.Add(GestureRow(ClippedGestureIndex));
+            var row = _grid.ItemContainerGenerator.ContainerFromItem(_rows[ClippedGestureIndex]);
+            if (VisualAncestor<ScrollContentPresenter>(row) is { } viewport)
+                observation["clipViewport"] = ScreenBounds(viewport);
+        }
+        return observation;
+    }
 
     private void RecordGesture(string kind, JsonObject? detail = null)
     {

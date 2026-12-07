@@ -77,6 +77,7 @@ public static class DiscoveryContract
     public const string CloseVirtualGridMenu = "close-virtual-grid-menu";
     public const string ReplaceVirtualGridCell = "replace-virtual-grid-cell";
     public const string ResetVirtualGridGestureViewport = "reset-virtual-grid-gesture-viewport";
+    public const string ClipVirtualGridGestureViewport = "clip-virtual-grid-gesture-viewport";
     public const string SelectVirtualGridViewportRow = "select-virtual-grid-viewport-row";
     public const string ScrollVirtualGridViewport = "scroll-virtual-grid-viewport";
     public const string SelectVirtualGridViewportTarget = "select-virtual-grid-viewport-target";
@@ -617,6 +618,7 @@ public static class DiscoveryCommands
         DiscoveryContract.CloseVirtualGridMenu,
         DiscoveryContract.ReplaceVirtualGridCell,
         DiscoveryContract.ResetVirtualGridGestureViewport,
+        DiscoveryContract.ClipVirtualGridGestureViewport,
         DiscoveryContract.SelectVirtualGridViewportRow,
         DiscoveryContract.ScrollVirtualGridViewport,
         DiscoveryContract.SelectVirtualGridViewportTarget,

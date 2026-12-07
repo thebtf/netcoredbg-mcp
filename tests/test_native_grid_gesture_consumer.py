@@ -6,8 +6,9 @@ from copy import deepcopy
 import pytest
 
 from .native_grid_gesture_consumer import (
-    GRID, SIGNATURE, observed_case, original_gesture, pipe_messages, require_menu_closed, require_no_effect,
-    require_no_extra_input, require_reveal_start, verified_delivery,
+    CLIPPED_CASES, GRID, SIGNATURE, check_clipped_call, observed_case, original_gesture, pipe_messages,
+    require_clipped_start, require_menu_closed, require_no_effect, require_no_extra_input, require_reveal_start,
+    verified_delivery,
 )
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call
 
@@ -153,6 +154,60 @@ def test_seeded_reveal_requires_the_original_ready_viewport(field, value):
     owner[key] = value
     with pytest.raises(ValueError, match="original reveal precondition"):
         require_reveal_start(ready)
+
+
+@pytest.mark.parametrize("defect", [None, "unclipped", "rebound-cell", "second-reveal", "covered-button"])
+def test_initially_clipped_double_needs_one_alignment_and_the_original_receiver(defect):
+    before, after = sample(1, realized=True), sample(2, realized=True)
+    _, original = at_cell(before, 120, "Name")
+    item, landed = at_cell(after, 120, "Name")
+    original["bounds"] = {**BOUNDS, "top": 217, "bottom": 247}
+    viewport = {**BOUNDS, "top": 90, "bottom": 236}
+    before["virtualGrid"]["gestures"]["clipViewport"] = viewport
+    chosen = [item["name"]]
+    after["virtualGrid"].update(selectionChanges=2, selectedRowNames=chosen)
+    changes = [event("scroll", {"offset": 1}), down(item, landed, 1, "Left"),
+               event("selection", None, selection=2, selected=chosen), down(item, landed, 2, "Left")]
+    if defect == "unclipped":
+        viewport["bottom"] = 250
+    elif defect == "rebound-cell":
+        original["cellId"] += 1
+    elif defect == "second-reveal":
+        changes.insert(0, event("scroll", {"offset": 2}))
+    mouse = packets("left-down", "left-up", "left-double", "left-up")
+    if defect == "covered-button":
+        mouse.pop()
+    after["virtualGrid"]["gestures"]["events"] = changes
+    after["pointer"].update(lastSequence=len(mouse), packets=mouse)
+    args = ("double_click_row", 120, "Name", before, after, NONCE)
+    if defect:
+        with pytest.raises(ValueError):
+            verified_delivery(*args, signed=True, initially_clipped=True)
+    else:
+        assert require_clipped_start(before, 120, "Name") == {"x": 155, "y": 232}
+        assert verified_delivery(*args, signed=True, initially_clipped=True)["point"] == list(POINT)
+
+
+@pytest.mark.parametrize("label", ["clip-no-opt-in", "clip-covered"])
+def test_clipped_refusals_require_no_viewport_or_pointer_effect(label):
+    before = sample(1, realized=True)
+    gestures = before["virtualGrid"]["gestures"]
+    gestures["rows"].append(row(4, True))
+    _, initial = at_cell(before, 4, "Name")
+    initial["bounds"] = {**BOUNDS, "top": 217, "bottom": 247}
+    gestures["clipViewport"] = {**BOUNDS, "top": 90, "bottom": 236}
+    after = deepcopy(before)
+    after["seq"] = after["pointer"]["seq"] = 2
+    request = CLIPPED_CASES[label]
+    action = request["action"]
+    blocked = Call("ui_grid", request, {"id": 8}, {"result": {"structuredContent": {
+        "status": "BLOCKED", "requested_action": action, "canonical_action": action,
+        "action_skipped": True, "viewport_effect_unconfirmed": False,
+    }}})
+    check_clipped_call(label, blocked, before, after, NONCE)
+    after["virtualGrid"]["gestures"]["offset"] = 1
+    with pytest.raises(ValueError, match="changed the viewport"):
+        check_clipped_call(label, blocked, before, after, NONCE)
 
 
 def test_wheel_success_on_the_wrong_menu_remains_a_distinct_observation():

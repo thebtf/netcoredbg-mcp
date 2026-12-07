@@ -532,6 +532,8 @@ internal sealed class DiscoveryScene
                 return _virtualGrid?.ReplaceGestureColumn() == true || Refuse("no original gesture column");
             case DiscoveryContract.ResetVirtualGridGestureViewport:
                 return _virtualGrid?.ResetGestureViewport() == true || Refuse("no gesture viewport");
+            case DiscoveryContract.ClipVirtualGridGestureViewport:
+                return _virtualGrid?.ClipGestureViewport() == true || Refuse("no realized Grid row to clip");
             case DiscoveryContract.VirtualGridSample:
                 return _virtualGrid is not null || Refuse("virtual grid scene not enabled");
             case DiscoveryContract.SelectVirtualGridViewportRow:

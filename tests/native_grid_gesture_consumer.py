@@ -29,6 +29,9 @@ NONCE = "NATIVE_DISCOVERY_GRID_GESTURE_NONCE"
 SIGNATURE = 0x4E434442
 SELECTOR = {"automation_id": GRID, "columns": ["Name", "Note"], "identity": {"column": "Name"}}
 REVEAL = {"ensure_visible": True, "max_scrolls": 40, "scroll_settle_ms": 100}
+CLIPPED = {**SELECTOR, **REVEAL, "action": "double_click_row", "row_index": 4, "column": "Name", "max_scrolls": 0}
+CLIPPED_CASES = {"clip-no-opt-in": {**CLIPPED, "ensure_visible": False}, "clip-covered": CLIPPED, "clip-aligned": CLIPPED}
+CLIP_COMMAND = "clip-virtual-grid-gesture-viewport"
 GESTURES = (
     ("click_row", 2, None, {"row_key": "Virtual row 2"}),
     ("double_click_row", 120, "Name", {"row_index": 120, **REVEAL}),
@@ -120,7 +123,20 @@ def in_bounds(bounds, point):
     return bounds is not None and bounds["left"] <= point[0] < bounds["right"] and bounds["top"] <= point[1] < bounds["bottom"]
 
 
-def verified_delivery(action, index, column, before, after, nonce, *, signed):
+def require_clipped_start(raw, index, column):
+    target = row(raw, index)
+    viewport = grid(raw)["gestures"].get("clipViewport")
+    require(target["containerId"] is not None and target["containerMatchesItem"] and target["visibleInViewport"] and
+            viewport is not None, "no realized row in the measured WPF viewport")
+    bounds = cell(target, column)["bounds"]
+    x = (bounds["left"] + bounds["right"]) // 2
+    y = (bounds["top"] + bounds["bottom"]) // 2
+    require(in_bounds(viewport, (x, y)) and not in_bounds(viewport, (x, bounds["bottom"] - 2)),
+            "the original cell center and clipped lower inset are not on opposite sides of the WPF clip")
+    return {"x": int(x), "y": int(y)}
+
+
+def verified_delivery(action, index, column, before, after, nonce, *, signed, initially_clipped=False):
     packets = pointer_effects(before, after, nonce)
     kind = "right" if action == "right_click_row" else "left"
     double = action == "double_click_row"
@@ -181,13 +197,21 @@ def verified_delivery(action, index, column, before, after, nonce, *, signed):
     else:
         require(not menu_opens and not grid(after)["gestures"]["menuOpen"], "unrequested Grid menu opened")
     if double:
-        require(original_container is None and not initial["visibleInViewport"], "row 120 was already present")
         prefix = changes[:changes.index(downs[0])]
-        visible = [event for event in prefix if event["kind"] == "row-120-visible"]
-        require(len(visible) == 1 and any(event["kind"] == "scroll" for event in prefix) and
-                visible[0]["detail"]["itemId"] == initial["itemId"] and
-                visible[0]["detail"]["containerId"] == final["containerId"] and
-                all(event["selectionChanges"] == grid(before)["selectionChanges"] and
+        scrolls = [event for event in prefix if event["kind"] == "scroll"]
+        if initially_clipped:
+            require_clipped_start(before, index, column)
+            original_cell = cell(initial, column)
+            require(len(scrolls) == 1 and all(original_cell[key] == requested_cell[key]
+                    for key in ("itemId", "containerId", "columnId", "cellId")),
+                    "the originally clipped cell did not receive exactly one alignment")
+        else:
+            require(original_container is None and not initial["visibleInViewport"], "row 120 was already present")
+            visible = [event for event in prefix if event["kind"] == "row-120-visible"]
+            require(len(visible) == 1 and scrolls and visible[0]["detail"]["itemId"] == initial["itemId"] and
+                    visible[0]["detail"]["containerId"] == final["containerId"],
+                    "the original row did not become visible before the double click without a selection write")
+        require(all(event["selectionChanges"] == grid(before)["selectionChanges"] and
                     event["selected"] == grid(before)["selectedRowNames"] for event in [*prefix, downs[0]]),
                 "the original row did not become visible before the double click without a selection write")
         bounds = requested_cell["bounds"] if requested_cell is not None else None
@@ -275,7 +299,7 @@ def compare_gestures(reference, candidate, tools):
 
 
 class GestureOracle(RangeOracle):
-    commands = (*RangeOracle.commands, "replace-virtual-grid-cell", "reset-virtual-grid-gesture-viewport")
+    commands = (*RangeOracle.commands, "replace-virtual-grid-cell", "reset-virtual-grid-gesture-viewport", CLIP_COMMAND)
 
 
 def require_refusal(response, action):
@@ -492,10 +516,63 @@ def original_gesture(wire, request_id, *, cancelled=False):
     return Call(TOOL, sent[0]["params"]["arguments"], sent[0], replies[0])
 
 
+def check_clipped_call(label, reply, before, after, nonce):
+    require(reply.arguments == CLIPPED_CASES[label], "the original clipped-cell request changed")
+    require_clipped_start(before, CLIPPED["row_index"], CLIPPED["column"])
+    action = CLIPPED["action"]
+    if label != "clip-aligned":
+        blocked = action_body(reply, action, action, "BLOCKED")
+        require(blocked.get("action_skipped") is True and blocked.get("viewport_effect_unconfirmed") is False,
+                "clipped-cell refusal was not before any effect")
+        require_no_effect(before, after, nonce)
+        return
+    delivery = verified_delivery(action, CLIPPED["row_index"], CLIPPED["column"], before, after, nonce,
+                                 signed=True, initially_clipped=True)
+    require_reply(reply, delivery, native=True)
+    require(reply.body["ensure_visible_result"]["attempts"] == [], "an already-bound row was searched again")
+
+
+async def clipped_controls(wire, bound, trace, sample, foreign, nonce):
+    from .native_physical_click_consumer import DesktopWitness
+
+    await sample("clip-setup", CLIP_COMMAND)
+    for label, args in CLIPPED_CASES.items():
+        before = await sample(label + "/before")
+        point = require_clipped_start(before, CLIPPED["row_index"], CLIPPED["column"])
+        other = await foreign(label + "/decoy-before")
+        request_id = wire.next_id
+        trace["initialClip"][label] = {"requestId": request_id}
+        try:
+            if label == "clip-covered":
+                decoy = other[1]
+                hwnd, pid = int(decoy["handle"]), decoy["pid"]
+                with DesktopWitness() as desktop:
+                    origin = desktop.location(hwnd)
+                    require(desktop.hit(point) == (int(incarnation(bound)[2]), bound["pid"]), "clipped point already covered")
+                    try:
+                        desktop.place(hwnd, pid, point["x"] - 80, point["y"] - 80, -1)
+                        covered = desktop.hit(point)
+                        require(covered == (hwnd, pid), "the foreign HWND did not cover the clipped cell")
+                        await call(wire, TOOL, args)
+                        still_covered = desktop.hit(point)
+                        require(still_covered == covered, "cover moved during the clipped request")
+                        trace["initialClip"][label].update(point=point, beforeHit=list(covered), afterHit=list(still_covered))
+                    finally:
+                        desktop.place(hwnd, pid, *origin, -2)
+            else:
+                await call(wire, TOOL, args)
+        finally:
+            after = await sample(label + "/after")
+            await foreign(label + "/decoy-after", other)
+        check_clipped_call(label, original_gesture(wire.frames, request_id), before, after, nonce)
+
+
 async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, nonce, remaining):
     require(framework == "wpf" and (not remaining or side == "candidate"), "wrong installed Grid gesture receiver")
-    schema = "grid-row-gestures/reveal-v1" if remaining else "grid-row-gestures/v2"
+    schema = "grid-row-gestures/reveal-v2" if remaining else "grid-row-gestures/v2"
     trace = {"schema": schema, "side": side, "nonce": nonce, "pipes": {}, "controls": {}, "public": {}}
+    if remaining:
+        trace["initialClip"] = {}
     try:
         return await exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace, remaining)
     finally:
@@ -577,6 +654,7 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
         original_gesture(wire.frames, trace["cancelRequestId"], cancelled=True)
         await stale_controls(paths, oracle_dir.parent, output, trace, bound, sample, foreign, nonce, remaining=remaining)
         if remaining:
+            await clipped_controls(wire, bound, trace, sample, foreign, nonce)
             return recorder
         for label, args in (("bad-column", {"row_index": 1, "column": "Missing named cell"}),
                             ("wrong-root", {"row_index": 1, "column": "Note", "root_id": MARKER_ID}),
@@ -623,7 +701,7 @@ def replay_decoy(receiver, decoy, nonce):
                 "replay detected a foreign Grid or pointer effect")
 
 
-def replay_public(wire, receiver, trace, *, remaining=False):
+def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
     nonce = trace["nonce"]
     native = trace["side"] == "candidate"
     allowed = []
@@ -643,6 +721,22 @@ def replay_public(wire, receiver, trace, *, remaining=False):
             require(assert_observed["delivery"] is not None and assert_observed["reportedSuccess"] and
                     assert_observed["resultIssue"] is None, "native replay did not prove its original gesture")
         allowed.extend(pointer_effects(before, after, nonce))
+    clipped = trace["schema"] == "grid-row-gestures/reveal-v2"
+    if clipped:
+        require(set(trace["initialClip"]) == set(CLIPPED_CASES), "missing initially clipped row controls")
+        setup, = (entry for entry in trace["receiverSamples"] if entry["label"] == "clip-setup")
+        require(setup["command"] == CLIP_COMMAND, "the fixture did not establish the initial WPF clip")
+        for label in CLIPPED_CASES:
+            receipt = trace["initialClip"][label]
+            request_id = receipt["requestId"]
+            before, after = bracket(receiver, label, request_id)
+            check_clipped_call(label, original_gesture(wire, request_id), before, after, nonce)
+            if label == "clip-covered":
+                other, = (entry["observation"] for entry in decoy if entry["label"] == label + "/decoy-before")
+                covered = [int(other["handle"]), other["pid"]]
+                require(receipt["point"] == require_clipped_start(before, CLIPPED["row_index"], CLIPPED["column"]) and
+                        receipt["beforeHit"] == receipt["afterHit"] == covered, "cover did not bracket the clipped cell")
+            allowed.extend(pointer_effects(before, after, nonce))
     require_no_extra_input(receiver, nonce, allowed)
     attempts = [json.loads(frame["text"]) for frame in wire if frame["direction"] == "sent"]
     actions = [msg["params"]["arguments"]["action"] for msg in attempts if msg.get("method") == "tools/call"
@@ -652,6 +746,8 @@ def replay_public(wire, receiver, trace, *, remaining=False):
         expected += ["double_click_row"]
         if not remaining:
             expected += ["right_click_row"] * 3
+        elif clipped:
+            expected += [CLIPPED["action"]] * len(CLIPPED_CASES)
     require(actions == expected, "a gesture was missing, replayed or added to the installed journey")
     if native:
         pending = original_gesture(wire, trace["cancelRequestId"], cancelled=True)
@@ -748,17 +844,17 @@ def replay_archive(output):
     require(stamp["scope"] == "grid-row-gestures" and stamp["card"] == "NCD-034" and stamp["productStatus"] == "NOT_QUALIFIED" and
             references in ([], ["wpf"]), "not original Grid gesture evidence")
     remaining = not references
-    schema = "grid-row-gestures/reveal-v1" if remaining else "grid-row-gestures/v2"
+    schemas = ("grid-row-gestures/reveal-v1", "grid-row-gestures/reveal-v2") if remaining else ("grid-row-gestures/v2",)
     for side in (("candidate",) if remaining else ("reference", "candidate")):
         label = "wpf-" + side
         trace = load(output / f"{label}-grid-gestures.json")
-        require(trace["schema"] == schema and trace["side"] == side and
+        require(trace["schema"] in schemas and trace["side"] == side and
                 drained(load(output / f"{label}-processes.json")),
                 "wrong installation or unnatural cleanup")
         wire = load(output / f"{label}-wire.json")
         receiver = journal(output / f"{label}-fixture-witnesses.jsonl")
         decoy = journal(output / f"{label}-decoy-witnesses.jsonl")
-        replay_public(wire, receiver, trace, remaining=remaining)
+        replay_public(wire, receiver, trace, decoy=decoy, remaining=remaining)
         if side == "candidate":
             replay_controls(wire, receiver, trace, decoy=decoy, remaining=remaining)
         replay_decoy(receiver, decoy, trace["nonce"])

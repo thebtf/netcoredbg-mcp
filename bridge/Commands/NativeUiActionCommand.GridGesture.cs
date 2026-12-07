@@ -12,6 +12,7 @@ internal sealed partial class NativeUiActionCommand
     private sealed record GridGesture(AutomationElement Grid, ActivationWindowPair Windows, GridCommands.OwnedRowBinding? InitialRow)
     {
         internal GridCommands.GestureTarget? Target { get; set; }
+        internal GridCommands.GestureClip? InitialClip { get; set; }
         internal JsonObject? Visibility { get; set; }
         internal bool RevealAttempted { get; set; }
     }
@@ -48,9 +49,7 @@ internal sealed partial class NativeUiActionCommand
             if (blocked is not null)
             {
                 if (!reveal || !GridCommands.CanRevealGesture(blocked)) return GestureBlocked(blocked);
-                var permit = GestureScope();
-                permit["lookupDigest"] = Digest(args);
-                return new JsonObject { ["status"] = RevealReady, [RevealWitness] = permit };
+                return PrepareReveal(args);
             }
             return PreparePointer(grid, row!, reveal);
         }
@@ -78,14 +77,15 @@ internal sealed partial class NativeUiActionCommand
             }
             GridCommands.GridReadScope NewRead() => scope!.Fresh();
             var result = GridCommands.RevealGestureRow(grid!, NewRead, Current, connected, _request.GridRequest!,
-                prepared.InitialRow, out dispatched, out var visible);
+                prepared.InitialRow, prepared.InitialClip, _hwnd, _process.Id, out dispatched, out var visible);
             prepared.Visibility = result;
             if (dispatched && (result is null || result["viewport_effect_unconfirmed"]?.GetValue<bool>() == true))
                 return GestureUnconfirmed(viewport: true);
             if (result is null || visible is not { } confirmed || NativeUiActionContract.ReadStatus(result) != "PASS")
                 return GestureSkipped("the requested row could not be revealed");
             if (!Current() || GridCommands.ResolveGestureRow(grid!, NewRead(), _request.GridRequest!, out var row) is not null ||
-                row is null || !GridCommands.MatchesRevealedGestureRow(row, confirmed) || !Current())
+                row is null || !GridCommands.MatchesRevealedGestureRow(row, confirmed) ||
+                prepared.InitialClip is { } clip && !clip.Interior.Row.Match.Element.Equals(row.Match.Element) || !Current())
                 return GestureSkipped("the revealed row changed before pointer preparation");
             return PreparePointer(grid!, row, readVisible: false);
         }
@@ -136,7 +136,8 @@ internal sealed partial class NativeUiActionCommand
             {
                 if (!TryLiveGrid(out var stillScope) ||
                     GridCommands.ResolveGestureRow(_gridGesture!.Grid, stillScope!, args, out var row) is not null || row is null) return false;
-                return GridCommands.PinGestureTarget(_gridGesture.Grid, NewScope(), row, args, _hwnd, _process.Id, target) is not null;
+                return GridCommands.InspectGestureTarget(_gridGesture.Grid, NewScope(), row, args, _hwnd, _process.Id,
+                    expected: target).Target is not null;
             }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -168,8 +169,16 @@ internal sealed partial class NativeUiActionCommand
             if (observed is not { } confirmed || !GridCommands.MatchesRevealedGestureRow(row, confirmed))
                 return GestureSkipped("the visible row could not be confirmed without scrolling");
         }
-        if (!TryLiveGrid(out var scope) ||
-            GridCommands.PinGestureTarget(grid, scope!, row, args, _hwnd, _process.Id) is not { } target)
+        if (!TryLiveGrid(out var scope)) return GestureSkipped("the original grid scope changed");
+        var inspected = GridCommands.InspectGestureTarget(grid, scope!, row, args, _hwnd, _process.Id,
+            inspectClip: readVisible, requiredCell: prepared.InitialClip?.Interior.Cell);
+        if (inspected.Clip is { } clip)
+        {
+            prepared.InitialClip = clip;
+            prepared.Visibility = null;
+            return PrepareReveal(args);
+        }
+        if (inspected.Target is not { } target)
             return GestureSkipped("the requested row or column has no admitted physical receiver");
         prepared.Target = target;
         var witness = GestureScope();
@@ -191,6 +200,13 @@ internal sealed partial class NativeUiActionCommand
         var ready = new JsonObject { ["status"] = "ready", [RowWitness] = witness };
         AttachVisibility(ready);
         return ready;
+    }
+
+    private JsonObject PrepareReveal(JsonObject args)
+    {
+        var permit = GestureScope();
+        permit["lookupDigest"] = Digest(args);
+        return new JsonObject { ["status"] = RevealReady, [RevealWitness] = permit };
     }
 
     private GridCommands.GridReadScope NewScope() => TryLiveGrid(out var scope) ? scope! :

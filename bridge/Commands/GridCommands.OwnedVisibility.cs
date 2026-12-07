@@ -24,7 +24,8 @@ public static partial class GridCommands
 
     private static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
         Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow,
-        bool allowMovement = true, Func<bool>? connected = null, bool alignRevealedRow = false)
+        bool allowMovement = true, Func<bool>? connected = null, bool alignRevealedRow = false,
+        Func<OwnedRowBinding, bool>? confirmInitialClip = null)
     {
         dispatched = false;
         visibleRow = null;
@@ -71,7 +72,7 @@ public static partial class GridCommands
                 RequireOwnedRowBinding(prepared, matches[0], gridId, newScope());
                 RequireCurrent();
             }
-            if (matches.Count == 1 && OwnedVisibilityIntersects(grid, matches[0].Element))
+            if (confirmInitialClip is null && matches.Count == 1 && OwnedVisibilityIntersects(grid, matches[0].Element))
             {
                 var binding = prepared ?? PinOwnedRow(matches[0], gridId, newScope(), rowIndex);
                 var current = RefreshTarget(binding);
@@ -91,7 +92,9 @@ public static partial class GridCommands
 
             Dictionary<string, OwnedVisibilitySelection>? selection = null;
             if (!allowMovement) return OwnedRowNotVisible(rowIndex, rowKey);
-            var scan = Search("current", 0);
+            var scan = confirmInitialClip is not null
+                ? new RowSearchResult(matches[0], null, new JsonArray())
+                : Search("current", 0);
             if (scan.Match is null && scan.Blocked is null)
                 scan = ScanForRowWithBoundedScroll(grid, rowIndex, rowKey, maxScrolls, Search, MoveViewport);
             RequireCurrent();
@@ -117,7 +120,8 @@ public static partial class GridCommands
             var target = attempted ? ConfirmAfterEffect(ConfirmTarget) : ConfirmTarget();
             phase = "scroll_item_pattern";
             // Focus on a clipped WPF cell can scroll the row between the two mouse downs.
-            var usedScrollItem = (alignRevealedRow || !OwnedVisibilityIntersects(grid, target.Element)) &&
+            var usedScrollItem = confirmInitialClip is not null ||
+                (alignRevealedRow || !OwnedVisibilityIntersects(grid, target.Element)) &&
                 target.Element.Patterns.ScrollItem.TryGetPattern(out _);
             if (usedScrollItem)
             {
@@ -127,6 +131,9 @@ public static partial class GridCommands
                 phase = "scroll_item_pattern";
                 if (!target.Element.Patterns.ScrollItem.TryGetPattern(out var item))
                     throw new OwnedVisibilityEvidenceException("scroll_item_pattern_unavailable");
+                if (confirmInitialClip is not null &&
+                    !confirmInitialClip(new OwnedRowBinding(target, targetBinding.Id, targetBinding.LogicalIndex)))
+                    throw new OwnedVisibilityEvidenceException("original_viewport_clip_changed");
                 Dispatch("scroll_item", item.ScrollIntoView);
             }
 
