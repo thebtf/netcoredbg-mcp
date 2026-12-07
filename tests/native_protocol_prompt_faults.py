@@ -1,4 +1,4 @@
-"""Bind installed investigate examples to four owned, immutable console fault episodes."""
+"""Bind installed investigate examples to owned console fault episodes."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from . import native_protocol_active as active
 from .native_inspection_oracle import frame_coordinates
 from .native_inspection_runner import data, tool_body
 from .native_install_runner import require, sha256
+from .native_protocol_content import INVESTIGATE_NULL_NEW
+from .native_protocol_prompt_build import _build_data
 from .native_protocol_prompt_examples import same_source
 from .native_protocol_prompt_exception import console_text, locals_reference, observe_exit, require_exit, stop
 
@@ -27,6 +29,8 @@ BRANCHES = {
     "crash": ("crash", "App Crash Investigation"),
     "cancellation": ("OperationCanceledException", "TaskCanceledException / OperationCanceledException Investigation"),
 }
+NULL_ASSIGNMENT = b"object? suspect = FindSuspect(); // NULL_ASSIGNMENT"
+NULL_REPAIR = b"object? suspect = new object(); // NULL_ASSIGNMENT"
 CONTEXT = "get_exception_context()"
 VARIABLES = "get_variables(variables_reference=...)"
 CONTEXT_STEP = "Quick context (one call)"
@@ -54,6 +58,9 @@ SECTIONS = {
     ),
     "cancellation": ((f"1: {CONTEXT_STEP}", {"context": CONTEXT}), (f"2: {DEEPER}", {"variables": VARIABLES})),
 }
+NULL_LIVE_SECTIONS = (*SECTIONS["null"][:-1],
+                      ("5: Verify fix", {"rebuild": "restart_debug(rebuild=True)",
+                                         "resume-fixed": "continue_execution()"}))
 CRASH_LIVE_SETUP = "1: Start and configure the debug session"
 CRASH_LIVE_SECTIONS = (
     (CRASH_LIVE_SETUP, {"launch": 'start_debug(program="...", build_project="...", stop_at_entry=True)',
@@ -88,6 +95,10 @@ def prompt_bindings(exchange, episode):
     result = {}
     sections = (CRASH_LIVE_SECTIONS if episode == "crash"
                 and f"### Step {CRASH_LIVE_SETUP}" in lines[start:end] else SECTIONS[episode])
+    if episode == "null" and "restart_debug(rebuild=True)" in lines[start:end]:
+        require("\n".join(lines[start:end]).count(INVESTIGATE_NULL_NEW) == 1,
+                "Null guide must explain the exact source repair and same-input check")
+        sections = NULL_LIVE_SECTIONS
     for step, examples in sections:
         heading = f"### Step {step}"
         require(lines.count(heading) == 1 and heading in lines[start:end], f"Wrong investigation step: {heading}")
@@ -165,7 +176,7 @@ def verify_prompt_bindings(records, report):
             require(args["program"] == handles["program"] and args["build_project"] == handles["build_project"]
                     and args["stop_at_entry"] is True and args["pre_build"] is False, "Crash launch left the owned setup")
         else:
-            expected = {"restart": {"rebuild": False}, "dispose-breakpoint": {"function_name": "Dispose"},
+            expected = {"restart": {"rebuild": False}, "rebuild": {"rebuild": True}, "dispose-breakpoint": {"function_name": "Dispose"},
                         "idle-filter": {"filters": ["all"]}, "active-filter-setup": {"filters": ["all"]},
                         "tail": {"lines": 50}}.get(label, {})
             require(args == expected, f"Unexpected parameters for fault example {label}")
@@ -173,7 +184,18 @@ def verify_prompt_bindings(records, report):
         requests = (row for row in records.values() if row["request"]["method"] == "tools/call")
         require(min(requests, key=lambda row: row["sent"])["request"]["id"] == bindings["idle-filter"]["toolRequestId"],
                 "Crash pre-launch filter was not the first tool call")
+    if "mutation" in bindings:
+        refusals = [gap["reply"] for gap in report["gaps"] if gap["kind"] == "reference-mutation-refused"]
+        if refusals:
+            reply = tool_body(records[bindings["mutation"]["toolRequestId"]]["response"])
+            require(refusals == [reply] and is_refusal(reply) and "resume-fixed" not in bindings,
+                    "Historical mutation refusal does not match the original reply")
     return len(bindings)
+
+
+def repaired_null_source(raw):
+    require(raw.count(NULL_ASSIGNMENT) == 1, "Expected one diagnosed assignment in the staged source")
+    return raw.replace(NULL_ASSIGNMENT, NULL_REPAIR)
 
 
 def is_refusal(body):
@@ -207,6 +229,15 @@ def journal_rows(path, nonce, owner, *, closed):
     return rows
 
 
+def require_output(body, nonce, rows):
+    output = data(body)["output"]
+    require(isinstance(output, str), "Missing actual debugger output")
+    prefix = f"NCD043:{nonce}:"
+    wanted = [f"{prefix}{row['pid']}:{row['birthUnixTicks']}:{row['phase']}" for row in rows]
+    actual = [line for line in output.splitlines() if line.startswith(prefix)]
+    require(actual == wanted, "MCP output does not match the independently journaled fixture lifetime")
+
+
 class Episode:
     def __init__(self, wire, workspace, source, program, project, family, episode):
         self.wire, self.family, self.episode = wire, family, episode
@@ -233,17 +264,17 @@ class Episode:
         response = await self.wire.response(key)
         self.anchors = prompt_bindings({"request": json.loads(self.wire.frames[start]["text"]),
                                         "response": response}, self.episode)
+        if self.episode == "null":
+            require("rebuild" in self.anchors, "The frozen null example is archive-only")
         if self.episode == "dispose":
             return
         catalog, _, _ = await self.wire.catalog("tools/list", "tools", "name")
-        for tool in ("get_variables", "set_variable") if self.episode == "null" else ("get_variables",):
-            schema = catalog[tool]["inputSchema"]["properties"]
-            printed = next(("ref" if "(ref=" in anchor["literal"] else "variables_reference"
-                            for anchor in self.anchors.values() if anchor["literal"].startswith(tool + "(")), None)
-            require(printed is not None, f"No rendered reference for {tool}")
-            issued = printed if printed in schema else "variables_reference"
-            require(issued in schema, f"Installed schema has no usable reference argument for {tool}")
-            self.ref_args[tool] = issued
+        tool = "get_variables"
+        schema = catalog[tool]["inputSchema"]["properties"]
+        printed = "ref" if "(ref=" in self.anchors["variables"]["literal"] else "variables_reference"
+        issued = printed if printed in schema else "variables_reference"
+        require(issued in schema, f"Installed schema has no usable reference argument for {tool}")
+        self.ref_args[tool] = issued
 
     async def call(self, label, name, /, *, credit=None, handles=None, **args):
         anchor = self.anchors[credit] if credit is not None else None
@@ -304,7 +335,8 @@ class Episode:
                                     build_configuration="Debug", pre_build=False, stop_at_entry=True, env=env,
                                     handles={"program": str(self.program), "build_project": str(self.project)} if credit else None)
         else:
-            reply = await self.call("restart", "restart_debug", credit="restart", rebuild=False)
+            label = "rebuild" if lifetime == "rebuilt" else "restart"
+            reply = await self.call(label, "restart_debug", credit=label, rebuild=lifetime == "rebuilt")
         if lifetime == "replacement" and is_refusal(reply):
             self.report["gaps"].append({"kind": "false-restart-refused", "reply": reply})
             return None
@@ -407,12 +439,7 @@ class Episode:
         return current, stack_label, frame
 
     async def output(self, label, rows, *, credit=None):
-        output = data(await self.call(label, "get_output_tail", credit=credit, lines=50))["output"]
-        require(isinstance(output, str), "Missing actual debugger output")
-        prefix = f"NCD043:{self.nonce}:"
-        wanted = [f"{prefix}{row['pid']}:{row['birthUnixTicks']}:{row['phase']}" for row in rows]
-        actual = [line for line in output.splitlines() if line.startswith(prefix)]
-        require(actual == wanted, "MCP output does not match the independently journaled fixture lifetime")
+        require_output(await self.call(label, "get_output_tail", credit=credit, lines=50), self.nonce, rows)
 
     async def natural_exit(self, reply, last_label, last_stop, *, fatal=False):
         if fatal:
@@ -425,7 +452,7 @@ class Episode:
                 reply = await self.call(last_label, "continue_execution")
         require(reply.get("state") == "terminated" and reply.get("timed_out") is False,
                 f"No debugger-observed natural termination: {reply}")
-        lifetime = "replacement" if self.episode == "null" else "original"
+        lifetime = "rebuilt" if self.episode == "null" else "original"
         owner = self.owners[lifetime]
         exit_record = await observe_exit(owner)
         require_exit(exit_record, owner, "Natural termination did not retire the original fixture birth")
@@ -479,33 +506,35 @@ class Episode:
         current = await self.movement_stop("past-assignment", move, "replacement", current, "step")
         frames = await self.stack("pre-dereference-stack", "past-assignment")
         require(self.at(frames[0], "Dereference", self.markers["NULL_BEFORE_USE"]), "Step did not execute only the assignment")
-        ref, before = await self.variables("pre-dereference", "pre-dereference-stack", frames[0])
+        _, before = await self.variables("pre-dereference", "pre-dereference-stack", frames[0])
         require(self.value(before, "suspect") == "null", "Fresh assignment did not yield null")
         await self.output("replacement-ready-output", self.rows("replacement", ("null-ready",)))
-        arg = self.ref_args["set_variable"]
-        reply = await self.call("mutation", "set_variable", credit="mutation", name="suspect", value="new object()",
-            handles={arg: {"requestId": self.report["calls"]["pre-dereference-scopes"], "value": ref}}, **{arg: ref})
+        removed = data(await self.call("clear-assignment", "clear_breakpoints", file=str(self.source)))
+        require(removed.get("removed") == 1, "The diagnostic assignment breakpoint was not removed")
+        rows = self.rows("replacement", ("null-ready",))
+        require(self.hashes() == self.report["staging"], "Diagnosis changed the staged inputs")
+        self.source.write_bytes(repaired_null_source(self.source.read_bytes()))
         label, live = await self.state()
-        require(stop(live, "step", current[0]) == current, "Reference assignment changed the original pre-dereference stop")
-        self.report["checkpoints"]["past-assignment"]["postMutationStateRequestId"] = self.report["calls"][label]
-        self.rows("replacement", ("null-ready",))
-        if is_refusal(reply):
-            self.report["gaps"].append({"kind": "reference-mutation-refused", "reply": reply})
-            self.report["unobserved"].append("resume-fixed")
-            return
-        data(reply, state="stopped")
-        _, after = await self.variables("post-mutation", "pre-dereference-stack", frames[0])
-        if self.value(after, "suspect") in ("null", ""):
-            self.report["gaps"].append({"kind": "reference-mutation-not-observed", "reply": reply})
-            self.report["unobserved"].append("resume-fixed")
-            return
+        require(stop(live, "step", current[0]) == current, "The diagnostic lifetime moved before the rebuild")
+        repair = self.report["repair"] = {"beforeRestart": self.hashes(),
+                                          "heldStateRequestId": self.report["calls"][label]}
+
+        rebuilt = await self.enter("rebuilt")
+        previous = self.owners["replacement"]
+        retired = await observe_exit(previous)
+        require_exit(retired, previous, "Rebuild did not retire the diagnostic lifetime")
+        repair["retiredDiagnostic"] = retired
+        identities = {(owner["pid"], owner["createTime"]) for owner in self.owners.values()}
+        require(len(identities) == 3 and self.rows("replacement", ("null-ready",), closed=True) == rows,
+                "The rebuild reused an earlier lifetime or the diagnostic fixture advanced")
+        diagnostics = await self.call("rebuild-diagnostics", "get_build_diagnostics")
+        _build_data(diagnostics, self.project, success=True)
+        repair["rebuilt"] = self.hashes()
+        require(repair["rebuilt"]["assembly"] != self.report["staging"]["assembly"],
+                "The rebuilt lifetime did not use a different DLL")
         resumed = await self.call("resume-fixed", "continue_execution", credit="resume-fixed")
-        if resumed.get("state") == "stopped" and resumed.get("reason") == "exception":
-            await self.exception("resume-fixed", resumed, "replacement", current)
-            self.rows("replacement", PREFIX["null"])
-            self.report["gaps"].append({"kind": "null-recurred-after-reference-mutation"})
-            return
-        await self.natural_exit(resumed, "resume-fixed", current)
+        await self.natural_exit(resumed, "resume-fixed", rebuilt)
+        await self.output("rebuilt-output", self.report["journals"]["rebuilt"]["rows"])
 
     async def dispose_restart(self):
         reply = await self.call("dispose-breakpoint", "add_function_breakpoint", credit="dispose-breakpoint",
@@ -560,6 +589,7 @@ class Episode:
         if self.episode == "null":
             _, values = await self.variables("throw-locals", stack, frame, credited=True)
             require(self.value(values, "suspect") == "null", "Original dereference did not inspect null")
+            await self.output("original-throw-output", rows)
             await self.null_restart()
         elif self.episode == "dispose":
             await self.dispose_restart()
@@ -611,8 +641,9 @@ async def exercise(wire, workspace, source, program, project, family, episode) -
         if "staging" in probe.report:
             try:
                 probe.report["finalStaging"] = probe.hashes()
-                if probe.report["finalStaging"] != probe.report["staging"]:
-                    probe.report["stagingFailure"] = "Staged fault fixture changed"
+                expected = probe.report.get("repair", {}).get("rebuilt", probe.report["staging"])
+                if probe.report["finalStaging"] != expected:
+                    probe.report["stagingFailure"] = "Staged fault fixture changed outside its recorded rebuild"
             except OSError as error:
                 probe.report["stagingFailure"] = str(error)
         bound_or_unobserved = set(probe.bound) | set(probe.report["unobserved"])

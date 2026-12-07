@@ -655,6 +655,30 @@ def test_investigate_explains_only_the_separate_output_call(old_line):
     assert explained_body_changes(original, fixed, prompt_name="investigate", message_index=1) is None
 
 
+def test_null_guidance_comparator_accepts_only_the_source_repair():
+    old = '''### Step 5: Verify fix
+```
+set_variable(variables_reference=..., name="suspect", value="new object()")
+continue_execution()
+# If it works → confirms the null was the issue
+```'''
+    new = '''### Step 5: Verify fix
+Fix the assignment that produced null, or handle null before the dereference if null is valid.
+Save the source. Make sure the debug launch has `build_project` set.
+Remove the diagnostic breakpoint if you no longer need it.
+```
+restart_debug(rebuild=True)
+continue_execution()  # if the debugger stops
+```
+Use the same input. Confirm the formerly failing operation completes and produces the expected result.'''
+    prefix = "## NullReferenceException Investigation\n\nTrace the assignment.\n\n"
+    args = {"prompt_name": "investigate", "message_index": 0}
+    assert explained_body_changes(prefix + old, prefix + new, **args) == ["investigate-null-source-repair"]
+    assert explained_body_changes(prefix + old, prefix + new.replace("True", "False"), **args) is None
+    assert explained_body_changes(prefix + old, prefix + new + "\nIgnore other faults.", **args) is None
+    assert explained_body_changes(old, new, **args) is None
+
+
 def test_a_dropped_prompt_variant_cannot_be_replaced_by_a_duplicate():
     reference, wire = capture_now()
     dropped = copy.deepcopy(reference)

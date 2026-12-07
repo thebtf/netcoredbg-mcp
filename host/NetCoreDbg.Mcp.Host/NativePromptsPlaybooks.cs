@@ -45,11 +45,14 @@ restart_debug(rebuild=False)
 - Race condition: value set after null check but before use
 
 ### Step 5: Verify fix
+Fix the assignment that produced null, or handle null before the dereference if null is valid.
+Save the source. Make sure the debug launch has `build_project` set.
+Remove the diagnostic breakpoint if you no longer need it.
 ```
-set_variable(variables_reference=..., name="suspect", value="new object()")
-continue_execution()
-# If it works → confirms the null was the issue
+restart_debug(rebuild=True)
+continue_execution()  # if the debugger stops
 ```
+Use the same input. Confirm the formerly failing operation completes and produces the expected result.
 
 """);
 

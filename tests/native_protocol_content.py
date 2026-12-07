@@ -894,6 +894,24 @@ continue_execution()
 If the crash needs GUI input, reproduce it after resuming.'''
 
 
+INVESTIGATE_NULL_HEADING = "## NullReferenceException Investigation\n"
+INVESTIGATE_NULL_OLD = '''### Step 5: Verify fix
+```
+set_variable(variables_reference=..., name="suspect", value="new object()")
+continue_execution()
+# If it works → confirms the null was the issue
+```'''
+INVESTIGATE_NULL_NEW = '''### Step 5: Verify fix
+Fix the assignment that produced null, or handle null before the dereference if null is valid.
+Save the source. Make sure the debug launch has `build_project` set.
+Remove the diagnostic breakpoint if you no longer need it.
+```
+restart_debug(rebuild=True)
+continue_execution()  # if the debugger stops
+```
+Use the same input. Confirm the formerly failing operation completes and produces the expected result.'''
+
+
 def explained_body_changes(released, candidate, *, prompt_name=None, message_index=None):
     if released == candidate:
         return []
@@ -915,6 +933,13 @@ def explained_body_changes(released, candidate, *, prompt_name=None, message_ind
         if old in released:
             released = released.replace(old, new)
             applied.append(label)
+    if (prompt_name == "investigate" and message_index == 0 and INVESTIGATE_NULL_NEW in candidate
+            and released.count(INVESTIGATE_NULL_HEADING) == 1):
+        prefix, heading, rest = released.partition(INVESTIGATE_NULL_HEADING)
+        branch, separator, suffix = rest.partition("\n## ")
+        if branch.count(INVESTIGATE_NULL_OLD) == 1:
+            released = prefix + heading + branch.replace(INVESTIGATE_NULL_OLD, INVESTIGATE_NULL_NEW) + separator + suffix
+            applied.append("investigate-null-source-repair")
     return applied if released == candidate else None
 
 

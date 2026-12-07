@@ -27,6 +27,7 @@ from .native_protocol_prompt_examples import same_source
 
 JOURNEY = "prompt-remaining-console"
 COUNT_CASE = "literal-count"
+NULL_CASE = "null"
 CONSOLE_CASES = ("movement", "values", "trace", "rebuild", "compiler-correction", *faults.EPISODES)
 SIDES = {"candidate", "reference"}
 
@@ -711,12 +712,16 @@ def verify_fault(capture, before):
     if report["unobserved"]:
         gaps.append({"kind": "unobserved-literals", "examples": report["unobserved"]})
     paths = {"source": "Program.cs", "project": f"{faults.FIXTURE}.csproj", "assembly": f"{faults.FIXTURE}.dll"}
+    after = capture / "after"
+    repair = report.get("repair")
     for kind, name in paths.items():
-        require(sha256(before / name) == sha256(capture / "after" / name) == report["staging"][kind],
-                "The supposed immutable exception fixture changed")
+        require(sha256(before / name) == report["staging"][kind], f"Wrong seeded exception fixture {kind}")
+        if repair is None:
+            require(sha256(after / name) == report["staging"][kind], "The immutable exception fixture changed")
     require(faults.marker_lines(before / "Program.cs") == report["markers"], "Wrong staged exception markers")
     count = faults.verify_prompt_bindings(records, report)
     identities = {(row["pid"], row["birth"]) for row in observation["cleanup"]["observed"] if row["target"]}
+    journals = {}
     for name, owner in report["lifetimes"].items():
         require((owner["pid"], owner["createTime"]) in identities, "The recorded exception lifetime was not observed")
         expected = report["journals"].get(name)
@@ -726,7 +731,121 @@ def verify_fault(capture, before):
         filename = Path(expected["file"]).name
         rows = faults.journal_rows(capture / filename, report["nonce"], owner, closed=True)
         require(rows[:len(expected["rows"])] == expected["rows"], "The archived fault movement does not match its original witness")
+        journals[name] = rows
+    if repair is not None:
+        require(not gaps and observation["side"] == "candidate" and report["episode"] == "null",
+                f"The native null repair is incomplete: {gaps}")
+        verify_null_artifacts(before, after, paths, report)
+        verify_null_rebuild(records, report, identities, journals)
+        return {"recordedExamples": count, "lifetimes": report["lifetimes"], "gaps": [], "outcome": "source-repaired"}
     return {"recordedExamples": count, "lifetimes": report["lifetimes"], "gaps": gaps}
+
+
+def verify_null_artifacts(before, after, paths, report):
+    repair = report["repair"]
+    staged = report["staging"]
+    edited = (after / paths["source"]).read_bytes()
+    require(edited == faults.repaired_null_source((before / paths["source"]).read_bytes()),
+            "The rebuild edited more than the diagnosed assignment")
+    observed = {kind: sha256(after / name) for kind, name in paths.items()}
+    require(observed["source"] != staged["source"] and observed["assembly"] != staged["assembly"]
+            and observed["project"] == staged["project"]
+            and repair["beforeRestart"] == {**staged, "source": observed["source"]}
+            and repair["rebuilt"] == report["finalStaging"]
+            and all(repair["rebuilt"][kind] == digest for kind, digest in observed.items()),
+            "The restart does not prove a rebuild of the edited source with the same project")
+
+
+def verify_null_rebuild(records, report, identities, journals):
+    owners, calls, points = report["lifetimes"], report["calls"], report["checkpoints"]
+    require(set(owners) == journals.keys() == {"original", "replacement", "rebuilt"}
+            and identities == {(owner["pid"], owner["createTime"]) for owner in owners.values()}
+            and len(identities) == 3, "Null repair needs exactly three independently observed lifetimes")
+    for name, phases in (("original", faults.PREFIX["null"]), ("replacement", ("null-ready",)),
+                         ("rebuilt", faults.NORMAL["null"])):
+        require(tuple(row["phase"] for row in journals[name]) == phases, f"Wrong closed journal for {name}")
+
+    def raw(label, operation, args=None):
+        entry = records[calls[label]]
+        requested(entry, operation, args)
+        return entry
+
+    def stopped(checkpoint, reason, lifetime):
+        point = points[checkpoint]
+        entry = records[point["stateRequestId"]]
+        requested(entry, "get_debug_state", {})
+        status = faults.stop(tool_body(entry), reason, owners[lifetime]["pid"])
+        require(point["lifetime"] == lifetime and status[1:] == (point["threadId"], point["lastStopAt"]),
+                f"Null checkpoint does not match its raw stop: {checkpoint}")
+        return entry, status
+
+    launch = raw("launch", "start_debug")["request"]["params"]["arguments"]
+    require(not any(row["request"].get("params", {}).get("name") == "set_variable"
+                    for row in records.values() if row["request"]["method"] == "tools/call"),
+            "A debugger mutation cannot prove the null source repair")
+    require(launch["stop_at_entry"] is True and launch["pre_build"] is False
+            and launch["env"]["NCD043_FAULT_MODE"] == "null" and launch["env"]["NCD043_FAULT_NONCE"] == report["nonce"],
+            "Null repair did not use the original staged input")
+    throw, _ = stopped("reach-throw", "exception", "original")
+    context = raw("reach-throw-context", "get_exception_context", {})
+    details = inspection.data(tool_body(context), state="stopped")["exception"]["details"]
+    require(details["fullTypeName"] == "System.NullReferenceException", "Original fixture did not stop at the null throw")
+    original_output = raw("original-throw-output", "get_output_tail", {"lines": 50})
+    diagnose = raw("restart", "restart_debug", {"rebuild": False})
+    assignment = raw("assignment", "add_breakpoint")
+    source = assignment["request"]["params"]["arguments"]["file"]
+    for checkpoint, marker in (("reach-throw", "NULL_THROW"), ("past-assignment", "NULL_BEFORE_USE")):
+        stack = records[points[checkpoint]["stackRequestId"]]
+        requested(stack, "get_call_stack", {})
+        frame = inspection.data(tool_body(stack), state="stopped")["frames"][0]
+        location = frame["source"]
+        if isinstance(location, dict):
+            location = location["path"]
+        require(frame["line"] == report["markers"][marker] and same_source(location, source)
+                and frame["name"].partition("(")[0] == f"{faults.FIXTURE}.Program.Dereference",
+                f"Null checkpoint missed the diagnosed dereference: {checkpoint}")
+    faults.require_output(tool_body(original_output), report["nonce"], journals["original"])
+    diagnostic, step = stopped("past-assignment", "step", "replacement")
+    held = records[report["repair"]["heldStateRequestId"]]
+    requested(held, "get_debug_state", {})
+    require(faults.stop(tool_body(held), "step", owners["replacement"]["pid"]) == step,
+            "Diagnostic fixture left the stopped assignment before the rebuild")
+    rebuild = raw("rebuild", "restart_debug", {"rebuild": True})
+    entry, _ = stopped("rebuilt-entry", "entry", "rebuilt")
+    diagnostics = raw("rebuild-diagnostics", "get_build_diagnostics", {})
+    build._build_data(tool_body(diagnostics), launch["build_project"], success=True)
+    resumed = raw("resume-fixed", "continue_execution", {})
+    output = raw("rebuilt-output", "get_output_tail", {"lines": 50})
+    retired = raw("retire", "stop_debug", {})
+    require(throw["received"] < context["sent"] < original_output["sent"] < diagnose["sent"]
+            and diagnose["received"] < diagnostic["sent"] < held["sent"] < rebuild["sent"]
+            and rebuild["received"] < entry["sent"] < diagnostics["sent"] < resumed["sent"]
+            and resumed["received"] < output["sent"] < retired["sent"]
+            and retired["received"] == max(row["received"] for row in records.values()),
+            "Null proof detached the observed operation from its restart or retirement")
+    for label, exchange in (("rebuild", rebuild), ("resume-fixed", resumed)):
+        require(report["promptBindings"][label]["toolRequestId"] == exchange["request"]["id"],
+                f"Null outcome is not tied to the rendered {label} call")
+    require(inspection.data(tool_body(rebuild))["success"] is True, "Rebuild was not acknowledged")
+    result = tool_body(resumed)
+    natural = report["naturalExit"]
+    code = result.get("exit_code")
+    if natural["exitCodeRequestId"] != resumed["request"]["id"]:
+        status = records[natural["exitCodeRequestId"]]
+        requested(status, "get_debug_state", {})
+        require(resumed["received"] < status["sent"] < output["sent"], "Exit code came from another operation")
+        code = inspection.data(tool_body(status), state="terminated")["exitCode"]
+    require(result["state"] == "terminated" and result["timed_out"] is False and type(code) is int
+            and code == natural["code"] == 0 and natural["lifetime"] == "rebuilt"
+            and natural["requestId"] == resumed["request"]["id"], "Repaired fixture did not exit normally")
+    faults.require_output(tool_body(output), report["nonce"], journals["rebuilt"])
+    require(inspection.data(tool_body(retired), state="idle")["success"] is True
+            and report["retirement"]["requestId"] == retired["request"]["id"], "Null family retirement was not acknowledged")
+    faults.require_exit(report["retiredOriginal"], owners["original"], "Original throw lifetime was not retired")
+    faults.require_exit(report["repair"]["retiredDiagnostic"], owners["replacement"], "Diagnostic lifetime was not retired")
+    faults.require_exit(natural, owners["rebuilt"], "Rebuilt lifetime was not retired by its normal exit")
+    for name, owner in owners.items():
+        faults.require_exit(report["retirement"]["exits"][name], owner, f"Fixture survived retirement: {name}")
 
 
 async def capture_remaining(checkout, work, output, adapter, peers, extra_env, selection):
@@ -746,7 +865,8 @@ async def capture_remaining(checkout, work, output, adapter, peers, extra_env, s
             continue
         try:
             result[label] = await capture_mutable_fixture(
-                checkout, work, output, adapter, peers, label=label, fixture=faults.FIXTURE,
+                checkout, work, output, adapter,
+                {"candidate": peers["candidate"]} if label == NULL_CASE else peers, label=label, fixture=faults.FIXTURE,
                 exercise=partial(faults.exercise, episode=label), extra_env=extra_env, verify=verify_fault,
             )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -758,12 +878,15 @@ def require_remaining(result, selection=CONSOLE_CASES):
     require(result.keys() == set(selection), "Missing or unexpected console journey outcomes")
     errors = []
     for label, pair_result in result.items():
-        if pair_result.keys() != SIDES:
+        expected_sides = {"candidate"} if label == NULL_CASE else SIDES
+        if pair_result.keys() != expected_sides:
             errors.append(f"{label}: {pair_result.get('stagingError', 'missing peer evidence')}")
             continue
         for side, row in pair_result.items():
             if "error" in row:
                 errors.append(f"{label}/{side}: {row['error']}")
+            if label == NULL_CASE and (row.get("outcome") != "source-repaired" or row.get("gaps")):
+                errors.append(f"{label}/{side}: no verified source repair: {row.get('gaps', [])}")
             if label == COUNT_CASE and (row.get("outcome") != "observed" or row.get("cleanup") != "clean"):
                 errors.append(f"{label}/{side}: {row.get('outcome', 'inconclusive')}, cleanup={row.get('cleanup', 'unknown')}")
     require(not errors, "; ".join(errors))

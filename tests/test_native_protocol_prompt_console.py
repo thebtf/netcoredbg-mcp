@@ -8,6 +8,7 @@ import pytest
 from .native_protocol_prompt_build import CYCLE, prompt_bindings as build_bindings
 from . import native_protocol_prompt_console as console
 from .native_install_runner import sha256
+from .native_protocol_content import INVESTIGATE_NULL_NEW, INVESTIGATE_NULL_OLD
 from .native_protocol_prompt_console import COUNT_CASE, CONSOLE_CASES, exchanges, requested, require_remaining, tool_body, verify_count
 from .native_protocol_prompt_faults import prompt_bindings as fault_bindings, prompt_params
 from .native_protocol_prompt_movement import ARITHMETIC, PROMPTS, bound_params, prompt_bindings
@@ -291,6 +292,85 @@ get_output()  # check for native crash messages
     assert examples["no-exception-output"]["literal"] == "get_output()"
 
 
+def test_null_render_binds_rebuild_and_preserves_the_archived_mutation_literal():
+    prefix = """# Investigation Plan: NullReferenceException
+
+App type: console
+
+## NullReferenceException Investigation
+
+### Step 1: Quick context (one call)
+```
+get_exception_context()
+```
+
+### Step 2: Deeper investigation (if needed)
+```
+get_scopes(frame_id=...)
+get_variables(variables_reference=...)
+```
+
+### Step 3: Trace the null backwards
+```
+add_breakpoint(file="...", line=<assignment_line>)
+restart_debug(rebuild=False)
+```
+
+"""
+    params = {"id": 8, "method": "prompts/get", "params": prompt_params("null")}
+
+    def bind(step):
+        message = {"role": "user", "content": {"type": "text", "text": prefix + step}}
+        return fault_bindings({"request": params, "response": {"id": 8, "result": {"messages": [message]}}}, "null")
+
+    archived = bind(INVESTIGATE_NULL_OLD.replace("variables_reference=", "ref="))
+    assert archived["mutation"]["literal"] == 'set_variable(ref=..., name="suspect", value="new object()")'
+    current = bind(INVESTIGATE_NULL_NEW)
+    assert "mutation" not in current
+    assert current["restart"]["literal"] == "restart_debug(rebuild=False)"
+    assert current["rebuild"]["literal"] == "restart_debug(rebuild=True)"
+    assert current["restart"]["line"] < current["rebuild"]["line"] < current["resume-fixed"]["line"]
+    with pytest.raises(ValueError, match="same-input check"):
+        bind(INVESTIGATE_NULL_NEW.replace("Use the same input.", "Use different input."))
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("extra-edit", "more than the diagnosed assignment"),
+    ("stale-assembly", "does not prove a rebuild"),
+    ("project-change", "does not prove a rebuild"),
+    ("early-build", "does not prove a rebuild"),
+])
+def test_null_replay_rejects_wrong_rebuild_bytes(tmp_path, change, reason):
+    before, after = (tmp_path / name for name in ("before", "after"))
+    before.mkdir()
+    after.mkdir()
+    paths = {"source": "Program.cs", "assembly": "fixture.dll", "project": "fixture.csproj"}
+    source = b"    object? suspect = FindSuspect(); // NULL_ASSIGNMENT\r\n    witness.Write(\"normal-exit\");\r\n"
+    repaired = source.replace(b"FindSuspect()", b"new object()")
+    seeded = {"source": source, "assembly": b"seeded DLL", "project": b"unchanged project"}
+    for key, raw in seeded.items():
+        (before / paths[key]).write_bytes(raw)
+    for key, raw in (seeded | {"source": repaired, "assembly": b"rebuilt DLL"}).items():
+        (after / paths[key]).write_bytes(raw)
+    staged = {key: sha256(before / path) for key, path in paths.items()}
+    rebuilt = {key: sha256(after / path) for key, path in paths.items()}
+    report = {"staging": staged, "finalStaging": rebuilt, "repair": {
+        "beforeRestart": {**staged, "source": rebuilt["source"]}, "rebuilt": rebuilt,
+    }}
+    console.verify_null_artifacts(before, after, paths, report)
+
+    if change == "early-build":
+        report["repair"]["beforeRestart"]["assembly"] = rebuilt["assembly"]
+    else:
+        key, raw = {"extra-edit": ("source", repaired + b"// unrelated"),
+                    "stale-assembly": ("assembly", seeded["assembly"]),
+                    "project-change": ("project", b"changed project")}[change]
+        (after / paths[key]).write_bytes(raw)
+        rebuilt[key] = sha256(after / paths[key])
+    with pytest.raises(ValueError, match=reason):
+        console.verify_null_artifacts(before, after, paths, report)
+
+
 def count_capture(tmp_path, *, side="candidate", changed=""):
     capture = tmp_path / side
     capture.mkdir()
@@ -380,6 +460,21 @@ def test_literal_count_selection_runs_no_other_console_case(tmp_path, monkeypatc
     require_remaining(result, (COUNT_CASE,))
 
 
+def test_null_replay_never_dispatches_the_frozen_reference_case(monkeypatch):
+    async def capture(_checkout, _work, _output, _adapter, peers, *, label, **_options):
+        assert label == console.NULL_CASE
+        return {side: {"outcome": "source-repaired", "gaps": []} for side in peers}
+
+    monkeypatch.setattr(console, "capture_mutable_fixture", capture)
+    selection = (console.NULL_CASE,)
+    result = asyncio.run(console.capture_remaining(None, None, None, None,
+                         {"candidate": None, "reference": None}, None, selection))
+    require_remaining(result, selection)
+    result["null"]["candidate"] = {"gaps": [{"kind": "reference-mutation-refused"}]}
+    with pytest.raises(ValueError, match="no verified source repair"):
+        require_remaining(result, selection)
+
+
 def test_historical_performance_replay_keeps_its_array_operand(tmp_path):
     capture, _ = count_capture(tmp_path)
     records = exchanges(json.loads((capture / "frames.json").read_bytes()))
@@ -389,6 +484,7 @@ def test_historical_performance_replay_keeps_its_array_operand(tmp_path):
 def test_consolidated_console_diagnostic_does_not_conflate_recorded_gaps_with_missing_peers():
     record = {label: {side: {"recordedExamples": 2, "gaps": []} for side in ("candidate", "reference")}
               for label in CONSOLE_CASES}
+    record["null"] = {"candidate": {"outcome": "source-repaired", "gaps": []}}
     record["crash"]["candidate"]["gaps"] = [{"kind": "idle-crash-filter-refused"}]
     require_remaining(record)
     selected = {"crash": record["crash"]}

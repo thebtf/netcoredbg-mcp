@@ -953,6 +953,8 @@ def prompt_pagination_observation(records, *, catalog_guidance=False):
             if symptom == "crash":
                 required.add("investigate-crash-launch-first")
             allowed = required | {"get-variables-argument", "set-variable-argument"}
+            if symptom == "NullReferenceException":
+                allowed.add("investigate-null-source-repair")
             if changes is not None and required <= set(changes) <= allowed:
                 row["documentedChanges"] = changes
             else:
@@ -1177,7 +1179,7 @@ def main() -> None:
                         prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.FUNCTION_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_exception.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
-                        prompt_console.JOURNEY: len(SIDES) * len(args.console_case)}[args.journey],
+                        prompt_console.JOURNEY: len(SIDES) * len(args.console_case) - (prompt_console.NULL_CASE in args.console_case)}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)
