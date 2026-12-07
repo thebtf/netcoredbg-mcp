@@ -259,6 +259,7 @@ async def exercise_directory_poll(call, project: Path, evidence: Path):
 
 async def exercise_declared_diagnostics(peer, project: Path, archive: Path, record: dict) -> None:
     from . import native_smoke_plan_files as smoke
+    from .native_smoke_probe_profiles import admission_hints_error
     from .native_smoke_state_matrix import watch_relative_payloads
 
     cwd = project / "consumer"
@@ -312,10 +313,8 @@ async def exercise_declared_diagnostics(peer, project: Path, archive: Path, reco
             run_id = smoke.run_id_of(admission)
             if run_id is None or smoke.validation_error(admission.get("validation") or {}, None):
                 raise ValueError("Declared diagnostic plan did not start")
-            next_actions = [action for action in envelope["next_actions"] if action.startswith("runtime_smoke_")]
-            require(next_actions == ["runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result",
-                                     "runtime_smoke_tail_events", "runtime_smoke_get_result", "runtime_smoke_stop"],
-                    "Missing actionable evidence or event read after admission")
+            if error := admission_hints_error(envelope, running=True):
+                raise ValueError(error)
             result = await smoke.durable(peer, run_id, row)
             row["opened"] = poll()
             require(set(row["opened"]) == {"report", "literal"}, "A declared probe used an unexpected payload")

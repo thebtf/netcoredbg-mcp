@@ -57,6 +57,17 @@ def test_run_advice_binds_the_original_run_but_is_gated_by_agent_mode(change):
     assert profiles.admission_error(reply, "run", agent_mode=False) is None
 
 
+@pytest.mark.parametrize(("actions", "running", "accepted"), [
+    (["start_debug", "runtime_smoke_evidence_bundle", "runtime_smoke_wait_for_result",
+      "runtime_smoke_tail_events", "runtime_smoke_get_result", "runtime_smoke_stop"], True, True),
+    (["runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_stop"], True, False),
+    (["runtime_smoke_validate_probe", "runtime_smoke_validate_plan"], False, True),
+    (["runtime_smoke_validate_probe", "runtime_smoke_stop"], False, False),
+])
+def test_public_admission_hints_distinguish_a_run_from_refusal(actions, running, accepted):
+    assert (profiles.admission_hints_error({"next_actions": actions}, running=running) is None) is accepted
+
+
 def terminal(probe, cleanup):
     action = {"route": "noop", "status": "PASS"}
     return {"run_id": "run", "status": "PASS", "final": True, "action_count": 1, "cleanup": cleanup,

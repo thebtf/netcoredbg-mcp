@@ -23,14 +23,30 @@ BUDGETS = {"max_actions": 1, "max_elapsed_seconds": 8}
 INVALID_BUDGET = "budgets.max_actions must be an integer"
 
 
+_ADMISSION_ACTIONS = (EVIDENCE_BUNDLE, WAIT, "runtime_smoke_tail_events", smoke.RESULT, "runtime_smoke_stop")
+
+
+def application_data(envelope: dict) -> dict:
+    body = envelope.get("data")
+    return body if isinstance(body, dict) and not {"error", "protocolError"}.intersection(envelope) else {}
+
+
+def admission_hints_error(envelope: dict, *, running: bool) -> str | None:
+    actions = envelope.get("next_actions")
+    if not isinstance(actions, list) or not all(isinstance(action, str) for action in actions):
+        return "missing public action hints"
+    if running:
+        observed = tuple(action for action in actions if action.startswith("runtime_smoke_"))
+        return None if observed == _ADMISSION_ACTIONS else "admitted run lacked the released evidence and event actions"
+    return "refused or validate-only request recommended an active-run action" if set(actions).intersection(_ADMISSION_ACTIONS) else None
+
+
 class ProfileWire:
     def __init__(self, peer: smoke.Peer, calls: dict[str, int]):
         self.peer, self.calls = peer, calls
 
     async def payload(self, label: str, name: str, /, **arguments) -> dict:
-        response = await self.tool(label, name, **arguments)
-        body = response.get("data")
-        return body if isinstance(body, dict) and not {"error", "protocolError"}.intersection(response) else {}
+        return application_data(await self.tool(label, name, **arguments))
 
     async def tool(self, label: str, name: str, /, **arguments) -> dict:
         label = label.split(":", 1)[-1]
@@ -208,11 +224,12 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
                 ("malformed-validate", VALIDATE_PROBE, invalid, "invalid", True),
                 ("malformed-run", RUN_PROBE, invalid, "invalid", True),
             ):
-                reply = await wire.payload(label, tool, **supplied)
+                envelope = await wire.tool(label, tool, **supplied)
+                reply = application_data(envelope)
                 archived, value = originals[key]
                 record["markers"][label] = {"path": str(paths[key]), "artifact": archived.name,
                                             "value": value, "opened": poll()}
-                error = validation_error(reply, supplied, malformed=malformed)
+                error = validation_error(reply, supplied, malformed=malformed) or admission_hints_error(envelope, running=False)
                 if error:
                     errors.append(f"{label}: {error}")
                 unexpected_id = smoke.run_id_of(reply)
@@ -239,7 +256,8 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
         record["markers"][label] = {"path": str(path), "artifact": archived.name, "value": value}
         if label == "probe-run":
             case_id, transition_id, phase, name = "run_probe", "probe", "before", probe["name"]
-            started = await wire.payload(label, RUN_PROBE, **arguments)
+            envelope = await wire.tool(label, RUN_PROBE, **arguments)
+            started = application_data(envelope)
             error = wrapper_error(started, arguments)
             if error or started.get("run_created") is not True:
                 errors.append(f"{label}: {error or 'probe did not report run creation'}")
@@ -250,7 +268,8 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
                         "action": {"kind": "ui.noop"}, "settle": {"idle_ms": 0},
                         "probes": [{**probe, "path": str(path), "name": name, "phase": phase}]}]}]}
             args = {"plan": plan, "agent_mode": True} if agent_mode else {"plan": plan}
-            started = await wire.payload(label, smoke.RUN, **args)
+            envelope = await wire.tool(label, smoke.RUN, **args)
+            started = application_data(envelope)
         run_id = smoke.run_id_of(started)
         if not run_id:
             errors.append(f"{label}: no durable run identity")
@@ -258,7 +277,7 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
         if run_id in record["runIds"].values():
             errors.append(f"{label}: durable run identity was reused")
         record["runIds"][label] = run_id
-        error = admission_error(started, run_id, agent_mode=agent_mode)
+        error = admission_error(started, run_id, agent_mode=agent_mode) or admission_hints_error(envelope, running=True)
         if error:
             errors.append(f"{label}: {error}")
         # NCD-045 owns the recommended evidence bundle. Observe the retained run directly.
