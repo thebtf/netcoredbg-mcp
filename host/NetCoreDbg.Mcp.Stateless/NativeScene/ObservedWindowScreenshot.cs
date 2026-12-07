@@ -18,7 +18,18 @@ internal static class ObservedWindowScreenshot
     internal const int DefaultWidth = 1568;
     internal const int MaximumWidth = 4096;
 
-    internal static FormattedWindowScreenshot? Format(ObservedWindowPng raster, int maxWidth, ScreenshotEncoding encoding)
+    private const int PreviewQuality = 80;
+    private const int DefaultHdQuality = 80;
+
+    internal static int ReadWidth(string? setting) => ReadBoundedSetting(setting, MaximumWidth, DefaultWidth);
+
+    internal static int ReadQuality(string? setting) => ReadBoundedSetting(setting, 100, DefaultHdQuality);
+
+    private static int ReadBoundedSetting(string? setting, int maximum, int defaultValue) =>
+        int.TryParse(setting, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var value) &&
+        value >= 1 && value <= maximum ? value : defaultValue;
+
+    internal static FormattedWindowScreenshot? Format(ObservedWindowPng raster, int maxWidth, ScreenshotEncoding encoding, int quality)
     {
 #if WINDOWS_SCREENSHOT_CODEC
         using var stream = new MemoryStream(raster.Bytes, writable: false);
@@ -45,19 +56,24 @@ internal static class ObservedWindowScreenshot
             return null;
 
         var output = resized ?? bitmap;
-        using var webp = output.Encode(SKEncodedImageFormat.Webp, 80);
+        using var webp = output.Encode(SKEncodedImageFormat.Webp, PreviewQuality);
         if (webp is null)
             return null;
 
         var preview = webp.ToArray();
-        if (encoding == ScreenshotEncoding.Webp)
+        if (encoding == ScreenshotEncoding.Webp && quality == PreviewQuality)
             return new(preview, preview, "image/webp", width, height);
         if (encoding == ScreenshotEncoding.Png && resized is null)
             return new(preview, raster.Bytes, "image/png", width, height);
 
-        var isPng = encoding == ScreenshotEncoding.Png;
-        using var hd = output.Encode(isPng ? SKEncodedImageFormat.Png : SKEncodedImageFormat.Jpeg, 80);
-        return hd is null ? null : new(preview, hd.ToArray(), isPng ? "image/png" : "image/jpeg", width, height);
+        var (format, mediaType) = encoding switch
+        {
+            ScreenshotEncoding.Webp => (SKEncodedImageFormat.Webp, "image/webp"),
+            ScreenshotEncoding.Png => (SKEncodedImageFormat.Png, "image/png"),
+            _ => (SKEncodedImageFormat.Jpeg, "image/jpeg"),
+        };
+        using var hd = output.Encode(format, encoding == ScreenshotEncoding.Png ? PreviewQuality : quality);
+        return hd is null ? null : new(preview, hd.ToArray(), mediaType, width, height);
 #else
         return null;
 #endif

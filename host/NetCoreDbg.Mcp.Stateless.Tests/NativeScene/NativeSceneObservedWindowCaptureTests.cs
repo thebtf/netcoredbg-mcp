@@ -24,7 +24,7 @@ public sealed class NativeSceneObservedWindowCaptureTests
     [Fact]
     public void ObservedWindowRequest_ValidExpectationWithinBounds_IsAccepted()
     {
-        Assert.True(TryValidate(ValidExpectation(), 1_280));
+        Assert.True(TryValidate(WindowPin(), 1_280));
     }
 
     [Theory]
@@ -33,14 +33,15 @@ public sealed class NativeSceneObservedWindowCaptureTests
     [InlineData(MaximumWidth + 1)]
     public void ObservedWindowRequest_MaxWidthOutsideBounds_IsRefused(int maxWidth)
     {
-        Assert.False(TryValidate(ValidExpectation(), maxWidth));
+        Assert.False(TryValidate(WindowPin(), maxWidth));
     }
 
     [Theory]
-    [InlineData(0, true)]
-    [InlineData(1_280, false)]
-    [InlineData(1_280, true)]
-    public async Task ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership(int maxWidth, bool sessionCurrent)
+    [InlineData(1_280, false, true)]
+    [InlineData(0, true, true)]
+    [InlineData(1_280, true, false)]
+    [InlineData(1_280, true, true)]
+    public async Task ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership(int maxWidth, bool hasPin, bool sessionCurrent)
     {
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
         await using var binding = (IAsyncDisposable)Activator.CreateInstance(BindingType, instance, null,
@@ -48,11 +49,15 @@ public sealed class NativeSceneObservedWindowCaptureTests
         var capture = BindingType.GetMethod("CaptureObservedWindowPngAsync", instance)!;
         Func<bool> current = () => sessionCurrent;
         Func<Func<bool>, CancellationToken, Task<bool>> handoff = (_, _) => throw new InvalidOperationException("Unadmitted capture took restore ownership.");
-        var callback = Delegate.CreateDelegate(capture.GetParameters()[4].ParameterType, handoff.Target, handoff.Method);
+        var callback = Delegate.CreateDelegate(capture.GetParameters()[5].ParameterType, handoff.Target, handoff.Method);
 
-        var encoding = Enum.Parse(capture.GetParameters()[5].ParameterType, "Webp");
+        var encoding = Enum.Parse(capture.GetParameters()[6].ParameterType, "Webp");
+        var pinType = capture.GetParameters()[0].ParameterType;
+        var targetType = pinType.GetProperty("Target")!.PropertyType;
+        var target = Activator.CreateInstance(targetType, 4242, "process_4242_start_638000000000000000", "fixture.exe", "fixture-hash", null, null);
+        var pin = hasPin ? Activator.CreateInstance(pinType, target, WindowPin(), true) : null;
         var result = (Task)capture.Invoke(binding,
-            [ValidExpectation(), maxWidth, true, current, callback, encoding, CancellationToken.None])!;
+            [pin, null, maxWidth, true, current, callback, encoding, 80, CancellationToken.None])!;
 
         await result;
         Assert.Null(result.GetType().GetProperty("Result")!.GetValue(result));
@@ -104,7 +109,7 @@ public sealed class NativeSceneObservedWindowCaptureTests
             Assert.True(joined.Task.IsCompletedSuccessfully);
             Assert.Equal(640, (int?)request["width"]);
             Assert.Equal(480, (int?)request["height"]);
-            Assert.True(JsonNode.DeepEquals(ValidExpectation()["rootRuntimeId"], request["rootRuntimeId"]));
+            Assert.True(JsonNode.DeepEquals(WindowPin()["runtimeId"], request["rootRuntimeId"]));
             Assert.Equal(stealth, request.ContainsKey("rejectProbablyBlack"));
             return Task.FromResult<JsonObject?>(image);
         }
@@ -129,9 +134,9 @@ public sealed class NativeSceneObservedWindowCaptureTests
     {
         ["operation"] = "prepare_observed_window_png",
         ["processId"] = 4242,
-        ["processIdentity"] = ValidExpectation()["processIdentity"]!.DeepClone(),
+        ["processIdentity"] = "process_4242_start_638000000000000000",
         ["hwnd"] = 1234L,
-        ["rootRuntimeId"] = ValidExpectation()["rootRuntimeId"]!.DeepClone(),
+        ["rootRuntimeId"] = WindowPin()["runtimeId"]!.DeepClone(),
         ["maxWidth"] = maxWidth,
     };
 
@@ -155,13 +160,11 @@ public sealed class NativeSceneObservedWindowCaptureTests
     }
 
     [Theory]
-    [InlineData("processIdentity")]
     [InlineData("hwnd")]
-    [InlineData("rootRuntimeId")]
-    [InlineData("elementRuntimeId")]
+    [InlineData("runtimeId")]
     public void ObservedWindowRequest_WithoutRequiredExpectationField_IsRefused(string removedField)
     {
-        var expectation = ValidExpectation();
+        var expectation = WindowPin();
         expectation.Remove(removedField);
 
         Assert.False(TryValidate(expectation, 1_280));
@@ -170,18 +173,19 @@ public sealed class NativeSceneObservedWindowCaptureTests
     [Fact]
     public void ObservedWindowRequest_WithExtraField_IsRefused()
     {
-        var expectation = ValidExpectation();
-        expectation["processId"] = 4242;
+        var expectation = WindowPin();
+        expectation["elementRuntimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(42));
 
         Assert.False(TryValidate(expectation, 1_280));
     }
 
     [Theory]
-    [InlineData("processIdentity", "  ")]
-    [InlineData("hwnd", "")]
+    [InlineData("hwnd", "  ")]
+    [InlineData("hwnd", "0")]
+    [InlineData("hwnd", "-1")]
     public void ObservedWindowRequest_WithBlankStringField_IsRefused(string field, string value)
     {
-        var expectation = ValidExpectation();
+        var expectation = WindowPin();
         expectation[field] = value;
 
         Assert.False(TryValidate(expectation, 1_280));
@@ -194,8 +198,8 @@ public sealed class NativeSceneObservedWindowCaptureTests
     [InlineData("not-an-array")]
     public void ObservedWindowRequest_WithInvalidRuntimeId_IsRefused(string shape)
     {
-        var expectation = ValidExpectation();
-        expectation["rootRuntimeId"] = shape switch
+        var expectation = WindowPin();
+        expectation["runtimeId"] = shape switch
         {
             "empty" => new JsonArray(),
             "overlong" => new JsonArray(Enumerable.Range(0, 65).Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()),
@@ -269,12 +273,30 @@ public sealed class NativeSceneObservedWindowCaptureTests
             maxWidth: 1_280));
     }
 
-    private static JsonObject ValidExpectation() => new()
+    [Theory]
+    [InlineData("ReadWidth", null, 1568)]
+    [InlineData("ReadWidth", "173", 173)]
+    [InlineData("ReadWidth", "4096", 4096)]
+    [InlineData("ReadWidth", "4097", 1568)]
+    [InlineData("ReadWidth", "-1", 1568)]
+    [InlineData("ReadQuality", null, 80)]
+    [InlineData("ReadQuality", "42", 42)]
+    [InlineData("ReadQuality", "100", 100)]
+    [InlineData("ReadQuality", "101", 80)]
+    [InlineData("ReadQuality", "0", 80)]
+    [InlineData("ReadQuality", "80.5", 80)]
+    public void ScreenshotProcessSettings_UseConfiguredValueOnlyWithinBounds(string parser, string? setting, int expected)
     {
-        ["processIdentity"] = "process_4242_start_638000000000000000",
+        var formatter = BindingType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.ObservedWindowScreenshot", throwOnError: true)!;
+        var parse = formatter.GetMethod(parser, BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        Assert.Equal(expected, Assert.IsType<int>(parse.Invoke(null, [setting])));
+    }
+
+    private static JsonObject WindowPin() => new()
+    {
         ["hwnd"] = "1234",
-        ["rootRuntimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(11)),
-        ["elementRuntimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(42)),
+        ["runtimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(11)),
     };
 
     private static JsonObject Provenance(int width, int height) => new()
@@ -293,9 +315,13 @@ public sealed class NativeSceneObservedWindowCaptureTests
             BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
             ?? throw new InvalidOperationException("Observed window request gate was not found.");
         Assert.True(gate.IsAssembly, "The observed window request gate must stay internal.");
-        var arguments = new object?[] { expectation, maxWidth, null };
+        var arguments = new object?[] { expectation, maxWidth, null, null };
         var accepted = (bool)gate.Invoke(null, arguments)!;
-        Assert.Equal(accepted, arguments[2] is JsonObject);
+        if (accepted)
+        {
+            Assert.Equal(1234L, Assert.IsType<long>(arguments[2]));
+            Assert.Equal(new[] { 7, 11 }, Assert.IsType<int[]>(arguments[3]));
+        }
         return accepted;
     }
 

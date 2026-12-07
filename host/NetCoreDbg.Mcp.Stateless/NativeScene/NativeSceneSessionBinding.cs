@@ -264,15 +264,17 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         => TryGetCandidate(NativeSceneContractCatalog.LegacyContract, out candidate);
 
     internal async Task<RetainedWindowScreenshot?> CaptureObservedWindowPngAsync(
-        JsonObject expectation,
+        InitialStateRoot? initial,
+        JsonObject? selected,
         int maxWidth,
         bool rejectProbablyBlack,
         Func<bool> isSessionCurrent,
         StealthRestoreHandoff handoff,
         ScreenshotEncoding encoding,
+        int quality,
         CancellationToken cancellationToken)
     {
-        if (!TryValidateObservedWindowRequest(expectation, maxWidth, out var validatedExpectation))
+        if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, maxWidth, out var pinnedHwnd, out var runtimeId))
             return null;
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -289,12 +291,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return null;
             }
 
-            var expectedHwnd = hwnd.ToString(CultureInfo.InvariantCulture);
-            if (NativeUiDiscoveryContract.Text(validatedExpectation, "processIdentity") != target.ProcessIdentity ||
-                NativeUiDiscoveryContract.Text(validatedExpectation, "hwnd") != expectedHwnd)
-            {
+            if (!initial.Target.Equals(target) || pinnedHwnd != hwnd)
                 return null;
-            }
 
             bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
                 session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
@@ -334,7 +332,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 ["processId"] = target.ProcessId,
                 ["processIdentity"] = target.ProcessIdentity,
                 ["hwnd"] = hwnd,
-                ["rootRuntimeId"] = validatedExpectation["rootRuntimeId"]!.DeepClone(),
+                ["rootRuntimeId"] = JsonSerializer.SerializeToNode(runtimeId),
                 ["maxWidth"] = MaximumObservedWindowWidth,
             };
             if (rejectProbablyBlack) request["rejectProbablyBlack"] = true;
@@ -353,7 +351,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             var provenance = (JsonObject)payload["provenance"]!;
             var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(),
                 provenance["height"]!.GetValue<int>(), hwnd, target.ProcessId);
-            var formatted = ObservedWindowScreenshot.Format(raster, maxWidth, encoding);
+            var formatted = ObservedWindowScreenshot.Format(raster, maxWidth, encoding, quality);
             if (!Current()) return null;
             if (formatted is null) throw new IOException("The captured window could not be encoded.");
 
@@ -422,23 +420,12 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             TryGetInt32(provenance, "height", out var actualHeight) && actualHeight == height ? payload : null;
     }
 
-    internal static bool TryValidateObservedWindowRequest(
-        JsonObject expectation,
-        int maxWidth,
-        [NotNullWhen(true)] out JsonObject? validatedExpectation)
+    internal static bool TryValidateObservedWindowRequest(JsonObject window, int maxWidth, out long hwnd, out int[] runtimeId)
     {
-        validatedExpectation = null;
-        if (maxWidth is < 1 or > MaximumObservedWindowWidth)
-            return false;
-        if (!NativeUiDiscoveryContract.TryReadExpectation(
-                JsonSerializer.SerializeToElement(expectation), out var parsed) ||
-            parsed is null)
-        {
-            return false;
-        }
-
-        validatedExpectation = parsed;
-        return true;
+        hwnd = 0;
+        runtimeId = [];
+        return maxWidth is >= 1 and <= MaximumObservedWindowWidth &&
+            NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out hwnd, out runtimeId);
     }
 
     private static bool IsWithinObservedWindowBounds(JsonObject payload, long hwnd, int maxWidth)

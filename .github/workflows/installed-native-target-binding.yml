@@ -8,7 +8,7 @@ on:
       journey:
         description: Installed window journey to run
         type: choice
-        options: [binding, raster-formats]
+        options: [binding, raster-formats, raster-admission]
         default: binding
 
 permissions:
@@ -65,8 +65,9 @@ jobs:
               '--fixture', (Join-Path $fixture 'ProviderAttachFixture.dll')
             )
             $evidenceArgs = @()
-            if ($env:JOURNEY -eq 'raster-formats') {
+            if ($env:JOURNEY -in @('raster-formats', 'raster-admission')) {
               $evidenceArgs = @('--evidence', (Join-Path $env:RUNNER_TEMP "raster-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"))
+              if ($env:JOURNEY -eq 'raster-admission') { $evidenceArgs += '--raster-admission' }
             } else {
               python -m tests.native_target_binding_consumer @inputs --root (Join-Path $scratch 'oracle')
             }
@@ -75,10 +76,10 @@ jobs:
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }
       - name: Retain original raster observations
-        if: ${{ !cancelled() && inputs.journey == 'raster-formats' }}
+        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission') }}
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-036-raster-formats-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-036-${{ inputs.journey }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/raster-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           overwrite: false

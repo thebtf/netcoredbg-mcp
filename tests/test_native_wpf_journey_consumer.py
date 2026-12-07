@@ -60,6 +60,20 @@ class WindowPixelOracleTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.verify(self.reply(**change))
 
+    def test_configured_webp_hd_must_not_reuse_inline_preview(self):
+        reply = self.reply(encoding="WEBP")
+        with self.assertRaisesRegex(ValueError, "reused the independent inline preview"):
+            verify_screenshot(reply, self.report, INVOKED, (40, 30), self.root, "WEBP", distinct_hd=True)
+
+        path = self.root / "capture.webp"
+        with Image.open(path) as original:
+            image = original.copy()
+        image.save(path, format="WEBP", quality=42)
+        meta = json.loads(reply["content"][1]["text"])
+        meta["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        reply["content"][1]["text"] = json.dumps(meta)
+        verify_screenshot(reply, self.report, INVOKED, (40, 30), self.root, "WEBP", distinct_hd=True)
+
     def test_same_metadata_cannot_substitute_old_or_foreign_pixels(self):
         for color in [INITIAL, COVER]:
             with self.subTest(color=color):

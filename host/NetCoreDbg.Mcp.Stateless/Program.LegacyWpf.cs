@@ -218,9 +218,9 @@ internal static partial class Program
             });
         }
 
-        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out int width, out ScreenshotEncoding encoding)
+        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out int? width, out ScreenshotEncoding encoding)
         {
-            width = ObservedWindowScreenshot.DefaultWidth;
+            width = null;
             encoding = ScreenshotEncoding.Webp;
             if (!args.Keys.All(key => key is "format" or "max_width")) return false;
             if (args.TryGetValue("format", out var format))
@@ -909,15 +909,17 @@ internal static partial class Program
                 if (name == "ui_snapshot")
                     return await CallLegacySnapshotAsync(LegacySnapshotArguments(args), state, scope, binding, Current,
                         cancellation.Token).ConfigureAwait(false);
-                if (scope.Selection is not { } selected || !Current())
-                    return LegacyError("Find the element in the original window first.", state);
-                if (!TryReadLegacyScreenshot(args, out var maxWidth, out var encoding))
+                if (!TryReadLegacyScreenshot(args, out var requestedWidth, out var encoding))
                     return LegacyError("Invalid screenshot arguments.", state);
+                var maxWidth = requestedWidth ?? ObservedWindowScreenshot.ReadWidth(Environment.GetEnvironmentVariable("NETCOREDBG_SCREENSHOT_MAX_WIDTH"));
+                var quality = ObservedWindowScreenshot.ReadQuality(Environment.GetEnvironmentVariable("NETCOREDBG_SCREENSHOT_QUALITY"));
                 RetainedWindowScreenshot? image;
                 try
                 {
-                    image = await binding.CaptureObservedWindowPngAsync(selected, maxWidth, slot.LegacyStealthEffective,
-                        Current, Handoff, encoding, cancellation.Token).ConfigureAwait(false);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    image = await binding.CaptureObservedWindowPngAsync(scope.InitialStateWindow,
+                        scope.WindowExplicitlySelected ? scope.Window : null, maxWidth, slot.LegacyStealthEffective,
+                        Current, Handoff, encoding, quality, cancellation.Token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                     DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException)

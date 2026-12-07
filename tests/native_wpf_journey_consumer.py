@@ -32,6 +32,8 @@ INITIAL = (36, 59, 225)
 INVOKED = (26, 196, 86)
 COVER = (221, 40, 156)
 FRAME = (243, 226, 193)
+ADMISSION_WIDTH = 173
+ADMISSION_QUALITY = 42
 
 
 async def tool_call(wire: Wire, tool: str, **args) -> dict:
@@ -74,7 +76,8 @@ def verify_pixels(data, encoding, size, marker):
             require(histogram.get(COVER, 0) == 0, "covering window leaked into the screenshot")
 
 
-def verify_screenshot(result, report, marker, size, artifact_root, encoding, max_width=1568, *, retain_to=None):
+def verify_screenshot(result, report, marker, size, artifact_root, encoding, max_width=1568, *, retain_to=None,
+                      distinct_hd=False):
     require(not result.get("isError"), "screenshot returned a tool error")
     blocks = result["content"]
     if [block["type"] for block in blocks] != ["image", "text"]:
@@ -104,6 +107,8 @@ def verify_screenshot(result, report, marker, size, artifact_root, encoding, max
         and meta["preview_width"] == width,
         "metadata does not describe this fixture window and the two delivered images",
     )
+    if distinct_hd:
+        require(hd != inline, "configured HD quality reused the independent inline preview")
     verify_pixels(inline, "WEBP", dimensions, marker)
     verify_pixels(hd, encoding, dimensions, marker)
     return sha, path
@@ -190,13 +195,14 @@ async def fixture_journey(
     seen.update(children)
     require(original["invokeCount"] == 0, "fixture did not start at zero")
     selector = {"automation_id": ACTION}
-    found = envelope(await tool_call(wire, "ui_find_element", **selector))["data"]
-    require(
-        found.get("found") is True
-        and found["automationId"] == ACTION
-        and found["controlType"] == "Button",
-        str(found),
-    )
+    if not args.raster_admission:
+        found = envelope(await tool_call(wire, "ui_find_element", **selector))["data"]
+        require(
+            found.get("found") is True
+            and found["automationId"] == ACTION
+            and found["controlType"] == "Button",
+            str(found),
+        )
     async with unbound_witness(args.fixture, root / "cover", role="cover") as other:
         require(
             other["pid"] != target.pid and other["hwnd"] != original["hwnd"],
@@ -212,7 +218,7 @@ async def fixture_journey(
 
         artifacts = root / "artifacts"
 
-        async def capture(label, report, marker, measured_size, encoding, limit, **kwargs):
+        async def capture(label, report, marker, measured_size, encoding, limit, *, distinct_hd=False, **kwargs):
             name = f"{label}.{encoding.lower()}"
             request_id = wire.next_id
             before = measured(report)
@@ -223,7 +229,7 @@ async def fixture_journey(
             result = await tool_call(wire, "ui_take_screenshot", **kwargs)
             retain_to = args.evidence / name if args.evidence is not None else None
             digest, path = verify_screenshot(result, report, marker, measured_size, artifacts, encoding, limit,
-                                             retain_to=retain_to)
+                                             retain_to=retain_to, distinct_hd=distinct_hd)
             require(measured(report) == before, "window state changed during screenshot")
             observed["sha256"] = digest
             return digest, path
@@ -232,6 +238,8 @@ async def fixture_journey(
             captures.append({"stage": "initial", "window": original, "cover": other,
                              "windowSize": size, "covered": occluded})
         require(occluded and 320 < size[0] <= 4096, f"covered fixture cannot exercise reduced width: {size}, {occluded}")
+        if args.raster_admission:
+            return await raster_admission_journey(wire, app, original, target, artifacts, capture, measured, captures)
         raster_paths = set()
         cases = [("default", {}, "WEBP", 1568), ("narrow", {"format": "webp", "max_width": 113}, "WEBP", 113),
                  ("jpeg", {"format": "jpeg", "max_width": 320}, "JPEG", 320),
@@ -301,6 +309,36 @@ async def fixture_journey(
     return image_sha
 
 
+async def raster_admission_journey(wire, app, original, target, artifacts, capture, measured, captures):
+    sha, first = await capture("first-ui-call", original, INITIAL, measured(original)[0], "WEBP", ADMISSION_WIDTH,
+                               distinct_hd=True)
+    (app / "replace.request").touch()
+    replacement = await next_report(app, lambda report: report["hwnd"] != original["hwnd"])
+    require(replacement["pid"] == target.pid and replacement["processStartTicks"] == original["processStartTicks"]
+            and target.is_running(), "replacement is not in the original process lifetime")
+    replacement = await observation(app, replacement["sequence"] + 1)
+    require(replacement["hwnd"] != original["hwnd"], "replacement did not persist")
+    captures.append({"stage": "replacement", "requestId": wire.next_id, "window": replacement})
+    inventory = set(artifacts.rglob("*"))
+    envelope(await tool_call(wire, "ui_take_screenshot"), refused=True)
+    require(set(artifacts.rglob("*")) == inventory and digest(first) == sha,
+            "replaced window changed retained artifacts")
+
+    title = "Provider attach fixture"
+    switched = envelope(await tool_call(wire, "ui_switch_window", name=title))["data"]
+    require(switched.get("switched") is True and switched.get("title") == title,
+            "the replacement window was not explicitly selected")
+    _, rebound = await capture("explicit-recovery", replacement, INITIAL, measured(replacement)[0], "PNG", 217,
+                               format="png", max_width=217)
+    require(first.is_file() and rebound.is_file(), "HD retention ended before stop")
+    captures.append({"stage": "stop", "requestId": wire.next_id})
+    stopped = envelope(await tool_call(wire, "stop_debug"))
+    require(stopped["state"] == "idle", str(stopped))
+    require(not any(artifacts.rglob("*")), "stop left retained HD artifacts")
+    await asyncio.to_thread(target.wait, 10)
+    return sha
+
+
 async def qualify(args: argparse.Namespace) -> dict:
     require_runner(args.sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
@@ -333,6 +371,8 @@ async def qualify(args: argparse.Namespace) -> dict:
                     "NETCOREDBG_PATH": str(args.debugger),
                     "FLAUI_BRIDGE_PATH": str(args.bridge),
                     "NETCOREDBG_MCP_ARTIFACT_ROOT": str(artifacts),
+                    **({"NETCOREDBG_SCREENSHOT_MAX_WIDTH": str(ADMISSION_WIDTH),
+                        "NETCOREDBG_SCREENSHOT_QUALITY": str(ADMISSION_QUALITY)} if args.raster_admission else {}),
                 },
                 stdout=subprocess.PIPE,
                 stdin=subprocess.PIPE,
@@ -385,10 +425,9 @@ async def qualify(args: argparse.Namespace) -> dict:
     return {
         "sha": args.sha,
         "legacy_wire": True,
-        "found": True,
-        "invoked_once": True,
-        "post_action_window_pixels": True,
-        "stale_action_refused": True,
+        **({"capture_before_lookup": True, "explicit_recovery": True, "stop_removed_hd_files": True}
+           if args.raster_admission else {"found": True, "invoked_once": True, "post_action_window_pixels": True,
+                                         "stale_action_refused": True}),
         "stale_capture_refused": True,
         "decoy_unchanged": True,
         "clean": True,
@@ -407,6 +446,7 @@ if __name__ == "__main__":
     for name in ("host", "bridge", "debugger", "fixture", "root"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--raster-admission", action="store_true")
     options = parser.parse_args()
     summary = asyncio.run(qualify(options))
     if options.evidence is not None:
