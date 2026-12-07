@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -337,10 +338,16 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     witness = published_observation(decoy / "decoy.json")
                     require(witness["pid"] == decoy_proc.pid, "wrong decoy process")
                     seen.update(psutil.Process(proc.pid).children(recursive=True))
-                    require(
-                        psutil.Process(target["pid"]) in seen,
-                        "fixture was not launched by the installed peer",
-                    )
+                    try:
+                        receiver = psutil.Process(target["pid"])
+                        birth = receiver.create_time()
+                        # Fixture ticks are exact; psutil exposes birth as a Unix timestamp float.
+                        ticks = int(target["processStartTicks"]) - 621355968000000000
+                        require(receiver.pid != proc.pid and receiver in seen and receiver.is_running()
+                                and abs(round(birth * 10_000_000) - ticks) <= math.ceil(2 * math.ulp(birth) * 10_000_000),
+                                "original fixture lifetime was not live under the installed peer before stop")
+                    except psutil.NoSuchProcess as error:
+                        raise ValueError("original fixture lifetime disappeared before stop") from error
                     stopped = await wire.request(
                         "tools/call", {"name": "stop_debug", "arguments": {}}
                     )

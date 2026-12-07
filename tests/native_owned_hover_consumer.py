@@ -156,8 +156,6 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             await refuse('covered', {'automation_id': TARGET}, 'covered')
         finally:
             desktop.place(cover, cover_pid, left, top, -2)
-    stop = await call(wire, 'stop_debug', {})
-    require(not stop.error, 'could not retire the owned hover receiver')
     recorder.record('tool:' + TOOL, 'the owned WPF receiver saw one signed move without keyboard focus or click effects',
                     {'hwnd': own, 'pid': pid, 'birth': before['processStartTicks'], 'position': actual, 'dpi': dpi,
                      'packet': packet, 'focus': FOCUS, 'refusals': ['ambiguous', 'covered']}, calls)
