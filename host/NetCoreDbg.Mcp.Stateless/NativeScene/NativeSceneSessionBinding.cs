@@ -201,6 +201,21 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 AnchorCurrent(), handoff, token);
     }
 
+    internal Task<JsonObject> ChangeThemeAsync(string mode, InitialStateRoot? initial, Func<bool> current, CancellationToken token)
+    {
+        static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
+        if (_bridgePath is null)
+            return Deny("FlaUI bridge required for send_system_event. The pywinauto backend cannot broadcast system events.");
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || !TryGetBridgePath(out var bridge))
+            return Deny("The configured window provider is unavailable.");
+        if (_session is not { } session || initial is not { Packaged: true } ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !initial.Target.Equals(target) ||
+            !TryGetBoundWindowHandle(out var hwnd)) return Deny("The bound debuggee process or window cannot be established.");
+        return _uiInvoke.ThemeAsync(bridge, target, hwnd, mode, initial.Window,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) &&
+                target.Equals(live) && TryGetBoundWindowHandle(out var bound) && bound == hwnd, token);
+    }
+
     internal Task<JsonObject> ChangeWindowStateAsync(string tool, string? title, JsonObject? selected,
         InitialStateRoot? initial, (int First, int Second)? transform, Func<bool> current,
         StealthRestoreHandoff handoff, CancellationToken token)

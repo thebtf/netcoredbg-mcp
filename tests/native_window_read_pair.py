@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 
 from .installed_python_reference import (
@@ -108,6 +109,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require_runner(sha)
     env = os.environ
     mode = env["PARITY_MODE"]
+    theme_effects = card == "NCD-032" and scope == "theme-effects"
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
@@ -115,7 +117,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
-    require(env["PARITY_CARD"] == card and scope in ("owned-reads", "owned-window-states") and mode_ok
+    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states") or theme_effects) and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
             or after_stop or qualifying or lifetime_only), "candidate-only slice cannot share a qualification or foreground run")
@@ -123,6 +125,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         profiles = diagnostic_profiles(env.get("PARITY_READ_PROFILE", "both"))
     require(not (qualification_stage or maintained_foreground) or profiles == ("primary", "fallback"),
             "qualification requires both installed backends")
+    if theme_effects:
+        from .native_theme_consumer import theme_capture
+
+        require(profiles == ("primary", "fallback"), "theme diagnostic requires both installed backends")
     if primary_only or lifetime_only:
         profile_calls = [("primary", journey)]
         if prior_bridge and primary_only:
@@ -273,6 +279,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 if side == "reference" and framework not in reference_frameworks:
                     continue
                 label = (profile + "-" if profile != "primary" else "") + framework + "-" + side
+                cleanup = output / f"{label}-processes.json"
                 if stamp["journey"] == "sibling-window" and side == "candidate" and "reference" not in sides:
                     errors[label] = "published peer did not enter and act on the owned sibling; no candidate dispatch"
                     continue
@@ -298,7 +305,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             f"{label}: registration cleanup unconfirmed; no further fixture may start")
                     continue
                 try:
-                    workplace = f"{profile}-{side}" if card in ("NCD-029", "NCD-035") else f"{profile}-{framework}-{side}"
+                    workplace = f"{profile}-{side}" if card in ("NCD-029", "NCD-032", "NCD-035") else f"{profile}-{framework}-{side}"
                     stop_observer = after_stop
                     if (provider_idle and framework == "wpf") or stamp["journey"] == "sibling-window":
                         from .native_provider_evidence import original_tool_pairs, retired_read_cases, retired_read_facts
@@ -316,13 +323,15 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         site = (entry.parent.parent / "Lib/site-packages").resolve(strict=True)
                         require(site.is_dir() and site.is_relative_to(scratch), "unowned Avalonia reference environment")
                         cell_journey = partial(callback, reference_site_packages=site)
-                    observed = asyncio.run(capture_side(
-                        side, framework, paths, root / workplace, output, {}, profile, journey=cell_journey, tools=tools,
-                        at_idle=at_idle if first_provider else None,
-                        after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
-                        configured_bridge=profile == "configured-prior",
-                        archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
-                    ))
+                    capture = theme_capture(cell_journey, cleanup) if theme_effects else nullcontext(cell_journey)
+                    with capture as guarded_journey:
+                        observed = asyncio.run(capture_side(
+                            side, framework, paths, root / workplace, output, {}, profile, journey=guarded_journey, tools=tools,
+                            at_idle=at_idle if first_provider else None,
+                            after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
+                            configured_bridge=profile == "configured-prior",
+                            archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
+                        ))
                     if provider_idle:
                         from .native_provider_coverage import indexed_calls, replay_selected_xpath
                         from .native_provider_evidence import bind_stage_rows, original_tool_pairs, require_single_lifetime
@@ -394,8 +403,9 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 finally:
                     if lifetime is not None:
                         save(output / f"lifetime-{side}.json", lifetime.trace)
-                cleanup = output / f"{label}-processes.json"
                 require(cleanup.is_file() and drained(load(cleanup)), f"{label}: cleanup unconfirmed; no further fixture may start")
+                if theme_effects:
+                    require(label not in errors, f"{label}: theme proof interrupted; no further fixture may start: {errors}")
             if profile == "primary" and "reference" in sides:
                 primary_reference[framework] = sides["reference"]
             if candidate_slice in ("duplicate-ids", None) and "candidate" in sides and framework not in reference_frameworks:

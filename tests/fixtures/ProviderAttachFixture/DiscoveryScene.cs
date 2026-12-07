@@ -45,6 +45,7 @@ internal sealed class DiscoveryScene
     private DiscoveryPostResult? _post;
     private SnapshotScene? _snapshotScene;
     private readonly FocusSceneState? _focus;
+    private readonly ThemeScene? _theme;
 
     private long _sequence;
     private bool _exitRequested;
@@ -62,6 +63,8 @@ internal sealed class DiscoveryScene
             _decoy = new DecoySceneState();
         else if (focus)
             _focus = new FocusSceneState();
+        if (!decoy && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OBSERVE_THEME") == "1")
+            _theme = new ThemeScene();
         _writer = new DiscoveryObservationWriter(
             directory,
             decoy ? DiscoveryContract.DecoyObservationFileName : null);
@@ -92,6 +95,7 @@ internal sealed class DiscoveryScene
             _main.Show();
             _main.UpdateLayout();
             _focus?.Start(_main);
+            _theme?.Start(_main);
         }
 
         _timer.Start();
@@ -145,6 +149,7 @@ internal sealed class DiscoveryScene
             // whose row is selected when the scene is built and one that never is.
             content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
+            _theme?.Add(content);
         }
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SNAPSHOTS") == "1")
         {
@@ -767,6 +772,7 @@ internal sealed class DiscoveryScene
             // Acknowledge the fixture command only after WPF exposes the current receiver's peer.
             return;
         }
+        if (_theme is not null) observation["theme"] = _theme.Observation();
         _writer.Write(observation, force);
     }
 }
