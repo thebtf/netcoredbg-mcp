@@ -291,6 +291,9 @@ async def fixture_journey(
         for field in ("expected_hwnd", "expected_physical_width", "expected_physical_height"):
             require(screenshot_schema[field]["type"] == ["integer", "null"] and screenshot_schema[field]["default"] is None,
                     f"{field} is not an optional nullable integer on the installed tool")
+    if args.raster_bitblt_diagnostic:
+        require("typed_bitblt_fallback" not in screenshot_schema, "typed fallback must not add a public flag")
+        return await raster_bitblt_journey(wire, parent, args, root, seen, captures)
     if args.raster_compositor:
         require(screenshot_schema.get("compositor_fallback", {}).get("type") == "boolean"
                 and screenshot_schema["compositor_fallback"]["default"] is False,
@@ -1039,6 +1042,130 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
     return frames[-1][1]
 
 
+async def raster_bitblt_journey(wire, parent, args, root, seen, captures):
+    target_dir = root / "target"
+    target_dir.mkdir()
+    artifacts = root / "artifacts"
+    trace = root / "controlled-primary.log"
+    started = envelope(await tool_call(
+        wire, "start_debug", program=str(args.fixture), cwd=str(args.fixture.parent),
+        env={"PROVIDER_ATTACH_ORACLE_DIR": str(target_dir), "NATIVE_WPF_JOURNEY_ROLE": "target"},
+        pre_build=False, stop_at_entry=False, stealth_mode=False,
+    ))
+    require(started["data"]["success"] is True, str(started))
+    target = await observation(target_dir)
+    target_pid, hwnd = target["pid"], int(target["hwnd"])
+    children = parent.children(recursive=True)
+    child = psutil.Process(target_pid)
+    require(child in children and any(Path(p.exe()) == args.debugger for p in children if p.is_running()),
+            "wrong installed debugger or target")
+    seen.update(children)
+    _enable_per_monitor_dpi_coordinates()
+
+    def affinity():
+        read = ctypes.WinDLL("user32", use_last_error=True).GetWindowDisplayAffinity
+        read.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        value = wintypes.DWORD()
+        require(bool(read(hwnd, ctypes.byref(value))), "fixture affinity is unknown")
+        return value.value
+
+    def files():
+        return {p for p in artifacts.rglob("*") if p.is_file()}
+
+    def trace_lines():
+        return trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
+
+    async with unbound_witness(args.fixture, root / "foreground-witness") as witness:
+        saved = int(witness["hwnd"])
+        require(saved != hwnd and witness["pid"] != target_pid, "foreground witness is not independent")
+        async with asyncio.timeout(8):
+            while _foreground_hwnd() != saved:
+                await asyncio.sleep(0.05)
+        geometry, _ = window_geometry(hwnd, saved)
+        bounds, client, dpi = geometry
+        size = (bounds["right"] - bounds["left"], bounds["bottom"] - bounds["top"])
+        settings = {"evidence": True, "format": "png"}
+
+        async def take(stage, arguments, expected_trace, active=False):
+            before = len(trace_lines())
+            row = {"stage": stage, "requestId": wire.next_id, "arguments": arguments,
+                   "window": target, "witness": witness, "geometry": geometry,
+                   "foregroundBefore": _foreground_hwnd(), "affinityBefore": affinity()}
+            captures.append(row)
+            require(row["foregroundBefore"] == saved and row["affinityBefore"] == 0,
+                    "the baseline foreground or capture policy changed")
+            with foreground_observer() as events:
+                result = await tool_call(wire, "ui_take_screenshot", **arguments)
+            row.update(foregroundAfter=_foreground_hwnd(), foregroundEvents=events, affinityAfter=affinity(),
+                       nativeAttempts=trace_lines()[before:])
+            require([handle for handle, _ in events] == ([hwnd, saved] if active else [])
+                    and row["foregroundAfter"] == saved and row["affinityAfter"] == 0
+                    and window_geometry(hwnd, saved)[0] == geometry, str(row))
+            require(row["nativeAttempts"] == expected_trace, str(row))
+            return result
+
+        first = await take("first-plain-no-foreground-authority", settings, ["primary-black-injected"])
+        require(envelope(first, refused=True)["error"] and not files(), "first plain call published pixels")
+        mismatch = dict(settings, expected_hwnd=hwnd, expected_physical_width=size[0] + 1,
+                        expected_physical_height=size[1] + 1)
+        wrong = await take("typed-size-mismatch-preview-only", mismatch, ["primary-black-injected", "alternate"], True)
+        wrong_meta, _, _ = verify_preview(wrong, target, INITIAL, size, 1568, "preview_only")
+        verify_target_comparison(wrong_meta, target, size, (size[0] + 1, size[1] + 1))
+        require(not files(), "typed size mismatch retained evidence")
+        prior = envelope(await tool_call(wire, "ui_find_element", automation_id="nativeBindingAction"))
+        require(prior["data"]["found"] is True, "prior real provider observation did not find the fixture")
+        result = await take("prior-observation-typed-bitblt", settings, ["primary-black-injected", "alternate"], True)
+        meta, inline, _ = verify_preview(result, target, INITIAL, size, 1568, "typed_bitblt_fallback")
+        require(meta["method"] == "BitBlt" and meta["fallback"] == "flash-focus"
+                and meta["fallback_reason"] == "probable_black_printwindow"
+                and meta["source_api"] == "GetWindowDC" and meta["rop"] == "SRCCOPY"
+                and meta["authority"] == meta["capture_authority"] == "foreground_window_gdi_raster"
+                and meta["alternate_attempts"] == 1 and meta["dpi"] == dpi
+                and meta["printwindow_classification"] == "probable_black_discarded"
+                and meta["printwindow_analysis"] == {"classification": "PROBABLE_BLACK_FRAME", "variance": 0}
+                and meta["capture_policy"] == {"status": "ALLOWED", "affinity": 0,
+                                              "source_api": "GetWindowDisplayAffinity"}, str(meta))
+        require(meta["bridge_assembly"]["sha256"] == digest(args.bridge.with_name("FlaUIBridge.dll")),
+                "receipt came from a different capture assembly")
+        snapshot = {"hwnd": hwnd, "process_id": target_pid, "dpi": dpi,
+                    "client_rect": dict(client, unit="physical_px", coordinate_space="client", source_api="GetClientRect"),
+                    "window_bounds": dict(bounds, unit="physical_px", coordinate_space="screen", source_api="GetWindowRect")}
+        require(meta["capture_stability"] == {"before": snapshot, "after": snapshot}
+                and meta["client_rect"] == snapshot["client_rect"] and meta["window_bounds"] == snapshot["window_bounds"], str(meta))
+        foreground = meta["foreground"]
+        require(foreground["activation"]["attempted"] is True and foreground["activation"]["verified"] is True
+                and foreground["activation"]["foreground_hwnd"] == hwnd
+                and foreground["restoration"]["required"] is True and foreground["restoration"]["attempted"] is True
+                and foreground["restoration"]["verified"] is True and foreground["restoration"]["foreground_hwnd"] == saved
+                and foreground["restoration"]["process_id"] == witness["pid"], str(foreground))
+        raw_path, raw = retained_raster(meta["raw_path"], artifacts, "PNG")
+        hd_path, hd = retained_raster(meta["hd_path"], artifacts, "PNG")
+        raw_sha = hashlib.sha256(raw).hexdigest()
+        require(meta["raw_sha256"] == raw_sha and (meta["raw_width"], meta["raw_height"]) == size
+                and meta["sha256"] == raw_sha and hd == raw and files() == {raw_path, hd_path}
+                and meta["target_comparability"] == {"status": "UNASSERTED"}
+                and meta["capture_metadata"]["raw_raster"] == {
+                    "width": size[0], "height": size[1], "unit": "physical_px", "coordinate_space": "window",
+                    "raster_source": "BitBlt", "bounds_source": "GetWindowRect",
+                }, str(meta))
+        verify_pixels(raw, "PNG", size, INITIAL)
+        if args.evidence is not None:
+            (args.evidence / "diagnostic-bitblt-raw.png").write_bytes(raw)
+            (args.evidence / "diagnostic-bitblt-preview.webp").write_bytes(inline)
+        compositor = await take("opt-in-compositor-never-bitblt", dict(settings, compositor_fallback=True),
+                                ["primary-black-injected", "compositor"])
+        if len(compositor["content"]) == 1:
+            require(envelope(compositor, refused=True)["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
+                    and files() == {raw_path, hd_path}, "compositor refusal retained files")
+        else:
+            compositor_response(compositor, captures[-1], args.evidence)
+        captures.append({"stage": "stop", "requestId": wire.next_id, "pid": target_pid})
+        stopped = envelope(await tool_call(wire, "stop_debug"))
+        require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left capture files")
+        await asyncio.to_thread(child.wait, 10)
+    return raw_sha
+
+
 async def qualify(args: argparse.Namespace) -> dict:
     require_runner(args.sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
@@ -1067,11 +1194,12 @@ async def qualify(args: argparse.Namespace) -> dict:
         if args.raster_compositor:
             watched.add(args.calibration_fixture.with_suffix(".exe"))
         controlled_env = {}
-        if args.raster_compositor == "diagnostic":
+        if args.raster_compositor == "diagnostic" or args.raster_bitblt_diagnostic:
             require(args.bridge.name == "TypedBitBltFallbackBridgeHost.exe", "diagnostic requires the test-only bridge")
             source = Path(__file__).resolve().parents[1] / "bridge/Commands/ScreenshotCommands.cs"
             controlled_env = {
-                "NETCOREDBG_TYPED_BITBLT_CONTROLLED_NULL_PRIMARY": "1",
+                ("NETCOREDBG_TYPED_BITBLT_CONTROLLED_BLACK_PRIMARY" if args.raster_bitblt_diagnostic
+                 else "NETCOREDBG_TYPED_BITBLT_CONTROLLED_NULL_PRIMARY"): "1",
                 "NETCOREDBG_TYPED_BITBLT_TRACE_FILE": str(root / "controlled-primary.log"),
                 "NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256": digest(source),
             }
@@ -1123,7 +1251,8 @@ async def qualify(args: argparse.Namespace) -> dict:
         )
         if controlled_env:
             trace = root / "controlled-primary.log"
-            require(trace.read_text(encoding="utf-8").splitlines() == ["primary-unavailable-injected", "compositor"] * 3,
+            require(args.raster_bitblt_diagnostic or
+                    trace.read_text(encoding="utf-8").splitlines() == ["primary-unavailable-injected", "compositor"] * 3,
                     "controlled diagnostic did not observe one primary fault and one real compositor call per request")
             identity = json.loads(trace.with_suffix(".log.identity.json").read_text(encoding="utf-8"))
             require(identity["source_identity"] == controlled_env["NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256"]
@@ -1143,7 +1272,8 @@ async def qualify(args: argparse.Namespace) -> dict:
                 (args.evidence / "captures.json").write_text(json.dumps(captures), encoding="utf-8")
                 if (root / "host.stderr").is_file():
                     shutil.copyfile(root / "host.stderr", args.evidence / "host.stderr")
-                for name in ("controlled-primary.log", "controlled-primary.log.identity.json"):
+                for name in ("controlled-primary.log", "controlled-primary.log.identity.json",
+                             "controlled-primary.log.foreground.jsonl"):
                     if (root / name).is_file():
                         shutil.copyfile(root / name, args.evidence / name)
         finally:
@@ -1161,16 +1291,18 @@ async def qualify(args: argparse.Namespace) -> dict:
             "foreground_unchanged": True} if args.raster_compositor in ("full", "retry") else {}),
         **({"real_wgc_frames_diagnostic": True, "controlled_primary_failure": True,
             "natural_fallback_proven": False} if args.raster_compositor == "diagnostic" else {}),
+        **({"real_bitblt_and_foreground_diagnostic": True, "controlled_black_primary": True,
+            "natural_fallback_proven": False} if args.raster_bitblt_diagnostic else {}),
         **({"printwindow_grade_preserved": True} if args.raster_compositor == "full" else {}),
         **({"original_window_annotation_pixels": True, "compact_and_full_index": True,
             "stale_annotation_capture_refused": True, "stop_removed_hd_files": True} if args.raster_annotations else {}),
         **({"stale_capture_refused": True, "decoy_unchanged": True}
-           if not (args.raster_evidence or args.raster_geometry or args.raster_compositor or args.raster_annotations) else {}),
+           if not (args.raster_evidence or args.raster_geometry or args.raster_compositor or args.raster_annotations or args.raster_bitblt_diagnostic) else {}),
         **({"capture_before_lookup": True, "explicit_recovery": True, "stop_removed_hd_files": True}
            if args.raster_admission else {}),
         **({"found": True, "invoked_once": True, "post_action_window_pixels": True, "stale_action_refused": True}
            if not (args.raster_admission or args.raster_evidence or args.raster_geometry or args.raster_compositor
-                   or args.raster_annotations) else {}),
+                   or args.raster_annotations or args.raster_bitblt_diagnostic) else {}),
         "clean": True,
         "natural_eof": True,
         "image_sha256": sha,
@@ -1198,6 +1330,8 @@ if __name__ == "__main__":
                         help="run only the protected-affinity and guarded WGC cases")
     branch.add_argument("--raster-compositor-diagnostic", dest="raster_compositor", action="store_const", const="diagnostic",
                         help="exercise real WGC with a controlled failed primary in a test-only bridge")
+    branch.add_argument("--raster-bitblt-diagnostic", action="store_true",
+                        help="exercise real typed BitBlt with a controlled black primary in a test-only bridge")
     options = parser.parse_args()
     summary = asyncio.run(qualify(options))
     if options.evidence is not None:

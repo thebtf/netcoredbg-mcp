@@ -271,7 +271,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         Func<bool> isSessionCurrent,
         StealthRestoreHandoff handoff,
         int quality,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        JsonObject? previouslyObservedWindow = null)
     {
         if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, options.MaxWidth, out var pinnedHwnd, out var runtimeId) ||
             options.Target is { } assertion && assertion.Hwnd != pinnedHwnd)
@@ -298,17 +299,34 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
                 TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
 
+            var compositor = options.Route == ScreenshotRoute.CompositorFallback;
+            var annotation = options.Annotation;
+            var typedBitBlt = options.Evidence && !compositor && !annotation.HasValue &&
+                (options.Target.HasValue || rejectProbablyBlack || previouslyObservedWindow is not null &&
+                    TryValidateObservedWindowRequest(previouslyObservedWindow, options.MaxWidth, out var observedHwnd, out var observedRoot) &&
+                    observedHwnd == hwnd && observedRoot.AsSpan().SequenceEqual(runtimeId));
+            var guardedReceipt = compositor || typedBitBlt;
+            var preparationOperation = compositor ? "prepare_observed_compositor_png" : typedBitBlt
+                ? "prepare_observed_bitblt_png" : "prepare_observed_window_png";
+
             if (_bridgeProcess is not null)
                 await DisposeBridgeAsync().ConfigureAwait(false);
 
             async Task<JsonObject?> Exchange(JsonObject frame, CancellationToken token)
             {
+                var mutatingCaptureDispatched = false;
                 try
                 {
                     token.ThrowIfCancellationRequested();
                     StartBridge(target.ProcessId);
                     if (!Current()) return null;
-                    var result = await _bridgeClient.SendAsync(AuthorizationNonce, frame, token).ConfigureAwait(false);
+                    mutatingCaptureDispatched = typedBitBlt &&
+                        NativeUiDiscoveryContract.Text(frame, "operation") == "capture_observed_bitblt_png";
+                    // The observer must finish its foreground restoration even if the caller cancels.
+                    var result = await _bridgeClient.SendAsync(AuthorizationNonce, frame,
+                        mutatingCaptureDispatched ? CancellationToken.None : token).ConfigureAwait(false);
+                    if (mutatingCaptureDispatched && !result.IsAvailable)
+                        throw new ObservedBitBltOutcomeUnknownException();
                     token.ThrowIfCancellationRequested();
                     return result.IsAvailable ? result.Payload : null;
                 }
@@ -316,28 +334,30 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 {
                     throw;
                 }
-                catch (Exception)
+                catch (Exception error) when (error is not ObservedBitBltOutcomeUnknownException)
                 {
+                    if (mutatingCaptureDispatched) throw new ObservedBitBltOutcomeUnknownException();
                     return null;
                 }
                 finally
                 {
-                    await DisposeBridgeAsync().ConfigureAwait(false);
+                    try { await DisposeBridgeAsync(allowNaturalExit: mutatingCaptureDispatched).ConfigureAwait(false); }
+                    catch (NativeSceneObserverCleanupException) when (mutatingCaptureDispatched)
+                    {
+                        throw new ObservedBitBltOutcomeUnknownException();
+                    }
                 }
             }
-
-            var compositor = options.Route == ScreenshotRoute.CompositorFallback;
-            var annotation = options.Annotation;
             var request = new JsonObject
             {
-                ["operation"] = compositor ? "prepare_observed_compositor_png" : "prepare_observed_window_png",
+                ["operation"] = preparationOperation,
                 ["processId"] = target.ProcessId,
                 ["processIdentity"] = target.ProcessIdentity,
                 ["hwnd"] = hwnd,
                 ["rootRuntimeId"] = JsonSerializer.SerializeToNode(runtimeId),
                 ["maxWidth"] = MaximumObservedWindowWidth,
             };
-            if (!compositor && (rejectProbablyBlack || options.Evidence || annotation.HasValue)) request["rejectProbablyBlack"] = true;
+            if (!guardedReceipt && (rejectProbablyBlack || options.Evidence || annotation.HasValue)) request["rejectProbablyBlack"] = true;
             if (annotation is { } markOptions)
             {
                 request["operation"] = "capture_observed_window_png";
@@ -358,6 +378,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             var payload = annotation.HasValue
                 ? await ExchangeCapture(request, cancellationToken).ConfigureAwait(false)
                 : await ExchangeObservedWindowPngAsync(request, ExchangeCapture, Current, handoff, cancellationToken).ConfigureAwait(false);
+            if (payload is null && typedBitBlt && NativeUiDiscoveryContract.Text(request, "operation") == "capture_observed_bitblt_png")
+                throw new ObservedBitBltOutcomeUnknownException();
             JsonNode? marks = null;
             if (annotation.HasValue && payload is not null)
             {
@@ -366,7 +388,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             }
             if (payload is null ||
                 !IsWithinObservedWindowBounds(payload, hwnd, MaximumObservedWindowWidth) ||
-                !TryReadPng(payload, target, out var png, observedWindow: true, compositor: compositor) ||
+                !TryReadPng(payload, target, out var png, observedWindow: true, guardedReceipt: guardedReceipt) ||
                 !IsValidObservedWindowPng(png, payload, MaximumObservedWindowWidth))
             {
                 return null;
@@ -396,11 +418,11 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 if (comparison.HasValue) return null;
                 throw new IOException("The captured window could not be encoded.");
             }
-            async Task<bool> VerifyCompositorBeforePublicationAsync()
+            async Task<bool> VerifyGuardedRasterBeforePublicationAsync()
             {
                 var expectedGeometry = request["geometry"];
                 request.Remove("geometry");
-                request["operation"] = "prepare_observed_compositor_png";
+                request["operation"] = preparationOperation;
                 var observed = await ExchangeCapture(request, cancellationToken).ConfigureAwait(false);
                 return IsPreparedWindow(observed, request, 5) &&
                     JsonNode.DeepEquals(expectedGeometry, observed!["geometry"]) && Current();
@@ -409,7 +431,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             var format = options.Format;
             if (formatted.Hd is not { } hdBytes)
             {
-                if (compositor && !await VerifyCompositorBeforePublicationAsync().ConfigureAwait(false)) return null;
+                if (guardedReceipt && !await VerifyGuardedRasterBeforePublicationAsync().ConfigureAwait(false)) return null;
                 return new RetainedWindowScreenshot(formatted.Preview, format, formatted.Width, formatted.Height,
                     provenance, null, null, null, comparison, Current);
             }
@@ -440,7 +462,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 if ((raw is not null && !await Commit(raw, payload["sha256"]!.GetValue<string>()).ConfigureAwait(false)) ||
                     (cropped is not null && !await Commit(cropped).ConfigureAwait(false)) ||
                     !await Commit(hd).ConfigureAwait(false) || !Current() ||
-                    compositor && !await VerifyCompositorBeforePublicationAsync().ConfigureAwait(false))
+                    guardedReceipt && !await VerifyGuardedRasterBeforePublicationAsync().ConfigureAwait(false))
                     return null;
 
                 var result = new RetainedWindowScreenshot(formatted.Preview, format,
@@ -481,13 +503,15 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     {
         if (!current()) return null;
         var prepared = await exchange(request, cancellationToken).ConfigureAwait(false);
-        var compositor = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_observed_compositor_png";
-        if (!IsPreparedWindow(prepared, request, compositor ? 5 : 6)) return null;
+        var operation = NativeUiDiscoveryContract.Text(request, "operation");
+        var compositor = operation == "prepare_observed_compositor_png";
+        var guardedReceipt = compositor || operation == "prepare_observed_bitblt_png";
+        if (!IsPreparedWindow(prepared, request, guardedReceipt ? 5 : 6)) return null;
         var maxWidth = request["maxWidth"]!.GetValue<int>();
         var width = 0;
         var height = 0;
         JsonObject? geometry = null;
-        if (compositor)
+        if (guardedReceipt)
         {
             geometry = prepared!["geometry"] as JsonObject;
             if (geometry is not { Count: 5 } ||
@@ -511,11 +535,12 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         // must revalidate these exact bounds and the same window root before taking pixels.
         if (geometry is not null)
         {
-            request["operation"] = "capture_observed_compositor_png";
+            request["operation"] = compositor ? "capture_observed_compositor_png" : "capture_observed_bitblt_png";
             request["geometry"] = geometry.DeepClone();
             var capture = await exchange(request, cancellationToken).ConfigureAwait(false);
-            return capture?["provenance"] is JsonObject receipt &&
-                IsExpectedCompositorReceipt(receipt, request, geometry, width, height) ? capture : null;
+            if (capture?["provenance"] is JsonObject receipt &&
+                IsExpectedGuardedRasterReceipt(receipt, request, geometry, width, height, compositor)) return capture;
+            return null;
         }
 
         request["operation"] = "capture_observed_window_png";
@@ -593,8 +618,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return true;
     }
 
-    private static bool IsExpectedCompositorReceipt(JsonObject receipt, JsonObject request, JsonObject geometry,
-        int windowWidth, int windowHeight)
+    private static bool IsExpectedGuardedRasterReceipt(JsonObject receipt, JsonObject request, JsonObject geometry,
+        int windowWidth, int windowHeight, bool compositor)
     {
         if (!JsonNode.DeepEquals(receipt["processIdentity"], request["processIdentity"]) ||
             !JsonNode.DeepEquals(receipt["process_id"], geometry["process_id"]) ||
@@ -604,7 +629,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             !JsonNode.DeepEquals(receipt["client_rect"], geometry["client_rect"]) ||
             receipt["capture_stability"] is not JsonObject { Count: 2 } stability ||
             !JsonNode.DeepEquals(stability["before"], geometry) || !JsonNode.DeepEquals(stability["after"], geometry) ||
-            receipt["foreground"] is not JsonObject { Count: 1 } foreground || !FalseValue(foreground["mutation_attempted"]) ||
+            receipt["foreground"] is not JsonObject foreground ||
             !AllowedPolicy(receipt["capture_policy"]) ||
             receipt["bridge_assembly"] is not JsonObject { Count: 2 } bridge || !TryGetString(bridge, "path", out _) ||
             !TryGetString(bridge, "sha256", out var sha) || sha.Length != 64 ||
@@ -613,9 +638,16 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             width < 1 || height < 1)
             return false;
 
-        if (NativeUiDiscoveryContract.Text(receipt, "method") == "PrintWindow")
-            return receipt.Count == 15 && TryGetInt32(receipt, "flags", out var flags) && flags == 2 &&
+        var method = NativeUiDiscoveryContract.Text(receipt, "method");
+        if (method == "PrintWindow")
+            return receipt.Count == 15 && foreground.Count == 1 && FalseValue(foreground["mutation_attempted"]) &&
+                TryGetInt32(receipt, "flags", out var flags) && flags == 2 &&
                 FiniteNumber(receipt["variance"]) && width == windowWidth && height == windowHeight;
+
+        if (!compositor)
+            return method == "BitBlt" && width == windowWidth && height == windowHeight &&
+                IsExpectedTypedBitBltReceipt(receipt, geometry, foreground);
+        if (foreground.Count != 1 || !FalseValue(foreground["mutation_attempted"])) return false;
 
         if (NativeUiDiscoveryContract.Text(receipt, "method") != "WindowsGraphicsCapture" ||
             NativeUiDiscoveryContract.Text(receipt, "source_api") != "GraphicsCaptureItem.CreateForWindow" ||
@@ -652,6 +684,35 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             NativeUiDiscoveryContract.Text(policy, "status") == "ALLOWED" &&
             NativeUiDiscoveryContract.Text(policy, "source_api") == "GetWindowDisplayAffinity" &&
             TryGetInt32(policy, "affinity", out var affinity) && affinity == 0;
+    }
+
+    private static bool IsExpectedTypedBitBltReceipt(JsonObject receipt, JsonObject geometry, JsonObject foreground)
+    {
+        const string authority = "foreground_window_gdi_raster";
+        return receipt.Count == 24 &&
+            NativeUiDiscoveryContract.Text(receipt, "fallback") == "flash-focus" &&
+            NativeUiDiscoveryContract.Text(receipt, "fallback_reason") == "probable_black_printwindow" &&
+            NativeUiDiscoveryContract.Text(receipt, "authority") == authority &&
+            NativeUiDiscoveryContract.Text(receipt, "capture_authority") == authority &&
+            NativeUiDiscoveryContract.Text(receipt, "source_api") == "GetWindowDC" &&
+            NativeUiDiscoveryContract.Text(receipt, "rop") == "SRCCOPY" &&
+            NativeUiDiscoveryContract.Text(receipt, "evidence_grade") == "typed_bitblt_fallback" &&
+            TryGetInt32(receipt, "alternate_attempts", out var attempts) && attempts == 1 &&
+            NativeUiDiscoveryContract.Text(receipt, "printwindow_classification") == "probable_black_discarded" &&
+            receipt["printwindow_variance"] is JsonValue variance && variance.TryGetValue<double>(out var number) &&
+            double.IsFinite(number) && number >= 0 &&
+            receipt["printwindow_analysis"] is JsonObject { Count: 2 } analysis &&
+            NativeUiDiscoveryContract.Text(analysis, "classification") == "PROBABLE_BLACK_FRAME" &&
+            JsonNode.DeepEquals(variance, analysis["variance"]) &&
+            foreground.Count == 2 && foreground["activation"] is JsonObject { Count: 4 } activation &&
+            JsonNode.DeepEquals(activation["foreground_hwnd"], geometry["hwnd"]) && Verified(activation) &&
+            foreground["restoration"] is JsonObject { Count: 6 } restoration && Verified(restoration) &&
+            True(restoration["required"]) && TryGetInt64(restoration, "foreground_hwnd", out var saved) && saved != 0 &&
+            TryGetInt32(restoration, "process_id", out var savedOwner) && savedOwner > 0;
+
+        static bool Verified(JsonObject transition) => True(transition["attempted"]) &&
+            True(transition["set_foreground_returned"]) && True(transition["verified"]);
+        static bool True(JsonNode? node) => node is JsonValue value && value.TryGetValue<bool>(out var flag) && flag;
     }
 
     internal static bool TryValidateObservedWindowRequest(JsonObject window, int maxWidth, out long hwnd, out int[] runtimeId)
@@ -1170,7 +1231,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             MaximumBridgeResponseBytes);
     }
 
-    private async ValueTask DisposeBridgeAsync()
+    private async ValueTask DisposeBridgeAsync(bool allowNaturalExit = false)
     {
         var client = _bridgeClient;
         _bridgeClient = null;
@@ -1184,6 +1245,12 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         if (process is null) return;
         try
         {
+            if (allowNaturalExit && !process.HasExited)
+            {
+                using var grace = new CancellationTokenSource(BridgeTimeout);
+                try { await process.WaitForExitAsync(grace.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (grace.IsCancellationRequested) { }
+            }
             if (!process.HasExited)
             {
                 try { _terminateBridge(process); }
@@ -1232,7 +1299,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     private static bool TryReadPng(JsonObject payload, NativeSceneTargetIdentity targetIdentity, out byte[] png,
-        bool observedWindow = false, bool compositor = false)
+        bool observedWindow = false, bool guardedReceipt = false)
     {
         png = Array.Empty<byte>();
         if (payload.Count != 4 ||
@@ -1242,7 +1309,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             byteLength is < 1 or > MaximumPngBytes ||
             !TryGetString(payload, "sha256", out var sha256) ||
             payload["provenance"] is not JsonObject provenance ||
-            (!compositor && !IsExpectedProvenance(provenance, targetIdentity, observedWindow)))
+            (!guardedReceipt && !IsExpectedProvenance(provenance, targetIdentity, observedWindow)))
         {
             return false;
         }

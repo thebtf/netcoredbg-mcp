@@ -19,6 +19,7 @@ on:
             raster-compositor,
             raster-compositor-retry,
             raster-compositor-diagnostic,
+            raster-bitblt-diagnostic,
           ]
         default: binding
 
@@ -60,6 +61,8 @@ jobs:
           try {
             if ($env:JOURNEY -in @('raster-admission', 'raster-evidence')) {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-bitblt-diagnostic') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests.ObservedBitBlt_' --nologo
             } elseif ($env:JOURNEY -eq 'raster-compositor') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests|FullyQualifiedName~CompositorFallbackContractTests' --nologo
             } elseif ($env:JOURNEY -eq 'raster-annotations') {
@@ -80,7 +83,7 @@ jobs:
             if ($adapter.Count -ne 1) { throw 'Expected one stock adapter.' }
             python -m pip install psutil==7.2.2 Pillow==12.2.0
             $bridge = Join-Path $bundle 'bridge/FlaUIBridge.exe'
-            if ($env:JOURNEY -eq 'raster-compositor-diagnostic') {
+            if ($env:JOURNEY -in @('raster-compositor-diagnostic', 'raster-bitblt-diagnostic')) {
               $controlled = Join-Path $scratch 'controlled'
               dotnet build tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj -c Release -p:BridgeTestHost=true -o $controlled
               $bridge = Join-Path $controlled 'TypedBitBltFallbackBridgeHost.exe'
@@ -92,7 +95,7 @@ jobs:
             )
             $evidenceArgs = @()
             $compositorJourney = $env:JOURNEY -in @('raster-compositor', 'raster-compositor-retry', 'raster-compositor-diagnostic')
-            if ($compositorJourney -or $env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry', 'raster-annotations')) {
+            if ($compositorJourney -or $env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry', 'raster-annotations', 'raster-bitblt-diagnostic')) {
               $evidenceArgs = @('--evidence', (Join-Path $env:RUNNER_TEMP "raster-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"))
               if ($env:JOURNEY -ne 'raster-formats') { $evidenceArgs += "--$env:JOURNEY" }
               if ($compositorJourney) {
@@ -108,7 +111,7 @@ jobs:
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }
       - name: Retain original raster observations
-        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-annotations' || inputs.journey == 'raster-compositor' || inputs.journey == 'raster-compositor-retry' || inputs.journey == 'raster-compositor-diagnostic') }}
+        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-annotations' || inputs.journey == 'raster-compositor' || inputs.journey == 'raster-compositor-retry' || inputs.journey == 'raster-compositor-diagnostic' || inputs.journey == 'raster-bitblt-diagnostic') }}
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-036-${{ inputs.journey }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

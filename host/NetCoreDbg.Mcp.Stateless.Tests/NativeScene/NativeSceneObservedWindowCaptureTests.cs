@@ -77,7 +77,7 @@ public sealed class NativeSceneObservedWindowCaptureTests
         var target = Activator.CreateInstance(targetType, 4242, "process_4242_start_638000000000000000", "fixture.exe", "fixture-hash", null, null);
         var pin = hasPin ? Activator.CreateInstance(pinType, target, WindowPin(), true) : null;
         var result = (Task)capture.Invoke(binding,
-            [pin, null, options, true, current, callback, 80, CancellationToken.None])!;
+            [pin, null, options, true, current, callback, 80, CancellationToken.None, null])!;
 
         await result;
         Assert.Null(result.GetType().GetProperty("Result")!.GetValue(result));
@@ -226,6 +226,67 @@ public sealed class NativeSceneObservedWindowCaptureTests
         {
             ["status"] = "ALLOWED", ["affinity"] = affinity, ["source_api"] = "GetWindowDisplayAffinity",
         };
+    }
+
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("geometry-height", false)]
+    [InlineData("unverified-restoration", false)]
+    [InlineData("not-activated", false)]
+    [InlineData("second-attempt", false)]
+    [InlineData("unknown-outcome", false)]
+    public async Task ObservedBitBlt_OnlyVerifiedOriginalWindowRasterIsAccepted(string scenario, bool accepted)
+    {
+        var request = CaptureRequest(1280);
+        request["operation"] = "prepare_observed_bitblt_png";
+        var geometry = JsonNode.Parse("""
+            {"hwnd":1234,"process_id":4242,"dpi":96,
+             "window_bounds":{"left":10,"top":20,"right":650,"bottom":500,"unit":"physical_px","coordinate_space":"screen","source_api":"GetWindowRect"},
+             "client_rect":{"left":0,"top":0,"right":616,"bottom":430,"unit":"physical_px","coordinate_space":"client","source_api":"GetClientRect"}}
+            """)!.AsObject();
+        var receipt = JsonNode.Parse("""
+            {"method":"BitBlt","width":640,"height":480,"fallback":"flash-focus","fallback_reason":"probable_black_printwindow",
+             "authority":"foreground_window_gdi_raster","capture_authority":"foreground_window_gdi_raster","source_api":"GetWindowDC",
+             "rop":"SRCCOPY","evidence_grade":"typed_bitblt_fallback","alternate_attempts":1,
+             "printwindow_classification":"probable_black_discarded","printwindow_variance":0,
+             "printwindow_analysis":{"classification":"PROBABLE_BLACK_FRAME","variance":0},
+             "foreground":{"activation":{"attempted":true,"set_foreground_returned":true,"foreground_hwnd":1234,"verified":true},
+                           "restoration":{"required":true,"attempted":true,"set_foreground_returned":true,"foreground_hwnd":90,"verified":true,"process_id":5050}},
+             "capture_policy":{"status":"ALLOWED","affinity":0,"source_api":"GetWindowDisplayAffinity"},
+             "bridge_assembly":{"path":"bridge.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+            """)!.AsObject();
+        foreach (var (key, value) in geometry) receipt[key] = value!.DeepClone();
+        receipt["processIdentity"] = request["processIdentity"]!.DeepClone();
+        receipt["capture_stability"] = new JsonObject { ["before"] = geometry.DeepClone(), ["after"] = geometry.DeepClone() };
+        switch (scenario)
+        {
+            case "geometry-height": receipt["height"] = 479; break;
+            case "unverified-restoration": receipt["foreground"]!["restoration"]!["verified"] = false; break;
+            case "not-activated": receipt["foreground"]!["activation"]!["set_foreground_returned"] = false; break;
+            case "second-attempt": receipt["alternate_attempts"] = 2; break;
+        }
+        var payload = new JsonObject { ["provenance"] = receipt };
+        var captureCalls = 0;
+        Task<JsonObject?> Exchange(JsonObject frame, CancellationToken _)
+        {
+            if ((string?)frame["operation"] == "prepare_observed_bitblt_png")
+            {
+                var prepared = PreparedWindow(frame);
+                prepared.Remove("width");
+                prepared.Remove("height");
+                prepared["geometry"] = geometry.DeepClone();
+                return Task.FromResult<JsonObject?>(prepared);
+            }
+            captureCalls++;
+            Assert.Equal("capture_observed_bitblt_png", (string?)frame["operation"]);
+            Assert.True(JsonNode.DeepEquals(geometry, frame["geometry"]));
+            return Task.FromResult<JsonObject?>(scenario == "unknown-outcome" ? null : payload);
+        }
+
+        var result = await ExchangeObservedWindowPngAsync(request, Exchange, () => true, (_, _) => Task.FromResult(true));
+
+        Assert.Same(accepted ? payload : null, result);
+        Assert.Equal(1, captureCalls);
     }
 
     private static JsonObject CaptureRequest(int maxWidth) => new()

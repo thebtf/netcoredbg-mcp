@@ -436,7 +436,7 @@ def test_bridge_typed_bitblt_fallback_requires_verified_transition_and_safe_rest
     fallback_capture = command[fallback_start:fallback_end]
 
     activation = fallback_capture.index(
-        "var activationTransition = CaptureTransport.ActivateForegroundVerified("
+        "activationTransition = CaptureTransport.ActivateForegroundVerified("
     )
     bitblt = fallback_capture.index("CaptureBitmapWithBitBlt")
     assert "CaptureTransport.SetForegroundWindow(hwnd)" not in fallback_capture
@@ -444,7 +444,11 @@ def test_bridge_typed_bitblt_fallback_requires_verified_transition_and_safe_rest
         'activation["set_foreground_returned"] = activationTransition.SetForegroundReturned;'
         in fallback_capture
     )
-    assert activation < fallback_capture.index("if (!activationTransition.Verified)") < bitblt
+    assert (
+        activation
+        < fallback_capture.index("if (!activationTransition.Verified || !activationTransition.SetForegroundReturned)")
+        < bitblt
+    )
 
     restoration_guard = fallback_capture.rindex("CaptureTransport.GetForegroundWindow() != hwnd")
     restoration = fallback_capture.index(
@@ -453,7 +457,7 @@ def test_bridge_typed_bitblt_fallback_requires_verified_transition_and_safe_rest
     assert (
         restoration_guard
         < restoration
-        < fallback_capture.index("if (!restorationTransition.Verified)")
+        < fallback_capture.index("if (!restorationTransition.Verified || !restorationTransition.SetForegroundReturned)")
     )
     assert (
         "savedForegroundSnapshot is not CaptureSnapshot restoredForegroundIdentity"
@@ -470,7 +474,7 @@ def test_bridge_typed_bitblt_fallback_requires_verified_transition_and_safe_rest
     assert "BringWindowToTop(hwnd);" in transport
     assert "NativeSetForegroundWindow(hwnd)" in transport
     assert "WaitForForeground(hwnd)" in transport
-    assert "if (!WaitForForeground(hwnd))" in transport
+    assert "if (!WaitForForeground(hwnd))" not in transport
     assert 'result["method"] = "BitBlt";' in fallback_capture
     assert 'result["fallback"] = "flash-focus";' in fallback_capture
     assert 'result["fallback_reason"] = "probable_black_printwindow";' in fallback_capture
@@ -517,7 +521,7 @@ def test_bridge_evidence_fallback_discards_black_printwindow_for_ordinary_and_st
     )
     fallback_capture = command[fallback_start:fallback_end]
 
-    assert "var printWindowResult = EncodeBitmap(printWindowBitmap);" in evidence_capture
+    assert "return assemble(EncodePng(printWindowBitmap), AddCaptureProvenance(" in evidence_capture
     assert "IsBlankFrame(printWindowBitmap)" not in evidence_capture
     assert "if (!IsProbablyBlackFrame(printWindowBitmap))" in evidence_capture
     assert "EnsureStrictExpectedHandle(expectedTarget);" in evidence_capture

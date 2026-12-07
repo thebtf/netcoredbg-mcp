@@ -37,6 +37,10 @@ internal static class NativeSceneEvidenceCommands
         if (operation is "prepare_observed_window_png" or CaptureObservedWindowPngOperation)
             return CaptureObservedWindowPng(request, boundProcessId, automation, prepare: operation != CaptureObservedWindowPngOperation);
 
+        if (operation is "prepare_observed_bitblt_png" or "capture_observed_bitblt_png")
+            return CaptureObservedWindowPng(request, boundProcessId, automation,
+                prepare: operation == "prepare_observed_bitblt_png", typedBitBlt: true);
+
         if (operation is "prepare_observed_compositor_png" or "capture_observed_compositor_png")
         {
             try
@@ -149,34 +153,36 @@ internal static class NativeSceneEvidenceCommands
     };
 
     private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation,
-        bool prepare, bool compositor = false)
+        bool prepare, bool compositor = false, bool typedBitBlt = false)
     {
+        var hasPreparedGeometry = compositor || typedBitBlt;
         var target = ReadBoundTarget(request, boundProcessId);
         var rejectProbablyBlack = request.TryGetPropertyValue("rejectProbablyBlack", out var quality);
         var annotated = request.TryGetPropertyValue("annotation", out var annotation);
         var markDepth = 0;
         var interactiveOnly = true;
-        if (annotated && (prepare || compositor || !rejectProbablyBlack || annotation is not JsonObject { Count: 2 } projection ||
+        if (annotated && (prepare || hasPreparedGeometry || !rejectProbablyBlack || annotation is not JsonObject { Count: 2 } projection ||
             projection["maxDepth"] is not JsonValue depth || !depth.TryGetValue(out markDepth) || markDepth is < 0 or > 32 ||
             projection["interactiveOnly"] is not JsonValue interactive || !interactive.TryGetValue(out interactiveOnly)))
             throw new InvalidDataException("Invalid observed window annotation projection.");
         var expectedWidth = 0;
         var expectedHeight = 0;
-        var fieldCount = prepare || annotated ? 6 : compositor ? 7 : 8;
+        var fieldCount = prepare || annotated ? 6 : hasPreparedGeometry ? 7 : 8;
         if (request.Count != fieldCount + (rejectProbablyBlack ? 1 : 0) + (annotated ? 1 : 0) ||
-            rejectProbablyBlack && (compositor || quality is not JsonValue flag || !flag.TryGetValue<bool>(out var reject) || !reject) ||
+            rejectProbablyBlack && (hasPreparedGeometry || quality is not JsonValue flag || !flag.TryGetValue<bool>(out var reject) || !reject) ||
             !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
             request["maxWidth"] is not JsonValue limit || !limit.TryGetValue<int>(out var maxWidth) ||
             maxWidth is < 1 or > MaximumObservedWindowWidth ||
-            !prepare && !compositor && !annotated && (request["width"] is not JsonValue proposedWidth || !proposedWidth.TryGetValue(out expectedWidth) ||
+            !prepare && !hasPreparedGeometry && !annotated && (request["width"] is not JsonValue proposedWidth || !proposedWidth.TryGetValue(out expectedWidth) ||
                 request["height"] is not JsonValue proposedHeight || !proposedHeight.TryGetValue(out expectedHeight) ||
                 expectedWidth < 1 || expectedWidth > maxWidth || expectedHeight is < 1 or > MaximumObservedWindowWidth))
             throw new InvalidDataException("Invalid observed window or capture bounds.");
         using var process = Process.GetProcessById(target.ProcessId);
-        using var lifetime = compositor || annotated ? JsonRpcHandler.CaptureConnectedProcess(target.ProcessId) : null;
+        using var lifetime = hasPreparedGeometry || annotated ? JsonRpcHandler.CaptureConnectedProcess(target.ProcessId) : null;
+        bool OriginalOwnerAlive() => lifetime is null || !JsonRpcHandler.HasProcessExited(lifetime);
         AutomationElement RequireAuthority()
         {
-            if ((lifetime is not null && JsonRpcHandler.HasProcessExited(lifetime)) ||
+            if (!OriginalOwnerAlive() ||
                 !IsBoundTargetCurrent(process, target) || process.MainWindowHandle != target.Hwnd ||
                 GetAncestor(target.Hwnd, GaRoot) != target.Hwnd)
                 throw new InvalidOperationException("Observed window identity changed.");
@@ -204,7 +210,7 @@ internal static class NativeSceneEvidenceCommands
                 ["hwnd"] = target.Hwnd.ToInt64(),
                 ["rootRuntimeId"] = request["rootRuntimeId"]!.DeepClone(),
             };
-            if (compositor)
+            if (hasPreparedGeometry)
             {
                 prepared["geometry"] = ScreenshotCommands.CaptureSnapshotJson(target.Hwnd, snapshot);
                 RequireAuthority();
@@ -220,10 +226,22 @@ internal static class NativeSceneEvidenceCommands
             }
             return prepared;
         }
-        if (compositor)
+        if (hasPreparedGeometry)
         {
             if (!JsonNode.DeepEquals(request["geometry"], ScreenshotCommands.CaptureSnapshotJson(target.Hwnd, snapshot)))
                 throw new InvalidOperationException("Observed window geometry changed after preparation.");
+            JsonObject Assemble(byte[] png, JsonObject provenance)
+            {
+                if (png.Length > MaximumObservedWindowPngBytes ||
+                    provenance["width"]!.GetValue<int>() > maxWidth ||
+                    provenance["height"]!.GetValue<int>() > MaximumObservedWindowWidth)
+                    throw new InvalidOperationException("Observed raster exceeds capture bounds.");
+                provenance["processIdentity"] = target.ProcessIdentity;
+                return PngEvidence(png, provenance);
+            }
+            if (typedBitBlt)
+                return ScreenshotCommands.CaptureEvidenceWithPrintWindow(target.Hwnd, snapshot,
+                    () => RequireAuthority(), OriginalOwnerAlive, Assemble);
             return ScreenshotCommands.CaptureEvidenceWithCompositorFallback(target.Hwnd, (uint)target.ProcessId,
                 () =>
                 {
@@ -231,16 +249,7 @@ internal static class NativeSceneEvidenceCommands
                     if (ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd) != snapshot)
                         throw new InvalidOperationException("Observed window geometry changed during capture.");
                 },
-                "retained_observed_process",
-                (png, provenance) =>
-                {
-                    if (png.Length > MaximumObservedWindowPngBytes ||
-                        provenance["width"]!.GetValue<int>() > maxWidth ||
-                        provenance["height"]!.GetValue<int>() > MaximumObservedWindowWidth)
-                        throw new InvalidOperationException("Observed raster exceeds capture bounds.");
-                    provenance["processIdentity"] = target.ProcessIdentity;
-                    return PngEvidence(png, provenance);
-                });
+                "retained_observed_process", Assemble);
         }
         if (!annotated && (width != expectedWidth || height != expectedHeight))
             throw new InvalidOperationException("Observed raster dimensions changed after preparation.");

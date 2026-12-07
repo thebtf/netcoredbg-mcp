@@ -1191,13 +1191,18 @@ internal static partial class Program
                     }, false);
                 }
                 var quality = ObservedWindowScreenshot.ConfiguredQuality;
+                var previouslyObservedWindow = scope.Window;
                 RetainedWindowScreenshot? image;
                 try
                 {
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     image = await binding.CaptureObservedWindowPngAsync(scope.InitialStateWindow,
                         scope.WindowExplicitlySelected ? scope.Window : null, options, slot.LegacyStealthEffective,
-                        Current, Handoff, quality, cancellation.Token).ConfigureAwait(false);
+                        Current, Handoff, quality, cancellation.Token, previouslyObservedWindow).ConfigureAwait(false);
+                }
+                catch (ObservedBitBltOutcomeUnknownException error)
+                {
+                    return LegacyUncertainError(error.Message, state);
                 }
                 catch (ObservedCompositorRefusalException error)
                 {
@@ -1224,9 +1229,12 @@ internal static partial class Program
                 try
                 {
                     var source = image.Provenance;
-                    var method = source[compositorRoute ? "method" : "captureMethod"]!;
+                    var guardedReceipt = source["method"] is not null;
+                    var method = (source["method"] ?? source["captureMethod"])!;
                     var compositorFrame = compositorRoute && method.GetValue<string>() == "WindowsGraphicsCapture";
-                    var grade = image.RawFile is null ? "preview_only" : compositorFrame ? "compositor_window_raster" : "lossless_raster";
+                    var typedBitBltFrame = !compositorRoute && method.GetValue<string>() == "BitBlt";
+                    var grade = image.RawFile is null ? "preview_only" : typedBitBltFrame ? "typed_bitblt_fallback" :
+                        compositorFrame ? "compositor_window_raster" : "lossless_raster";
                     var metadata = new JsonObject
                     {
                         ["width"] = image.Width,
@@ -1236,7 +1244,7 @@ internal static partial class Program
                         ["evidence_grade"] = grade,
                         ["state"] = state,
                         ["hwnd"] = source["hwnd"]!.DeepClone(),
-                        ["process_id"] = source[compositorRoute ? "process_id" : "processId"]!.DeepClone(),
+                        ["process_id"] = source[guardedReceipt ? "process_id" : "processId"]!.DeepClone(),
                         ["preview_sha256"] = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
                     };
                     if (image.HdFile is { } hd)
@@ -1248,10 +1256,22 @@ internal static partial class Program
                     {
                         var dpi = source["dpi"]!.GetValue<int>();
                         metadata["method"] = method.DeepClone();
-                        if (source[compositorRoute ? "flags" : "printWindowFlags"] is { } flags) metadata["flags"] = flags.DeepClone();
-                        var clientRect = source[compositorRoute ? "client_rect" : "clientRect"]!;
+                        if (typedBitBltFrame && slot.LegacyStealthEffective) metadata["mode"] = "flash-focus";
+                        if (source[guardedReceipt ? "flags" : "printWindowFlags"] is { } flags) metadata["flags"] = flags.DeepClone();
+                        var clientRect = source[guardedReceipt ? "client_rect" : "clientRect"]!;
+                        var windowBounds = source[guardedReceipt ? "window_bounds" : "windowBounds"]!;
+                        if (guardedReceipt && !typedBitBltFrame && !compositorRoute)
+                        {
+                            static JsonObject Edges(JsonNode bounds) => new()
+                            {
+                                ["left"] = bounds["left"]!.DeepClone(), ["top"] = bounds["top"]!.DeepClone(),
+                                ["right"] = bounds["right"]!.DeepClone(), ["bottom"] = bounds["bottom"]!.DeepClone(),
+                            };
+                            clientRect = Edges(clientRect);
+                            windowBounds = Edges(windowBounds);
+                        }
                         metadata["client_rect"] = clientRect.DeepClone();
-                        metadata["window_bounds"] = source[compositorRoute ? "window_bounds" : "windowBounds"]!.DeepClone();
+                        metadata["window_bounds"] = windowBounds.DeepClone();
                         metadata["dpi"] = dpi;
                         JsonObject? captureMetadata = null;
                         if (image.RawFile is { } raw)
@@ -1279,9 +1299,9 @@ internal static partial class Program
                             metadata["raw_width"] = rawWidth;
                             metadata["raw_height"] = rawHeight;
                         }
-                        if (compositorRoute)
+                        if (compositorRoute || typedBitBltFrame)
                         {
-                            foreach (var key in new[] { "fallback_reason", "capture_authority", "source_api", "alternate_attempts",
+                            foreach (var key in new[] { "fallback", "fallback_reason", "authority", "capture_authority", "source_api", "rop", "alternate_attempts",
                                 "printwindow_classification", "printwindow_variance", "printwindow_analysis", "variance",
                                 "capture_policy", "window_bounds", "capture_stability", "foreground", "bridge_assembly", "compositor" })
                             {
@@ -1289,7 +1309,19 @@ internal static partial class Program
                                 if (key != "window_bounds") metadata[key] = detail.DeepClone();
                                 if (captureMetadata is not null) captureMetadata[key] = detail.DeepClone();
                             }
-                            if (compositorFrame && captureMetadata is not null) captureMetadata["evidence_grade"] = grade;
+                            if ((compositorFrame || typedBitBltFrame) && captureMetadata is not null)
+                                captureMetadata["evidence_grade"] = grade;
+                            if (typedBitBltFrame && captureMetadata is not null)
+                            {
+                                captureMetadata["process_id"] = source["process_id"]!.DeepClone();
+                                if (!image.Comparison.HasValue)
+                                    captureMetadata["raw_raster"] = new JsonObject
+                                    {
+                                        ["width"] = source["width"]!.DeepClone(), ["height"] = source["height"]!.DeepClone(),
+                                        ["unit"] = "physical_px", ["coordinate_space"] = "window", ["raster_source"] = "BitBlt",
+                                        ["bounds_source"] = "GetWindowRect",
+                                    };
+                            }
                         }
                         if (image.Comparison is { } comparison)
                             AddScreenshotComparison(metadata, captureMetadata, comparison, compositorFrame);

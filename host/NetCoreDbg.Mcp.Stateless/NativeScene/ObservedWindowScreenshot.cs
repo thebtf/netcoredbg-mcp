@@ -38,6 +38,9 @@ internal readonly record struct ScreenshotOptions(int MaxWidth, ScreenshotEncodi
 
 internal sealed class ObservedCompositorRefusalException(string message) : Exception(message) { }
 
+internal sealed class ObservedBitBltOutcomeUnknownException() : Exception(
+    "The capture result or foreground restoration could not be confirmed. Do not retry automatically.") { }
+
 internal readonly record struct ScreenshotAnnotationOptions(int MaxDepth, bool InteractiveOnly, bool Compact);
 
 internal readonly record struct PhysicalAnnotationBounds(double Left, double Top, double Right, double Bottom);

@@ -20,7 +20,7 @@ internal readonly record struct CaptureSnapshot(
     internal int RasterHeight => WindowBottom - WindowTop;
 }
 
-internal readonly record struct ForegroundTransition(bool SetForegroundReturned, bool Verified);
+internal readonly record struct ForegroundTransition(bool Attempted, bool SetForegroundReturned, bool Verified);
 
 internal sealed record CompositorCapture(
     Bitmap Bitmap,
@@ -48,9 +48,7 @@ internal interface IScreenshotCaptureTransport
         uint requiredForegroundProcessId);
     bool SetForegroundWindow(IntPtr hwnd);
 
-    // Default implementations keep every transport that predates window compositor
-    // capture compiling. Neither member is reached unless the caller explicitly
-    // requests the compositor route.
+    // Test transports without a policy observation fail closed for guarded capture.
     uint ReadCaptureAffinity(IntPtr hwnd) => throw new InvalidOperationException(
         "This capture transport cannot report window capture affinity.");
 
@@ -330,17 +328,25 @@ internal sealed class NativeScreenshotCaptureTransport : IScreenshotCaptureTrans
                 targetAttached = true;
             }
 
-            RestoreWindow(hwnd);
-            BringWindowToTop(hwnd);
-            var setForegroundReturned = NativeSetForegroundWindow(hwnd);
-            if (!WaitForForeground(hwnd))
-            {
-                RestoreWindow(hwnd);
-                BringWindowToTop(hwnd);
-                NativeSetForegroundWindow(hwnd);
-            }
+            if (NativeGetForegroundWindow() != foreground ||
+                !TryGetWindowIdentity(hwnd, out var liveThread, out var liveProcessId) ||
+                liveThread != targetThread || liveProcessId != expectedProcessId ||
+                (foreground != IntPtr.Zero &&
+                    (!TryGetWindowIdentity(foreground, out var liveForegroundThread, out var liveForegroundProcessId) ||
+                     liveForegroundThread != foregroundThread ||
+                     (requiredForeground != IntPtr.Zero && liveForegroundProcessId != requiredForegroundProcessId))))
+                return default;
 
-            return new ForegroundTransition(setForegroundReturned, WaitForForeground(hwnd));
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+                return default;
+            BringWindowToTop(hwnd);
+            var foregroundAfterRaise = NativeGetForegroundWindow();
+            if (foregroundAfterRaise != foreground && foregroundAfterRaise != hwnd)
+                return new ForegroundTransition(Attempted: true, SetForegroundReturned: false, Verified: false);
+            var setForegroundReturned = NativeSetForegroundWindow(hwnd);
+            return new ForegroundTransition(true, setForegroundReturned, WaitForForeground(hwnd) &&
+                TryGetWindowIdentity(hwnd, out var acquiredThread, out var acquiredProcessId) &&
+                acquiredThread == targetThread && acquiredProcessId == expectedProcessId);
         }
         finally
         {
