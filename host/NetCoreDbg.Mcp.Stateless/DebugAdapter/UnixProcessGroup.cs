@@ -7,6 +7,7 @@ internal static class UnixProcessGroup
 {
     private const int SigKill = 9;
     private const int NoSuchProcess = 3;
+    private const int StandardOutput = 1;
 
     public static void BecomeOwnProcessGroup()
     {
@@ -23,6 +24,11 @@ internal static class UnixProcessGroup
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not terminate the debugger process group.");
         }
     }
+
+    public static void ReleaseInheritedStandardOutput() => _ = Close(StandardOutput);
+
+    [DllImport("libc", EntryPoint = "close")]
+    private static extern int Close(int descriptor);
 
     [DllImport("libc", SetLastError = true, EntryPoint = "setpgid")]
     private static extern int SetProcessGroup(int processId, int processGroupId);

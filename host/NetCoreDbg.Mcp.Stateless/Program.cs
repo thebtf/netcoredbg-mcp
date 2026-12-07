@@ -347,6 +347,8 @@ internal static partial class Program
             CreateNoWindow = true,
             ArgumentList = { "--interpreter=vscode" },
         }) ?? throw new InvalidOperationException($"Could not start debugger '{debuggerPath}'.");
+        // The adapter owns DAP stdout. The guardian must not keep its writer open while waiting for cleanup.
+        UnixProcessGroup.ReleaseInheritedStandardOutput();
         var debuggerExit = debugger.WaitForExitAsync();
         var terminationControlBuffer = new byte[1];
         var terminationRequested = terminationControl.ReadAsync(terminationControlBuffer).AsTask();
