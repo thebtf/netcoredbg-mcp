@@ -28,30 +28,8 @@ internal static class NativeForeground
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int show);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
 
-    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint source, uint target, bool attach);
-    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
-
-    internal static bool Activate(nint hwnd, nint foreground, bool attach, Func<bool> current)
-    {
-        bool Request()
-        {
-            if (!current()) return false;
-            _ = SetForegroundWindow(hwnd);
-            return true;
-        }
-        if (!attach) return Request();
-        var caller = GetCurrentThreadId();
-        var from = GetWindowThreadProcessId(foreground, out _);
-        var to = GetWindowThreadProcessId(hwnd, out _);
-        var attachedFrom = from != 0 && from != caller && AttachThreadInput(caller, from, true);
-        var attachedTo = to != 0 && to != caller && to != from && AttachThreadInput(caller, to, true);
-        try { return Request(); }
-        finally
-        {
-            if (attachedTo) _ = AttachThreadInput(caller, to, false);
-            if (attachedFrom) _ = AttachThreadInput(caller, from, false);
-        }
-    }
+    internal static bool Activate(nint hwnd, nint foreground, bool attach, Func<bool> current) =>
+        FlaUIBridge.Commands.OwnedPointerInput.Activate(hwnd, foreground, attach, current);
 
     private static int? Owner(IntPtr hwnd) => hwnd != IntPtr.Zero && IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid is > 0 and <= int.MaxValue ? (int)pid : null;
 
