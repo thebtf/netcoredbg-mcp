@@ -201,11 +201,13 @@ internal static class NativeControlFocus
                 if (intent is NativePhysicalClick.AnnotatedLeft { Mark: var permitMark } && (permitMark.Hwnd != handle || permitMark.ProcessId != launch.ProcessId))
                     return Fail("The annotation refers to a different process or window.");
                 bool HoldsClick() => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd);
-                NativePhysicalClick.PinnedElement? PinElement(NativePhysicalClick.ElementGesture request)
+                NativePhysicalClick.PinnedElement? PinElement(string? endpointAutomationId, NativePhysicalClick.CachePin? cache)
                 {
                     NativePhysicalClick.PinnedElement? Deny(string message) { Fail(message); return null; }
                     if (!HoldsClick()) return Deny(NativePhysicalClick.Refused);
-                    var target = Resolve(root);
+                    IUIAutomationElement? ResolveTarget() => endpointAutomationId is null
+                        ? Resolve(root) : Find(root, endpointAutomationId, null, null);
+                    var target = ResolveTarget();
                     if (target is null) return Deny(refused ?? "No matching control.");
                     var idAtPrepare = target.GetRuntimeId();
                     if (idAtPrepare is not { Length: > 0 and <= 64 } || !InPinnedRoot(target) ||
@@ -213,9 +215,9 @@ internal static class NativeControlFocus
                     var box = target.CurrentBoundingRectangle;
                     var bounds = new FlaUIBridge.Commands.NativeGestureObservation.Bounds(box.left, box.top, box.right, box.bottom);
                     if (!bounds.IsUsable) return Deny(NativePhysicalClick.Refused);
-                    if (request.Cache is { } cached && (cached.Bounds != bounds || !cached.RuntimeId.AsSpan().SequenceEqual(idAtPrepare)))
+                    if (cache is { } cached && (cached.Bounds != bounds || !cached.RuntimeId.AsSpan().SequenceEqual(idAtPrepare)))
                         return Deny("The cached control changed. Refresh the window tree before retrying.");
-                    var (x, y) = request.Cache is not null ? bounds.CacheCenter :
+                    var (x, y) = cache is not null ? bounds.CacheCenter :
                         ((int)(((long)bounds.Left + bounds.Right) / 2), (int)(((long)bounds.Top + bounds.Bottom) / 2));
                     var point = new NativePhysicalClick.PhysicalClick(x, y);
                     var screen = new tagPOINT { x = point.X, y = point.Y };
@@ -239,7 +241,7 @@ internal static class NativeControlFocus
                     {
                         try
                         {
-                            var fresh = Resolve(root);
+                            var fresh = ResolveTarget();
                             if (fresh is null || !idAtPrepare.AsSpan().SequenceEqual(fresh.GetRuntimeId()) ||
                                 automation.CompareElements(target, fresh) == 0 || !InPinnedRoot(fresh) ||
                                 fresh.CurrentIsOffscreen != 0 || fresh.CurrentIsEnabled == 0) return false;
@@ -298,12 +300,7 @@ internal static class NativeControlFocus
                     Fail("The annotated mark or its receiver changed; no click was dispatched.");
                     return null;
                 }
-                return NativePhysicalClick.Exchange(intent, request => request switch
-                {
-                    NativePhysicalClick.ElementGesture gestureRequest => PinElement(gestureRequest),
-                    NativePhysicalClick.AnnotatedLeft annotationRequest => PinAnnotation(annotationRequest),
-                    _ => throw new InvalidOperationException(),
-                }, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
+                return NativePhysicalClick.Exchange(intent, PinElement, PinAnnotation, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
                     () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
             }
             var minimized = primary && IsIconic(hwnd);

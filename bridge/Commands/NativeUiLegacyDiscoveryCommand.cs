@@ -1412,6 +1412,17 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         return element is not null && ElementCommands.TryResolveOwningTopLevelHwnd(element, handles, out var owner) && owner == hwnd ? element : null;
     }
 
+    internal static GuardedSelectorResolution ResolveOwnedInvokeId(
+        AutomationElement root, int pid, List<AutomationElement> windows, string automationId)
+    {
+        var boundary = new NativeRootBoundary(windows, root);
+        return ElementCommands.ResolveUniqueBoundElement(root,
+            new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes,
+            requireReadableAutomationId: true,
+            excluded: node => !boundary.IsContentOfRoot(node),
+            maximumExcludedRoots: windows.Count);
+    }
+
     private static bool TryBuildTarget(
         int pid, string identity, WindowScope scope, List<AutomationElement> windows, AutomationElement element,
         out JsonObject target)
@@ -1434,12 +1445,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
 
             // Action authority under #501: one exact readable AutomationId, unique
             // across the whole selected root, and the same element observed now.
-            var boundary = new NativeRootBoundary(windows, scope.Root);
-            var proof = ElementCommands.ResolveUniqueBoundElement(scope.Root,
-                new JsonObject { ["automationId"] = automationId }, pid, MaximumNodes,
-                requireReadableAutomationId: true,
-                excluded: node => !boundary.IsContentOfRoot(node),
-                maximumExcludedRoots: windows.Count);
+            var proof = ResolveOwnedInvokeId(scope.Root, pid, windows, automationId);
             if (proof.Outcome != GuardedSelectorOutcome.Unique ||
                 !NativeUiInvokeCommand.ReadRuntimeId(proof.Element!).AsSpan()
                     .SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(element)))

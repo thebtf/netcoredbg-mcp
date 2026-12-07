@@ -80,70 +80,11 @@ public static class KeySequenceCommands
         public ushort wParamH;
     }
 
-    private static readonly IReadOnlyDictionary<string, VirtualKeyShort> SpecialKeys =
-        new Dictionary<string, VirtualKeyShort>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["ENTER"] = VirtualKeyShort.RETURN,
-            ["RETURN"] = VirtualKeyShort.RETURN,
-            ["TAB"] = VirtualKeyShort.TAB,
-            ["ESCAPE"] = VirtualKeyShort.ESCAPE,
-            ["ESC"] = VirtualKeyShort.ESCAPE,
-            ["BACKSPACE"] = VirtualKeyShort.BACK,
-            ["DELETE"] = VirtualKeyShort.DELETE,
-            ["DEL"] = VirtualKeyShort.DELETE,
-            ["UP"] = VirtualKeyShort.UP,
-            ["DOWN"] = VirtualKeyShort.DOWN,
-            ["LEFT"] = VirtualKeyShort.LEFT,
-            ["RIGHT"] = VirtualKeyShort.RIGHT,
-            ["HOME"] = VirtualKeyShort.HOME,
-            ["END"] = VirtualKeyShort.END,
-            ["PGUP"] = VirtualKeyShort.PRIOR,
-            ["PGDN"] = VirtualKeyShort.NEXT,
-            ["SPACE"] = VirtualKeyShort.SPACE,
-            ["F1"] = VirtualKeyShort.F1,
-            ["F2"] = VirtualKeyShort.F2,
-            ["F3"] = VirtualKeyShort.F3,
-            ["F4"] = VirtualKeyShort.F4,
-            ["F5"] = VirtualKeyShort.F5,
-            ["F6"] = VirtualKeyShort.F6,
-            ["F7"] = VirtualKeyShort.F7,
-            ["F8"] = VirtualKeyShort.F8,
-            ["F9"] = VirtualKeyShort.F9,
-            ["F10"] = VirtualKeyShort.F10,
-            ["F11"] = VirtualKeyShort.F11,
-            ["F12"] = VirtualKeyShort.F12,
-        };
+    private static readonly IReadOnlyDictionary<string, VirtualKeyShort> SpecialKeys = ScopedKeyGrammar.Special
+        .ToDictionary(p => p.Key, p => Enum.Parse<VirtualKeyShort>(p.Value), StringComparer.OrdinalIgnoreCase);
 
-    internal static readonly IReadOnlyDictionary<string, VirtualKeyShort> KeypadKeys =
-        new Dictionary<string, VirtualKeyShort>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["NUMPAD0"] = (VirtualKeyShort)0x60,
-            ["NUMPAD1"] = (VirtualKeyShort)0x61,
-            ["NUMPAD2"] = (VirtualKeyShort)0x62,
-            ["NUMPAD3"] = (VirtualKeyShort)0x63,
-            ["NUMPAD4"] = (VirtualKeyShort)0x64,
-            ["NUMPAD5"] = (VirtualKeyShort)0x65,
-            ["NUMPAD6"] = (VirtualKeyShort)0x66,
-            ["NUMPAD7"] = (VirtualKeyShort)0x67,
-            ["NUMPAD8"] = (VirtualKeyShort)0x68,
-            ["NUMPAD9"] = (VirtualKeyShort)0x69,
-            ["NUMPADADD"] = (VirtualKeyShort)0x6B,
-            ["NUMPADSUBTRACT"] = (VirtualKeyShort)0x6D,
-            ["NUMPADMULTIPLY"] = (VirtualKeyShort)0x6A,
-            ["NUMPADDIVIDE"] = (VirtualKeyShort)0x6F,
-            ["NUMPADDECIMAL"] = (VirtualKeyShort)0x6E,
-            ["NUMPADENTER"] = VirtualKeyShort.RETURN,
-            ["NUMLOCK"] = (VirtualKeyShort)0x90,
-        };
-
-    private static readonly IReadOnlyDictionary<string, VirtualKeyShort> ModifierKeys =
-        new Dictionary<string, VirtualKeyShort>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["ctrl"] = VirtualKeyShort.CONTROL,
-            ["shift"] = VirtualKeyShort.SHIFT,
-            ["alt"] = VirtualKeyShort.ALT,
-            ["win"] = VirtualKeyShort.LWIN
-        };
+    internal static readonly IReadOnlyDictionary<string, VirtualKeyShort> KeypadKeys = ScopedKeyGrammar.Keypad
+        .ToDictionary(p => p.Key, p => (VirtualKeyShort)p.Value, StringComparer.OrdinalIgnoreCase);
 
     public static JsonNode ScopedKeySequence(
         JsonNode? @params,
@@ -338,11 +279,9 @@ public static class KeySequenceCommands
     }
 
 
-    private static (string Name, VirtualKeyShort Key) ParseKey(string key)
+    internal static (string Name, VirtualKeyShort Key) ParseKey(string key)
     {
-        var normalized = key.Trim();
-        if (normalized.StartsWith('{') && normalized.EndsWith('}'))
-            normalized = normalized[1..^1];
+        var normalized = ScopedKeyGrammar.Token(key.Trim());
         if (SpecialKeys.TryGetValue(normalized, out var special) ||
             KeypadKeys.TryGetValue(normalized, out special))
             return (normalized.ToUpperInvariant(), special);
@@ -362,11 +301,11 @@ public static class KeySequenceCommands
         throw new ArgumentException($"Unknown key: {key}");
     }
 
-    private static (string Name, VirtualKeyShort Key) ParseModifier(string modifier)
+    internal static (string Name, VirtualKeyShort Key) ParseModifier(string modifier)
     {
         var normalized = modifier.Trim().ToLowerInvariant();
-        if (ModifierKeys.TryGetValue(normalized, out var key))
-            return (normalized, key);
+        if (ScopedKeyGrammar.ModifierCode(normalized) is { } code)
+            return (normalized, Enum.Parse<VirtualKeyShort>(code));
         throw new ArgumentException(
             $"Unknown modifier names: {modifier}. Accepted values: alt, ctrl, shift, win");
     }

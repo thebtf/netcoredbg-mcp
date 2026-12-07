@@ -643,7 +643,7 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
     try:
         fixture = (output.FIXTURE if _needs_output_fixture(scenarios)
                    else values.FIXTURE if not assembled or "named-v1" in scenarios else None)
-        prepared, inputs = install.prepare(platform, fixture)
+        prepared, inputs = install.prepare(platform, fixture, qualification_zip=True)
         install.require(root == prepared and inputs["sourceSha"] == stamp["sourceSha"], "install identity changed")
         stock_dir = root / "stock-input"
         stock_dir.mkdir()

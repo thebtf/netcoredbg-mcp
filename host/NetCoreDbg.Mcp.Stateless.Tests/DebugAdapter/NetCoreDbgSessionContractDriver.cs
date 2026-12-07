@@ -171,21 +171,21 @@ internal sealed class NetCoreDbgSessionContractDriver : IAsyncDisposable
 
     public async Task ContinueOptionalThreadAsync(CancellationToken cancellationToken)
     {
-        var method = RequireTaskMethod(_session.GetType(), "ContinueForOptionalThreadAsync", typeof(int?), typeof(CancellationToken));
-        _ = await AwaitAsyncResult(method.Invoke(_session, [null, cancellationToken]), "ContinueForOptionalThreadAsync", CancellationToken.None);
+        var method = RequireTaskMethod(_session.GetType(), "ContinueForOptionalThreadAsync", typeof(int?), typeof(CancellationToken), typeof(bool), typeof(Action));
+        _ = await AwaitAsyncResult(method.Invoke(_session, [null, cancellationToken, false, null]), "ContinueForOptionalThreadAsync", CancellationToken.None);
     }
 
     public async Task StepOptionalThreadAsync(CancellationToken cancellationToken)
     {
         var kind = RequireType(_session.GetType().Assembly, "NetCoreDbg.Mcp.Stateless.DebugAdapter.DapStepKind");
-        var method = RequireTaskMethod(_session.GetType(), "StepForOptionalThreadAsync", typeof(int?), kind, typeof(CancellationToken));
-        _ = await AwaitAsyncResult(method.Invoke(_session, [null, Enum.Parse(kind, "Over"), cancellationToken]), "StepForOptionalThreadAsync", CancellationToken.None);
+        var method = RequireTaskMethod(_session.GetType(), "StepForOptionalThreadAsync", typeof(int?), kind, typeof(CancellationToken), typeof(Action));
+        _ = await AwaitAsyncResult(method.Invoke(_session, [null, Enum.Parse(kind, "Over"), cancellationToken, null]), "StepForOptionalThreadAsync", CancellationToken.None);
     }
 
     public async Task StepIntoTargetAsync(string context, int targetId, CancellationToken cancellationToken)
     {
-        var method = RequireTaskMethod(_session.GetType(), "StepIntoTargetAsync", typeof(int?), typeof(int), typeof(string), typeof(CancellationToken));
-        _ = await AwaitAsyncResult(method.Invoke(_session, [null, targetId, context, cancellationToken]), "StepIntoTargetAsync", CancellationToken.None);
+        var method = RequireTaskMethod(_session.GetType(), "StepIntoTargetAsync", typeof(int?), typeof(int), typeof(string), typeof(CancellationToken), typeof(Action));
+        _ = await AwaitAsyncResult(method.Invoke(_session, [null, targetId, context, cancellationToken, null]), "StepIntoTargetAsync", CancellationToken.None);
     }
 
     public async Task<bool> AddBreakpointIsAddedAsync(string file, int line, CancellationToken cancellationToken)
@@ -2485,6 +2485,7 @@ internal sealed record FixtureTranscriptEntry(
     string? RawPayload,
     int? ProcessId,
     long? ProcessStartTimeUtcTicks,
+    long? LinuxStartTicks,
     bool? SimpleControlledTree,
     int? ContentLength,
     int? PayloadByteCount,
@@ -2508,6 +2509,8 @@ internal sealed record FixtureTranscriptEntry(
             root.TryGetProperty("rawPayload", out var rawPayload) ? rawPayload.GetString() : null,
             root.TryGetProperty("processId", out var processId) ? processId.GetInt32() : null,
             root.TryGetProperty("processStartTimeUtcTicks", out var processStartTimeUtcTicks) && processStartTimeUtcTicks.TryGetInt64(out var ticks) ? ticks : null,
+            root.TryGetProperty("linuxStartTicks", out var linuxStartTicks) && linuxStartTicks.ValueKind == JsonValueKind.Number &&
+                linuxStartTicks.TryGetInt64(out var startTicks) ? startTicks : null,
             root.TryGetProperty("simpleControlledTree", out var simpleControlledTree) ? simpleControlledTree.GetBoolean() : null,
             root.TryGetProperty("contentLength", out var contentLength) ? contentLength.GetInt32() : null,
             root.TryGetProperty("payloadByteCount", out var payloadByteCount) ? payloadByteCount.GetInt32() : null,

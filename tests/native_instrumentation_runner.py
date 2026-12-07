@@ -730,7 +730,7 @@ class Journey:
         )
 
 
-async def observe(side, entry, adapter, environment, directory, output, program, source, profile):
+async def observe(side, entry, adapter, environment, directory, output, program, source, profile, *, exercise=None):
     output.mkdir()
     family = Family()
     arguments = (["--legacy-compat"] if side == "candidate" else []) + [
@@ -751,6 +751,7 @@ async def observe(side, entry, adapter, environment, directory, output, program,
         wire = InspectionWire(process)
         journey = Journey(wire, directory, program, source, family, side)
         error, eof, forced = None, False, False
+        scenario = None
         try:
             init = await wire.request(
                 "initialize",
@@ -763,7 +764,9 @@ async def observe(side, entry, adapter, environment, directory, output, program,
             require(init.get("protocolVersion") == PROTOCOL, "Wrong installed MCP dialect")
             await wire.send(method="notifications/initialized", params={})
             family.sample()
-            if profile == "programmable":
+            if exercise is not None:
+                scenario = await exercise(journey)
+            elif profile == "programmable":
                 await journey.exercise_programmable()
             elif profile in ("smoke-tracepoint", "smoke-nested-tracepoint"):
                 await journey.exercise_smoke_tracepoint(nested=profile == "smoke-nested-tracepoint")
@@ -807,6 +810,7 @@ async def observe(side, entry, adapter, environment, directory, output, program,
                     "cleanup": cleanup,
                     "error": error,
                     "confirmedReferenceDifference": journey.reference_difference,
+                    **({"scenario": scenario} if scenario is not None else {}),
                     "eof": eof,
                     "forced": forced,
                     "peerExit": process.returncode,

@@ -41,6 +41,7 @@
     <Compile Include="../../bridge/Commands/NativeUiSelectionContract.cs" Link="NativeUi/NativeUiSelectionContract.cs" />
     <Compile Include="../../bridge/Commands/ActivationWindowPair.cs" Link="NativeUi/ActivationWindowPair.cs" />
     <Compile Include="../../bridge/Commands/InputSignature.cs" Link="NativeUi/InputSignature.cs" />
+    <Compile Include="../../bridge/Commands/ScopedKeyGrammar.cs" Link="NativeUi/ScopedKeyGrammar.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/ProjectRootResolver.cs" Link="ProjectRootResolver.cs" />
@@ -96,6 +97,19 @@
   <PropertyGroup Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
     <DefineConstants>$(DefineConstants);NETCOREDBG_INTEL_NET8_BUNDLE</DefineConstants>
   </PropertyGroup>
+  <Target Name="BuildLinuxAdapterStdoutLauncher" BeforeTargets="AssignTargetPaths"
+          Condition="('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Linux'))) Or $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('linux-'))"
+          Inputs="$(MSBuildProjectFullPath);$(MSBuildProjectDirectory)/DebugAdapter/adapter-stdout.c"
+          Outputs="$(IntermediateOutputPath)netcoredbg-adapter-stdout">
+    <Error Condition="!$([MSBuild]::IsOSPlatform('Linux')) Or ('$(RuntimeIdentifier)' != '' And '$(RuntimeIdentifier)' != '$(NETCoreSdkPortableRuntimeIdentifier)')"
+           Text="The Linux adapter stdout launcher must be built on Linux with an SDK matching the target architecture." />
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Command="cc -static -std=c11 -O2 -Wall -Wextra -Werror &quot;$(MSBuildProjectDirectory)/DebugAdapter/adapter-stdout.c&quot; -o &quot;$(IntermediateOutputPath)netcoredbg-adapter-stdout&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <ItemGroup>
+      <None Include="$(IntermediateOutputPath)netcoredbg-adapter-stdout" Link="netcoredbg-adapter-stdout" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+      <FileWrites Include="$(IntermediateOutputPath)netcoredbg-adapter-stdout" />
+    </ItemGroup>
+  </Target>
   <Target Name="PublishIntelNet8Debugger" AfterTargets="Publish"
           Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
     <Exec Command="python3 &quot;$(MSBuildProjectDirectory)/../../tools/native-bundle/prepare_intel_net8_debugger.py&quot; &quot;$(PublishDir)&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />

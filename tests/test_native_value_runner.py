@@ -7,9 +7,20 @@ import pytest
 
 from .native_inspection_runner import InspectionWire
 from .native_value_runner import (
-    NUMBERS, SMOKE_EVALUATION_PATH, fixture_rows, require_collection, require_named_v1_smoke, require_object_depth,
+    NUMBERS, SMOKE_EVALUATION_PATH, fixture_rows, observe, require_collection, require_named_v1_smoke, require_object_depth,
     require_running_smoke_evaluation, require_smoke_evaluation, require_snapshot_effect, running_evaluation_outcome,
 )
+
+
+def test_observe_rejects_combined_console_and_smoke_before_creating_output(tmp_path):
+    async def exercise(*_):
+        raise AssertionError("an ambiguous request must not run the console callback")
+
+    out = tmp_path / "observation"
+    with pytest.raises(ValueError, match="Select a console exercise or smoke evaluation"):
+        asyncio.run(observe("candidate", None, None, {}, tmp_path, out, None, None, None,
+                            exercise=exercise, smoke_evaluation="running"))
+    assert not out.exists()
 
 
 def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection():

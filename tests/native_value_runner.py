@@ -549,7 +549,10 @@ async def inspect_named_v1_smoke(wire, witness, source, marker, adapter, out, *,
     return result
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, source, marker, *, smoke_evaluation=None):
+async def observe(side, entry, adapter, environment, cwd, out, program, source, marker, *, exercise=None, smoke_evaluation=None):
+    require(exercise is None or smoke_evaluation is None, "Select a console exercise or smoke evaluation, not both")
+    evaluation_key = "scenario" if exercise is not None else (
+        "smokeEvaluation" if smoke_evaluation is not None else "runningEvaluation")
     family = Family()
     nonce = uuid4().hex
     witness = ValueWitness(cwd / f"{nonce}.jsonl", nonce, family, program)
@@ -569,7 +572,9 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             await wire.send(method="notifications/initialized", params={})
             family.sample()
             family.begin()
-            if smoke_evaluation == "running":
+            if exercise is not None:
+                evaluation = await exercise(wire, witness, source, marker)
+            elif smoke_evaluation == "running":
                 evaluation = await inspect_running_smoke_evaluation(wire, witness, source)
             elif smoke_evaluation == "named-v1":
                 evaluation = await inspect_named_v1_smoke(wire, witness, source, marker, adapter, out, side=side)
@@ -608,7 +613,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
                  "calls": wire.calls, "target": witness.target, "nonce": nonce, "eof": eof, "forced": forced,
                  "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure,
-                 ("smokeEvaluation" if smoke_evaluation else "runningEvaluation"): evaluation})
+                 evaluation_key: evaluation})
     require(failure is None, f"{side} stock values: {failure}")
     require(eof and not forced and proc.returncode == 0 and cleanup["complete"] and not cleanup["remaining"]
             and witness.target is not None and family.current_adapters(str(adapter)), "Original value family did not drain")

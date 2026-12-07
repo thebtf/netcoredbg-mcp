@@ -130,7 +130,7 @@ internal static partial class Program
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
                 "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or
-                NativeProviderScroll.Tool || NativePhysicalClick.IsTool(name);
+                NativeProviderScroll.Tool or NativeKeySequence.Tool || NativePhysicalClick.IsTool(name);
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -147,7 +147,9 @@ internal static partial class Program
         {
             if (name == "ui_send_system_event")
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
+            if (name == NativeKeySequence.Tool) return NativeKeySequence.HasPublicShape(args);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
+            if (name == NativePhysicalClick.DragTool) return NativePhysicalClick.ValidDragArguments(args);
             if (name == NativePhysicalClick.AnnotatedTool) return NativePhysicalClick.TryReadAnnotatedArguments(args, out _, out _);
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_clipboard_read") return args.Count == 0;
@@ -958,7 +960,8 @@ internal static partial class Program
             if ((scope.Selection ?? scope.NamedObservation) is { } pinned &&
                 ((named is null) != (scope.NamedObservation is null) || !JsonNode.DeepEquals(target, pinned)))
                 return LegacyError("The invocation target changed since the previous find.", state);
-            var result = await binding.InvokeAsync(id, current, token, target, observed: true, legacyNamedSelector: string.IsNullOrWhiteSpace(request.Name) ? null : selectors).ConfigureAwait(false);
+            var result = await binding.InvokeAsync(id, current, token, target, observed: true,
+                legacySelector: selectors).ConfigureAwait(false);
             if (result["kind"]?.GetValue<string>() != "ui_invoke_observed_success")
             {
                 var message = result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.";
@@ -1097,14 +1100,17 @@ internal static partial class Program
             RememberUiAction(LegacyUncertainError(error.Message, state), error.Message);
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
+            CancellationToken cancellationToken, JsonObject? scopedKeys)
         {
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
             using var cancellation = monitorRead
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var deadline = name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
-                ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30) : 15;
+                ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
+                : name == NativePhysicalClick.DragTool && args.TryGetValue("speed_ms", out var duration)
+                    ? 15 + duration.GetInt32() / 1000d : 15;
             if (name != "ui_monitor_wait") cancellation.CancelAfter(TimeSpan.FromSeconds(deadline));
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
@@ -1164,6 +1170,42 @@ internal static partial class Program
                     if (!Current()) data["activated"] = false;
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
+                }
+                if (scopedKeys is not null)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.KeySequenceAsync(scopedKeys, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, slot.LegacyStealthEffective, Current, cancellation.Token).ConfigureAwait(false);
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when reply["data"] is JsonObject body => LegacyResponse(body, state),
+                        "blocked" when reply["data"] is JsonObject body => LegacyResponse(body, state),
+                        "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain, state),
+                        _ => LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state),
+                    };
+                }
+                if (name == NativePhysicalClick.DragTool)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (slot.LegacyStealthEffective) return LegacyError(NativePhysicalClick.StealthRefusal(name), state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var chosen = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
+                    var cache = scope.GestureCache is { } dragCache && JsonNode.DeepEquals(chosen, dragCache.Window)
+                        ? dragCache.Entries : null;
+                    if (NativePhysicalClick.PrepareDragArguments(args, cache) is not { } prepared)
+                        return LegacyError("Drag endpoints are not verified. For AutomationIds, refresh the selected window tree first.", state);
+                    var reply = await binding.ChangeControlAsync(name, prepared,
+                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                        handoff: null, cancellation.Token).ConfigureAwait(false);
+                    var message = (string?)reply["message"];
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when Current() && reply["data"] is JsonObject dragged => RememberUiAction(LegacyResponse(dragged, state)),
+                        "complete" or "unknown" => RememberUiAction(
+                            LegacyUncertainError(message ?? NativePhysicalClick.DragUnknown, state), message ?? NativePhysicalClick.DragUnknown),
+                        _ => LegacyError(message ?? NativePhysicalClick.DragRefused, state),
+                    };
                 }
                 if (NativePhysicalClick.IsTool(name))
                 {

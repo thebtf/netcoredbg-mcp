@@ -229,11 +229,13 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(tmp_p
     evidence = root / "evidence"
     tool = "run_runtime_smoke"
 
-    def prepare(label, fixture):
+    def prepare(label, fixture, *, qualification_zip):
         prepared.append((label, fixture))
+        assert qualification_zip
         root.mkdir()
         return root, {**stamp, "package": str(root / "package"), "wheel": str(root / "wheel"),
-                      "hostSha256": "host", "reference": str(root / "reference")}
+                      "hostSha256": "host", "reference": str(root / "reference"),
+                      "packageMembers": {"YamlDotNet.dll": "test-package-member"}}
 
     def prepare_stock(*_):
         stock.parent.mkdir()
@@ -273,6 +275,7 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(tmp_p
 
     manifest = capture.load(evidence / "manifest.json")
     assert prepared == [(platform, "NativeOutputApp")]
+    assert capture.load(evidence / "identity.json")["packageMembers"] == {"YamlDotNet.dll": "test-package-member"}
     assert manifest.get("productStatus") == ("NOT_QUALIFIED" if assembled else None)
     assert manifest.get("captureMode") == ("assembled" if assembled else None)
     cells = manifest["scenarios"]["debug-preflight"]["sides"]

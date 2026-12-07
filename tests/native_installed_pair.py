@@ -81,6 +81,7 @@ RUNNERS = {"windows-x64": ("Windows", "win32"), "linux-x64": ("Linux", "linux"),
 MACHINES = frozenset({"amd64", "x86_64"})
 ARM64_MACHINES = frozenset({"arm64", "aarch64"})
 LINUX_LAUNCH_HELPER = "netcoredbg-mcp-linux-launch"
+LINUX_HELPERS = (LINUX_LAUNCH_HELPER, "netcoredbg-adapter-stdout")
 SHA_PATTERN = re.compile("[0-9a-f]{40}")
 
 STOCK_RELEASE = "3.2.0-1092"
@@ -287,11 +288,14 @@ def build(platform_key: str, checkout: Path, scratch: Path) -> Path:
             name = path.relative_to(target).as_posix()
             require("\\" not in name, "the candidate build produced a non-portable member name")
             info = zipfile.ZipInfo(name)
+            info.create_system = 3
             info.compress_type = zipfile.ZIP_DEFLATED
-            if platform_key.startswith("linux-") and name == LINUX_LAUNCH_HELPER:
-                info.external_attr = path.lstat().st_mode << 16
-            else:
-                info.external_attr = (0o100755 if path == host else 0o100644) << 16
+            published_mode = path.stat().st_mode if platform_key.startswith("linux-") else (0o755 if path == host else 0o644)
+            if platform_key.startswith("linux-") and PurePosixPath(name).name in LINUX_HELPERS:
+                require(name in LINUX_HELPERS and path.lstat().st_mode == 0o100755,
+                        f"the published Linux helper {name} must be one regular mode-755 member")
+            mode = published_mode & 0o755 if published_mode & 0o111 else 0o644
+            info.external_attr = (0o100000 | mode) << 16
             with path.open("rb") as source, archive.open(info, "w") as member:
                 shutil.copyfileobj(source, member)
     return package
@@ -321,7 +325,7 @@ def stock_adapter(platform_key: str, work: Path) -> Path:
     return found[0]
 
 
-def unpack(package: Path, root: Path, host: str) -> Path:
+def unpack(package: Path, root: Path, host: str, *, require_linux_helpers: bool = False) -> Path:
     """Extract the hashed package into a fresh install and return its executable."""
     require(not root.exists(), f"the private install already exists: {root}")
     root.mkdir()
@@ -336,19 +340,48 @@ def unpack(package: Path, root: Path, host: str) -> Path:
                 (member.external_attr >> 16) & 0o170000 != 0o120000,
                 "unexpected link in the native package",
             )
-        helpers = [member for member in archive.infolist() if PurePosixPath(member.filename).as_posix() == LINUX_LAUNCH_HELPER]
-        if helpers:
-            require(os.name != "nt" and len(helpers) == 1 and helpers[0].filename == LINUX_LAUNCH_HELPER and
-                    helpers[0].external_attr >> 16 == 0o100755,
-                    "the archived Linux launch helper must be one regular mode-755 member")
+        has_linux_helpers = False
+        for name in LINUX_HELPERS:
+            helpers = [member for member in archive.infolist()
+                       if PurePosixPath(member.filename).name.casefold() == name.casefold()]
+            if helpers or require_linux_helpers:
+                require(len(helpers) == 1 and helpers[0].filename == name and helpers[0].create_system == 3
+                        and helpers[0].external_attr >> 16 == 0o100755,
+                        f"the archived Linux helper {name} must be one regular mode-755 member")
+                has_linux_helpers = True
+        require(not has_linux_helpers or os.name != "nt", "Linux helpers require a POSIX install")
         archive.extractall(root)
-        if helpers:
-            (root / LINUX_LAUNCH_HELPER).chmod(helpers[0].external_attr >> 16 & 0o777)
+        if os.name != "nt":
+            for member in archive.infolist():
+                mode = (member.external_attr >> 16) & 0o755
+                if member.create_system == 3 and not member.is_dir() and mode & 0o111:
+                    (root / member.filename).chmod(mode)
     executable = root / host
     require(executable.is_file(), f"the extracted install has no {host}")
-    if os.name != "nt":
-        executable.chmod(0o755)
     return executable
+
+
+def qualification_package_members(package: Path, installed: Path, platform_key: str) -> dict[str, str]:
+    names = ("NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll")
+    names += ("libcoreclr.so", *LINUX_HELPERS) if platform_key.startswith("linux-") else ("coreclr.dll",)
+    result = {}
+    with zipfile.ZipFile(package) as archive:
+        for name in names:
+            members = [entry for entry in archive.infolist()
+                       if PurePosixPath(entry.filename).name.casefold() == name.casefold()]
+            require(len(members) == 1 and members[0].filename == name and members[0].create_system == 3
+                    and (members[0].external_attr >> 16) & 0o170000 == 0o100000,
+                    f"the qualification ZIP must carry one regular root member named {name}")
+            with archive.open(members[0]) as member:
+                archived = stream_sha256(member)
+            path = installed / name
+            require(path.is_file() and not path.is_symlink() and sha256(path) == archived,
+                    f"the installed {name} differs from the qualification ZIP")
+            if name in LINUX_HELPERS:
+                require(path.stat().st_mode & 0o7777 == 0o755,
+                        f"the installed Linux helper {name} is not mode 755")
+            result[name] = archived
+    return result
 
 
 def packaged_host_sha(package: Path, host: str) -> str:

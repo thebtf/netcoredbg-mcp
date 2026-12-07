@@ -24,7 +24,7 @@ internal static class Program
             if (!oracle.WaitFor(phase)) return 3;
             RunPass(oracle, phase);
         }
-        if (!oracle.WaitFor("exit")) return 3;
+        if (!oracle.WaitFor("exit")) return 3; // NCD039_EXIT_GATE
         oracle.Record("exit", "exit");
         return 0;
     }
@@ -54,9 +54,23 @@ internal static class Program
 
         oracle.Record(phase, "before-group-point", value: sum);
         GC.KeepAlive(sum); // NCD039_GROUP_POINT
+        if (oracle.IsReleased("caught-throws")) ProbeCaughtThrow(phase);
         oracle.Record(phase, "before-checkpoint", value: sum);
         GC.KeepAlive(sum); // NCD039_CHECKPOINT
         oracle.Record(phase, "completed", value: sum);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static void ProbeCaughtThrow(string phase)
+    {
+        try
+        {
+            throw new InvalidOperationException($"NCD043_CAUGHT_{phase}"); // NCD039_CAUGHT_THROW
+        }
+        catch (InvalidOperationException caught)
+        {
+            GC.KeepAlive(caught);
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
@@ -100,6 +114,8 @@ internal static class Program
                 iteration,
                 value,
             }));
+
+        public bool IsReleased(string phase) => File.Exists(_prefix + "." + phase + ".release");
 
         public bool WaitFor(string phase)
         {

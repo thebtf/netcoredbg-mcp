@@ -55,7 +55,7 @@ internal static partial class Program
                 {
                     if (_legacyStopping || !TryGetSession(out var session, out _)) return false;
                     var point = _legacyTracepoints.Find(point => point.Id == id);
-                    if (point is null || point.LastOwnedHit != (generation, owner) || !IsLegacyTraceSourceConfirmed(point.File))
+                    if (point is not { Armed: true } || point.LastOwnedHit != (generation, owner) || !IsLegacyTraceSourceConfirmed(point.File))
                         return false;
                     var group = _legacyGroups.Values.FirstOrDefault(group => group.Tracepoints.Contains(point));
                     if (group is null ? point.Caller != owner : !guardedGroups.Contains(group)) return false;

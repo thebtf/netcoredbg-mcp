@@ -45,12 +45,14 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken, observed);
     }
 
-    internal Task<JsonObject> InvokeLegacyNamedAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
+    internal Task<JsonObject> InvokeLegacySelectorAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd,
         string automationId, JsonObject selector, JsonObject expected, Func<bool> authorize, CancellationToken token)
     {
-        var request = TargetRequest("prepare_legacy_named", target, hwnd);
+        var named = !string.IsNullOrWhiteSpace(NativeUiDiscoveryContract.Text(selector, "name"));
+        var request = TargetRequest(named ? "prepare_legacy_named" : "prepare_legacy_exact", target, hwnd);
         request["automationId"] = automationId;
-        request["namedSelector"] = selector.DeepClone();
+        if (named)
+            request["namedSelector"] = selector.DeepClone();
         request["expectedTarget"] = expected.DeepClone();
         return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
             ? RunAsync(bridgePath, target, hwnd, request, false, authorize, token, observedInvoke: true)
@@ -134,6 +136,19 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
     }
 
+    internal Task<JsonObject> KeySequenceAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject sequence,
+        JsonObject window, bool stealth, Func<bool> authorize, CancellationToken token)
+    {
+        var request = TargetRequest("prepare_scoped_keys", target, hwnd);
+        request["tool"] = NativeKeySequence.Tool;
+        request["selectedWindow"] = window.DeepClone();
+        request["stealth"] = stealth;
+        request["keySequence"] = sequence;
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridgePath, target, hwnd, request, false, authorize, token)
+            : Task.FromResult(NativeKeySequence.Refused("The key sequence exceeds the private frame limit."));
+    }
+
     internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
         Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
     {
@@ -166,9 +181,13 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         bool packagedObserver = false, StealthRestoreHandoff? handoff = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
-        var windowState = foreground || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
+        var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
+        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
-        var physical = NativePhysicalClick.IsTool(NativeUiDiscoveryContract.Text(request, "tool"));
+        var tool = NativeUiDiscoveryContract.Text(request, "tool");
+        var physical = NativePhysicalClick.IsTool(tool);
+        var operationTimeout = tool == NativePhysicalClick.DragTool && request["dragRequest"]?["arguments"] is JsonObject drag
+            ? OperationTimeout + TimeSpan.FromMilliseconds(NativePhysicalClick.DragDuration(drag)) : OperationTimeout;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
             long.TryParse((string?)window["hwnd"], NumberStyles.None, CultureInfo.InvariantCulture, out var number) &&
             IsOwnedTopLevel(new IntPtr(number), target.ProcessId);
@@ -206,7 +225,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             if (!TryFinishRetainedCleanup())
                 return Refused("CLEANUP_UNCONFIRMED");
             operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            operation.CancelAfter(OperationTimeout);
+            operation.CancelAfter(operationTimeout);
             completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _activeCancellation = operation;
             _activeCompletion = completion;
@@ -250,7 +269,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                 if (_drainCompletion is { } drainCompletion)
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
-                await using var client = new NativeUiInvokeBridgeClient(pipeName, OperationTimeout);
+                await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
                 result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
@@ -296,12 +315,20 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             result = Refused("UNAVAILABLE");
         }
 
-        if (physical && launch is not null)
+        bool? dragExitedNaturally = null;
+        if ((physical || keys) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-            try { await launch.Process.WaitForExitAsync(grace.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
+            try
+            {
+                await launch.Process.WaitForExitAsync(grace.Token).ConfigureAwait(false);
+                if (tool == NativePhysicalClick.DragTool) dragExitedNaturally = launch.Process.ExitCode == 0;
+            }
+            catch (OperationCanceledException)
+            {
+                if (tool == NativePhysicalClick.DragTool) dragExitedNaturally = false;
+            }
         }
         var cleaned = launch is null || await CleanupHelperAsync(launch, drains).ConfigureAwait(false);
         lock (_gate)
@@ -317,7 +344,10 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         operation.Dispose();
         completion.TrySetResult(cleaned);
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
-            return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? NativePhysicalClick.Uncertain) + " Window helper cleanup was not confirmed." };
+            return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? (tool == NativePhysicalClick.DragTool ? NativePhysicalClick.DragUnknown : NativePhysicalClick.Uncertain)) + " Window helper cleanup was not confirmed." };
+        if (dragExitedNaturally == false && (string?)result["status"] is "complete" or "unknown")
+            return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " The helper did not exit cleanly after dispatch." };
+        if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)
