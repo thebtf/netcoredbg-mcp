@@ -1901,6 +1901,175 @@ async def exercise_root_trace_cleanup(
                 shutil.copyfile(release, evidence / release.name)
 
 
+CASE_TRACE_CLEANUP = "case-trace-cleanup"
+CASE_TRACE_WAIT_MS = 30_000
+CASE_TRACE_VERDICT = "NATIVE_CASE_GUARD_RETIRED_OWN_POINT"
+NATIVE_ONLY = (SETTLE_HIT_JOURNEY, CASE_TRACE_CLEANUP)
+
+
+def case_trace_plan(source: Path, line: int, marker: Path) -> dict:
+    return {
+        "schema": "netcoredbg.runtime_smoke.v2",
+        "cases": [{
+            "id": CASE_TRACE_CLEANUP,
+            "transitions": [{
+                "action": {"kind": "wait", "idle_ms": CASE_TRACE_WAIT_MS},
+                "probes": [{
+                    "kind": "oracle_pack", "phase": "before", "id": "owned-trace",
+                    "schema": "netcoredbg.runtime_smoke.diagnostics.v1", "status": "PASS",
+                    "checks": [], "limits": {"max_text_length": 240, "max_list_items": 8,
+                                               "max_json_bytes": 32_768},
+                    "sources": [{"id": "trace", "probe": {"kind": "debug.tracepoint",
+                                                          "file": str(source), "line": line,
+                                                          "expression": "sum"}}],
+                }, {"kind": "file.json", "phase": "before", "path": str(marker),
+                    "jsonpath": "$.witness"}],
+            }],
+            "cleanup": [{"kind": "debug.tracepoint.remove", "file": str(source), "line": line}],
+        }],
+    }
+
+
+def verify_case_trace_stop(row: dict, run_id: str) -> None:
+    smoke.require(active_result(row["pending"], run_id) and row["dispatchNs"] <= row["armNs"]
+                  <= row["releaseNs"] <= row["hitObservedNs"] <= row["stopNs"]
+                  < row["dispatchNs"] + CASE_TRACE_WAIT_MS * NS_PER_MS,
+                  "the original run was not stopped while pending after the witnessed hit")
+    result = row["durableResult"]
+    cleanup = result.get("cleanup", {})
+    removed = cleanup.get("tracepoints_removed")
+    attempt = f"case:{CASE_TRACE_CLEANUP}:debug.tracepoint.remove:"
+    smoke.require(stopped_result(row["stop"], run_id) and stopped_result(result, run_id)
+                  and cleanup == row["stop"]["cleanup"] and type(removed) is int and removed == 1
+                  and cleanup.get("attempted") == [attempt],
+                  "the original stop and durable result did not retain one confirmed case cleanup")
+
+
+def verify_case_trace_pass(entries: list[dict], journal: list[dict], phase: str, source: Path,
+                           caller_id: str, caller_line: int, guard_line: int) -> str | None:
+    caller, guarded = entries[:3], entries[3:]
+    instrumentation.check_entries(caller, caller_id, source, caller_line, "counter",
+                                  instrumentation.trace_values(journal, phase, group_trace=False))
+    if phase == "second":
+        smoke.require(not guarded, "the retired case tracepoint still evaluated on the second pass")
+        return None
+    (hit,) = guarded
+    guard_id = hit.get("tracepoint_id")
+    if not isinstance(guard_id, str) or not guard_id or guard_id == caller_id:
+        raise ValueError("the case did not produce its own tracepoint hit")
+    (site,) = [item for item in journal
+               if (item["phase"], item["site"]) == (phase, "before-group-point")]
+    instrumentation.check_entries(guarded, guard_id, source, guard_line, "sum", [site["value"]])
+    return guard_id
+
+
+async def exercise_case_trace_cleanup(peer: smoke.Peer, project: Path, evidence: Path, row: dict,
+                                      program: Path, owned: smoke.Owned, server_pid: int) -> None:
+    evidence.mkdir()
+    source = project / instrumentation.FIXTURE / "Program.cs"
+    fixture = instrumentation.Journey(SettleTraceWire(peer), project, program, source,
+                                      settle_process_family(owned, server_pid), "candidate")
+    checkpoint = instrumentation.marker(source, "CHECKPOINT")
+    guard_line = instrumentation.marker(source, "GROUP_POINT")
+    caller_line = instrumentation.marker(source, "TRACE")
+    trace = row["trace"] = {"stops": fixture.stops, "checkpoint": checkpoint,
+                            "guardLine": guard_line, "callerLine": caller_line}
+    marker = project / "case-trace-arm.json"
+    pair.save(marker, {"witness": fixture.nonce})
+    shutil.copyfile(marker, evidence / marker.name)
+    plan = case_trace_plan(source, guard_line, marker)
+    pair.save(evidence / "plan.json", plan)
+
+    async def delta(label):
+        observed = await fixture.call("get_trace_delta", label, cursor=trace["cursor"])
+        smoke.require(observed.get("stale") is False and observed.get("truncated") is False,
+                      f"{label}: the original cursor lost trace entries")
+        return observed["entries"]
+
+    try:
+        point = trace["breakpoint"] = await fixture.call(
+            "add_breakpoint", file=str(source), line=checkpoint
+        )
+        smoke.require(point["line"] == checkpoint and smoke.same_path(point["file"], source),
+                      "could not set the caller's source checkpoint")
+        await fixture.start()
+        trace["target"], _ = fixture.generations[-1]
+        trace["ready"] = fixture.rows()
+        caller = trace["caller"] = await fixture.call("add_tracepoint", file=str(source),
+                                                     line=caller_line, expression="counter")
+        caller_id = caller["id"]
+        smoke.require(isinstance(caller_id, str) and bool(caller_id)
+                      and caller["breakpoint_verified"] is True and caller["line"] == caller_line
+                      and smoke.same_path(caller["file"], source),
+                      "the caller's tracepoint was not verified at the original source site")
+        trace["cursor"] = (await fixture.call("mark_trace_cursor"))["cursor"]
+        smoke.require(trace["cursor"].get("buffer_size") == 0, "the initial cursor was not empty")
+        args = {"plan": plan}
+        with watch_relative_payloads({"before": marker}, row["fileObservations"]) as poll:
+            row["validateRequestId"], validation, _ = await smoke.call(peer, smoke.VALIDATE, args)
+            smoke.require(smoke.validation_error(validation, None) is None and no_run(validation)
+                          and not poll(), "validation opened the arm witness or failed admission")
+
+            async def await_arm():
+                async with asyncio.timeout(8):
+                    while not poll():
+                        await asyncio.sleep(0.005)
+                return time.monotonic_ns()
+
+            arm = asyncio.create_task(await_arm())
+            try:
+                row["dispatchNs"] = time.monotonic_ns()
+                row["runRequestId"], admission, _ = await smoke.call(peer, smoke.RUN, args)
+                run_id = row["runId"] = smoke.run_id_of(admission)
+                if run_id is None or not active_result(admission, run_id):
+                    raise ValueError("the original case plan was not admitted active")
+                row["armNs"] = await arm
+            finally:
+                arm.cancel()
+                await asyncio.gather(arm, return_exceptions=True)
+        smoke.require(not await delta("before-first-release") and fixture.rows() == trace["ready"],
+                      "the fixture advanced before its first release")
+        row["releaseNs"] = time.monotonic_ns()
+        fixture.release("first")
+        first = await fixture.stop_at("first", "before-checkpoint", source, checkpoint, "RunPass")
+        first_hits = trace["firstPass"] = await delta("first-pass-before-stop")
+        trace["guardId"] = verify_case_trace_pass(first_hits, first, "first", source,
+                                                  caller_id, caller_line, guard_line)
+        row["hitObservedNs"] = time.monotonic_ns()
+        _, row["pending"], _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
+        row["stopNs"] = time.monotonic_ns()
+        smoke.require(active_result(row["pending"], run_id)
+                      and row["stopNs"] < row["dispatchNs"] + CASE_TRACE_WAIT_MS * NS_PER_MS,
+                      "the wait ended before the single public stop")
+        row["stopRequestId"], row["stop"], _ = await smoke.call(peer, STOP, {"run_id": run_id})
+        await smoke.durable(peer, run_id, row)
+        verify_case_trace_stop(row, run_id)
+        smoke.require(await delta("after-stop") == first_hits and fixture.rows() == first,
+                      "case cleanup rewrote the trace history or advanced the stopped fixture")
+        await asyncio.sleep(0.11)
+        fixture.release("second")
+        second = await fixture.continue_to(
+            "second", "before-checkpoint", source, checkpoint, "RunPass"
+        )
+        assert second is not None
+        second_hits = trace["secondPass"] = await delta("second-pass-after-stop")
+        smoke.require(second_hits[:len(first_hits)] == first_hits, "first-pass entries changed")
+        verify_case_trace_pass(second_hits[len(first_hits):], second, "second", source,
+                               caller_id, caller_line, guard_line)
+        await fixture.finish()
+        trace["naturalExitObservedNs"] = time.monotonic_ns()
+        trace["postExitState"] = await smoke.idle(peer)
+        if trace["postExitState"]["state"] != "idle":
+            trace["retirement"] = await fixture.call("stop_debug")
+        row["verdict"] = CASE_TRACE_VERDICT
+    finally:
+        if fixture.generations:
+            _, journal = fixture.generations[-1]
+            shutil.copyfile(journal, evidence / journal.name)
+            for release in journal.parent.glob(f"{journal.stem}.*.release"):
+                shutil.copyfile(release, evidence / release.name)
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix", program: Path | None = None) -> dict:
     project = project_root / "project"
@@ -1991,13 +2160,19 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                             except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError,
                                     psutil.Error) as error:
                                 row["errors"].append(f"{type(error).__name__}: {error}")
-                    elif journey == ROOT_TRACE_CLEANUP:
+                    elif journey in (ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP):
                         row = record["rows"][journey] = {"errors": []}
                         try:
                             if program is None:
                                 raise RuntimeError("missing owned trace fixture build")
-                            await exercise_root_trace_cleanup(peer, side, project, evidence / journey, row,
-                                                              program, owned, process.pid)
+                            if journey == CASE_TRACE_CLEANUP:
+                                await exercise_case_trace_cleanup(
+                                    peer, project, evidence / journey, row,
+                                    program, owned, process.pid
+                                )
+                            else:
+                                await exercise_root_trace_cleanup(peer, side, project, evidence / journey, row,
+                                                                  program, owned, process.pid)
                         except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError,
                                 psutil.Error) as error:
                             row["errors"].append(f"{type(error).__name__}: {error}")
@@ -2034,12 +2209,15 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
         else:
             debuggees = [[item["pid"], item["create_time"]] for item in cleanup.get("observed", [])
                          if item["role"] == "debuggee"]
-            owned_row = ROOT_TRACE_CLEANUP if journey == ROOT_TRACE_CLEANUP else OWNED_TRACEPOINT_SETTLE
+            owned_row = (journey if journey in (ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP)
+                         else OWNED_TRACEPOINT_SETTLE)
             expected_target = record["rows"].get(owned_row, {}).get("trace", {}).get("target")
             if expected_target is None or debuggees != [list(expected_target)] or "debugger" not in cleanup.get("roles", []):
                 record["issues"].append("the owned trace fixture process or its stock adapter was not confirmed")
-        if any(record.get(key, {}).get("state") != "idle" for key in ("before", "after")):
-            record["issues"].append("public debugger state was not idle before and after the matrix")
+        before, after = (record.get(key, {}).get("state") for key in ("before", "after"))
+        terminal = ("idle", "exited", "terminated") if journey == CASE_TRACE_CLEANUP else ("idle",)
+        if before != "idle" or after not in terminal:
+            record["issues"].append("unexpected public debugger state before or after the journey")
         pair.save(evidence / "observations.json", record)
     return record
 
@@ -2060,7 +2238,7 @@ def run(args: argparse.Namespace) -> int:
     checkout = Path(__file__).resolve().parent.parent
     smoke.require(os.environ.get("GITHUB_ACTIONS") == "true", "an isolated hosted GitHub Actions job is required")
     stamp = pair.admission("NCD-044", args.platform, checkout, args.source_sha, run_id=args.run_id,
-                           attempt=args.attempt, owned_children=1 if args.journey == SETTLE_HIT_JOURNEY else 2)
+                           attempt=args.attempt, owned_children=1 if args.journey in NATIVE_ONLY else 2)
     scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
     archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
     archive.mkdir()
@@ -2075,7 +2253,7 @@ def run(args: argparse.Namespace) -> int:
             smoke.require(host_hash == pair.packaged_host_sha(package, host), "installed host differs from package")
             reference = None
             reference_identity = {}
-            if args.journey != SETTLE_HIT_JOURNEY:
+            if args.journey not in NATIVE_ONLY:
                 wheel = smoke.fetch_wheel(scratch)
                 wheel_hash = pair.sha256(wheel)
                 smoke.require(wheel_hash == smoke.DIGEST, "wheel is not the pinned v0.23.17 release")
@@ -2088,7 +2266,7 @@ def run(args: argparse.Namespace) -> int:
             program = None
             reference_program = None
             fixture_hashes = {}
-            if args.journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
+            if args.journey in (SETTLE_JOURNEY, *NATIVE_ONLY):
                 fixture_name = instrumentation.FIXTURE
                 fixture = scratch / "candidate" / "project" / fixture_name
                 shutil.copytree(checkout / "tests" / "fixtures" / fixture_name, fixture,
@@ -2170,6 +2348,13 @@ def run(args: argparse.Namespace) -> int:
                 rows_verified = summary["rows"] == expected_verdicts and all(
                     errors == [] for peers in summary["settleErrors"].values() for errors in peers.values()
                 )
+            elif args.journey == CASE_TRACE_CLEANUP:
+                row = observed["candidate"]["rows"].get(CASE_TRACE_CLEANUP, {})
+                summary["reference"] = "NOT_RUN_NATIVE_GUARD_ONLY"
+                verdict = row.get("verdict", "UNPROVEN")
+                summary["rows"] = {CASE_TRACE_CLEANUP: {"candidate": verdict}}
+                summary["caseTraceErrors"] = row.get("errors")
+                rows_verified = row.get("verdict") == CASE_TRACE_VERDICT and row.get("errors") == []
             else:
                 summary["rows"] = {
                     name: grade(*(observed[side]["rows"].get(name, {}) for side in ("candidate", "reference")))
@@ -2200,7 +2385,7 @@ def main() -> int:
         "--journey", default="matrix",
         choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe",
                  "action-threshold", "headless-input-policy", "no-operator-confidence",
-                 SETTLE_JOURNEY, SETTLE_HIT_JOURNEY, ROOT_TRACE_CLEANUP),
+                 SETTLE_JOURNEY, SETTLE_HIT_JOURNEY, ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP),
     )
     args = parser.parse_args()
     return run(args)

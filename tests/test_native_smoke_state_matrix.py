@@ -781,6 +781,82 @@ def test_root_trace_cleanup_grades_only_correlated_admission_and_exact_cleanup(m
     assert matrix.grade(row, {"errors": []}) == expected
 
 
+@pytest.mark.parametrize("mutation", [
+    None, "wrong-run", "completed", "zero-removals", "root-cleanup", "invented-arm", "late-stop",
+])
+def test_case_trace_cleanup_requires_a_pending_original_run_and_durable_case_receipt(mutation):
+    result = {"run_id": "original", "final": True, "status": "IMPASSE",
+              "lifecycle_status": "STOPPED", "stopped": True, "action_count": 0,
+              "cases": [], "completed_steps": [],
+              "cleanup": {"status": "PASS", "failures": [], "tracepoints_removed": 1,
+                          "attempted": ["case:case-trace-cleanup:debug.tracepoint.remove:"]}}
+    row = {"dispatchNs": 100, "armNs": 101, "releaseNs": 102, "hitObservedNs": 103, "stopNs": 104,
+           "pending": {"run_id": "original", "final": False, "status": "RUNNING"},
+           "stop": result, "durableResult": deepcopy(result)}
+    if mutation == "wrong-run":
+        row["durableResult"]["run_id"] = "later"
+    elif mutation == "completed":
+        row["pending"]["final"] = True
+    elif mutation == "zero-removals":
+        for reply in (row["stop"], row["durableResult"]):
+            reply["cleanup"]["tracepoints_removed"] = 0
+    elif mutation == "root-cleanup":
+        for reply in (row["stop"], row["durableResult"]):
+            reply["cleanup"]["attempted"] = ["debug.tracepoint.remove:tp-guard"]
+    elif mutation == "invented-arm":
+        row["armNs"] = row["releaseNs"] + 1
+    elif mutation == "late-stop":
+        row["stopNs"] += matrix.CASE_TRACE_WAIT_MS * matrix.NS_PER_MS
+    if mutation is None:
+        matrix.verify_case_trace_stop(row, "original")
+    else:
+        with pytest.raises(ValueError):
+            matrix.verify_case_trace_stop(row, "original")
+
+
+@pytest.mark.parametrize("mutation", [
+    None, "missing-guard-hit", "retained-guard", "lost-caller", "wrong-caller-id",
+])
+def test_case_trace_cleanup_requires_only_caller_hits_on_second_pass(tmp_path, mutation):
+    source = tmp_path / "Program.cs"
+
+    def entry(tracepoint_id, line, expression, value):
+        return {"tracepoint_id": tracepoint_id, "file": str(source), "line": line,
+                "expression": expression, "value": str(value), "thread_id": 7, "timestamp": 1}
+
+    def journal(phase):
+        return [{"phase": phase, "site": "after-iteration", "iteration": i, "value": value}
+                for i, value in enumerate((28, 30, 32), 1)] + [
+                    {"phase": phase, "site": "before-group-point", "value": 122}]
+
+    caller = [entry("tp-caller", 20, "counter", value) for value in (24, 26, 28)]
+    guard = entry("tp-guard", 30, "sum", 122)
+    first = caller if mutation == "missing-guard-hit" else [*caller, guard]
+    second = caller
+    if mutation == "retained-guard":
+        second = [*caller, guard]
+    elif mutation == "lost-caller":
+        second = []
+    elif mutation == "wrong-caller-id":
+        second = [{**hit, "tracepoint_id": "tp-replacement"} for hit in caller]
+
+    def verify(entries, phase):
+        return matrix.verify_case_trace_pass(
+            entries, journal(phase), phase, source, "tp-caller", 20, 30
+        )
+
+    if mutation == "missing-guard-hit":
+        with pytest.raises(ValueError):
+            verify(first, "first")
+        return
+    assert verify(first, "first") == "tp-guard"
+    if mutation is None:
+        verify(second, "second")
+    else:
+        with pytest.raises(ValueError):
+            verify(second, "second")
+
+
 @pytest.mark.parametrize("platform, journey", [
     ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"),
     ("linux-x64", "transitions"), ("windows-x64", "file-oracle"), ("windows-x64", None),
