@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -194,6 +195,108 @@ def realize_grid(instance=2, *, target_container=None):
             "anchor": {"rowIndex": 0, "name": "Virtual row 0", "containerMatchesItem": True, "containerId": 11},
             "target": {"rowIndex": 120, "name": "Virtual row 120", "containerMatchesItem": target_container is not None,
                        "containerId": target_container}}
+
+
+@pytest.mark.parametrize(("fault", "error"), [
+    (None, None), ("transient-scroll", "receiver changed"), ("missing-sample", "could not observe both receivers"),
+    ("lost-reply", "lost range reply"),
+])
+def test_range_only_witness_captures_effects_before_helper_close(monkeypatch, tmp_path, fault, error):
+    def grid(instance):
+        return {**realize_grid(instance), "generatorStatus": "ContainersGenerated", "visibleIndices": [1, 2],
+                "rangeRows": [{"rowIndex": index, "name": f"Virtual row {index}", "automationId": f"VirtualRow{index}",
+                               "containerMatchesItem": True, "containerId": instance * 10 + index}
+                              for index in (1, 2)]}
+
+    before, replacement = grid(1), grid(2)
+    bound = {"pid": 7, "started": "28", "windows": {"main": {"hwnd": "2"}}}
+    trace = {"pipes": {}, "owned": {}, "decoy": {}}
+    lifecycle = []
+    action_open = False
+    receiver = SimpleNamespace(exe=lambda: "fixture.exe")
+    parent = SimpleNamespace(children=lambda **_: [receiver])
+    monkeypatch.setattr(stale, "psutil", SimpleNamespace(Process=lambda pid: receiver if pid == 7 else parent))
+
+    async def call(_wire, name, _args=None):
+        return SimpleNamespace(error=False, body={"start_debug": {"success": True}, "get_debug_state": {"debuggeePid": 7},
+                                                 "ui_get_window_tree": {}}[name])
+
+    async def wait_for_phase(*_args, **_kwargs):
+        return bound
+
+    class Owned:
+        def __init__(self, _directory):
+            pass
+
+        async def sample(self, _bound, _ledger, label, command="virtual-grid-sample"):
+            if label == "replaced":
+                assert command == "replace-virtual-grid"
+                return {"virtualGrid": replacement, "seq": 3, "virtualGridReplacement": {
+                    "seq": 3, "oldGridDetached": True, "before": before, "after": replacement,
+                }}
+            assert command == "virtual-grid-sample"
+            if label in ("beforePrepare", "afterPrepare"):
+                return {"virtualGrid": before}
+            if label != "beforeCommit":
+                lifecycle.append(label)
+            if label == "afterCommit" and fault == "missing-sample":
+                raise ValueError("fixture did not acknowledge the immediate request")
+            if label == "afterCommit" and action_open and fault == "transient-scroll":
+                return {"virtualGrid": {**replacement, "visibleIndices": [2, 3]}}
+            return {"virtualGrid": replacement}
+
+    class Decoy:
+        def __init__(self, _directory):
+            self.seq = 0
+
+        async def bracket(self):
+            self.seq += 1
+            return self.seq, {"pid": 18, "processStartTicks": "32", "handle": "4", "virtualGrid": before,
+                              "seq": self.seq, "sampledSeq": self.seq}
+
+    @asynccontextmanager
+    async def pipe(_paths, _workspace, _output, _ledger, label, target, *, observe=False):
+        nonlocal action_open
+        assert label in ("root", "stale", "replacement")
+
+        async def exchange(stage, request):
+            if observe:
+                return {"kind": "ui_window_tree", "process": {key: target[key] for key in ("processId", "processIdentity")},
+                        "window": {"hwnd": "2", "runtimeId": [42, 1]}}
+            if stage == "prepare":
+                return {"status": "ready", "elementRuntimeId": [42, 2 if label == "stale" else 3]}
+            assert label == "stale" and request == {"operation": "action", "elementRuntimeId": [42, 2]}
+            lifecycle.append("commit")
+            if fault == "lost-reply":
+                raise ValueError("lost range reply")
+            return REFUSAL
+
+        if label == "stale":
+            action_open = True
+        try:
+            yield exchange
+        finally:
+            if label == "stale":
+                action_open = False
+                lifecycle.append("close")
+
+    monkeypatch.setattr(stale, "call", call)
+    monkeypatch.setattr(stale, "wait_for_phase", wait_for_phase)
+    monkeypatch.setattr(stale, "tree_facts", lambda _: {"count": 1})
+    monkeypatch.setattr(stale, "RangeOracle", Owned)
+    monkeypatch.setattr(stale, "DecoyOracle", Decoy)
+    monkeypatch.setattr(stale, "bridge_pipe", pipe)
+    result = stale.journey(SimpleNamespace(process=SimpleNamespace(pid=8)), tmp_path / "fixture.dll", tmp_path,
+                           tmp_path, "wpf", "candidate", paths=(), output=tmp_path, trace=trace, positive=False,
+                           scope_replacement=False, visibility_review=False, range_only=True)
+    if error is None:
+        asyncio.run(result)
+        assert trace["internalTransportRefused"] is True
+    else:
+        with pytest.raises(ValueError, match=error):
+            asyncio.run(result)
+        assert "internalTransportRefused" not in trace
+    assert lifecycle == ["commit", "afterCommit", "close", "settled"]
 
 
 def test_realize_prepare_precondition_rejects_an_already_realized_original():

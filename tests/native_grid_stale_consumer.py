@@ -9,7 +9,7 @@ import secrets
 import shutil
 import struct
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -441,7 +441,7 @@ async def review_retained_visibility(wire, pipe, sample, prepare):
 
 
 async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, trace, positive,
-                  scope_replacement, visibility_review):
+                  scope_replacement, visibility_review, range_only=False):
     require((framework, side) == ("wpf", "candidate"), "stale transport proof requires the packaged WPF candidate")
     owned = RangeOracle(oracle_dir)
     decoy = DecoyOracle(decoy_dir)
@@ -491,15 +491,16 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
         trace["visibilityReview"]["status"] = "passed"
         return
 
-    later = trace["laterRowReplacement"]
-    await replace_later_row(pipe, partial(owned.sample, bound, later["owned"]), prepare, later)
-    scope = trace["scopeReplacement"]
+    if not range_only:
+        later = trace["laterRowReplacement"]
+        await replace_later_row(pipe, partial(owned.sample, bound, later["owned"]), prepare, later)
     if scope_replacement:
+        scope = trace["scopeReplacement"]
         await replace_scope(pipe, partial(owned.sample, bound, scope["owned"]), target, prepare, scope)
 
     sample = partial(owned.sample, bound, samples)
-    realize_case = trace["realizeReplacement"]
-    before = offscreen_grid(ready_grid(await sample("beforePrepare", "restore-virtual-grid-later-row")))
+    baseline_command = "virtual-grid-sample" if range_only else "restore-virtual-grid-later-row"
+    before = offscreen_grid(ready_grid(await sample("beforePrepare", baseline_command)))
     offscreen_grid(grid_sample(witness[1]))
     require(before["detachedSelection"] is None, "receiver started with a replaced grid")
     commit = None
@@ -512,15 +513,18 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
             except Exception as error:
                 trace.setdefault("postCommitErrors", {})[f"{label}/{receiver}"] = f"{type(error).__name__}: {error}"
 
+    decoy_before_commit = witness
+    realize_pipe = nullcontext() if range_only else pipe("realize-stale")
     try:
-        async with pipe("stale") as exchange, pipe("realize-stale") as realize:
+        async with pipe("stale") as exchange, realize_pipe as realize:
             old_id = prepared_id(await exchange("prepare", prepare))
             frozen = ready_grid(await owned.sample(bound, samples, "afterPrepare"))
             require(frozen == before, "prepare alone changed the original receiver")
-            realize_old_id = prepared_id(await realize("prepare", prepare_realize))
-            require(realize_old_id == old_id, "Realize did not prepare the same old Grid as range selection")
-            require(offscreen_grid(ready_grid(await sample("afterRealizePrepare"))) == frozen,
-                    "Realize prepare changed the original receiver")
+            if realize is not None:
+                realize_old_id = prepared_id(await realize("prepare", prepare_realize))
+                require(realize_old_id == old_id, "Realize did not prepare the same old Grid as range selection")
+                require(offscreen_grid(ready_grid(await sample("afterRealizePrepare"))) == frozen,
+                        "Realize prepare changed the original receiver")
             replacement = await sample("replaced", "replace-virtual-grid")
             after = ready_grid(replacement)
             replaced = replacement["virtualGridReplacement"]
@@ -534,15 +538,16 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
             async with pipe("replacement") as fresh:
                 new_id = prepared_id(await fresh("prepare", prepare))
             require(old_id != new_id, "replacement still reported the old provider runtime identity")
-            async with pipe("realize-replacement") as fresh:
-                realize_new_id = prepared_id(await fresh("prepare", prepare_realize))
-            require(realize_new_id == new_id, "fresh Realize did not prepare the same replacement Grid as range selection")
-            realize_before = offscreen_grid(ready_grid(await sample("beforeRealizeCommit")))
-            require(realize_before == after, "fresh prepares changed the replacement or detached grid")
-            realize_decoy = await commit_stale_realize(realize, realize_old_id, realize_new_id, realize_before, sample,
-                                                      sample_decoy, witness, bound, realize_case)
+            if realize is not None:
+                async with pipe("realize-replacement") as fresh:
+                    realize_new_id = prepared_id(await fresh("prepare", prepare_realize))
+                require(realize_new_id == new_id, "fresh Realize did not prepare the same replacement Grid as range selection")
+                realize_before = offscreen_grid(ready_grid(await sample("beforeRealizeCommit")))
+                require(realize_before == after, "fresh prepares changed the replacement or detached grid")
+                decoy_before_commit = await commit_stale_realize(realize, realize_old_id, realize_new_id, realize_before,
+                    sample, sample_decoy, witness, bound, trace["realizeReplacement"])
             pre_commit = ready_grid(await sample("beforeCommit"))
-            require(pre_commit == after, "Realize proof changed the range commit's fixture baseline")
+            require(pre_commit == after, "the range commit's fixture baseline changed")
             commit = {"operation": "action", "elementRuntimeId": old_id}
             try:
                 response = await exchange("commit", commit)
@@ -556,7 +561,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     terminal = ready_grid(post_commit["settled", "owned"])
     foreign_after = post_commit["afterCommit", "decoy"]
     foreign_terminal = post_commit["settled", "decoy"]
-    require_fresh_pair(realize_decoy, foreign_after, bound)
+    require_fresh_pair(decoy_before_commit, foreign_after, bound)
     require_fresh_pair(foreign_after, foreign_terminal, bound)
     require(grid_sample(witness[1]) == grid_sample(foreign_after[1]) == grid_sample(foreign_terminal[1]),
             "the same-selector decoy grid changed during the internal proof")
@@ -578,7 +583,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
         trace["ordinaryMcpSelected"] = True
 
 
-def run(positive, scope_replacement, visibility_review=False):
+def run(positive, scope_replacement, visibility_review=False, *, range_only=False):
     env = os.environ
     sha = env["GITHUB_SHA"]
     require_runner(sha)
@@ -586,6 +591,8 @@ def run(positive, scope_replacement, visibility_review=False):
             "wrong hosted grid scope")
     require(not visibility_review or (env["PARITY_MODE"] == "grid-stale" and not positive and not scope_replacement),
             "visibility review must run alone in the hosted grid-stale scope")
+    require(not range_only or (env["PARITY_MODE"] == "grid-stale" and not any((visibility_review, positive, scope_replacement))),
+            "range-only proof must run alone in the hosted grid-stale scope")
     run_id, attempt, job_id = (int(env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "PARITY_JOB_ID"))
     scratch = Path(env["PARITY_SCRATCH"]).resolve(strict=True)
     require(scratch == Path(env["RUNNER_TEMP"]).resolve(strict=True) / f"native-replacement-{run_id}-{attempt}", "unowned scratch")
@@ -610,6 +617,10 @@ def run(positive, scope_replacement, visibility_review=False):
              "scopeReplacement": {"status": "incomplete" if scope_replacement else "not-requested", "owned": {}}}
     if visibility_review:
         trace["visibilityReview"] = {"status": "incomplete"}
+    if range_only:
+        trace["rangeOnly"] = True
+        for case in ("realizeReplacement", "laterRowReplacement"):
+            trace[case]["status"] = "not-requested"
     try:
         host = unpack(package, root / "candidate")
         bridge = staged(host.parent / "bridge/FlaUIBridge.exe")
@@ -617,14 +628,15 @@ def run(positive, scope_replacement, visibility_review=False):
         save(output / "identity.json", {**stamp, "card": "NCD-034", "bridgeSha256": sha256(bridge),
              "debuggerSha256": sha256(debugger), "fixtureSha256": sha256(fixture),
              "fixtureAppHostSha256": sha256(fixture.with_suffix(".exe")), "ordinaryMcpControlRequested": positive,
-             "scopeReplacementRequested": scope_replacement, **({"visibilityReviewRequested": True} if visibility_review else {})})
+             "scopeReplacementRequested": scope_replacement, **({"visibilityReviewRequested": True} if visibility_review else {}),
+             **({"rangeOnlyRequested": True} if range_only else {})})
         sdk = shutil.which("dotnet")
         if sdk is None:
             raise ValueError("missing hosted fixture runtime")
         runtime = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime")
         paths = fixture, host, bridge, debugger, runtime
         callback = partial(journey, paths=paths, output=output, trace=trace, positive=positive,
-                           scope_replacement=scope_replacement, visibility_review=visibility_review)
+                           scope_replacement=scope_replacement, visibility_review=visibility_review, range_only=range_only)
         asyncio.run(capture_side("candidate", "wpf", paths, root / "session", output, {}, journey=callback,
                                  tools=("ui_grid", "ui_get_window_tree"), decoy_environment=PROFILE))
         require(drained(load(output / "wpf-candidate-processes.json")), "installed peer or decoy cleanup unconfirmed")
@@ -641,5 +653,6 @@ if __name__ == "__main__":
     parser.add_argument("--mcp-positive", action="store_true", help="after refusal, select the same range through ordinary installed MCP")
     parser.add_argument("--scope-replacement", action="store_true", help="qualify a replaced root_id wrapper around the same Grid UIA element")
     parser.add_argument("--visibility-review", action="store_true", help="prove retained offscreen row binding and viewport evidence")
+    parser.add_argument("--range-only", action="store_true", help="prove only stale range refusal and receiver capture ordering")
     args = parser.parse_args()
-    run(args.mcp_positive, args.scope_replacement, args.visibility_review)
+    run(args.mcp_positive, args.scope_replacement, args.visibility_review, range_only=args.range_only)
