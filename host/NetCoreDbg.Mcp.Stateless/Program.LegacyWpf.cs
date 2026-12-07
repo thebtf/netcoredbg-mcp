@@ -224,7 +224,8 @@ internal static partial class Program
             var width = ObservedWindowScreenshot.DefaultWidth;
             var encoding = ScreenshotEncoding.Webp;
             var evidence = false;
-            if (!args.Keys.All(key => key is "format" or "max_width" or "evidence" or "crop_x" or "crop_y" or "crop_width" or "crop_height"))
+            if (!args.Keys.All(key => key is "format" or "max_width" or "evidence" or "crop_x" or "crop_y" or "crop_width" or "crop_height" or
+                "expected_hwnd" or "expected_physical_width" or "expected_physical_height"))
                 return false;
             if (args.TryGetValue("format", out var format))
             {
@@ -266,7 +267,29 @@ internal static partial class Program
                     return false;
                 crop = new ScreenshotCrop(left, top, w, ht);
             }
-            options = new ScreenshotOptions(width, encoding, evidence, crop);
+            bool ReadTargetValue(string key, out long? value)
+            {
+                value = null;
+                if (!args.TryGetValue(key, out var node) || node.ValueKind == JsonValueKind.Null) return true;
+                if (node.ValueKind != JsonValueKind.Number || !node.TryGetInt64(out var exact)) return false;
+                value = exact;
+                return true;
+            }
+
+            if (!ReadTargetValue("expected_hwnd", out var expectedHwnd) ||
+                !ReadTargetValue("expected_physical_width", out var expectedWidth) ||
+                !ReadTargetValue("expected_physical_height", out var expectedHeight))
+                return false;
+            ScreenshotPhysicalTarget? target = null;
+            if (expectedHwnd.HasValue || expectedWidth.HasValue || expectedHeight.HasValue)
+            {
+                if (!evidence || expectedHwnd is not { } hwnd || hwnd == 0 ||
+                    expectedWidth is not { } physicalWidth || physicalWidth <= 0 ||
+                    expectedHeight is not { } physicalHeight || physicalHeight <= 0)
+                    return false;
+                target = new ScreenshotPhysicalTarget(hwnd, physicalWidth, physicalHeight);
+            }
+            options = new ScreenshotOptions(width, encoding, evidence, crop, target);
             return true;
         }
 
@@ -836,6 +859,42 @@ internal static partial class Program
             return RememberUiAction(LegacyResponse(payload, state));
         }
 
+        private static void AddScreenshotComparison(JsonObject metadata, JsonObject? capture, ScreenshotTargetComparison comparison)
+        {
+            const string unit = "physical_px", space = "window", boundsSource = "GetWindowRect";
+            static JsonObject Geometry(ScreenshotPhysicalTarget target, string coordinateSpace) => new()
+            {
+                ["hwnd"] = target.Hwnd, ["width"] = target.Width, ["height"] = target.Height,
+                ["unit"] = unit, ["coordinate_space"] = coordinateSpace,
+            };
+            var fields = new JsonArray();
+            if (comparison.WidthDiffers) fields.Add("width");
+            if (comparison.HeightDiffers) fields.Add("height");
+            var actual = Geometry(comparison.Actual, space);
+            actual["bounds_source"] = boundsSource;
+            var receipt = new JsonObject
+            {
+                ["status"] = comparison.Matches ? "matched" : "mismatch",
+                ["expected"] = Geometry(comparison.Expected, "raw_raster"),
+                ["actual"] = actual,
+                ["mismatch_fields"] = fields,
+            };
+            if (!comparison.Matches) receipt["code"] = "PHYSICAL_CAPTURE_MISMATCH";
+            metadata["physical_target"] = receipt;
+            var comparability = (JsonObject)receipt.DeepClone();
+            comparability["status"] = comparison.Matches ? "MATCHED" : "MISMATCH";
+            metadata["target_comparability"] = comparability;
+            if (capture is not null)
+            {
+                capture["raw_raster"] = new JsonObject
+                {
+                    ["width"] = comparison.Actual.Width, ["height"] = comparison.Actual.Height,
+                    ["unit"] = unit, ["coordinate_space"] = space,
+                    ["raster_source"] = capture["method"]!.DeepClone(), ["bounds_source"] = boundsSource,
+                };
+            }
+        }
+
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken)
         {
@@ -941,6 +1000,16 @@ internal static partial class Program
                         cancellation.Token).ConfigureAwait(false);
                 if (!TryReadLegacyScreenshot(args, out var options))
                     return LegacyError("Invalid screenshot arguments.", state);
+                CallToolResult ProvenanceUnavailable()
+                {
+                    const string error = "Physical capture provenance is unavailable for the selected window";
+                    return Result(new
+                    {
+                        error, state, code = "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE",
+                        next_actions = LegacyActions(state),
+                        message = $"Error: {error}. Try one of the suggested next_actions.",
+                    }, false);
+                }
                 var quality = ObservedWindowScreenshot.ConfiguredQuality;
                 RetainedWindowScreenshot? image;
                 try
@@ -961,6 +1030,7 @@ internal static partial class Program
                 }
                 if (image is null)
                 {
+                    if (options.Target.HasValue) return ProvenanceUnavailable();
                     if (!Current()) return LegacyError("Window authority changed before image delivery.", state);
                     return LegacyError(slot.LegacyStealthEffective
                         ? "No usable nonactivating PNG is available for the originally observed window. If the window requires foreground rendering, call ui_bring_to_front and retry the capture."
@@ -976,44 +1046,56 @@ internal static partial class Program
                         ["height"] = image.Height,
                         ["preview_width"] = image.Width,
                         ["format"] = image.Format,
-                        ["evidence_grade"] = options.Evidence ? "lossless_raster" : "preview_only",
+                        ["evidence_grade"] = image.RawFile is not null ? "lossless_raster" : "preview_only",
                         ["state"] = state,
                         ["hwnd"] = source["hwnd"]!.DeepClone(),
                         ["process_id"] = source["processId"]!.DeepClone(),
-                        ["hd_path"] = image.HdFile.CommittedPath,
-                        ["sha256"] = image.HdFile.CommitResult!.Descriptor!.Sha256,
                         ["preview_sha256"] = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
                     };
-                    if (image.RawFile is { } raw)
+                    if (image.HdFile is { } hd)
                     {
-                        var rawWidth = source["width"]!.GetValue<int>();
-                        var rawHeight = source["height"]!.GetValue<int>();
+                        metadata["hd_path"] = hd.CommittedPath;
+                        metadata["sha256"] = hd.CommitResult!.Descriptor!.Sha256;
+                    }
+                    if (options.Evidence)
+                    {
                         var dpi = source["dpi"]!.GetValue<int>();
-                        var scale = dpi / 96.0;
                         metadata["method"] = source["captureMethod"]!.DeepClone();
                         metadata["flags"] = source["printWindowFlags"]!.DeepClone();
                         metadata["client_rect"] = source["clientRect"]!.DeepClone();
                         metadata["window_bounds"] = source["windowBounds"]!.DeepClone();
                         metadata["dpi"] = dpi;
-                        metadata["target_comparability"] = new JsonObject { ["status"] = "UNASSERTED" };
-                        metadata["retention"] = "stop_cleanup_or_stale_gc_after_4h";
-                        metadata["raw_path"] = raw.CommittedPath;
-                        metadata["raw_sha256"] = raw.CommitResult!.Descriptor!.Sha256;
-                        metadata["raw_mime"] = raw.MediaType;
-                        metadata["raw_width"] = rawWidth;
-                        metadata["raw_height"] = rawHeight;
-                        metadata["capture_metadata"] = new JsonObject
+                        JsonObject? captureMetadata = null;
+                        if (image.RawFile is { } raw)
                         {
-                            ["method"] = source["captureMethod"]!.DeepClone(),
-                            ["hwnd"] = source["hwnd"]!.DeepClone(),
-                            ["client_rect"] = source["clientRect"]!.DeepClone(),
-                            ["dpi"] = dpi,
-                            ["dpi_scale"] = scale,
-                            ["physical_width"] = rawWidth,
-                            ["physical_height"] = rawHeight,
-                            ["logical_width"] = rawWidth / scale,
-                            ["logical_height"] = rawHeight / scale,
-                        };
+                            var rawWidth = source["width"]!.GetValue<int>();
+                            var rawHeight = source["height"]!.GetValue<int>();
+                            var scale = dpi / 96.0;
+                            captureMetadata = new JsonObject
+                            {
+                                ["method"] = source["captureMethod"]!.DeepClone(),
+                                ["hwnd"] = source["hwnd"]!.DeepClone(),
+                                ["client_rect"] = source["clientRect"]!.DeepClone(),
+                                ["dpi"] = dpi,
+                                ["dpi_scale"] = scale,
+                                ["physical_width"] = rawWidth,
+                                ["physical_height"] = rawHeight,
+                                ["logical_width"] = rawWidth / scale,
+                                ["logical_height"] = rawHeight / scale,
+                            };
+                            metadata["capture_metadata"] = captureMetadata;
+                            metadata["retention"] = "stop_cleanup_or_stale_gc_after_4h";
+                            metadata["raw_path"] = raw.CommittedPath;
+                            metadata["raw_sha256"] = raw.CommitResult!.Descriptor!.Sha256;
+                            metadata["raw_mime"] = raw.MediaType;
+                            metadata["raw_width"] = rawWidth;
+                            metadata["raw_height"] = rawHeight;
+                        }
+                        if (image.Comparison is { } comparison)
+                            AddScreenshotComparison(metadata, captureMetadata, comparison);
+                        else
+                            metadata["target_comparability"] = new JsonObject { ["status"] = "UNASSERTED" };
+
                         if (image.CropFile is { } cropped && options.Crop is { } crop)
                         {
                             metadata["crop_path"] = cropped.CommittedPath;
@@ -1033,7 +1115,8 @@ internal static partial class Program
                             new ImageContentBlock { Data = Encoding.UTF8.GetBytes(Convert.ToBase64String(image.Preview)), MimeType = "image/webp" },
                             new TextContentBlock { Text = metadata.ToJsonString() }]
                     };
-                    if (!image.IsCurrent()) return LegacyError("Window authority changed before image delivery.", state);
+                    if (!image.IsCurrent()) return options.Target.HasValue ? ProvenanceUnavailable() :
+                        LegacyError("Window authority changed before image delivery.", state);
                     delivered = true;
                     return result;
                 }

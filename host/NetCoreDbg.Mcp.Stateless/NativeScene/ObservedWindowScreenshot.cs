@@ -11,21 +11,39 @@ internal readonly record struct ScreenshotCrop(int X, int Y, int Width, int Heig
     internal bool Fits(int width, int height) => X <= width - Width && Y <= height - Height;
 }
 
-internal readonly record struct ScreenshotOptions(int MaxWidth, ScreenshotEncoding Encoding, bool Evidence, ScreenshotCrop? Crop);
+internal readonly record struct ScreenshotPhysicalTarget(long Hwnd, long Width, long Height);
+
+internal readonly record struct ScreenshotTargetComparison(ScreenshotPhysicalTarget Expected, ScreenshotPhysicalTarget Actual)
+{
+    internal bool WidthDiffers => Expected.Width != Actual.Width;
+    internal bool HeightDiffers => Expected.Height != Actual.Height;
+    internal bool Matches => !WidthDiffers && !HeightDiffers;
+}
+
+internal readonly record struct ScreenshotOptions(int MaxWidth, ScreenshotEncoding Encoding, bool Evidence,
+    ScreenshotCrop? Crop, ScreenshotPhysicalTarget? Target)
+{
+    internal string Format => Encoding switch
+    {
+        ScreenshotEncoding.Png => "png",
+        ScreenshotEncoding.Jpeg => "jpeg",
+        _ => "webp",
+    };
+}
 
 internal readonly record struct ObservedWindowPng(byte[] Bytes, int Width, int Height);
 
 internal sealed record FormattedWindowScreenshot(
-    byte[] Preview, byte[] Hd, string HdMediaType, int Width, int Height, byte[]? Crop);
+    byte[] Preview, byte[]? Hd, int Width, int Height, byte[]? Crop);
 
 internal sealed record RetainedWindowScreenshot(
     byte[] Preview, string Format, int Width, int Height, System.Text.Json.Nodes.JsonObject Provenance,
-    NativeSceneArtifactStaging HdFile, NativeSceneArtifactStaging? RawFile, NativeSceneArtifactStaging? CropFile,
-    Func<bool> IsCurrent)
+    NativeSceneArtifactStaging? HdFile, NativeSceneArtifactStaging? RawFile, NativeSceneArtifactStaging? CropFile,
+    ScreenshotTargetComparison? Comparison, Func<bool> IsCurrent)
 {
     internal async Task DiscardAsync()
     {
-        await HdFile.DiscardRasterAsync().ConfigureAwait(false);
+        if (HdFile is not null) await HdFile.DiscardRasterAsync().ConfigureAwait(false);
         if (RawFile is not null) await RawFile.DiscardRasterAsync().ConfigureAwait(false);
         if (CropFile is not null) await CropFile.DiscardRasterAsync().ConfigureAwait(false);
     }
@@ -48,7 +66,10 @@ internal static class ObservedWindowScreenshot
           "crop_x":{"type":["integer","null"],"minimum":0,"default":null},
           "crop_y":{"type":["integer","null"],"minimum":0,"default":null},
           "crop_width":{"type":["integer","null"],"minimum":1,"default":null},
-          "crop_height":{"type":["integer","null"],"minimum":1,"default":null}
+          "crop_height":{"type":["integer","null"],"minimum":1,"default":null},
+          "expected_hwnd":{"type":["integer","null"],"default":null,"description":"Assert the already selected window's nonzero HWND. Requires evidence and both physical dimensions."},
+          "expected_physical_width":{"type":["integer","null"],"minimum":1,"default":null},
+          "expected_physical_height":{"type":["integer","null"],"minimum":1,"default":null}
         },"additionalProperties":false}
         """;
 
@@ -58,7 +79,7 @@ internal static class ObservedWindowScreenshot
         int.TryParse(setting, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var value) &&
         value >= 1 && value <= maximum ? value : defaultValue;
 
-    internal static FormattedWindowScreenshot? Format(ObservedWindowPng raster, ScreenshotOptions options, int quality)
+    internal static FormattedWindowScreenshot? Format(ObservedWindowPng raster, ScreenshotOptions options, int quality, bool previewOnly)
     {
 #if WINDOWS_SCREENSHOT_CODEC
         using var stream = new MemoryStream(raster.Bytes, writable: false);
@@ -69,18 +90,19 @@ internal static class ObservedWindowScreenshot
             return null;
         }
 
+        var crop = previewOnly ? null : options.Crop;
         var info = codec.Info.WithColorType(SKColorType.Bgra8888);
         if (info.AlphaType != SKAlphaType.Opaque)
-            info = info.WithAlphaType(options.Crop.HasValue ? SKAlphaType.Unpremul : SKAlphaType.Premul);
+            info = info.WithAlphaType(crop.HasValue ? SKAlphaType.Unpremul : SKAlphaType.Premul);
         using var bitmap = new SKBitmap();
         if (!bitmap.TryAllocPixels(info) || codec.GetPixels(info, bitmap.GetPixels()) != SKCodecResult.Success)
             return null;
 
         byte[]? cropPng = null;
-        if (options.Crop is { } crop)
+        if (crop is { } rect)
         {
             using var cropped = new SKBitmap();
-            if (!bitmap.ExtractSubset(cropped, new SKRectI(crop.X, crop.Y, crop.X + crop.Width, crop.Y + crop.Height)))
+            if (!bitmap.ExtractSubset(cropped, new SKRectI(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height)))
                 return null;
             using var png = cropped.Encode(SKEncodedImageFormat.Png, PreviewQuality);
             if (png is null) return null;
@@ -102,19 +124,21 @@ internal static class ObservedWindowScreenshot
             return null;
 
         var preview = webp.ToArray();
+        if (previewOnly)
+            return new(preview, null, width, height, null);
         if (encoding == ScreenshotEncoding.Webp && quality == PreviewQuality)
-            return new(preview, preview, "image/webp", width, height, cropPng);
+            return new(preview, preview, width, height, cropPng);
         if (encoding == ScreenshotEncoding.Png && resized is null)
-            return new(preview, raster.Bytes, "image/png", width, height, cropPng);
+            return new(preview, raster.Bytes, width, height, cropPng);
 
-        var (format, mediaType) = encoding switch
+        var format = encoding switch
         {
-            ScreenshotEncoding.Webp => (SKEncodedImageFormat.Webp, "image/webp"),
-            ScreenshotEncoding.Png => (SKEncodedImageFormat.Png, "image/png"),
-            _ => (SKEncodedImageFormat.Jpeg, "image/jpeg"),
+            ScreenshotEncoding.Png => SKEncodedImageFormat.Png,
+            ScreenshotEncoding.Jpeg => SKEncodedImageFormat.Jpeg,
+            _ => SKEncodedImageFormat.Webp,
         };
         using var hd = output.Encode(format, encoding == ScreenshotEncoding.Png ? PreviewQuality : quality);
-        return hd is null ? null : new(preview, hd.ToArray(), mediaType, width, height, cropPng);
+        return hd is null ? null : new(preview, hd.ToArray(), width, height, cropPng);
 #else
         return null;
 #endif

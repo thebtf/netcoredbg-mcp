@@ -9,7 +9,7 @@ import unittest
 from PIL import Image
 
 from tests.native_wpf_journey_consumer import (
-    COVER, FRAME, INITIAL, INVOKED, envelope, verify_lossless_evidence, verify_screenshot,
+    COVER, FRAME, INITIAL, INVOKED, envelope, verify_lossless_evidence, verify_screenshot, verify_target_comparison,
 )
 
 
@@ -127,6 +127,30 @@ class WindowPixelOracleTests(unittest.TestCase):
         crop_path.unlink()
         with self.assertRaises(FileNotFoundError):
             verify()
+
+    def test_geometry_mismatch_oracle_rejects_claimed_dimensions_and_retained_artifacts(self):
+        expected = dict(hwnd=200, width=45, height=35, unit="physical_px", coordinate_space="raw_raster")
+        actual = dict(hwnd=200, width=40, height=30, unit="physical_px", coordinate_space="window",
+                      bounds_source="GetWindowRect")
+        receipt = dict(expected=expected, actual=actual, mismatch_fields=["width", "height"],
+                       code="PHYSICAL_CAPTURE_MISMATCH")
+        meta = {
+            "physical_target": dict(receipt, status="mismatch"),
+            "target_comparability": dict(receipt, status="MISMATCH"),
+        }
+
+        def verify(response):
+            verify_target_comparison(response, self.report, (40, 30), (45, 35))
+
+        verify(meta)
+        for response in (
+            {**meta, "hd_path": "image.jpeg"},
+            {**meta, "physical_target": dict(receipt, status="mismatch", mismatch_fields=["height", "width"])},
+            {**meta, "target_comparability": dict(receipt, status="MISMATCH", actual=expected)},
+            {**meta, "capture_metadata": {"raw_raster": {"width": 40, "height": 30}}},
+        ):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                verify(response)
 
     def test_launch_accepts_legacy_text_only_reply_but_not_conflicting_data(self):
         body = {"state": "running", "data": {"success": True}}

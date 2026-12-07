@@ -273,7 +273,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         int quality,
         CancellationToken cancellationToken)
     {
-        if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, options.MaxWidth, out var pinnedHwnd, out var runtimeId))
+        if (initial is null || !TryValidateObservedWindowRequest(selected ?? initial.Window, options.MaxWidth, out var pinnedHwnd, out var runtimeId) ||
+            options.Target is { } assertion && assertion.Hwnd != pinnedHwnd)
             return null;
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -349,12 +350,24 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
             var provenance = (JsonObject)payload["provenance"]!;
             var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(), provenance["height"]!.GetValue<int>());
-            if (options.Crop is { } crop && !crop.Fits(raster.Width, raster.Height))
+            ScreenshotTargetComparison? comparison = options.Target is { } expected
+                ? new ScreenshotTargetComparison(expected, new ScreenshotPhysicalTarget(hwnd, raster.Width, raster.Height))
+                : null;
+            var previewOnly = comparison is { Matches: false };
+            if (!previewOnly && options.Crop is { } crop && !crop.Fits(raster.Width, raster.Height))
                 throw new ArgumentOutOfRangeException(nameof(options), "Crop rectangle must be within the original raster bounds.");
 
-            var formatted = ObservedWindowScreenshot.Format(raster, options, quality);
-            if (!Current()) return null;
-            if (formatted is null) throw new IOException("The captured window could not be encoded.");
+            var formatted = ObservedWindowScreenshot.Format(raster, options, quality, previewOnly);
+            if (cancellationToken.IsCancellationRequested || !Current()) return null;
+            if (formatted is null)
+            {
+                if (comparison.HasValue) return null;
+                throw new IOException("The captured window could not be encoded.");
+            }
+            var format = options.Format;
+            if (formatted.Hd is not { } hdBytes)
+                return new RetainedWindowScreenshot(formatted.Preview, format, formatted.Width, formatted.Height,
+                    provenance, null, null, null, comparison, Current);
 
             var store = GetOrCreateArtifactStore();
             var captureId = CreateOpaqueId();
@@ -367,7 +380,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             {
                 if (options.Evidence) raw = await Stage("image/png", raster.Bytes).ConfigureAwait(false);
                 if (formatted.Crop is { } cropPng) cropped = await Stage("image/png", cropPng).ConfigureAwait(false);
-                hd = await Stage(formatted.HdMediaType, formatted.Hd).ConfigureAwait(false);
+                hd = await Stage("image/" + format, hdBytes).ConfigureAwait(false);
 
                 async Task<bool> Commit(NativeSceneArtifactStaging staged, string? expectedSha256 = null)
                 {
@@ -384,8 +397,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                     !await Commit(hd).ConfigureAwait(false) || !Current())
                     return null;
 
-                var result = new RetainedWindowScreenshot(formatted.Preview, formatted.HdMediaType[6..],
-                    formatted.Width, formatted.Height, provenance, hd, raw, cropped, Current);
+                var result = new RetainedWindowScreenshot(formatted.Preview, format,
+                    formatted.Width, formatted.Height, provenance, hd, raw, cropped, comparison, Current);
                 retained = true;
                 return result;
             }

@@ -85,8 +85,7 @@ def retained_raster(path, artifact_root, encoding):
     return path, path.read_bytes()
 
 
-def verify_screenshot(result, report, marker, size, artifact_root, encoding, max_width=1568, *, retain_to=None,
-                      distinct_hd=False, grade="preview_only"):
+def verify_preview(result, report, marker, size, max_width, grade):
     require(not result.get("isError"), "screenshot returned a tool error")
     blocks = result["content"]
     if [block["type"] for block in blocks] != ["image", "text"]:
@@ -96,29 +95,60 @@ def verify_screenshot(result, report, marker, size, artifact_root, encoding, max
     inline = base64.b64decode(blocks[0]["data"], validate=True)
     width = min(size[0], max_width)
     dimensions = (width, max(1, size[1] * width // size[0]))
-    path, hd = retained_raster(meta["hd_path"], artifact_root, encoding)
-    if retain_to is not None:
-        retain_to.write_bytes(hd)
-    sha = hashlib.sha256(hd).hexdigest()
     require(
-        meta["sha256"] == sha
-        and meta["preview_sha256"] == hashlib.sha256(inline).hexdigest()
+        meta["preview_sha256"] == hashlib.sha256(inline).hexdigest()
         and meta["process_id"] == report["pid"]
         and meta["hwnd"] == int(report["hwnd"])
         and meta["evidence_grade"] == grade
-        and meta["format"] == encoding.lower()
         and (meta["width"], meta["height"]) == dimensions
         and meta["preview_width"] == width,
-        "metadata does not describe this fixture window and the two delivered images",
+        "metadata does not describe this fixture window and its preview",
     )
+    verify_pixels(inline, "WEBP", dimensions, marker)
+    return meta, inline, dimensions
+
+
+def verify_screenshot(result, report, marker, size, artifact_root, encoding, max_width=1568, *, retain_to=None,
+                      distinct_hd=False, grade="preview_only"):
+    meta, inline, dimensions = verify_preview(result, report, marker, size, max_width, grade)
+    path, hd = retained_raster(meta["hd_path"], artifact_root, encoding)
+    sha = hashlib.sha256(hd).hexdigest()
+    require(meta["sha256"] == sha and meta["format"] == encoding.lower(), "HD metadata differs from the file")
     if distinct_hd:
         require(hd != inline, "configured HD quality reused the independent inline preview")
-    verify_pixels(inline, "WEBP", dimensions, marker)
+    if retain_to is not None:
+        retain_to.write_bytes(hd)
     verify_pixels(hd, encoding, dimensions, marker)
     return sha, path
 
 
-def verify_lossless_evidence(result, report, geometry, artifact_root, rect):
+def verify_target_comparison(meta, report, size, expected_size):
+    hwnd = int(report["hwnd"])
+    differing = [field for field, actual, expected in zip(("width", "height"), size, expected_size) if actual != expected]
+    receipt = {
+        "expected": dict(hwnd=hwnd, width=expected_size[0], height=expected_size[1],
+                         unit="physical_px", coordinate_space="raw_raster"),
+        "actual": dict(hwnd=hwnd, width=size[0], height=size[1], unit="physical_px",
+                       coordinate_space="window", bounds_source="GetWindowRect"),
+        "mismatch_fields": differing,
+    }
+    status = "mismatch" if differing else "matched"
+    if differing:
+        receipt["code"] = "PHYSICAL_CAPTURE_MISMATCH"
+    require(meta["physical_target"] == dict(receipt, status=status)
+            and meta["target_comparability"] == dict(receipt, status=status.upper()),
+            "strict receipts do not describe the asserted and independently observed physical dimensions")
+    if differing:
+        require(not any(key.startswith(("hd_", "raw_", "crop_")) or key in {"sha256", "retention", "capture_metadata"}
+                        for key in meta), "size-only mismatch returned retained evidence metadata")
+    else:
+        require(meta["capture_metadata"]["raw_raster"] == dict(width=size[0], height=size[1], unit="physical_px",
+                                                               coordinate_space="window", raster_source="PrintWindow",
+                                                               bounds_source="GetWindowRect"),
+                "strict raw raster metadata does not describe the observed window")
+
+
+def verify_lossless_evidence(result, report, geometry, artifact_root, rect, *, strict=False):
     meta = json.loads(result["content"][1]["text"])
     bounds, client, dpi = geometry
     size = (bounds["right"] - bounds["left"], bounds["bottom"] - bounds["top"])
@@ -136,10 +166,13 @@ def verify_lossless_evidence(result, report, geometry, artifact_root, rect):
         and (capture["physical_width"], capture["physical_height"]) == size
         and (meta["raw_width"], meta["raw_height"]) == size
         and meta["raw_mime"] == "image/png"
-        and meta["retention"] == "stop_cleanup_or_stale_gc_after_4h"
-        and meta["target_comparability"] == {"status": "UNASSERTED"},
+        and meta["retention"] == "stop_cleanup_or_stale_gc_after_4h",
         "raw provenance differs from the independent physical window geometry",
     )
+    if strict:
+        verify_target_comparison(meta, report, size, size)
+    else:
+        require(meta["target_comparability"] == {"status": "UNASSERTED"}, "unasserted evidence claimed target comparison")
     raw_path, raw = retained_raster(meta["raw_path"], artifact_root, "PNG")
     require(hashlib.sha256(raw).hexdigest() == meta["raw_sha256"], "raw PNG digest mismatch")
     verify_pixels(raw, "PNG", size, INITIAL)
@@ -240,6 +273,10 @@ async def fixture_journey(
     require(screenshot_schema["format"]["default"] == "webp"
             and screenshot_schema["max_width"]["default"] == 1568,
             "the installed screenshot defaults differ from the ordinary tool contract")
+    if args.raster_geometry:
+        for field in ("expected_hwnd", "expected_physical_width", "expected_physical_height"):
+            require(screenshot_schema[field]["type"] == ["integer", "null"] and screenshot_schema[field]["default"] is None,
+                    f"{field} is not an optional nullable integer on the installed tool")
     app = root / "target"
     app.mkdir()
     started = envelope(
@@ -266,7 +303,7 @@ async def fixture_journey(
     seen.update(children)
     require(original["invokeCount"] == 0, "fixture did not start at zero")
     selector = {"automation_id": ACTION}
-    if not (args.raster_admission or args.raster_evidence):
+    if not (args.raster_admission or args.raster_evidence or args.raster_geometry):
         found = envelope(await tool_call(wire, "ui_find_element", **selector))["data"]
         require(
             found.get("found") is True
@@ -321,6 +358,8 @@ async def fixture_journey(
             return await raster_admission_journey(wire, app, original, target, artifacts, capture, measured, captures)
         if args.raster_evidence:
             return await raster_evidence_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
+        if args.raster_geometry:
+            return await raster_geometry_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
         raster_paths = set()
         cases = [("default", {}, "WEBP", 1568), ("narrow", {"format": "webp", "max_width": 113}, "WEBP", 113),
                  ("jpeg", {"format": "jpeg", "max_width": 320}, "JPEG", 320),
@@ -509,6 +548,69 @@ async def raster_evidence_journey(wire, original, cover, target, artifacts, size
     return default_sha
 
 
+async def raster_geometry_journey(wire, original, cover, target, artifacts, size, evidence_dir, captures):
+    def observe_window():
+        return window_geometry(int(original["hwnd"]), int(cover["hwnd"]))
+
+    geometry, covered = observe_window()
+    bounds = geometry[0]
+    require(covered and size == (bounds["right"] - bounds["left"], bounds["bottom"] - bounds["top"]),
+            "fixture geometry changed before asserting its target")
+    expected = dict(expected_hwnd=int(original["hwnd"]), expected_physical_width=size[0], expected_physical_height=size[1])
+    settings = dict(expected, evidence=True, format="jpeg", max_width=217)
+
+    async def capture(stage, arguments):
+        captures.append({"stage": stage, "requestId": wire.next_id, "settings": arguments,
+                         "window": original, "cover": cover, "geometry": geometry})
+        require(observe_window() == (geometry, True), "physical geometry or cover changed before capture")
+        result = await tool_call(wire, "ui_take_screenshot", **arguments)
+        require(observe_window() == (geometry, True), "physical geometry or cover changed during capture")
+        return result
+
+    initial = set(artifacts.rglob("*"))
+    for label, arguments in (
+        ("incomplete-assertion", dict(settings, expected_physical_height=None)),
+        ("assertion-without-evidence", dict(settings, evidence=False)),
+        ("zero-hwnd", dict(settings, expected_hwnd=0)),
+        ("nonpositive-width", dict(settings, expected_physical_width=-1)),
+        ("partial-crop-with-mismatch", dict(settings, expected_physical_width=size[0] + 1, crop_x=size[0])),
+    ):
+        refused = envelope(await capture(label, arguments), refused=True)
+        require("argument" in refused["error"].lower() and set(artifacts.rglob("*")) == initial,
+                f"{label} was not rejected at argument admission")
+
+    wrong = envelope(await capture("wrong-hwnd", dict(settings, expected_hwnd=int(cover["hwnd"]))), refused=True)
+    require(wrong.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
+            and set(artifacts.rglob("*")) == initial, "asserting the cover HWND returned the wrong refusal or changed files")
+
+    matched = await capture("matched-geometry", settings)
+    sha, hd = verify_screenshot(matched, original, INITIAL, size, artifacts, "JPEG", 217, grade="lossless_raster")
+    raw, _ = verify_lossless_evidence(matched, original, geometry, artifacts, None, strict=True)
+    inventory = set(artifacts.rglob("*"))
+    require({path for path in inventory if path.is_file()} == {raw, hd}, "matched capture did not retain exactly raw and HD")
+    digests = {path: digest(path) for path in (raw, hd)}
+
+    different = (size[0] + 19, size[1] + 11)
+    mismatch_args = dict(settings, expected_physical_width=different[0], expected_physical_height=different[1],
+                         crop_x=size[0], crop_y=0, crop_width=1, crop_height=1)
+    mismatch = await capture("size-only-mismatch-outside-crop", mismatch_args)
+    meta, inline, _ = verify_preview(mismatch, original, INITIAL, size, 217, "preview_only")
+    require(meta["format"] == "jpeg", "size-only mismatch lost the requested HD format in metadata")
+    verify_target_comparison(meta, original, size, different)
+    require(set(artifacts.rglob("*")) == inventory and {path: digest(path) for path in (raw, hd)} == digests,
+            "preview-only capture changed the retained cohort or left staged files")
+    if evidence_dir is not None:
+        shutil.copyfile(raw, evidence_dir / "matched-raw.png")
+        shutil.copyfile(hd, evidence_dir / "matched-hd.jpeg")
+        (evidence_dir / "mismatch-preview.webp").write_bytes(inline)
+
+    captures.append({"stage": "stop", "requestId": wire.next_id})
+    stopped = envelope(await tool_call(wire, "stop_debug"))
+    require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left strict evidence files")
+    await asyncio.to_thread(target.wait, 10)
+    return sha
+
+
 async def qualify(args: argparse.Namespace) -> dict:
     require_runner(args.sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
@@ -597,11 +699,15 @@ async def qualify(args: argparse.Namespace) -> dict:
         "legacy_wire": True,
         **({"default_width_1568": True, "lossless_crop": True, "cohort_publication_rolled_back": True,
             "invalid_crops_refused": True, "stop_removed_evidence_files": True}
-           if args.raster_evidence else {"stale_capture_refused": True, "decoy_unchanged": True}),
+           if args.raster_evidence else {}),
+        **({"wrong_hwnd_refused": True, "matched_geometry": True, "size_mismatch_preview_only": True,
+            "stop_removed_evidence_files": True} if args.raster_geometry else {}),
+        **({"stale_capture_refused": True, "decoy_unchanged": True}
+           if not (args.raster_evidence or args.raster_geometry) else {}),
         **({"capture_before_lookup": True, "explicit_recovery": True, "stop_removed_hd_files": True}
            if args.raster_admission else {}),
         **({"found": True, "invoked_once": True, "post_action_window_pixels": True, "stale_action_refused": True}
-           if not (args.raster_admission or args.raster_evidence) else {}),
+           if not (args.raster_admission or args.raster_evidence or args.raster_geometry) else {}),
         "clean": True,
         "natural_eof": True,
         "image_sha256": sha,
@@ -621,6 +727,7 @@ if __name__ == "__main__":
     branch = parser.add_mutually_exclusive_group()
     branch.add_argument("--raster-admission", action="store_true")
     branch.add_argument("--raster-evidence", action="store_true")
+    branch.add_argument("--raster-geometry", action="store_true")
     options = parser.parse_args()
     summary = asyncio.run(qualify(options))
     if options.evidence is not None:

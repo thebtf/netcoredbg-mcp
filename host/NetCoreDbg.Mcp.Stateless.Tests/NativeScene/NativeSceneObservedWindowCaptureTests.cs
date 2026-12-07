@@ -53,7 +53,7 @@ public sealed class NativeSceneObservedWindowCaptureTests
 
         var optionsType = capture.GetParameters()[2].ParameterType;
         var encoding = Enum.Parse(optionsType.GetProperty("Encoding")!.PropertyType, "Webp");
-        var options = Activator.CreateInstance(optionsType, maxWidth, encoding, false, null);
+        var options = Activator.CreateInstance(optionsType, maxWidth, encoding, false, null, null);
         var pinType = capture.GetParameters()[0].ParameterType;
         var targetType = pinType.GetProperty("Target")!.PropertyType;
         var target = Activator.CreateInstance(targetType, 4242, "process_4242_start_638000000000000000", "fixture.exe", "fixture-hash", null, null);
