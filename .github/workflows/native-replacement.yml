@@ -1312,6 +1312,13 @@ jobs:
           -p:EnableWindowsTargeting=true
           --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence'
 
+      - name: Verify exact-ID cleanup without changing other instrumentation
+        if: ${{ !cancelled() && inputs.scope == 'smoke-root-trace-cleanup' }}
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanCleanupRemovesOnlyExactOwnedTracepoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopRetiresAcknowledgedArmBeforeDisconnect'
+
   monitor-data:
     name: Monitor contracts / windows-x64
     if: inputs.card == 'NCD-035' && inputs.scope == 'preflight' && (inputs.snapshot_case || 'normal') == 'normal'

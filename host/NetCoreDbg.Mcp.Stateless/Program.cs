@@ -3432,14 +3432,15 @@ internal static partial class Program
             return _legacyTracepoints.FirstOrDefault(point => point.Line == line && _legacyBreakpointPathComparer.Equals(point.File, file))?.Identity;
         }
 
-        private LegacyRequestedLine[] SnapshotLegacyBreakpointLines(string file, LegacyInstrumentationGroup? excluding = null)
+        private LegacyRequestedLine[] SnapshotLegacyBreakpointLines(string file, LegacyInstrumentationGroup? excluding = null,
+            LegacyTracepoint? excludingPoint = null)
         {
             var lines = new List<LegacyRequestedLine>();
             var grouped = _legacyGroups.Values.Where(group => !ReferenceEquals(group, excluding))
                 .SelectMany(static group => group.Breakpoints).Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)).ToArray();
             var excludedTraces = excluding?.Tracepoints;
             var traces = _legacyTracepoints.Where(point => _legacyBreakpointPathComparer.Equals(point.File, file)
-                && (excludedTraces is null || !excludedTraces.Contains(point))).ToArray();
+                && !ReferenceEquals(point, excludingPoint) && (excludedTraces is null || !excludedTraces.Contains(point))).ToArray();
             foreach (var breakpoint in _legacyBreakpoints)
             {
                 if (!_legacyBreakpointPathComparer.Equals(breakpoint.File, file)) continue;

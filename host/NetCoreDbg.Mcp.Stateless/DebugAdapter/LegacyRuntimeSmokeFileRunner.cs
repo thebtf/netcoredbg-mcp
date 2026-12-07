@@ -16,7 +16,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     // Leave room for the outer MCP state and durable-run metadata added by both public routes.
     internal const int MaxEvidenceBytes = 255 * 1024;
 
-    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms or an owned await_tracepoint_id with a bounded tracepoint_timeout_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
+    private const string ExecutionSubset = "Ordered v2 cases and transitions, including generated cases. Up to 16 observations per case. Actions may be omitted or use noop, ui.noop or wait. Settle supports idle_ms or an owned await_tracepoint_id with a bounded tracepoint_timeout_ms. Case metrics support action latency and observed memory thresholds, including wait and settle. Baseline supports headless control_set, debug_hygiene_preflight, fixture.restore and up to one isolated_profile.launch. Case cleanup removes its own tracepoints. Case and plan cleanup support fixture.restore, debug.trace_log.clear, graceful debug.stop and process.registry.assert_empty. Plan cleanup can remove a caller-owned tracepoint by exact ID. file.json requires local regular files on Windows or Linux; evaluation uses an owned debugger and can execute code.";
 
     private const string ActionLatency = "action_latency_ms";
 
@@ -98,7 +98,9 @@ internal static class LegacyRuntimeSmokeFileRunner
     private sealed record StopCleanupStep(string Mode) : CleanupStep;
     private sealed record FixtureCleanupStep(LegacyFixtureRestoreRequest Request) : CleanupStep;
     private sealed record TraceLogClearStep : CleanupStep;
-    private sealed record TracepointRemoveStep(string Id, List<JsonObject> Probes) : CleanupStep;
+    private abstract record TracepointCleanupStep(string Id) : CleanupStep;
+    private sealed record TracepointRemoveStep(string Id, List<JsonObject> Probes) : TracepointCleanupStep(Id);
+    private sealed record ExactTracepointRemoveStep(string Id) : TracepointCleanupStep(Id);
     private static readonly TraceLogClearStep ClearTraceLogStep = new();
     private const string TraceLogClearKind = "debug.trace_log.clear";
     private const string TracepointRemoveKind = "debug.tracepoint.remove";
@@ -194,7 +196,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (PrepareBaseline(root["baseline"], generatedDiagnostics, noGlobalInput, out baseline) is { } baselineError) return baselineError;
         bool hasLaunchDiagnostics = baseline?.Exists(static step => step is BaselineLaunchStep { Diagnostics: not null }) == true;
         if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
-            return "only plan cleanup with up to 16 debug.stop, process.registry.assert_empty, fixture.restore or debug.trace_log.clear steps is supported";
+            return "only plan cleanup with up to 16 supported steps is allowed: debug.stop, process.registry.assert_empty, fixture.restore, debug.trace_log.clear or exact-ID debug.tracepoint.remove";
         if (root.TryGetPropertyValue("diagnostics", out var diagnosticMetadata) &&
             (!JsonNode.DeepEquals(diagnosticMetadata, new JsonObject
             {
@@ -231,7 +233,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         return "unsupported settle field or value";
                     if (settle.TryGetPropertyValue("await_tracepoint_id", out var rawId))
                     {
-                        if (Text(rawId) is not { Length: > 0 and <= 4096 } id || string.IsNullOrWhiteSpace(id))
+                        if (ReadTracepointId(rawId) is not { } id)
                             return "settle await_tracepoint_id must be a nonempty string of at most 4096 characters";
                         if (!TryDuration(settle, 2000, out var timeout, "tracepoint_timeout_ms"))
                             return "settle tracepoint_timeout_ms must be a non-negative integer of at most 2147483647 milliseconds";
@@ -422,12 +424,25 @@ internal static class LegacyRuntimeSmokeFileRunner
         {
             if (steps[i] is not JsonObject step) return false;
             if (IsRegistryAssertion(step)) assertions++;
+            else if (Text(step["kind"]) == TracepointRemoveKind)
+            {
+                if (!Only(step, "kind", "id", "tracepoint_id")) return false;
+                var id = ReadTracepointId(step["id"]);
+                var alias = ReadTracepointId(step["tracepoint_id"]);
+                if ((step.ContainsKey("id") && id is null) || (step.ContainsKey("tracepoint_id") && alias is null)
+                    || (id is not null && alias is not null && id != alias) || (id ?? alias) is not { } exact)
+                    return false;
+                ordered.Add(new ExactTracepointRemoveStep(exact));
+            }
             else if (PrepareSharedCleanupStep(step, i) is { } shared) ordered.Add(shared);
             else return false;
         }
         prepared = new(ordered, assertions);
         return true;
     }
+
+    private static string? ReadTracepointId(JsonNode? raw) =>
+        Text(raw) is { Length: > 0 and <= 4096 } id && !string.IsNullOrWhiteSpace(id) ? id : null;
 
     private static bool IsRegistryAssertion(JsonObject step) => Text(step["kind"]) == RegistryEmptyKind && Only(step, "kind");
 
@@ -650,7 +665,9 @@ internal static class LegacyRuntimeSmokeFileRunner
     internal static bool UsesOutput(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) is "output.since" or "output.field");
     internal static bool UsesEvaluation(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.evaluate");
     internal static bool UsesTracepoint(JsonNode? plan) => Probes(plan).Any(probe => Text(probe["kind"]) == "debug.tracepoint")
-        || Transitions(plan).Any(transition => transition["settle"] is JsonObject settle && settle.ContainsKey("await_tracepoint_id"));
+        || Transitions(plan).Any(transition => transition["settle"] is JsonObject settle && settle.ContainsKey("await_tracepoint_id"))
+        || (plan is JsonObject root && root["cleanup"] is JsonObject cleanup && cleanup["steps"] is JsonArray steps
+            && steps.OfType<JsonObject>().Any(step => Text(step["kind"]) == TracepointRemoveKind));
     internal static bool UsesOwnedLaunch(JsonNode? plan) => UsesBaselineLaunch(plan) || LegacyRuntimeSmokeV1.UsesLaunch(plan);
     internal static bool UsesBaselineLaunch(JsonNode? plan) => BaselineSteps(plan, BaselineLaunchKind).Any();
     internal static bool UsesBaselineHygiene(JsonNode? plan) => BaselineSteps(plan, BaselineHygieneKind).Any();
@@ -1491,7 +1508,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                 await RestoreCleanupAsync(fixtures, restore.Request, admit: true, cleanup).ConfigureAwait(false);
                 continue;
             }
-            if (step is TracepointRemoveStep tracepoint)
+            if (step is TracepointCleanupStep tracepoint)
             {
                 attempted.Add($"{TracepointRemoveKind}:{tracepoint.Id}");
                 if (effect?.Tracepoints is not { } traceScope)
@@ -1499,7 +1516,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                     AddFailure(TracepointRemoveKind, new JsonObject { ["status"] = "BLOCKED", ["reason"] = "tracepoint cleanup service unavailable" });
                     continue;
                 }
-                var removed = await traceScope.Remove(tracepoint.Probes).ConfigureAwait(false);
+                var removed = tracepoint is TracepointRemoveStep guarded
+                    ? await traceScope.Remove(guarded.Probes).ConfigureAwait(false)
+                    : await traceScope.RemoveExact(tracepoint.Id).ConfigureAwait(false);
                 cleanup["tracepoints_removed"] = cleanup["tracepoints_removed"]!.GetValue<int>() + removed.Removed;
                 if (removed.Failure is { } error)
                     AddFailure(TracepointRemoveKind, new JsonObject { ["status"] = "FAIL", ["reason"] = error });

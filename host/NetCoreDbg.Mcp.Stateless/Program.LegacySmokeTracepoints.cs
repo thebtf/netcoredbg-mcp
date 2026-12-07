@@ -188,11 +188,28 @@ internal static partial class Program
                 finally { _legacyGate.Release(); }
             }
 
-            async Task<LegacyRuntimeSmokeTracepointCleanup> RemoveUnderGateAsync(LegacyInstrumentationGroup group)
+            async Task<LegacyRuntimeSmokeTracepointCleanup> RemoveExactAsync(string id)
             {
-                var point = group.Tracepoints[0];
+                await _legacyGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                try
+                {
+                    if (!TryGetSession(out _, out _, allowDraining: true))
+                        return new(0, "Tracepoint cleanup no longer owns the original debug session.");
+                    if (_legacyTracepoints.Find(point => point.Id == id) is not { } point) return default;
+                    if (point.Caller != owner || _legacyGroups.Values.Any(group => group.Tracepoints.Contains(point)))
+                        return new(0, "The tracepoint is not a direct point owned by this caller.");
+                    return await RemovePointUnderGateAsync(point, null).ConfigureAwait(false);
+                }
+                finally { _legacyGate.Release(); }
+            }
+
+            Task<LegacyRuntimeSmokeTracepointCleanup> RemoveUnderGateAsync(LegacyInstrumentationGroup group) =>
+                RemovePointUnderGateAsync(group.Tracepoints[0], group);
+
+            async Task<LegacyRuntimeSmokeTracepointCleanup> RemovePointUnderGateAsync(LegacyTracepoint point, LegacyInstrumentationGroup? group)
+            {
                 if (!TryGetSession(out var session, out var slot, allowDraining: true)
-                    || !_legacyGroups.TryGetValue(group.Name, out var current) || !ReferenceEquals(group, current)
+                    || (group is not null && (!_legacyGroups.TryGetValue(group.Name, out var current) || !ReferenceEquals(group, current)))
                     || !_legacyTracepoints.Contains(point))
                     return new(0, $"Tracepoint {point.Id} removal was not confirmed in its original debug session.");
                 if (!IsLegacyTraceSourceConfirmed(point.File))
@@ -204,11 +221,11 @@ internal static partial class Program
                 return error is null ? new(1, null) : new(0, $"Tracepoint {point.Id} cleanup failed. {error}");
             }
 
-            return new LegacyRuntimeSmokeTracepointScope(ObserveAsync, HasHit, RemoveAsync, CleanupAsync);
+            return new LegacyRuntimeSmokeTracepointScope(ObserveAsync, HasHit, RemoveAsync, RemoveExactAsync, CleanupAsync);
         }
 
         private async Task<(string? Failure, bool Unknown)> UpdateLegacySmokeTracepointAsync(NetCoreDbgSession session,
-            SessionSlot slot, string sessionId, LegacyInstrumentationGroup group, LegacyTracepoint point, bool remove,
+            SessionSlot slot, string sessionId, LegacyInstrumentationGroup? group, LegacyTracepoint point, bool remove,
             CancellationToken cancellationToken)
         {
             if (!_legacyBreakpointGate.Wait(0)) return ("A breakpoint update is already in progress.", false);
@@ -223,12 +240,14 @@ internal static partial class Program
                 {
                     // A new point stays in the group until DAP confirms it. Confirmed stop
                     // then retires any uncertain intent, even for an unguarded probe.
-                    _legacyGroups.Add(group.Name, group);
+                    if (group is not null) _legacyGroups.Add(group.Name, group);
                     _legacyTracepoints.Add(point);
                     _legacyTraceManagerCreated = true;
                 }
                 _legacyTraceRevision++;
-                var lines = SnapshotLegacyBreakpointLines(point.File, remove ? group : null);
+                var lines = remove
+                    ? SnapshotLegacyBreakpointLines(point.File, group, point)
+                    : SnapshotLegacyBreakpointLines(point.File);
                 MarkLegacyBreakpointUnconfirmed(point.File);
                 _legacyGroupUnconfirmedFiles.Add(point.File);
                 DapBreakpointUpdateResult? update = null;
@@ -267,7 +286,7 @@ internal static partial class Program
                 var applied = update.Outcome == expectedOutcome;
                 if ((remove && applied) || (!remove && !applied))
                 {
-                    _legacyGroups.Remove(group.Name);
+                    if (group is not null) _legacyGroups.Remove(group.Name);
                     _legacyTracepoints.Remove(point);
                 }
                 _legacyResources.SignalBreakpoints();
