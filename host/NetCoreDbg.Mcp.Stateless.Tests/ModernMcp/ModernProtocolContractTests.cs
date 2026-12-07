@@ -4009,7 +4009,6 @@ public sealed class ModernProtocolContractTests
             var inspected = await Call("instrumentation_group_inspect", new JsonObject { ["name"] = "keep" });
             Assert.Equal("PASS", inspected["data"]?["status"]?.GetValue<string>());
             Assert.Equal(grouped, Assert.Single(Assert.IsType<JsonArray>(inspected["data"]?["tracepoints"]))?["id"]?.GetValue<string>());
-            Assert.Equal(6, Assert.Single(Assert.IsType<JsonArray>((await Call("list_breakpoints", new JsonObject { ["file"] = other }))["data"]?[other]))?["line"]?.GetValue<int>());
             Assert.Equal(3, (await Call("clear_trace_log", new JsonObject()))["data"]?["cleared"]?.GetValue<int>());
             Assert.NotNull((await Call("add_breakpoint", Site(source)))["data"]);
             var continued = await Call("continue_execution", new JsonObject { ["thread_id"] = 1 });

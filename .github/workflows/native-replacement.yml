@@ -2002,8 +2002,8 @@ jobs:
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~LegacyBuildLogRelayTests'
 
   execution-progress:
-    name: NCD-043 execution progress / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && inputs.mcp_journey == 'execution-progress'
+    name: NCD-043 ${{ inputs.mcp_journey == 'execution-progress' && 'execution progress' || 'trace reset preflight' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-043' && (inputs.mcp_journey == 'execution-progress' || (inputs.scope == 'preflight' && inputs.mcp_journey == 'prompt-remaining-console' && inputs.mcp_console_cases == 'trace'))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 10
     strategy:
@@ -2019,16 +2019,24 @@ jobs:
         with:
           dotnet-version: 8.0.x
       - name: Check execution progress and adjacent motion contracts on the controlled DAP transport
+        if: inputs.mcp_journey == 'execution-progress'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
           --filter 'FullyQualifiedName~LegacyExecutionProgressTests|FullyQualifiedName~ImplicitThread_ContinuedAndRestopCannotOvertakeAdmittedWrite|FullyQualifiedName~StepIntoTarget_ContinuedAndRestopCannotOvertakeAdmittedWrite|FullyQualifiedName~LegacyCompat_InspectionCancellation_RetiresTheCurrentFrame|FullyQualifiedName~LegacyLaunchProgressTests'
 
+      - name: Check scoped trace reset without reinstalling the product
+        if: inputs.mcp_journey == 'prompt-remaining-console'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_DisarmsDirectTracesAndPreservesCoincidentGroup'
+
   content:
     name: NCD-043 / ${{ matrix.platform }}
     env:
       NCD_043_ARCHIVE_LABEL: ${{ (inputs.mcp_journey == 'prompt-examples-console' || inputs.mcp_journey == 'prompt-exception-console' || inputs.mcp_journey == 'prompt-snapshot-console' || inputs.mcp_journey == 'prompt-function-console' || inputs.mcp_journey == 'prompt-remaining-console' || inputs.mcp_journey == 'mux-active') && format('043-{0}', inputs.mcp_journey) || '043' }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-step-console'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-043' && inputs.mcp_journey != 'mux-admission' && inputs.mcp_journey != 'build-logging' && inputs.mcp_journey != 'execution-progress' && inputs.mcp_journey != 'prompt-gui' && inputs.mcp_journey != 'prompt-winforms-navigation' && inputs.mcp_journey != 'prompt-wpf-invoke' && inputs.mcp_journey != 'prompt-step-console' && !(inputs.scope == 'preflight' && inputs.mcp_journey == 'prompt-remaining-console' && inputs.mcp_console_cases == 'trace')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
