@@ -1,4 +1,4 @@
-"""Compare headless v2 matrix, file phases, or cancellation on both installed MCP peers."""
+"""Observe selected runtime smoke journeys on the installed MCP peers."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import psutil
 
 from . import native_installed_pair as pair
 from . import native_instrumentation_runner as instrumentation
+from . import native_smoke_named_input_monitor as named_monitor
 from . import native_smoke_plan_files as smoke
 from .native_install_journey import Family, platform_lineage
 
@@ -2351,10 +2352,14 @@ async def observe_pair(candidate: Path, reference: Path | None, adapter: Path, s
 def run(args: argparse.Namespace) -> int:
     checkout = Path(__file__).resolve().parent.parent
     smoke.require(os.environ.get("GITHUB_ACTIONS") == "true", "an isolated hosted GitHub Actions job is required")
+    named = args.journey == named_monitor.JOURNEY
+    smoke.require(not named or args.platform == "windows-x64", "named monitor is a Windows x64 diagnostic")
+    children = 3 if named else 1 if args.journey in NATIVE_ONLY else 2
     stamp = pair.admission("NCD-044", args.platform, checkout, args.source_sha, run_id=args.run_id,
-                           attempt=args.attempt, owned_children=1 if args.journey in NATIVE_ONLY else 2)
-    scratch = pair.owned_scratch(LABEL, args.platform, args.run_id, args.attempt)
-    archive = pair.owned_evidence(LABEL, args.platform, args.run_id, args.attempt)
+                           attempt=args.attempt, owned_children=children)
+    label = named_monitor.LABEL if named else LABEL
+    scratch = pair.owned_scratch(label, args.platform, args.run_id, args.attempt)
+    archive = pair.owned_evidence(label, args.platform, args.run_id, args.attempt)
     archive.mkdir()
     summary = {**stamp, "diagnostic": True, "productStatus": "NOT_QUALIFIED", "receipt": None, "passed": False}
     try:
@@ -2423,10 +2428,14 @@ def run(args: argparse.Namespace) -> int:
                 "stockRelease": pair.STOCK_RELEASE, "stockAdapterSha256": pair.sha256(adapter), **fixture_hashes,
             })
             with smoke.consumer_family() as family:
-                observed = asyncio.run(observe_pair(
-                    candidate, reference, adapter, scratch, archive, args.journey, program,
-                    reference_program=reference_program,
-                ))
+                if named:
+                    assert reference is not None
+                    observed = asyncio.run(named_monitor.observe_pair(candidate, reference, adapter, scratch, archive))
+                else:
+                    observed = asyncio.run(observe_pair(
+                        candidate, reference, adapter, scratch, archive, args.journey, program,
+                        reference_program=reference_program,
+                    ))
                 summary["processFamily"] = family()
             summary["issues"] = {side: record["issues"] for side, record in observed.items()}
             rows = (tuple(scenario.name for scenario in SCENARIOS) if args.journey == "matrix"
@@ -2449,7 +2458,13 @@ def run(args: argparse.Namespace) -> int:
             if args.journey == "no-operator-confidence":
                 summary["confidenceErrors"] = {side: record["rows"].get(args.journey, {}).get("errors")
                                                for side, record in observed.items()}
-            if args.journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
+            if named:
+                summary["rows"] = {side: "UNPROVEN" if row["issues"] else "OBSERVED"
+                                   for side, row in observed.items()}
+                rows_verified = summary["rows"] == {side: "OBSERVED" for side in (
+                    "candidate", "reference", "candidateNonInput",
+                )}
+            elif args.journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
                 expected_verdicts = settle_expectations(args.journey)
                 settle_rows = {
                     name: {side: observed[side]["rows"].get(name, {}) for side in expected}
@@ -2499,7 +2514,7 @@ def main() -> int:
         "--journey", default="matrix",
         choices=("matrix", "phases", "cancel", "transitions", "file-oracle", "relative-probe",
                  "action-threshold", "headless-input-policy", "no-operator-confidence",
-                 SETTLE_JOURNEY, SETTLE_HIT_JOURNEY, ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP),
+                 SETTLE_JOURNEY, SETTLE_HIT_JOURNEY, ROOT_TRACE_CLEANUP, CASE_TRACE_CLEANUP, named_monitor.JOURNEY),
     )
     args = parser.parse_args()
     return run(args)

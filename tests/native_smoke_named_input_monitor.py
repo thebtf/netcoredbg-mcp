@@ -1,0 +1,285 @@
+"""Observe the installed v1 named monitor on Windows, with a real canary and desktop refusal."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+from uuid import uuid4
+
+import psutil
+
+from . import native_installed_pair as pair
+from . import native_smoke_plan_files as smoke
+from .native_smoke_windows_monitor_fixture import WindowsWitness
+
+JOURNEY = "v1-named-input-monitor"
+LABEL = "044-smoke-v1-named-input-monitor"
+DIRECT = "run_runtime_smoke"
+SCHEMA = "netcoredbg.runtime_smoke.v1"
+MONITOR = "runtime.input_monitor.check"
+RESTORE = "fixture.restore"
+REFUSAL = "input observer pump desktop is not receiving input"
+WINDOWS = ("before_action", "after_action")
+
+
+@dataclass(frozen=True)
+class Canary:
+    path: Path
+    original: str
+    restored: str
+
+    @classmethod
+    def seed(cls, project):
+        directory = project / "canary"
+        directory.mkdir()
+        canary = cls(directory / "value.txt", f"seed-{uuid4().hex}", f"restored-{uuid4().hex}")
+        canary.path.write_bytes(canary.original.encode("ascii"))
+        return canary
+
+    def restore(self):
+        return {"op": RESTORE, "path": str(self.path), "baseline_text": self.restored}
+
+
+def plan(case: str, transition: str, canary: Canary | None = None) -> dict:
+    before, after = ({"name": MONITOR, "args": {"window": window, "case_id": case, "transition_id": transition}}
+                     for window in WINDOWS)
+    return {"schema": SCHEMA, "steps": [before, *([canary.restore()] if canary else []), after]}
+
+
+def op_mutation(named: dict) -> dict:
+    mutant = deepcopy(named)
+    step = mutant["steps"][0]
+    step["op"] = step.pop("name")
+    return mutant
+
+
+def exchange_data(exchange: dict, tool: str, expected: dict) -> dict:
+    request, response = exchange["request"], exchange["response"]
+    request_id = request.get("id")
+    smoke.require(type(request_id) is int and response.get("id") == request_id
+                  and request.get("jsonrpc") == response.get("jsonrpc") == "2.0"
+                  and request.get("method") == "tools/call"
+                  and request.get("params") == {"name": tool, "arguments": {"plan": expected}},
+                  "wire request, plan, or reply identity differs from the named v1 route")
+    reply = response.get("result")
+    smoke.require(isinstance(reply, dict) and reply.get("isError") is not True and "error" not in response,
+                  "missing successful MCP tool envelope")
+    data, _ = smoke.tool_envelope(reply)
+    return data
+
+
+def require_validation(exchange: dict, expected: dict, *, mutant=False) -> None:
+    refusal = f"steps[0].op is not accepted: {MONITOR}" if mutant else None
+    data = exchange_data(exchange, smoke.VALIDATE, expected)
+    error = smoke.validation_error(data, None, refusal, case_count=0)
+    smoke.require(error is None, error or "")
+    if mutant:
+        smoke.require(data["validation_errors"] == [refusal], "op mutation produced a different admission refusal")
+
+
+def require_terminal(exchange: dict, expected: dict, *, side: str, canary: Canary | None = None,
+                     blocked=False) -> None:
+    data = exchange_data(exchange, DIRECT, expected)
+    names = [step.get("name", step.get("op")) for step in expected["steps"]]
+    if blocked:
+        names = [MONITOR]
+    status = "BLOCKED" if blocked else "PASS"
+    for view in (data, data.get("compact", {})):
+        smoke.require(view.get("status") == status and type(view.get("action_count")) is int
+                      and view["action_count"] == len(names) and view.get("failed_assertions") == []
+                      and view.get("cleanup", {}).get("status") == "PASS"
+                      and view["cleanup"].get("failures") == [], "missing direct v1 accounting or cleanup")
+        rows = view.get("completed_steps")
+        smoke.require(isinstance(rows, list) and len(rows) == len(names)
+                      and [(row.get("phase"), row.get("name"), row.get("status")) for row in rows]
+                      == [("step", name, status) for name in names], "unexpected completed v1 steps")
+        if blocked:
+            smoke.require(view.get("reason") == REFUSAL and rows[0].get("result") == {
+                "status": status, "basis": "monitor_unavailable", "window": WINDOWS[0], "reason": REFUSAL,
+            }, "missing exact real before-action desktop refusal")
+            continue
+        if canary is not None:
+            length = len(canary.restored)
+            smoke.require(rows[1].get("result") == {"status": status, "path": str(canary.path),
+                          "source": "baseline_text", "char_count": length, "byte_count": length},
+                          "restore receipt does not bind the private canary path and nonce size")
+        samples = []
+        basis = "input_event_stream" if side == "reference" else "win32_raw_input"
+        for row, window in zip((rows[0], rows[-1]), WINDOWS, strict=True):
+            result = row.get("result", {})
+            monitor = result.get("monitor", {})
+            smoke.require(result.get("status") == status and result.get("basis") == basis
+                          and result.get("window") == window and monitor.get("events") == [],
+                          "missing matched clean input windows")
+            if side == "candidate":
+                sequence, tick = monitor.get("sequence"), monitor.get("last_input_tick_ms")
+                smoke.require(monitor.get("registration") == "active" and type(monitor.get("queue_depth")) is int
+                              and monitor["queue_depth"] == 0 and type(sequence) is int and sequence >= 0
+                              and type(tick) is int and 0 <= tick <= 0xffffffff,
+                              "missing healthy Raw Input registration, empty queue, or clock sample")
+                samples.append((sequence, tick))
+        if samples:
+            smoke.require(samples[0] == samples[1], "the input sequence or last-input tick moved inside the interval")
+
+
+def require_canary(snapshot: dict, canary: Canary, *, restored: bool, original: dict | None = None) -> None:
+    expected = canary.restored if restored else canary.original
+    smoke.require(snapshot.get("path") == str(canary.path) and snapshot.get("bytesHex") == expected.encode("ascii").hex()
+                  and snapshot.get("notified") is restored and isinstance(snapshot.get("fileId"), list)
+                  and type(snapshot.get("lastWriteNs")) is int, "the watched canary has an unexpected write or value")
+    if original is not None and not restored:
+        smoke.require(snapshot == original, "the refused or validate-only canary was modified")
+
+
+def require_desktop(snapshot: dict, identity: dict, expected: dict) -> None:
+    threads = snapshot["threads"]
+    smoke.require(snapshot["pid"] == identity["pid"] and snapshot["createTime"] == identity["create_time"]
+                  and bool(threads) and all(desktop == expected for desktop in threads.values()),
+                  "the original installed peer was not observed on the expected desktop")
+
+
+async def observe(side: str, cli: Path, adapter: Path, workspace: Path, out: Path,
+                  windows: WindowsWitness, desktop: dict, *, private: dict | None = None,
+                  startup=None) -> dict:
+    out.mkdir()
+    project = workspace / "project"
+    project.mkdir(parents=True)
+    canary = Canary.seed(project)
+    case, transition = uuid4().hex, uuid4().hex
+    named = plan(case, transition, canary)
+    blocked = private is not None
+    control = canary.path.with_name("notification-control.txt")
+    if blocked:
+        control.write_bytes(b"seed")
+    mutant = None if blocked else op_mutation(named)
+    second = plan(case, uuid4().hex) if side == "candidate" and not blocked else None
+    expected_desktop = private["created"] if private is not None else desktop["input"]
+    row = {"issues": [], "cleanup": {}, "canary": {}, "command": [], "desktop": {}, "wire": []}
+    frames = []
+    pair.save(out / "plans.json", {"named": named, "opMutation": mutant, "reacquire": second})
+    try:
+        env = pair.environment(workspace, cli, adapter)
+        command = [str(cli)]
+        if side == "candidate":
+            row["pythonPathDirectories"] = pair.require_no_python(env)
+            command.append("--legacy-compat")
+        command += ["--project", str(project)]
+        row.update(command=command, cwd=str(workspace))
+        owned = smoke.Owned(cli, adapter, project / "unused-debuggee.dll")
+        with windows.watch_canary(canary.path) as snapshot, (out / "stderr.txt").open("xb") as stderr:
+            observations = row["canary"]
+            observations["seed"] = snapshot()
+            require_canary(observations["seed"], canary, restored=False)
+            process = await asyncio.create_subprocess_exec(
+                *command, cwd=workspace, env=env, stdin=-1, stdout=-1, stderr=stderr,
+                limit=4 * 1024 * 1024, startupinfo=startup, **smoke.spawn_options(),
+            )
+            sampler = None
+            try:
+                owned.bind(process.pid)
+                (identity,) = owned.rows.values()
+                row["peer"] = identity
+                if side == "candidate":
+                    smoke.require(smoke.same_path(identity["executable"], cli), "wrong installed native process")
+                sampler = asyncio.create_task(smoke.sample(owned))
+                peer = smoke.Peer(process, project)
+                frames = peer.frames
+                row["wire"] = peer.exchanges
+                async with asyncio.timeout(60):
+                    init = await peer.initialize()
+                    smoke.require(init.get("protocolVersion") == smoke.PROTOCOL, "protocol negotiation failed")
+                    smoke.require({smoke.VALIDATE, DIRECT} <= set(await peer.load_tools()), "missing public v1 tools")
+                    require_validation(await peer.call_raw(smoke.VALIDATE, {"plan": named}), named)
+                    observations["validated"] = snapshot()
+                    require_canary(observations["validated"], canary, restored=False, original=observations["seed"])
+                    if mutant is not None:
+                        require_validation(await peer.call_raw(smoke.VALIDATE, {"plan": mutant}), mutant, mutant=True)
+                        observations["opRefused"] = snapshot()
+                        require_canary(observations["opRefused"], canary, restored=False, original=observations["seed"])
+                    row["desktop"]["before"] = windows.input_state()
+                    smoke.require(row["desktop"]["before"] == desktop, "the active input desktop changed before the call")
+                    exchange = await peer.call_raw(DIRECT, {"plan": named})
+                    observations["terminal"] = snapshot(1500 if not blocked else 0)
+                    row["desktop"]["terminal"] = windows.input_state()
+                    if side == "candidate":
+                        row["desktop"]["peer"] = windows.peer_desktops(process.pid)
+                    require_canary(observations["terminal"], canary, restored=not blocked, original=observations["seed"])
+                    require_terminal(exchange, named, side=side, canary=canary, blocked=blocked)
+                    smoke.require(row["desktop"]["terminal"] == desktop, "the active input desktop changed during the call")
+                    if side == "candidate":
+                        require_desktop(row["desktop"]["peer"], identity, expected_desktop)
+                    if second is not None:
+                        require_validation(await peer.call_raw(smoke.VALIDATE, {"plan": second}), second)
+                        reacquired = await peer.call_raw(DIRECT, {"plan": second})
+                        require_terminal(reacquired, second, side=side)
+                        assert process.stdin is not None
+                        smoke.require(process.returncode is None and not process.stdin.is_closing(),
+                                      "the original peer did not remain live through reacquisition")
+                        row["desktop"]["reacquiredPeer"] = windows.peer_desktops(process.pid)
+                        require_desktop(row["desktop"]["reacquiredPeer"], identity, expected_desktop)
+                    smoke.require(not peer.late_replies, "uncorrelated late public replies")
+            finally:
+                try:
+                    await smoke.close_peer(process, owned, row["cleanup"])
+                finally:
+                    if sampler is not None:
+                        sampler.cancel()
+                        await asyncio.gather(sampler, return_exceptions=True)
+                    observations["eof"] = snapshot(250 if blocked else 0)
+                    row["desktop"]["eof"] = windows.input_state()
+            require_canary(observations["eof"], canary, restored=not blocked, original=observations["seed"])
+            smoke.require(observations["eof"] == observations["terminal"], "canary changed after the terminal reply")
+            smoke.require(row["desktop"]["eof"] == desktop, "the active input desktop changed before EOF")
+            if blocked:
+                with control.open("r+b") as stream:
+                    stream.write(b"watch control after peer EOF")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                observations["watchControl"] = snapshot(1500)
+                smoke.require(observations["watchControl"] == {**observations["seed"], "notified": True},
+                              "the still-armed negative write witness did not report its post-EOF control")
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, psutil.Error) as error:
+        row["issues"].append(f"{type(error).__name__}: {error}")
+    finally:
+        cleanup = row["cleanup"]
+        if (cleanup.get("exitCode") != 0 or cleanup.get("stdoutTail") != "" or cleanup.get("remaining") != 0
+                or cleanup.get("forced_terminations") != 0 or cleanup.get("unowned_suspects") != 0
+                or not cleanup.get("lookalike_scan", {}).get("performed")
+                or {"debugger", "debuggee"}.intersection(cleanup.get("roles", []))
+                or (side == "candidate" and cleanup.get("observed_total") != 1)):
+            row["issues"].append("natural MCP EOF and owned cleanup without adapter or debuggee were not confirmed")
+        pair.save(out / "frames.json", frames)
+        pair.save(out / "observations.json", row)
+    return row
+
+
+async def observe_pair(candidate: Path, reference: Path, adapter: Path, scratch: Path, archive: Path) -> dict:
+    smoke.require(os.name == "nt" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                  "named input monitor requires an isolated hosted Windows run")
+    windows = WindowsWitness()
+    desktop = windows.input_state()
+    pair.save(archive / "input-desktop.json", desktop)
+    smoke.require(desktop["station"].casefold() == "winsta0" and desktop["input"]["receivesInput"]
+                  and desktop["observer"] == desktop["input"], "the hosted observer is not on the active input desktop")
+    results = {}
+    for side, exe in (("candidate", candidate), ("reference", reference)):
+        results[side] = await observe(side, exe, adapter, scratch / side, archive / side, windows, desktop)
+    private = {}
+    try:
+        with windows.private_desktop(private) as startup:
+            smoke.require(windows.input_state() == desktop, "creating the fixture changed the active desktop")
+            results["candidateNonInput"] = await observe(
+                "candidate", candidate, adapter, scratch / "candidate-non-input", archive / "candidate-non-input",
+                windows, desktop, private=private, startup=startup,
+            )
+            first = results["candidate"].get("peer")
+            fresh = results["candidateNonInput"].get("peer")
+            smoke.require(first and fresh and (first["pid"], first["create_time"]) != (fresh["pid"], fresh["create_time"]),
+                          "the refusal did not run in a fresh installed native process")
+    finally:
+        pair.save(archive / "private-desktop.json", private)
+    smoke.require(windows.input_state() == desktop, "the active desktop changed after fixture cleanup")
+    return results
