@@ -7,9 +7,11 @@ import ctypes
 import os
 import subprocess
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from ctypes import wintypes as w
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
@@ -50,6 +52,20 @@ class ProcessInformation(ctypes.Structure):
     _fields_ = [("process", w.HANDLE), ("thread", w.HANDLE), ("pid", w.DWORD), ("tid", w.DWORD)]
 
 
+@dataclass(frozen=True)
+class PrivateDesktop:
+    expected: dict
+    inspect: Callable[[PrivatePeer], dict]
+
+
+def private_inspector_admitted(observer: dict, expected: dict) -> bool:
+    return (observer.get("attached") is True and observer.get("station", "").casefold() == "winsta0"
+            and type(observer.get("tid")) is int and observer["tid"] > 0
+            and type(observer.get("outsideTid")) is int and observer["outsideTid"] > 0
+            and observer["tid"] != observer["outsideTid"]
+            and expected.get("receivesInput") is False and observer.get("desktop") == expected)
+
+
 class WindowsWitness:
     def __init__(self):
         user = ctypes.WinDLL("user32", use_last_error=True)
@@ -62,6 +78,7 @@ class WindowsWitness:
 
         self.window_station = api(user, "GetProcessWindowStation", w.HANDLE)
         self.thread_desktop = api(user, "GetThreadDesktop", w.HANDLE, w.DWORD)
+        self.set_thread_desktop = api(user, "SetThreadDesktop", w.BOOL, w.HANDLE)
         self.input_desktop = api(user, "OpenInputDesktop", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
         self.information = api(user, "GetUserObjectInformationW", w.BOOL, w.HANDLE, ctypes.c_int,
                                w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD))
@@ -186,23 +203,68 @@ class WindowsWitness:
             evidence["created"] = self.desktop(handle)
             require(evidence["created"] == {"name": name, "receivesInput": False},
                     "the owned desktop is not a distinct non-input desktop")
-            yield
+            outside_tid = threading.get_native_id()
+
+            def attach():
+                observer = {"tid": threading.get_native_id(), "outsideTid": outside_tid}
+                try:
+                    observer["station"] = self._name(self.window_station())
+                    if observer["station"].casefold() == "winsta0":
+                        observer["attached"] = bool(self.set_thread_desktop(handle))
+                        if not observer["attached"]:
+                            observer["attachWinError"] = ctypes.get_last_error()
+                except OSError as error:
+                    observer["stationWinError"] = getattr(error, "winerror", None)
+                return observer
+
+            def inspect(peer: PrivatePeer):
+                observer = dict(evidence["inspector"])
+                snapshot = {"observer": observer, "pid": peer.pid}
+                if observer.get("attached") is True:
+                    try:
+                        observer["desktop"] = self.desktop(self.thread_desktop(threading.get_native_id()))
+                    except OSError as error:
+                        observer["desktopWinError"] = getattr(error, "winerror", None)
+                if not private_inspector_admitted(observer, evidence["created"]):
+                    return snapshot
+                try:
+                    snapshot["liveBefore"] = peer.returncode is None
+                    if snapshot["liveBefore"]:
+                        self._sample_peer_desktops(peer.pid, snapshot)
+                        snapshot["createTimeAfter"] = psutil.Process(peer.pid).create_time()
+                    snapshot["liveAfter"] = peer.returncode is None
+                except (OSError, psutil.Error) as error:
+                    snapshot["targetQueryError"] = {"type": type(error).__name__, "detail": str(error)}
+                return snapshot
+
+            # Only the fresh executor thread attaches. Its shutdown releases the thread before CloseDesktop.
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    evidence["inspector"] = executor.submit(attach).result()
+                    yield PrivateDesktop(evidence["created"], lambda peer: executor.submit(inspect, peer).result())
+            finally:
+                evidence["inspectorJoined"] = True
         finally:
             evidence["closed"] = bool(self.close_desktop(handle))
             if not evidence["closed"]:
                 raise ctypes.WinError(ctypes.get_last_error())
 
     def peer_desktops(self, pid: int) -> dict:
+        snapshot = {"pid": pid}
+        self._sample_peer_desktops(pid, snapshot)
+        return snapshot
+
+    def _sample_peer_desktops(self, pid: int, snapshot: dict) -> None:
         process = psutil.Process(pid)
+        snapshot["createTime"] = process.create_time()
         available, unavailable = {}, {}
+        snapshot.update(threads=available, unavailableThreads=unavailable)
         for thread in process.threads():
             handle = self.thread_desktop(thread.id)
             if not handle:
                 unavailable[str(thread.id)] = ctypes.get_last_error()
                 continue
             available[str(thread.id)] = self.desktop(handle)
-        return {"pid": pid, "createTime": process.create_time(), "threads": available,
-                "unavailableThreads": unavailable}
 
     @contextmanager
     def watch_canary(self, path: Path):
