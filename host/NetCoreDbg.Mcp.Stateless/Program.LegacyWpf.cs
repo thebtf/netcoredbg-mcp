@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
@@ -127,7 +128,8 @@ internal static partial class Program
 
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
-            IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
+            IsWindowStateTool(name) || name is FlaUIBridge.Commands.NativeUiGridContract.ToolGrid or
+                "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
                 "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or
                 NativeProviderScroll.Tool or NativeKeySequence.Tool || NativePhysicalClick.IsTool(name) || NativeTextKeys.IsTool(name);
@@ -156,6 +158,7 @@ internal static partial class Program
             if (name == "ui_clipboard_read") return args.Count == 0;
             if (name == "ui_clipboard_write") return args.Count == 1 && args.TryGetValue("text", out var clipboard) && clipboard.ValueKind == JsonValueKind.String;
             if (name == "ui_text") return args.ContainsKey("action") && ValidTextArguments(args);
+            if (name == FlaUIBridge.Commands.NativeUiGridContract.ToolGrid) return ValidLegacyGridArguments(args);
             if (name == "ui_bring_to_front") return args.Count == 0;
             if (name == "ui_hover") return args.All(pair => pair.Key switch
             {
@@ -1102,7 +1105,7 @@ internal static partial class Program
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
-            CancellationToken cancellationToken, JsonObject? scopedKeys)
+            CancellationToken cancellationToken, JsonObject? gridRead, JsonObject? scopedKeys)
         {
             var deadline = TimeSpan.FromSeconds(name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
                 ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
@@ -1116,7 +1119,8 @@ internal static partial class Program
             using var cancellation = monitorRead || textKeys
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            if (name != "ui_monitor_wait") cancellation.CancelAfter(deadline);
+            if (name != "ui_monitor_wait")
+                cancellation.CancelAfter((gridRead is null ? null : NativeUiGridContract.RowActionBudget(gridRead)) ?? deadline);
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
                 Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
@@ -1381,6 +1385,9 @@ internal static partial class Program
                     return (string?)answer["status"] == "complete" && answer["data"] is JsonObject body ? WindowStateReply(state, body) :
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }
+                if (gridRead is not null)
+                    return await CallLegacyGridAsync(gridRead, args["action"].GetString()!, state, scope, binding, Current, cancellation.Token)
+                        .ConfigureAwait(false);
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_invoke")

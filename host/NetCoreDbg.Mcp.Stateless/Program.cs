@@ -1161,9 +1161,11 @@ internal static partial class Program
                             && _ownedSlots.TryGetValue(ownedSession, out var ownership) && ownership.Slot.IsClosing;
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout
-                        && !_legacySmoke.HasOwnedDebuggerCleanup(_legacyOwner))
+                        && !_legacySmoke.HasOwnedDebuggerCleanup(_legacyOwner)
+                        && _legacySessionId is { } expiredId
+                        && (!_nativeSceneBindings.TryGetValue(expiredId, out var expiredBinding) || expiredBinding.TryClearRetainedUiHelper()))
                     {
-                        if (_legacySessionId is { } expiredId && _slots.TryGetValue(expiredId, out var expiredSlot))
+                        if (_slots.TryGetValue(expiredId, out var expiredSlot))
                             _ = expiredSlot.RevokeStealthRestore();
                         RetireLegacyWpfScope();
                         _legacyHasOwner = false;
@@ -1200,6 +1202,9 @@ internal static partial class Program
                         if (!NativePhysicalClick.TryHoverTimeout(arguments, out _))
                             return LegacyError("timeout_ms must be an integer from 1 to 30000", state);
                     }
+                    JsonObject? gridRead = null;
+                    if (name == FlaUIBridge.Commands.NativeUiGridContract.ToolGrid &&
+                        AdmitLegacyGrid(arguments, state, out gridRead) is { } invalidGrid) return invalidGrid;
                     if (name == "ui_text" && InvalidTextRead(arguments, state) is { } invalidText) return invalidText;
                     if (name == "ui_text" && _legacySessionId is null) return LegacyError("No debug session is active. Start debugging first.", state);
                     if (name == "ui_diff")
@@ -1220,7 +1225,8 @@ internal static partial class Program
                     if (state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                     {
                         const string noSession = "No debug session is active. Start debugging first.";
-                        if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem or NativeKeySequence.Tool ||
+                        if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem or
+                            FlaUIBridge.Commands.NativeUiGridContract.ToolGrid or NativeKeySequence.Tool ||
                             NativePhysicalClick.IsTool(name) || NativeTextKeys.IsTool(name))
                             return LegacyError(noSession, state);
                         if (IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front" or "ui_send_system_event" or NativeProviderScroll.Tool)
@@ -1251,12 +1257,17 @@ internal static partial class Program
                     if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
                     if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
+                    if (gridRead is not null && FlaUIBridge.Commands.NativeUiGridContract.TryGetWriteKind(gridRead, out _))
+                    {
+                        _legacyCompositeEvaluations++;
+                        compositeEvaluationHeld = true;
+                    }
                     _legacyGate.Release();
                     gateHeld = false;
                     try
                     {
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug, wpfSlot,
-                            context.JsonRpcRequest.Id, cancellationToken, scopedKeys).ConfigureAwait(false);
+                            context.JsonRpcRequest.Id, cancellationToken, gridRead, scopedKeys).ConfigureAwait(false);
                     }
                     finally { if (!monitorRead) scope.Exit(); }
                 }
@@ -11167,7 +11178,9 @@ internal static partial class Program
                 .Where(static tool => tool.OutputSchema.HasValue).Select(static tool => tool.Name).ToHashSet(StringComparer.Ordinal);
             internal static readonly Dictionary<string, string[]> RequiredInputs = Definitions.Tools
                 .Where(static tool => tool.OutputSchema.HasValue || tool.Name is "ui_collapse" or "ui_expand" or
-                    "ui_get_selected_item" or "ui_property" or "ui_select_items" or "ui_set_value")
+                    "ui_get_selected_item" or "ui_property" or "ui_select_items" or "ui_set_value" or
+                    FlaUIBridge.Commands.NativeUiActionContract.ToolRealize or
+                    FlaUIBridge.Commands.NativeUiGridContract.ToolGrid)
                 .Where(static tool => tool.InputSchema.TryGetProperty("required", out _))
                 .ToDictionary(static tool => tool.Name, static tool => tool.InputSchema.GetProperty("required")
                     .EnumerateArray().Select(static field => field.GetString()!).ToArray(), StringComparer.Ordinal);
@@ -11245,12 +11258,14 @@ internal static partial class Program
                 Tool(NativeProviderScroll.Tool, NativeProviderScroll.Description, NativeProviderScroll.Schema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiPropertyContract.ToolProperty, FlaUIBridge.Commands.NativeUiPropertyContract.DescriptionProperty, FlaUIBridge.Commands.NativeUiPropertyContract.SchemaProperty, new ToolAnnotations { OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool(FlaUIBridge.Commands.NativeUiPropertyContract.ToolText, FlaUIBridge.Commands.NativeUiPropertyContract.DescriptionText, FlaUIBridge.Commands.NativeUiPropertyContract.SchemaText, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
+                Tool(FlaUIBridge.Commands.NativeUiGridContract.ToolGrid, FlaUIBridge.Commands.NativeUiGridContract.DescriptionGrid, FlaUIBridge.Commands.NativeUiGridContract.SchemaGrid, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem, FlaUIBridge.Commands.NativeUiSelectionContract.DescriptionSelectedItem, FlaUIBridge.Commands.NativeUiSelectionContract.SchemaSelectedItem, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false, ReadOnlyHint = true }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolToggle, FlaUIBridge.Commands.NativeUiActionContract.DescriptionToggle, FlaUIBridge.Commands.NativeUiActionContract.SchemaToggle, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolExpand, FlaUIBridge.Commands.NativeUiActionContract.DescriptionExpand, FlaUIBridge.Commands.NativeUiActionContract.SchemaExpand, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolCollapse, FlaUIBridge.Commands.NativeUiActionContract.DescriptionCollapse, FlaUIBridge.Commands.NativeUiActionContract.SchemaCollapse, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSetValue, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSetValue, FlaUIBridge.Commands.NativeUiActionContract.SchemaSetValue, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSelectItems, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSelectItems, FlaUIBridge.Commands.NativeUiActionContract.SchemaSelectItems, new ToolAnnotations { OpenWorldHint = false }),
+                Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolRealize, FlaUIBridge.Commands.NativeUiActionContract.DescriptionRealize, FlaUIBridge.Commands.NativeUiActionContract.SchemaRealize, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
                 Tool("ui_invoke", "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.", FlaUIBridge.Commands.NativeUiActionContract.SchemaInvoke, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_annotated_screenshot", "Capture the original or explicitly selected owned window and draw numbered UI element boxes. Returns an inline WebP preview, a session-owned HD file, and a compact or full element index.", ObservedWindowScreenshot.AnnotatedInputSchema, new ToolAnnotations { IdempotentHint = true, ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return a full-window inline WebP preview and a session-owned HD file of the original main window or the explicitly selected main window. Both honor max_width without upscaling (default 1568). Unrecognized format names use WebP. NETCOREDBG_SCREENSHOT_QUALITY sets lossy HD quality (default 80); preview quality is always 80. Eligible evidence capture may briefly activate the original owned window for one verified BitBlt after a probable-black PrintWindow and restore the previous foreground window.", ObservedWindowScreenshot.InputSchema, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),

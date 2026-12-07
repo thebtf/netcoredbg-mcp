@@ -418,7 +418,7 @@ internal static class LegacyRuntimeSmokeV2
     };
     private static bool IsString(JsonNode? value) => value is JsonValue v && v.GetValueKind() == JsonValueKind.String;
     private static bool IsBoolean(JsonNode? value) => value is JsonValue v && v.GetValueKind() is JsonValueKind.True or JsonValueKind.False;
-    private static bool Truth(JsonNode? value) => value switch
+    internal static bool Truth(JsonNode? value) => value switch
     {
         null => false,
         JsonArray a => a.Count != 0,

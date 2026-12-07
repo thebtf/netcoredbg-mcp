@@ -7971,6 +7971,140 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Fact]
+    public async Task LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string muxA = "range-owner-a";
+        const string muxB = "range-owner-b";
+        const string rangeId = "range-owner-select";
+        var previousTimeout = Environment.GetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT");
+        Environment.SetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT", "60");
+        try
+        {
+            await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+                SupportsTerminate: true, SuppressLifecycleEvents: true));
+            harness.EnableLegacyCompat();
+            var started = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+            {
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
+            }, "range-owner-start", muxA).WaitAsync(ObservationTimeout));
+            Assert.True(started["data"]?["success"]?.GetValue<bool>());
+            var sample = harness.InstallLegacyWindowSample(muxA);
+            await sample.WaitAsync(ObservationTimeout);
+            using var cancel = new CancellationTokenSource();
+            var range = harness.CallLegacyWithMetaAsync("ui_grid", new JsonObject
+            {
+                ["action"] = "select_range",
+                ["automation_id"] = "Orders",
+                ["start_index"] = 0,
+                ["end_index"] = 1,
+            }, rangeId, muxA, cancel.Token);
+            try
+            {
+                using var admission = new CancellationTokenSource(ObservationTimeout);
+                while (!harness.HasLegacyUiRequest(rangeId))
+                {
+                    Assert.False(range.IsCompleted);
+                    await Task.Delay(10, admission.Token);
+                }
+                Environment.SetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT", "1");
+                await harness.ExpireLegacyOwnerForTestAsync();
+
+                var denied = Content(await harness.CallLegacyWithMetaAsync("clear_trace_log", new JsonObject(),
+                    "range-owner-denied", muxB).WaitAsync(ObservationTimeout));
+                Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+                Assert.False(range.IsCompleted);
+            }
+            finally
+            {
+                cancel.Cancel();
+                try { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => range.WaitAsync(ObservationTimeout)); }
+                finally { sample.Release(); }
+            }
+
+            await harness.ExpireLegacyOwnerForTestAsync();
+            var transferred = Content(await harness.CallLegacyWithMetaAsync("clear_trace_log", new JsonObject(),
+                "range-owner-transfer", muxB).WaitAsync(ObservationTimeout));
+            Assert.Null(transferred["error"]);
+            Assert.Equal(muxB, harness.LegacyOwnerForTest());
+        }
+        finally { Environment.SetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT", previousTimeout); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement(bool holdDrain)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const string muxA = "helper-owner-a";
+        const string muxB = "helper-owner-b";
+        var previousTimeout = Environment.GetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT");
+        Environment.SetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT", "1");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
+                SupportsTerminate: true, SuppressLifecycleEvents: true));
+            harness.EnableLegacyCompat();
+            var started = Content(await harness.CallLegacyWithMetaAsync("start_debug", new JsonObject
+            {
+                ["program"] = harness.ProgramPath,
+                ["pre_build"] = false,
+            }, "helper-handoff-start", muxA).WaitAsync(ObservationTimeout));
+            Assert.True(started["data"]?["success"]?.GetValue<bool>());
+            var token = harness.LegacySessionId;
+            try
+            {
+                if (holdDrain)
+                {
+                    var ui = harness.UiOwner(token);
+                    var uiType = ui.GetType();
+                    uiType.GetField("_drainCompletion", BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(ui, (Func<Task, Task>)(_ => release.Task));
+                    var identityType = uiType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneTargetIdentity", throwOnError: true)!;
+                    var identity = Activator.CreateInstance(identityType, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                        binder: null, args: [1, "controlled-target", harness.Fixture.ExecutablePath, new string('0', 64), null, null], culture: null)!;
+                    using var cancellation = new CancellationTokenSource();
+                    var observe = uiType.GetMethod("ObserveAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                    var pending = Assert.IsAssignableFrom<Task<JsonObject>>(observe.Invoke(ui,
+                        [harness.Fixture.ExecutablePath, identity, 1L, 1, 1, (Func<bool>)(() => { cancellation.Cancel(); return true; }), cancellation.Token]));
+                    var outcome = await pending.WaitAsync(ObservationTimeout);
+                    Assert.Equal("UI_DISCOVERY_CLEANUP_UNCONFIRMED", outcome["code"]?.GetValue<string>());
+                    var retained = uiType.GetField("_pendingCleanup", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ui)!;
+                    var helper = Assert.IsType<Process>(retained.GetType().GetProperty("Process")!.GetValue(retained));
+                    Assert.True(helper.HasExited);
+                    var handle = helper.SafeHandle;
+                    var drains = Assert.IsAssignableFrom<Task>(uiType.GetField("_pendingDrains", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(ui));
+                    var before = await harness.Fixture.ReadTranscriptAsync();
+                    await harness.ExpireLegacyOwnerForTestAsync();
+                    var denied = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(),
+                        "helper-handoff-denied", muxB).WaitAsync(ObservationTimeout));
+                    Assert.Contains("owned by another agent", denied["error"]?.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
+                    Assert.Equal(before.Count, (await harness.Fixture.ReadTranscriptAsync()).Count);
+                    Assert.False(handle.IsClosed);
+                    release.TrySetResult();
+                    await drains.WaitAsync(ObservationTimeout);
+
+                    var transferred = Content(await harness.CallLegacyWithMetaAsync("clear_trace_log", new JsonObject(),
+                        "helper-handoff-transfer", muxB).WaitAsync(ObservationTimeout));
+                    Assert.Null(transferred["error"]);
+                    Assert.True(handle.IsClosed);
+                }
+                else await harness.ExpireLegacyOwnerForTestAsync();
+
+                var stopped = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(),
+                    "helper-handoff-stop", muxB).WaitAsync(ObservationTimeout));
+                Assert.Null(stopped["error"]);
+                Assert.Null(harness.OwnedSlot(token));
+            }
+            finally { release.TrySetResult(); }
+        }
+        finally { Environment.SetEnvironmentVariable("NETCOREDBG_SESSION_TIMEOUT", previousTimeout); }
+    }
+
+    [Fact]
     public async Task StopDebug_RealUiHelperDrainRetainsOwnerUntilRetry()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -10794,6 +10928,22 @@ public sealed class RegistryShutdownContractTests
 
         public SemaphoreSlim LegacyGate => Assert.IsType<SemaphoreSlim>(registry.GetType()
             .GetField("_legacyGate", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry));
+        public SemaphoreSlim InstallLegacyWindowSample(string owner)
+        {
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var field = registry.GetType().GetField("_legacyWpfScope", instance)!;
+            Assert.Null(field.GetValue(registry));
+            var scope = Activator.CreateInstance(field.FieldType, instance, null, [LegacySessionId, owner], null)!;
+            field.SetValue(registry, scope);
+            return Assert.IsType<SemaphoreSlim>(field.FieldType.GetProperty("WindowSample", instance)!.GetValue(scope));
+        }
+
+        public bool HasLegacyUiRequest(string id)
+        {
+            var requests = registry.GetType().GetField("_uiInvokeRequests", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry);
+            return Assert.IsAssignableFrom<IReadOnlyDictionary<RequestId, CancellationTokenSource>>(requests).ContainsKey(new RequestId(id));
+        }
+
         public SemaphoreSlim ResourceSendGate
         {
             get

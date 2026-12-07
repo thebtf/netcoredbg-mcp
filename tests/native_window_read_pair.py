@@ -133,7 +133,8 @@ async def capture_winforms10(peers, fixture, adapter, runtime, root, output, sta
 
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
         reference_frameworks=None, scope="owned-reads", maintained_foreground=False, qualification_stage=None,
-        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False):
+        after_stop=None, primary_only=False, prior_bridge=False, provider_idle=False, decoy_environment=None,
+        compare_observations=compare_pair):
     sha = os.environ.get("GITHUB_SHA", "")
     require_runner(sha)
     env = os.environ
@@ -148,7 +149,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
-    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states") or theme_effects or scoped_keys or text_keys) and mode_ok
+    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states", "grid-reads", "grid-selection", "grid-row-actions", "grid-offscreen-viewport") or theme_effects or scoped_keys or text_keys) and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
             or after_stop or qualifying or lifetime_only), "candidate-only slice cannot share a qualification or foreground run")
@@ -364,6 +365,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
                             configured_bridge=profile == "configured-prior",
                             archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
+                            decoy_environment=decoy_environment,
                         ))
                     if provider_idle:
                         from .native_provider_coverage import indexed_calls, replay_selected_xpath
@@ -464,7 +466,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         comparison = left.merge(right, ["provider-boundaries/first-match", "provider-boundaries/invalid-mode",
                                                         "provider-boundaries/empty-selection"])
                     else:
-                        comparison = compare_pair(sides["reference"], sides["candidate"], tools)
+                        comparison = compare_observations(sides["reference"], sides["candidate"], tools)
                     save(output / f"{cell}-comparison.json", comparison)
                     completed.add((profile, framework))
                 except ValueError as exc:
