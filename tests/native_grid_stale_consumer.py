@@ -44,8 +44,8 @@ def prepared_id(response):
     return response["elementRuntimeId"]
 
 
-def ready_grid(raw, *, replaced_later=False):
-    grid = grid_sample(raw)
+def ready_grid(raw, *, replaced_later=False, read_grid=grid_sample):
+    grid = read_grid(raw)
     rows = grid.get("rangeRows")
     if grid.get("generatorStatus") != "ContainersGenerated" or not isinstance(rows, list) or len(rows) != 2:
         raise ValueError("fixture did not publish the range's actual containers")
@@ -370,7 +370,8 @@ async def review_retained_visibility(wire, pipe, sample, prepare):
     from .native_grid_row_actions_consumer import witnessed
 
     args = {"automation_id": GRID, "columns": ["Name"], "identity": {"column": "Name"}, "max_scrolls": 0}
-    before = ready_grid(await sample("retainedOffscreen", "scroll-virtual-grid-viewport"))
+    read_grid = partial(grid_sample, row_count=24, target_index=20)
+    before = ready_grid(await sample("retainedOffscreen", "scroll-virtual-grid-viewport"), read_grid=read_grid)
     old_row, target = before["rangeRows"][1], before["target"]
     visible = before["visibleIndices"]
     require(old_row["visibleInViewport"] is False and 2 not in visible and
@@ -396,15 +397,15 @@ async def review_retained_visibility(wire, pipe, sample, prepare):
     visibility = action_body(shown, "ensure_visible", "ensure_visible")
     require(visibility.get("already_visible") is True, "the visible target did not take the no-scroll path")
     witnessed(target["rowIndex"], before, visibility, select=False)
-    require(grid_sample(await sample("afterVisibleRead")) == before, "visibility reads changed the receiver")
+    require(read_grid(await sample("afterVisibleRead")) == before, "visibility reads changed the receiver")
 
     selector = {**args, "row_index": 2, "ensure_visible": True}
     prepare = {**prepare, "action": "grid_select_row", "selector": selector}
     async with pipe("offscreen-row-old") as exchange:
         old_id = prepared_id(await exchange("prepare", prepare))
-        require(grid_sample(await sample("afterPrepare")) == before, "offscreen prepare changed the receiver")
+        require(read_grid(await sample("afterPrepare")) == before, "offscreen prepare changed the receiver")
         raw = await sample("replaced", "replace-virtual-grid-later-row")
-        replacement = ready_grid(raw, replaced_later=True)
+        replacement = ready_grid(raw, replaced_later=True, read_grid=read_grid)
         change = raw["virtualGridLaterRowReplacement"]
         require(change["seq"] == raw["seq"] and change["before"] == before and change["after"] == replacement and
                 change["laterItemRemoved"] is True and change["replacementAtSameIndex"] is True and
@@ -414,16 +415,16 @@ async def review_retained_visibility(wire, pipe, sample, prepare):
         await require_provider_row(replacement)
         async with pipe("offscreen-row-current") as fresh:
             require(prepared_id(await fresh("prepare", prepare)) == old_id, "fresh prepare resolved a different Grid")
-        require(grid_sample(await sample("beforeCommit")) == replacement, "fresh prepare changed the receiver")
+        require(read_grid(await sample("beforeCommit")) == replacement, "fresh prepare changed the receiver")
         try:
             response = await exchange("commit", {"operation": "action", "elementRuntimeId": old_id})
         finally:
-            immediate = grid_sample(await sample("afterCommit"))
-            settled = grid_sample(await sample("settled"))
+            immediate = read_grid(await sample("afterCommit"))
+            settled = read_grid(await sample("settled"))
         require_retained_row_refusal(response, replacement, immediate, settled)
 
     selected = await call(wire, "ui_grid", {**selector, "action": "select_row"})
-    after = grid_sample(await sample("freshSelection"))
+    after = read_grid(await sample("freshSelection"))
     result = action_body(selected, "select_row", "select_row")
     row = after["rangeRows"][1]
     shown = result["ensure_visible_result"]

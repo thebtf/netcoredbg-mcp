@@ -15,12 +15,12 @@ NAME = "Virtual row 120"
 PROFILE = {"NATIVE_DISCOVERY_VIRTUAL_GRID": "1"}
 
 
-def grid_sample(raw):
+def grid_sample(raw, *, row_count=160, target_index=120):
     grid = raw.get("virtualGrid")
-    require(isinstance(grid, dict) and grid.get("automationId") == GRID and grid.get("rowCount") == 160 and
+    require(isinstance(grid, dict) and grid.get("automationId") == GRID and grid.get("rowCount") == row_count and
             type(grid.get("gridInstance")) is int and grid["gridInstance"] > 0,
             "missing owned grid identity")
-    for key, index in (("anchor", 0), ("target", 120)):
+    for key, index in (("anchor", 0), ("target", target_index)):
         row = grid.get(key)
         require(isinstance(row, dict) and row.get("rowIndex") == index and row.get("name") == f"Virtual row {index}",
                 f"wrong fixture data row: {key}")
