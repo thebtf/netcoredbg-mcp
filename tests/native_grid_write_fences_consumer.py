@@ -125,7 +125,7 @@ def replay(frames, fixture, decoy):
     start_id, viewport_id, range_id, stop_id = (entry.request["id"] for entry in (start, viewport, selected, stop))
     require(exact_json(viewport.arguments, VIEWPORT) and exact_json(selected.arguments, RANGE), "wrong public Grid requests")
     require([(mark["label"], mark["nextRequest"]) for mark in fixture] == [
-        ("viewport-before", viewport_id), ("viewport-after-range-before", range_id), ("range-after", stop_id),
+        ("main", None), ("viewport-before", viewport_id), ("viewport-after-range-before", range_id), ("range-after", stop_id),
     ] and [(mark["label"], mark["nextRequest"]) for mark in decoy] == [("before", viewport_id), ("after", stop_id)],
         "original witnesses do not bracket the exact viewport and range request IDs")
     samples = [mark["observation"] for mark in fixture]
@@ -134,14 +134,14 @@ def replay(frames, fixture, decoy):
     require(debuggee.error is None and debuggee.body.get("debuggeePid") == bound["pid"] and all(
         (item["pid"], item["started"], item["windows"]) == (bound["pid"], bound["started"], bound["windows"])
         for item in bounds), "fixture samples changed the original debugger receiver")
-    require([sample["seq"] for sample in samples] == list(range(samples[0]["seq"], samples[0]["seq"] + 3)),
+    require([sample["seq"] for sample in samples] == list(range(samples[0]["seq"], samples[0]["seq"] + len(samples))),
             "fixture observations are stale or reordered")
     foreign_before, foreign_after = (mark["observation"] for mark in decoy)
     require_fresh_pair((foreign_before["seq"], foreign_before), (foreign_after["seq"], foreign_after), bound)
     require(exact_json(grid_sample(foreign_before), grid_sample(foreign_after))
             and foreign_before["virtualGrid"]["writeFenceEvents"] == [], "unrelated decoy Grid changed")
     require_single_lifetime(originals, {SLICE: {"firstRequest": viewport_id, "nextStageRequest": stop_id}})
-    before, refreshed, after = map(grid_sample, samples)
+    before, refreshed, after = map(grid_sample, samples[1:])
     require_viewport(viewport, before, refreshed)
     require_interrupted_range(selected, refreshed, after)
     return {"launchRequest": start_id, "viewportRequest": viewport_id, "rangeRequest": range_id, "stopRequest": stop_id,
