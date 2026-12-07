@@ -9,12 +9,15 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using static NetCoreDbg.Mcp.Stateless.DebugAdapter.LinuxClrAttachTarget;
+using LinuxLaunchStage = NetCoreDbg.Mcp.Stateless.NativeStartupDiagnostic.LinuxLaunchStage;
+using LinuxLaunchTrace = NetCoreDbg.Mcp.Stateless.NativeStartupDiagnostic.LinuxLaunchTrace;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
 internal sealed partial class NetCoreDbgSession
 {
     private LinuxLaunchCustody? _linuxLaunchCustody;
+    private NativeStartupDiagnostic.LinuxLaunchTrace? _linuxLaunchTrace;
 
     internal sealed class LinuxLaunchCleanupUnconfirmedException(Exception inner)
         : IOException("The original Linux launch cleanup is unconfirmed; retry cleanup with the same owner.", inner);
@@ -62,6 +65,7 @@ internal sealed partial class NetCoreDbgSession
         private readonly SafeFileHandle _helper;
         private readonly string _helperPath;
         private readonly LaunchRecipe _recipe;
+        private readonly LinuxLaunchTrace _trace;
         private readonly SafeFileHandle _tmp;
         private readonly SafeSocketHandle _listener;
         private readonly string _directoryName = "ncdl-" + Guid.NewGuid().ToString("N");
@@ -79,7 +83,7 @@ internal sealed partial class NetCoreDbgSession
 
         private LinuxLaunchCustody(SafeFileHandle proc, ulong mount, ProcessScope scope, uint uid, uint gid,
             ProcessPin guardian, ProcessPin adapter, SafeFileHandle helper, FileIdentity helperImage, string helperPath,
-            LaunchRecipe recipe, SafeFileHandle tmp, SafeSocketHandle listener)
+            LaunchRecipe recipe, SafeFileHandle tmp, SafeSocketHandle listener, LinuxLaunchTrace trace)
         {
             _proc = proc;
             _procMount = mount;
@@ -92,16 +96,23 @@ internal sealed partial class NetCoreDbgSession
             _helperImage = helperImage;
             _helperPath = helperPath;
             _recipe = recipe;
+            _trace = trace;
             _tmp = tmp;
             _listener = listener;
         }
 
         [SupportedOSPlatform("linux")]
         internal static LinuxLaunchCustody? TryCreate(int guardianPid, string debuggerPath,
-            DapLaunchArguments original, bool inheritedPathRemoved)
+            DapLaunchArguments original, bool inheritedPathRemoved, LinuxLaunchTrace trace)
         {
-            if (!Supported || HelperDigest is null || !Path.IsPathFullyQualified(debuggerPath) ||
-                !Path.IsPathFullyQualified(original.Program) || original.Program.Contains('"')) return null;
+            trace.Advance(LinuxLaunchStage.UnsupportedArchitecture);
+            if (!Supported) return null;
+            trace.Advance(LinuxLaunchStage.MissingHelperDigest);
+            if (HelperDigest is null) return null;
+            trace.Advance(LinuxLaunchStage.UnsupportedLaunchPath);
+            if (!Path.IsPathFullyQualified(debuggerPath) || !Path.IsPathFullyQualified(original.Program) ||
+                original.Program.Contains('"')) return null;
+            trace.Advance(LinuxLaunchStage.CheckProcScope);
 
             SafeFileHandle? proc = null, helper = null, tmp = null;
             SafeSocketHandle? listener = null;
@@ -118,13 +129,16 @@ internal sealed partial class NetCoreDbgSession
                 using (var selfPidfd = RequireDescriptor(OpenPidfd(434, Environment.ProcessId, 0)))
                     if (SignalPidfd(424, selfPidfd, 0, 0, 0) != 0 || LinuxClrAttachTarget.HasExited(selfPidfd)) return null;
 
+                trace.Advance(LinuxLaunchStage.PinGuardian);
                 guardian = Pin(proc, mount, scope, uid, guardianPid, RequireDescriptor(OpenPidfd(434, guardianPid, 0)));
                 if (guardian.Birth.Parent != Environment.ProcessId || guardian.Birth.Group != guardianPid) return null;
+                trace.Advance(LinuxLaunchStage.PinAdapter);
                 var children = ReadChildPids(guardianPid);
                 if (children.Count != 1) return null;
                 int adapterPid = children.Single();
                 adapter = Pin(proc, mount, scope, uid, adapterPid, RequireDescriptor(OpenPidfd(434, adapterPid, 0)));
                 if (adapter.Birth.Parent != guardianPid || adapter.Birth.Group != guardianPid) return null;
+                trace.Advance(LinuxLaunchStage.CheckStockAdapter);
                 string? adapterPath = File.ResolveLinkTarget($"/proc/{adapterPid}/exe", returnFinalTarget: false)?.FullName;
                 if (adapterPath is null) return null;
                 using var declaredAdapter = RequireDescriptor(OpenNative(debuggerPath, PathOnly | CloseOnExec));
@@ -135,9 +149,11 @@ internal sealed partial class NetCoreDbgSession
                     if (!PassiveStockAdapterStage.IsPinnedLinuxAdapter(executable, Path.GetDirectoryName(adapterPath)!)) return null;
                 }
                 if (LinuxClrAttachTarget.HasExited(adapter.Descriptor) || LinuxClrAttachTarget.HasExited(guardian.Descriptor)) return null;
+                trace.Advance(LinuxLaunchStage.SelectRecipe);
                 var recipe = SelectRecipe(adapterPath, original, inheritedPathRemoved);
                 if (recipe is null) return null;
 
+                trace.Advance(LinuxLaunchStage.OpenRendezvous);
                 tmp = RequireDescriptor(OpenNative("/tmp", PathOnly | CloseOnExec | DirectoryOnly | NoFollow));
                 var (mode, owner) = ReadModeOwner(tmp);
                 if (owner != 0 || ((mode & 0x12) != 0 && (mode & 0x200) == 0) || Access("/tmp", 3) != 0) return null;
@@ -145,6 +161,7 @@ internal sealed partial class NetCoreDbgSession
                 if (fd < 0) return null;
                 listener = new SafeSocketHandle(fd, ownsHandle: true);
 
+                trace.Advance(LinuxLaunchStage.CheckHelper);
                 selected = true;
                 string helperPath = Path.Combine(AppContext.BaseDirectory, HelperName);
                 if (helperPath.Contains('"') || helperPath.Contains('\r') || helperPath.Contains('\n')) return null;
@@ -162,13 +179,17 @@ internal sealed partial class NetCoreDbgSession
                         throw new IOException("The installed Linux launch helper changed during verification.");
                 }
 
-                var result = new LinuxLaunchCustody(proc, mount, scope, uid, gid, guardian, adapter, helper, image, helperPath, recipe, tmp, listener);
+                var result = new LinuxLaunchCustody(proc, mount, scope, uid, gid, guardian, adapter, helper, image, helperPath, recipe, tmp, listener, trace);
                 guardian = adapter = null;
                 proc = helper = tmp = null;
                 listener = null;
                 return result;
             }
-            catch (Exception error) when (!selected && IsUnavailable(error)) { return null; }
+            catch (Exception error) when (!selected && IsUnavailable(error))
+            {
+                trace.Fault(error);
+                return null;
+            }
             finally
             {
                 listener?.Dispose();
@@ -255,6 +276,7 @@ internal sealed partial class NetCoreDbgSession
 
         internal DapLaunchArguments? Arm(DapLaunchArguments original, TimeSpan timeout, CancellationToken cancellationToken)
         {
+            _trace.Advance(LinuxLaunchStage.ArmRendezvous);
             cancellationToken.ThrowIfCancellationRequested();
             if (MakeDirectory(_tmp, _directoryName, 0x1C0) != 0)
             {
@@ -283,7 +305,7 @@ internal sealed partial class NetCoreDbgSession
                 RemoveRendezvous();
                 return null;
             }
-            _handoff = AcceptHandoffAsync(timeout, cancellationToken);
+            _handoff = TrackHandoffAsync(timeout, cancellationToken);
 
             string rendezvous = $"{Environment.ProcessId}:/tmp/{_directoryName}/{SocketName}";
             string[] tail = original.Arguments ?? [];
@@ -294,17 +316,38 @@ internal sealed partial class NetCoreDbgSession
             return original with { Program = _helperPath, Arguments = args };
         }
 
+        private async Task TrackHandoffAsync(TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await AcceptHandoffAsync(timeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_closing.IsCancellationRequested)
+            {
+                _trace.InterruptedByCleanup();
+                throw;
+            }
+            catch (Exception error)
+            {
+                _trace.Fault(error);
+                throw;
+            }
+        }
+
         private async Task AcceptHandoffAsync(TimeSpan timeout, CancellationToken cancellationToken)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token);
             deadline.CancelAfter(timeout);
             var token = deadline.Token;
+            _trace.Advance(LinuxLaunchStage.AwaitPeer);
             using var peer = await AcceptAsync(token).ConfigureAwait(false);
+            _trace.Advance(LinuxLaunchStage.CheckPeerCredentials);
             uint length = 12;
             if (GetPeerCredentials(peer.SafeHandle, 1, 17, out var credentials, ref length) != 0 || length != 12 ||
                 credentials.Pid <= 0 || credentials.Uid != _uid || credentials.Gid != _gid)
                 throw new InvalidDataException("Invalid Linux launch peer credentials.");
 
+            _trace.Advance(LinuxLaunchStage.ReceivePidfd);
             SafeFileHandle? received = null;
             while (received is null)
             {
@@ -315,13 +358,16 @@ internal sealed partial class NetCoreDbgSession
             ProcessPin? target = null;
             try
             {
+                _trace.Advance(LinuxLaunchStage.ValidatePidfd);
                 int pid = credentials.Pid;
                 string info = File.ReadAllText($"/proc/self/fdinfo/{received.DangerousGetHandle()}");
                 if (SignalPidfd(424, received, 0, 0, 0) != 0 || !MatchesPidfd(info, pid))
                     throw new InvalidDataException("Linux launch descriptor does not pin the socket peer.");
+                _trace.Advance(LinuxLaunchStage.PinTarget);
                 var descriptor = received;
                 received = null;
                 target = Pin(_proc, _procMount, _scope, _uid, pid, descriptor);
+                _trace.Advance(LinuxLaunchStage.CheckHelperPeer);
                 using var image = OpenChild(target.Directory, "exe", PathOnly);
                 if (ReadIdentity(image, RegularMode) != _helperImage || target.Birth.Parent != _adapter.Pid ||
                     target.Birth.Group != _guardian.Pid || !Current(_adapter) || !Current(_guardian) || !Current(target))
@@ -342,13 +388,16 @@ internal sealed partial class NetCoreDbgSession
                 received?.Dispose();
             }
 
+            _trace.Advance(LinuxLaunchStage.SendManifest);
             byte[] manifest = new byte[2 + Utf8.GetByteCount(_recipe.Executable)];
             "M1"u8.CopyTo(manifest);
             Utf8.GetBytes(_recipe.Executable, manifest.AsSpan(2));
             await SendPacketAsync(peer, manifest, token).ConfigureAwait(false);
+            _trace.Advance(LinuxLaunchStage.AwaitManifestReceipt);
             byte[] receipt = new byte[6];
             if (await peer.ReceiveAsync(receipt.AsMemory(), SocketFlags.None, token).ConfigureAwait(false) != 1 || receipt[0] != (byte)'R')
                 throw new InvalidDataException("The Linux launch helper did not prepare the executable recipe.");
+            _trace.Advance(LinuxLaunchStage.CommitExec);
             lock (_gate)
             {
                 token.ThrowIfCancellationRequested();
@@ -358,10 +407,15 @@ internal sealed partial class NetCoreDbgSession
                 // A failure here is ambiguous. Ownership stays committed and the request is never replayed.
                 if (peer.Send("C"u8, SocketFlags.None) != 1) throw new IOException("Could not commit the original Linux launch.");
             }
+            _trace.Advance(LinuxLaunchStage.AwaitExecReceipt);
             int count = await peer.ReceiveAsync(receipt.AsMemory(), SocketFlags.None, token).ConfigureAwait(false);
             if (count == 5 && receipt[0] == (byte)'E')
+            {
+                _trace.Advance(LinuxLaunchStage.ExecRejected);
                 throw new IOException($"The original Linux executable rejected exec (errno {BinaryPrimitives.ReadUInt32LittleEndian(receipt.AsSpan(1))}).");
+            }
             if (count != 0) throw new InvalidDataException("Unexpected response after Linux exec commit.");
+            _trace.Advance(LinuxLaunchStage.ExecChannelClosed);
         }
 
         private async Task<Socket> AcceptAsync(CancellationToken token)
@@ -427,6 +481,7 @@ internal sealed partial class NetCoreDbgSession
         internal async Task ConfirmAsync(TimeSpan timeout, CancellationToken token)
         {
             await _handoff!.ConfigureAwait(false);
+            _trace.Advance(LinuxLaunchStage.ConfirmProcessEvent);
             if (!await _processEvent.Task.WaitAsync(timeout, token).ConfigureAwait(false))
                 throw new InvalidDataException("The debugger did not corroborate the original Linux launch.");
             lock (_gate)

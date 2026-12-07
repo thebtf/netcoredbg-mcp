@@ -1,8 +1,7 @@
 """Observe one ordinary installed Linux launch, allocation and stop on a hosted runner."""
 from __future__ import annotations
 
-# pyright: reportAttributeAccessIssue=false  # Hosted Linux exposes the pidfd and Unix socket APIs.
-
+# pyright: reportAttributeAccessIssue=false
 import argparse
 import array
 import asyncio
@@ -23,11 +22,25 @@ from tempfile import TemporaryDirectory
 from . import native_installed_pair as pair
 from .installed_reference_consumer import require
 from .native_lifecycle_driver import build_fixture
-from .native_lifecycle_launch import (Owned, Peer, await_facts, await_idle, data_of, entry_stop,
-                                      live, observe_case_memory, quiet, recover, refusal_of, state_body,
-                                      resume_to_running, spawn)
-from .native_linux_clr_attach import fifo_info, pipe_names, private_dir
-from .native_linux_exec_launch import exited, group_members, identity, pidfd_matches
+from .native_lifecycle_launch import (
+    Owned,
+    Peer,
+    await_facts,
+    await_idle,
+    data_of,
+    entry_stop,
+    live,
+    observe_case_memory,
+    quiet,
+    recover,
+    refusal_of,
+    resume_to_running,
+    spawn,
+    state_body,
+)
+from .native_linux_clr_attach import fifo_info, pin_child, pipe_names, private_dir, reap
+from .native_linux_exec_launch import Wire, exited, group_members, identity, pidfd_matches
+from .stock_dap_client import StockDapClient
 
 LABEL = "044-owned-rss"
 ARGS = ("alpha", "two words", "", "plain\\", "space trail\\", "雪")
@@ -125,6 +138,118 @@ def exact_pipe_census(directory: int, names: tuple[str, ...]) -> dict:
     return result
 
 
+def stock_configuration_outcome(reply: dict) -> dict:
+    require(reply.get("command") == "configurationDone" and type(reply.get("success")) is bool,
+            "Malformed stock configuration response")
+    result = {"accepted": reply["success"]}
+    prefix = "Failed command 'configurationDone' : 0x"
+    message = reply.get("message")
+    if not reply["success"] and isinstance(message, str) and message.startswith(prefix):
+        code = message.removeprefix(prefix)
+        if len(code) == 8 and all(digit in "0123456789abcdefABCDEF" for digit in code):
+            result["hresult"] = "0x" + code.upper()
+    return result
+
+
+async def observe_stock(adapter: Path, cwd: Path, environment: dict, request: dict, record: dict):
+    environment = environment.copy()
+    environment.pop(INHERITED)
+    process = await spawn(adapter, ["--interpreter=vscode"], cwd, environment)
+    raw = {"requests": [], "frames": []}
+    client = StockDapClient(process)
+    wire = Wire(client, raw)
+    reader = asyncio.create_task(wire.collect())
+    stderr = asyncio.create_task(recover(process))
+    adapter_fd = None
+    cleanup = record["cleanup"] = {}
+    try:
+        _, adapter_fd = pin_child(process)
+        async with asyncio.timeout(10):
+            await wire.call("initialize", adapterID="coreclr", linesStartAt1=True,
+                            columnsStartAt1=True, pathFormat="path",
+                            supportsRunInTerminalRequest=False)
+            await wire.event("initialized")
+            launch_env = {key: value for key, value in request["env"].items() if value is not None}
+            await wire.call("launch", program=request["program"], cwd=request["cwd"],
+                            args=request["args"], env=launch_env,
+                            stopAtEntry=request["stop_at_entry"])
+            config = await wire.send("configurationDone")
+            reply = await wire.wait(lambda frame: frame.get("type") == "response" and
+                                    frame.get("request_seq") == config["seq"])
+            record["configuration"] = stock_configuration_outcome(reply)
+            if reply["success"]:
+                event = (await wire.event("process"))["body"]
+                stopped = (await wire.event("stopped"))["body"]
+                require(event.get("startMethod") == "launch" and stopped.get("reason") == "entry",
+                        "The directly launched fixture did not stop at entry")
+                await wire.call("disconnect", terminateDebuggee=True)
+    finally:
+        client.sink.close()
+        try:
+            await reap(process, adapter_fd, cleanup, lambda: asyncio.shield(reader))
+        finally:
+            if not reader.done():
+                reader.cancel()
+            await asyncio.gather(reader, stderr, return_exceptions=True)
+        record["processEvent"] = any(frame.get("event") == "process" for frame in raw["frames"])
+        require(cleanup == {"forced": False, "exitCode": 0} and raw.get("dapEof") is True and
+                not group_members(process.pid), "Direct stock launch did not drain naturally")
+
+
+def launch_request(program: Path, cwd: Path, allocation: Path, nonce: str) -> dict:
+    return {"program": str(program), "cwd": str(cwd), "pre_build": False, "stop_at_entry": True,
+            "args": list(ARGS), "env": {
+                "NCD037_FACTS": nonce, "NCD_INSTALL_ENTRY_RECEIPT": nonce,
+                "NCD037_ATTACH_ORACLE_DIR": str(allocation), "NCD037_ENV_A": "custom",
+                "NCD037_ENV_B": "spaced value", "NCD037_ENV_C": "", INHERITED: None,
+            }}
+
+
+async def observe_startup(host: Path, adapter: Path, program: Path, root: Path,
+                          evidence: Path, record: dict):
+    project = program.parents[3]
+    cwd, allocation = project / "launch cwd", root / "allocation"
+    stock_temp, host_temp = root / "s", root / "t"
+    for path in (cwd, allocation, stock_temp, host_temp):
+        path.mkdir(mode=0o700)
+    request = launch_request(program, cwd, allocation, uuid.uuid4().hex)
+    env = pair.environment(root, host, adapter)
+    env.update(TMPDIR=str(stock_temp), **{INHERITED: "must not reach the fixture"})
+    pair.require_no_python(env)
+    await observe_stock(adapter, cwd, env, request, record.setdefault("directStock", {}))
+
+    previous = rendezvous_entries()
+    env["TMPDIR"] = str(host_temp)
+    process = await spawn(host, ["--legacy-compat", "--project", str(project)], cwd, env)
+    frames = []
+    peer = Peer(process, frames)
+    try:
+        owned = Owned.anchor_at(process.pid, host, adapter, program)
+        await peer.initialize()
+        failed, reply = await peer.call("start_debug", request)
+        refusal = refusal_of(failed, reply)
+        record["installedAccepted"] = refusal is None
+        if refusal is not None:
+            return
+        record["entry"] = await entry_stop(peer, owned, program)
+        record["ownedRendezvous"] = len(rendezvous_entries() - previous) == 1
+        failed, stopped = await peer.call("stop_debug", {})
+        require(refusal_of(failed, stopped) is None and data_of(stopped)["success"] is True,
+                "Public stop did not clean the diagnostic launch")
+        record["idle"] = await await_idle(peer)
+    finally:
+        eof = record["eof"] = await quiet(peer)
+        stderr = await recover(process)
+        (evidence / "peer.stderr").write_text(stderr, encoding="utf-8")
+        pair.save(evidence / "mcp-frames.json", frames)
+        if record.get("installedAccepted") is False:
+            require(any(line.startswith("Debugger startup failed (") and "; Linux launch: " in line
+                        for line in stderr.splitlines()), "No bounded Linux refusal trace captured")
+        require(eof["stdout_eof"] and not eof["escalated"] and eof["exit_code"] == 0 and
+                not eof["residual_stdout"].strip() and rendezvous_entries() == previous,
+                "The installed diagnostic did not reach natural EOF with its rendezvous retired")
+
+
 async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence: Path, record: dict):
     project = program.parents[3]
     cwd, allocation, temp = project / "launch cwd", root / "allocation", root / "t"
@@ -147,12 +272,7 @@ async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence
             owned = Owned.anchor_at(process.pid, host, adapter, program)
             try:
                 await peer.initialize()
-                request = {"program": str(program), "cwd": str(cwd), "pre_build": False, "stop_at_entry": True,
-                           "args": list(ARGS), "env": {
-                               "NCD037_FACTS": nonce, "NCD_INSTALL_ENTRY_RECEIPT": nonce,
-                               "NCD037_ATTACH_ORACLE_DIR": str(allocation), "NCD037_ENV_A": "custom",
-                               "NCD037_ENV_B": "spaced value", "NCD037_ENV_C": "", INHERITED: None,
-                           }}
+                request = launch_request(program, cwd, allocation, nonce)
                 failed, reply = await peer.call("start_debug", request)
                 require(refusal_of(failed, reply) is None, f"Public start refused: {reply}")
                 entry = record["entry"] = await entry_stop(peer, owned, program)
@@ -237,7 +357,10 @@ def main() -> int:
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
+    parser.add_argument("--startup-only", action="store_true")
     args = parser.parse_args()
+    if args.startup_only and args.platform != "linux-x64":
+        parser.error("--startup-only requires linux-x64")
     checkout = Path(__file__).resolve().parent.parent
     record = pair.admission("NCD-044", args.platform, checkout, args.source_sha,
                             run_id=args.run_id, attempt=args.attempt, owned_children=3)
@@ -249,16 +372,28 @@ def main() -> int:
         with TemporaryDirectory(prefix="ncdl-", dir=pair.runner_temp()) as scratch:
             root = Path(scratch)
             package = pair.build(args.platform, checkout, root)
-            retained = evidence / package.name
-            package.rename(retained)
-            host = pair.unpack(retained, root / "installed", pair.HOSTS[args.platform])
-            require(pair.sha256(host) == pair.packaged_host_sha(retained, host.name), "Wrong installed host bytes")
-            record["package"] = {"name": retained.name, "sha256": pair.sha256(retained), "hostSha256": pair.sha256(host),
-                                 "helper": verify_helper(retained, host.parent, args.platform)}
-            record["helperProtocol"] = exercise_helper(host.parent / pair.LINUX_LAUNCH_HELPER, root)
+            if not args.startup_only:
+                retained = evidence / package.name
+                package.rename(retained)
+                package = retained
+            host = pair.unpack(package, root / "installed", pair.HOSTS[args.platform])
+            host_sha = pair.sha256(host)
+            require(host_sha == pair.packaged_host_sha(package, host.name),
+                    "Wrong installed host bytes")
+            record["package"] = {"name": package.name, "sha256": pair.sha256(package),
+                                 "hostSha256": host_sha,
+                                 "helper": verify_helper(package, host.parent, args.platform)}
+            if not args.startup_only:
+                record["helperProtocol"] = exercise_helper(host.parent / pair.LINUX_LAUNCH_HELPER,
+                                                           root)
             adapter = pair.stock_adapter(args.platform, root)
             program, sources = build_fixture(checkout, root / "fixture")
-            record.update(adapterSha256=pair.sha256(adapter), fixtureSha256=pair.sha256(program), fixtureSources=sources)
+            record.update(adapterSha256=pair.sha256(adapter), fixtureSha256=pair.sha256(program),
+                          fixtureSources=sources)
+            if args.startup_only:
+                asyncio.run(observe_startup(host, adapter, program, root, evidence, record))
+                record["verdict"] = "STARTUP_OBSERVED_NO_METRIC"
+                return 0
             asyncio.run(observe(host, adapter, program, root, evidence, record))
         record["verdict"] = "OBSERVED_ORIGINAL_LAUNCH_RSS"
     except Exception as error:

@@ -781,6 +781,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 throw new DapStartupCleanupException(startupFailure, cleanupFailure,
                     cleanupFailure is WindowsJobCleanupUnconfirmedException or LinuxLaunchCleanupUnconfirmedException ? session : null);
             }
+            finally
+            {
+                session?._linuxLaunchTrace?.Record(startupFailure);
+            }
 
             throw;
         }
@@ -2438,20 +2442,36 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _nativeSceneLaunchPending = _nativeSceneCaptureAuthorityInvalidated == 0 && HasNativeLaunchHistory();
         }
         _startupPhase = NativeStartupDiagnostic.PhaseLaunchRequest;
-        if (OperatingSystem.IsLinux() && _supportsConfigurationDone && resolvedDebuggerPath is not null &&
-            _processTreeOwnership is UnixProcessGroupOwnership)
+        if (OperatingSystem.IsLinux())
         {
-            _linuxLaunchCustody = LinuxLaunchCustody.TryCreate(_process.Id, resolvedDebuggerPath, launchArguments, inheritedPathRemoved);
-            if (_linuxLaunchCustody is { } custody)
+            var trace = _linuxLaunchTrace = new NativeStartupDiagnostic.LinuxLaunchTrace();
+            if (_supportsConfigurationDone && resolvedDebuggerPath is not null &&
+                _processTreeOwnership is UnixProcessGroupOwnership)
             {
-                if (custody.Arm(launchArguments, _requestTimeout, cancellationToken) is { } wrapped)
-                    launchArguments = wrapped;
-                else
+                try
                 {
-                    custody.Dispose();
-                    _linuxLaunchCustody = null;
+                    _linuxLaunchCustody = LinuxLaunchCustody.TryCreate(_process.Id, resolvedDebuggerPath, launchArguments,
+                        inheritedPathRemoved, trace);
+                    if (_linuxLaunchCustody is { } custody)
+                    {
+                        if (custody.Arm(launchArguments, _requestTimeout, cancellationToken) is { } wrapped)
+                            launchArguments = wrapped;
+                        else
+                        {
+                            trace.Decline();
+                            custody.Dispose();
+                            _linuxLaunchCustody = null;
+                        }
+                    }
+                    else trace.Decline();
+                }
+                catch (Exception error)
+                {
+                    trace.Fault(error);
+                    throw;
                 }
             }
+            else trace.Decline();
         }
         var launch = await BeginRequestAsync(
             "launch",
