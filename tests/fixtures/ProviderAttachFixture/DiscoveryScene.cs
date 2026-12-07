@@ -436,7 +436,9 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
-            case DiscoveryContract.PointerSample when _pointer is not null && _pointerWriter is not null && _main is { IsVisible: true }:
+            case DiscoveryContract.RenamePointerReceiver or DiscoveryContract.PointerSample when _pointer is not null && _pointerWriter is not null && _main is { IsVisible: true }:
+                if (command.Action == DiscoveryContract.RenamePointerReceiver && !_pointer.RenameReceiver())
+                    return Refuse("no selector click receiver to rename");
                 var observation = _pointer.Snapshot();
                 observation["seq"] = command.Sequence;
                 return _pointerWriter!.Write(observation, force: true) || Refuse("could not save the pointer sample");
