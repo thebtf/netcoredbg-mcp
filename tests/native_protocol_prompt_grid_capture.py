@@ -111,3 +111,9 @@ async def capture_grid(source_sha, paths, workspace, output, proof):
                     load(output / f"{label}-processes.json"), load(retirement_path), program, oracle)
     save(output / f"{label}-replay.json", result)
     return result
+
+
+if __name__ == "__main__":
+    from .native_window_read_pair import run
+
+    run("NCD-043", TOOLS, capture_grid, profiles=("primary",), candidate_slice=CELL, scope=CELL)
