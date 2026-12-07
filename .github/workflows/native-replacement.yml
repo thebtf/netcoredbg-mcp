@@ -47,6 +47,11 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
       inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
       inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
@@ -77,6 +82,7 @@ on:
             NCD-027,
             NCD-028,
             NCD-008,
+            NCD-010,
             NCD-035,
             NCD-029,
             NCD-032,
@@ -127,6 +133,11 @@ on:
             values-buffer,
             values-controls,
             intel-shim-diagnostic,
+            reference-attach,
+            linux-arm64-attach,
+            darwin-clr-custody,
+            posix-provision-choice,
+            posix-native-path,
           ]
         default: qualification
         required: true
@@ -736,6 +747,141 @@ jobs:
         with:
           name: diagnostic-NCD-038-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+
+  reference-posix-attach:
+    name: ${{ inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody' || 'NCD-010 frozen reference attach' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && (inputs.scope == 'reference-attach' || inputs.scope == 'darwin-clr-custody')
+    runs-on: ${{ fromJSON('{"linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'darwin-clr-custody' && '["macos-x64","macos-arm64"]' || '["linux-arm64","macos-x64","macos-arm64"]') }}
+    env:
+      ATTACH_PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the reference driver dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Attach through the installed frozen MCP reference
+        if: inputs.scope == 'reference-attach'
+        run: python -m tests.native_posix_reference_attach "$ATTACH_PLATFORM"
+      - name: Compare empty and linked private CLR endpoint directories
+        if: inputs.scope == 'darwin-clr-custody'
+        run: python -m tests.native_darwin_clr_custody "$ATTACH_PLATFORM"
+      - name: Retain original stock output, MCP frames and CLR witness samples
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-${{ inputs.scope }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-010-${{ inputs.scope }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+  installed-linux-arm64-attach:
+    name: NCD-010 installed attach / linux-arm64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Fetch the exact frozen ARM64 observation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15966476266/zip" > "$RUNNER_TEMP/ncd010-frozen-arm64.zip"
+      - name: Exercise the installed native MCP attach route
+        run: python -m tests.native_linux_arm64_attach "$RUNNER_TEMP/ncd010-frozen-arm64.zip"
+      - name: Retain the received candidate package
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-010-linux-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.tar.gz
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Retain raw candidate and frozen reference evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-linux-arm64-attach-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+            ${{ runner.temp }}/ncd010-frozen-arm64.zip
+          if-no-files-found: error
+          overwrite: false
+
+  posix-provision-choice:
+    name: NCD-010 provisioning choice / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && (inputs.scope == 'posix-provision-choice' || inputs.scope == 'posix-native-path')
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64, macos-x64, macos-arm64]
+    env:
+      POSIX_PLATFORM: ${{ matrix.platform }}
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install isolated observer dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe installed setup debugger selection
+        run: >-
+          python -m tests.native_posix_provision_choice "$POSIX_PLATFORM"
+          ${{ inputs.scope == 'posix-native-path' && '--native-path-only' || '' }}
+      - name: Retain original setup outputs and selected adapter identities
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-provision-choice-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-010-provision-choice-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
 
   verify-stock-metadata:

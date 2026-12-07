@@ -115,7 +115,7 @@ def test_current_linux_attach_cannot_reuse_historical_gap(monkeypatch):
         ownership._attach(capture)
 
 
-def _retry_source(mutation, *, rotated):
+def _retry_source(mutation, *, rotated, diagnostic_socket=False):
     stage = json.loads((mutation.raw / "observation.json").read_bytes())["attach"]
     target = stage["target"]["pid"]
     adapter = stage["adapter"]["pid"]
@@ -144,11 +144,14 @@ def _retry_source(mutation, *, rotated):
                 pinned[name]["links"] = 0
         adapter_fifos = {f"clr-debug-pipe-{adapter}-54346-{end}": file(inode, 0o010700, 1)
                          for inode, end in enumerate(("in", "out"), 6)}
+        leased = {**original, **adapter_fifos} if first else {}
+        if first and diagnostic_socket:
+            leased[f"dotnet-diagnostic-{adapter}-54346-socket"] = file(8, 0o140600, 1)
         resources[phase] = {"stage": file(3, 0o040700, 0 if last else 2),
                             "lease": file(4, 0o040700, 2 if first else 0),
                             "marker": {**file(5, 0o100600, 0 if marker_removed else 1), "size": 0},
                             "stageEntries": [marker, "netcoredbg"] if first else [] if marker_removed else [marker],
-                            "originals": original, "pinnedOriginals": pinned, "leased": {**original, **adapter_fifos} if first else {},
+                            "originals": original, "pinnedOriginals": pinned, "leased": leased,
                             "adapterLive": first}
     failure = {"state": "unknown", "error": ownership.ATTACH_RETAINED_ERROR}
     denial = {"state": "unknown", "error": "Debug session is owned by another agent."}
@@ -180,7 +183,7 @@ def _retry_source(mutation, *, rotated):
 
 
 @pytest.mark.parametrize("defect, error", [
-    (None, None), ("rotated", None), ("different-inode", "FIFO identity"), ("different-device", "FIFO identity"),
+    (None, None), ("rotated", None), ("diagnostic-socket", None), ("different-inode", "FIFO identity"), ("different-device", "FIFO identity"),
     ("unpinned-start", "FIFO identity"), ("old-linked", "FIFO identity"), ("wrong-owner", "FIFO identity"),
     ("aliased-new-fifo", "FIFO identity"), ("alias-to-adapter", "FIFO identity"),
     ("replaced-after-foreign", "FIFO identity"),
@@ -190,14 +193,23 @@ def _retry_source(mutation, *, rotated):
     ("second-adapter", "additional adapter lifetime"), ("dead-fixture", "fixture did not prove CLR detach"),
     ("missing-original", "Raw retained retry resources differ"),
     ("foreign-root", "not bound to the exact stock adapter"),
-    ("different-adapter-ticks", "outside the target and stock adapter FIFO pairs"),
+    ("different-adapter-ticks", "outside the target and stock adapter lifetimes"),
     ("aliased-adapter-fifo", "independent owned identities"),
     ("adapter-fifo-survived", "lease was not removed"),
+    ("socket-wrong-pid", "outside the target and stock adapter"),
+    ("socket-wrong-ticks", "outside the target and stock adapter"),
+    ("socket-wrong-owner", "diagnostic socket identity"),
+    ("socket-wrong-mode", "diagnostic socket identity"),
+    ("socket-wrong-device", "diagnostic socket identity"),
+    ("socket-extra-link", "diagnostic socket identity"),
+    ("socket-aliased-inode", "independent owned identities"),
+    ("socket-survived", "lease was not removed"),
 ])
 def test_installed_linux_retry_replays_original_mcp_clr_and_resource_evidence(monkeypatch, defect, error):
     original, identity, mutation = _current_attach(monkeypatch)
     _retry_source(mutation, rotated=defect in {"rotated", "old-linked", "wrong-owner", "aliased-new-fifo",
-                                               "alias-to-adapter", "replaced-after-foreign"})
+                                               "alias-to-adapter", "replaced-after-foreign"},
+                  diagnostic_socket=defect == "diagnostic-socket" or (defect or "").startswith("socket-"))
     if defect == "same-mux":
         def use_owner(frames):
             next(f for f in frames if f.get("id") == 7 and f["direction"] == "sent")["params"]["_meta"]["muxSessionId"] = "agent-A"
@@ -251,6 +263,27 @@ def test_installed_linux_retry_replays_original_mcp_clr_and_resource_evidence(mo
                 resources["leasePath"] = "/unrelated/tmp/" + resources["leasePath"].rsplit("/", 1)[1]
             elif defect == "different-adapter-ticks":
                 resources["adapterKernelStartTicks"] += 1
+            elif defect.startswith("socket-"):
+                before = resources["beforeStop"]["leased"]
+                pid, ticks = resources["adapter"]["pid"], resources["adapterKernelStartTicks"]
+                name = f"dotnet-diagnostic-{pid}-{ticks}-socket"
+                socket = before[name]
+                if defect == "socket-wrong-pid":
+                    before[f"dotnet-diagnostic-{pid + 1}-{ticks}-socket"] = before.pop(name)
+                elif defect == "socket-wrong-ticks":
+                    before[f"dotnet-diagnostic-{pid}-{ticks + 1}-socket"] = before.pop(name)
+                elif defect == "socket-wrong-owner":
+                    socket["uid"] += 1
+                elif defect == "socket-wrong-mode":
+                    socket["mode"] = 0o100600
+                elif defect == "socket-wrong-device":
+                    socket["device"] += 1
+                elif defect == "socket-extra-link":
+                    socket["links"] += 1
+                elif defect == "socket-aliased-inode":
+                    socket["inode"] = next(iter(resources["beforeStop"]["originals"].values()))["inode"]
+                elif defect == "socket-survived":
+                    failed["leased"][name] = socket
             elif defect in ("aliased-adapter-fifo", "adapter-fifo-survived"):
                 before = resources["beforeStop"]
                 adapter_fifo = next(key for key in before["leased"] if key not in before["originals"])
