@@ -164,12 +164,17 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
 
 if __name__ == '__main__':
     action = os.environ.get('PARITY_POINTER_CASE', 'scroll')
-    require(action in ('scroll', 'click', 'physical-click', 'element-gestures'), 'unknown pointer provider case')
+    require(action in ('scroll', 'click', 'physical-click', 'element-gestures', 'owned-drag'), 'unknown pointer provider case')
     if action == 'physical-click':
         from .native_physical_click_consumer import journey as physical_click
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'the physical click proof requires the installed primary profile')
         run('NCD-031', ('ui_click_at',), physical_click, candidate_slice='physical-click')
+    elif action == 'owned-drag':
+        from .native_owned_drag_consumer import TOOL as drag_tool, journey as owned_drag
+
+        require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'owned drag requires the installed primary profile')
+        run('NCD-031', (drag_tool,), owned_drag, candidate_slice='owned-drag')
     elif action == 'element-gestures':
         from .native_element_gesture_consumer import TOOLS, journey as element_gestures
 

@@ -150,7 +150,13 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
             if (physical && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 reply["releaseAccepted"] is JsonValue release && release.TryGetValue<bool>(out var released))
-                return PhysicalUncertain(released);
+                return tool == NativePhysicalClick.DragTool ? new JsonObject
+                {
+                    ["status"] = "unknown",
+                    ["message"] = NativePhysicalClick.DragUnknown + (released
+                        ? " No accepted button or modifier down remains owed by the helper."
+                        : " The helper could not safely finish all owed releases."),
+                } : PhysicalUncertain(released);
             if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
                 IsCommittedWindowReply(request, window, body))
             {
@@ -183,7 +189,9 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
-        if (physical && commitStarted) return PhysicalUncertain();
+        if (physical && commitStarted) return tool == NativePhysicalClick.DragTool
+            ? new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " Release could not be confirmed from the helper reply." }
+            : PhysicalUncertain();
         if (theme && commitStarted) return Failed("Theme change could not be confirmed; do not automatically retry.");
         return Failed(commitStarted ? (scroll ? NativeProviderScroll.Unconfirmed : "Window state change could not be confirmed; do not automatically retry.")
             : "The window state provider was unavailable before dispatch.");

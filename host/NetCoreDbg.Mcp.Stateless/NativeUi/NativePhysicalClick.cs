@@ -6,7 +6,7 @@ using FlaUIBridge.Commands;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
-internal static class NativePhysicalClick
+internal static partial class NativePhysicalClick
 {
     internal const string Tool = "ui_click_at";
     internal const string Schema = """{"properties":{"x":{"title":"X","type":"integer"},"y":{"title":"Y","type":"integer"}},"required":["x","y"],"title":"ui_click_atArguments","type":"object"}""";
@@ -23,14 +23,15 @@ internal static class NativePhysicalClick
     internal sealed record Selector(string? AutomationId, string? Name, string? ControlType, string? RootId, string? XPath);
     internal sealed record PinnedElement(PhysicalClick Point, int[] RuntimeId, Func<bool> StillReceives);
 
-    internal static bool IsTool(string? tool) => tool is Tool or RightTool or DoubleTool;
+    internal static bool IsTool(string? tool) => tool is Tool or RightTool or DoubleTool or DragTool;
     internal static bool IsGesture(string? tool) => tool is RightTool or DoubleTool;
-    internal static string RequestKey(string? tool) => tool == Tool ? "physicalClick" : "gestureSelector";
+    internal static string RequestKey(string? tool) => tool switch { Tool => "physicalClick", DragTool => "dragRequest", _ => "gestureSelector" };
     internal static string GestureSchema(string tool) => $$$"""{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"{{{tool}}}Arguments","type":"object"}""";
 
     internal static Intent? ReadIntent(string? tool, JsonObject args)
     {
         if (tool == Tool) return TryReadPermit(args, out var point, out var stealth) ? new CoordinateLeft(point, stealth) : null;
+        if (tool == DragTool) return ReadDrag(args);
         if (!IsGesture(tool) || args.Count != 2 || args["selector"] is not JsonObject selector ||
             !args.ContainsKey("cache") || !NativeControlFocus.Fits(selector)) return null;
         string? Read(string key) => (string?)selector[key] is { Length: > 0 } text ? text : null;
@@ -139,6 +140,7 @@ internal static class NativePhysicalClick
     {
         var tool = (string?)request["tool"];
         if (tool == Tool) return JsonNode.DeepEquals(request["physicalClick"], ready["physicalClick"]);
+        if (tool == DragTool) return MatchesDragPrepared(request, ready);
         if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture ||
             ready["physicalGesture"] is not JsonObject { Count: 5 } target || (string?)target["tool"] != tool ||
             target["x"] is not JsonValue x || !x.TryGetValue<int>(out var sx) || target["y"] is not JsonValue y || !y.TryGetValue<int>(out var sy) ||
@@ -149,12 +151,13 @@ internal static class NativePhysicalClick
             NativeUiActionContract.MatchesPreparedRuntimeId(target["elementRuntimeId"], cache.RuntimeId);
     }
 
-    internal static string PreparedKey(string? tool) => tool == Tool ? "physicalClick" : "physicalGesture";
+    internal static string PreparedKey(string? tool) => tool switch { Tool => "physicalClick", DragTool => "physicalDrag", _ => "physicalGesture" };
 
     internal static bool IsReport(JsonObject request, JsonObject data)
     {
         var tool = (string?)request["tool"];
         if (tool == Tool) return TryReadPermit(request["physicalClick"], out var point, out _) && JsonNode.DeepEquals(Completed(point), data);
+        if (tool == DragTool) return IsDragReport(request, data);
         if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture) return false;
         var (x, y) = gesture.Cache?.Bounds.CacheCenter ?? default;
         return JsonNode.DeepEquals(Completed(gesture, new PhysicalClick(x, y)), data);
@@ -173,40 +176,26 @@ internal static class NativePhysicalClick
 
     private static JsonObject Failed(string reason) => new() { ["status"] = "failed", ["message"] = reason };
 
-    internal static int Exchange(Intent intent, Func<ElementGesture, PinnedElement?> pinElement, nint hwnd, int pid, JsonObject window,
+    internal static int Exchange(Intent intent, Func<Selector, CachePin?, PinnedElement?> pinElement, nint hwnd, int pid, JsonObject window,
         Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit, Func<bool> connected)
     {
         int Fail(string reason) { send(Failed(reason)); return 0; }
         var oldDpi = SetThreadDpiAwarenessContext(new nint(-4));
-        if (oldDpi == 0) return Fail("Physical screen coordinates could not be established; no click was dispatched.");
+        if (oldDpi == 0) return Fail("Physical screen coordinates could not be established; no pointer input was dispatched.");
         try
         {
+            if (intent is Drag drag) return ExchangeDrag(drag, pinElement, hwnd, pid, window, holds, prepareActivation, send, readCommit, connected);
             var gesture = intent as ElementGesture;
-            var pinned = gesture is null ? null : pinElement(gesture);
+            var pinned = gesture is null ? null : pinElement(gesture.Criteria, gesture.Cache);
             if (gesture is not null && pinned is null) return 0;
             var point = intent is CoordinateLeft coordinate ? coordinate.Point : pinned!.Point;
             var stealth = intent is CoordinateLeft { Stealth: true };
-            nint Hit()
-            {
-                var hit = WindowFromPoint(point);
-                return hit != 0 && GetAncestor(hit, 2) == hwnd && GetWindowThreadProcessId(hit, out var owner) != 0 && owner == (uint)pid
-                    ? hit : 0;
-            }
+            nint Hit() => OwnedHit(hwnd, pid, point);
             if (MonitorFromPoint(point, 0) == 0 || !holds() || !GetWindowRect(hwnd, out var bounds))
                 return Fail("The physical point does not identify a visible receiver in the original window.");
-            bool Uncovered()
-            {
-                // WindowFromPoint skips disabled windows. A visible cover still invalidates the permit.
-                var above = GetTopWindow(0);
-                for (int visited = 0; above != 0 && above != hwnd && visited < 1024; visited++, above = GetWindow(above, 2))
-                {
-                    if (IsWindowVisible(above) && GetWindowRect(above, out var rect) && rect.Contains(point) &&
-                        (DwmGetWindowAttribute(above, 14, out uint cloaked, sizeof(uint)) != 0 || cloaked == 0)) return false;
-                }
-                return above == hwnd;
-            }
+            bool PointUncovered() => Uncovered(hwnd, point);
             var receiver = Hit();
-            if (receiver == 0 || !bounds.Contains(point) || !Uncovered() || pinned?.StillReceives() == false)
+            if (receiver == 0 || !bounds.Contains(point) || !PointUncovered() || pinned?.StillReceives() == false)
                 return Fail("The physical point does not identify a visible receiver in the original window.");
             var tool = gesture is null ? Tool : gesture.Kind == Gesture.Right ? RightTool : DoubleTool;
             var key = PreparedKey(tool);
@@ -221,7 +210,7 @@ internal static class NativePhysicalClick
 
             bool ButtonsFree() => GetAsyncKeyState(1) >= 0 && (gesture is null || GetAsyncKeyState(2) >= 0);
             bool BeforeInput() => connected() && holds() && pinned?.StillReceives() != false &&
-                GetWindowRect(hwnd, out var live) && live == bounds && Uncovered() && Hit() == receiver && ButtonsFree();
+                GetWindowRect(hwnd, out var live) && live == bounds && PointUncovered() && Hit() == receiver && ButtonsFree();
             if (!BeforeInput()) return Fail(Refused);
             var foreground = GetForegroundWindow();
             bool flash = stealth && foreground != hwnd;
@@ -277,6 +266,25 @@ internal static class NativePhysicalClick
             return 0;
         }
         finally { _ = SetThreadDpiAwarenessContext(oldDpi); }
+    }
+
+    private static nint OwnedHit(nint hwnd, int pid, PhysicalClick point)
+    {
+        var hit = WindowFromPoint(point);
+        return hit != 0 && GetAncestor(hit, 2) == hwnd && GetWindowThreadProcessId(hit, out var owner) != 0 && owner == (uint)pid
+            ? hit : 0;
+    }
+
+    private static bool Uncovered(nint hwnd, PhysicalClick point)
+    {
+        // WindowFromPoint skips disabled windows. A visible cover still invalidates the permit.
+        var above = GetTopWindow(0);
+        for (int visited = 0; above != 0 && above != hwnd && visited < 1024; visited++, above = GetWindow(above, 2))
+        {
+            if (IsWindowVisible(above) && GetWindowRect(above, out var rect) && rect.Contains(point) &&
+                (DwmGetWindowAttribute(above, 14, out uint cloaked, sizeof(uint)) != 0 || cloaked == 0)) return false;
+        }
+        return above == hwnd;
     }
 
     private static MouseInput Packet(uint flags) => new() { Packet = new() { Flags = flags, ExtraInfo = InputSignature.RunnerInputSignature } };

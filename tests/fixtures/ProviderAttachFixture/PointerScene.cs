@@ -13,7 +13,7 @@ internal sealed class PointerScene
 {
     private const int Capacity = 256;
     private readonly record struct Packet(long Sequence, string Kind, int ClientX, int ClientY,
-        int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta, long Signature);
+        int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta, long Signature, bool Control);
     private readonly Queue<Packet> _packets = new(Capacity);
     private readonly Button _button = new() { Content = "Pointer target", Width = 120, Height = 32 };
     private readonly ScrollViewer _scroll = new()
@@ -23,6 +23,7 @@ internal sealed class PointerScene
         HorizontalScrollBarVisibility = ScrollBarVisibility.Visible,
         CanContentScroll = false,
     };
+    private readonly DragScene? _drag = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_DRAG") == "1" ? new() : null;
     private long _last;
     private int _clicks;
     private int _menusOpened;
@@ -32,6 +33,7 @@ internal sealed class PointerScene
 
     internal void AddControls(Panel panel)
     {
+        if (_drag is not null) { _drag.AddControls(panel); return; }
         AutomationProperties.SetAutomationId(_button, "PointerTarget");
         AutomationProperties.SetAutomationId(_scroll, "PointerScroll");
         _scroll.Content = new TextBlock
@@ -83,7 +85,12 @@ internal sealed class PointerScene
             0x020E => "horizontal-wheel",
             _ => null,
         };
-        if (kind is null) return IntPtr.Zero;
+        if (kind is null)
+        {
+            if (_drag is not null && message is (0x0100 or 0x0101 or 0x0104 or 0x0105))
+                _drag.ReceiveKey(message, wParam.ToInt32(), GetMessageExtraInfo().ToInt64());
+            return IntPtr.Zero;
+        }
         long coordinates = lParam.ToInt64(), flags = wParam.ToInt64();
         var original = new PixelPoint { X = unchecked((short)coordinates), Y = unchecked((short)(coordinates >> 16)) };
         var other = original;
@@ -95,7 +102,7 @@ internal sealed class PointerScene
         if (_packets.Count == Capacity) _packets.Dequeue();
         _packets.Enqueue(new Packet(++_last, kind, client.X, client.Y, screen.X, screen.Y, mapped,
             GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0,
-            GetMessageExtraInfo().ToInt64()));
+            GetMessageExtraInfo().ToInt64(), (flags & 8) != 0));
         return IntPtr.Zero;
     }
 
@@ -116,7 +123,8 @@ internal sealed class PointerScene
                 ["left"] = p.Left,
                 ["right"] = p.Right,
                 ["delta"] = p.Delta,
-                ["signature"] = p.Signature
+                ["signature"] = p.Signature,
+                ["control"] = p.Control
             });
         return new JsonObject
         {
@@ -127,6 +135,7 @@ internal sealed class PointerScene
             ["dropped"] = _last - rows.Count,
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
+            ["drag"] = _drag?.Snapshot(),
             ["menuOpens"] = _menusOpened,
             ["menuOpen"] = _menu?.IsOpen == true,
             ["menuOwnsButton"] = _menu?.PlacementTarget == _button,

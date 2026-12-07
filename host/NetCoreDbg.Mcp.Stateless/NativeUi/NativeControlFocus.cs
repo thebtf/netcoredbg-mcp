@@ -198,11 +198,13 @@ internal static class NativeControlFocus
             if (intent is not null)
             {
                 bool HoldsClick() => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd);
-                NativePhysicalClick.PinnedElement? PinElement(NativePhysicalClick.ElementGesture request)
+                NativePhysicalClick.PinnedElement? PinElement(NativePhysicalClick.Selector selector, NativePhysicalClick.CachePin? cache)
                 {
                     NativePhysicalClick.PinnedElement? Deny(string message) { Fail(message); return null; }
                     if (!HoldsClick()) return Deny(NativePhysicalClick.Refused);
-                    var target = Resolve(root);
+                    IUIAutomationElement? ResolveTarget() => tool == NativePhysicalClick.DragTool
+                        ? Find(root, selector.AutomationId, null, null) : Resolve(root);
+                    var target = ResolveTarget();
                     if (target is null) return Deny(refused ?? "No matching control.");
                     var idAtPrepare = target.GetRuntimeId();
                     if (idAtPrepare is not { Length: > 0 and <= 64 } || !InPinnedRoot(target) ||
@@ -210,9 +212,9 @@ internal static class NativeControlFocus
                     var box = target.CurrentBoundingRectangle;
                     var bounds = new FlaUIBridge.Commands.NativeGestureObservation.Bounds(box.left, box.top, box.right, box.bottom);
                     if (!bounds.IsUsable) return Deny(NativePhysicalClick.Refused);
-                    if (request.Cache is { } cached && (cached.Bounds != bounds || !cached.RuntimeId.AsSpan().SequenceEqual(idAtPrepare)))
+                    if (cache is { } cached && (cached.Bounds != bounds || !cached.RuntimeId.AsSpan().SequenceEqual(idAtPrepare)))
                         return Deny("The cached control changed. Refresh the window tree before retrying.");
-                    var (x, y) = request.Cache is not null ? bounds.CacheCenter :
+                    var (x, y) = cache is not null ? bounds.CacheCenter :
                         ((int)(((long)bounds.Left + bounds.Right) / 2), (int)(((long)bounds.Top + bounds.Bottom) / 2));
                     var point = new NativePhysicalClick.PhysicalClick(x, y);
                     var screen = new tagPOINT { x = point.X, y = point.Y };
@@ -236,7 +238,7 @@ internal static class NativeControlFocus
                     {
                         try
                         {
-                            var fresh = Resolve(root);
+                            var fresh = ResolveTarget();
                             if (fresh is null || !idAtPrepare.AsSpan().SequenceEqual(fresh.GetRuntimeId()) ||
                                 automation.CompareElements(target, fresh) == 0 || !InPinnedRoot(fresh) ||
                                 fresh.CurrentIsOffscreen != 0 || fresh.CurrentIsEnabled == 0) return false;
