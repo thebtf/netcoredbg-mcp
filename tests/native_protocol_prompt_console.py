@@ -9,9 +9,15 @@ from pathlib import Path
 
 from . import native_installed_pair as pair
 from . import native_inspection_runner as inspection
+from . import native_instrumentation_runner as trace_fixture
 from . import native_protocol_prompt_movement as movement
+from . import native_protocol_prompt_trace as trace
+from . import native_protocol_prompt_values as values
+from . import native_value_runner as value_fixture
 from .native_inspection_oracle import marker_lines, matches_execution_location, read_journal
+from .native_instrumentation_oracle import check_entries, trace_values, witness
 from .native_install_runner import require, save, sha256
+from .native_protocol_prompt_examples import same_source
 
 
 def stage_fixture(checkout: Path, stage: Path, name: str) -> tuple[Path, Path]:
@@ -67,15 +73,24 @@ def tool_body(exchange: dict) -> dict:
     return inspection.tool_body(exchange["response"])
 
 
-def verify_movement(capture: Path, source: Path) -> dict:
+def require_clean_close(observation, error_field="failure"):
+    require(observation[error_field] is None and observation["eof"] is True and not observation["forced"]
+            and observation["peerExit"] == 0 and observation["cleanup"]["complete"] is True
+            and not observation["cleanup"]["remaining"], "Console capture did not prove clean EOF")
+
+
+def closed_capture(capture):
     records = exchanges(json.loads((capture / "frames.json").read_bytes()))
     observation = json.loads((capture / "observation.json").read_bytes())
+    require_clean_close(observation)
+    return records, observation
+
+
+def verify_movement(capture: Path, source: Path) -> dict:
+    records, observation = closed_capture(capture)
     report = observation["scenario"]
     require(report["markers"] == marker_lines(source) and report["staging"]["sha256"]["source"] == sha256(source),
             "The reported movement markers do not identify this fixture")
-    require(observation["failure"] is None and observation["eof"] is True and not observation["forced"]
-            and observation["peerExit"] == 0 and observation["cleanup"]["complete"] is True
-            and not observation["cleanup"]["remaining"], "Movement capture did not prove clean EOF")
     prompt_receipts = {}
     for label, params in movement.PROMPTS.items():
         found = [r for r in records.values() if r["request"].get("method") == "prompts/get"
@@ -185,17 +200,82 @@ def _verify_movement_effect(records, report, observation, journal_path):
     require(report["crossThreadResume"] == (pause_thread != b_thread), "Incorrect cross-thread result")
 
 
-async def capture_movement(checkout: Path, work: Path, output: Path, adapter: Path, peers: dict) -> dict:
-    workspace = work / "movement"
+def verify_values(capture: Path, source: Path) -> dict:
+    records, observation = closed_capture(capture)
+    report = observation["scenario"]
+    identity = report["target"]["pid"], report["target"]["createTime"]
+    require(tuple(observation["target"]) == identity and report["nonce"] == observation["nonce"],
+            "Values receipt names another lifetime")
+    rows = value_fixture.fixture_rows((capture / "fixture.jsonl").read_bytes(), report["nonce"], identity, closed=True)
+    actual = [(row["phase"], row["value"]) for row in rows]
+    require(actual[:3] == [("entry", 909), ("before", 41), ("after", 73)]
+            and actual[-2:] == [("final", 86), ("caller-after", 909)]
+            and any(row["phase"] == "running" for row in rows), "Original journal does not prove the selected write")
+    (render,) = [r for r in records.values() if r["request"].get("method") == "prompts/get"]
+    anchors = values.prompt_bindings({"request": render["request"], "response": render["response"]})
+    calls = report["calls"]
+    raw_stop = records[report["stopRequestId"]]
+    requested(raw_stop, "get_debug_state", {})
+    movement.stop(tool_body(raw_stop), "breakpoint", identity[0])
+    frame = records[calls["value-frame"]]
+    requested(frame, "get_call_stack", {"levels": 1})
+    frame_data = inspection.data(tool_body(frame), state="stopped")["frames"][0]
+    frame_source = frame_data.get("source")
+    if isinstance(frame_source, dict):
+        frame_source = frame_source.get("path")
+    require(frame_data["line"] == report["marker"] == value_marker(source)
+            and same_source(frame_source, report["source"]) and "Inspect" in frame_data["name"], "The raw frame is not the staged value breakpoint")
+    real_locals = records[calls["value-locals"]]
+    requested(real_locals, "get_variables")
+    local_values = inspection.data(tool_body(real_locals), state="stopped")
+    refs = {name: value_fixture.only(local_values, "name", name)["variablesReference"] for name in ("numbers", "model")}
+    require(refs == report["references"] and len(set(refs.values())) == len(refs), "Unbound inspection references")
+    for tool, local in (("analyze_collection", "numbers"), ("summarize_object", "model")):
+        match = report["promptBindings"][tool]
+        require(all(match[key] == value for key, value in anchors[tool].items())
+                and match["referenceRequestId"] == calls["value-locals"], f"Wrong rendered value binding: {tool}")
+        params = values.bound_params(anchors[tool], refs[local])
+        raw = records[calls[tool]]
+        requested(raw, tool, params["arguments"])
+        require(render["received"] < raw["sent"] and real_locals["received"] < raw["sent"]
+                and match["requestId"] == match["responseId"] == calls[tool], f"Detached value request: {tool}")
+        observed = inspection.data(tool_body(raw), state="stopped")
+        if local == "numbers":
+            value_fixture.require_collection(observed, 5)
+        else:
+            require(observed["depth_reached"] == 2
+                    and value_fixture.only(observed["properties"], "path", "Child.Branch.Number")["value"] == "17",
+                    "The original object reply lost its nested value")
+    output = records[calls["changed-output"]]
+    requested(output, "get_output_tail", {"lines": 10, "category": "stdout"})
+    require("NCD040_VALUE=73" in inspection.data(tool_body(output), state="running")["output"].splitlines(),
+            "The independently witnessed mutation did not reach MCP output")
+    stopped = records[report["fixtureProof"]["retireRequestId"]]
+    requested(stopped, "stop_debug", {})
+    require(inspection.data(tool_body(stopped), state="idle")["success"] is True,
+            "The original stopped-value session did not retire")
+    return {"recordedExamples": len(anchors), "target": report["target"], "gaps": []}
+
+
+def value_marker(source: Path) -> int:
+    (line,) = (number for number, text in enumerate(source.read_text(encoding="utf-8-sig").splitlines(), 1)
+               if text.endswith("// NCD040_VALUE_STOP"))
+    return line
+
+
+async def capture_fixture(checkout: Path, work: Path, output: Path, adapter: Path, peers: dict,
+                          *, label, fixture, measure, observe, exercise, verify) -> dict:
+    workspace = work / label
     workspace.mkdir()
-    witness = output / "movement"
+    witness = output / label
     witness.mkdir()
-    source, program = stage_fixture(checkout, workspace / "project", inspection.FIXTURE)
-    markers = marker_lines(source)
+    source, program = stage_fixture(checkout, workspace / "project", fixture)
+    marker = measure(source)
     archived_source = witness / source.name
-    shutil.copyfile(source, archived_source)
+    for original in source.parent.glob("*.cs"):
+        shutil.copyfile(original, witness / original.name)
     save(witness / "fixture.json", {"source": sha256(source), "assembly": sha256(program),
-                                    "pdb": sha256(program.with_suffix(".pdb")), "markers": markers})
+                                    "pdb": sha256(program.with_suffix(".pdb")), "marker": marker})
     outcomes = {}
     for side, entry in peers.items():
         peer_work = workspace / side
@@ -205,10 +285,82 @@ async def capture_movement(checkout: Path, work: Path, output: Path, adapter: Pa
             pair.require_no_python(env)
         side_output = witness / side
         try:
-            await inspection.observe(side, entry, adapter, env, peer_work, side_output, program, source, markers,
-                                     exercise=movement.exercise_and_retire)
-            outcomes[side] = verify_movement(side_output, archived_source)
+            await observe(side, entry, adapter, env, peer_work, side_output, program, source, marker, exercise=exercise)
+            outcomes[side] = verify(side_output, archived_source)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as failure:
             outcomes[side] = {"error": f"{type(failure).__name__}: {failure}"}
     save(witness / "summary.json", outcomes)
     return outcomes
+
+
+async def capture_movement(checkout, work, output, adapter, peers):
+    return await capture_fixture(checkout, work, output, adapter, peers, label="movement", fixture=inspection.FIXTURE,
+                                 measure=marker_lines, observe=inspection.observe,
+                                 exercise=movement.exercise_and_retire, verify=verify_movement)
+
+
+async def capture_values(checkout, work, output, adapter, peers):
+    return await capture_fixture(checkout, work, output, adapter, peers, label="values", fixture=value_fixture.FIXTURE,
+                                 measure=value_marker, observe=value_fixture.observe,
+                                 exercise=values.exercise, verify=verify_values)
+
+
+def verify_trace(capture: Path, source: Path) -> dict:
+    observation = json.loads((capture / "observation.json").read_bytes())
+    require_clean_close(observation, "error")
+    report = observation["scenario"]
+    fixture, second = report["fixture"], report["second"]
+    require([fixture["identity"]] == observation["generations"] and fixture["nonce"] == observation["nonce"],
+            "Trace evidence did not identify the observed original console")
+    rows = witness((capture / fixture["journal"]).read_bytes(), fixture["nonce"], tuple(fixture["identity"]),
+                   closed=second["status"] == "observed")
+    records = exchanges(json.loads((capture / "frames.json").read_bytes()))
+    (render,) = [r for r in records.values() if r["request"].get("method") == "prompts/get"]
+    trace_line = trace_fixture.marker(source, "TRACE")
+    original = Path(fixture["source"])
+    expected = trace.rendered_examples({"request": render["request"], "response": render["response"]}, original, trace_line)
+    require(expected == report["examples"], "Trace bindings do not match the original Debug guide")
+    replies = {}
+    previous = render["received"]
+    for label, row in expected.items():
+        receipt = report["receipts"][label]
+        require(receipt["requestId"] == receipt["replyId"], f"Unmatched reset or trace request: {label}")
+        raw = records[receipt["requestId"]]
+        require(previous < raw["sent"], f"The actual trace/reset flow reordered {label}")
+        requested(raw, row["params"]["name"], row["params"]["arguments"])
+        replies[label] = raw
+        previous = raw["received"]
+    first = report["first"]
+    entries = inspection.data(tool_body(replies["readTrace"]), state="stopped")["entries"]
+    first_rows = first["throwRows"]
+    require(rows[:len(first_rows)] == first_rows and first_rows[-1]["site"] == "before-group-point",
+            "The first trace stop is detached from its fixture journal")
+    check_entries(entries, first["tracepointId"], original, trace_line, "counter",
+                  trace_values(first_rows, "first", group_trace=False))
+    if second["status"] != "observed":
+        return {"target": fixture["identity"], "cleanEof": True,
+                "gaps": [{"kind": "reset-unresolved", "error": second.get("error"), "stop": second.get("stop")}]}
+    require(bool(rows) and rows[-1]["site"] == "exit" and rows == second["exitRows"],
+            "Successful reset needs the original second pass and its natural exit")
+    removed = inspection.data(tool_body(replies["clearBreakpoints"]), state="stopped")
+    filters = inspection.data(tool_body(replies["clearFilters"]), state="stopped")
+    cleared = inspection.data(tool_body(replies["clearTrace"]), state="stopped")
+    require(removed["removed"] == 2 and filters["filters"] == [] and cleared["cleared"] == len(entries),
+            "The original reset replies did not acknowledge the seeded state")
+    second_trace = records[report["receipts"]["readSecondTrace"]["requestId"]]
+    requested(second_trace, "get_trace_log", {})
+    new = inspection.data(tool_body(second_trace), state="stopped")["entries"]
+    check_entries(new, first["tracepointId"], original, trace_line, "counter",
+                  trace_values(rows, "second", group_trace=False))
+    require(new[0]["timestamp"] > entries[-1]["timestamp"], "The second run retained an old trace entry")
+    return {"recordedExamples": len(expected), "target": fixture["identity"], "gaps": []}
+
+
+async def _observe_trace(side, entry, adapter, env, work, output, program, source, _marker, *, exercise):
+    await trace_fixture.observe(side, entry, adapter, env, work, output, program, source, "stock", exercise=exercise)
+
+
+async def capture_trace(checkout, work, output, adapter, peers):
+    return await capture_fixture(checkout, work, output, adapter, peers, label="trace", fixture=trace_fixture.FIXTURE,
+                                 measure=lambda source: trace_fixture.marker(source, "TRACE"), observe=_observe_trace,
+                                 exercise=trace.exercise, verify=verify_trace)

@@ -6,6 +6,9 @@ import pytest
 
 from .native_protocol_prompt_console import exchanges, requested, tool_body
 from .native_protocol_prompt_movement import ARITHMETIC, PROMPTS, bound_params, prompt_bindings
+from .native_protocol_prompt_trace import rendered_examples
+from .native_protocol_prompt_values import bound_params as value_params
+from .native_protocol_prompt_values import prompt_bindings as value_bindings
 
 
 def frame(direction, **fields):
@@ -127,3 +130,47 @@ def test_movement_binding_does_not_accept_ordinary_step_replaced_with_target_sel
     rendered["scenario"] = rendered["scenario"].replace("step_into()", "step_into(target_id=17)")
     with pytest.raises(ValueError, match="altered prompt example block"):
         prompt_bindings(prompt_receipts(rendered))
+
+
+def debug_receipt(text):
+    rendered = rendered_prompts(False)
+    rendered["debug"] += text
+    return prompt_receipts(rendered)["debug"]
+
+
+def test_value_binding_maps_the_rendered_depth_to_the_live_object():
+    render = debug_receipt("""
+## The Inspect-Resume Cycle
+3b. (Optional) Deep inspection:
+   - analyze_collection(ref) — count, nulls, min/max for collections
+   - summarize_object(ref, max_depth=2) — flatten nested objects
+""")
+    examples = value_bindings(render)
+    assert value_params(examples["analyze_collection"], 44) == {
+        "name": "analyze_collection", "arguments": {"variables_reference": 44},
+    }
+    assert value_params(examples["summarize_object"], 63) == {
+        "name": "summarize_object", "arguments": {"variables_reference": 63, "max_depth": 2},
+    }
+    with pytest.raises(ValueError, match="live variablesReference"):
+        value_params(examples["summarize_object"], True)
+
+
+def test_reset_binding_rejects_a_render_that_rearms_exception_filters(tmp_path):
+    rendered = """
+## Tracepoints & Snapshots
+1. add_tracepoint(file, line, expression) — logs expression value each time line is hit
+2. continue_execution() — let the app run through the tracepoints
+3. get_trace_log() — read all logged values in order
+
+## Clean Slate: Always Clear Before Starting Fresh
+1. clear_breakpoints() for ALL files that had breakpoints in previous runs
+2. configure_exceptions(filters=[]) — remove exception filters
+3. clear_trace_log() — remove old tracepoint data
+"""
+    fixture = tmp_path / "Program.cs"
+    examples = rendered_examples(debug_receipt(rendered), fixture, 32)
+    assert examples["addTrace"]["params"]["arguments"] == {"file": str(fixture), "line": 32, "expression": "counter"}
+    assert examples["clearFilters"]["params"]["arguments"] == {"filters": []}
+    with pytest.raises(ValueError, match="altered Debug example: clearFilters"):
+        rendered_examples(debug_receipt(rendered.replace("filters=[]", 'filters=["all"]')), fixture, 32)
