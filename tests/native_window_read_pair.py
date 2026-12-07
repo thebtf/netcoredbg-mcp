@@ -66,7 +66,7 @@ def diagnostic_profiles(selection):
 def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
     require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
                                 "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "click", "click-remaining", "click-window-name",
-                                "physical-click", "element-gestures",
+                                "physical-click", "minimized-click-corrective", "element-gestures",
                                 "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
                                 "owned-text-long-batch", "fallback-text-shortcut"),
             "unknown candidate-only slice")
@@ -77,7 +77,7 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     if candidate_slice in ("click", "click-remaining", "click-window-name"):
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click",),
                 "selector click requires only the installed native primary WPF route")
-    if candidate_slice == "physical-click":
+    if candidate_slice in ("physical-click", "minimized-click-corrective"):
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click_at",),
                 "physical click requires only the installed native primary WPF route")
     if candidate_slice in ("owned-drag", "drag-modifier-drift"):
@@ -216,9 +216,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "click", "click-remaining", "click-window-name",
-                                               "physical-click", "element-gestures",
+                                               "physical-click", "minimized-click-corrective", "element-gestures",
                                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
                                                "owned-text-long-batch", "fallback-text-shortcut") else
+                        "minimized-click" if card == "NCD-031" and env.get("PARITY_POINTER_CASE") == "minimized-click" else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))
@@ -273,6 +274,12 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require(sha256(candidate) == stamp["hostSha256"] and bridge != reference_bridge, "wrong installed product or bridge")
     stamp.update(candidateBridgeSha256=sha256(bridge), candidatePinsOnly=candidate_slice == "invoke-pins", candidateOnlySlice=candidate_slice)
     save(output / "identity.json", stamp)
+    minimized_reference = None
+    if candidate_slice == "minimized-click-corrective":
+        from .native_minimized_click_consumer import retained_reference
+
+        minimized_reference = retained_reference(inside(scratch / "minimized-click-original.zip"), stamp)
+        save(output / "retained-minimized-click-reference.json", minimized_reference)
     sdk = shutil.which("dotnet")
     if sdk is None:
         raise ValueError("no .NET runtime for the fixture")
@@ -454,6 +461,30 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     require(set(captured) == {"tool:" + name for name in tools}, "incomplete candidate-only receiver evidence")
                 save(output / f"{cell}-{candidate_slice or 'candidate'}.json",
                      {key: {"calls": row["raw"], "facts": row["facts"]} for key, row in captured.items()})
+            elif minimized_reference is not None and "candidate" in sides:
+                from .native_minimized_click_consumer import compare_correction, replay
+                from .native_provider_evidence import original_tool_pairs
+
+                label = "wpf-candidate"
+                frames = original_tool_pairs(load(output / f"{label}-wire.json"))
+                rows = []
+                for kind in ("fixture", "decoy"):
+                    with (output / f"{label}-{kind}-witnesses.jsonl").open(encoding="utf-8") as journal:
+                        rows.append(list(map(json.loads, journal)))
+                replayed = replay(*rows, frames, side="candidate")
+                save(output / "primary-minimized-click-candidate.json", replayed)
+                observed = {key: {"calls": row["raw"], "facts": row["facts"]}
+                            for key, row in sides["candidate"].rows.items()}
+                require(replayed == observed, "minimized click replay differs from the installed journey")
+                try:
+                    compare_correction(replayed, minimized_reference["modes"])
+                    save(output / "minimized-click-correction.json", {
+                        "productStatus": "NOT_QUALIFIED", "candidateSourceSha": stamp["sourceSha"],
+                        "referenceArchiveId": minimized_reference["archiveId"],
+                        "referenceArchiveSha256": minimized_reference["archiveSha256"], "modes": replayed,
+                    })
+                except ValueError as exc:
+                    errors[cell] = str(exc)
             elif candidate_slice and "candidate" in sides:
                 require(len(tools) == 1, "candidate-only diagnostic must identify one tool")
                 row = sides["candidate"].rows["tool:" + tools[0]]
@@ -464,6 +495,10 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     alias = next(case for case in row["facts"]["cases"] if case["case"] == "selected-window-name")
                     if alias["refusal"]:
                         errors[cell] = f"selected window Name refused before dispatch: {alias['refusal']}"
+            if stamp["journey"] == "minimized-click":
+                for side, observation in sides.items():
+                    save(output / f"{cell}-minimized-click-{side}.json",
+                         {key: {"calls": row["raw"], "facts": row["facts"]} for key, row in observation.rows.items()})
             if not provider_idle and set(sides) == {"reference", "candidate"}:
                 try:
                     if maintained_foreground:
@@ -528,6 +563,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     if candidate_slice == "invoke-pins":
         require({p.name for p in output.glob("*-pins.json")} == {f"{profile}-{f}-pins.json" for profile in profiles for f in frameworks},
                 "missing candidate replacement observations")
+    if minimized_reference is not None:
+        require((output / "minimized-click-correction.json").is_file(), "missing candidate-only minimized click comparison")
     if qualifying:
         from .native_monitor_receipt import CELLS, SIDES, Capture, verify_selector_options, write_evidence
 

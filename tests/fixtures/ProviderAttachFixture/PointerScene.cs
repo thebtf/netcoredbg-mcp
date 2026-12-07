@@ -259,8 +259,11 @@ internal sealed class PointerScene
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
     [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
+
+    internal bool IsMinimized() => IsIconic(_hwnd);
 
     // The disposable receiver grants the next helper ordinary activation only while it owns foreground.
     internal bool AllowFlashActivation() => GetForegroundWindow() == _hwnd && AllowSetForegroundWindow(uint.MaxValue);
