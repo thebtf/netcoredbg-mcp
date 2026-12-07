@@ -14,6 +14,8 @@ from .native_lifecycle_launch import BIRTH_TOLERANCE_MS, FACTS_PREFIX, GENERATIO
 from .native_protocol_subscriptions import UPDATED
 
 JOURNEY = "mux-active"
+STOP_JOURNEY = "mux-other-client-stop"
+STOP_REQUEST = {"name": "stop_debug", "arguments": {}}
 CLIENTS = ("a", "b")
 IDLE_THREADS_ERROR = {"code": 0, "message": "Error reading resource debug://threads: DAP client not running"}
 
@@ -79,14 +81,102 @@ def verify_receivers(frames, calls):
     return updates
 
 
-async def journey(wires, _markers, daemon, prepared):
+def idle_state(state):
+    return (state.get("state") == "idle" and state.get("debuggeePid") is None
+            and state.get("processId") is None and not state.get("threads")
+            and state.get("currentThreadId") is None)
+
+
+def selected_stop(state, pid):
+    require(state.get("state") == "stopped" and state.get("stopReason") == "breakpoint"
+            and active.candidate_pid(state) == pid and type(pid) is int and pid > 0
+            and type(state.get("currentThreadId")) is int
+            and type(state.get("lastStopAt")) in (int, float) and state["lastStopAt"] > 0,
+            "a did not report its selected stop on the fixture")
+    return {key: state.get(key) for key in ("currentThreadId", "currentFrameId", "stopReason", "lastStopAt")}
+
+
+def stop_ack(reply, *, owner):
+    payload = active.payload(reply)
+    active.refusal(payload, "stop_debug", reply)
+    data = payload.get("data")
+    require(isinstance(data, dict), "stop_debug did not carry a completion payload")
+    fallback = (owner and data == {"state": "idle"}
+                and payload.get("message") == "Adapter does not support terminate; used disconnect instead.")
+    require(payload.get("state") == "idle" and (data.get("success") is True or fallback),
+            "stop_debug did not acknowledge idle completion")
+
+
+def verify_other_stop(frames, calls, identity, observation):
+    timeline = []
+
+    def exchange(client, label, method, params):
+        row = calls[client][label]
+        indices = active.window(frames[client], row)
+        request, reply = row["request"], row["response"]
+        require(request.get("method") == method and request.get("params") == params,
+                f"{client}/{label} has the wrong raw request")
+        require(type(request.get("id")) is int and type(reply.get("id")) is int
+                and reply["id"] == request["id"] and "method" not in reply
+                and request.get("jsonrpc") == reply.get("jsonrpc") == "2.0"
+                and ("result" in reply) != ("error" in reply),
+                f"{client}/{label} has the wrong raw response id or envelope")
+        timeline.extend(frames[client][index].get("monotonicNs") for index in indices)
+        return row
+
+    def state(client, label):
+        row = exchange(client, label, "resources/read", {"uri": active.STATE})
+        return json.loads(resource(row, active.STATE))
+
+    before = state("a", "before-other-stop")
+    require(idle_state(state("b", "a-live-state")), "b was not idle before its stop")
+    stop_ack(exchange("b", "other-stop", "tools/call", STOP_REQUEST)["response"], owner=False)
+    require(idle_state(state("b", "after-other-stop-state")), "b did not remain idle after its stop")
+    after = state("a", "after-other-stop")
+    stop_ack(exchange("a", "stop", "tools/call", STOP_REQUEST)["response"], owner=True)
+    gone = max((label for label in calls["a"] if label.startswith("target-gone-")),
+               key=lambda label: int(label.removeprefix("target-gone-")), default=None)
+    require(gone is not None and idle_state(state("a", gone)), "a did not release its target after its own stop")
+    require(all(type(stamp) is int for stamp in timeline)
+            and all(left < right for left, right in zip(timeline, timeline[1:])),
+            "the two original receivers do not bracket the stop in observation order")
+    for client in CLIENTS:
+        sent = [json.loads(row["text"]) for row in frames[client] if row["direction"] == "sent"]
+        tool_calls = [row for row in sent if row.get("method") == "tools/call"]
+        stops = [row for row in tool_calls if row.get("params", {}).get("name") == "stop_debug"]
+        require(len(stops) == 1 and (client == "a" or len(tool_calls) == 1)
+                and not any(row.get("method") == "resources/subscribe" for row in sent),
+                f"{client} did not send exactly its one intended stop or used subscriptions")
+    require(type(identity.get("createTime")) in (int, float) and identity["createTime"] > 0
+            and identity.get("error") is None and observation.get("before") == observation.get("after") == identity,
+            "a did not retain the same live PID and birth across b's stop")
+    stop = selected_stop(before, identity["pid"])
+    require(selected_stop(after, identity["pid"]) == stop, "a's selected stop changed after b's stop")
+    cleanup = observation.get("managedCleanup", [])
+    require(observation.get("remainingDescendants") == [] and all(row.get("terminated") is True for row in cleanup)
+            and any((row.get("pid"), row.get("birth")) == (identity["pid"], identity["createTime"]) for row in cleanup),
+            "a's original target and managed descendants did not all drain")
+    return stop
+
+
+async def journey(wires, _markers, daemon, prepared, *, other_stop=None):
     require(set(wires) == set(CLIENTS) and wires["a"] is not wires["b"], "two independent receivers are required")
     calls = {client: {} for client in CLIENTS}
 
     async def ask(client, label, method, params):
         wire = wires[client]
-        exchange = await wire.call(method, params)
-        active.window(wire.frames, exchange)
+        sent_at = time.monotonic_ns() if other_stop is not None else None
+        try:
+            exchange = await wire.call(method, params)
+        except (TimeoutError, OSError, ValueError) as error:
+            if other_stop is not None and method == "tools/call" and params == STOP_REQUEST:
+                other_stop.setdefault("unconfirmedStops", {})[client] = f"{type(error).__name__}: {error}"
+            raise
+        received_at = time.monotonic_ns() if other_stop is not None else None
+        left, right = active.window(wire.frames, exchange)
+        if other_stop is not None:
+            wire.frames[left]["monotonicNs"] = sent_at
+            wire.frames[right]["monotonicNs"] = received_at
         calls[client][label] = exchange
         return exchange
 
@@ -100,9 +190,7 @@ async def journey(wires, _markers, daemon, prepared):
 
     async def idle(client, phase):
         state = json.loads(resource(await read(client, f"{phase}-state", active.STATE), active.STATE))
-        require(state.get("state") == "idle" and state.get("debuggeePid") is None
-                and state.get("processId") is None and not state.get("threads")
-                and state.get("currentThreadId") is None,
+        require(idle_state(state),
                 f"{client}/{phase} did not report idle state without a target or threads")
         threads = (await read(client, f"{phase}-threads", active.THREADS))["response"]
         error = threads.get("error")
@@ -127,9 +215,10 @@ async def journey(wires, _markers, daemon, prepared):
         require(init["response"].get("result", {}).get("protocolVersion") == PROTOCOL,
                 f"{client}: initialize did not agree the protocol")
         await wires[client].send(method="notifications/initialized", params={})
-        for uri in active.STAGE_URIS:
-            exchange = await ask(client, f"subscribe-{uri}", "resources/subscribe", {"uri": uri})
-            require("result" in exchange["response"], f"{client} did not subscribe to {uri}")
+        if other_stop is None:
+            for uri in active.STAGE_URIS:
+                exchange = await ask(client, f"subscribe-{uri}", "resources/subscribe", {"uri": uri})
+                require("result" in exchange["response"], f"{client} did not subscribe to {uri}")
         await idle(client, "before")
 
     before = descendants(daemon)
@@ -160,23 +249,38 @@ async def journey(wires, _markers, daemon, prepared):
         await poll("breakpoint-stop", active.STATE, lambda text: active.project_state(text)["state"] == "stopped")
         threads = resource(await read("a", "live-threads", active.THREADS), active.THREADS)
         require(all(active.project_threads(threads).values()), "a did not report valid live threads")
-        await idle("b", "a-live")
-        stopped = resource(await read("a", "still-stopped", active.STATE), active.STATE)
+        if other_stop is None:
+            await idle("b", "a-live")
+        label = "still-stopped" if other_stop is None else "before-other-stop"
+        stopped = resource(await read("a", label, active.STATE), active.STATE)
         state = json.loads(stopped)
         require(state.get("state") == "stopped" and state.get("stopReason") == "breakpoint"
                 and active.candidate_pid(state) == identity["pid"]
                 and state.get("currentThreadId") in {row["id"] for row in json.loads(threads)},
                 "a's stopped state no longer names its own live target and selected thread")
-        frames_a = wires["a"].frames
-        start, _ = active.window(frames_a, calls["a"]["start"])
-        missing = set(active.STAGE_URIS)
-        async with asyncio.timeout(3):
-            while missing:
-                missing -= {row.get("uri") for row in active.updates(frames_a, start + 1, len(frames_a))}
-                if not missing:
-                    break
-                message = await wires["a"].receive()
-                require("method" in message and "id" not in message, "a received an unexpected frame while stopped")
+        if other_stop is None:
+            frames_a = wires["a"].frames
+            start, _ = active.window(frames_a, calls["a"]["start"])
+            missing = set(active.STAGE_URIS)
+            async with asyncio.timeout(3):
+                while missing:
+                    missing -= {row.get("uri") for row in active.updates(frames_a, start + 1, len(frames_a))}
+                    if not missing:
+                        break
+                    message = await wires["a"].receive()
+                    require("method" in message and "id" not in message, "a received an unexpected frame while stopped")
+        else:
+            stop = selected_stop(state, identity["pid"])
+            other_stop["before"] = active.bind_identity(state, daemon, prepared, launched_at)
+            require(other_stop["before"] == identity, "a was no longer the same live target before b's stop")
+            await idle("b", "a-live")
+            reply = (await ask("b", "other-stop", "tools/call", STOP_REQUEST))["response"]
+            stop_ack(reply, owner=False)
+            await idle("b", "after-other-stop")
+            after = json.loads(resource(await read("a", "after-other-stop", active.STATE), active.STATE))
+            other_stop["after"] = active.bind_identity(after, daemon, prepared, launched_at)
+            require(other_stop["after"] == identity, "a did not retain the same live PID and birth across b's stop")
+            require(selected_stop(after, identity["pid"]) == stop, "a's selected stop changed after b's stop")
         launched |= descendants(daemon) - before
         stop_sent = True
         await tool("stop", "stop_debug", {})
@@ -188,11 +292,20 @@ async def journey(wires, _markers, daemon, prepared):
         finally:
             cleanup = await asyncio.gather(*(active.termination({"pid": pid, "createTime": born})
                                              for pid, born in sorted(launched)))
+            if other_stop is not None:
+                other_stop["managedCleanup"] = [{**row, "birth": born}
+                                                for (_, born), row in zip(sorted(launched), cleanup)]
             require(all(row["terminated"] is True for row in cleanup), f"new managed descendants survived stop: {cleanup}")
-            require(not descendants(daemon) - before, "unexpected managed descendants after stop")
-    await poll("target-gone", active.STATE, lambda text: active.project_state(text)["state"] in ("idle", "terminated")
-               and active.candidate_pid(json.loads(text)) is None)
-    await idle("b", "a-stopped")
+            remaining = descendants(daemon) - before
+            if other_stop is not None:
+                other_stop["remainingDescendants"] = sorted(remaining)
+            require(not remaining, "unexpected managed descendants after stop")
+    if other_stop is None:
+        await poll("target-gone", active.STATE, lambda text: active.project_state(text)["state"] in ("idle", "terminated")
+                   and active.candidate_pid(json.loads(text)) is None)
+        await idle("b", "a-stopped")
+    else:
+        await poll("target-gone", active.STATE, lambda text: idle_state(json.loads(text)))
     for client in CLIENTS:
         barrier = await ask(client, "final-ping", "ping", {})
         require(barrier["response"].get("result") == {}, f"{client} did not answer its final ping")

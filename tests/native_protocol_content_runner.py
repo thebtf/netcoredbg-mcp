@@ -71,6 +71,7 @@ EOF_TIMEOUT = 20
 STREAM_LIMIT = 4 * 1024 * 1024
 TAIL_BYTES = 4096
 SIDES = ("reference", "candidate")
+LIVE_MUX_SUMMARIES = {mux_active.JOURNEY: "muxActive", mux_active.STOP_JOURNEY: "muxOtherClientStop"}
 # Full mode starts a separate peer for each of the content and live breakpoint
 # captures, plus one peer per negotiation dialect and the mux process group.
 CAPTURE_PROCESSES = 1
@@ -540,7 +541,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     scratch = scratch_root(args.platform, args.run_id, args.attempt)
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
               if args.journey in (prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
-                                  prompt_exception.JOURNEY, prompt_console.JOURNEY, mux_active.JOURNEY,
+                                  prompt_exception.JOURNEY, prompt_console.JOURNEY, *LIVE_MUX_SUMMARIES,
                                   negotiation.PROMPT_PAGINATION, negotiation.CATALOG_GUIDANCE, execution.JOURNEY)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
@@ -562,6 +563,8 @@ def run_owned(args, checkout, scratch, output):
     work.mkdir()
     output.mkdir()
     (output / "raw").mkdir()
+    if args.journey == mux_active.STOP_JOURNEY:
+        pair.save(output / "run.json", {**args.stamp, "slice": args.journey})
 
     package = pair.build(args.platform, checkout, work)
     host = pair.HOSTS[args.platform]
@@ -717,8 +720,9 @@ def run_owned(args, checkout, scratch, output):
             live_breakpoints = {"complete": mismatch is None, "error": mismatch, "observations": observations,
                                 "frames": breakpoint_frames,
                                 "peerProcesses": {side: row["peerProcesses"] for side, row in breakpoint_records.items()}}
-        if args.journey == mux_active.JOURNEY:
-            mux_results = capture_mux(args.platform, sides, adapter, work, output, active_checkout=checkout)
+        if args.journey in LIVE_MUX_SUMMARIES:
+            mux_results = capture_mux(args.platform, sides, adapter, work, output, active_checkout=checkout,
+                                      other_client_stop=args.journey == mux_active.STOP_JOURNEY)
         else:
             mux_results = capture_mux(args.platform, sides, adapter, work, output)
         hashes["mux"] = mux_results["staged"]
@@ -737,9 +741,9 @@ def run_owned(args, checkout, scratch, output):
         except ValueError:
             pass
         raise
-    live_mux = args.journey == mux_active.JOURNEY
-    summary = {**args.stamp, "slice": args.journey if live_mux else "mux-only", "hashes": hashes,
-               "muxActive" if live_mux else "muxClients": mux_results["sides"],
+    live_mux_key = LIVE_MUX_SUMMARIES.get(args.journey)
+    summary = {**args.stamp, "slice": args.journey if live_mux_key else "mux-only", "hashes": hashes,
+               live_mux_key or "muxClients": mux_results["sides"],
                "ownedChildren": sum(side["processCount"] for side in mux_results["sides"].values()),
                "productStatus": "NOT_QUALIFIED", "receipt": None}
     pair.save(output / "summary.json", summary)
@@ -804,7 +808,7 @@ def allocate_mux_root(platform, environ):
     return root
 
 
-def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None):
+def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None, other_client_stop=False):
     from .native_protocol_mux_transport import capture as capture_transport
 
     launch = {
@@ -832,21 +836,41 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None)
                 stream.write(f"public class {marker.stem} {{}}\n".encode("ascii"))
         raw = output / "raw" / f"mux-{side}"
         raw.mkdir()
+        observation = {} if other_client_stop else None
         if active_checkout is None:
             report = asyncio.run(capture_transport(settings, Path(plan["executable"]), mux_journey.journey, raw))
         else:
             project = Path(settings["clients"][0]["project"])
             prepared = active_stage.prepare(active_checkout, project / "active")
             pair.save(raw / "fixture.json", prepared)
-            report = asyncio.run(capture_transport(
-                settings, Path(plan["executable"]), partial(mux_active.journey, prepared=prepared),
-                raw, with_daemon=True,
-            ))
+            try:
+                report = asyncio.run(capture_transport(
+                    settings, Path(plan["executable"]),
+                    partial(mux_active.journey, prepared=prepared, other_stop=observation), raw, with_daemon=True,
+                ))
+            except Exception:
+                failure_record_path = raw / "failure.json"
+                if not other_client_stop or not failure_record_path.is_file():
+                    raise
+                failure = json.loads(failure_record_path.read_text(encoding="utf-8"))
+                if failure["cleanup"]["confirmed"] is not True:
+                    raise
+                results[side] = {"observedIsolation": False, "receiverError": failure["error"],
+                                 "cleanup": failure["cleanup"], "processCount": len(failure["processes"])}
+                continue
+            finally:
+                if observation is not None:
+                    pair.save(raw / "other-stop-observations.json", observation)
         if active_checkout is not None:
             received = json.loads((raw / "wires.json").read_text(encoding="utf-8"))["clients"]
             outcome = report["journey"]
             try:
-                outcome["updates"] = mux_active.verify_receivers(received, outcome["calls"])
+                if observation is None:
+                    outcome["updates"] = mux_active.verify_receivers(received, outcome["calls"])
+                else:
+                    outcome["unchangedStop"] = mux_active.verify_other_stop(
+                        received, outcome["calls"], outcome["identity"], observation,
+                    )
                 outcome["observedIsolation"] = True
             except ValueError as error:
                 outcome.update(observedIsolation=False, receiverError=str(error))
@@ -861,7 +885,8 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None)
             clean_receivers = report["cleanup"]["receiverEof"] == dict.fromkeys(mux.CLIENTS)
             results[side]["observedIsolation"] &= clean_shims and clean_receivers
             results[side]["targetIdentity"] = report["journey"]["identity"]
-            results[side]["updates"] = report["journey"].get("updates")
+            field = "unchangedStop" if other_client_stop else "updates"
+            results[side][field] = report["journey"].get(field)
             results[side]["receiverError"] = report["journey"].get("receiverError")
     shutil.rmtree(root)  # Both private lifetimes have confirmed cleanup.
     return {"staged": plan["staged"], "sides": results}
@@ -1106,7 +1131,7 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results, live_bre
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
-    parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
+    parser.add_argument("--journey", choices=("full", "mux", *LIVE_MUX_SUMMARIES, "encoding", "breakpoints", "roots-fallback",
                                               negotiation.PROMPT_PAGINATION, negotiation.CATALOG_GUIDANCE, execution.JOURNEY,
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                               prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
@@ -1141,7 +1166,7 @@ def main() -> None:
         run_id=args.run_id,
         attempt=args.attempt,
         owned_children={"full": OWNED_CHILDREN, "mux": len(SIDES) * sum(mux.OWNED_PER_SIDE.values()),
-                        mux_active.JOURNEY: len(SIDES) * (sum(mux.OWNED_PER_SIDE.values()) + 2),
+                        **dict.fromkeys(LIVE_MUX_SUMMARIES, len(SIDES) * (sum(mux.OWNED_PER_SIDE.values()) + 2)),
                         "encoding": len(SIDES) * NEGOTIATION_DIALECTS,
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
@@ -1212,10 +1237,11 @@ def main() -> None:
         require(not summary["encoding"]["schemaDifferences"] and not summary["encoding"]["encodingDifferences"],
                 "the installed released wire shapes differ; see the retained original frames")
         return
-    if args.journey == mux_active.JOURNEY:
-        print("NCD-043 ACTIVE MUX DIAGNOSTIC " + json.dumps(summary["muxActive"], separators=(",", ":")))
-        require(summary["muxActive"].keys() == set(SIDES)
-                and all(side["observedIsolation"] for side in summary["muxActive"].values()),
+    if args.journey in LIVE_MUX_SUMMARIES:
+        peers = summary[LIVE_MUX_SUMMARIES[args.journey]]
+        label = "ACTIVE MUX DIAGNOSTIC" if args.journey == mux_active.JOURNEY else "OTHER CLIENT STOP DIAGNOSTIC"
+        print(f"NCD-043 {label} " + json.dumps(peers, separators=(",", ":")))
+        require(peers.keys() == set(SIDES) and all(side["observedIsolation"] for side in peers.values()),
                 "the active mux receiving wires, bound target and owned teardown did not agree")
         return
     if args.journey == "mux":

@@ -431,8 +431,7 @@ def evidence(out_dir, carried: dict, endpoint) -> None:
             body = frame["text"].encode("utf-8")
             frames.append(
                 {
-                    "direction": frame["direction"],
-                    "text": frame["text"],
+                    **frame,
                     "bytes": len(body),
                     "sha256": hashlib.sha256(body).hexdigest(),
                 }
