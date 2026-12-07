@@ -27,7 +27,8 @@ internal sealed partial class VirtualGridScene
 
     private void BindGestures(DataGrid grid, ObservableCollection<GridRow> rows)
     {
-        grid.ColumnWidth = new DataGridLength(1, DataGridLengthUnitType.Star);
+        grid.Columns[0].Width = new DataGridLength(2, DataGridLengthUnitType.Star);
+        grid.Columns[1].Width = new DataGridLength(1, DataGridLengthUnitType.Star);
         grid.Height = 190;
         grid.RowDetailsVisibilityMode = DataGridRowDetailsVisibilityMode.Visible;
         var details = new FrameworkElementFactory(typeof(TextBlock));
@@ -84,8 +85,9 @@ internal sealed partial class VirtualGridScene
     internal bool ReplaceGestureColumn()
     {
         if (!_observeGestures || _replacedGestureColumn) return false;
+        var width = _grid.Columns[1].Width;
         _grid.Columns.RemoveAt(1);
-        _grid.Columns.Insert(1, new DataGridTextColumn { Header = "Note", Binding = new Binding(nameof(GridRow.Note)) });
+        _grid.Columns.Insert(1, new DataGridTextColumn { Header = "Note", Width = width, Binding = new Binding(nameof(GridRow.Note)) });
         _grid.UpdateLayout();
         _replacedGestureColumn = true;
         return true;

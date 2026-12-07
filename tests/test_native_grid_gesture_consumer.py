@@ -6,7 +6,8 @@ from copy import deepcopy
 import pytest
 
 from .native_grid_gesture_consumer import (
-    GRID, SIGNATURE, observed_case, original_gesture, pipe_messages, require_no_effect, verified_delivery,
+    GRID, SIGNATURE, observed_case, original_gesture, pipe_messages, require_menu_closed, require_no_effect,
+    require_no_extra_input, verified_delivery,
 )
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call
 
@@ -34,7 +35,7 @@ def sample(seq, *, realized=False):
                     "packets": [], "foregroundHwnd": "36", "cursor": {"x": POINT[0], "y": POINT[1]}},
         "virtualGrid": {"automationId": GRID, "gridInstance": 1, "rowCount": 160, "selectedRowNames": ["Virtual row 2"],
                         "selectionChanges": 1, "anchor": row(0, not realized), "target": row(120, realized),
-                        "gestures": {"nonce": NONCE, "eventsDropped": 0, "events": [], "menuOpen": False,
+                        "gestures": {"nonce": NONCE, "offset": 0, "eventsDropped": 0, "events": [], "menuOpen": False,
                                      "rows": [row(1, not realized), row(2, not realized), row(120, realized)]}}}
 
 
@@ -127,6 +128,61 @@ def test_wheel_success_on_the_wrong_menu_remains_a_distinct_observation():
                  {"result": {"structuredContent": {"status": "PASS", "clicked": True}}})
     result = observed_case(reply, 1, "Note", before, after, NONCE, native=False)
     assert result["reportedSuccess"] is True and result["delivery"] is None and "original named cell" in result["receiverIssue"]
+
+
+@pytest.mark.parametrize("defect", [None, "still-open", "stale-target", "unrelated-event", "signed-wheel", "selection"])
+def test_menu_close_uses_sampled_state_even_before_wpf_raises_closed(defect):
+    before, after = sample(1), sample(2)
+    _, target = at_cell(before, 1, "Note")
+    at_cell(after, 1, "Note")
+    before["virtualGrid"]["gestures"].update(menuOpen=True, menuTarget=target)
+    closed = after["virtualGrid"]["gestures"]
+    closed["menuTarget"] = None
+    if defect == "still-open":
+        closed["menuOpen"] = True
+    elif defect == "stale-target":
+        closed["menuTarget"] = target
+    elif defect == "unrelated-event":
+        closed["events"] = [event("scroll", {"offset": 1})]
+    elif defect == "signed-wheel":
+        after["pointer"].update(lastSequence=1, packets=packets("wheel"))
+    elif defect == "selection":
+        after["virtualGrid"]["selectionChanges"] += 1
+    if defect:
+        with pytest.raises(ValueError):
+            require_menu_closed(before, after, NONCE)
+    else:
+        require_menu_closed(before, after, NONCE)
+        closed["events"] = [event("menu-close", None)]
+        require_menu_closed(before, after, NONCE)
+
+
+def test_receiver_replay_rejects_signed_input_outside_the_intended_brackets():
+    before, after = sample(1), sample(2)
+    intended = packets("left-down", "left-up")
+    after["pointer"].update(lastSequence=2, packets=intended)
+    receiver = [{"observation": raw} for raw in (before, after)]
+    require_no_extra_input(receiver, NONCE, intended)
+    after["pointer"].update(lastSequence=3, packets=packets("left-down", "left-up", "move"))
+    with pytest.raises(ValueError, match="unrequested input"):
+        require_no_extra_input(receiver, NONCE, intended)
+
+
+def test_left_click_requires_an_actual_selectable_cell_with_row_details():
+    before, after = sample(1), sample(2)
+    for raw in (before, after):
+        raw["virtualGrid"]["gestures"]["rows"][1]["bounds"] = {**BOUNDS, "bottom": 215}
+    at_cell(before, 2, "Name")
+    item, cell = at_cell(after, 2, "Name")
+    before["virtualGrid"].update(selectedRowNames=[], selectionChanges=0)
+    after["pointer"].update(lastSequence=2, packets=packets("left-down", "left-up"))
+    journal = after["virtualGrid"]["gestures"]["events"]
+    journal.extend([down(item, cell, 1, "Left"), event("selection", None)])
+    args = "click_row", 2, None, before, after, NONCE
+    assert verified_delivery(*args, signed=True)["row"] == 2
+    journal[0]["detail"]["cell"] = None
+    with pytest.raises(ValueError, match="selectable cell"):
+        verified_delivery(*args, signed=True)
 
 
 def frame(direction, **message):
