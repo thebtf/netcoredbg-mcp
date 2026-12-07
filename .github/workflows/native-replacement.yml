@@ -1388,7 +1388,7 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true
-          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_'
+          --filter '${{ inputs.scope == 'smoke-file-phases' && 'FullyQualifiedName~LegacySmokeFileOperandTests.FileJson_AssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges' || 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_' }}'
           --logger 'trx;LogFileName=plan-path.trx'
           --results-directory "${{ runner.temp }}/smoke-plan-path"
       - name: Exercise only native plan path contracts
@@ -1532,7 +1532,7 @@ jobs:
 
       - name: Check the matrix evidence failure controls
         if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe'
-        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py ${{ inputs.scope == 'smoke-file-phases' && '-k phase' || '' }}
       - name: Check the action threshold evidence failure controls
         if: inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight'
         run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k action_threshold

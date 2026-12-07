@@ -191,4 +191,3 @@ def test_v2_rejects_extra_worker_arguments_and_unproven_server(restore_worker_ev
     wrong_server = {**evidence["server"], "create_time": 9.0}
     assert smoke.restore_worker_error({**evidence, "server": wrong_server}, observed, Path(executable))
     assert smoke.restore_worker_error(evidence, observed, Path(executable).with_name("other"))
-
