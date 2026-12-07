@@ -205,6 +205,16 @@ internal static class NativeForeground
             }
         }
 
+        internal bool IsCurrentForeground(nint hwnd) => hwnd == _window.Hwnd && DestinationCurrent() && GetForegroundWindow() == hwnd;
+
+        internal void RestoreFlashFrom(nint target, int pid, Func<bool> targetCurrent, Func<nint, Func<bool>, bool> activate)
+        {
+            bool EndpointsCurrent() => DestinationCurrent() && IsInForeground(target, pid);
+            if (!targetCurrent() || !EndpointsCurrent() || !activate(new IntPtr(_window.Hwnd), EndpointsCurrent)) return;
+            var settling = Stopwatch.StartNew();
+            while (GetForegroundWindow() == target && settling.ElapsedMilliseconds < 250) Thread.Sleep(10);
+        }
+
         private bool DestinationCurrent() => TryReadWindow(new IntPtr(_window.Hwnd), _window.Pid, _window.ThreadId, _process, out var live) && live == _window;
 
         private void Restore() => _ = SetForegroundWindow(new IntPtr(_window.Hwnd));
