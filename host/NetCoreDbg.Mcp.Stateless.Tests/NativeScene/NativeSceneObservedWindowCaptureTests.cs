@@ -21,6 +21,23 @@ public sealed class NativeSceneObservedWindowCaptureTests
     private static readonly Type BindingType = HostAssembly().GetType(
         "NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", throwOnError: true)!;
 
+    [Theory]
+    [InlineData("{}", "PrintWindow")]
+    [InlineData("{\"compositor_fallback\":false}", "PrintWindow")]
+    [InlineData("{\"compositor_fallback\":true}", null)]
+    [InlineData("{\"compositor_fallback\":1,\"evidence\":true}", null)]
+    [InlineData("{\"compositor_fallback\":null,\"evidence\":true}", null)]
+    [InlineData("{\"compositor_fallback\":true,\"evidence\":true}", "CompositorFallback")]
+    public void ObservedCompositor_OnlyExplicitTrueWithEvidenceEnablesTheRoute(string json, string? expectedRoute)
+    {
+        var registry = BindingType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
+        var read = registry.GetMethod("TryReadLegacyScreenshot", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var args = new object?[] { JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json), null };
+        Assert.Equal(expectedRoute is not null, (bool)read.Invoke(null, args)!);
+        if (expectedRoute is not null)
+            Assert.Equal(expectedRoute, args[1]!.GetType().GetProperty("Route")!.GetValue(args[1])!.ToString());
+    }
+
     [Fact]
     public void ObservedWindowRequest_ValidExpectationWithinBounds_IsAccepted()
     {
@@ -53,7 +70,8 @@ public sealed class NativeSceneObservedWindowCaptureTests
 
         var optionsType = capture.GetParameters()[2].ParameterType;
         var encoding = Enum.Parse(optionsType.GetProperty("Encoding")!.PropertyType, "Webp");
-        var options = Activator.CreateInstance(optionsType, maxWidth, encoding, false, null, null);
+        var route = Enum.Parse(optionsType.GetProperty("Route")!.PropertyType, "PrintWindow");
+        var options = Activator.CreateInstance(optionsType, maxWidth, encoding, false, null, null, route);
         var pinType = capture.GetParameters()[0].ParameterType;
         var targetType = pinType.GetProperty("Target")!.PropertyType;
         var target = Activator.CreateInstance(targetType, 4242, "process_4242_start_638000000000000000", "fixture.exe", "fixture-hash", null, null);
@@ -130,6 +148,84 @@ public sealed class NativeSceneObservedWindowCaptureTests
         joined.SetResult(outcome != "refused-join");
         Assert.Same(outcome == "unchanged" ? image : null, await capture);
         Assert.Equal(outcome is "unchanged" or "different-raster" ? 3 : 2, calls.Count);
+    }
+
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("changed-window", false)]
+    [InlineData("wrong-item", false)]
+    [InlineData("closed", false)]
+    [InlineData("no-timestamp", false)]
+    [InlineData("protected", false)]
+    public async Task ObservedCompositor_RequiresIndependentWindowAndFrameGeometry(string scenario, bool accepted)
+    {
+        var request = CaptureRequest(1280);
+        request["operation"] = "prepare_observed_compositor_png";
+        var geometry = new JsonObject
+        {
+            ["hwnd"] = 1234L, ["process_id"] = 4242, ["dpi"] = 96,
+            ["window_bounds"] = Bounds(10, 20, 650, 500, "screen", "GetWindowRect"),
+            ["client_rect"] = Bounds(0, 0, 616, 430, "client", "GetClientRect"),
+        };
+        var processIdentity = new JsonObject
+        {
+            ["process_id"] = 4242, ["connected_process_id"] = 4242,
+            ["owner"] = "retained_observed_process",
+        };
+        var provenance = Provenance(626, 473);
+        var result = new JsonObject
+        {
+            ["method"] = "WindowsGraphicsCapture", ["hwnd"] = 1234L, ["dpi"] = 96,
+            ["process_id"] = 4242, ["width"] = 626, ["height"] = 473,
+            ["window_bounds"] = geometry["window_bounds"]!.DeepClone(),
+            ["client_rect"] = geometry["client_rect"]!.DeepClone(),
+            ["capture_stability"] = new JsonObject
+            {
+                ["before"] = geometry.DeepClone(), ["after"] = geometry.DeepClone(),
+            },
+            ["foreground"] = new JsonObject { ["mutation_attempted"] = false },
+            ["capture_policy"] = Policy(0),
+            ["bridge_assembly"] = new JsonObject { ["path"] = "bridge.exe", ["sha256"] = new string('a', 64) },
+            ["source_api"] = "GraphicsCaptureItem.CreateForWindow", ["capture_authority"] = "hwnd_compositor_frame",
+            ["evidence_grade"] = "compositor_window_raster", ["alternate_attempts"] = 1,
+            ["fallback_reason"] = "printwindow_failed",
+            ["compositor"] = new JsonObject
+            {
+                ["item_size"] = Size(scenario == "wrong-item" ? 640 : 626, 473),
+                ["frame_content_size"] = Size(626, 473),
+                ["frame_time_ticks"] = scenario == "no-timestamp" ? 0L : 42L,
+                ["window_closed"] = scenario == "closed",
+                ["policy"] = Policy(scenario == "protected" ? 17 : 0),
+                ["process_identity"] = processIdentity,
+            },
+        };
+        result["processIdentity"] = request["processIdentity"]!.DeepClone();
+        provenance["provenance"] = result;
+        if (scenario == "changed-window") result["window_bounds"]!["left"] = 9;
+
+        Task<JsonObject?> Exchange(JsonObject frame, CancellationToken _)
+        {
+            if ((string?)frame["operation"] == "capture_observed_compositor_png")
+                return Task.FromResult<JsonObject?>(provenance);
+            var prepared = PreparedWindow(frame);
+            prepared.Remove("width");
+            prepared.Remove("height");
+            prepared["geometry"] = geometry.DeepClone();
+            return Task.FromResult<JsonObject?>(prepared);
+        }
+        var reply = await ExchangeObservedWindowPngAsync(request, Exchange, () => true, (_, _) => Task.FromResult(true));
+        Assert.Same(accepted ? provenance : null, reply);
+
+        static JsonObject Bounds(int left, int top, int right, int bottom, string space, string api) => new()
+        {
+            ["left"] = left, ["top"] = top, ["right"] = right, ["bottom"] = bottom,
+            ["unit"] = "physical_px", ["coordinate_space"] = space, ["source_api"] = api,
+        };
+        static JsonObject Size(int width, int height) => new() { ["width"] = width, ["height"] = height };
+        static JsonObject Policy(int affinity) => new()
+        {
+            ["status"] = "ALLOWED", ["affinity"] = affinity, ["source_api"] = "GetWindowDisplayAffinity",
+        };
     }
 
     private static JsonObject CaptureRequest(int maxWidth) => new()

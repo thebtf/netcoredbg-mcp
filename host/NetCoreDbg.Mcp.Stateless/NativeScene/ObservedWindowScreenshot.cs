@@ -5,6 +5,7 @@ using SkiaSharp;
 namespace NetCoreDbg.Mcp.Stateless.NativeScene;
 
 internal enum ScreenshotEncoding { Webp, Png, Jpeg }
+internal enum ScreenshotRoute { PrintWindow, CompositorFallback }
 
 internal readonly record struct ScreenshotCrop(int X, int Y, int Width, int Height)
 {
@@ -21,7 +22,7 @@ internal readonly record struct ScreenshotTargetComparison(ScreenshotPhysicalTar
 }
 
 internal readonly record struct ScreenshotOptions(int MaxWidth, ScreenshotEncoding Encoding, bool Evidence,
-    ScreenshotCrop? Crop, ScreenshotPhysicalTarget? Target)
+    ScreenshotCrop? Crop, ScreenshotPhysicalTarget? Target, ScreenshotRoute Route)
 {
     internal string Format => Encoding switch
     {
@@ -30,6 +31,8 @@ internal readonly record struct ScreenshotOptions(int MaxWidth, ScreenshotEncodi
         _ => "webp",
     };
 }
+
+internal sealed class ObservedCompositorRefusalException(string message) : Exception(message) { }
 
 internal readonly record struct ObservedWindowPng(byte[] Bytes, int Width, int Height);
 
@@ -63,6 +66,7 @@ internal static class ObservedWindowScreenshot
           "format":{"type":"string","default":"webp"},
           "max_width":{"type":"integer","minimum":1,"maximum":{{MaximumWidth}},"default":{{DefaultWidth}}},
           "evidence":{"type":"boolean","default":false},
+          "compositor_fallback":{"type":"boolean","default":false,"description":"With evidence, try Windows Graphics Capture only if PrintWindow fails or is probably black."},
           "crop_x":{"type":["integer","null"],"minimum":0,"default":null},
           "crop_y":{"type":["integer","null"],"minimum":0,"default":null},
           "crop_width":{"type":["integer","null"],"minimum":1,"default":null},

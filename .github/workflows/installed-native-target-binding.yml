@@ -15,6 +15,7 @@ on:
             raster-admission,
             raster-evidence,
             raster-geometry,
+            raster-compositor,
           ]
         default: binding
 
@@ -56,6 +57,8 @@ jobs:
           try {
             if ($env:JOURNEY -in @('raster-admission', 'raster-evidence')) {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-compositor') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests|FullyQualifiedName~CompositorFallbackContractTests' --nologo
             } elseif ($env:JOURNEY -eq 'raster-geometry') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests.ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership' --nologo
             }
@@ -77,9 +80,14 @@ jobs:
               '--fixture', (Join-Path $fixture 'ProviderAttachFixture.dll')
             )
             $evidenceArgs = @()
-            if ($env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry')) {
+            if ($env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry', 'raster-compositor')) {
               $evidenceArgs = @('--evidence', (Join-Path $env:RUNNER_TEMP "raster-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"))
               if ($env:JOURNEY -ne 'raster-formats') { $evidenceArgs += "--$env:JOURNEY" }
+              if ($env:JOURNEY -eq 'raster-compositor') {
+                $calibration = Join-Path $scratch 'calibration'
+                dotnet publish tests/fixtures/WpfSmokeApp/WpfSmokeApp.csproj -c Debug -o $calibration
+                $evidenceArgs += @('--calibration-fixture', (Join-Path $calibration 'WpfSmokeApp.dll'))
+              }
             } else {
               python -m tests.native_target_binding_consumer @inputs --root (Join-Path $scratch 'oracle')
             }
@@ -88,7 +96,7 @@ jobs:
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }
       - name: Retain original raster observations
-        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry') }}
+        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-compositor') }}
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-036-${{ inputs.journey }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

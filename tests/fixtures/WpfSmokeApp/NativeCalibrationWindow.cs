@@ -7,6 +7,8 @@ internal sealed class NativeCalibrationWindow : IDisposable
 {
     private const int WmEraseBackground = 0x0014;
     private const int WmPaint = 0x000F;
+    private const int WmPrint = 0x0317;
+    private const int WmPrintClient = 0x0318;
     private const int SwShow = 5;
     private const int Blackness = 0x00000042;
     private const int WhiteBrush = 0;
@@ -123,6 +125,15 @@ internal sealed class NativeCalibrationWindow : IDisposable
             Repaint(hwnd);
             return new IntPtr(1);
         }
+        // This window paints its real marker to DWM; a synchronous print request sees black.
+        if (_compositorMarker && message is WmPrint or WmPrintClient)
+        {
+            NativeRect rect;
+            var measured = message == WmPrint ? GetWindowRect(hwnd, out rect) : GetClientRect(hwnd, out rect);
+            if (measured)
+                PatBlt(wParam, 0, 0, rect.Right - rect.Left, rect.Bottom - rect.Top, Blackness);
+            return IntPtr.Zero;
+        }
         if (message == WmEraseBackground)
             return new IntPtr(1);
         if (message == WmPaint)
@@ -225,6 +236,9 @@ internal sealed class NativeCalibrationWindow : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr DefWindowProc(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetClientRect(IntPtr hwnd, out NativeRect rect);

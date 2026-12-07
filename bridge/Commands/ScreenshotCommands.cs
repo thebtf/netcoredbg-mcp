@@ -332,10 +332,25 @@ public static class ScreenshotCommands
         IntPtr hwnd,
         uint expectedProcessId)
     {
-        var connectedProcessId = checked((uint)JsonRpcHandler.RequireOriginalConnectedProcess());
-        if (expectedProcessId != connectedProcessId)
-            throw new InvalidOperationException("Capture target does not belong to the active debuggee process.");
+        void RequireConnectedOwner()
+        {
+            if (checked((uint)JsonRpcHandler.RequireOriginalConnectedProcess()) != expectedProcessId)
+                throw new InvalidOperationException("Capture target does not belong to the active debuggee process.");
+        }
 
+        return CaptureEvidenceWithCompositorFallback(hwnd, expectedProcessId, RequireConnectedOwner,
+            "retained_connected_process", static (png, receipt) =>
+            {
+                receipt["base64"] = Convert.ToBase64String(png);
+                return receipt;
+            });
+    }
+
+    internal static JsonObject CaptureEvidenceWithCompositorFallback(
+        IntPtr hwnd, uint connectedProcessId, Action requireAuthority, string processOwner,
+        Func<byte[], JsonObject, JsonObject> assemble)
+    {
+        requireAuthority();
         var before = ReadCaptureSnapshot(hwnd);
         EnsureSelectedProcess(before, connectedProcessId);
         // Policy and identity are established before any raster attempt, so an
@@ -354,6 +369,7 @@ public static class ScreenshotCommands
             EnsureStableCaptureSnapshot(before, printWindowAfter);
             EnsureSelectedProcess(printWindowAfter, connectedProcessId);
             EnsureStableCapturePolicy(hwnd, affinity);
+            requireAuthority();
             if (printWindowBitmap is not null)
             {
                 if (printWindowBitmap.Width != before.RasterWidth ||
@@ -366,18 +382,17 @@ public static class ScreenshotCommands
                 printWindowVariance = NormalizedPixelVariance(printWindowBitmap);
                 if (!IsProbablyBlackFrame(printWindowBitmap))
                 {
-                    var printWindowResult = EncodeBitmap(printWindowBitmap);
-                    printWindowResult["method"] = "PrintWindow";
-                    printWindowResult["flags"] = (int)PW_RENDERFULLCONTENT;
-                    printWindowResult["variance"] = printWindowVariance.Value;
+                    var png = EncodePng(printWindowBitmap);
+                    var printWindowResult = new JsonObject
+                    {
+                        ["method"] = "PrintWindow", ["flags"] = (int)PW_RENDERFULLCONTENT,
+                        ["variance"] = printWindowVariance.Value,
+                        ["width"] = printWindowBitmap.Width, ["height"] = printWindowBitmap.Height,
+                    };
                     AddCompositorRouteCapturePolicy(printWindowResult, affinity);
                     AddCaptureStability(printWindowResult, hwnd, before, printWindowAfter);
-                    var printWindowAssembled = AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter);
-                    // Policy, target identity and the retained connected owner are
-                    // rechecked after every response field is assembled, so nothing
-                    // observable follows this gate.
-                    EnsurePostEncodeCaptureAuthority(
-                        hwnd, printWindowAfter, affinity, connectedProcessId);
+                    var printWindowAssembled = assemble(png, AddCaptureProvenance(printWindowResult, hwnd, printWindowAfter));
+                    EnsurePostEncodeCaptureAuthority(hwnd, printWindowAfter, affinity, connectedProcessId, requireAuthority);
                     return printWindowAssembled;
                 }
             }
@@ -390,7 +405,7 @@ public static class ScreenshotCommands
         EnsureStableCaptureSnapshot(printWindowAfter, compositorAfter);
         EnsureSelectedProcess(compositorAfter, connectedProcessId);
         EnsureStableCapturePolicy(hwnd, affinity);
-        JsonRpcHandler.RequireOriginalConnectedProcess();
+        requireAuthority();
         if (compositor.WindowClosed)
             throw new InvalidOperationException("Capture target closed during compositor capture.");
         if (compositor.FrameTimeTicks <= 0)
@@ -414,8 +429,12 @@ public static class ScreenshotCommands
         // The compositor raster covers the window's rendered content. It is accepted on
         // its own dimensions, never rescaled to window_bounds, and the physical bounds
         // stay recorded separately.
-        var result = EncodeBitmap(compositor.Bitmap);
-        result["method"] = "WindowsGraphicsCapture";
+        var compositorPng = EncodePng(compositor.Bitmap);
+        var result = new JsonObject
+        {
+            ["method"] = "WindowsGraphicsCapture",
+            ["width"] = compositor.FrameWidth, ["height"] = compositor.FrameHeight,
+        };
         result["evidence_grade"] = "compositor_window_raster";
         result["capture_authority"] = "hwnd_compositor_frame";
         result["source_api"] = "GraphicsCaptureItem.CreateForWindow";
@@ -458,15 +477,13 @@ public static class ScreenshotCommands
             {
                 ["process_id"] = checked((int)compositorAfter.ProcessId),
                 ["connected_process_id"] = checked((int)connectedProcessId),
-                ["owner"] = "retained_connected_process",
+                ["owner"] = processOwner,
             },
         };
         AddCompositorRouteCapturePolicy(result, affinity);
         AddCaptureStability(result, hwnd, printWindowAfter, compositorAfter);
-        var assembled = AddCaptureProvenance(result, hwnd, compositorAfter);
-        // Policy, target identity and the retained connected owner are rechecked after
-        // every response field is assembled, so nothing observable follows this gate.
-        EnsurePostEncodeCaptureAuthority(hwnd, compositorAfter, affinity, connectedProcessId);
+        var assembled = assemble(compositorPng, AddCaptureProvenance(result, hwnd, compositorAfter));
+        EnsurePostEncodeCaptureAuthority(hwnd, compositorAfter, affinity, connectedProcessId, requireAuthority);
         return assembled;
     }
 
@@ -510,14 +527,15 @@ public static class ScreenshotCommands
         IntPtr hwnd,
         CaptureSnapshot expected,
         uint expectedAffinity,
-        uint connectedProcessId)
+        uint connectedProcessId,
+        Action requireAuthority)
     {
-        JsonRpcHandler.RequireOriginalConnectedProcess();
+        requireAuthority();
         if (CaptureTransport.ReadSnapshot(hwnd) != expected)
             throw new InvalidOperationException("Capture target changed before the raster left the bridge.");
         EnsureSelectedProcess(expected, connectedProcessId);
         EnsureStableCapturePolicy(hwnd, expectedAffinity);
-        JsonRpcHandler.RequireOriginalConnectedProcess();
+        requireAuthority();
     }
 
     private static void EnsureStableCapturePolicy(IntPtr hwnd, uint expected)
@@ -638,7 +656,7 @@ public static class ScreenshotCommands
         }
     }
 
-    private static JsonObject CaptureSnapshotJson(IntPtr hwnd, CaptureSnapshot snapshot)
+    internal static JsonObject CaptureSnapshotJson(IntPtr hwnd, CaptureSnapshot snapshot)
     {
         return new JsonObject
         {
@@ -711,7 +729,7 @@ public static class ScreenshotCommands
             snapshot.Dpi);
     }
 
-    private static CaptureSnapshot ReadCaptureSnapshot(IntPtr hwnd) =>
+    internal static CaptureSnapshot ReadCaptureSnapshot(IntPtr hwnd) =>
         CaptureTransport.ReadSnapshot(hwnd);
 
     internal static uint ReadCaptureAffinity(IntPtr hwnd) => CaptureTransport.ReadCaptureAffinity(hwnd);

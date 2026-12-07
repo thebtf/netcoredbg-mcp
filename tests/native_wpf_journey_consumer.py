@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
@@ -26,6 +27,13 @@ from tests.native_target_binding_consumer import (
     observation,
     require_runner,
     unbound_witness,
+)
+from tests.window_capture_observer import (
+    CALIBRATION_RGB,
+    _enable_per_monitor_dpi_coordinates,
+    _foreground_hwnd,
+    _physical_window_for_process,
+    _repaint_compositor_marker,
 )
 
 INITIAL = (36, 59, 225)
@@ -277,6 +285,11 @@ async def fixture_journey(
         for field in ("expected_hwnd", "expected_physical_width", "expected_physical_height"):
             require(screenshot_schema[field]["type"] == ["integer", "null"] and screenshot_schema[field]["default"] is None,
                     f"{field} is not an optional nullable integer on the installed tool")
+    if args.raster_compositor:
+        require(screenshot_schema.get("compositor_fallback", {}).get("type") == "boolean"
+                and screenshot_schema["compositor_fallback"]["default"] is False,
+                "compositor fallback is not an opt-in boolean on the installed tool")
+        return await raster_compositor_journey(wire, parent, args, root, seen, captures)
     app = root / "target"
     app.mkdir()
     started = envelope(
@@ -611,10 +624,246 @@ async def raster_geometry_journey(wire, original, cover, target, artifacts, size
     return sha
 
 
+@contextmanager
+def foreground_observer():
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    callback = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
+                                  wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+    changes = []
+
+    @callback
+    def observed(_hook, _event, hwnd, _obj, _child, _thread, stamp):
+        changes.append((hwnd, stamp))
+
+    hook = user32.SetWinEventHook
+    hook.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, callback,
+                     wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+    hook.restype = wintypes.HANDLE
+    hook_handle = hook(3, 3, None, observed, 0, 0, 0)  # EVENT_SYSTEM_FOREGROUND, out of context
+    require(bool(hook_handle), "could not observe foreground transitions")
+    user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT,
+                                  wintypes.UINT, wintypes.UINT]
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+    try:
+        yield changes
+    finally:
+        try:
+            message = wintypes.MSG()
+            while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
+                user32.DispatchMessageW(ctypes.byref(message))
+        finally:
+            require(bool(user32.UnhookWinEvent(hook_handle)), "could not remove foreground observer")
+
+
+async def raster_compositor_journey(wire, parent, args, root, seen, captures):
+    calibration_title = "WPF Smoke Capture Calibration"
+    artifacts = root / "artifacts"
+    settings = {"evidence": True, "format": "png", "compositor_fallback": True}
+
+    async def launch(fixture, env):
+        started = envelope(await tool_call(wire, "start_debug", program=str(fixture), cwd=str(fixture.parent),
+                                          env=env, pre_build=False, stop_at_entry=False))
+        require(started["data"]["success"] is True, str(started))
+
+    def owned_children():
+        children = parent.children(recursive=True)
+        require(any(Path(p.exe()) == args.debugger for p in children if p.is_running()), "wrong launch adapter")
+        seen.update(children)
+        return children
+
+    async def calibration(mode):
+        await launch(args.calibration_fixture, {"NETCOREDBG_TEST_CAPTURE_CALIBRATION": mode})
+        async with asyncio.timeout(25):
+            while True:
+                for child in owned_children():
+                    try:
+                        hwnd, width, height = _physical_window_for_process(child.pid, calibration_title)
+                    except AssertionError as error:
+                        if not str(error).startswith("no visible top-level HWND"):
+                            raise
+                    else:
+                        require(_physical_window_for_process(child.pid)[0] == hwnd,
+                                "calibration is not the fixture's only visible main window")
+                        return child, {"pid": child.pid, "hwnd": hwnd}, (width, height)
+                await asyncio.sleep(0.08)
+
+    async def stop(target):
+        captures.append({"stage": "stop", "requestId": wire.next_id, "pid": target.pid})
+        stopped = envelope(await tool_call(wire, "stop_debug"))
+        require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left screenshot files")
+        await asyncio.to_thread(target.wait, 10)
+
+    def files():
+        return {path for path in artifacts.rglob("*") if path.is_file()}
+
+    async def screenshot(stage, report, cover, arguments):
+        geometry, covered = window_geometry(report["hwnd"], cover["hwnd"])
+        require(covered, "calibration must be covered by a distinct owned window")
+        before = _foreground_hwnd()
+        row = {"stage": stage, "requestId": wire.next_id, "window": report, "cover": cover,
+               "geometry": geometry, "covered": covered, "arguments": arguments, "foregroundBefore": before}
+        captures.append(row)
+        with foreground_observer() as transitions:
+            result = await tool_call(wire, "ui_take_screenshot", **arguments)
+        row.update(foregroundAfter=_foreground_hwnd(), foregroundEvents=transitions)
+        require(row["foregroundAfter"] == before and not transitions, "screenshot changed foreground")
+        require(window_geometry(report["hwnd"], cover["hwnd"]) == (geometry, True), "capture target or cover moved")
+        return result, row
+
+    def effective_affinity(hwnd):
+        affinity = wintypes.DWORD()
+        read = ctypes.WinDLL("user32", use_last_error=True).GetWindowDisplayAffinity
+        read.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        require(bool(read(hwnd, ctypes.byref(affinity))), "fixture affinity is unavailable")
+        return affinity.value
+
+    def verify_compositor(result, report, row, window_size, marker, expected_color, *, mismatch):
+        require(not result.get("isError") and [block["type"] for block in result["content"]] == ["image", "text"],
+                f"missing WGC image or receipt: {result.get('content')}")
+        image, text = result["content"]
+        require(image["mimeType"] == "image/webp", "WGC preview MIME is not WebP")
+        metadata = json.loads(text["text"])
+        compositor = metadata["compositor"]
+        size = tuple(compositor["frame_content_size"][key] for key in ("width", "height"))
+        require(metadata["method"] == "WindowsGraphicsCapture" and size != window_size
+                and compositor["item_size"] == compositor["frame_content_size"]
+                and compositor["frame_time_ticks"] > 0 and compositor["window_closed"] is False
+                and compositor["process_identity"]["process_id"] == metadata["process_id"] == report["pid"]
+                and metadata["hwnd"] == report["hwnd"]
+                and metadata["source_api"] == "GraphicsCaptureItem.CreateForWindow"
+                and metadata["capture_authority"] == "hwnd_compositor_frame"
+                and metadata["foreground"] == {"mutation_attempted": False}
+                and metadata["alternate_attempts"] == 1 and metadata["fallback_reason"] == "probable_black_printwindow"
+                and metadata["printwindow_classification"] == "probable_black_discarded"
+                and metadata["capture_policy"] == compositor["policy"] == {
+                    "status": "ALLOWED", "affinity": 0, "source_api": "GetWindowDisplayAffinity"}, str(metadata))
+        bounds, client, dpi = row["geometry"]
+        require(all(metadata["window_bounds"][key] == value for key, value in bounds.items())
+                and all(metadata["client_rect"][key] == value for key, value in client.items())
+                and metadata["dpi"] == dpi, "independent Win32 geometry differs from native evidence")
+        inline = base64.b64decode(image["data"], validate=True)
+        with Image.open(io.BytesIO(inline)) as preview:
+            point = (marker[0] * preview.width // size[0], marker[1] * preview.height // size[1])
+            rgb = preview.convert("RGB").getpixel(point)
+            require(preview.format == "WEBP" and preview.size == (metadata["width"], metadata["height"])
+                    and hashlib.sha256(inline).hexdigest() == metadata["preview_sha256"]
+                    and all(abs(actual - expected) <= 12 for actual, expected in zip(rgb, expected_color, strict=True)),
+                    "compositor preview does not show the fixture marker")
+        row.update(rasterSize=size, marker=marker, markerRgb=expected_color, frameTimeTicks=compositor["frame_time_ticks"])
+        label = row["stage"]
+        if args.evidence is not None:
+            (args.evidence / f"{label}-preview.webp").write_bytes(inline)
+        arguments = row["arguments"]
+        if "expected_hwnd" in arguments:
+            actual = {"hwnd": report["hwnd"], "width": size[0], "height": size[1], "unit": "physical_px",
+                      "coordinate_space": "raw_raster", "bounds_source": "compositor_frame_content"}
+            expected = {"hwnd": arguments["expected_hwnd"], "width": arguments["expected_physical_width"],
+                        "height": arguments["expected_physical_height"], "unit": "physical_px", "coordinate_space": "raw_raster"}
+            differences = [key for key in ("width", "height") if actual[key] != expected[key]]
+            require(bool(differences) == mismatch, "unexpected frame comparability")
+            physical = {"status": "mismatch" if mismatch else "matched", "actual": actual,
+                        "expected": expected, "mismatch_fields": differences}
+            if mismatch:
+                physical["code"] = "PHYSICAL_CAPTURE_MISMATCH"
+            require(metadata["physical_target"] == physical
+                    and metadata["target_comparability"] == {**physical, "status": physical["status"].upper()}, str(metadata))
+            if mismatch:
+                require(metadata["evidence_grade"] == "preview_only"
+                        and not any(key.startswith(("raw_", "crop_", "hd_")) for key in metadata), str(metadata))
+                return size
+            require(metadata["capture_metadata"]["raw_raster"] == {
+                "width": size[0], "height": size[1], "unit": "physical_px", "coordinate_space": "raw_raster",
+                "raster_source": "WindowsGraphicsCapture", "bounds_source": "compositor_frame_content",
+            }, str(metadata))
+        raw_path, raw = retained_raster(metadata["raw_path"], artifacts, "PNG")
+        hd_path, hd = retained_raster(metadata["hd_path"], artifacts, "PNG")
+        digest = hashlib.sha256(raw).hexdigest()
+        with Image.open(io.BytesIO(raw)) as raster:
+            rgb = raster.convert("RGB")
+            require(raster.format == "PNG" and raster.size == size and rgb.getpixel(marker) == expected_color
+                    and not any(color == COVER for color in rgb.getdata()), "wrong raw WGC pixels")
+        require(metadata["evidence_grade"] == "compositor_window_raster" and metadata["raw_sha256"] == digest
+                and (metadata["raw_width"], metadata["raw_height"]) == size and metadata["raw_mime"] == "image/png"
+                and metadata["sha256"] == digest and hd == raw and raw_path != hd_path, str(metadata))
+        if args.evidence is not None:
+            (args.evidence / f"{label}-raw.png").write_bytes(raw)
+        row.update(rawSha256=digest)
+        return compositor["frame_time_ticks"], digest, {raw_path, hd_path}
+
+    _enable_per_monitor_dpi_coordinates()
+    app = root / "target"
+    app.mkdir()
+    await launch(args.fixture, {"PROVIDER_ATTACH_ORACLE_DIR": str(app), "NATIVE_WPF_JOURNEY_ROLE": "target"})
+    first = await observation(app)
+    target = psutil.Process(first["pid"])
+    require(target in owned_children(), "PrintWindow fixture is not owned by the installed host")
+    async with unbound_witness(args.fixture, root / "cover", role="cover") as cover:
+        cover = {**cover, "hwnd": int(cover["hwnd"])}
+        first = {**first, "hwnd": int(first["hwnd"])}
+        require(cover["pid"] != target.pid and cover["hwnd"] != first["hwnd"], "cover is not independent")
+        async with asyncio.timeout(8):
+            while not window_observation(first["hwnd"], cover["hwnd"])[1]:
+                await asyncio.sleep(0.1)
+        for label, arguments in (("without-evidence", dict(settings, evidence=False)),
+                                 ("non-boolean", dict(settings, compositor_fallback=1))):
+            result, _ = await screenshot(label, first, cover, arguments)
+            require("argument" in envelope(result, refused=True)["error"].lower() and not files(),
+                    "the compositor opt-in accepted invalid arguments")
+        size, _ = window_observation(first["hwnd"], cover["hwnd"])
+        printed, row = await screenshot("usable-printwindow", first, cover, settings)
+        meta, _, _ = verify_preview(printed, first, INITIAL, size, 1568, "lossless_raster")
+        require(meta["method"] == "PrintWindow" and meta["flags"] == 2 and "compositor" not in meta
+                and "alternate_attempts" not in meta and meta["foreground"] == {"mutation_attempted": False}, str(meta))
+        raw, png = retained_raster(meta["raw_path"], artifacts, "PNG")
+        require(hashlib.sha256(png).hexdigest() == meta["raw_sha256"], "PrintWindow raw digest mismatch")
+        verify_pixels(png, "PNG", size, INITIAL)
+        if args.evidence is not None:
+            shutil.copyfile(raw, args.evidence / "usable-printwindow-raw.png")
+        await stop(target)
+
+        target, report, size = await calibration("compositor-marker")
+        hwnd = report["hwnd"]
+        require(cover["pid"] != target.pid and cover["hwnd"] != hwnd and effective_affinity(hwnd) == 0,
+                "invalid unprotected fixture or cover")
+        case = dict(settings, expected_hwnd=hwnd, expected_physical_width=size[0], expected_physical_height=size[1])
+        wrong, _ = await screenshot("wrong-hwnd", report, cover, dict(case, expected_hwnd=cover["hwnd"]))
+        require(envelope(wrong, refused=True)["code"] == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE" and not files(),
+                "screenshot accepted a foreign HWND or saved pixels")
+        marker = _repaint_compositor_marker(hwnd, target.pid, 0)
+        mismatch, row = await screenshot("physical-window-size-is-not-frame-size", report, cover, case)
+        frame_size = verify_compositor(mismatch, report, row, size, marker, CALIBRATION_RGB, mismatch=True)
+        require(not files(), "WGC geometry refusal retained screenshot files")
+        frames = []
+        for state, color in enumerate((CALIBRATION_RGB, (222, 18, 192))):
+            point = _repaint_compositor_marker(hwnd, target.pid, state)
+            arguments = settings if state == 0 else dict(case, expected_physical_width=frame_size[0],
+                                                        expected_physical_height=frame_size[1])
+            result, row = await screenshot(f"compositor-frame-{state}", report, cover, arguments)
+            frames.append(verify_compositor(result, report, row, size, point, color, mismatch=False))
+        require(frames[0][0] < frames[1][0] and frames[0][1] != frames[1][1]
+                and files() == frames[0][2] | frames[1][2], "frames were stale or retained unexpected files")
+        await stop(target)
+
+        target, report, _ = await calibration("compositor-protected")
+        require(effective_affinity(report["hwnd"]) == 0x11, "fixture is not protected by Windows")
+        refusal, row = await screenshot("protected-affinity", report, cover, settings)
+        row["affinity"] = 0x11
+        error = envelope(refusal, refused=True)
+        require(error.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
+                and "policy forbids" in error["error"] and not files(), str(error))
+        await stop(target)
+    return frames[-1][1]
+
+
 async def qualify(args: argparse.Namespace) -> dict:
     require_runner(args.sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
-    for key in ("host", "bridge", "fixture", "debugger"):
+    binaries = ("host", "bridge", "fixture", "debugger")
+    if args.raster_compositor:
+        require(args.calibration_fixture is not None, "--raster-compositor requires --calibration-fixture")
+        binaries += ("calibration_fixture",)
+    for key in binaries:
         path = getattr(args, key).resolve(strict=True)
         require(path.is_relative_to(temp), f"{key} outside runner scratch")
         setattr(args, key, path)
@@ -632,6 +881,8 @@ async def qualify(args: argparse.Namespace) -> dict:
         artifacts = root / "artifacts"
         artifacts.mkdir()
         watched = {args.host, args.bridge, args.debugger, args.fixture.with_suffix(".exe")}
+        if args.raster_compositor:
+            watched.add(args.calibration_fixture.with_suffix(".exe"))
         require(not bundle_processes(watched), "bundle processes already present")
         with (root / "host.stderr").open("wb") as diagnostics:
             host = await asyncio.create_subprocess_exec(
@@ -702,18 +953,20 @@ async def qualify(args: argparse.Namespace) -> dict:
            if args.raster_evidence else {}),
         **({"wrong_hwnd_refused": True, "matched_geometry": True, "size_mismatch_preview_only": True,
             "stop_removed_evidence_files": True} if args.raster_geometry else {}),
+        **({"guarded_wgc_frames": True, "distinct_frame_geometry": True, "protected_fixture_refused": True,
+            "printwindow_grade_preserved": True, "foreground_unchanged": True} if args.raster_compositor else {}),
         **({"stale_capture_refused": True, "decoy_unchanged": True}
-           if not (args.raster_evidence or args.raster_geometry) else {}),
+           if not (args.raster_evidence or args.raster_geometry or args.raster_compositor) else {}),
         **({"capture_before_lookup": True, "explicit_recovery": True, "stop_removed_hd_files": True}
            if args.raster_admission else {}),
         **({"found": True, "invoked_once": True, "post_action_window_pixels": True, "stale_action_refused": True}
-           if not (args.raster_admission or args.raster_evidence or args.raster_geometry) else {}),
+           if not (args.raster_admission or args.raster_evidence or args.raster_geometry or args.raster_compositor) else {}),
         "clean": True,
         "natural_eof": True,
         "image_sha256": sha,
         **{
             key + "_sha256": digest(getattr(args, key))
-            for key in ("host", "bridge", "debugger", "fixture")
+            for key in binaries
         },
     }
 
@@ -724,10 +977,12 @@ if __name__ == "__main__":
     for name in ("host", "bridge", "debugger", "fixture", "root"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--evidence", type=Path)
+    parser.add_argument("--calibration-fixture", type=Path)
     branch = parser.add_mutually_exclusive_group()
     branch.add_argument("--raster-admission", action="store_true")
     branch.add_argument("--raster-evidence", action="store_true")
     branch.add_argument("--raster-geometry", action="store_true")
+    branch.add_argument("--raster-compositor", action="store_true")
     options = parser.parse_args()
     summary = asyncio.run(qualify(options))
     if options.evidence is not None:
