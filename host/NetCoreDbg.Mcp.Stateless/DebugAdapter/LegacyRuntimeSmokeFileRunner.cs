@@ -936,7 +936,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                             if (kind == "file.json")
                             {
                                 if (OperatingSystem.IsLinux()) fileObservation ??= new LinuxFileObservationSession();
-                                observation = await ObserveAsync(probe, fileObservation, executionToken).ConfigureAwait(false);
+                                observation = await ObserveAsync(probe, afterPhase, fileObservation, executionToken).ConfigureAwait(false);
                             }
                             else if (kind == "debug.tracepoint" && tracepoints is not null)
                                 observation = await tracepoints.Observe(probe, item.GuardedTracepoints?.Contains(probe) == true,
@@ -2037,7 +2037,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         }
     }
 
-    private static async Task<JsonObject> ObserveAsync(JsonObject probe, LinuxFileObservationSession? fileObservation,
+    private static async Task<JsonObject> ObserveAsync(JsonObject probe, bool afterPhase, LinuxFileObservationSession? fileObservation,
         CancellationToken cancellationToken)
     {
         string requested = Text(probe["path"])!;
@@ -2127,10 +2127,13 @@ internal static class LegacyRuntimeSmokeFileRunner
             if (probe.TryGetPropertyValue("expected", out var expected) || probe.TryGetPropertyValue("expect", out expected))
             {
                 result["expected"] = expected?.DeepClone();
-                bool matchesExpected = Text(expected) is string text && text.StartsWith("contains:", StringComparison.Ordinal)
-                    ? LegacyRuntimeSmokeV2.PyString(value).Contains(text[9..], StringComparison.Ordinal)
-                    : Equal(value, expected);
-                if (!matchesExpected) { result["status"] = "FAIL"; result["reason"] = "expected value did not match"; }
+                if (afterPhase)
+                {
+                    bool matchesExpected = Text(expected) is string text && text.StartsWith("contains:", StringComparison.Ordinal)
+                        ? LegacyRuntimeSmokeV2.PyString(value).Contains(text[9..], StringComparison.Ordinal)
+                        : Equal(value, expected);
+                    if (!matchesExpected) { result["status"] = "FAIL"; result["reason"] = "expected value did not match"; }
+                }
             }
         }
         catch (OperationCanceledException) { throw; }

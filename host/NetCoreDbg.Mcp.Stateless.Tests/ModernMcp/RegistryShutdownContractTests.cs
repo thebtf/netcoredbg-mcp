@@ -2976,7 +2976,7 @@ public sealed class RegistryShutdownContractTests
                 var probes = transition["probes"]!.AsArray();
                 var before = probes[0]!.DeepClone();
                 before["phase"] = "before";
-                if (mode == "failed-before") before["expected"] = "different";
+                if (mode == "failed-before") before["path"] = Path.ChangeExtension(witness, "missing.json");
                 probes.Add(before);
             }
             else transition["probes"] = new JsonArray();
@@ -3052,7 +3052,13 @@ public sealed class RegistryShutdownContractTests
                 Assert.Equal(status, (string?)final["status"]);
                 Assert.Equal(1, (int?)final["action_count"]);
                 var transition = Assert.IsType<JsonObject>(final["cases"]?[0]?["transitions"]?[0]);
-                Assert.Equal("original", (string?)Assert.Single(Assert.IsType<JsonArray>(transition["probes"]?["before"]))?["value"]);
+                var beforeProbe = Assert.Single(Assert.IsType<JsonArray>(transition["probes"]?["before"]));
+                if (mode == "failed-before")
+                {
+                    Assert.Null(beforeProbe?["value"]);
+                    Assert.Equal("file", (string?)beforeProbe?["missing_side"]);
+                }
+                else Assert.Equal("original", (string?)beforeProbe?["value"]);
                 var after = Assert.IsType<JsonArray>(transition["probes"]?["after"]);
                 if (mode == "hit")
                 {
@@ -3074,7 +3080,7 @@ public sealed class RegistryShutdownContractTests
                     }
                     else if (mode == "failed-before")
                     {
-                        Assert.Equal("expected value did not match", (string?)final["reason"]);
+                        Assert.Equal("json file missing", (string?)final["reason"]);
                         Assert.Equal("BLOCKED", (string?)transition["settle"]?["status"]);
                         Assert.Null(final["blocked"]);
                     }
@@ -4732,7 +4738,7 @@ public sealed class RegistryShutdownContractTests
         using var after = new LocalJsonFixture();
         await File.WriteAllTextAsync(before.Name, """{"run_id":"before"}""");
         await File.WriteAllTextAsync(after.Name, """{"run_id":"after"}""");
-        var plan = FileJsonSmokePlan(before.Name, "before");
+        var plan = FileJsonSmokePlan(before.Name, "after");
         var probes = plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray();
         probes[0]!["phase"] = "before";
         var afterProbe = probes[0]!.DeepClone();
@@ -4746,7 +4752,10 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("PASS", (string?)result["status"]);
         var row = result["cases"]![0]!;
         var transition = row["transitions"]![0]!;
-        Assert.Equal(before.Name, (string?)transition["probes"]!["before"]![0]!["resolved_path"]);
+        var observedBefore = transition["probes"]!["before"]![0]!;
+        Assert.Equal(before.Name, (string?)observedBefore["resolved_path"]);
+        Assert.Equal(("PASS", "before", "after"),
+            ((string?)observedBefore["status"], (string?)observedBefore["value"], (string?)observedBefore["expected"]));
         Assert.Equal(after.Name, (string?)transition["probes"]!["after"]![0]!["resolved_path"]);
         Assert.Equal("before", (string?)row["before"]!["file.json.run_id"]);
         Assert.Equal("after", (string?)row["after"]!["file.json.run_id"]);
