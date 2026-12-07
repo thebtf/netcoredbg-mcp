@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from functools import partial
 from pathlib import Path
+from uuid import UUID
 
 from . import native_installed_pair as pair
 from . import native_inspection_runner as inspection
@@ -25,6 +26,7 @@ from .native_install_runner import require, save, sha256
 from .native_protocol_prompt_examples import same_source
 
 JOURNEY = "prompt-remaining-console"
+COUNT_CASE = "literal-count"
 CONSOLE_CASES = ("movement", "values", "trace", "rebuild", "compiler-correction", *faults.EPISODES)
 SIDES = {"candidate", "reference"}
 
@@ -278,13 +280,17 @@ def verify_values(capture: Path, source: Path) -> dict:
 
 
 def value_marker(source: Path) -> int:
+    return value_site(source, "NCD040_VALUE_STOP")
+
+
+def value_site(source, site):
     (line,) = (number for number, text in enumerate(source.read_text(encoding="utf-8-sig").splitlines(), 1)
-               if text.endswith("// NCD040_VALUE_STOP"))
+               if text.endswith(f"// {site}"))
     return line
 
 
 async def capture_fixture(checkout: Path, work: Path, output: Path, adapter: Path, peers: dict,
-                          *, label, fixture, measure, observe, exercise, verify) -> dict:
+                          *, label, fixture, measure, observe, exercise, verify, replay_on_failure=False) -> dict:
     workspace = work / label
     workspace.mkdir()
     witness = output / label
@@ -304,9 +310,17 @@ async def capture_fixture(checkout: Path, work: Path, output: Path, adapter: Pat
         if side == "candidate":
             pair.require_no_python(env)
         side_output = witness / side
+        observation_error = None
         try:
-            await observe(side, entry, adapter, env, peer_work, side_output, program, source, marker, exercise=exercise)
+            try:
+                await observe(side, entry, adapter, env, peer_work, side_output, program, source, marker, exercise=exercise)
+            except (ValueError, KeyError, TypeError, TimeoutError, OSError) as failure:
+                if not replay_on_failure or not (side_output / "observation.json").is_file():
+                    raise
+                observation_error = str(failure)
             outcomes[side] = verify(side_output, archived_source)
+            if observation_error is not None:
+                outcomes[side]["error"] = observation_error
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as failure:
             outcomes[side] = {"error": f"{type(failure).__name__}: {failure}"}
     save(witness / "summary.json", outcomes)
@@ -323,6 +337,118 @@ async def capture_values(checkout, work, output, adapter, peers):
     return await capture_fixture(checkout, work, output, adapter, peers, label="values", fixture=value_fixture.FIXTURE,
                                  measure=value_marker, observe=value_fixture.observe,
                                  exercise=values.exercise, verify=verify_values)
+
+
+def verify_count(capture: Path, source: Path) -> dict:
+    observation = json.loads((capture / "observation.json").read_bytes())
+    calls = observation["calls"]
+    records = exchanges(json.loads((capture / "frames.json").read_bytes()))
+    evaluation = records.get(calls.get(COUNT_CASE))
+    report = {"evaluation": evaluation, "cleanup": "unproven"}
+    target = observation["target"]
+    journal = capture / "fixture.jsonl"
+    nonce = observation["nonce"]
+
+    try:
+        require_clean_close(observation | {"failure": None})
+        if target:
+            rows = value_fixture.fixture_rows(journal.read_bytes(), nonce, target, closed=True)
+            after = records[calls["count-state-after"]]
+            resumed, retired = (records[calls[label]] for label in ("count-natural-exit", "count-retire"))
+            requested(resumed, "continue_execution", {})
+            requested(retired, "stop_debug", {})
+            terminal = tool_body(resumed)
+            require(trace_fixture.terminal_continue_reply(terminal, released=observation["side"] == "reference")
+                    and terminal.get("exit_code", 0) in (0, None)
+                    and tuple(row["phase"] for row in rows) == ("before", "after")
+                    and rows[0]["value"] == rows[1]["value"]
+                    and (observation["scenario"] or {}).get("before") == rows[0]
+                    and after["received"] < resumed["sent"] < resumed["received"] < retired["sent"]
+                    and retired["received"] == max(row["received"] for row in records.values())
+                    and inspection.data(tool_body(retired), state="idle")["success"] is True,
+                    "Count fixture did not exit naturally and retire")
+        else:
+            require(not any(row["target"] for row in observation["cleanup"]["observed"]), "An unclaimed Count fixture ran")
+        report["cleanup"] = "clean"
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        report["cleanupError"] = str(error)
+
+    stage = "absent-literal"
+    try:
+        (render,) = (row for row in records.values() if row["request"].get("method") == "prompts/get")
+        anchor = report["binding"] = values.count_binding(render)
+        previous = render["received"]
+
+        def read(label, name, arguments=None):
+            nonlocal previous
+            raw = records[calls[label]]
+            args = requested(raw, name, arguments)
+            require(previous < raw["sent"], f"The Count wire replay is out of order at {label}")
+            previous = raw["received"]
+            return args, tool_body(raw)
+
+        stage = "unrelated-or-stale-frame"
+        require(target is not None and len(target) == 2
+                and {(row["pid"], row["birth"]) for row in observation["cleanup"]["observed"] if row["target"]}
+                == {tuple(target)}, "Missing original Count fixture lifetime")
+        marker = value_site(source, f"{values.COUNT_MODE}_STOP")
+        staged = json.loads((capture.parent / "fixture.json").read_bytes())
+        point, point_reply = read("set-inspection-breakpoint", "add_breakpoint")
+        launch, launch_reply = read("launch", "start_debug")
+        path = point["file"]
+        require(staged["source"] == sha256(source) and staged["marker"] == point["line"] == marker
+                and inspection.data(point_reply)["line"] == marker and inspection.data(launch_reply)["success"] is True
+                and launch["pre_build"] is False and launch["env"][values.COUNT_MODE] == "1"
+                and launch["env"]["NCD040_ORACLE_NONCE"] == nonce
+                and same_source(f"{launch['cwd']}/{source.name}", path), "Count did not launch the staged fixture")
+        stop_label = max((label for label in calls if label.startswith("value-stop-")), key=calls.__getitem__)
+        identity = movement.stop(read(stop_label, "get_debug_state", {})[1], "breakpoint", target[0])
+        frame = values.count_frame(read("count-frame", "get_call_stack", {"levels": 1})[1], path, marker)
+        stage = "unrelated-or-stale-local"
+        scope = values.count_locals(read("count-scope", "get_scopes", {"frame_id": frame["id"]})[1])
+        local_args = {"variables_reference": scope}
+        report["local"] = values.count_local(read("count-local", "get_variables", local_args)[1], scope)
+        stage = "wrong-request"
+        require(evaluation is not None and [row for row in records.values()
+                if row["request"].get("params", {}).get("name") == "evaluate_expression"] == [evaluation],
+                "Expected exactly one literal evaluation request")
+        requested(evaluation, anchor["params"]["name"], anchor["params"]["arguments"])
+        after = records[calls["count-state-after"]]
+        order = [records[calls[label]] for label in (stop_label, "count-frame", "count-scope", "count-local", COUNT_CASE, "count-state-after")]
+        require([row for row in records.values() if order[0]["sent"] <= row["sent"] <= after["sent"]] == order
+                and previous < evaluation["sent"] < evaluation["received"] < after["sent"],
+                "Wrong or interrupted literal evaluation request")
+        previous = evaluation["received"]
+        stage = "unrelated-or-stale-frame"
+        require(movement.stop(read("count-state-after", "get_debug_state", {})[1], "breakpoint", target[0]) == identity,
+                "The literal evaluation did not retain the original stop")
+
+        stage = "inconclusive-fixture-count"
+        rows = value_fixture.fixture_rows(journal.read_bytes(), nonce, target, closed=True)
+        count = 11 + UUID(nonce).bytes_le[0] % 17
+        require(rows and (rows[0]["phase"], rows[0]["value"]) == ("before", count),
+                "The independent Count fixture journal did not record the expected seed")
+        report["expectedCount"] = count
+        stage = "bogus-value"
+        reply = tool_body(evaluation)
+        payload = reply.get("data") or {}
+        require(isinstance(payload, dict), "Evaluation payload is not an object")
+        refusal = reply.get("error") or reply.get("protocolError") or payload.get("error")
+        if refusal and "result" not in payload:
+            report.update(outcome="refused", detail=refusal)
+            return report
+        require(not refusal and reply.get("state") == "stopped" and payload.get("result") == str(count),
+                "Evaluation did not return the independently witnessed Count")
+        report["outcome"] = "observed"
+    except (IndexError, KeyError, TypeError, ValueError, OSError) as error:
+        report.update(outcome=stage, detail=str(error))
+    return report
+
+
+async def capture_count(checkout, work, output, adapter, peers):
+    return await capture_fixture(checkout, work, output, adapter, peers, label=COUNT_CASE, fixture=value_fixture.FIXTURE,
+                                 measure=partial(value_site, site=f"{values.COUNT_MODE}_STOP"), observe=value_fixture.observe,
+                                 exercise=values.exercise_count, verify=verify_count, replay_on_failure=True)
 
 
 def verify_trace(capture: Path, source: Path) -> dict:
@@ -606,7 +732,8 @@ def verify_fault(capture, before):
 async def capture_remaining(checkout, work, output, adapter, peers, extra_env, selection):
     require(peers.keys() == SIDES, "Remaining console proof requires both already installed peers")
     result = {}
-    for label, capture_case in (("movement", capture_movement), ("values", capture_values), ("trace", capture_trace)):
+    for label, capture_case in (("movement", capture_movement), ("values", capture_values), ("trace", capture_trace),
+                                (COUNT_CASE, capture_count)):
         if label not in selection:
             continue
         try:
@@ -634,5 +761,9 @@ def require_remaining(result, selection=CONSOLE_CASES):
         if pair_result.keys() != SIDES:
             errors.append(f"{label}: {pair_result.get('stagingError', 'missing peer evidence')}")
             continue
-        errors.extend(f"{label}/{side}: {row['error']}" for side, row in pair_result.items() if "error" in row)
+        for side, row in pair_result.items():
+            if "error" in row:
+                errors.append(f"{label}/{side}: {row['error']}")
+            if label == COUNT_CASE and (row.get("outcome") != "observed" or row.get("cleanup") != "clean"):
+                errors.append(f"{label}/{side}: {row.get('outcome', 'inconclusive')}, cleanup={row.get('cleanup', 'unknown')}")
     require(not errors, "; ".join(errors))

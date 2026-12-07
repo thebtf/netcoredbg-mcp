@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 
 from .native_protocol_prompt_build import CYCLE, prompt_bindings as build_bindings
-from .native_protocol_prompt_console import CONSOLE_CASES, exchanges, requested, require_remaining, tool_body
+from . import native_protocol_prompt_console as console
+from .native_install_runner import sha256
+from .native_protocol_prompt_console import COUNT_CASE, CONSOLE_CASES, exchanges, requested, require_remaining, tool_body, verify_count
 from .native_protocol_prompt_faults import prompt_bindings as fault_bindings, prompt_params
 from .native_protocol_prompt_movement import ARITHMETIC, PROMPTS, bound_params, prompt_bindings
 from .native_protocol_prompt_trace import check_clean_slate, rendered_examples
 from .native_protocol_prompt_values import bound_params as value_params
-from .native_protocol_prompt_values import NUMBERS, performance_gap
+from .native_protocol_prompt_values import NUMBERS, PERFORMANCE, PERFORMANCE_HEADING, performance_binding, performance_gap
 from .native_protocol_prompt_values import prompt_bindings as value_bindings
 
 
@@ -263,6 +266,101 @@ get_output()  # check for native crash messages
     assert examples["idle-filter"]["line"] < examples["launch"]["line"]
     assert examples["variables"]["literal"] == "get_variables(ref=...)"
     assert examples["no-exception-output"]["literal"] == "get_output()"
+
+
+def count_capture(tmp_path, *, side="candidate", changed=""):
+    capture = tmp_path / side
+    capture.mkdir()
+    source = tmp_path / "Program.cs"
+    source.write_text("oracle.Write(\"after\", collection.Count); // NCD043_LITERAL_COUNT_STOP\n", encoding="utf-8")
+    (tmp_path / "fixture.json").write_text(json.dumps({"source": sha256(source), "marker": 1}), encoding="utf-8")
+    nonce = "0000000a000000000000000000000000"
+    count = 21
+    rows = [{"sequence": i, "nonce": nonce, "pid": 72, "birthUnixTicks": 1230000000,
+             "phase": phase, "value": count} for i, phase in enumerate(("before", "after"), 1)]
+    (capture / "fixture.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    text = ("# Investigation Plan: slow collection processing\n\nApp type: console\n\n"
+            f"## Performance Issue Investigation\n\n{PERFORMANCE_HEADING}\n"
+            'evaluate_expression("collection.Count")  # large collection?\n')
+    if changed == "absent-literal":
+        text = text.replace("collection.Count", "numbers.Length")
+    frames = [frame("sent", id=2, method="prompts/get", params=PERFORMANCE),
+              frame("received", id=2, result={"messages": [{"role": "user", "content": {"type": "text", "text": text}}]})]
+    calls = {}
+
+    def tool(label, name, args, body, state="stopped"):
+        key = len(calls) + 3
+        calls[label] = key
+        frames.extend((frame("sent", id=key, method="tools/call", params={"name": name, "arguments": args}),
+                       frame("received", id=key, result={"content": [{"type": "text", "text": json.dumps(
+                           {"state": state, "data": body})}]})))
+
+    state = {"state": "stopped", "stopReason": "breakpoint", "debuggeePid": 72, "currentThreadId": 4, "lastStopAt": 7}
+    tool("set-inspection-breakpoint", "add_breakpoint", {"file": str(source), "line": 1}, {"line": 1}, "idle")
+    tool("launch", "start_debug", {"cwd": str(tmp_path), "program": str(tmp_path / "NativeValueApp.dll"),
+         "pre_build": False, "env": {"NCD043_LITERAL_COUNT": "1", "NCD040_ORACLE_NONCE": nonce}}, {"success": True}, "running")
+    tool("value-stop-1", "get_debug_state", {}, state)
+    tool("count-frame", "get_call_stack", {"levels": 1}, {"frames": [{"id": 6, "source": str(source),
+         "line": 2 if changed == "unrelated-or-stale-frame" else 1, "name": "NativeValueApp.Program.InspectCount()"}]})
+    tool("count-scope", "get_scopes", {"frame_id": 6}, [{"name": "Locals", "variablesReference": 11}])
+    tool("count-local", "get_variables", {"variables_reference": 99 if changed == "unrelated-or-stale-local" else 11},
+         [{"name": "collection", "type": "System.Collections.Generic.List<int>", "variablesReference": 12}])
+    body = {"error": f"{side} refused"} if changed == "refused" else {"result": "22" if changed == "bogus-value" else "21"}
+    tool("literal-count", "evaluate_expression", {"expression": "numbers.Length" if changed == "wrong-request" else "collection.Count"}, body)
+    tool("count-state-after", "get_debug_state", {}, state | ({"lastStopAt": 8} if changed == "later-stop" else {}))
+    tool("count-natural-exit", "continue_execution", {}, {}, "terminated")
+    tool("count-retire", "stop_debug", {}, {"success": True}, "idle")
+    observation = {"side": side, "calls": calls, "target": [72, 123], "nonce": nonce, "eof": changed != "cleanup",
+                   "forced": False, "peerExit": 0, "scenario": {"before": rows[0]}, "failure": None,
+                   "cleanup": {"complete": True, "remaining": [], "observed": [{"target": True, "pid": 72, "birth": 123}]}}
+    (capture / "frames.json").write_text(json.dumps(frames), encoding="utf-8")
+    (capture / "observation.json").write_text(json.dumps(observation), encoding="utf-8")
+    return capture, source
+
+
+@pytest.mark.parametrize(("change", "outcome", "clean"), [
+    ("", "observed", "clean"),
+    ("absent-literal", "absent-literal", "clean"),
+    ("wrong-request", "wrong-request", "clean"),
+    ("unrelated-or-stale-frame", "unrelated-or-stale-frame", "clean"),
+    ("unrelated-or-stale-local", "unrelated-or-stale-local", "clean"),
+    ("later-stop", "unrelated-or-stale-frame", "clean"),
+    ("bogus-value", "bogus-value", "clean"),
+    ("cleanup", "observed", "unproven"),
+])
+def test_literal_count_replay_distinguishes_evaluation_and_cleanup(tmp_path, change, outcome, clean):
+    result = verify_count(*count_capture(tmp_path, changed=change))
+    assert (result["outcome"], result["cleanup"]) == (outcome, clean), result
+
+
+def test_literal_count_preserves_both_refusals_without_passing(tmp_path):
+    peers = {side: verify_count(*count_capture(tmp_path, side=side, changed="refused"))
+             for side in ("candidate", "reference")}
+    assert {side: (row["outcome"], tool_body(row["evaluation"])["data"]["error"]) for side, row in peers.items()} == {
+        "candidate": ("refused", "candidate refused"), "reference": ("refused", "reference refused")}
+    with pytest.raises(ValueError, match=r"candidate: refused.*reference: refused"):
+        require_remaining({COUNT_CASE: peers}, (COUNT_CASE,))
+
+
+def test_literal_count_selection_runs_no_other_console_case(tmp_path, monkeypatch):
+    async def recorded(*paths_and_peers):
+        return {side: verify_count(*count_capture(tmp_path, side=side)) for side in ("candidate", "reference")}
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("A historical console case ran during literal Count capture")
+
+    monkeypatch.setattr(console, "capture_count", recorded)
+    for name in ("capture_movement", "capture_values", "capture_trace", "capture_mutable_fixture"):
+        monkeypatch.setattr(console, name, unexpected)
+    result = asyncio.run(console.capture_remaining(tmp_path, tmp_path, tmp_path, tmp_path,
+                         {"candidate": None, "reference": None}, None, (COUNT_CASE,)))
+    require_remaining(result, (COUNT_CASE,))
+
+
+def test_historical_performance_replay_keeps_its_array_operand(tmp_path):
+    capture, _ = count_capture(tmp_path)
+    records = exchanges(json.loads((capture / "frames.json").read_bytes()))
+    assert performance_binding(records[2])["params"]["arguments"] == {"expression": "numbers.Length"}
 
 
 def test_consolidated_console_diagnostic_does_not_conflate_recorded_gaps_with_missing_peers():

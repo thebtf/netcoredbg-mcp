@@ -7,13 +7,15 @@ import json
 
 from .native_inspection_runner import data, top_fixture_frame
 from .native_install_runner import require
-from .native_protocol_prompt_examples import PROMPT
-from .native_protocol_prompt_exception import console_text
+from .native_protocol_prompt_examples import PROMPT, same_source
+from .native_protocol_prompt_exception import console_text, stop
 from .native_value_runner import NUMBERS, only, require_collection
 
 PERFORMANCE = {"name": "investigate", "arguments": {"symptom": "slow collection processing", "app_type": "console"}}
 PERFORMANCE_HEADING = "### Step 3: Inspect the bottleneck"
 COLLECTION_EXPRESSION = "numbers.Length"
+COUNT_EXPRESSION = "collection.Count"
+COUNT_MODE = "NCD043_LITERAL_COUNT"
 HEADING = "## The Inspect-Resume Cycle"
 DEEP_INSPECTION = "3b. (Optional) Deep inspection:"
 EXAMPLES = (
@@ -48,19 +50,24 @@ def prompt_bindings(exchange):
     return found
 
 
-def performance_binding(exchange):
+def count_binding(exchange):
     lines, start = console_text(exchange, PERFORMANCE,
                                 "# Investigation Plan: slow collection processing\n\nApp type: console\n\n## Performance Issue Investigation")
     require(lines.count(PERFORMANCE_HEADING) == 1 and lines.index(PERFORMANCE_HEADING) > start,
             "Missing or repeated bottleneck example")
     begin = lines.index(PERFORMANCE_HEADING) + 1
     end = next((i for i in range(begin, len(lines)) if lines[i].startswith("### ")), len(lines))
-    literal = 'evaluate_expression("collection.Count")'
+    literal = f'evaluate_expression("{COUNT_EXPRESSION}")'
     matches = [i for i in range(begin, end) if lines[i] == literal + "  # large collection?"]
     require(len(matches) == 1, "The performance guide did not render its collection expression")
     line, = matches
     return {"promptRequestId": exchange["request"]["id"], "promptResponseId": exchange["response"]["id"],
             "heading": PERFORMANCE_HEADING, "line": line + 1, "column": 1, "renderedLine": lines[line], "literal": literal,
+            "params": {"name": "evaluate_expression", "arguments": {"expression": COUNT_EXPRESSION}}}
+
+
+def performance_binding(exchange):
+    return {**count_binding(exchange),
             "params": {"name": "evaluate_expression", "arguments": {"expression": COLLECTION_EXPRESSION}},
             "operand": "numbers (the staged array exposes Length instead of Count)"}
 
@@ -86,21 +93,12 @@ def bound_params(anchor, reference):
     return {"name": "summarize_object", "arguments": {"variables_reference": reference, "max_depth": 2}}
 
 
-async def exercise(wire, witness, source, marker) -> dict:
-    """Drive an initialized InspectionWire using a fresh ValueWitness and staged NativeValueApp."""
-    prompt_start = len(wire.frames)
-    prompt_id = await wire.begin("prompts/get", PROMPT)
-    rendered = await wire.response(prompt_id)
-    anchors = prompt_bindings({"request": json.loads(wire.frames[prompt_start]["text"]), "response": rendered})
-    performance_start = len(wire.frames)
-    performance_id = await wire.begin("prompts/get", PERFORMANCE)
-    performance = performance_binding({"request": json.loads(wire.frames[performance_start]["text"]),
-                                       "response": await wire.response(performance_id)})
-
+async def start_value_stop(wire, witness, source, marker, **fixture_env):
     point = data(await wire.tool("set-inspection-breakpoint", "add_breakpoint", file=str(source), line=marker))
     require(point["line"] == marker, "Value breakpoint moved away from the compiled marker")
     launch = asyncio.create_task(wire.tool("launch", "start_debug", program=str(witness.program), cwd=str(source.parent),
-        pre_build=False, env={"NCD040_ORACLE_DIR": str(witness.path.parent), "NCD040_ORACLE_NONCE": witness.nonce}))
+        pre_build=False, env={"NCD040_ORACLE_DIR": str(witness.path.parent), "NCD040_ORACLE_NONCE": witness.nonce,
+                              **fixture_env}))
     try:
         while not launch.done():
             witness.sample()
@@ -123,6 +121,78 @@ async def exercise(wire, witness, source, marker) -> dict:
             await asyncio.sleep(.075)
         else:
             raise ValueError("The original value fixture did not report a stopped state")
+    return stop_label, state
+
+
+def count_frame(reply, source, marker):
+    frames = data(reply, state="stopped")["frames"]
+    require(bool(frames), "No stack at the Count breakpoint")
+    frame = frames[0]
+    location = frame["source"]
+    if isinstance(location, dict):
+        location = location["path"]
+    require(same_source(location, str(source)) and frame["line"] == marker
+            and frame["name"].split("(", 1)[0].endswith(".InspectCount") and type(frame["id"]) is int,
+            "Not the original InspectCount breakpoint frame")
+    return frame
+
+
+def count_locals(reply):
+    reference = only(data(reply, state="stopped"), "name", "Locals")["variablesReference"]
+    require(type(reference) is int and reference > 0, "InspectCount has no live Locals scope")
+    return reference
+
+
+def count_local(reply, scope):
+    local = only(data(reply, state="stopped"), "name", "collection")
+    kind = local.get("type")
+    if isinstance(kind, str):
+        kind = kind.removeprefix("System.Collections.Generic.")
+    reference = local["variablesReference"]
+    require(kind in ("List<int>", "List<System.Int32>") and type(reference) is int and reference > 0
+            and reference != scope, "The stopped collection is not a live List<int> local")
+    return local
+
+
+async def exercise_count(wire, witness, source, marker):
+    start = len(wire.frames)
+    prompt = await wire.begin("prompts/get", PERFORMANCE)
+    anchor = count_binding({"request": json.loads(wire.frames[start]["text"]), "response": await wire.response(prompt)})
+    _, state = await start_value_stop(wire, witness, source, marker, **{COUNT_MODE: "1"})
+    require(witness.target is not None and witness.live(), "The Count fixture lifetime is not live")
+    identity = stop({"state": "stopped", "data": state}, "breakpoint", witness.target[0])
+    frame = count_frame(await wire.tool("count-frame", "get_call_stack", levels=1), source, marker)
+    scope = count_locals(await wire.tool("count-scope", "get_scopes", frame_id=frame["id"]))
+    count_local(await wire.tool("count-local", "get_variables", variables_reference=scope), scope)
+    before = witness.rows()
+    require(witness.live() and [row["phase"] for row in before] == ["before"],
+            "The Count fixture was not at its first journal row")
+
+    params = anchor["params"]
+    await wire.tool("literal-count", params["name"], **params["arguments"])
+    after = await wire.tool("count-state-after", "get_debug_state")
+    require(stop(after, "breakpoint", witness.target[0]) == identity and witness.live() and witness.rows() == before,
+            "The evaluation lost the original stopped Count lifetime")
+    await wire.tool("count-natural-exit", "continue_execution")
+    await witness.until(lambda rows: not witness.live() and any(row["phase"] == "after" for row in rows),
+                        "The Count fixture did not exit naturally")
+    async with witness.family.monitor_shutdown():
+        await wire.tool("count-retire", "stop_debug")
+    return {"before": before[0]}
+
+
+async def exercise(wire, witness, source, marker) -> dict:
+    """Drive an initialized InspectionWire using a fresh ValueWitness and staged NativeValueApp."""
+    prompt_start = len(wire.frames)
+    prompt_id = await wire.begin("prompts/get", PROMPT)
+    rendered = await wire.response(prompt_id)
+    anchors = prompt_bindings({"request": json.loads(wire.frames[prompt_start]["text"]), "response": rendered})
+    performance_start = len(wire.frames)
+    performance_id = await wire.begin("prompts/get", PERFORMANCE)
+    performance = performance_binding({"request": json.loads(wire.frames[performance_start]["text"]),
+                                       "response": await wire.response(performance_id)})
+
+    stop_label, state = await start_value_stop(wire, witness, source, marker)
     pid, birth = witness.target
     require(witness.live() and state["stopReason"] == "breakpoint" and state["debuggeePid"] == pid
             and [(r["phase"], r["value"]) for r in witness.rows()] == [("entry", 909), ("before", 41)],

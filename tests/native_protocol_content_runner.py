@@ -1085,7 +1085,7 @@ def main() -> None:
                                               negotiation.PROMPT_PAGINATION, execution.JOURNEY,
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                               prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
-    parser.add_argument("--console-case", action="append", choices=prompt_console.CONSOLE_CASES,
+    parser.add_argument("--console-case", action="append", choices=(*prompt_console.CONSOLE_CASES, prompt_console.COUNT_CASE),
                         help="Only run the specified console case; repeat for a scoped diagnostic")
     parser.add_argument("--source-sha")
     parser.add_argument("--run-id", type=int, required=True)
@@ -1094,6 +1094,8 @@ def main() -> None:
     if args.console_case and args.journey != prompt_console.JOURNEY:
         parser.error("--console-case requires --journey prompt-remaining-console")
     args.console_case = tuple(args.console_case or prompt_console.CONSOLE_CASES)
+    if prompt_console.COUNT_CASE in args.console_case and len(args.console_case) != 1:
+        parser.error("--console-case literal-count must run alone")
     if len(set(args.console_case)) != len(args.console_case):
         parser.error("console cases must not repeat")
 
