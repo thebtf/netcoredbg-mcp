@@ -348,7 +348,7 @@ async def replace_scope(pipe, sample, target, prepare, case):
             verify_scope_identity(before_ids, after_ids, old_id, new_id)
         except ValueError as error:
             case.update(status="unqualified", reason=str(error))
-            return
+            raise
         await commit_with_immediate_sample(exchange, old_id, sample, pre_commit, scope=True)
     case["status"] = "passed"
 

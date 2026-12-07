@@ -17,6 +17,23 @@ def test_visibility_witness_rejects_wrong_or_nonunique_confirmed_membership(afte
         witnessed(120, {"gridInstance": 1, "selectedRowNames": ["Virtual row 2"]}, reply, select=False)
 
 
+@pytest.mark.parametrize("overscan", [False, True])
+def test_visibility_witness_rejects_realized_rows_outside_the_receiver_viewport(overscan):
+    resolved = {"index": 1, "row_index": 120, "identity": "Virtual row 120"}
+    rows = [resolved, {"index": 2, "row_index": 121, "identity": "Virtual row 121"}]
+    if overscan:
+        rows.insert(0, {"index": 0, "row_index": 119, "identity": "Virtual row 119"})
+    reply = {"resolved_row": resolved, "viewport_delta": {"after": {
+        "visible_rows": rows, "first_visible_index": rows[0]["row_index"], "last_visible_index": 121,
+    }}}
+    grid = {"gridInstance": 1, "selectedRowNames": [], "visibleIndices": [120, 121]}
+    if overscan:
+        with pytest.raises(ValueError, match="did not match the receiver viewport"):
+            witnessed(120, grid, reply, select=False)
+    else:
+        assert witnessed(120, grid, reply, select=False) == resolved
+
+
 @pytest.mark.parametrize(("grid_change", "reply_change", "error"), [
     ({}, {}, None),
     ({"selectionChanges": 2}, {}, "moved the grid or changed selection"),

@@ -5,7 +5,7 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
-    internal sealed record OwnedSingle(OwnedRange? Range, JsonObject? ResolvedRow);
+    internal sealed record OwnedSingle(OwnedRange? Range, JsonObject? ProjectedRow);
 
     internal static JsonObject? PrepareOwnedSingle(AutomationElement grid, GridReadScope scope,
         JsonObject request, out OwnedSingle? state)
@@ -15,7 +15,7 @@ public static partial class GridCommands
         {
             if (request["row_index"] is not null && ReadOptionalInt(request, "row_index") is not >= 0)
                 return SingleRefusal(OwnedRangeRefusal("BLOCKED", "row_index is outside the logical row range"), request);
-            var lookup = ResolveOwnedVisibleRow(grid, scope, request, out var element, out var resolved);
+            var lookup = ResolveOwnedVisibleRow(grid, scope, request, out var match);
             if (lookup is not null)
             {
                 if (!ViewportTrue(request["ensure_visible"]) ||
@@ -27,9 +27,10 @@ public static partial class GridCommands
                 return null;
             }
 
-            if (BindOwnedSingle(grid, scope, request, element!, resolved!, out var range) is { } refusal)
+            var resolved = CompactOwnedVisibilityRow(match!.Row, OwnedVisibilityColumns(request).Identity);
+            if (BindOwnedSingle(grid, scope, request, match, out var range) is { } refusal)
                 return SingleRefusal(refusal, request, resolved);
-            state = new OwnedSingle(range, resolved);
+            state = new OwnedSingle(range, match.Row);
             return null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -42,7 +43,7 @@ public static partial class GridCommands
         OwnedSingle state, Func<bool> gridCurrent, JsonObject request)
     {
         JsonObject? visibility = null;
-        int[]? visibleId = null;
+        (int[] Id, JsonObject Row)? visibleRow = null;
         var effectPossible = false;
         try
         {
@@ -53,7 +54,7 @@ public static partial class GridCommands
             // Only a prepare-time miss may scroll. A prepared row cannot be replaced by a new match.
             if (range is null)
             {
-                visibility = EnsureOwnedVisible(grid, newScope, gridCurrent, request, out effectPossible, out visibleId);
+                visibility = EnsureOwnedVisible(grid, newScope, gridCurrent, request, out effectPossible, out visibleRow);
                 if (visibility is null)
                     return null;
                 if (ViewportTrue(visibility["viewport_effect_unconfirmed"]))
@@ -65,7 +66,8 @@ public static partial class GridCommands
             }
 
             var scope = newScope();
-            var lookup = ResolveOwnedVisibleRow(grid, scope, request, out var element, out var resolved);
+            var lookup = ResolveOwnedVisibleRow(grid, scope, request, out var match);
+            var resolved = match is null ? null : CompactOwnedVisibilityRow(match.Row, OwnedVisibilityColumns(request).Identity);
             if (!gridCurrent())
                 return Changed();
             if (range is not null)
@@ -73,8 +75,8 @@ public static partial class GridCommands
                 if (lookup is not null)
                     return ViewportText(lookup["status"]) is "AMBIGUOUS" or "UNSUPPORTED"
                         ? SingleRefusal(lookup, request) : Changed();
-                if (!JsonNode.DeepEquals(state.ResolvedRow, resolved) ||
-                    !SameOwnedSingle(range, request, element!, resolved!))
+                if (!SameOwnedVisibilityRow(state.ProjectedRow!, match!.Row) ||
+                    !SameOwnedSingle(range, NativeUiInvokeCommand.ReadRuntimeId(match.Element), match.Row))
                     return Changed();
                 if (ViewportTrue(request["ensure_visible"]))
                 {
@@ -90,19 +92,22 @@ public static partial class GridCommands
             {
                 if (lookup is not null)
                     return WithVisibility(SingleRefusal(lookup, request), skipped: true);
-                if (visibleId is null || !visibleId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(element!)) ||
+                if (visibleRow is not { } shown ||
+                    !shown.Id.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(match!.Element)) ||
+                    !SameOwnedVisibilityRow(shown.Row, match.Row) ||
                     !JsonNode.DeepEquals(visibility!["resolved_row"], resolved))
                     return Changed();
-                if (BindOwnedSingle(grid, scope, request, element!, resolved!, out range) is { } refusal)
+                if (BindOwnedSingle(grid, scope, request, match, out range) is { } refusal)
                     return WithVisibility(SingleRefusal(refusal, request, resolved), skipped: true);
-                var rebound = ResolveOwnedVisibleRow(grid, newScope(), request, out element, out var current);
-                if (rebound is not null || !JsonNode.DeepEquals(resolved, current) ||
-                    !SameOwnedSingle(range!, request, element!, current!))
+                var rebound = ResolveOwnedVisibleRow(grid, newScope(), request, out var current);
+                if (rebound is not null || !SameOwnedVisibilityRow(match.Row, current!.Row) ||
+                    !SameOwnedSingle(range!, NativeUiInvokeCommand.ReadRuntimeId(current.Element), current.Row))
                     return Changed();
+                match = current;
             }
 
             var selectionRequest = SingleSelectionRequest(request);
-            bool Current() => gridCurrent() && RowIntersectsGridBounds(grid, element!);
+            bool Current() => gridCurrent() && RowIntersectsGridBounds(grid, match!.Element);
             if (!Current())
                 return Changed();
             var selected = ApplyOwnedRange(grid, newScope, range!, Current, selectionRequest);
@@ -133,22 +138,29 @@ public static partial class GridCommands
     }
 
     private static JsonObject? BindOwnedSingle(AutomationElement grid, GridReadScope scope, JsonObject request,
-        AutomationElement element, JsonObject resolved, out OwnedRange? range)
+        RowMatch match, out OwnedRange? range)
     {
         range = null;
-        var ordinal = resolved["index"]!.GetValue<int>();
+        var ordinal = match.Row["index"]!.GetValue<int>();
+        var id = NativeUiInvokeCommand.ReadRuntimeId(match.Element);
         if (PrepareOwnedRange(grid, scope, ordinal, ordinal, out var binding) is { } refusal)
             return refusal;
-        if (!SameOwnedSingle(binding!, request, element, resolved))
+        var (columns, _) = OwnedVisibilityColumns(request);
+        var current = BuildRow(match.Element, ordinal, columns, ColumnHeaders(grid, scope), scope);
+        if (!SameOwnedSingle(binding!, id, match.Row) || !SameOwnedVisibilityRow(match.Row, current) ||
+            !JsonNode.DeepEquals(match.Row["row_index"], current["row_index"]))
             return OwnedRangeRefusal("BLOCKED", "grid or requested row changed before selection");
         range = binding;
         return null;
     }
 
-    private static bool SameOwnedSingle(OwnedRange range, JsonObject request, AutomationElement element, JsonObject resolved) =>
-        range.Start == resolved["index"]!.GetValue<int>() &&
-        range.Rows[0].RuntimeId.AsSpan().SequenceEqual(NativeUiInvokeCommand.ReadRuntimeId(element)) &&
-        (ReadOptionalInt(request, "row_index") is not int rowIndex || range.Rows[0].LogicalIndex == rowIndex);
+    private static bool SameOwnedSingle(OwnedRange range, int[] id, JsonObject resolved) =>
+        range.Start == IntValue(resolved["index"]) &&
+        range.Rows[0].RuntimeId.AsSpan().SequenceEqual(id) &&
+        (range.Rows[0].LogicalIndex is not int logical || logical == IntValue(resolved["row_index"])) &&
+        (range.Rows[0].AutomationId ?? "") == StringValue(resolved["automation_id"]) &&
+        (range.Rows[0].Name ?? "") == StringValue(resolved["name"]) &&
+        range.Rows[0].ControlType.ToString() == StringValue(resolved["control_type"]);
 
     private static JsonObject SingleRefusal(JsonObject refusal, JsonObject request, JsonObject? resolved = null)
     {

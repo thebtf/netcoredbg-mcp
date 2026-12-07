@@ -19,7 +19,7 @@ public static partial class GridCommands
 
     internal readonly record struct OwnedRangeCell(int? Column, string Text);
 
-    private sealed record OwnedRangeView(int[] GridId, int RowCount, ISelectionPattern Selection, AutomationElement[] Rows);
+    private sealed record OwnedRangeView(AutomationElement Grid, int[] GridId, int RowCount, ISelectionPattern Selection, AutomationElement[] Rows);
 
     internal static JsonObject? PrepareOwnedRange(AutomationElement grid, GridReadScope scope,
         int start, int end, out OwnedRange? range)
@@ -114,7 +114,7 @@ public static partial class GridCommands
         if (!gridPattern.RowCount.TryGetValue(out var rowCount) || rowCount < 0)
             return OwnedRangeRefusal("BLOCKED", "grid row count is unavailable");
 
-        view = new OwnedRangeView(NativeUiInvokeCommand.ReadRuntimeId(grid), rowCount, selection, rows);
+        view = new OwnedRangeView(grid, NativeUiInvokeCommand.ReadRuntimeId(grid), rowCount, selection, rows);
         return null;
     }
 
@@ -127,9 +127,6 @@ public static partial class GridCommands
             return OwnedRangeUnsupported("SelectionItemPattern");
         if (!item.SelectionContainer.TryGetValue(out var container) || !MatchesOwnedGrid(container, view.GridId, scope))
             return OwnedRangeRefusal("BLOCKED", "row selection container is unavailable or outside the grid");
-        if (!row.Properties.BoundingRectangle.TryGetValue(out var bounds) || bounds.Width <= 0 || bounds.Height <= 0)
-            return OwnedRangeRefusal("BLOCKED", "current grid row is unavailable");
-
         int? logicalIndex = null;
         if (row.Patterns.GridItem.TryGetPattern(out var rowItem) && !ReadOwnedLogicalIndex(rowItem, view, scope, ref logicalIndex))
             return OwnedRangeRefusal("BLOCKED", "row GridItem evidence does not match the grid");
@@ -162,7 +159,8 @@ public static partial class GridCommands
 
         binding = new OwnedRangeRow(NativeUiInvokeCommand.ReadRuntimeId(row), logicalIndex, row.ControlType,
             automationId, name, cells.ToArray());
-        return null;
+        return OwnedVisibilityIntersects(view.Grid, row) ? null :
+            OwnedRangeRefusal("BLOCKED", "current grid row is outside the viewport or its bounds are unavailable");
     }
 
     private static bool ReadOwnedLogicalIndex(IGridItemPattern item, OwnedRangeView view, GridReadScope scope, ref int? index)

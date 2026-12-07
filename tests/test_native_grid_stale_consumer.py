@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -52,6 +53,42 @@ def test_later_row_control_requires_same_grid_and_unchanged_visible_first_row(
     else:
         with pytest.raises(ValueError, match=message):
             verify_later_row_identity(before, after, [42, 43], grid_id)
+
+
+def test_requested_scope_replacement_fails_when_fresh_prepare_cannot_qualify():
+    before = {"automationId": GRID, "rowCount": 160, "scopeAutomationId": SCOPE, "scopeInstance": 1,
+              "gridInstance": 1, "selectionChanges": 0, "selectedRowNames": [], "detachedSelection": None,
+              "generatorStatus": "ContainersGenerated",
+              "rangeRows": [
+                  {"rowIndex": 1, "name": "Virtual row 1", "automationId": "VirtualRow1",
+                   "containerMatchesItem": True, "containerId": 11},
+                  {"rowIndex": 2, "name": "Virtual row 2 replacement", "automationId": "VirtualRow2Replacement",
+                   "containerMatchesItem": True, "containerId": 12},
+              ],
+              "anchor": {"rowIndex": 0, "name": "Virtual row 0", "containerMatchesItem": False},
+              "target": {"rowIndex": 120, "name": "Virtual row 120", "containerMatchesItem": False}}
+    after = {**before, "scopeInstance": 2}
+    replacement = {"seq": 2, "virtualGrid": after, "virtualGridScopeReplacement": {
+        "seq": 2, "before": before, "after": after, "oldScopeDetached": True, "sameGridReparented": True,
+    }}
+
+    @asynccontextmanager
+    async def pipe(label, **_):
+        async def exchange(operation, _request):
+            assert operation in ("prepare", "observe")
+            return {"status": "ready", "elementRuntimeId": [42, 3]} if label == "scope-old" else REFUSAL
+        yield exchange
+
+    async def sample(label, *_):
+        if label == "replaced":
+            return replacement
+        return {"virtualGrid": after if label == "beforeCommit" else before}
+
+    case = {}
+    with pytest.raises(ValueError, match="did not prepare an eligible grid"):
+        asyncio.run(stale.replace_scope(pipe, sample, {}, {"expectedTarget": {}}, case))
+    assert case["status"] == "unqualified"
+    assert "did not prepare an eligible grid" in case["reason"]
 
 
 def test_scope_observation_rejects_grid_outside_the_named_scope():

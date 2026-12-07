@@ -1258,6 +1258,11 @@ internal static partial class Program
                     if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
                     if (!monitorRead && !scope.TryEnter())
                         return LegacyError("Another window operation is in progress.", state);
+                    if (gridRead is not null && FlaUIBridge.Commands.NativeUiGridContract.RowActionBudget(gridRead).HasValue)
+                    {
+                        _legacyCompositeEvaluations++;
+                        compositeEvaluationHeld = true;
+                    }
                     _legacyGate.Release();
                     gateHeld = false;
                     try

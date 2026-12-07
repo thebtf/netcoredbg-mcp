@@ -107,9 +107,7 @@ public static partial class GridCommands
         List<JsonObject>? intersecting = null;
         foreach (var row in observed)
         {
-            if (ViewportBounds(row["bounds"]) is not { } bounds ||
-                bounds.Left >= viewport.Right || bounds.Right <= viewport.Left ||
-                bounds.Top >= viewport.Bottom || bounds.Bottom <= viewport.Top)
+            if (!IntersectsViewport(row, viewport))
                 continue;
 
             (intersecting ??= new List<JsonObject>()).Add(row);
@@ -117,6 +115,11 @@ public static partial class GridCommands
         // The released projection retains observed rows when geometry yields no intersections.
         return intersecting ?? observed;
     }
+
+    private static bool IntersectsViewport(JsonObject row, (long Left, long Top, long Right, long Bottom) viewport) =>
+        ViewportBounds(row["bounds"]) is { } bounds &&
+        bounds.Left < viewport.Right && bounds.Right > viewport.Left &&
+        bounds.Top < viewport.Bottom && bounds.Bottom > viewport.Top;
 
     private static (long Left, long Top, long Right, long Bottom)? ViewportBounds(JsonNode? bounds)
     {

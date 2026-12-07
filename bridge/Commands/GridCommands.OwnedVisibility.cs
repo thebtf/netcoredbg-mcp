@@ -8,7 +8,7 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
-    private sealed record OwnedVisibilityView(int RowCount, RowMatch[] Rows);
+    private sealed record OwnedVisibilityView(int RowCount, RowMatch[] Rows, JsonObject Bounds);
 
     private sealed record OwnedVisibilitySelection(AutomationElement Peer, string? Name, int LogicalIndex, JsonObject? RealizedRow);
 
@@ -21,10 +21,10 @@ public static partial class GridCommands
         Func<bool> gridCurrent, JsonObject request) => EnsureOwnedVisible(grid, newScope, gridCurrent, request, out _, out _);
 
     private static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
-        Func<bool> gridCurrent, JsonObject request, out bool dispatched, out int[]? resolvedId)
+        Func<bool> gridCurrent, JsonObject request, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow)
     {
         dispatched = false;
-        resolvedId = null;
+        visibleRow = null;
         var attempted = false;
         var lastEffect = "none";
         var phase = "initial_view";
@@ -65,7 +65,7 @@ public static partial class GridCommands
             {
                 var currentId = NativeUiInvokeCommand.ReadRuntimeId(matches[0].Element);
                 RequireCurrent();
-                resolvedId = currentId;
+                visibleRow = (currentId, matches[0].Row);
                 return AttachOwnedVisibilityDelta(new JsonObject
                 {
                     ["status"] = "PASS",
@@ -118,8 +118,10 @@ public static partial class GridCommands
             {
                 target = ConfirmAfterEffect(() =>
                 {
-                    var confirmed = usedScrollItem ? RefreshTarget() : target;
+                    if (usedScrollItem)
+                        RefreshTarget();
                     ObserveSelection();
+                    var confirmed = RefreshTarget();
                     phase = "target_bounds";
                     if (!OwnedVisibilityIntersects(grid, confirmed.Element))
                         throw new OwnedVisibilityEvidenceException("target_not_in_viewport", retryable: true);
@@ -138,7 +140,7 @@ public static partial class GridCommands
             }
 
             RequireCurrent();
-            resolvedId = targetId;
+            visibleRow = (targetId, target.Row);
             var result = EnsureVisibleSuccess(target, alreadyVisible: false, usedScrollItem, scan.Attempts);
             result["resolved_row"] = CompactOwnedVisibilityRow(target.Row, identity);
             return AttachOwnedVisibilityDelta(result, before, CompactOwnedVisibility(view, identity));
@@ -251,6 +253,8 @@ public static partial class GridCommands
                     var to = ReadOwnedScrollPercent(pattern);
                     RequireCurrent();
                     var progress = amount == ScrollAmount.LargeIncrement ? to - from : from - to;
+                    if (amount is null && confirmationRead > 1 && progress == 0 && selection is not null)
+                        return false;
                     if (progress <= ScrollPercentEpsilon)
                         throw new OwnedVisibilityEvidenceException("scroll_progress_unconfirmed", retryable: progress >= 0);
                     return amount is not null || to <= ScrollPercentEpsilon;
@@ -307,11 +311,10 @@ public static partial class GridCommands
         }
     }
 
-    internal static JsonObject? ResolveOwnedVisibleRow(AutomationElement grid, GridReadScope scope, JsonObject request,
-        out AutomationElement? element, out JsonObject? resolvedRow)
+    private static JsonObject? ResolveOwnedVisibleRow(AutomationElement grid, GridReadScope scope, JsonObject request,
+        out RowMatch? resolved)
     {
-        element = null;
-        resolvedRow = null;
+        resolved = null;
         var rowIndex = ReadOptionalInt(request, "row_index");
         var rowKey = StringValue(request["row_key"]);
         if (rowIndex is null && string.IsNullOrEmpty(rowKey))
@@ -336,8 +339,7 @@ public static partial class GridCommands
                 return AmbiguousOwnedVisibility(rowIndex, rowKey, matches, identity);
             if (matches.Count == 0 || !OwnedVisibilityIntersects(grid, matches[0].Element))
                 return OwnedRowNotVisible(rowIndex, rowKey);
-            element = matches[0].Element;
-            resolvedRow = CompactOwnedVisibilityRow(matches[0].Row, identity);
+            resolved = matches[0];
             return null;
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -365,7 +367,7 @@ public static partial class GridCommands
         var projected = new RowMatch[rows.Length];
         for (var index = 0; index < rows.Length; index++)
             projected[index] = new RowMatch(rows[index], BuildRow(rows[index], index, columns, headers, scope));
-        return new OwnedVisibilityView(rowCount, projected);
+        return new OwnedVisibilityView(rowCount, projected, SafeRect(grid));
     }
 
     private static List<RowMatch> MatchOwnedVisibilityRows(OwnedVisibilityView view, int? rowIndex, string? rowKey,
@@ -402,8 +404,11 @@ public static partial class GridCommands
             throw new OwnedVisibilityEvidenceException("grid_bounds_unavailable", retryable: true);
         if (!row.Properties.BoundingRectangle.TryGetValue(out var bounds))
             throw new OwnedVisibilityEvidenceException("target_bounds_unavailable", retryable: true);
-        return bounds.Width > 0 && bounds.Height > 0 && viewport.IntersectsWith(bounds);
+        return bounds.Width > 0 && bounds.Height > 0 && viewport.IntersectsWith(bounds) && !ProviderReportsOffscreen(row);
     }
+
+    private static bool ProviderReportsOffscreen(AutomationElement row) =>
+        row.Properties.IsOffscreen.TryGetValue(out var offscreen) && offscreen;
 
     private static int ReadOwnedVisibilityTargetIndex(int[] gridId, AutomationElement row, GridReadScope scope)
     {
@@ -486,6 +491,8 @@ public static partial class GridCommands
                     throw new OwnedVisibilityEvidenceException("selection_realized_data_unavailable", retryable: true);
                 name = StringValue(realizedRow["name"]);
                 logicalIndex = RowIndex(candidate.Element, -1, scope);
+                if (logicalIndex >= 0 && logicalIndex != IntValue(realizedRow["row_index"]))
+                    throw new OwnedVisibilityEvidenceException("selection_realized_index_changed", retryable: true);
             }
             else
             {
@@ -572,14 +579,35 @@ public static partial class GridCommands
         return compact;
     }
 
-    private static JsonObject CompactOwnedVisibility(OwnedVisibilityView view, List<string> identity) => new()
+    private static JsonObject CompactOwnedVisibility(OwnedVisibilityView view, List<string> identity)
     {
-        ["first_visible_index"] = view.Rows.Length == 0 ? null : view.Rows[0].Row["row_index"]?.DeepClone(),
-        ["last_visible_index"] = view.Rows.Length == 0 ? null : view.Rows[^1].Row["row_index"]?.DeepClone(),
-        ["visible_rows"] = new JsonArray(view.Rows.Select(match => CompactOwnedVisibilityRow(match.Row, identity)).ToArray()),
-        ["identity_strategy"] = IdentityStrategy(identity),
-        ["row_count"] = view.RowCount
-    };
+        var visible = new JsonArray();
+        int? first = null;
+        int? last = null;
+        if (ViewportBounds(view.Bounds) is { } viewport)
+        {
+            foreach (var match in view.Rows)
+            {
+                if (!IntersectsViewport(match.Row, viewport) || ProviderReportsOffscreen(match.Element))
+                    continue;
+                var row = CompactOwnedVisibilityRow(match.Row, identity);
+                visible.Add(row);
+                if (IntValue(row["row_index"]) is int index)
+                {
+                    first ??= index;
+                    last = index;
+                }
+            }
+        }
+        return new JsonObject
+        {
+            ["first_visible_index"] = first,
+            ["last_visible_index"] = last,
+            ["visible_rows"] = visible,
+            ["identity_strategy"] = IdentityStrategy(identity),
+            ["row_count"] = view.RowCount
+        };
+    }
 
     private static JsonObject AttachOwnedVisibilityDelta(JsonObject result, JsonObject before, JsonObject after)
     {

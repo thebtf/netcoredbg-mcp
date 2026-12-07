@@ -31,6 +31,11 @@ def witnessed(row, grid, reply, *, select):
         require(isinstance(rows, list) and resolved.get("identity") == expected and
                 [entry for entry in rows if isinstance(entry, dict) and entry.get("row_index") == row] == [resolved],
                 "the requested data row is not unique in the confirmed viewport")
+        if "visibleIndices" in grid:
+            indices = grid["visibleIndices"]
+            require([entry["row_index"] for entry in rows] == indices and
+                    (after.get("first_visible_index"), after.get("last_visible_index")) == (indices[0], indices[-1]),
+                    "the public viewport did not match the receiver viewport")
     return resolved
 
 
@@ -153,14 +158,17 @@ async def review_regressions(wire, fixture, oracle_dir, decoy_dir, framework, si
             "long scroll did not reach the owned row or changed selection")
     recorder.record("ui_grid/long-visibility", "A bounded viewport request completed beyond the former deadline", {"row": 120}, [shown])
 
+    # With no scan steps, the direct rewind is the only move before selection of the visible anchor.
     pending = await wire.begin("tools/call", {"name": TOOL, "arguments": {**scroller, "action": "select_row",
-        "row_index": 0, "ensure_visible": True}})
+        "row_index": 0, "ensure_visible": True, "max_scrolls": 0}})
     async with asyncio.timeout(10):
         while True:
             held = await own.sample(bound, wire, "review:waiting-for-held-scroll")
-            if held["visibleIndices"] != after_show["visibleIndices"]:
+            if held["anchor"]["visibleInViewport"]:
                 break
-        await wire.abandon(pending, "owned viewport move observed while selection was pending")
+        require(held["selectionChanges"] == after_show["selectionChanges"] and held["selectedRowNames"] == names,
+                "the rewind was not observed while selection was still pending")
+        await wire.abandon(pending, "owned viewport rewind observed before selection")
         await asyncio.sleep(2 * scroller["scroll_settle_ms"] / 1000)
         follow_up = await call(wire, TOOL, {"automation_id": GRID, "action": "selected_rows", "columns": ["Name"]})
     after_cancel = await own.sample(bound, wire, "review:after-cancel")
@@ -168,6 +176,10 @@ async def review_regressions(wire, fixture, oracle_dir, decoy_dir, framework, si
     require(after_cancel["selectedRowNames"] == names and after_cancel["visibleIndices"] == held["visibleIndices"] and
             after_cancel["selectionChanges"] == after_show["selectionChanges"],
             "held cancellation dispatched selection or left the helper slot occupied")
+    selected = await call(wire, TOOL, {**args, "action": "select_row", "row_key": names[0]})
+    after_select = await own.sample(bound, wire, "review:confirmed-single")
+    witnessed(0, after_select, action_body(selected, "select_row", "select_row"), select=True)
+    recorder.record("ui_grid/confirmed-single", "The owned Grid selected the rebound row by key", {"row": 0}, [selected])
     end_decoy = await foreign.bracket()
     witness_log(decoy_dir, "review:foreign-after", end_decoy[1], next_request=wire.next_id)
     require_fresh_pair(decoy, end_decoy, bound)
