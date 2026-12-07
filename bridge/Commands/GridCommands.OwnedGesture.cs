@@ -120,34 +120,45 @@ public static partial class GridCommands
                     !ReceivesInset(new Point(rect.Right - 2, center.Y)) || !ReceivesInset(new Point(center.X, rect.Top + 1)))
                     return default;
                 var lower = new Point(center.X, rect.Bottom - 2);
-                if ((!inspectClip && !intersection.Contains(lower.X, lower.Y)) ||
-                    Pin(hwnd, pid, lower) != pinned.Receiver || RawHit(lower) is not { } middleHit) return default;
-                if (intersection.Contains(lower.X, lower.Y) && OwnsCell(middleHit)) return (pinned, null);
-                if (!inspectClip || lower.Y <= center.Y || !IsWpf(grid, "DataGrid") || !IsWpf(element, "DataGridRow") ||
+                var insideGrid = intersection.Contains(lower.X, lower.Y);
+                if ((!inspectClip && !insideGrid) || Pin(hwnd, pid, lower) != pinned.Receiver) return default;
+                AutomationElement? middleHit = null;
+                if (insideGrid)
+                {
+                    if (RawHit(lower) is not { } hit) return default;
+                    if (OwnsCell(hit)) return (pinned, null);
+                    middleHit = hit;
+                }
+                if (!inspectClip || !IsWpf(grid, "DataGrid") || !IsWpf(element, "DataGridRow") ||
                     !IsWpf(target, "DataGridCell") || !element.Patterns.ScrollItem.TryGetPattern(out _) ||
                     !element.Properties.BoundingRectangle.TryGetValue(out var rowBounds) ||
                     !grid.Patterns.Scroll.TryGetPattern(out var scroll) ||
                     !scroll.VerticallyScrollable.TryGetValue(out var vertical) || !vertical)
                     return default;
 
-                // WPF's inner clip may end above the outer Grid border. Inspect the actual lower inset.
+                // Only the native receiver is checked outside the Grid. UIA must prove both lanes inside it.
+                var edge = insideGrid ? lower.Y : gridBounds.Bottom - 1;
                 var otherX = rect.Left + rect.Width / 4;
-                var otherLower = new Point(otherX, lower.Y);
-                if (otherX == center.X || !rowBounds.Contains(lower.X, lower.Y) ||
-                    !rowBounds.Contains(otherLower.X, otherLower.Y) || !ReceivesInset(new Point(otherX, center.Y)) ||
-                    ReadEdge(middleHit, lower) is not { } middleEdge || Pin(hwnd, pid, otherLower) != pinned.Receiver ||
-                    RawHit(otherLower) is not { } quarterHit || ReadEdge(quarterHit, otherLower) is not { } quarterEdge)
+                if (edge <= center.Y || otherX == center.X || (!insideGrid && rowBounds.Bottom <= gridBounds.Bottom) ||
+                    !ReceivesInset(new Point(otherX, center.Y)) || Pin(hwnd, pid, new Point(otherX, lower.Y)) != pinned.Receiver ||
+                    ReadEdge(new Point(center.X, edge), middleHit) is not { } middleEdge ||
+                    ReadEdge(new Point(otherX, edge)) is not { } quarterEdge)
                     return default;
                 return (null, new GestureClip(pinned, gridBounds, rowBounds, middleEdge, quarterEdge));
 
                 bool ReceivesInset(Point p) => intersection.Contains(p.X, p.Y) &&
                     Pin(hwnd, pid, p) == pinned.Receiver && OwnedCellHit(p) is not null;
 
-                GestureEdgeHit? ReadEdge(AutomationElement hit, Point p)
+                GestureEdgeHit? ReadEdge(Point p, AutomationElement? hit = null)
                 {
+                    if (!intersection.Contains(p.X, p.Y) || !rowBounds.Contains(p.X, p.Y) ||
+                        (!insideGrid && Pin(hwnd, pid, p) != pinned.Receiver)) return null;
+                    hit ??= RawHit(p);
+                    if (hit is null) return null;
                     scope.Admit(hit);
                     var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
                     if (grid.Equals(hit)) return gridId.AsSpan().SequenceEqual(hitId) ? new(hit, hitId) : null;
+                    if (!insideGrid) return null;
 
                     var walker = hit.Automation.TreeWalkerFactory.GetRawViewWalker();
                     var chrome = hit;
