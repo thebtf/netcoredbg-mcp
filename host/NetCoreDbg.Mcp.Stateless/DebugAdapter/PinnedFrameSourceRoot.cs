@@ -44,18 +44,28 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
                 || !OrdinaryComponents(path.AsSpan(volume.Length))) return null;
             var full = Path.GetFullPath(path);
             if (!IsSourceExtension(Path.GetExtension(full.AsSpan()))) return null;
-            if (!full.StartsWith(prefix, StringComparison.Ordinal))
-            {
-                if (!OperatingSystem.IsWindows() || !full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
-                NativeShimStage.VerifyScopedSourceDirectoryAlias(directory, full[..(prefix.Length - 1)]);
-            }
-            var relative = full[prefix.Length..];
-            using var source = OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedSourceFile(directory, relative)
-                : OperatingSystem.IsLinux() ? LinuxRegularJsonFile.OpenScopedSource(directory, relative, MaximumSourceBytes)
-                : OpenDarwinSource(relative);
+            using var source = OpenFile(full, MaximumSourceBytes);
             return FrameSourceWindow.Read(source, line, token);
         }
         catch (Exception exception) when (Unavailable(exception)) { return null; }
+    }
+
+    internal FileStream OpenFile(string full, int maximumBytes)
+    {
+        if (!Path.IsPathFullyQualified(full) || Path.GetPathRoot(full) is not { } volume ||
+            !OrdinaryComponents(full.AsSpan(volume.Length)) || full.Length <= prefix.Length)
+            throw new ArgumentException("Path does not identify an ordinary workspace file.");
+        if (!full.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            if (!OperatingSystem.IsWindows() || !full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("Plan path outside project root");
+            try { NativeShimStage.VerifyScopedSourceDirectoryAlias(directory, full[..(prefix.Length - 1)]); }
+            catch (IOException exception) { throw new ArgumentException("Plan path outside project root", exception); }
+        }
+        var relative = full[prefix.Length..];
+        return OperatingSystem.IsWindows() ? NativeShimStage.OpenScopedSourceFile(directory, relative)
+            : OperatingSystem.IsLinux() ? LinuxRegularJsonFile.OpenScopedSource(directory, relative, maximumBytes)
+            : OpenDarwinSource(relative);
     }
 
     public void Dispose() => directory.Dispose();
