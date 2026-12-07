@@ -28,9 +28,9 @@ internal static partial class NativePhysicalClick
     internal sealed record Selector(string? AutomationId, string? Name, string? ControlType, string? RootId, string? XPath);
     internal sealed record PinnedElement(PhysicalClick Point, int[] RuntimeId, Func<bool> StillReceives);
 
-    internal static bool IsTool(string? tool) => tool is Tool or AnnotatedTool or DragTool || IsGesture(tool);
+    internal static bool IsTool(string? tool) => tool is Tool or AnnotatedTool or DragTool or HoverTool || IsGesture(tool);
     internal static bool IsGesture(string? tool) => tool is RightTool or DoubleTool;
-    internal static string RequestKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "dragRequest", _ => "gestureSelector" };
+    internal static string RequestKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "dragRequest", HoverTool => "hoverSelector", _ => "gestureSelector" };
     internal static string GestureSchema(string tool) => $$$"""{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"{{{tool}}}Arguments","type":"object"}""";
 
     internal static Intent? ReadIntent(string? tool, JsonObject args)
@@ -42,6 +42,7 @@ internal static partial class NativePhysicalClick
             return annotation is null ? null : new AnnotatedLeft(annotation, stealth, args);
         }
         if (tool == DragTool) return ReadDrag(args);
+        if (tool == HoverTool) return ReadHover(args);
         if (!IsGesture(tool) || args.Count != 2 || args["selector"] is not JsonObject selector ||
             !args.ContainsKey("cache") || !NativeControlFocus.Fits(selector)) return null;
         string? Read(string key) => (string?)selector[key] is { Length: > 0 } text ? text : null;
@@ -194,6 +195,7 @@ internal static partial class NativePhysicalClick
             return request["physicalClick"] is JsonObject permit && ReadIntent(tool, permit) is not null &&
                 JsonNode.DeepEquals(permit, ready["physicalClick"]);
         if (tool == DragTool) return MatchesDragPrepared(request, ready);
+        if (tool == HoverTool) return MatchesHoverPrepared(request, ready);
         if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture ||
             ready["physicalGesture"] is not JsonObject { Count: 5 } target || (string?)target["tool"] != tool ||
             target["x"] is not JsonValue x || !x.TryGetValue<int>(out var sx) || target["y"] is not JsonValue y || !y.TryGetValue<int>(out var sy) ||
@@ -204,7 +206,7 @@ internal static partial class NativePhysicalClick
             NativeUiActionContract.MatchesPreparedRuntimeId(target["elementRuntimeId"], cache.RuntimeId);
     }
 
-    internal static string PreparedKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "physicalDrag", _ => "physicalGesture" };
+    internal static string PreparedKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "physicalDrag", HoverTool => "physicalHover", _ => "physicalGesture" };
 
     internal static bool IsReport(JsonObject request, JsonObject data)
     {

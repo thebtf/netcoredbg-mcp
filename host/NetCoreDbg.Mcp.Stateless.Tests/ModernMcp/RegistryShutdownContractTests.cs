@@ -385,16 +385,21 @@ public sealed class RegistryShutdownContractTests
         var front = Content(await harness.CallLegacyWithMetaAsync("ui_bring_to_front", new JsonObject(), "stealth-front-unobserved", owner));
         Assert.NotEqual(true, (bool?)front["data"]?["activated"]);
         var hover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject { ["automation_id"] = "NeverLookup" }, "stealth-hover", owner));
-        var expectedHoverError = OperatingSystem.IsWindows() && option == "true" ? "call ui_bring_to_front" : "not supported";
-        Assert.Contains(expectedHoverError, hover["error"]?.GetValue<string>());
+        var isEffectiveStealth = OperatingSystem.IsWindows() && option == "true";
+        void VerifyHover(JsonObject result)
+        {
+            if (isEffectiveStealth) Assert.Contains("call ui_bring_to_front", (string?)result["error"]);
+            else Assert.Equal("BLOCKED", (string?)result["data"]?["status"]);
+        }
+        VerifyHover(hover);
         var restarted = Content(await harness.CallLegacyWithMetaAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "stealth-restart", owner).WaitAsync(ObservationTimeout));
         Assert.Null(restarted["error"]);
         var restartHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject { ["automation_id"] = "NeverLookup" }, "stealth-restart-hover", owner));
-        Assert.Contains(expectedHoverError, restartHover["error"]?.GetValue<string>());
+        VerifyHover(restartHover);
         var stopped = Content(await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "stealth-stop", owner).WaitAsync(ObservationTimeout));
         Assert.Null(stopped["error"]);
         var stoppedHover = Content(await harness.CallLegacyWithMetaAsync("ui_hover", new JsonObject(), "after-stealth-stop", owner));
-        Assert.Contains("not supported", (string?)stoppedHover["error"]);
+        Assert.Contains("No debug session", (string?)stoppedHover["error"]);
         var launches = (await harness.Fixture.ReadTranscriptAsync()).Where(entry => entry.Command == "launch").ToArray();
         Assert.Equal(2, launches.Length);
         Assert.All(launches, launch =>
@@ -582,7 +587,7 @@ public sealed class RegistryShutdownContractTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => harness.CallLegacyAsync("start_debug", args, "cancel-stealth-publication", caller.Token).WaitAsync(ObservationTimeout));
         harness.AssertNoPublishedSessions();
         var hover = Content(await harness.CallLegacyAsync("ui_hover", new JsonObject(), "after-cancelled-stealth"));
-        Assert.Contains("not supported", (string?)hover["error"]);
+        Assert.Contains("No debug session", (string?)hover["error"]);
         var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "after-cancelled-restart"));
         Assert.Contains("No previous launch configuration", (string?)restart["error"]);
     }
@@ -3661,7 +3666,7 @@ public sealed class RegistryShutdownContractTests
             var attached = Content(await harness.CallLegacyAsync("attach_debug", new JsonObject { ["process_id"] = target.Id }, "attach-shared-start"));
             Assert.True(attached["data"]?["success"]?.GetValue<bool>());
             var hover = Content(await harness.CallLegacyAsync("ui_hover", new JsonObject(), "attach-has-no-stealth"));
-            Assert.Contains("not supported", (string?)hover["error"]);
+            Assert.Contains("owned local launch", (string?)hover["error"]);
             var restart = Content(await harness.CallLegacyAsync("restart_debug", new JsonObject { ["rebuild"] = false }, "attach-cannot-restart"));
             Assert.Contains("An attached session cannot be restarted", (string?)restart["error"]);
             using var adapter = Process.GetProcessById(await harness.Fixture.GetProcessIdAsync(observation.Token));

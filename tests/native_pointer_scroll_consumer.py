@@ -165,8 +165,9 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
 if __name__ == '__main__':
     action = os.environ.get('PARITY_POINTER_CASE', 'scroll')
     from .native_owned_drag_consumer import DRIFT_CASE
+    from .native_owned_hover_consumer import CASE as HOVER_CASE
 
-    require(action in ('scroll', 'click', 'physical-click', 'element-gestures', 'owned-drag', DRIFT_CASE),
+    require(action in ('scroll', 'click', 'physical-click', 'element-gestures', 'owned-drag', DRIFT_CASE, HOVER_CASE),
             'unknown pointer provider case')
     if action == 'physical-click':
         from .native_physical_click_consumer import journey as physical_click
@@ -178,6 +179,11 @@ if __name__ == '__main__':
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'owned drag requires the installed primary profile')
         run('NCD-031', (drag_tool,), partial(owned_drag, modifier_drift=action == DRIFT_CASE), candidate_slice=action)
+    elif action == HOVER_CASE:
+        from .native_owned_hover_consumer import TOOL as hover_tool, journey as owned_hover
+
+        require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'owned hover requires the installed primary profile')
+        run('NCD-031', (hover_tool,), owned_hover, candidate_slice=HOVER_CASE)
     elif action == 'element-gestures':
         from .native_element_gesture_consumer import TOOLS, journey as element_gestures
 

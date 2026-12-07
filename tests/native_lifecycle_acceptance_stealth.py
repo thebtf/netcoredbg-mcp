@@ -500,8 +500,12 @@ def prove_cell(directory, label, case, proof, historical, identity):
                            activationRequest=activation, postStealthHoverRequest=later)
             check_activation(denial, target, original, activated=False)
             check_activation(activation, target, target, activated=True)
-            require(hover_refusal(retained[0]) and not hover_refusal(later[0])
-                    and "not supported" in (later[0].error or "").lower(),
+            post_hover = later[0]
+            ordinary_refusal = (post_hover.error is None and post_hover.body.get("status") == "BLOCKED"
+                                and post_hover.body.get("pointerMutationState") == "not_started"
+                                and "selector did not resolve" in post_hover.body.get("reason", ""))
+            legacy_refusal = custody_id in LEGACY_CUSTODY and "not supported" in (post_hover.error or "").lower()
+            require(hover_refusal(retained[0]) and (ordinary_refusal or legacy_refusal),
                     "Raw hover outcomes do not distinguish denied and successful activation")
             require(matches(rows[activation_end], target)
                     and [rows[activation_start], rows[activation_end]] == proof["activationBracket"],

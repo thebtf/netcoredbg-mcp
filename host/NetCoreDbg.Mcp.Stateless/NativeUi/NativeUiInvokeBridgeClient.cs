@@ -163,7 +163,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                         : " The helper could not safely finish all owed releases."),
                 } : PhysicalUncertain(released);
             if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
-                IsCommittedWindowReply(request, window, body))
+                (tool == NativePhysicalClick.HoverTool ? NativePhysicalClick.IsHoverReport(request, ready["physicalHover"], window, body)
+                    : IsCommittedWindowReply(request, window, body)))
             {
                 if (foreground && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
                     reply["foregroundExecution"] = new JsonObject
@@ -196,6 +197,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         finally { ClosePipe(); }
         if (textKeys && commitStarted) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain };
         if (keys && commitStarted) return NativeKeySequence.Unknown();
+        if (physical && commitStarted && tool == NativePhysicalClick.HoverTool)
+            return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.HoverUncertain };
         if (physical && commitStarted) return tool == NativePhysicalClick.DragTool
             ? new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " Release could not be confirmed from the helper reply." }
             : PhysicalUncertain();

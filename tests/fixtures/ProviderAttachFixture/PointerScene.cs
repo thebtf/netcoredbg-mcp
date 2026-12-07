@@ -30,6 +30,8 @@ internal sealed class PointerScene
     private int _doubleClicks;
     private ContextMenu? _menu;
     private IntPtr _hwnd;
+    private TextBox? _hoverFocus;
+    private int _focusChanges;
 
     internal void AddControls(Panel panel)
     {
@@ -50,6 +52,12 @@ internal sealed class PointerScene
             _menu.Opened += (_, _) => ++_menusOpened;
             _button.MouseDoubleClick += (_, e) => { if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_doubleClicks; };
         }
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_HOVER") == "1")
+        {
+            _hoverFocus = new TextBox { Text = "Focus stays here" };
+            AutomationProperties.SetAutomationId(_hoverFocus, "PointerHoverFocus");
+            panel.Children.Add(_hoverFocus);
+        }
         panel.Children.Add(_button);
         panel.Children.Add(_scroll);
         for (var index = 0; index < 2; index++)
@@ -67,6 +75,12 @@ internal sealed class PointerScene
         _hwnd = new WindowInteropHelper(window).Handle;
         var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
         source.AddHook(Receive);
+        if (_hoverFocus is { } focus)
+        {
+            window.PreviewGotKeyboardFocus += (_, _) => ++_focusChanges;
+            window.PreviewLostKeyboardFocus += (_, _) => ++_focusChanges;
+            window.Loaded += (_, _) => focus.Focus();
+        }
         window.Closed += (_, _) => { if (!source.IsDisposed) source.RemoveHook(Receive); };
     }
 
@@ -143,6 +157,10 @@ internal sealed class PointerScene
             ["doubleClicks"] = _doubleClicks,
             ["dpi"] = GetDpiForWindow(_hwnd),
             ["foregroundHwnd"] = DiscoveryContract.HandleText(GetForegroundWindow()),
+            ["cursor"] = GetPhysicalCursorPos(out var cursor) ? new JsonObject { ["x"] = cursor.X, ["y"] = cursor.Y } : null,
+            ["focus"] = System.Windows.Input.Keyboard.FocusedElement is DependencyObject focused ? AutomationProperties.GetAutomationId(focused) : null,
+            ["focusChanges"] = _focusChanges,
+            ["mouseOverTarget"] = _button.IsMouseOver,
             ["buttonPoint"] = _button.IsLoaded && PresentationSource.FromVisual(_button) is not null ? ButtonPoint() : null,
             ["scrollOffset"] = _scroll.VerticalOffset,
             ["scrollExtent"] = _scroll.ScrollableHeight,
@@ -161,6 +179,7 @@ internal sealed class PointerScene
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PixelPoint { internal int X, Y; }
+    [DllImport("user32.dll")] private static extern bool GetPhysicalCursorPos(out PixelPoint point);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
