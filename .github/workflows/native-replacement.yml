@@ -47,6 +47,7 @@ run-name: >-
       inputs.card == 'NCD-042' && inputs.scope == 'preflight' && 'Output contracts without a desktop / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'output-stock' && 'Installed stock output / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'qualification' && 'Native replacement / NCD-042' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-plan-files' && (inputs.mode == 'preflight' && 'Smoke plan guidance / NCD-044' || 'Installed smoke plan files / NCD-044') ||
       inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
       inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
@@ -99,6 +100,7 @@ on:
             NCD-040,
             NCD-041,
             NCD-042,
+            NCD-044,
             NCD-046,
           ]
         default: NCD-027
@@ -137,6 +139,7 @@ on:
             source-boundary,
             source-wheel-compiler,
             output-stock,
+            smoke-plan-files,
             values-stock,
             values-buffer,
             values-controls,
@@ -1086,6 +1089,66 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
+
+  smoke-plan-files:
+    name: ${{ inputs.mode == 'preflight' && 'Smoke plan guidance' || 'Installed smoke plan files' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && inputs.scope == 'smoke-plan-files'
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            image: windows-latest
+          - platform: linux-x64
+            image: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Exercise only native plan path contracts
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanPath|FullyQualifiedName~LegacyRuntimeSmoke_InvalidStepArgumentsReturnValidationErrors'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Retain the original focused results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-plan-path
+          if-no-files-found: warn
+      - uses: actions/setup-python@v6
+        if: inputs.mode != 'preflight'
+        with:
+          python-version: "3.12"
+      - name: Install isolated comparison dependencies
+        if: inputs.mode != 'preflight'
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
+      - name: Check the diagnostic failure controls
+        if: inputs.mode != 'preflight'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_plan_files.py
+      - name: Validate and run plan files through the two installed MCP peers
+        if: inputs.mode != 'preflight'
+        run: >-
+          python -m tests.native_smoke_plan_files --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+      - name: Retain original plan sources, MCP frames and cleanup observations
+        if: always() && inputs.mode != 'preflight'
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-plans-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
 
   monitor-data:
     name: Monitor contracts / windows-x64
