@@ -286,8 +286,13 @@ internal static class NativeUiGridContract
             !Inside(witness["targetBounds"], x, y) || !Inside(witness["windowBounds"], x, y) ||
             !witness.ContainsKey("column")) return false;
         var column = Text(selector, "column");
-        return column is null ? witness["column"] is null : witness["column"] is JsonObject { Count: 4 } cell &&
-            Text(cell, "requested") == column && Text(cell, "actual") == column && Index(cell["gridColumn"]) && Id(cell["cellRuntimeId"]);
+        var doubleClick = Text(selector, "action") == "double_click_row";
+        if (!doubleClick && column is null) return witness["column"] is null;
+        return witness["column"] is JsonObject { Count: 4 } cell && cell.ContainsKey("requested") &&
+            JsonNode.DeepEquals(cell["requested"], selector["column"]) &&
+            Text(cell, "actual") is { Length: > 0 } actual && (column is null || actual == column) &&
+            Index(cell["gridColumn"]) && Id(cell["cellRuntimeId"]) &&
+            (!doubleClick || AtInteriorCenter((JsonObject)witness["targetBounds"]!, x, y));
 
         static bool Id(JsonNode? node) => NativeUiActionContract.ReadPreparedRuntimeId(node).Length != 0;
         static bool Number(JsonNode? node, out long n) { n = 0; return node is JsonValue value && value.TryGetValue(out n); }
@@ -296,6 +301,14 @@ internal static class NativeUiGridContract
         static bool Inside(JsonNode? node, int x, int y) => node is JsonObject { Count: 4 } rect &&
             Coordinate(rect["left"], out var l) && Coordinate(rect["top"], out var t) &&
             Coordinate(rect["right"], out var r) && Coordinate(rect["bottom"], out var b) && x >= l && x < r && y >= t && y < b;
+        static bool AtInteriorCenter(JsonObject rect, int x, int y)
+        {
+            var left = rect["left"]!.GetValue<int>();
+            var top = rect["top"]!.GetValue<int>();
+            var width = (long)rect["right"]!.GetValue<int>() - left;
+            var height = (long)rect["bottom"]!.GetValue<int>() - top;
+            return width >= 4 && height >= 4 && x == left + width / 2 && y == top + height / 2;
+        }
     }
 
     internal static string GestureIdentityDigest(JsonObject row)
@@ -317,14 +330,15 @@ internal static class NativeUiGridContract
             !JsonNode.DeepEquals(result["x"], point["x"]) || !JsonNode.DeepEquals(result["y"], point["y"]) ||
             !JsonNode.DeepEquals(click["x"], point["x"]) || !JsonNode.DeepEquals(click["y"], point["y"]) ||
             !JsonNode.DeepEquals(result["column"], witness["column"]?["requested"]) ||
-            !JsonNode.DeepEquals(result["actual_column"], witness["column"]?["actual"])) return false;
+            !JsonNode.DeepEquals(result["actual_column"], witness["column"]?["requested"] is null ? null : witness["column"]?["actual"])) return false;
         return Text(witness, "gesture") switch
         {
             "click_row" => click["clicked"]?.GetValue<bool>() == true,
             "right_click_row" => Text(result, "click_kind") == "right" &&
                 result["right_clicked"]?.GetValue<bool>() == true && click["rightClicked"]?.GetValue<bool>() == true,
             "double_click_row" => Text(result, "click_kind") == "double" &&
-                result["double_clicked"]?.GetValue<bool>() == true && click["doubleClicked"]?.GetValue<bool>() == true,
+                result["double_clicked"]?.GetValue<bool>() == true && click["doubleClicked"]?.GetValue<bool>() == true &&
+                result["pointer_submitted"]?.GetValue<bool>() == true && result["application_delivery_confirmed"]?.GetValue<bool>() == false,
             _ => false,
         };
     }

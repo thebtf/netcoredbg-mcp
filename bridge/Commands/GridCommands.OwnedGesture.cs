@@ -27,7 +27,8 @@ public static partial class GridCommands
     internal static JsonObject? RevealGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
         Func<bool> connected, JsonObject request, OwnedRowBinding? original, out bool dispatched,
         out (int[] Id, JsonObject Row)? visible) =>
-        EnsureOwnedVisible(grid, newScope, current, request, original, out dispatched, out visible, connected: connected);
+        EnsureOwnedVisible(grid, newScope, current, request, original, out dispatched, out visible, connected: connected,
+            alignRevealedRow: NativeUiGridContract.Text(request, "action") == "double_click_row");
 
     internal static JsonObject? ConfirmVisibleGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
         JsonObject request, OwnedRowBinding original, out (int[] Id, JsonObject Row)? visible) =>
@@ -42,64 +43,93 @@ public static partial class GridCommands
         var gridId = NativeUiInvokeCommand.ReadRuntimeId(grid);
         var element = row.Match.Element;
         if (!OwnsGestureAncestry(element, grid, scope, passive: false)) return null;
+        var doubleClick = NativeUiGridContract.Text(request, "action") == "double_click_row";
+        var column = NativeUiGridContract.Text(request, "column");
+        if (!doubleClick && column is null) return PinTarget(null);
+
         GestureCell? cell = null;
-        if (NativeUiGridContract.Text(request, "column") is { } column)
+        var headers = ColumnHeaders(grid, scope);
+        var columns = ReadColumns(request);
+        foreach (var candidate in new GridRow(element.FrameworkAutomationElement).Cells)
         {
-            var headers = ColumnHeaders(grid, scope);
-            var columns = ReadColumns(request);
-            foreach (var candidate in new GridRow(element.FrameworkAutomationElement).Cells)
+            scope.Admit(candidate);
+            if (!candidate.Patterns.GridItem.TryGetPattern(out var item))
             {
-                scope.Admit(candidate);
-                if (!candidate.Patterns.GridItem.TryGetPattern(out var item))
-                {
-                    if (candidate.Properties.FrameworkId.ValueOrDefault == "WPF" &&
-                        candidate.Properties.ClassName.ValueOrDefault == "DataGridDetailsPresenter") continue;
-                    return null;
-                }
-                if (!item.Column.TryGetValue(out var col) || col < 0 ||
-                    !item.Row.TryGetValue(out var index) || index < 0 || index != row.LogicalIndex ||
-                    !item.ContainingGrid.TryGetValue(out var container) || container is null ||
-                    !MatchesOwnedGrid(container, gridId, scope) || !OwnsGestureAncestry(candidate, element, scope, passive: false))
-                    return null;
-                var actual = CellKey(candidate, col, columns, headers);
-                if (actual != column) continue;
-                if (cell is not null) return null;
-                cell = new(candidate, actual, col, NativeUiInvokeCommand.ReadRuntimeId(candidate), ReadCellText(candidate, scope));
+                if (candidate.Properties.FrameworkId.ValueOrDefault == "WPF" &&
+                    candidate.Properties.ClassName.ValueOrDefault == "DataGridDetailsPresenter") continue;
+                return null;
             }
-            if (cell is null) return null;
+            if (!item.Column.TryGetValue(out var col) || col < 0 ||
+                !item.Row.TryGetValue(out var index) || index < 0 || index != row.LogicalIndex ||
+                !item.ContainingGrid.TryGetValue(out var container) || container is null ||
+                !MatchesOwnedGrid(container, gridId, scope) || !OwnsGestureAncestry(candidate, element, scope, passive: false))
+                return null;
+            var actual = CellKey(candidate, col, columns, headers);
+            if (column is not null && actual != column) continue;
+            if (cell is not null) return null;
+            if (column is null && expected?.Cell is { } originalCell && !originalCell.Element.Equals(candidate)) continue;
+            var bound = new GestureCell(candidate, actual, col, NativeUiInvokeCommand.ReadRuntimeId(candidate),
+                ReadCellText(candidate, scope));
+            if (column is null)
+            {
+                if (PinTarget(bound) is { } admitted) return admitted;
+                continue;
+            }
+            cell = bound;
         }
+        return cell is null ? null : PinTarget(cell);
 
-        var target = cell?.Element ?? element;
-        if (!target.Properties.IsEnabled.TryGetValue(out var enabled) || !enabled || ProviderReportsOffscreen(target) ||
-            !target.Properties.BoundingRectangle.TryGetValue(out var rect) || rect.Width <= 0 || rect.Height <= 0 ||
-            !grid.Properties.BoundingRectangle.TryGetValue(out var viewport)) return null;
-        var intersection = Rectangle.Intersect(rect, viewport);
-        if (intersection.Width <= 0 || intersection.Height <= 0) return null;
-        var bounds = new Rect(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        var dpi = checked((int)GetDpiForWindow(hwnd));
-        if (dpi <= 0) return null;
-        if (expected is not null)
+        GestureTarget? PinTarget(GestureCell? targetCell)
         {
-            if (!expected.Row.Match.Element.Equals(element) || !expected.Row.Id.AsSpan().SequenceEqual(row.Id) ||
-                expected.Row.LogicalIndex != row.LogicalIndex || !SameOwnedVisibilityRow(expected.Row.Match.Row, row.Match.Row) ||
-                IntValue(expected.Row.Match.Row["index"]) != IntValue(row.Match.Row["index"]) ||
-                !SameCell(expected.Cell, cell) || expected.Bounds != bounds || expected.Dpi != dpi) return null;
-            return TryPoint(expected.Screen);
-        }
-        if (target.TryGetClickablePoint(out var clickable) && TryPoint(new Point(clickable.X, clickable.Y)) is { } provider)
-            return provider;
-        return TryPoint(new Point(intersection.Left + intersection.Width / 2, intersection.Top + intersection.Height / 2));
+            var target = targetCell?.Element ?? element;
+            if (!target.Properties.IsEnabled.TryGetValue(out var enabled) || !enabled || ProviderReportsOffscreen(target) ||
+                !target.Properties.BoundingRectangle.TryGetValue(out var rect) || rect.Width <= 0 || rect.Height <= 0 ||
+                !grid.Properties.BoundingRectangle.TryGetValue(out var viewport)) return null;
+            var intersection = Rectangle.Intersect(rect, viewport);
+            if (intersection.Width <= 0 || intersection.Height <= 0) return null;
+            var bounds = new Rect(rect.Left, rect.Top, rect.Right, rect.Bottom);
+            var dpi = checked((int)GetDpiForWindow(hwnd));
+            if (dpi <= 0) return null;
+            if (expected is not null &&
+                (!expected.Row.Match.Element.Equals(element) || !expected.Row.Id.AsSpan().SequenceEqual(row.Id) ||
+                 expected.Row.LogicalIndex != row.LogicalIndex || !SameOwnedVisibilityRow(expected.Row.Match.Row, row.Match.Row) ||
+                 IntValue(expected.Row.Match.Row["index"]) != IntValue(row.Match.Row["index"]) ||
+                 !SameCell(expected.Cell, targetCell) || expected.Bounds != bounds || expected.Dpi != dpi)) return null;
 
-        GestureTarget? TryPoint(Point screen)
-        {
-            if (!intersection.Contains(screen.X, screen.Y) || Pin(hwnd, pid, screen) is not { } receiver ||
-                expected is not null && expected.Receiver != receiver) return null;
-            var hit = target.Automation.FromPoint(new System.Drawing.Point(screen.X, screen.Y));
-            if (hit is null || !OwnsGestureAncestry(hit, target, scope, passive: true,
-                allowCell: cell is null ? IsRowCell : null)) return null;
-            var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
-            if (expected is not null && (!expected.Hit.Equals(hit) || !expected.HitId.AsSpan().SequenceEqual(hitId))) return null;
-            return new(row, cell, hit, hitId, screen, bounds, receiver, dpi);
+            if (doubleClick)
+            {
+                if (rect.Width < 4 || rect.Height < 4) return null;
+                var center = new Point(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2);
+                if (TryPoint(center) is not { } pinned) return null;
+                // Raw hits across the cell's interior reject a viewport clip hidden by the outer Grid bounds.
+                return ReceivesInset(new Point(rect.Left + 1, center.Y)) && ReceivesInset(new Point(rect.Right - 2, center.Y)) &&
+                    ReceivesInset(new Point(center.X, rect.Top + 1)) && ReceivesInset(new Point(center.X, rect.Bottom - 2))
+                    ? pinned : null;
+
+                bool ReceivesInset(Point p) => intersection.Contains(p.X, p.Y) &&
+                    Pin(hwnd, pid, p) == pinned.Receiver && OwnedCellHit(p) is not null;
+            }
+            if (expected is not null) return TryPoint(expected.Screen);
+            if (target.TryGetClickablePoint(out var clickable) && TryPoint(new Point(clickable.X, clickable.Y)) is { } provider)
+                return provider;
+            return TryPoint(new Point(intersection.Left + intersection.Width / 2, intersection.Top + intersection.Height / 2));
+
+            AutomationElement? OwnedCellHit(Point screen)
+            {
+                var hit = target.Automation.FromPoint(new System.Drawing.Point(screen.X, screen.Y));
+                return hit is not null && OwnsGestureAncestry(hit, target, scope, passive: true,
+                    allowCell: targetCell is null ? IsRowCell : null) ? hit : null;
+            }
+
+            GestureTarget? TryPoint(Point screen)
+            {
+                if (!intersection.Contains(screen.X, screen.Y) || Pin(hwnd, pid, screen) is not { } receiver ||
+                    expected is not null && (expected.Receiver != receiver || expected.Screen != screen) ||
+                    OwnedCellHit(screen) is not { } hit) return null;
+                var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
+                if (expected is not null && (!expected.Hit.Equals(hit) || !expected.HitId.AsSpan().SequenceEqual(hitId))) return null;
+                return new(row, targetCell, hit, hitId, screen, bounds, receiver, dpi);
+            }
         }
 
         bool IsRowCell(AutomationElement candidate) =>
@@ -154,14 +184,16 @@ public static partial class GridCommands
             case "double_click_row":
                 payload["click_kind"] = "double";
                 payload["double_clicked"] = true;
+                payload["pointer_submitted"] = true;
+                payload["application_delivery_confirmed"] = false;
                 result["doubleClicked"] = true;
                 break;
             default: result["clicked"] = true; break;
         }
         payload["click_result"] = result;
-        if (target.Cell is { } cell)
+        if (target.Cell is { } cell && request["column"] is { } requestedColumn)
         {
-            payload["column"] = request["column"]!.DeepClone();
+            payload["column"] = requestedColumn.DeepClone();
             payload["actual_column"] = cell.Name;
         }
         return payload;

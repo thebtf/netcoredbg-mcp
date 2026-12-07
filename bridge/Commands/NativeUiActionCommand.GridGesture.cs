@@ -179,7 +179,7 @@ internal sealed partial class NativeUiActionCommand
         witness["rowIdentityDigest"] = GestureIdentityDigest(row.Match.Row);
         witness["column"] = target.Cell is { } cell ? new JsonObject
         {
-            ["requested"] = args["column"]!.DeepClone(), ["actual"] = cell.Name,
+            ["requested"] = args["column"]?.DeepClone(), ["actual"] = cell.Name,
             ["gridColumn"] = cell.Index, ["cellRuntimeId"] = JsonSerializer.SerializeToNode(cell.Id),
         } : null;
         witness["point"] = new JsonObject { ["x"] = target.Screen.X, ["y"] = target.Screen.Y };

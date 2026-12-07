@@ -190,6 +190,20 @@ def verified_delivery(action, index, column, before, after, nonce, *, signed):
                 all(event["selectionChanges"] == grid(before)["selectionChanges"] and
                     event["selected"] == grid(before)["selectedRowNames"] for event in [*prefix, downs[0]]),
                 "the original row did not become visible before the double click without a selection write")
+        bounds = requested_cell["bounds"] if requested_cell is not None else None
+        require(bounds is not None and bounds["left"] < point[0] < bounds["right"] - 1 and
+                bounds["top"] < point[1] < bounds["bottom"] - 1,
+                "the double click did not land in the original cell interior")
+        after_first_down = changes[changes.index(downs[0]) + 1:]
+        require(not any(event["kind"] == "scroll" for event in after_first_down),
+                "the viewport moved after the first down")
+        selection = [event for event in after_first_down if event["kind"] == "selection"]
+        chosen = [initial["name"]]
+        count = grid(before)["selectionChanges"] + 1
+        require(len(selection) == 1 and selection[0]["selected"] == chosen and
+                selection[0]["selectionChanges"] == count and grid(after)["selectedRowNames"] == chosen and
+                grid(after)["selectionChanges"] == count,
+                "the final selection was not one transition to the original item")
     return {"row": index, "column": column, "point": list(point), "signed": signature}
 
 
@@ -213,8 +227,12 @@ def require_reply(reply, observed, *, native):
                 result.get("row_index") == result.get("row", {}).get("index"), "public result named a different logical row")
     if action == "double_click_row":
         reveal = result.get("ensure_visible_result", {})
-        require(reveal.get("status") == "PASS" and reveal.get("already_visible") is not True,
-                "public double click did not report its verified opt-in reveal")
+        require(reveal.get("status") == "PASS" and reveal.get("already_visible") is not True and
+                reveal.get("scroll_item_used") is True,
+                "public double click did not report the opt-in row alignment")
+        if native:
+            require(result.get("pointer_submitted") is True and result.get("application_delivery_confirmed") is False,
+                    "public result confused input submission with application delivery")
 
 
 def observed_case(reply, row_index, column, before, after, nonce, *, native):

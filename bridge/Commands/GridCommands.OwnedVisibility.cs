@@ -24,7 +24,7 @@ public static partial class GridCommands
 
     private static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
         Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow,
-        bool allowMovement = true, Func<bool>? connected = null)
+        bool allowMovement = true, Func<bool>? connected = null, bool alignRevealedRow = false)
     {
         dispatched = false;
         visibleRow = null;
@@ -116,7 +116,9 @@ public static partial class GridCommands
             RowMatch ConfirmTarget() => RefreshTarget(targetBinding);
             var target = attempted ? ConfirmAfterEffect(ConfirmTarget) : ConfirmTarget();
             phase = "scroll_item_pattern";
-            var usedScrollItem = !OwnedVisibilityIntersects(grid, target.Element) && target.Element.Patterns.ScrollItem.TryGetPattern(out _);
+            // Focus on a clipped WPF cell can scroll the row between the two mouse downs.
+            var usedScrollItem = (alignRevealedRow || !OwnedVisibilityIntersects(grid, target.Element)) &&
+                target.Element.Patterns.ScrollItem.TryGetPattern(out _);
             if (usedScrollItem)
             {
                 ObserveSelection();

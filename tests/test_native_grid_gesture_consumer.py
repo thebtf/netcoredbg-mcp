@@ -56,8 +56,9 @@ def packets(*kinds):
              "right": kind == "right-down", "control": False} for i, kind in enumerate(kinds, 1)]
 
 
-def event(kind, detail, *, selection=1):
-    return {"kind": kind, "detail": detail, "selectionChanges": selection, "selected": ["Virtual row 2"]}
+def event(kind, detail, *, selection=1, selected=None):
+    return {"kind": kind, "detail": detail, "selectionChanges": selection,
+            "selected": ["Virtual row 2"] if selected is None else selected}
 
 
 def at_cell(observation, index, name):
@@ -77,12 +78,17 @@ def down(item, cell, click_count, button):
     ("client-map", "coordinates"), ("other-process", "wrong origin"), ("already-visible", "already present"),
     ("no-scroll", "without a selection write"), ("early-selection", "without a selection write"),
     ("wrong-cell", "different cell"), ("replacement-item", "wrong original WPF"), ("wpf-no-double", "requested gesture"),
+    ("wrong-final-selection", "final selection"), ("no-selection-transition", "final selection"),
+    ("scroll-after-first-down", "viewport moved after the first down"),
 ])
 def test_replayed_double_requires_actual_signed_packets_original_cell_and_scroll(second_kind, corruption, failure):
     before, after = sample(1), sample(2, realized=True)
     item, cell = at_cell(after, 120, "Name")
+    chosen = ["Virtual row 120"]
+    after["virtualGrid"].update(selectedRowNames=chosen, selectionChanges=2)
     trace = [event("scroll", {"offset": 120}), event("row-120-visible", deepcopy(item)),
              down(item, cell, 1, "Left"), down(item, cell, 2, "Left")]
+    trace[3].update(selectionChanges=2, selected=chosen)
     packets_received = packets("left-down", "left-up", second_kind, "left-up")
     if corruption == "extra-pair":
         packets_received = packets("left-down", "left-up", second_kind, "left-up", "left-down", "left-up")
@@ -106,6 +112,13 @@ def test_replayed_double_requires_actual_signed_packets_original_cell_and_scroll
         item["itemId"] += 1
     elif corruption == "wpf-no-double":
         trace[3]["detail"]["clickCount"] = 1
+    elif corruption == "wrong-final-selection":
+        after["virtualGrid"]["selectedRowNames"] = ["Virtual row 121"]
+    elif corruption == "scroll-after-first-down":
+        trace.insert(3, event("scroll", {"offset": 121}, selection=2, selected=chosen))
+    if corruption != "no-selection-transition":
+        trace.insert(next(i for i, entry in enumerate(trace) if entry["kind"] == "down") + 1,
+                     event("selection", None, selection=2, selected=chosen))
     after["virtualGrid"]["gestures"]["events"] = trace
     after["pointer"].update(lastSequence=len(packets_received), packets=packets_received)
     args = "double_click_row", 120, "Name", before, after, NONCE

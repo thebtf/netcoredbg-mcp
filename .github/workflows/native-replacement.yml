@@ -2283,7 +2283,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridViewportStopsAtTheFirstStaleScopeOrDisconnectedEffect'
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridViewportStopsAtTheFirstStaleScopeOrDisconnectedEffect|FullyQualifiedName~DoubleClickWithoutAColumnStillRequiresAnExactCellInterior|FullyQualifiedName~GridGestureReturnsBothReleasedClickFlags'
           python -m tests.native_grid_gesture_consumer --remaining
 
       - name: Retain original Grid gesture observations and wires

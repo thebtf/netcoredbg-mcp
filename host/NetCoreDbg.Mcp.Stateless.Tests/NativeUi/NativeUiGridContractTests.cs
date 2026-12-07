@@ -169,6 +169,31 @@ public sealed class NativeUiGridContractTests
     }
 
     [Theory]
+    [InlineData("column", "null")]
+    [InlineData("column", "{\"requested\":null,\"actual\":\"Name\",\"gridColumn\":0,\"cellRuntimeId\":[]}")]
+    [InlineData("point", "{\"x\":262,\"y\":461}")]
+    [InlineData("targetBounds", "{\"left\":261,\"top\":471,\"right\":546,\"bottom\":473}")]
+    public void DoubleClickWithoutAColumnStillRequiresAnExactCellInterior(string key, string changed)
+    {
+        var contract = Host.GetType("FlaUIBridge.Commands.NativeUiGridContract", throwOnError: true)!;
+        var valid = contract.GetMethod("ValidGestureWitness", Static)!.CreateDelegate<Func<JsonObject, JsonObject, bool, bool>>();
+        var request = JsonNode.Parse("""
+            {"hwnd":81,"expectedTarget":{"rootRuntimeId":[42]},"selector":{"action":"double_click_row","row_index":120}}
+            """)!.AsObject();
+        var witness = JsonNode.Parse("""
+            {"gesture":"double_click_row","selectedHwnd":81,"rootRuntimeId":[42],"searchRootRuntimeId":[43],"gridRuntimeId":[44],
+             "rowRuntimeId":[45],"logicalIndex":120,"visibleOrdinal":3,
+             "rowIdentityDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "column":{"requested":null,"actual":"Name","gridColumn":0,"cellRuntimeId":[46]},
+             "point":{"x":403,"y":472},"targetBounds":{"left":261,"top":460,"right":546,"bottom":484},
+             "windowBounds":{"left":255,"top":400,"right":690,"bottom":550},"dpi":96,"hitRuntimeId":[47],"receiverHwnd":81}
+            """)!.AsObject();
+        Assert.True(valid(witness, request, false));
+        witness[key] = JsonNode.Parse(changed);
+        Assert.False(valid(witness, request, false));
+    }
+
+    [Theory]
     [InlineData("select_range")]
     [InlineData("select_row")]
     [InlineData("ensure_visible")]
@@ -273,6 +298,8 @@ public sealed class NativeUiGridContractTests
         Assert.Equal(kind, (string?)payload["click_kind"]);
         Assert.True((bool?)payload[topFlag]);
         Assert.True(JsonNode.DeepEquals(expectedClick, payload["click_result"]));
+        Assert.Equal(action == "double_click_row" ? true : (bool?)null, (bool?)payload["pointer_submitted"]);
+        Assert.Equal(action == "double_click_row" ? false : (bool?)null, (bool?)payload["application_delivery_confirmed"]);
     }
 
     [Theory]
