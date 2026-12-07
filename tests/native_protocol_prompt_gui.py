@@ -14,7 +14,10 @@ from pathlib import Path
 import psutil
 
 from .native_inspection_runner import top_fixture_frame
-from .native_pattern_actions_consumer import FIELDS, PatternOracle, require_effect
+from .native_pattern_actions_consumer import (
+    BRANCH, FIELDS, LIST, RANGE, TOGGLE, PatternOracle, item_automation_id,
+    primary_selection_observation, require_effect, require_receiver, toggle_result,
+)
 from .native_protocol_prompt_exception import MISTAKES, console_text, stop
 from .native_provider_evidence import original_tool_pairs
 from .native_replacement_verify import load, require, save, sha256
@@ -602,7 +605,7 @@ def require_invoke_cleanup(processes, terminal, final_observation):
     require(drained(processes), "WPF prompt processes did not exit naturally")
     settled = terminal["observation"]
     require(all(final_observation.get(key) == settled[key] for key in ("pid", "processStartTicks", "seq", "patternControls")),
-            "the final WPF observation changed after the invoke sample")
+            "the final WPF observation changed after the terminal sample")
     main, decoy = terminal["window"], terminal["decoyWindow"]
     require(processes["decoy"]["pid"] == decoy["pid"] != processes["peer"]["pid"] != main["pid"],
             "cleanup belonged to a different peer or decoy")
@@ -611,26 +614,34 @@ def require_invoke_cleanup(processes, terminal, final_observation):
                     for item in processes[role]["inventory"]), f"{role} cleanup missed the sampled lifetime")
 
 
-def run_wpf_invoke():
+def wpf_prompt_capture(case, tools, journey):
     env = os.environ
-    require(env.get("PARITY_STATE_CASE") == "prompt-wpf-invoke", "wrong hosted prompt invoke selection")
-    run("NCD-043", ("ui_invoke",), wpf_invoke_journey, profiles=("primary",), frameworks=("wpf",))
+    require(env.get("PARITY_STATE_CASE") == case, "wrong hosted WPF prompt selection")
+    run("NCD-043", tools, journey, profiles=("primary",), frameworks=("wpf",))
     scratch = Path(env["PARITY_SCRATCH"]).resolve(strict=True)
     output = scratch / "read-diagnostic"
     program = scratch / "ProviderAttachFixture/ProviderAttachFixture.dll"
     stamp = load(output / "identity.json")
-    expected = {"card": "NCD-043", "scope": "owned-reads", "journey": "prompt-wpf-invoke",
+    expected = {"card": "NCD-043", "scope": "owned-reads", "journey": case,
                 "sourceSha": env["GITHUB_SHA"], "runId": int(env["GITHUB_RUN_ID"]),
                 "attempt": int(env["GITHUB_RUN_ATTEMPT"]), "jobId": int(env["PARITY_JOB_ID"]),
                 "requestedProfiles": ["primary"], "requestedReferenceFrameworks": ["wpf"],
                 "fixtureDigests": {"wpf": sha256(program)}}
-    require(all(stamp.get(key) == value for key, value in expected.items()), "prompt invoke evidence belongs to another run")
+    require(all(stamp.get(key) == value for key, value in expected.items()), "WPF prompt evidence belongs to another run")
     for side in ("reference", "candidate"):
         label = f"wpf-{side}"
         frames = load(output / f"{label}-wire.json")
         with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as journal:
             samples = [json.loads(line) for line in journal]
         oracle = scratch / "installed-read" / f"primary-wpf-{side}" / "fixture"
+        yield side, output, stamp, frames, samples, program, oracle
+
+
+def run_wpf_invoke():
+    for side, output, stamp, frames, samples, program, oracle in wpf_prompt_capture(
+        "prompt-wpf-invoke", ("ui_invoke",), wpf_invoke_journey,
+    ):
+        label = f"wpf-{side}"
         binding, _ = replay_wpf_invoke(frames, samples, program, INVOKE_SOURCE, oracle)
         terminal = next(sample for sample in samples if sample["label"] == INVOKE_LABELS[-1])
         require_invoke_cleanup(load(output / f"{label}-processes.json"), terminal,
@@ -638,16 +649,288 @@ def run_wpf_invoke():
         save(output / f"{label}-prompt-invoke.json", {"identity": stamp, "binding": binding})
 
 
+PROVIDER_CASE = "prompt-wpf-provider"
+RANGE_HEADING = "### Worked example B: Set slider value with out-of-range handling"
+PROVIDER_EXAMPLES = (
+    ("toggle", "ui_toggle", 'ui_toggle(automation_id="chkEnabled")', "| Toggle checkbox | ",
+     {"automation_id": TOGGLE}),
+    ("expand", "ui_expand", 'ui_expand(automation_id="CharactersTreeRoot")', "| Expand tree node | ",
+     {"automation_id": BRANCH}),
+    ("collapse", "ui_collapse", 'ui_collapse(automation_id="CharactersTreeRoot")', "| Collapse tree node | ",
+     {"automation_id": BRANCH}),
+    ("select", "ui_select_items", 'ui_select_items(automation_id="grid", indices=[0,1,2])', "| Select rows | ",
+     {"automation_id": LIST, "indices": [0, 1, 2]}),
+    ("in-range", "ui_set_value", 'ui_set_value(automation_id="DurationSlider", value=75.0)', "result = ",
+     {"automation_id": RANGE, "value": 3.5}),
+    ("out-of-range", "ui_set_value", 'ui_set_value(automation_id="DurationSlider", value=200.0)', "result = ",
+     {"automation_id": RANGE, "value": 11}),
+)
+PROVIDER_TOOLS = tuple(dict.fromkeys(tool for _, tool, *_ in PROVIDER_EXAMPLES))
+PROVIDER_LABELS = ("wpf-provider-ready", "wpf-provider-qualified", *(
+    f"wpf-provider-after-{action}" for action, *_ in PROVIDER_EXAMPLES
+))
+PROVIDER_PROBES = (
+    *(({"automation_id": ident}, ident, control, pattern) for ident, control, pattern in (
+        (TOGGLE, "CheckBox", "Toggle"), (BRANCH, "TreeItem", "ExpandCollapse"),
+        (RANGE, "Slider", "RangeValue"),
+    )),
+    *(({"name": f"Pattern item {index}", "control_type": "ListItem", "root_id": LIST},
+       item_automation_id("wpf", index), "ListItem", "SelectionItem") for index in range(3)),
+)
+
+
+def provider_anchors(exchange):
+    lines, title = console_text(exchange, DEBUG_GUI_PROMPT, "# Debugging WPF / Avalonia / WinForms Apps")
+
+    def locate(heading, prefix, literal):
+        require(lines.count(heading) == 1 and lines.index(heading) > title, f"missing or duplicated {heading}")
+        start = lines.index(heading) + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].startswith(("## ", "### "))), len(lines))
+        expected = prefix + literal
+        matches = [i for i in range(start, end) if lines[i] == expected or
+                   (prefix.startswith("| ") and lines[i].startswith((expected + " |", expected + " — ")))]
+        require(len(matches) == 1, f"missing, altered or duplicated {literal} in {heading}")
+        index, = matches
+        return {"promptRequestId": exchange["request"]["id"], "messageIndex": 0,
+                "heading": heading, "line": index + 1, "column": len(prefix) + 1,
+                "renderedLine": lines[index], "sourceLiteral": literal}
+
+    bindings = {}
+    for action, tool, literal, prefix, arguments in PROVIDER_EXAMPLES:
+        heading = RANGE_HEADING if prefix == "result = " else INVOKE_HEADING
+        anchors = [locate(heading, prefix, literal)]
+        if action == "in-range":
+            anchors.append(locate(INVOKE_HEADING, "| Set slider value | ", literal))
+        bindings[action] = {"tool": tool, "arguments": arguments, "anchors": anchors}
+    pending = [locate(INVOKE_HEADING, prefix, literal) for prefix, literal in (
+        ("| Read clipboard | ", "ui_clipboard_read()"), ("| Write clipboard | ", 'ui_clipboard_write(text="hello")'),
+    )]
+    return bindings, pending
+
+
+def provider_launch(program, oracle):
+    launch = winforms_launch(program, oracle)
+    launch["env"].update(NATIVE_DISCOVERY_PATTERNS="1", NATIVE_DISCOVERY_PATTERN_EDGES="1")
+    return launch
+
+
+def require_provider_probe(reply, expected):
+    arguments, ident, control, pattern = expected
+    body = reply.body
+    require(reply.name == "ui_find_element" and reply.arguments == arguments and reply.error is None
+            and body.get("found") is True and body.get("automationId") == ident and body.get("controlType") == control
+            and ("name" not in arguments or body.get("name") == arguments["name"])
+            and isinstance(body.get("patterns"), list) and pattern in body["patterns"],
+            f"unqualified {ident}/{pattern}; refusing possible physical input")
+
+
+def require_provider_controls(sample):
+    controls = sample["observation"]["patternControls"]
+    require(set(controls) == FIELDS | {"edges"}
+            and all(type(controls[key]) is int and controls[key] >= 0 for key in FIELDS if key.endswith("Count"))
+            and type(controls["checked"]) is bool and type(controls["expanded"]) is bool
+            and type(controls["value"]) in (int, float) and isinstance(controls["selected"], list)
+            and all(type(index) is int for index in controls["selected"]), "missing real provider receiver counters")
+    edges = controls["edges"]
+    require(isinstance(edges, dict) and all(type(edges.get(key)) is int and edges[key] == 0
+                                          for key in ("pointerDown", "keyDown")), "physical input reached the fixture")
+    return controls
+
+
+def require_provider_baseline(controls):
+    require(controls["checked"] is False and controls["expanded"] is False and controls["selected"] == []
+            and controls["value"] == 0 and all(controls[key] == 0 for key in FIELDS if key.endswith("Count")),
+            "the provider fixture was not in its unused initial state")
+
+
+def provider_effect(action, binding, reply, before, after, side):
+    tool, arguments = binding["tool"], binding["arguments"]
+    require(reply.name == tool and reply.arguments == arguments
+            and all(type(reply.arguments[key]) is type(value) for key, value in arguments.items())
+            and reply.error is None, f"incorrect literal binding or failed {action}: {reply.envelope}")
+    if action in ("toggle", "expand", "collapse"):
+        require_effect(before, after, tool)
+        if action == "toggle":
+            return toggle_result(reply.body, after)
+        result = {"expanded" if action == "expand" else "collapsed": True,
+                  "automation_id": BRANCH, "was_already": False}
+        require(reply.body.get("automation_id") == BRANCH and reply.body.get("was_already") is False
+                and reply.body.get("expanded" if action == "expand" else "collapsed") is True,
+                f"wrong {action} result: {reply.body}")
+        return result
+    if action == "select":
+        require(all(type(index) is int for index in reply.arguments["indices"]), "non-integer prompt selection index")
+        return primary_selection_observation(reply, before, after, arguments["indices"], "replace", side,
+                                             legacy_winforms=False)
+    accepted = action == "in-range"
+    result = {"set": accepted, "automation_id": RANGE, "minimum": 0, "maximum": 10}
+    result.update({"value": arguments["value"]} if accepted else {"reason": "value 11 out of range [0..10]"})
+    require(reply.body == result and reply.body["set"] is accepted, f"wrong range result: {reply.body}")
+    require_receiver(before, after, "value", "valueChangedCount", arguments["value"] if accepted else before["value"])
+    return result
+
+
+def require_provider_sample(sample, baseline, previous, sequence, digests):
+    raw, live = sample["observation"], sample["window"]
+    main = owned_window(raw, live)
+    require(live == baseline["window"] and raw["processStartTicks"] == baseline["observation"]["processStartTicks"]
+            and raw["seq"] == sequence and not raw["rejections"],
+            "missing fresh sample of the original WPF lifetime")
+    require_live_identity(live, main["pid"], main["windows"]["main"]["hwnd"], main["started"])
+    require(all(sample.get(key) == digest for key, digest in digests.items()), "WPF fixture bytes changed")
+    seq, foreign = sample["decoy"]
+    require(seq == sequence and foreign["seq"] == foreign["sampledSeq"] == seq
+            and foreign["exitRequested"] is False and sample["decoyWindow"] == baseline["decoyWindow"],
+            "missing fresh sample of the original decoy lifetime")
+    require_foreign_window(foreign, main)
+    require_live_identity(sample["decoyWindow"], foreign["pid"], foreign["handle"], foreign["processStartTicks"])
+    for key, fields in (("events", {"activated", "focus", "key", "mouse", "invoke"}), ("childEvents", {"focus", "mouse"})):
+        counts = foreign.get(key)
+        require(isinstance(counts, dict) and set(counts) == fields
+                and all(type(value) is int and value >= 0 for value in counts.values()), "missing live decoy counters")
+    if previous is not None:
+        require_fresh_pair(previous["decoy"], sample["decoy"], main)
+        old = previous["decoy"][1]
+        require(old.keys() == foreign.keys() and all(old[key] == foreign[key] for key in old
+                if key not in ("seq", "sampledSeq")), "the decoy changed during a provider action")
+    return require_provider_controls(sample)
+
+
+def replay_wpf_provider(frames, witnesses, program, source, oracle, side):
+    samples = [row for row in witnesses if row.get("label") in PROVIDER_LABELS]
+    require(tuple(row["label"] for row in samples) == PROVIDER_LABELS, "missing WPF provider action brackets")
+    raw = [json.loads(row["text"]) for row in frames]
+
+    def position(message, direction):
+        index, = [i for i, row in enumerate(raw) if row == message and frames[i]["direction"] == direction]
+        return index
+
+    render, = [row for i, row in enumerate(raw) if frames[i]["direction"] == "sent" and row.get("method") == "prompts/get"]
+    rendered, = [row for i, row in enumerate(raw) if frames[i]["direction"] == "received" and row.get("id") == render["id"]]
+    bindings, pending = provider_anchors({"request": render, "response": rendered})
+    calls = []
+    positions = []
+    for pair in original_tool_pairs(frames).values():
+        request, response = pair["request"], pair["response"]
+        params = request["params"]
+        calls.append(Call(params["name"], params["arguments"], request, response))
+        positions.append((position(request, "sent"), position(response, "received")))
+    expected = ("start_debug", *("ui_find_element" for _ in PROVIDER_PROBES),
+                *(binding["tool"] for binding in bindings.values()), "stop_debug")
+    require(tuple(reply.name for reply in calls) == expected, "missing or extra WPF provider calls")
+    counts = [sample["frameCount"] for sample in samples]
+    require(position(render, "sent") < position(rendered, "received") < positions[0][0] < positions[0][1] < counts[0]
+            and counts[-1] <= positions[-1][0] < positions[-1][1] < len(frames),
+            "the render, launch and stop did not bracket the WPF provider journey")
+    launch, stopped = calls[0], calls[-1]
+    require(launch.arguments == provider_launch(program, oracle) and launch.error is None
+            and launch.body.get("success") is True and stopped.arguments == {} and stopped.error is None
+            and stopped.body.get("success") is True and stopped.envelope.get("state") == "idle",
+            "the original launch/stop did not establish and retire the provider session")
+    first_action = 1 + len(PROVIDER_PROBES)
+    next_frame = counts[0]
+    for i, expected_probe in enumerate(PROVIDER_PROBES, 1):
+        sent, received = positions[i]
+        require(next_frame <= sent < received < counts[1], "provider qualification was not complete before mutation")
+        require_provider_probe(calls[i], expected_probe)
+        next_frame = received + 1
+
+    digests = {"programSha256": sha256(program), "sourceSha256": sha256(source)}
+    controls = [require_provider_sample(sample, samples[0], samples[i - 1] if i else None, i + 1, digests)
+                for i, sample in enumerate(samples)]
+    require_provider_baseline(controls[0])
+    require(controls[1] == controls[0], "provider probes affected the fixture")
+    for i, (action, binding) in enumerate(bindings.items(), 1):
+        offset = first_action + i - 1
+        sent, received = positions[offset]
+        require(counts[i] <= sent < received < counts[i + 1], f"missing receiver chronology for {action}")
+        reply = calls[offset]
+        before, after = controls[i:i + 2]
+        facts = provider_effect(action, binding, reply, before, after, side)
+        binding.update(toolRequestId=reply.request["id"], params=reply.request["params"],
+                       beforeSeq=samples[i]["observation"]["seq"], afterSeq=samples[i + 1]["observation"]["seq"],
+                       effect=facts)
+    return {"actions": bindings, "pendingClipboard": pending,
+            "qualificationRequestIds": [reply.request["id"] for reply in calls[1:first_action]]}, samples[-1]
+
+
+async def wpf_provider_journey(wire, program, oracle_dir, decoy_dir, framework, side):
+    require(framework == "wpf", "the prompt provider witness requires ProviderAttachFixture")
+    plan, _ = provider_anchors(await wire.call("prompts/get", DEBUG_GUI_PROMPT))
+    launch = await call(wire, "start_debug", provider_launch(program, oracle_dir))
+    require(launch.error is None and launch.body.get("success") is True, "the installed WPF fixture did not start")
+    oracle, decoy = PatternOracle(oracle_dir, framework, edges=True), DecoyOracle(decoy_dir)
+    bound = await wait_for_phase(oracle, "main", required=("main",))
+    digests = {"programSha256": sha256(program), "sourceSha256": sha256(INVOKE_SOURCE)}
+    witnesses = []
+
+    async def witness():
+        raw = await oracle.snapshot(bound, wire.next_id)
+        foreign = await decoy.bracket()
+        index = len(witnesses)
+        sample = {"label": PROVIDER_LABELS[index], "frameCount": len(wire.frames), "observation": raw,
+                  "window": observe_window(raw), "decoy": foreign, "decoyWindow": observe_hwnd(foreign[1]["handle"]), **digests}
+        with (oracle_dir / "witnesses.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(sample) + "\n")
+        previous = witnesses[-1] if witnesses else None
+        witnesses.append(sample)
+        return require_provider_sample(sample, witnesses[0], previous, index + 1, digests)
+
+    initial = await witness()
+    require_provider_baseline(initial)
+    probes = []
+    for probe in PROVIDER_PROBES:
+        reply = await call(wire, "ui_find_element", probe[0])
+        require_provider_probe(reply, probe)
+        probes.append(reply)
+    current = await witness()
+    require(current == initial, "provider probes affected the fixture")
+    recorder = Recorder(framework, side)
+    recorder.record("tool:ui_find_element", "the required provider capabilities were qualified before mutation",
+                    {"capabilities": [{"automationId": ident, "controlType": control, "pattern": pattern}
+                                      for _, ident, control, pattern in PROVIDER_PROBES]}, probes)
+    results = {tool: [] for tool in PROVIDER_TOOLS}
+    for action, binding in plan.items():
+        reply = await call(wire, binding["tool"], binding["arguments"])
+        observed = await witness()
+        facts = provider_effect(action, binding, reply, current, observed, side)
+        results[reply.name].append((reply, facts))
+        current = observed
+    for tool, rows in results.items():
+        recorder.record(f"tool:{tool}", "rendered provider action confirmed by the owned WPF receiver",
+                        {"effects": [facts for _, facts in rows]}, [reply for reply, _ in rows])
+    return recorder
+
+
+def run_wpf_provider():
+    for side, output, stamp, frames, samples, program, oracle in wpf_prompt_capture(
+        PROVIDER_CASE, (*PROVIDER_TOOLS, "ui_find_element"), wpf_provider_journey,
+    ):
+        label = f"wpf-{side}"
+        proof, terminal = replay_wpf_provider(frames, samples, program, INVOKE_SOURCE, oracle, side)
+        require_invoke_cleanup(load(output / f"{label}-processes.json"), terminal,
+                               load(output / f"{label}-observation.json"))
+        closed = load(output / f"{label}-decoy.json")
+        decoy = terminal["decoy"][1]
+        require(closed.get("exitRequested") is True and closed.get("visible") is False
+                and all(closed.get(key) == decoy[key] for key in ("pid", "processStartTicks", "sampledSeq")),
+                "the sampled decoy did not acknowledge normal retirement")
+        save(output / f"{label}-prompt-provider.json", {"identity": stamp, **proof})
+
+
 def main():
     parser = argparse.ArgumentParser()
     selections = parser.add_mutually_exclusive_group()
     selections.add_argument("--winforms-navigation", action="store_true")
     selections.add_argument("--wpf-invoke", action="store_true")
+    selections.add_argument("--wpf-provider", action="store_true")
     args = parser.parse_args()
     if args.winforms_navigation:
         run("NCD-043", WINFORMS_TOOLS, winforms_journey, profiles=("primary",), frameworks=("winforms",))
     elif args.wpf_invoke:
         run_wpf_invoke()
+    elif args.wpf_provider:
+        run_wpf_provider()
     else:
         run("NCD-043", TOOLS, journey, profiles=("primary",), frameworks=("wpf",))
 

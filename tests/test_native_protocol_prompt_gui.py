@@ -458,3 +458,112 @@ def test_winforms_navigation_rejects_unbound_render_or_receiver(tmp_path, bad):
             witness["window"]["birth"] += 2
     with pytest.raises(ValueError):
         gui.replay_winforms(frames, witnesses, *paths)
+
+
+@pytest.fixture(params=["host/NetCoreDbg.Mcp.Host/NativePromptsContent.cs", "src/netcoredbg_mcp/prompts.py"])
+def provider_evidence(tmp_path, request):
+    frames, [seed, _], program, source, oracle = invoke_evidence(tmp_path)
+    prompt = (gui.SOURCE.parents[3] / request.param).read_text(encoding="utf-8")
+    title = "# Debugging WPF / Avalonia / WinForms Apps"
+    prompt = prompt[prompt.index(title):].split('"""', 1)[0]
+    exchange = prompt_exchange(prompt)
+    exchange["request"]["params"]["name"] = "debug-gui"
+    frames[1]["text"] = json.dumps(exchange["response"])
+    frames = frames[:2]
+    samples = []
+    controls = seed["observation"]["patternControls"]
+    controls["edges"] = {"pointerDown": 0, "keyDown": 0}
+
+    def tool(name, arguments, data, *, state="running"):
+        ident = len(frames) // 2 + 1
+        request = {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments}}
+        response = {"jsonrpc": "2.0", "id": ident, "result": {"structuredContent": {"state": state, "data": data}}}
+        frames.extend({"direction": direction, "text": json.dumps(message)}
+                      for direction, message in (("sent", request), ("received", response)))
+
+    def sample(label, **changes):
+        controls.update(changes)
+        row = copy.deepcopy(seed)
+        seq = len(samples) + 1
+        row.update(label=f"wpf-provider-{label}", frameCount=len(frames))
+        row["observation"].update(seq=seq, exitRequested=False, patternControls=copy.deepcopy(controls))
+        row["decoy"][0] = seq
+        row["decoy"][1].update(seq=seq, sampledSeq=seq)
+        samples.append(row)
+
+    tool("start_debug", gui.provider_launch(program, oracle), {"success": True})
+    sample("ready")
+    for args, ident, control, pattern in gui.PROVIDER_PROBES:
+        tool("ui_find_element", args, {"found": True, "automationId": ident, "controlType": control,
+                                       "name": args.get("name"), "patterns": [pattern]})
+    sample("qualified")
+    tool("ui_toggle", {"automation_id": "PatternToggle"}, {"toggled": True, "newState": "On",
+         "automationId": "PatternToggle", "name": "Pattern option", "controlType": "CheckBox"})
+    sample("after-toggle", checked=True, checkedCount=1)
+    tool("ui_expand", {"automation_id": "PatternBranch"},
+         {"expanded": True, "automation_id": "PatternBranch", "was_already": False})
+    sample("after-expand", expanded=True, expandedCount=1)
+    tool("ui_collapse", {"automation_id": "PatternBranch"},
+         {"collapsed": True, "automation_id": "PatternBranch", "was_already": False})
+    sample("after-collapse", expanded=False, collapsedCount=1)
+    tool("ui_select_items", {"automation_id": "PatternList", "indices": [0, 1, 2]},
+         {"selected": 3, "selected_count": 3, "automationId": "PatternList", "indices": [0, 1, 2],
+          "mode": "replace", "method": "SelectionItemPattern"})
+    sample("after-select", selected=[0, 1, 2], selectionChangedCount=3)
+    bounds = {"minimum": 0, "maximum": 10, "automation_id": "PatternRange"}
+    tool("ui_set_value", {"automation_id": "PatternRange", "value": 3.5}, {**bounds, "set": True, "value": 3.5})
+    sample("after-in-range", value=3.5, valueChangedCount=1)
+    tool("ui_set_value", {"automation_id": "PatternRange", "value": 11},
+         {**bounds, "set": False, "reason": "value 11 out of range [0..10]"})
+    sample("after-out-of-range")
+    tool("stop_debug", {}, {"success": True}, state="idle")
+    return frames, samples, program, source, oracle, "reference"
+
+
+def test_wpf_provider_replays_one_batch_and_one_in_range_call(provider_evidence):
+    proof, _ = gui.replay_wpf_provider(*provider_evidence)
+    actions = proof["actions"]
+    lines = json.loads(provider_evidence[0][1]["text"])["result"]["messages"][0]["content"]["text"].splitlines()
+    for action in actions.values():
+        for anchor in action["anchors"]:
+            assert anchor["promptRequestId"] == 1 and anchor["messageIndex"] == 0
+            assert lines[anchor["line"] - 1][anchor["column"] - 1:].startswith(anchor["sourceLiteral"])
+    assert actions["select"]["params"]["arguments"] == {"automation_id": "PatternList", "indices": [0, 1, 2]}
+    assert actions["select"]["effect"]["selected"] == [0, 1, 2]
+    slider = actions["in-range"]
+    assert [anchor["heading"] for anchor in slider["anchors"]] == [gui.RANGE_HEADING, gui.INVOKE_HEADING]
+    assert {anchor["sourceLiteral"] for anchor in slider["anchors"]} == {'ui_set_value(automation_id="DurationSlider", value=75.0)'}
+    assert slider["toolRequestId"] != actions["out-of-range"]["toolRequestId"]
+    assert [row["sourceLiteral"] for row in proof["pendingClipboard"]] == ["ui_clipboard_read()", 'ui_clipboard_write(text="hello")']
+
+
+@pytest.mark.parametrize("damage", ["row-id", "row-pattern", "explicit-mode", "partial-selection", "range-write",
+                                    "pointer", "key", "decoy", "wrong-window", "missing-stop", "missing-range-alias"])
+def test_wpf_provider_rejects_unqualified_or_unobserved_actions(provider_evidence, damage):
+    frames, samples, *_ = provider_evidence
+    if damage in ("row-id", "row-pattern"):
+        row = json.loads(frames[15]["text"])
+        body = row["result"]["structuredContent"]["data"]
+        body.update({"automationId": "PatternItem1"} if damage == "row-id" else {"patterns": []})
+        frames[15]["text"] = json.dumps(row)
+    elif damage == "explicit-mode":
+        request = json.loads(frames[22]["text"])
+        request["params"]["arguments"]["mode"] = "replace"
+        frames[22]["text"] = json.dumps(request)
+    elif damage == "partial-selection":
+        samples[5]["observation"]["patternControls"]["selected"] = [0, 1]
+    elif damage == "range-write":
+        samples[-1]["observation"]["patternControls"]["valueChangedCount"] += 1
+    elif damage in ("pointer", "key"):
+        samples[5]["observation"]["patternControls"]["edges"][f"{damage}Down"] = 1
+    elif damage == "decoy":
+        samples[5]["decoy"][1]["events"]["key"] += 1
+    elif damage == "wrong-window":
+        samples[5]["window"]["birth"] += 5
+    elif damage == "missing-stop":
+        del frames[-2:]
+    elif damage == "missing-range-alias":
+        frames[1]["text"] = frames[1]["text"].replace("| Set slider value |", "| Removed example |")
+    with pytest.raises(ValueError):
+        gui.replay_wpf_provider(*provider_evidence)
