@@ -12,8 +12,9 @@ from . import native_protocol_active as active
 from .native_inspection_runner import data
 from .native_install_runner import require, sha256
 from .native_instrumentation_runner import terminal_continue_reply
+from .native_protocol_content import INVESTIGATE_QUERY_NEW
 from .native_protocol_prompt_examples import same_source
-from .native_protocol_prompt_exception import console_examples, locals_reference, observe_exit, require_exit, stop
+from .native_protocol_prompt_exception import console_examples, console_text, locals_reference, observe_exit, require_exit, stop
 
 FIXTURE = "NativePromptQueryApp"
 CASE = "literal-query"
@@ -32,8 +33,14 @@ SQL = re.compile(
 
 def prompt_binding(exchange):
     header = "# Investigation Plan: slow database query\n\nApp type: console\n\n## Performance Issue Investigation"
-    anchor = console_examples(exchange, PROMPT, header, ((HEADING, (LITERAL,)),))["evaluate_expression"]
-    require(anchor["renderedLine"] == LITERAL + "  # N+1 query?", "The rendered query example changed")
+    lines, start = console_text(exchange, PROMPT, header)
+    if INVESTIGATE_QUERY_NEW in "\n".join(lines[start:]):
+        anchors = console_examples(exchange, PROMPT, header, ((HEADING, ("get_variables(variables_reference=...)",)),))
+        anchor = anchors["get_variables"]
+        require(not any(line.startswith(LITERAL) for line in lines[start:]), "The corrected guide still invokes the query")
+    else:
+        anchor = console_examples(exchange, PROMPT, header, ((HEADING, (LITERAL,)),))["evaluate_expression"]
+        require(anchor["renderedLine"] == LITERAL + "  # N+1 query?", "The historical query example changed")
     return {**anchor, "promptResponseId": exchange["response"]["id"]}
 
 
@@ -57,13 +64,17 @@ def query_frame(reply, source, line):
     return top["id"]
 
 
-def query_local(reply):
-    matching = [row for row in data(reply, state="stopped") if row.get("name") == "query"]
+def query_local(reply, expected):
+    locals_ = data(reply, state="stopped")
+    matching = [row for row in locals_ if row.get("name") == "query"]
     require(len(matching) == 1, "No unique query local in the owned frame")
     local = matching[0]
     require(isinstance(local.get("type"), str) and re.fullmatch(QUERY_TYPE, local["type"])
             and type(local.get("variablesReference")) is int and local["variablesReference"] > 0,
             "The stopped query was not a live EF Core EntityQueryable<int>")
+    sql = [row for row in locals_ if row.get("name") == "sql"]
+    require(len(sql) == 1 and sql[0].get("type") in ("string", "System.String")
+            and sql[0].get("value") == json.dumps(expected), "The SQL local differs from the app-generated query")
 
 
 def query_witness(directory, nonce, owner):
@@ -90,6 +101,7 @@ async def exercise(wire, work, source, program, project, family):
     start = len(wire.frames)
     render = await wire.begin("prompts/get", PROMPT)
     anchor = prompt_binding({"request": json.loads(wire.frames[start]["text"]), "response": await wire.response(render)})
+    require(anchor["literal"] != LITERAL, "The frozen method-evaluation failure is archive-only")
     point = data(await wire.tool("query-breakpoint", "add_breakpoint", file=str(source), line=line))
     require(point["line"] == line, "Query breakpoint moved")
     launched_at = time.time()
@@ -118,12 +130,11 @@ async def exercise(wire, work, source, program, project, family):
         witness = query_witness(work, nonce, owner)
         frame = query_frame(await wire.tool("query-frame", "get_call_stack", levels=1), str(source), line)
         scope = locals_reference(data(await wire.tool("query-scope", "get_scopes", frame_id=frame), state="stopped"))
-        query_local(await wire.tool("query-local", "get_variables", variables_reference=scope))
-        await wire.tool(CASE, "evaluate_expression", **ARGS)
+        query_local(await wire.tool("query-local", "get_variables", variables_reference=scope), witness["sql"])
         held = await wire.tool("query-held", "get_debug_state")
         require(stop(held, "breakpoint", owner["pid"]) == stopped
                 and active.bind_identity(data(held), peer, prepared, launched_at) == owner
-                and query_witness(work, nonce, owner) == witness, "The literal evaluation left the original query stop")
+                and query_witness(work, nonce, owner) == witness, "The SQL read left the original query stop")
         await wire.tool("query-resume", "continue_execution")
         natural_exit = await observe_exit(owner)
         require_exit(natural_exit, owner, "The original query fixture did not exit after continue")
@@ -148,6 +159,9 @@ def evaluation_outcome(reply, side, expected):
     if adapter_failure:
         require("result" not in payload, "The evaluator mixed a refusal and a successful result")
         return "stock-query-evaluation-refused"
+    if (error is None and payload.get("type") == "System.Reflection.TargetParameterCountException"
+            and payload.get("result") == "{System.Reflection.TargetParameterCountException}"):
+        return "stock-query-evaluation-exception"
     require(error is None and "error" not in payload and payload.get("type") in ("string", "System.String")
             and payload.get("result") == json.dumps(expected),
             "The debugger did not return the exact independently witnessed SQL string")
@@ -212,10 +226,12 @@ def verify(capture, before):
     stopped = stop(tool_body(raw(polls[-1], "get_debug_state", {})), "breakpoint", owner["pid"])
     frame = query_frame(tool_body(raw("query-frame", "get_call_stack", {"levels": 1})), path, line)
     scope = locals_reference(data(tool_body(raw("query-scope", "get_scopes", {"frame_id": frame})), state="stopped"))
-    query_local(tool_body(raw("query-local", "get_variables", {"variables_reference": scope})))
-    evaluation = raw(CASE, "evaluate_expression", ARGS)
+    local_read = raw("query-local", "get_variables", {"variables_reference": scope})
+    query_local(tool_body(local_read), witness["sql"])
+    historical = anchor["literal"] == LITERAL
+    call = raw(CASE, "evaluate_expression", ARGS) if historical else local_read
     held = tool_body(raw("query-held", "get_debug_state", {}))
-    require(stop(held, "breakpoint", owner["pid"]) == stopped, "The evaluated frame is not the original stop")
+    require(stop(held, "breakpoint", owner["pid"]) == stopped, "The query was not inspected in the original stop")
     terminal = tool_body(raw("query-resume", "continue_execution", {}))
     require(terminal_continue_reply(terminal, released=observation["side"] == "reference")
             and terminal.get("exit_code") in (None, 0), "The query fixture did not terminate normally")
@@ -223,7 +239,8 @@ def verify(capture, before):
     require(data(retired, state="idle")["success"] is True
             and checked == {row["request"]["id"] for row in records.values() if row["request"]["method"] == "tools/call"},
             "Query proof included other commands or did not retire the original session")
-    outcome = evaluation_outcome(tool_body(evaluation), observation["side"], witness["sql"])
-    gaps = [] if outcome == "observed" else [{"kind": outcome, "reply": evaluation["response"]}]
+    outcome = evaluation_outcome(tool_body(call), observation["side"], witness["sql"]) if historical else "observed"
+    gaps = [] if outcome == "observed" else [{"kind": outcome, "reply": call["response"]}]
     return {"outcome": outcome, "recordedExamples": int(not gaps), "gaps": gaps, "cleanEof": True,
-            "binding": anchor, "evaluation": evaluation, "witness": witness, "target": owner}
+            "binding": anchor, "toolCall": call, "sqlLocalRequestId": local_read["request"]["id"],
+            "witness": witness, "target": owner}

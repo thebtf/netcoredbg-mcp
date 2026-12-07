@@ -911,6 +911,16 @@ continue_execution()  # if the debugger stops
 ```
 Use the same input. Confirm the formerly failing operation completes and produces the expected result.'''
 
+INVESTIGATE_QUERY_OLD = '''
+evaluate_expression("query.ToQueryString()")  # N+1 query?
+```'''
+INVESTIGATE_QUERY_NEW = '''
+```
+
+For an EF Core query, assign `var sql = query.ToQueryString();` in the app.
+Break on the next line and read the `sql` local with `get_variables`.
+This shows the SQL for one query. Count executed commands separately when investigating N+1 queries.'''
+
 
 def explained_body_changes(released, candidate, *, prompt_name=None, message_index=None):
     if released == candidate:
@@ -921,6 +931,9 @@ def explained_body_changes(released, candidate, *, prompt_name=None, message_ind
         return None
     applied = []
     if prompt_name == "investigate" and message_index == 0:
+        if released.count(INVESTIGATE_QUERY_OLD) == 1:
+            released = released.replace(INVESTIGATE_QUERY_OLD, INVESTIGATE_QUERY_NEW)
+            applied.append("investigate-read-compiled-query-sql")
         if released.count(INVESTIGATE_CRASH_OLD) == 1:
             released = released.replace(INVESTIGATE_CRASH_OLD, INVESTIGATE_CRASH_NEW)
             applied.append("investigate-crash-launch-first")

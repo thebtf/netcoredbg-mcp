@@ -482,7 +482,7 @@ def test_historical_performance_replay_keeps_its_array_operand(tmp_path):
 
 
 def test_literal_query_requires_the_same_sql_and_retains_a_stock_refusal():
-    from .native_protocol_prompt_query import evaluation_outcome
+    from .native_protocol_prompt_query import evaluation_outcome, query_local
 
     sql = 'SELECT "q"."Id"\nFROM "QueryRows" AS "q" WHERE "q"."Id" > 42'
     reply = {"state": "stopped", "data": {"type": "string", "result": json.dumps(sql)}}
@@ -496,6 +496,37 @@ def test_literal_query_requires_the_same_sql_and_retains_a_stock_refusal():
         evaluation_outcome({**reply, "state": "running"}, "candidate", sql)
     with pytest.raises(ValueError, match="mixed a refusal"):
         evaluation_outcome({**reply, "error": "DAP_EVALUATE_FAILED"}, "candidate", sql)
+    exception_type = "System.Reflection.TargetParameterCountException"
+    assert evaluation_outcome({**reply, "data": {"type": exception_type, "result": f"{{{exception_type}}}"}},
+                              "reference", sql) == "stock-query-evaluation-exception"
+    local_reply = {"state": "stopped", "data": [
+        {"name": "query", "type": "EntityQueryable<int>", "variablesReference": 2},
+        {"name": "sql", "type": "string", "value": json.dumps(sql)},
+    ]}
+    query_local(local_reply, sql)
+    with pytest.raises(ValueError, match="SQL local differs"):
+        query_local(local_reply, sql.replace("42", "43"))
+
+
+def test_query_guide_binds_the_sql_local_and_rejects_a_retained_method_call():
+    from .native_protocol_content import INVESTIGATE_QUERY_NEW, INVESTIGATE_QUERY_OLD, explained_body_changes
+    from .native_protocol_prompt_query import HEADING, PROMPT, prompt_binding
+
+    header = "# Investigation Plan: slow database query\n\nApp type: console\n\n## Performance Issue Investigation"
+    lead = f"{header}\n\n{HEADING}\n```\nget_variables(variables_reference=...)"
+    fixed = lead + INVESTIGATE_QUERY_NEW
+    old = lead + INVESTIGATE_QUERY_OLD
+    request = {"id": 5, "method": "prompts/get", "params": PROMPT}
+    block = {"type": "text", "text": fixed}
+    exchange = {"request": request, "response": {"id": 5, "result": {"messages": [{"role": "user", "content": block}]}}}
+    assert prompt_binding(exchange)["literal"] == "get_variables(variables_reference=...)"
+    assert explained_body_changes(old, fixed, prompt_name="investigate", message_index=0) == [
+        "investigate-read-compiled-query-sql"]
+    assert explained_body_changes(old, fixed.replace("next line", "previous line"),
+                                  prompt_name="investigate", message_index=0) is None
+    block["text"] = fixed + '\nevaluate_expression("query.ToQueryString()")  # stale example'
+    with pytest.raises(ValueError, match="still invokes the query"):
+        prompt_binding(exchange)
 
 
 def test_post_exit_output_requires_original_marker_without_an_exception_stop():
@@ -524,7 +555,7 @@ def test_consolidated_console_diagnostic_does_not_conflate_recorded_gaps_with_mi
               for label in CONSOLE_CASES}
     record["null"] = {"candidate": {"outcome": "source-repaired", "gaps": []}}
     record["exit-output"] = {side: {"outcome": "exit-output-observed"} for side in ("candidate", "reference")}
-    record["literal-query"] = {side: {"outcome": "observed"} for side in ("candidate", "reference")}
+    record["literal-query"] = {"candidate": {"outcome": "observed"}}
     record["crash"]["candidate"]["gaps"] = [{"kind": "idle-crash-filter-refused"}]
     require_remaining(record)
     selected = {"crash": record["crash"]}

@@ -1179,7 +1179,8 @@ def main() -> None:
                         prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.FUNCTION_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_exception.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
-                        prompt_console.JOURNEY: len(SIDES) * len(args.console_case) - (prompt_console.NULL_CASE in args.console_case)}[args.journey],
+                        prompt_console.JOURNEY: (len(SIDES) * len(args.console_case)
+                                                 - len(prompt_console.NATIVE_ONLY_CASES.intersection(args.console_case)))}[args.journey],
     )
     args.stamp = stamp
     summary = run(args, checkout)

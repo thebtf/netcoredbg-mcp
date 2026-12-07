@@ -29,6 +29,7 @@ from .native_protocol_prompt_examples import same_source
 JOURNEY = "prompt-remaining-console"
 COUNT_CASE = "literal-count"
 NULL_CASE = "null"
+NATIVE_ONLY_CASES = frozenset({NULL_CASE, query.CASE})
 CONSOLE_CASES = ("movement", "values", "trace", "rebuild", "compiler-correction", *faults.EPISODES,
                  faults.EXIT_OUTPUT_CASE, query.CASE)
 SIDES = {"candidate", "reference"}
@@ -916,8 +917,9 @@ async def capture_remaining(checkout, work, output, adapter, peers, extra_env, s
             continue
         try:
             result[label] = await capture_mutable_fixture(
-                checkout, work, output, adapter, peers, label=label, fixture=fixture, exercise=exercise,
-                extra_env=extra_env, verify=verify,
+                checkout, work, output, adapter,
+                {"candidate": peers["candidate"]} if label in NATIVE_ONLY_CASES else peers,
+                label=label, fixture=fixture, exercise=exercise, extra_env=extra_env, verify=verify,
             )
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             result[label] = {"stagingError": f"{type(error).__name__}: {error}"}
@@ -939,7 +941,7 @@ def require_remaining(result, selection=CONSOLE_CASES):
     require(result.keys() == set(selection), "Missing or unexpected console journey outcomes")
     errors = []
     for label, pair_result in result.items():
-        expected_sides = {"candidate"} if label == NULL_CASE else SIDES
+        expected_sides = {"candidate"} if label in NATIVE_ONLY_CASES else SIDES
         if pair_result.keys() != expected_sides:
             errors.append(f"{label}: {pair_result.get('stagingError', 'missing peer evidence')}")
             continue

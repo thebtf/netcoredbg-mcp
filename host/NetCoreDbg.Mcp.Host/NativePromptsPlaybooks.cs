@@ -245,8 +245,11 @@ step_over()  # one line at a time
 ```
 get_variables(variables_reference=...)
 evaluate_expression("collection.Count")  # large collection?
-evaluate_expression("query.ToQueryString()")  # N+1 query?
 ```
+
+For an EF Core query, assign `var sql = query.ToQueryString();` in the app.
+Break on the next line and read the `sql` local with `get_variables`.
+This shows the SQL for one query. Count executed commands separately when investigating N+1 queries.
 
 ### Step 4: Common causes
 - N+1 database queries (loop calling DB per item)
