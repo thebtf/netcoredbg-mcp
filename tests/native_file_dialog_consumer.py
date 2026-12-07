@@ -5,6 +5,7 @@ import hashlib
 import zipfile
 import asyncio
 import json
+import shutil
 from functools import partial
 from pathlib import Path, PureWindowsPath
 
@@ -12,7 +13,7 @@ from .native_grid_stale_consumer import bridge_pipe, runtime_id
 from .native_replacement_verify import require, save
 from .native_window_discovery_consumer import (
     Call, DecoyOracle, Oracle, Recorder, TITLES, call, decoy_observation, publish_fixture_command, require_fresh_pair,
-    wait_for_phase, witness_log,
+    tree_facts, wait_for_phase, witness_log,
 )
 from .native_window_read_pair import drained, run
 
@@ -46,8 +47,14 @@ class DialogOracle:
                 except (FileNotFoundError, PermissionError, ValueError):
                     raw = None
                 if isinstance(raw, dict) and raw.get("seq") == self.sequence:
+                    owner = self.owner
+                    if action == "open-file-dialog-under-alternate-owner":
+                        owner = raw.get("ownerHandle")
+                        require(raw.get("originalOwnerHandle") == self.owner and isinstance(owner, str)
+                                and owner.isdecimal() and int(owner) > 0 and owner != self.owner,
+                                "fixture did not create a distinct alternate owner")
                     require(raw.get("schemaVersion") == 1 and raw.get("pid") == self.pid and raw.get("role") == self.role
-                            and raw.get("ownerHandle") == self.owner and raw.get("title") == TITLE,
+                            and raw.get("ownerHandle") == owner and raw.get("title") == TITLE,
                             "dialog receiver did not match its own bound process and owner")
                     birth = raw.get("processStartTicks")
                     require(isinstance(birth, str) and birth.isdigit() and self.birth in (None, birth), "receiver lifetime changed")
@@ -58,8 +65,9 @@ class DialogOracle:
                                 f"fixture {label}: {raw}")
                         if raw.get("phase") == "open":
                             require(raw.get("dialogVisible") is True and isinstance(raw.get("dialogHandle"), str)
-                                    and raw["dialogHandle"].isdigit() and raw["dialogHandle"] != self.owner,
+                                    and raw["dialogHandle"].isdigit() and raw["dialogHandle"] != owner,
                                     "fixture did not prove an owned live dialog")
+                        self.owner = owner
                         return raw
                 await asyncio.sleep(0.08)
 
@@ -214,9 +222,58 @@ async def stale_prepared_dialog(wire, own, decoy, paths, output):
         save(output / "wpf-candidate-file-dialog-pipe.json", ledger)
 
 
+async def refuse_after_original_owner_closes(wire, fixture, directory, recorder):
+    directory.mkdir()
+    launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
+        "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(directory)},
+        "pre_build": False, "stop_at_entry": False})
+    require(not launched.error and launched.body.get("success") is True, "the owner-change fixture did not start")
+    bound = await wait_for_phase(Oracle(directory), "main", required=("main",), next_request=wire.next_id)
+    debug = await call(wire, "get_debug_state")
+    require(not debug.error and debug.body.get("debuggeePid") == bound["pid"], "wrong owner-change receiver")
+    tree = await call(wire, "ui_get_window_tree", {"max_depth": 0})
+    require(not tree.error and [root["title"] for root in tree_facts(tree.body)["roots"]] == [TITLES["main"]],
+            "initial discovery did not observe the solitary original owner A")
+    original = bound["windows"]["main"]["hwnd"]
+    own = DialogOracle(directory, "main", bound["pid"], original)
+    own.birth = bound["started"]
+    alternate = await own.command(wire, "open-file-dialog-under-alternate-owner", "open", "owner-change:picker")
+    require(alternate["originalOwnerDestroyed"] is False, "original owner A was not live before picker selection")
+    selected = await switch(wire, TITLE)
+    closed = await own.command(wire, "close-file-dialog-original-owner", "open", "owner-change:original-closed")
+    before = await own.command(wire, "sample-file-dialog", "open", "owner-change:before")
+    require(all(row["originalOwnerHandle"] == original and row["originalOwnerDestroyed"] is True
+                and row["processMainHandle"] == alternate["ownerHandle"] for row in (closed, before))
+            and all(alternate[field] == before[field] for field in DIALOG_IDENTITY)
+            and before["fileOkCount"] == 0, "the exact B picker was not live after original owner A died")
+    answer = await call(wire, TOOL, {"path": before["expectedPath"]})
+    after = await own.command(wire, "sample-file-dialog", ("open", "closed"), "owner-change:after",
+                              retain_receiver_error=True)
+    require_refused(answer)
+    require(answer.error == TARGET_REFUSAL, "the first dialog call did not report the lost original target")
+    unchanged_dialog(before, after)
+    require(after["originalOwnerDestroyed"] is True and after["processMainHandle"] == alternate["ownerHandle"],
+            "alternate owner did not remain the OS main window")
+    cleaned = await own.command(wire, "close-file-dialog", "closed", "owner-change:cleanup")
+    require(cleaned["dialogDestroyed"] is True and cleaned["fileOkCount"] == 0, "alternate picker was not closed unsubmitted")
+    stopped = await call(wire, "stop_debug")
+    require(not stopped.error, "the first fixture session did not stop")
+    recorder.record(f"{TOOL}/original-owner-closed", "refused before the first filename write",
+                    {"originalOwnerDestroyed": True, "alternateBecameMain": True,
+                     "inputStatus": answer.body["input_status"], "fileOkCount": after["fileOkCount"]},
+                    [debug, tree, selected, answer, stopped])
+
+
 async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output):
     require(side == "candidate" and framework == "wpf", "this diagnostic runs only the installed native WPF receiver")
     recorder = Recorder(framework, side)
+    owner_change = oracle_dir / "owner-change"
+    try:
+        await refuse_after_original_owner_closes(wire, fixture, owner_change, recorder)
+    finally:
+        witnesses = owner_change / "witnesses.jsonl"
+        if witnesses.is_file():
+            shutil.copyfile(witnesses, output / "wpf-candidate-file-dialog-owner-change-witnesses.jsonl")
     environment = {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}
     launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
         "env": environment, "pre_build": False, "stop_at_entry": False})

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -19,6 +20,9 @@ internal sealed class FileDialogScene
 
     private readonly Window _owner;
     private readonly IntPtr _ownerHandle;
+    private Window? _alternateOwner;
+    private IntPtr _alternateOwnerHandle;
+    private IntPtr DialogOwnerHandle => _alternateOwner is null ? _ownerHandle : _alternateOwnerHandle;
     private readonly uint _threadId;
     private readonly string _scratch;
     private readonly string _directory;
@@ -114,6 +118,7 @@ internal sealed class FileDialogScene
     {
         _timer.Stop();
         _input?.Dispose();
+        _alternateOwner?.Close();
         _afterStop?.Invoke();
     }
 
@@ -152,6 +157,23 @@ internal sealed class FileDialogScene
                     break;
                 case FileDialogContract.OpenModelessSibling:
                     _openModelessSibling();
+                    break;
+                case FileDialogContract.OpenAlternate:
+                    if (_alternateOwner is not null || _phase != "idle")
+                    {
+                        _commandError = "alternate_owner_requires_an_idle_scene";
+                        break;
+                    }
+                    _alternateOwner = new Window { Title = "Discovery Alternate File Owner", Width = 410, Height = 260 };
+                    _alternateOwner.Show();
+                    _alternateOwnerHandle = new WindowInteropHelper(_alternateOwner).Handle;
+                    QueueDialog(command);
+                    break;
+                case FileDialogContract.CloseOriginalOwner:
+                    if (_alternateOwner is null || !_dialogVisible || !IsWindow(_ownerHandle))
+                        _commandError = "original_owner_or_alternate_picker_not_live";
+                    else
+                        _owner.Close();
                     break;
                 case FileDialogContract.Sample:
                     _editStateHash = _dialogVisible ? ReadEditState() : null;
@@ -240,7 +262,7 @@ internal sealed class FileDialogScene
                 // Post the close so the shell gets the FileOk veto before handling WM_CLOSE.
                 _fileOkClosePosted = TryClose();
             };
-            _dialogResult = dialog.ShowDialog(_owner);
+            _dialogResult = dialog.ShowDialog(_alternateOwner ?? _owner);
 
             _dialogDestroyed = _dialogHandle != IntPtr.Zero && !IsWindow(_dialogHandle);
             if (!_dialogDestroyed)
@@ -341,7 +363,7 @@ internal sealed class FileDialogScene
 
     private bool MatchesOwnedDialog(IntPtr handle)
     {
-        if (!IsWindowVisible(handle) || GetWindow(handle, GwOwner) != _ownerHandle ||
+        if (!IsWindowVisible(handle) || GetWindow(handle, GwOwner) != DialogOwnerHandle ||
             GetWindowThreadProcessId(handle, out var pid) != _threadId || pid != (uint)Environment.ProcessId)
             return false;
         var text = new StringBuilder(64);
@@ -378,7 +400,7 @@ internal sealed class FileDialogScene
             return;
         var sibling = _modelessSibling();
         var siblingHandle = sibling is null ? IntPtr.Zero : new WindowInteropHelper(sibling).Handle;
-        _writer.Write(new JsonObject
+        var observation = new JsonObject
         {
             ["schemaVersion"] = 1,
             ["seq"] = _sequence,
@@ -390,7 +412,7 @@ internal sealed class FileDialogScene
             ["openSeq"] = _openSeq,
             ["kind"] = _kind,
             ["title"] = FileDialogContract.Title,
-            ["ownerHandle"] = DiscoveryContract.HandleText(_ownerHandle),
+            ["ownerHandle"] = DiscoveryContract.HandleText(DialogOwnerHandle),
             ["dialogHandle"] = _dialogHandle == IntPtr.Zero ? null : DiscoveryContract.HandleText(_dialogHandle),
             ["dialogVisible"] = _dialogVisible,
             ["modelessSiblingHandle"] = siblingHandle != IntPtr.Zero && IsWindowVisible(siblingHandle) &&
@@ -413,7 +435,15 @@ internal sealed class FileDialogScene
             ["closeSeq"] = _closeSeq,
             ["commandError"] = _commandError,
             ["error"] = _error,
-        });
+        };
+        if (_alternateOwner is not null)
+        {
+            using var process = Process.GetCurrentProcess();
+            observation["originalOwnerHandle"] = DiscoveryContract.HandleText(_ownerHandle);
+            observation["originalOwnerDestroyed"] = !IsWindow(_ownerHandle);
+            observation["processMainHandle"] = DiscoveryContract.HandleText(process.MainWindowHandle);
+        }
+        _writer.Write(observation);
     }
 
     private delegate bool EnumWindowCallback(IntPtr handle, IntPtr parameter);

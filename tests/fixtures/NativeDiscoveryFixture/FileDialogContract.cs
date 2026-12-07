@@ -7,6 +7,8 @@ public static class FileDialogContract
     public const string Open = "open-file-dialog";
     public const string VetoOpen = "veto-open-file-dialog";
     public const string OpenModelessSibling = "open-file-dialog-modeless-sibling";
+    public const string OpenAlternate = "open-file-dialog-under-alternate-owner";
+    public const string CloseOriginalOwner = "close-file-dialog-original-owner";
     public const string Save = "save-file-dialog";
     public const string Sample = "sample-file-dialog";
     public const string Close = "close-file-dialog";
@@ -21,7 +23,7 @@ public static class FileDialogContract
     {
         var fileName = decoy ? "file-dialog-decoy-command.json" : "file-dialog-command.json";
         var command = DiscoveryCommands.Read(Path.Combine(directory, fileName), appliedSequence, rejectReparsePoint: true);
-        return command?.Action is Open or Save or Sample or Close || !decoy && command?.Action is VetoOpen or OpenModelessSibling
+        return command?.Action is Open or Save or Sample or Close || !decoy && command?.Action is VetoOpen or OpenModelessSibling or OpenAlternate or CloseOriginalOwner
             ? command : null;
     }
 
