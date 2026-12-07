@@ -249,6 +249,58 @@ public sealed class NativeUiGridContractTests
     }
 
     [Theory]
+    [InlineData("right_click_row", "right", "right_clicked", "rightClicked")]
+    [InlineData("double_click_row", "double", "double_clicked", "doubleClicked")]
+    public void GridGestureReturnsBothReleasedClickFlags(string action, string kind, string topFlag, string resultFlag)
+    {
+        var bridge = NativeUiActionContractTests.Bridge;
+        var grid = bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var pointer = bridge.GetType("FlaUIBridge.Commands.OwnedPointerInput", throwOnError: true)!;
+        const BindingFlags nested = BindingFlags.NonPublic;
+        var row = JsonNode.Parse("""{"index":2,"row_index":20,"automation_id":"order-a","cells":{"Name":"Order A"}}""")!.AsObject();
+        var id = new[] { 1, 20 };
+        var match = Activator.CreateInstance(grid.GetNestedType("RowMatch", nested)!, [null, row, id]);
+        var binding = Activator.CreateInstance(grid.GetNestedType("OwnedRowBinding", nested)!, [match, id, 20]);
+        var point = Activator.CreateInstance(pointer.GetNestedType("Point", nested)!, [-45, 75]);
+        var bounds = Activator.CreateInstance(pointer.GetNestedType("Rect", nested)!);
+        var receiver = Activator.CreateInstance(pointer.GetNestedType("Receiver", nested)!, [(nint)101, bounds]);
+        var target = Activator.CreateInstance(grid.GetNestedType("GestureTarget", nested)!,
+            [binding, null, null, id, point, bounds, receiver, 96]);
+
+        var payload = (JsonObject)grid.GetMethod("ProjectGesture", Static)!.Invoke(null, [target, action, new JsonObject()])!;
+        var expectedClick = new JsonObject { ["x"] = -45, ["y"] = 75, [resultFlag] = true };
+        Assert.Equal("PASS", (string?)payload["status"]);
+        Assert.Equal(kind, (string?)payload["click_kind"]);
+        Assert.True((bool?)payload[topFlag]);
+        Assert.True(JsonNode.DeepEquals(expectedClick, payload["click_result"]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GridViewportDoesNotSubmitAfterDisconnectDuringScopeValidation(bool alreadyScrolled)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var dispatch = grid.GetMethod("TryDispatchOwnedViewport", Static)!
+            .CreateDelegate<Func<Func<bool>, Func<bool>?, Action, bool>>();
+        using var connection = new CancellationTokenSource();
+        var scrolls = 0;
+        bool Connected() => !connection.IsCancellationRequested;
+        void Scroll() => scrolls++;
+        if (alreadyScrolled)
+            Assert.True(dispatch(() => true, Connected, Scroll));
+
+        var submitted = dispatch(() =>
+        {
+            connection.Cancel();
+            return true;
+        }, Connected, Scroll);
+
+        Assert.False(submitted);
+        Assert.Equal(alreadyScrolled ? 1 : 0, scrolls);
+    }
+
+    [Theory]
     [InlineData(0)]
     [InlineData(2)]
     [InlineData(-1)]
