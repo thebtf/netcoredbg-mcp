@@ -205,6 +205,11 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
                 target.parent.rmdir()
             (output / "wpf-candidate-wire.json").write_text("[]", encoding="utf-8")
 
+    def inspect_parent(path):
+        assert path == target.parent, "teardown must not descend after observing the parent"
+        return {"attributes": 16} if path.exists() else None
+
+    monkeypatch.setattr(literal_open, "path_status", inspect_parent)
     monkeypatch.setattr(literal_open, "capture_side", capture)
     monkeypatch.setattr(literal_open, "call", launched)
     monkeypatch.setattr(literal_open, "wait_for_phase", ready)
@@ -213,7 +218,12 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
         asyncio.run(literal_open.capture_open(*args))
     assert raised.value is refusal
     cleanup = json.loads((output / "literal-open-cleanup.json").read_text(encoding="utf-8"))
-    assert cleanup["fileAfter"] is None
+    if parent_removed:
+        assert cleanup["fileAfter"] is None
+        assert "readbackError" not in cleanup
+    else:
+        assert "fileAfter" not in cleanup
+        assert cleanup["readbackError"]
     assert (cleanup["parentAfter"] is None) is parent_removed
     assert cleanup["pid"] == 21
     assert (output / "wpf-candidate-wire.json").is_file()
