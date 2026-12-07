@@ -120,7 +120,7 @@ STATE_JOURNEYS = ("relative-probe", "transitions", "phases", "action-threshold",
 OUTPUT_CELLS = (
     ("mixed-output-oracle", None), ("output-phases", None),
     ("smoke-baseline-launch", "direct"), ("smoke-baseline-launch", "durable"),
-    ("smoke-baseline-build", "direct"), ("smoke-owned-cleanup", None),
+    ("smoke-baseline-build", "direct"), ("smoke-baseline-build", "plan-file"), ("smoke-owned-cleanup", None),
     ("app-diagnostics", None), ("smoke-launch-diagnostics", None), ("app-diagnostics-poll", None),
     ("smoke-v1-launch", "direct"), ("smoke-v1-launch", "durable"),
     ("smoke-v1-output", "direct"), ("smoke-v1-output", "durable"), ("smoke-v1-scope", None),
@@ -137,11 +137,12 @@ def test_only_assembled_selects_the_full_observer_matrix():
     operations = ("declared-diagnostics", "named-v1")
     assert capture.selected_scenarios() == original
     assert capture.selected_scenarios(operations=True) == operations
+    assert capture.selected_scenarios(file_effects=True) == ("smoke-baseline-build/plan-file", "smoke-evaluation/nested-plan-file")
     assert capture.selected_scenarios(assembled=True) == (
         *original, *operations, *STATE_JOURNEYS, "settle-contract", "root-trace-cleanup", "case-trace-cleanup",
         "plan-file-grammar", "fixture-restore", "fixture-restore-v2",
         *(output_key(journey, mode) for journey, mode in OUTPUT_CELLS),
-        *(f"smoke-evaluation/{mode}" for mode in ("stopped", "running", "nested")),
+        *(f"smoke-evaluation/{mode}" for mode in ("stopped", "running", "nested", "nested-plan-file")),
         "smoke-tracepoint", "smoke-nested-tracepoint", "smoke-process-metric",
         "attach-metric", "attach-case-memory",
     )

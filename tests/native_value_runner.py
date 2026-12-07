@@ -17,6 +17,7 @@ from .native_inspection_runner import InspectionWire, data
 from .native_install_journey import Family, private_env, same_file
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
+from .native_smoke_plan_files import plan_source, validation_error
 
 FIXTURE = "NativeValueApp"
 PLATFORMS = ("windows-x64", "linux-x64")
@@ -269,7 +270,7 @@ async def retire_stopped_smoke_fixture(wire, witness, before):
     require(data(closed, state="idle")["success"] is True, "Session was not retired after target exit")
 
 
-async def inspect_nested_oracles(wire, witness, source, marker, out, *, diagnostic_only=False):
+async def inspect_nested_oracles(wire, witness, source, marker, out, *, diagnostic_only=False, plan_from_file=False):
     from .native_smoke_app_diagnostics import CONDITION, SCHEMA
 
     await select_value_frame(wire, witness, source, marker)
@@ -298,11 +299,27 @@ async def inspect_nested_oracles(wire, witness, source, marker, out, *, diagnost
                 "wait_json": {"path": str(artifact), "timeout_ms": 0, "condition": {"jsonpath": CONDITION, "expected": True}}}),
         ],
     }]}]}
-    if diagnostic_only:
+    includes_memory = not diagnostic_only and not plan_from_file
+    if not includes_memory:
         probes = plan["cases"][0]["transitions"][0]["probes"]
-        del probes[:2]
-    save(out / "nested-plan.json", plan)
-    validation = data(await wire.tool("nested-validate", "runtime_smoke_validate_plan", plan=plan))
+        del probes[:2 if diagnostic_only else 1]
+    retained = out / "nested-plan.json"
+    path = source.parent / f"{witness.nonce}-{retained.name}" if plan_from_file else None
+    if path is None:
+        save(retained, plan)
+        arguments = {"plan": plan}
+    else:
+        save(path, plan)
+        shutil.copyfile(path, retained)
+        arguments = {"plan_path": str(path)}
+
+    def require_file_admission(validation):
+        if path is not None:
+            reason = validation_error(validation, plan_source(path, "json"))
+            require(reason is None, f"Nested file plan admission: {reason}")
+
+    validation = data(await wire.tool("nested-validate", "runtime_smoke_validate_plan", **arguments))
+    require_file_admission(validation)
     require(validation["can_run"] is True and not validation.get("run_id") and witness.rows() == before,
             "Oracle validation refused the plan or advanced the target")
 
@@ -312,14 +329,15 @@ async def inspect_nested_oracles(wire, witness, source, marker, out, *, diagnost
         memory = process.memory_info()
         return memory.rss, memory.private
 
-    low = None if diagnostic_only else sample()
-    started = data(await wire.tool("nested-admit", "runtime_smoke_run_plan", plan=plan))
+    low = sample() if includes_memory else None
+    started = data(await wire.tool("nested-admit", "runtime_smoke_run_plan", **arguments))
+    require_file_admission(started.get("validation", {}))
     run_id = started["run_id"]
     waited = data(await wire.tool("nested-wait", "runtime_smoke_wait_for_result", run_id=run_id, timeout_ms=8000))
     require(waited["run_id"] == run_id and waited["final"] is True, "Oracle wait did not finish the original run")
     result = data(await wire.tool("nested-result", "runtime_smoke_get_result", run_id=run_id))
-    high = None if diagnostic_only else sample()
-    if not diagnostic_only:
+    high = sample() if includes_memory else None
+    if includes_memory:
         save(out / "memory-bracket.json", {"pid": pid, "birth": birth, "beforeBytes": low, "afterBytes": high})
     require(result["run_id"] == run_id and result["final"] is True and result["status"] == "PASS" and
             result["action_count"] == 1 and result["cleanup"]["status"] == "PASS", "Wrong original oracle run outcome")
@@ -337,11 +355,14 @@ async def inspect_nested_oracles(wire, witness, source, marker, out, *, diagnost
                 manifest["id"] == identifier and manifest["classification"] == "ORACLE_SOURCE_PASS", "Wrong nested source or manifest")
         return source_value["value"]
 
-    if diagnostic_only:
-        require(phases["before"] == [] and len(phases["after"]) == 1, "The diagnostic run dispatched another source")
+    if not includes_memory:
+        require(phases["before"] == [] and len(phases["after"]) == (1 if diagnostic_only else 2),
+                "The nested plan dispatched another source")
     else:
         memory_before, = phases["before"]
-        memory_after, evaluation, _ = phases["after"]
+        memory_after = phases["after"][0]
+        require(len(phases["after"]) == 3, "The nested plan did not retain all three sources")
+        assert low is not None and high is not None
         snapshot = observed(memory_before, "memory", "process.metric")
         difference = observed(memory_after, "memory", "process.metric")
         for i, base, change in ((0, "working_set_mb", "working_set_delta_mb"), (1, "private_bytes_mb", "private_bytes_delta_mb")):
@@ -351,6 +372,8 @@ async def inspect_nested_oracles(wire, witness, source, marker, out, *, diagnost
                     all(0 < bound and left - 1 <= bound <= right + 1 for bound in (baseline, baseline + delta)),
                     "Nested metric did not match the original fixture memory")
         require(type(difference["action_latency_ms"]) is int, "The nested metric lost its elapsed latency")
+    if not diagnostic_only:
+        evaluation = phases["after"][-2]
         require(observed(evaluation, "evaluation", "debug.evaluate") == str(only(before, "phase", "before")["value"] + 1),
                 "The nested expression did not read the original stopped frame")
     diagnostic_value = observed(diagnostic, "diagnostic", "app_diagnostics")
@@ -360,6 +383,8 @@ async def inspect_nested_oracles(wire, witness, source, marker, out, *, diagnost
             diagnostic_value["manifest"]["sources"][0]["classification"] == "APP_DIAGNOSTICS_OBSERVED" and
             freshness["status"] == "PASS" and freshness["process"]["process_id"] == freshness["process"]["expected_process_id"] == pid,
             "The nested diagnostic did not return and check the original scoped artifact")
+    if path is not None:
+        require(path.read_bytes() == retained.read_bytes(), "The admitted nested plan file changed")
     await retire_stopped_smoke_fixture(wire, witness, before)
     return result
 
@@ -550,9 +575,10 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
                 evaluation = await inspect_named_v1_smoke(wire, witness, source, marker, adapter, out, side=side)
             elif smoke_evaluation == "stopped":
                 evaluation = await inspect_smoke_evaluation(wire, witness, source, marker)
-            elif smoke_evaluation in ("nested", "nested-diagnostic"):
+            elif smoke_evaluation in ("nested", "nested-diagnostic", "nested-plan-file"):
                 evaluation = await inspect_nested_oracles(wire, witness, source, marker, out,
-                                                          diagnostic_only=smoke_evaluation == "nested-diagnostic")
+                                                          diagnostic_only=smoke_evaluation == "nested-diagnostic",
+                                                          plan_from_file=smoke_evaluation == "nested-plan-file")
             else:
                 evaluation = await inspect_values(wire, witness, source, marker, side=side)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:

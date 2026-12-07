@@ -38,6 +38,7 @@ WINDOWS = ("windows-x64",)
 SCENARIOS = ("plan-files", "plan-file-supplement", state.PROBE_PROFILES, state.PROBE_GUARD,
              state.PLAN_SOURCE_RETENTION, "direct-plan", "debug-preflight")
 OPERATION_SCENARIOS = ("declared-diagnostics", "named-v1")
+FILE_EFFECT_SCENARIOS = (f"{output.BASELINE_BUILD}/plan-file", "smoke-evaluation/nested-plan-file")
 TOOLS = (plans.VALIDATE, plans.RUN, state.DIRECT, VALIDATE_PROBE, RUN_PROBE)
 
 
@@ -82,10 +83,10 @@ _ASSEMBLED_CASES = {case.key: case for case in (
         "smoke-owned-cleanup", "app-diagnostics", output.LAUNCH_DIAGNOSTICS, output.DIRECTORY_POLL,
         output.V1_LAUNCH, output.V1_OUTPUT, output.V1_SCOPE,
     ) for mode in (("direct", "durable") if journey in output.PAIRED_MODES
-                   else ("direct",) if journey == output.BASELINE_BUILD else (None,))),
+                   else ("direct", "plan-file") if journey == output.BASELINE_BUILD else (None,))),
     *(AssembledCase("values", "smoke-evaluation", mode=mode, platforms=platforms) for mode, platforms in (
         ("stopped", tuple(pair.HOSTS)), ("running", tuple(pair.HOSTS)),
-        ("nested", WINDOWS),
+        ("nested", WINDOWS), ("nested-plan-file", tuple(pair.HOSTS)),
     )),
     AssembledCase("instrumentation", "smoke-tracepoint"),
     AssembledCase("instrumentation", "smoke-nested-tracepoint"),
@@ -139,7 +140,9 @@ def historical_reference(platform: str, scenario: str) -> dict | None:
     return None
 
 
-def selected_scenarios(*, operations: bool = False, assembled: bool = False) -> tuple[str, ...]:
+def selected_scenarios(*, operations: bool = False, assembled: bool = False, file_effects: bool = False) -> tuple[str, ...]:
+    if file_effects:
+        return FILE_EFFECT_SCENARIOS
     if assembled:
         return (*SCENARIOS, *OPERATION_SCENARIOS, *_ASSEMBLED_CASES)
     return OPERATION_SCENARIOS if operations else SCENARIOS
@@ -765,6 +768,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
     mode.add_argument("--assembled", action="store_true", help="capture installed headless witnesses using one package and wheel")
+    mode.add_argument("--file-effects", action="store_true", help="capture only the file-backed build and nested evaluation")
     parser.add_argument("--observe", nargs=2, metavar=("SCENARIO", "SIDE"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = install.admit(args.platform)
@@ -787,8 +791,8 @@ def main() -> int:
         if args.assembled and side == "reference" and historical_reference(args.platform, scenario):
             parser.error("the assembled reference observation is historical only")
         return observe_worker(root, identity, scenario, side)
-    scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled)
-    return capture(args.platform, stamp, root, scenarios, assembled=args.assembled)
+    scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled, file_effects=args.file_effects)
+    return capture(args.platform, stamp, root, scenarios, assembled=args.assembled or args.file_effects)
 
 
 if __name__ == "__main__":

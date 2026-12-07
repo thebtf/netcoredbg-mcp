@@ -12,7 +12,7 @@ from collections import Counter
 from contextlib import nullcontext
 from itertools import count
 from pathlib import Path
-from shutil import copytree
+from shutil import copyfile, copytree
 from time import monotonic
 from typing import cast
 from uuid import uuid4
@@ -25,6 +25,7 @@ from .native_install_journey import Family, private_env
 from .native_install_preservation import run
 from .native_install_runner import prepare, require, save, sha256
 from .native_smoke_app_diagnostics import CONDITION, SCHEMA, exercise_diagnostics, exercise_directory_poll, read_document
+from .native_smoke_plan_files import plan_source, validation_error
 
 PLATFORMS = ("windows-x64", "linux-x64")
 FIXTURE = "NativeOutputApp"
@@ -419,21 +420,29 @@ def require_unbuilt_baseline(outputs):
     require(not any(outputs.values()), f"The fresh baseline project already has build output: {outputs}")
 
 
-def require_baseline_build_requests(frames, project, program):
+def require_baseline_build_requests(frames, project, program, *, plan_path=None):
     requests = []
     for frame in frames:
         if frame["direction"] == "sent":
             request = json.loads(frame["text"])
             if request.get("method") == "tools/call":
                 requests.append(request["params"])
-    require([request["name"] for request in requests] == ["runtime_smoke_validate_plan", "run_runtime_smoke",
-                                                          "get_debug_state"],
+    tools = (["runtime_smoke_validate_plan", "run_runtime_smoke", "get_debug_state"] if plan_path is None else
+             ["runtime_smoke_validate_plan", "runtime_smoke_run_plan", "runtime_smoke_wait_for_result",
+              "runtime_smoke_get_result", "get_debug_state"])
+    require([request["name"] for request in requests] == tools,
             "The declared build request was not the sole plan execution")
-    validation, execution, _ = requests
-    plan = execution["arguments"]["plan"]
+    validation, execution = requests[:2]
+    validate_args, run_args = validation["arguments"], execution["arguments"]
+    require(validate_args == run_args, "The declared build request differed from validation")
+    if plan_path is None:
+        plan = run_args["plan"]
+    else:
+        require(run_args == {"plan_path": str(plan_path)}, "The declared build request used a different plan file")
+        plan = json.loads(plan_path.read_bytes())
     step, = plan["baseline"]["steps"]
     launch = step["launch"]
-    require(validation["arguments"]["plan"] == plan and step["kind"] == "isolated_profile.launch"
+    require(step["kind"] == "isolated_profile.launch"
             and launch.get("pre_build") is True and launch.get("build_project") == str(project)
             and launch.get("program") == str(program), "The declared build request did not match validation or fixture")
 
@@ -494,15 +503,31 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
         plan["cases"][0]["transitions"][0]["probes"][1] = {
             "kind": "output.field", "phase": "after", "source": "smoke-build", "reason": "fresh", "field": "marker",
         }
-    save(evidence / "baseline-plan.json", plan)
+    retained_plan = evidence / "baseline-plan.json"
     proof = {"mode": mode, "nonce": nonce, "peerPid": peer.pid, "driverPid": family.owner}
+    plan_path = project / retained_plan.name if mode == "plan-file" else None
+    if plan_path is None:
+        save(retained_plan, plan)
+        plan_args = {"plan": plan}
+    else:
+        require(build, "File-backed build requires a fresh owned project")
+        save(plan_path, plan)
+        copyfile(plan_path, retained_plan)
+        plan_args = {"plan_path": str(plan_path)}
+        proof["planPath"] = str(plan_path)
+
+    def require_file_admission(validation):
+        if plan_path is not None:
+            reason = validation_error(validation, plan_source(plan_path, "json"))
+            require(reason is None, f"File-backed build admission: {reason}")
     neighbor = execution = None
     neighbor_proof = {}
 
     async def execute():
         if mode == "direct":
-            return data(await call("run_runtime_smoke", "baseline-direct", plan=plan))
-        admitted = data(await call("runtime_smoke_run_plan", "baseline-admit", plan=plan))
+            return data(await call("run_runtime_smoke", "baseline-direct", **plan_args))
+        admitted = data(await call("runtime_smoke_run_plan", "baseline-admit", **plan_args))
+        require_file_admission(admitted.get("validation", {}))
         run_id = proof["runId"] = admitted.get("run_id")
         require(isinstance(run_id, str) and bool(run_id), f"Baseline plan did not get a durable run ID: {admitted}")
         await call("runtime_smoke_wait_for_result", "baseline-wait", run_id=run_id, timeout_ms=12000)
@@ -520,7 +545,8 @@ async def exercise_baseline_launch(call, family, peer, workspace, program, evide
             require_unbuilt_baseline(proof["beforeValidationBuildOutputs"])
         family.begin()
         async with family.monitor_shutdown():
-            validation = data(await call("runtime_smoke_validate_plan", "baseline-validate", plan=plan))
+            validation = data(await call("runtime_smoke_validate_plan", "baseline-validate", **plan_args))
+        require_file_admission(validation)
         if build:
             proof["afterValidationBuildOutputs"] = baseline_build_outputs(project)
             require_unbuilt_baseline(proof["afterValidationBuildOutputs"])
@@ -1683,7 +1709,10 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
                                                environment, mode, neighbor_program=neighbor_program,
                                                hold_diagnostic_reader=diagnostic and journey == BASELINE_LAUNCH)
         if journey == BASELINE_BUILD:
-            require_baseline_build_requests(wire.frames, program.parents[3] / f"{FIXTURE}.csproj", program)
+            path = Path(proof["planPath"]) if mode == "plan-file" else None
+            if path is not None:
+                require(path.read_bytes() == (evidence / path.name).read_bytes(), "The admitted build plan file changed")
+            require_baseline_build_requests(wire.frames, program.parents[3] / f"{FIXTURE}.csproj", program, plan_path=path)
         return proof
     if journey == V1_LAUNCH:
         return await exercise_v1_launch(call, family, wire.process, workspace, program, evidence, adapter, environment,

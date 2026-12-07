@@ -585,6 +585,32 @@ def test_baseline_build_binds_the_actual_execution_request_to_validation(tmp_pat
         require_baseline_build_requests(requests, project, program)
 
 
+@pytest.mark.parametrize("different_run_file", [False, True])
+def test_baseline_build_file_only_executes_the_validated_file(tmp_path, different_run_file):
+    project = tmp_path / "NativeOutputApp.csproj"
+    program = tmp_path / "bin/Debug/net8.0/NativeOutputApp.dll"
+    plan_path = tmp_path / "baseline-plan.json"
+    plan_path.write_text(json.dumps({"baseline": {"steps": [{"kind": "isolated_profile.launch", "launch": {
+        "pre_build": True, "build_project": str(project), "program": str(program),
+    }}]}}), encoding="utf-8")
+    filename = str(plan_path.with_name("other.json") if different_run_file else plan_path)
+    sent = (
+        ("runtime_smoke_validate_plan", {"plan_path": str(plan_path)}),
+        ("runtime_smoke_run_plan", {"plan_path": filename}),
+        ("runtime_smoke_wait_for_result", {"run_id": "original"}),
+        ("runtime_smoke_get_result", {"run_id": "original"}),
+        ("get_debug_state", {}),
+    )
+    frames = [{"direction": "sent", "text": json.dumps({"id": index, "method": "tools/call", "params": {
+        "name": name, "arguments": arguments,
+    }})} for index, (name, arguments) in enumerate(sent, 2)]
+    if different_run_file:
+        with pytest.raises(ValueError, match="differed from validation"):
+            require_baseline_build_requests(frames, project, program, plan_path=plan_path)
+    else:
+        require_baseline_build_requests(frames, project, program, plan_path=plan_path)
+
+
 def test_baseline_build_needs_the_observed_application_nonce():
     probe = {"kind": "output.field", "status": "PASS", "value": "fresh-fixture", "expected": "fresh-fixture"}
     require_baseline_build_output(probe, "fresh-fixture")
