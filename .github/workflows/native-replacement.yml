@@ -83,6 +83,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-settle-hit' && 'Installed owned settle hit / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-settle-contract' && 'Installed smoke settle contract / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-state-matrix' && 'Installed headless smoke matrix / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'linux-exec-bootstrap' && 'Stock Linux exec launch discriminator / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-phases' && 'Installed before and after smoke probes / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-cancel' && 'Installed owned smoke cancellation / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-nested-tracepoint' && 'Nested smoke tracepoint / NCD-044' ||
@@ -212,6 +213,7 @@ on:
             smoke-v1-scope,
             smoke-v2-preflight,
             smoke-file-phases,
+            linux-exec-bootstrap,
             smoke-cancel,
             smoke-tracepoint,
             smoke-nested-tracepoint,
@@ -2558,6 +2560,37 @@ jobs:
           }
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
+
+  linux-exec-bootstrap:
+    name: NCD-044 stock exec launch discriminator / linux-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && inputs.scope == 'linux-exec-bootstrap' && inputs.mode == 'diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the pinned observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Compare the direct and same-process exec launches
+        run: >-
+          python -m tests.native_linux_exec_launch
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Retain both original DAP wires and the fixture observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-exec-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-exec-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
 
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
