@@ -1,7 +1,9 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
+  ${{ inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
+      inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
+      inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-reply-loss' && 'Installed WPF invoke reply timeout / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-cancel' && 'Installed WPF invoke cancellation / NCD-030' ||
@@ -83,6 +85,7 @@ on:
             NCD-010,
             NCD-035,
             NCD-029,
+            NCD-032,
             NCD-030,
             NCD-037,
             NCD-033,
@@ -106,6 +109,7 @@ on:
             owned-reads,
             monitor-lifetime,
             owned-window-states,
+            theme-effects,
             provider-fields,
             provider-reads,
             provider-read-close,
@@ -1344,6 +1348,24 @@ jobs:
           print(f"Removed {owned}")
           PY
 
+  theme-recovery:
+    name: Theme recovery / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && (inputs.scope == 'preflight' || inputs.scope == 'theme-effects')
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Exercise theme recovery without a desktop
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~ThemeRecoveryTests'
+
   clipboard-preflight:
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'
     runs-on: windows-2025
@@ -1453,6 +1475,7 @@ jobs:
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
       (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
+      (inputs.card == 'NCD-032' && inputs.scope == 'theme-effects') ||
       (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
       (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
@@ -1489,6 +1512,9 @@ jobs:
           }
           if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-035')) {
             throw 'Invalid scope for window qualification.'
+          }
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -eq 'theme-effects')) {
+            throw 'Theme effects require the dedicated NCD-032 scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
             throw 'Invalid scope for window qualification.'
@@ -1663,7 +1689,7 @@ jobs:
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states'
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1844,6 +1870,10 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter $filter
           python -m tests.native_window_state_consumer
 
+      - name: Compare both installed theme routes and verify account restoration
+        if: env.PARITY_CARD == 'NCD-032' && env.PARITY_MODE == 'theme-effects'
+        run: python -m tests.native_theme_consumer
+
       - name: Run the selected installed monitor diagnostic
         if: env.PARITY_CARD == 'NCD-035' && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime')
         env:
@@ -1851,7 +1881,7 @@ jobs:
         run: python -m tests.native_snapshot_consumer
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states')
+        if: always() && (env.PARITY_MODE == 'owned-reads' || env.PARITY_MODE == 'monitor-lifetime' || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
