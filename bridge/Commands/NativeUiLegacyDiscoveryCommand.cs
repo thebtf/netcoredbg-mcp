@@ -533,6 +533,33 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             handle.ToInt64().ToString(CultureInfo.InvariantCulture), runtimeId));
     }
 
+    internal static (AutomationElement Scope, AutomationElement Target)? ResolveClick(
+        UIA3Automation automation, AutomationElement root, int pid, JsonObject arguments, bool exact)
+    {
+        if (!TryReadElementArguments(arguments, out var selector, out var rootId, out var xpath, out _, out _) ||
+            selector.Count == 0 && xpath is null) return null;
+        var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+        if (exact)
+        {
+            var resolved = ResolveOwnedInvokeId(root, pid, windows, AutomationIdOf(selector)!);
+            if (resolved.Outcome == GuardedSelectorOutcome.Ambiguous) throw new System.Reflection.AmbiguousMatchException("The click selector is ambiguous.");
+            return resolved.Outcome == GuardedSelectorOutcome.Unique ? (root, resolved.Element!) : null;
+        }
+        var boundary = new NativeRootBoundary(windows, root);
+        var walk = DiscoveryWalk.For(windows.Count);
+        var scope = rootId is null || MatchesSelectedRootIdentity(root, rootId) ? root :
+            FirstBoundMatch(root, rootId, null, null, pid, boundary, walk, requireUnique: true, requireReadable: true);
+        if (scope is null) return null;
+        if (selector.Count != 0)
+        {
+            var found = FirstBoundMatch(scope, AutomationIdOf(selector), NameOf(selector), ControlTypeOf(selector), pid, boundary, walk, requireUnique: true, requireReadable: true);
+            return found is null ? null : (scope, found);
+        }
+        var matches = ScopedDiscoveryXPath.Select(scope, pid, xpath!, node => !boundary.IsContentOfRoot(node));
+        if (matches.Count > 1) throw new System.Reflection.AmbiguousMatchException("The click selector is ambiguous.");
+        return matches.Count == 1 ? (scope, matches[0]) : null;
+    }
+
     private static ToolOutcome ObserveFind(
         int pid, string identity, List<AutomationElement> windows, WindowScope scope, JsonObject arguments, bool originalWindow)
     {
@@ -1337,6 +1364,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
                 $"Element not found. Search: {ElementCommands.DescribeSearch(new JsonObject { ["xpath"] = xpath })}");
     }
 
+    private static bool MatchesSelectedRootIdentity(AutomationElement root, string rootId) =>
+        StringComparer.Ordinal.Equals(SafeText(() => root.Properties.AutomationId.ValueOrDefault), rootId) ||
+        StringComparer.Ordinal.Equals(SafeText(() => root.Name), rootId);
+
     private static string? ResolveSearchRoot(
         WindowScope scope, string? rootId, int pid, List<AutomationElement> windows, out AutomationElement root,
         out string? error, bool releasedFocusError = false)
@@ -1345,9 +1376,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         error = null;
         if (rootId is null)
             return null;
-        if (string.Equals(SafeText(() => scope.Root.Properties.AutomationId.ValueOrDefault), rootId,
-                StringComparison.Ordinal) ||
-            string.Equals(SafeText(() => scope.Root.Name), rootId, StringComparison.Ordinal))
+        if (MatchesSelectedRootIdentity(scope.Root, rootId))
         {
             return null;
         }

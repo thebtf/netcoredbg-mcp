@@ -157,6 +157,19 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
+    internal Task<JsonObject> ClickSelectorAsync(string bridge, NativeSceneTargetIdentity target, long hwnd, JsonObject window,
+        JsonObject selector, bool stealth, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+    {
+        var request = TargetRequest(NativeSelectorClickWire.Prepare, target, hwnd);
+        request["tool"] = NativeSelectorClickWire.Tool;
+        request["selectedWindow"] = window.DeepClone();
+        request["selector"] = selector;
+        request["stealth"] = stealth;
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridge, target, hwnd, request, false, current, token, handoff: handoff)
+            : Task.FromResult(new JsonObject { ["message"] = "The click selector exceeds the private frame limit." });
+    }
+
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
         bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default)
     {
@@ -182,7 +195,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
-        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
+        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") is "prepare_window_state" or NativeSelectorClickWire.Prepare;
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
         var tool = NativeUiDiscoveryContract.Text(request, "tool");
         var physical = NativePhysicalClick.IsTool(tool);
@@ -319,7 +332,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         }
 
         bool? dragExitedNaturally = null;
-        if ((physical || keys || textKeys) && launch is not null)
+        if ((physical || keys || textKeys || tool == NativeSelectorClickWire.Tool) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
