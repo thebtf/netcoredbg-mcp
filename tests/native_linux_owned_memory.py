@@ -229,10 +229,19 @@ async def observe_startup(host: Path, adapter: Path, program: Path, root: Path,
         failed, reply = await peer.call("start_debug", request)
         refusal = refusal_of(failed, reply)
         record["installedAccepted"] = refusal is None
-        if refusal is not None:
-            return
-        record["entry"] = await entry_stop(peer, owned, program)
+        require(refusal is None, f"Installed startup refused: {refusal}")
+        entry = record["entry"] = await entry_stop(peer, owned, program)
+        state = data_of(await state_body(peer))
+        record["installedProcessEvent"] = {"pid": state["debuggeePid"], "name": state["processName"]}
+        require(record["installedProcessEvent"] == {"pid": entry["pid"], "name": "dotnet"},
+                "The public process event did not identify the entry-stopped target")
         record["ownedRendezvous"] = len(rendezvous_entries() - previous) == 1
+        require(record["ownedRendezvous"], "No unique owned launch rendezvous was observed")
+        failed, stack = await peer.call("get_call_stack", {"thread_id": entry["state"]["threadId"], "levels": 1})
+        top, = data_of(stack)["frames"]
+        require(not failed and top["name"].startswith("NativePauseApp.Program.Main("),
+                "The installed debugger did not stop at original managed Main")
+        record["entryTopFrame"] = top
         failed, stopped = await peer.call("stop_debug", {})
         require(refusal_of(failed, stopped) is None and data_of(stopped)["success"] is True,
                 "Public stop did not clean the diagnostic launch")
@@ -392,7 +401,7 @@ def main() -> int:
                           fixtureSources=sources)
             if args.startup_only:
                 asyncio.run(observe_startup(host, adapter, program, root, evidence, record))
-                record["verdict"] = "STARTUP_OBSERVED_NO_METRIC"
+                record["verdict"] = "OBSERVED_ORIGINAL_LAUNCH_STARTUP"
                 return 0
             asyncio.run(observe(host, adapter, program, root, evidence, record))
         record["verdict"] = "OBSERVED_ORIGINAL_LAUNCH_RSS"

@@ -404,9 +404,10 @@ internal sealed partial class NetCoreDbgSession
                 if (_phase != Phase.PinnedBeforeExec || _target is null || !Current(_target))
                     throw new IOException("The original Linux process is no longer pinned for exec.");
                 _phase = Phase.Committed;
-                // A failure here is ambiguous. Ownership stays committed and the request is never replayed.
-                if (peer.Send("C"u8, SocketFlags.None) != 1) throw new IOException("Could not commit the original Linux launch.");
             }
+            // A send failure is ambiguous. Ownership stays committed and the request is never replayed.
+            receipt[0] = (byte)'C';
+            await SendPacketAsync(peer, receipt.AsMemory(0, 1), token).ConfigureAwait(false);
             _trace.Advance(LinuxLaunchStage.AwaitExecReceipt);
             int count = await peer.ReceiveAsync(receipt.AsMemory(), SocketFlags.None, token).ConfigureAwait(false);
             if (count == 5 && receipt[0] == (byte)'E')
@@ -437,10 +438,10 @@ internal sealed partial class NetCoreDbgSession
             }
         }
 
-        private static async Task SendPacketAsync(Socket peer, byte[] packet, CancellationToken token)
+        private static async Task SendPacketAsync(Socket peer, ReadOnlyMemory<byte> packet, CancellationToken token)
         {
-            if (await peer.SendAsync(packet.AsMemory(), SocketFlags.None, token).ConfigureAwait(false) != packet.Length)
-                throw new IOException("Incomplete Linux launch manifest.");
+            if (await peer.SendAsync(packet, SocketFlags.None, token).ConfigureAwait(false) != packet.Length)
+                throw new IOException("Incomplete Linux launch packet.");
         }
 
         private static bool MatchesPidfd(string info, int pid)
