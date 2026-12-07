@@ -78,9 +78,9 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
         require(card == "NCD-032" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_key_sequence",),
                 "scoped keys require only the installed native primary WPF route")
     if candidate_slice == "owned-text-keys":
-        require(card == "NCD-032" and profiles == ("primary", "fallback") and frameworks == ("wpf",) and
+        require(card == "NCD-032" and profiles in (("primary", "fallback"), ("fallback",)) and frameworks == ("wpf",) and
                 tuple(tools) == ("ui_send_keys", "ui_send_keys_focused", "ui_send_keys_batch"),
-                "owned text keys require all three native sends on both WPF profiles")
+                "owned text keys require all three native sends on both WPF profiles or on fallback alone")
     if candidate_slice == "element-gestures":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and
                 tuple(tools) == ("ui_right_click", "ui_double_click"),

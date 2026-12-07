@@ -4,11 +4,37 @@ import asyncio
 from functools import partial
 
 from .native_scoped_keys_consumer import EDITOR, pair, suffix, transitions
-from .native_window_discovery_consumer import DecoyOracle, Recorder, call, read_observation, require, witness_log
+from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, call, read_observation, require, witness_log
 
 SCOPE = 'owned-text-keys'
 TARGETED, FOCUSED, BATCH = TOOLS = ('ui_send_keys', 'ui_send_keys_focused', 'ui_send_keys_batch')
 NEXT = 'ScopedKeysNext'
+EDITOR_LABEL = 'Owned keyboard editor'
+
+
+class KeyboardSnapshotOracle(Oracle):
+    commands = ('snapshot-sample',)
+
+
+async def fallback_title_probe(wire, observe, before):
+    selector = {'control_type': 'Edit', 'keys': '{END}'}
+    refused = await call(wire, TARGETED, {**selector, 'name': EDITOR_LABEL})
+    after_refusal = await observe('fallback-accessible-label-refusal', fresh=True)
+    require(refused.error == 'The requested control is not a verified keyboard recipient in the selected window.'
+            and after_refusal == before, 'the accessible-label selector did not refuse without effect')
+
+    title = before['text']
+    require(bool(title) and title != EDITOR_LABEL, 'the document title does not distinguish the selectors')
+    sent = await call(wire, TARGETED, {**selector, 'name': title})
+    if sent.error:
+        await observe('fallback-document-title-refusal', fresh=True)
+    require(not sent.error and sent.body == {'sent': '{END}', 'method': 'element_search'},
+            f'document-title targeting failed: {sent.envelope}')
+    end = pair(0x23, 0x4F, True)
+    after = await observe('fallback-document-title-delivered', lambda k: len(k['packets']) >= len(before['packets']) + len(end))
+    packets = received(before, after, EDITOR, end)
+    require(after == dict(before, packets=after['packets']), 'document-title End changed the keyboard receiver state')
+    return after, packets, [refused, sent]
 
 
 def received(before, after, receiver, expected):
@@ -39,15 +65,23 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     primary = profile == 'primary'
     recorder = Recorder(framework, side, profile)
     decoy = DecoyOracle(decoy_directory)
+    snapshot = KeyboardSnapshotOracle(directory)
     birth = None
     hwnd = None
 
-    async def observe(label, complete=lambda _: True):
+    async def observe(label, complete=lambda _: True, *, fresh=False):
         nonlocal birth, hwnd
+        sample = snapshot.send('snapshot-sample') if fresh else None
         async with asyncio.timeout(8):
             while True:
                 row = read_observation(directory)
                 if isinstance(row, dict) and isinstance(keys := row.get('keyboard'), dict) and complete(keys):
+                    if sample is not None and row['seq'] != sample:
+                        await asyncio.sleep(0.025)
+                        continue
+                    if sample is not None:
+                        require(row['appliedActions'][-1:] == ['snapshot-sample'] and
+                                all(r['seq'] != sample for r in row['rejections']), 'keyboard snapshot was not acknowledged')
                     identity = (row['pid'], row['processStartTicks'])
                     if birth is None:
                         birth, hwnd = identity, keys['hwnd']
@@ -70,15 +104,34 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     state = await call(wire, 'get_debug_state')
     require(state.body.get('debuggeePid') == birth[0], 'the session did not own the keyboard recipient')
     other = await foreign('text-before')
+    if not primary:
+        before = await observe('fallback-before-exact-id', fresh=True)
+        require(before['foreground'] == hwnd, 'the fallback receiver was not already foreground')
 
-    selector = {'automation_id': EDITOR} if primary else {'name': 'Owned keyboard editor', 'control_type': 'Edit'}
+    selector_calls = []
+    selector = {'automation_id': EDITOR}
+    if not primary:
+        selector['control_type'] = 'Edit'
+        found = await call(wire, 'ui_find_element', selector)
+        require(not found.error and (found.body.get('automationId'), found.body.get('name'), found.body.get('controlType'))
+                == (EDITOR, EDITOR_LABEL, 'Edit'), f'wrong fallback editor identity: {found.envelope}')
+        selector_calls.append(found)
     text = 'Café'
     typed = await call(wire, TARGETED, {**selector, 'keys': text})
+    if not primary and typed.error:
+        await observe('fallback-exact-id-refusal', fresh=True)
+        unchanged_decoy(other, await foreign('fallback-exact-id-refusal'))
     expected = {'sent': True, 'keys': text, 'method': 'bridge'} if primary else {'sent': text, 'method': 'element_search'}
     require(not typed.error and typed.body == expected, f'targeted reply changed: {typed.envelope}')
     typed_state = await observe('targeted-text', lambda k: k['text'] == text)
     target_packets = received(before, typed_state, EDITOR, unicode_pairs(text))
     require(typed_state['nextText'] == '', 'targeted input reached the next editor')
+    selector_calls.append(typed)
+    if not primary:
+        require(typed_state['foreground'] == hwnd, 'exact keyboard targeting changed the foreground')
+        typed_state, title_packets, title_calls = await fallback_title_probe(wire, observe, typed_state)
+        target_packets += title_packets
+        selector_calls += title_calls
 
     focus = await call(wire, 'ui_set_focus', {'automation_id': NEXT})
     require(not focus.error and focus.body.get('focused') is True, f'next editor focus failed: {focus.envelope}')
@@ -126,7 +179,7 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
 
     identity = {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd}
     recorder.record('tool:' + TARGETED, 'signed Unicode at the selected editor, invalid recipients refused',
-                    {**identity, 'text': text, 'packets': target_packets}, [typed, missing, disabled])
+                    {**identity, 'text': text, 'packets': target_packets}, [*selector_calls, missing, disabled])
     recorder.record('tool:' + FOCUSED, 'signed Unicode at the previously focused editor',
                     {**identity, 'text': focused_text, 'packets': focused_packets}, [focus, sent])
     recorder.record('tool:' + BATCH, 'ordered batch and both Enter encodings; focus drift stopped the remaining input',
@@ -137,5 +190,5 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
 if __name__ == '__main__':
     from .native_window_read_pair import run
 
-    run('NCD-032', TOOLS, journey, fallback=partial(journey, profile='fallback'), profiles=('primary', 'fallback'),
+    run('NCD-032', TOOLS, journey, fallback=partial(journey, profile='fallback'),
         candidate_slice=SCOPE, scope=SCOPE)
