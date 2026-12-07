@@ -186,7 +186,16 @@ on:
         type: choice
         description: One NCD-031 pointer scenario (decoy-exit requires preflight; click and gesture cases require the primary profile)
         default: scroll
-        options: [scroll, click, physical-click, element-gestures, decoy-exit]
+        options:
+          [
+            scroll,
+            click,
+            physical-click,
+            element-gestures,
+            owned-drag,
+            drag-modifier-drift,
+            decoy-exit,
+          ]
       state_case:
         type: choice
         description: Only for window states; the initial-default case requires the primary profile
@@ -2087,8 +2096,14 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~PhysicalClick'
 
+      - name: Check owned drag admission and response contracts without a desktop
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'owned-drag'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~NativePhysicalDragContractTests'
+
       - name: Check provider commit, selection, and window identity
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["physical-click", "element-gestures"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["physical-click", "element-gestures", "owned-drag", "drag-modifier-drift"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'

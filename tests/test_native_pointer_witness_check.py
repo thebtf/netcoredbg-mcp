@@ -1,6 +1,7 @@
 import pytest
 
 from .native_element_gesture_consumer import TOOLS, require_catalog, require_element_delivery
+from .native_owned_drag_consumer import EXTERNAL_SIGNATURE, RIGHT_CTRL, require_drag, require_drift_abort
 from .native_physical_click_consumer import require_delivery, require_no_delivery
 from .native_window_read_pair import candidate_reference_frameworks
 from .native_pointer_witness_check import check, delta
@@ -115,3 +116,98 @@ def test_gesture_diagnostic_does_not_schedule_the_coordinate_or_reference_runs()
         select('NCD-031', ('ui_click_at',), ('primary',), ('wpf',), 'element-gestures', None)
     with pytest.raises(ValueError):
         select('NCD-031', TOOLS, ('primary',), ('wpf',), 'element-gestures', ('wpf',))
+
+
+def drag_interval(*, cancelled=False):
+    start, end = {'x': 210, 'y': 20}, {'x': 250, 'y': 20}
+    before = {**sample(8, 0, 0, []), 'dpi': 96, 'drag': {'start': start, 'end': end, 'drops': 0, 'effect': None,
+              'targetContent': 'Empty', 'captured': False, 'threshold': False, 'keyCount': 0, 'keyPackets': []}}
+    points = [start, {'x': 230, 'y': 20}] + ([] if cancelled else [end])
+    packets = [{'seq': n, 'kind': kind, 'left': kind != 'left-up', 'right': False, 'control': True,
+                'signature': 0x4E434442, 'dpi': 96, 'mapped': True, 'screenX': point['x'], 'screenY': point['y'],
+                'clientX': point['x'] - 200, 'clientY': 10}
+               for n, (kind, point) in enumerate([('left-down', start), *[('move', point) for point in points[1:]],
+                                                  ('left-up', points[-1])], 1)]
+    after = {**before, 'seq': 9, 'lastSequence': len(packets), 'packets': packets, 'drag': {
+        **before['drag'], 'drops': int(not cancelled), 'effect': None if cancelled else 'copy',
+        'targetContent': 'Empty' if cancelled else 'Token 1', 'keyCount': 2,
+        'keyPackets': [{'seq': i, 'key': 17, 'down': i == 1, 'signature': 0x4E434442} for i in (1, 2)],
+    }}
+    return before, after, None if cancelled else points
+
+
+def local_drag_point(point):
+    return (point['x'] - 200, point['y'] - 10), 96
+
+
+@pytest.mark.parametrize('changed', ['wrong-middle', 'unsigned-move', 'drop-not-observed', 'unreleased-modifier', 'wrong-window'])
+def test_drag_oracle_rejects_incomplete_actual_delivery(changed):
+    before, after, route = drag_interval()
+    require_drag(before, after, control=True, route=route, local=local_drag_point)
+    if changed == 'wrong-middle':
+        after['packets'][1].update(screenX=232, clientX=32)
+    elif changed == 'unsigned-move':
+        after['packets'][1]['signature'] = 0
+    elif changed == 'drop-not-observed':
+        after['drag'].update(drops=0, effect=None, targetContent='Empty')
+    elif changed == 'unreleased-modifier':
+        after['drag']['keyPackets'].pop()
+    else:
+        after['hwnd'] = '99'
+    with pytest.raises(ValueError):
+        require_drag(before, after, control=True, route=route, local=local_drag_point)
+
+
+def test_cancelled_drag_oracle_rejects_any_later_signed_motion():
+    before, after, route = drag_interval(cancelled=True)
+    require_drag(before, after, control=True, route=route, local=local_drag_point)
+    after['lastSequence'] += 1
+    after['packets'].append({**after['packets'][-1], 'kind': 'move', 'seq': after['lastSequence']})
+    with pytest.raises(ValueError):
+        require_drag(before, after, control=True, route=route, local=local_drag_point)
+
+
+def drift_interval(*, completed=False):
+    before, after, _ = drag_interval(cancelled=not completed)
+    keys = after['drag']['keyPackets']
+    keys[-1]['seq'] = 3
+    keys.insert(1, {'seq': 2, 'key': RIGHT_CTRL, 'signature': EXTERNAL_SIGNATURE, 'down': True})
+    after['drag']['keyCount'] = 3
+    if not completed:
+        press, _, release = after['packets']
+        after.update(lastSequence=2, packets=[press, {**press, 'seq': 2, 'kind': release['kind'], 'left': False}])
+    return before, after
+
+
+def test_drift_oracle_rejects_the_old_completed_drop():
+    before, after = drift_interval(completed=True)
+    with pytest.raises(ValueError, match='changed the drop target'):
+        require_drift_abort(before, after, local=local_drag_point)
+
+
+@pytest.mark.parametrize('loss', ['none', 'owned-release', 'foreign-release', 'late-motion'])
+def test_drift_oracle_requires_only_the_owed_releases_without_motion(loss):
+    before, after = drift_interval()
+    keys = after['drag']['keyPackets']
+    if loss == 'none':
+        require_drift_abort(before, after, local=local_drag_point)
+        return
+    if loss == 'owned-release':
+        keys.pop()
+    elif loss == 'foreign-release':
+        keys[-1]['key'] = RIGHT_CTRL
+    else:
+        after['packets'].append({**after['packets'][-1], 'seq': 3, 'kind': 'move'})
+        after['lastSequence'] = 3
+    with pytest.raises(ValueError):
+        require_drift_abort(before, after, local=local_drag_point)
+
+
+@pytest.mark.parametrize('scope', ['owned-drag', 'drag-modifier-drift'])
+def test_owned_drag_scope_requires_only_the_installed_primary_wpf_cell(scope):
+    select = candidate_reference_frameworks
+    assert select('NCD-031', ('ui_drag',), ('primary',), ('wpf',), scope, None) == ()
+    with pytest.raises(ValueError):
+        select('NCD-031', ('ui_drag',), ('primary', 'fallback'), ('wpf',), scope, None)
+    with pytest.raises(ValueError):
+        select('NCD-031', ('ui_drag',), ('primary',), ('wpf',), scope, ('wpf',))

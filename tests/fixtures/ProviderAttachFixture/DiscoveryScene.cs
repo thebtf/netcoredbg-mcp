@@ -331,7 +331,8 @@ internal sealed class DiscoveryScene
         stack.Children.Add(action);
         if (_virtualGridEnabled)
             _virtualGrid = new VirtualGridScene(stack);
-        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1")
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1" ||
+            Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_DRAG") == "1")
             _pointer?.AddControls(stack);
 
         var root = new GroupBox
