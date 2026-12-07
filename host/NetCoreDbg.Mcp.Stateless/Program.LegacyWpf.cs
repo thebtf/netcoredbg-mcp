@@ -1355,22 +1355,20 @@ internal static partial class Program
                             _ => LegacyError(message ?? "The click was not dispatched.", state),
                         };
                     }
-                    if (!args.TryGetValue("automation_id", out var rawId) || rawId.GetString() is not { } id || !IsValidUiInvokeAutomationId(id) ||
-                        args.Any(p => p.Key != "automation_id" && !string.IsNullOrEmpty(p.Value.GetString())))
-                        return LegacyError("This click route requires only an AutomationId and does not send physical pointer input.", state);
+                    var selectors = JsonSerializer.SerializeToNode(args)!.AsObject();
+                    if (!NativeUiActionContract.TryReadSelector(UiActionKind.Invoke, selectors, out var request) ||
+                        !NativeUiActionContract.HasCriterion(request))
+                        return LegacyError("Pass an exact control selector for the owned click.", state);
+                    if (!string.IsNullOrEmpty(request.XPath))
+                        return LegacyError("XPath click requires the FlaUI bridge. Use an exact AutomationId, name, control type, or root instead.", state);
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var window = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
                     if (window is null || !Current()) return LegacyError("The original window could not be verified for the click.", state);
-                    var match = await binding.ObserveLegacyDiscoveryAsync("ui_find_element", new JsonObject { ["automation_id"] = id },
-                        window, scope.InitialStateWindow, Current, cancellation.Token).ConfigureAwait(false);
-                    if (match["target"] is not JsonObject target || (bool?)match["data"]?["found"] != true || (string?)match["data"]?["automationId"] != id ||
-                        !JsonNode.DeepEquals(window, match["window"]) || !Current())
-                        return LegacyError((string?)match["error"] ?? (string?)match["message"] ?? "No unique click target in the original window.", state);
-                    var result = await binding.InvokeAsync(id, Current, cancellation.Token, target).ConfigureAwait(false);
-                    if (!Current()) return LegacyError("The session changed during the click request; do not automatically retry.", state);
-                    return (string?)result["kind"] == "ui_invoke_success"
-                        ? LegacyResponse(new { clicked = true, automationId = id, method = "InvokePattern" }, state)
-                        : LegacyError((string?)result["message"] ?? "The click outcome could not be confirmed; do not automatically retry.", state);
+                    var result = await binding.ActAsync(UiActionKind.Invoke, request, Current, cancellation.Token, window).ConfigureAwait(false);
+                    if (LegacyActionCompletionIssue(UiActionKind.Invoke, result, Current(), state) is { } issue) return issue;
+                    return NativeUiActionContract.ReadStatus(result) == "succeeded"
+                        ? RememberUiAction(LegacyResponse(new { clicked = true, method = "element_search" }, state))
+                        : LegacyError(RefusalText(result), state);
                 }
                 if (name == "ui_set_focus")
                 {

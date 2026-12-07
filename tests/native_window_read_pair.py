@@ -68,7 +68,7 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
                                 "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "click", "click-remaining", "click-window-name",
                                 "physical-click", "minimized-click-corrective", "element-gestures",
                                 "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
-                                "owned-text-long-batch", "fallback-text-shortcut"),
+                                "owned-text-long-batch", "fallback-text-shortcut", "fallback-scoped-click"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
@@ -100,6 +100,9 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     if candidate_slice == "fallback-text-shortcut":
         require(card == "NCD-032" and profiles == ("fallback",) and frameworks == ("wpf",) and tuple(tools) == ("ui_send_keys",),
                 "fallback shortcut requires only the installed WPF fallback targeted tool")
+    if candidate_slice == "fallback-scoped-click":
+        require(card == "NCD-031" and profiles == ("fallback",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click",),
+                "scoped fallback click requires only the installed native fallback WPF route")
     if candidate_slice == "element-gestures":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and
                 tuple(tools) == ("ui_right_click", "ui_double_click"),
@@ -218,7 +221,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "click", "click-remaining", "click-window-name",
                                                "physical-click", "minimized-click-corrective", "element-gestures",
                                                "owned-drag", "drag-modifier-drift", "owned-hover", "scoped-keys", "owned-text-keys",
-                                               "owned-text-long-batch", "fallback-text-shortcut") else
+                                               "owned-text-long-batch", "fallback-text-shortcut", "fallback-scoped-click") else
                         env["PARITY_POINTER_CASE"] if card == "NCD-031" and env.get("PARITY_POINTER_CASE") in
                         ("minimized-click", "fallback-pointer-comparison") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
@@ -275,6 +278,12 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require(sha256(candidate) == stamp["hostSha256"] and bridge != reference_bridge, "wrong installed product or bridge")
     stamp.update(candidateBridgeSha256=sha256(bridge), candidatePinsOnly=candidate_slice == "invoke-pins", candidateOnlySlice=candidate_slice)
     save(output / "identity.json", stamp)
+    scoped_reference = None
+    if candidate_slice == "fallback-scoped-click":
+        from .native_fallback_pointer_consumer import REFERENCE, retained_scoped_reference
+
+        scoped_reference = retained_scoped_reference(inside(scratch / "fallback-pointer-original.zip"))
+        save(output / "retained-fallback-scoped-click-reference.json", {**REFERENCE, "evidence": scoped_reference})
     minimized_reference = None
     if candidate_slice == "minimized-click-corrective":
         from .native_minimized_click_consumer import retained_reference
@@ -432,17 +441,20 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                                                       fixture_journal=fixture_samples)
                         lifetime_frames = require_single_lifetime(originals, origins)
                         save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
-                    if stamp["journey"] == "fallback-pointer-comparison":
-                        from .native_fallback_pointer_consumer import replay
+                    if stamp["journey"] in ("fallback-pointer-comparison", "fallback-scoped-click"):
+                        from .native_fallback_pointer_consumer import CASES, SCOPED_CASES, replay, require_scoped_click
                         from .native_window_discovery_consumer import normalize
 
                         journals = []
                         for kind in ("fixture", "decoy"):
                             with (output / f"{label}-{kind}-witnesses.jsonl").open(encoding="utf-8") as samples:
                                 journals.append(list(map(json.loads, samples)))
-                        restored = replay(load(output / f"{label}-wire.json"), *journals)
+                        scoped = candidate_slice == "fallback-scoped-click"
+                        restored = replay(load(output / f"{label}-wire.json"), *journals, cases=SCOPED_CASES if scoped else CASES)
                         live = {case["case"]: case for row in observed.rows.values() for case in row["facts"]["cases"]}
                         require(normalize(restored) == live, f"{label}: original fallback replay differs from capture")
+                        if scoped_reference is not None:
+                            require_scoped_click(restored, scoped_reference)
                     if boundary_diagnostic:
                         save_boundary_diagnostic(output, label, side,
                             {key: {"facts": row["facts"], "calls": row["raw"]} for key, row in observed.rows.items()})

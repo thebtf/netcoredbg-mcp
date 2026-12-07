@@ -3,13 +3,15 @@ from copy import deepcopy
 
 import pytest
 
-from .native_fallback_pointer_consumer import CASES, COUNTERS, TOOLS, compare_observations, observe, replay
+from .native_fallback_pointer_consumer import (
+    CASES, COUNTERS, SCOPED_CASES, TOOLS, compare_observations, observe, replay, require_scoped_click,
+)
 from .native_physical_click_consumer import SIGNATURE
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call, Recorder
 
 
 def evidence(label, *, error=None):
-    case = next(case for case in CASES if case[0] == label)
+    case = next(case for case in (*CASES, *SCOPED_CASES[1:]) if case[0] == label)
     _, tool, args, point_key = case
     button, edit = {'x': 480, 'y': 325}, {'x': 480, 'y': 350}
     point = button if point_key == 'buttonPoint' else edit
@@ -34,7 +36,7 @@ def evidence(label, *, error=None):
                 'reason': capability + ' requires the FlaUI bridge backend',
                 'requested': {'selector': {'automation_id': 'PointerTarget'}, 'timeout_ms': args.get('timeout_ms', 5000)},
                 'accepted': {'backend': 'FlaUI', 'capability': capability}}
-    elif label == 'scoped-button':
+    elif label in ('scoped-button', 'wrong-root', 'wrong-name'):
         body = {'clicked': True, 'method': 'element_search'}
         after['receiver']['buttonClicks'] += 1
     else:
@@ -114,6 +116,23 @@ def test_comparison_keeps_raw_refusals_and_labels_a_lost_working_route():
     assert edit['difference'] == 'distinct-observed-outcome'
     assert edit['reference']['reply']['data']['error'] == errors['reference']['no-invoke-edit']
     assert edit['candidate']['reply']['data']['error'] == errors['candidate']['no-invoke-edit']
+
+
+@pytest.mark.parametrize('ignored_constraint', ['wrong-root', 'wrong-name', None])
+def test_scoped_click_requires_exact_admission_without_delivering_to_other_selectors(ignored_constraint):
+    reference = observe(*evidence('scoped-button'))
+    interactions = {
+        label: observe(*evidence(label, error='No matching control' if label != 'scoped-button' and label != ignored_constraint else None))
+        for label, _, _, _ in SCOPED_CASES
+    }
+    if ignored_constraint:
+        with pytest.raises(ValueError, match=f'{ignored_constraint} must refuse'):
+            require_scoped_click(interactions, reference)
+    else:
+        require_scoped_click(interactions, reference)
+        interactions['scoped-button'] = observe(*evidence('scoped-button', error='The old AutomationId-only gate refused.'))
+        with pytest.raises(ValueError, match='restore one provider activation'):
+            require_scoped_click(interactions, reference)
 
 
 def captured_evidence():

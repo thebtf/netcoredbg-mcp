@@ -1,8 +1,11 @@
 """Compare only the two installed bridge-less pointer routes on an owned WPF fixture."""
 
 import asyncio
+import hashlib
 import json
 import os
+import zipfile
+from functools import partial
 
 from .native_physical_click_consumer import DesktopWitness, SIGNATURE
 from .native_pointer_scroll_consumer import require_stationary_pointer
@@ -23,6 +26,19 @@ CASES = (
     ('hover-explicit', 'ui_hover', {**BUTTON, 'timeout_ms': 1250}, 'buttonPoint'),
     ('right-button', 'ui_right_click', BUTTON, 'buttonPoint'),
 )
+SCOPED_CLICK = 'fallback-scoped-click'
+SCOPED_CASES = (
+    CASES[0],
+    ('wrong-root', 'ui_click', {**BUTTON_SCOPE, 'root_id': 'PointerChildParent'}, 'buttonPoint'),
+    ('wrong-name', 'ui_click', {**BUTTON_SCOPE, 'name': 'Other pointer target'}, 'buttonPoint'),
+)
+REFERENCE = {
+    'archiveId': 16102280653,
+    'archiveSha256': '7405551b4f845e01da51abe062ac0bee646b027688107064f8537f73e336c602',
+    'runId': 47912221664,
+    'attempt': 1,
+    'sourceSha': '9278c0d4168c78a9096dd792cc5505b42bcf5e31',
+}
 TOOLS = tuple(dict.fromkeys(tool for _, tool, _, _ in CASES))
 COUNTERS = ('buttonClicks', 'nonInvokeClicks', 'independentChildClicks', 'doubleClicks', 'menuOpens')
 
@@ -143,12 +159,13 @@ def observe(case, reply, first, last, foreign):
     return {**facts, 'outcome': 'physical-delivery', 'point': point}
 
 
-def replay(frames, fixture_journal, decoy_journal):
+def replay(frames, fixture_journal, decoy_journal, cases=CASES):
     pairs = original_tool_pairs(frames)
-    allowed = {*TOOLS, 'start_debug', 'stop_debug', 'ui_bring_to_front', 'ui_get_window_tree'}
+    tools = {tool for _, tool, _, _ in cases}
+    allowed = {*tools, 'start_debug', 'stop_debug', 'ui_bring_to_front', 'ui_get_window_tree'}
     require(all(pair['request']['params']['name'] in allowed for pair in pairs.values()), 'unexpected public tool in fallback capture')
-    remaining = [pair for pair in pairs.values() if pair['request']['params']['name'] in TOOLS]
-    require(len(remaining) == len(CASES), 'missing or replayed fallback pointer request')
+    remaining = [pair for pair in pairs.values() if pair['request']['params']['name'] in tools]
+    require(len(remaining) == len(cases), 'missing or replayed fallback pointer request')
 
     def entry(journal, label):
         rows = [row for row in journal if row['label'] == label]
@@ -158,7 +175,7 @@ def replay(frames, fixture_journal, decoy_journal):
     _, original = entry(fixture_journal, 'main')
     bound = state(original, required=('main',))
     restored, origins = {}, {}
-    for case, pair in zip(CASES, remaining, strict=True):
+    for case, pair in zip(cases, remaining, strict=True):
         label, tool, _, _ = case
         req, res = pair['request'], pair['response']
         request_id = req['id']
@@ -197,7 +214,31 @@ def compare_observations(reference, candidate, tools):
     return {'productStatus': 'NOT_QUALIFIED', 'cases': observations}
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side):
+def retained_scoped_reference(path):
+    with path.open('rb') as archive:
+        require(hashlib.file_digest(archive, 'sha256').hexdigest() == REFERENCE['archiveSha256'],
+                'wrong archived fallback comparison ZIP')
+        with zipfile.ZipFile(archive) as retained:
+            identity = json.loads(retained.read('identity.json'))
+            require(all(identity[key] == REFERENCE[key] for key in ('runId', 'attempt', 'sourceSha')) and
+                    identity['requestedProfiles'] == ['fallback'], 'wrong archived fallback comparison identity')
+            prefix = 'fallback-wpf-reference-'
+            return replay(json.loads(retained.read(prefix + 'wire.json')), *(
+                list(map(json.loads, retained.read(prefix + kind + '-witnesses.jsonl').splitlines()))
+                for kind in ('fixture', 'decoy')))['scoped-button']
+
+
+def require_scoped_click(candidate, reference):
+    exact = candidate['scoped-button']
+    require(reference['outcome'] == exact['outcome'] == 'provider-activation' and
+            reference['reply']['data'] == exact['reply']['data'] == {'clicked': True, 'method': 'element_search'},
+            'scoped click must restore one provider activation and its public result')
+    for label in ('wrong-root', 'wrong-name'):
+        require(candidate[label]['outcome'] == 'error-with-no-observed-effect',
+                f'{label} must refuse without delivery')
+
+
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, cases=CASES):
     require(framework == 'wpf' and directory != decoy_dir, 'wrong fallback pointer fixture pair')
     recorder = Recorder(framework, side, 'fallback')
     decoy = DecoyOracle(decoy_dir)
@@ -209,7 +250,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
     bound = await wait_for_phase(Oracle(directory), 'main', required=('main',), next_request=wire.next_id)
     hwnd, pid = int(bound['windows']['main']['hwnd']), bound['pid']
     sequence = 0
-    results = {tool: ([], []) for tool in TOOLS}
+    results = {tool: ([], []) for _, tool, _, _ in cases}
     with DesktopWitness() as desktop:
         if desktop.foreground() != hwnd:
             brought = await call(wire, 'ui_bring_to_front', {})
@@ -244,7 +285,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             witness_log(decoy_dir, label, row, next_request=wire.next_id)
             return seq, row
 
-        for case in CASES:
+        for case in cases:
             label, tool, args, point_key = case
             if tool == 'ui_double_click':
                 tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})
@@ -269,7 +310,13 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
 if __name__ == '__main__':
     from .native_window_read_pair import run
 
-    require(os.environ.get('PARITY_POINTER_CASE') == CASE and os.environ.get('PARITY_READ_PROFILE') == 'fallback',
+    selection = os.environ.get('PARITY_POINTER_CASE')
+    require(selection in (CASE, SCOPED_CLICK) and os.environ.get('PARITY_READ_PROFILE') == 'fallback',
             'the fallback pointer diagnostic must never replay the primary profile')
-    run('NCD-031', TOOLS, journey, profiles=('fallback',), compare_observations=compare_observations,
-        decoy_environment={'NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS': '1'})
+    decoy = {'NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS': '1'}
+    if selection == SCOPED_CLICK:
+        run('NCD-031', ('ui_click',), partial(journey, cases=SCOPED_CASES), profiles=('fallback',),
+            candidate_slice=SCOPED_CLICK, decoy_environment=decoy)
+    else:
+        run('NCD-031', TOOLS, journey, profiles=('fallback',), compare_observations=compare_observations,
+            decoy_environment=decoy)
