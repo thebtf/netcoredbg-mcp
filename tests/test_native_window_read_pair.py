@@ -21,6 +21,34 @@ def test_first_named_action_keeps_all_three_primary_fixtures_and_never_uses_the_
                                        "first-named", ("wpf",))
 
 
+@pytest.mark.parametrize("profiles", [("primary",), ("fallback",), ("primary", "fallback")])
+def test_long_batch_scope_only_admits_the_requested_wpf_batch_profiles(profiles):
+    tools = ("ui_send_keys_batch",)
+    scope = "owned-text-long-batch"
+    assert candidate_reference_frameworks("NCD-032", tools, profiles, ("wpf",), scope, None) == ()
+    with pytest.raises(ValueError, match="only the installed WPF batch tool"):
+        candidate_reference_frameworks("NCD-032", tools + ("ui_send_keys",), profiles, ("wpf",), scope, None)
+    with pytest.raises(ValueError, match="only the installed WPF batch tool"):
+        candidate_reference_frameworks("NCD-032", tools, profiles, ("winforms",), scope, None)
+    with pytest.raises(ValueError, match="wrong reference fixture set"):
+        candidate_reference_frameworks("NCD-032", tools, profiles, ("wpf",), scope, ("wpf",))
+
+
+def test_hover_scope_admits_only_native_primary_wpf_hover():
+    tools, profiles, frameworks = ("ui_hover",), ("primary",), ("wpf",)
+    assert candidate_reference_frameworks("NCD-031", tools, profiles, frameworks, "owned-hover", None) == ()
+    for card, selected_tools, selected_profiles, selected_frameworks in (
+        ("NCD-032", tools, profiles, frameworks),
+        ("NCD-031", tools + ("ui_send_keys_batch",), profiles, frameworks),
+        ("NCD-031", tools, ("fallback",), frameworks),
+        ("NCD-031", tools, profiles, ("winforms",)),
+    ):
+        with pytest.raises(ValueError, match="only the installed native primary WPF route"):
+            candidate_reference_frameworks(card, selected_tools, selected_profiles, selected_frameworks, "owned-hover", None)
+    with pytest.raises(ValueError, match="wrong reference fixture set"):
+        candidate_reference_frameworks("NCD-031", tools, profiles, frameworks, "owned-hover", frameworks)
+
+
 def test_only_the_requested_backend_runs_in_a_diagnostic():
     assert diagnostic_profiles("primary") == ("primary",)
     assert diagnostic_profiles("fallback") == ("fallback",)

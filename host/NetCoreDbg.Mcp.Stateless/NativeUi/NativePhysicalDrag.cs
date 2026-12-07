@@ -285,7 +285,7 @@ internal static partial class NativePhysicalClick
         var foreground = GetForegroundWindow();
         if (foreground != hwnd)
         {
-            if (!prepareActivation() || !Live() || !Activate(hwnd, foreground, attach: true,
+            if (!prepareActivation() || !Live() || !NativeForeground.Activate(hwnd, foreground, attach: true,
                 () => GetForegroundWindow() == foreground && Live())) return Fail();
             var settling = Stopwatch.StartNew();
             while (!InFront() && Live() && settling.ElapsedMilliseconds < 750) Thread.Sleep(10);

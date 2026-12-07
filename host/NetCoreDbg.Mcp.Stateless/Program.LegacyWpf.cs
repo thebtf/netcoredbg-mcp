@@ -130,7 +130,7 @@ internal static partial class Program
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
                 "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or
-                NativeProviderScroll.Tool or NativeKeySequence.Tool || NativePhysicalClick.IsTool(name);
+                NativeProviderScroll.Tool or NativeKeySequence.Tool || NativePhysicalClick.IsTool(name) || NativeTextKeys.IsTool(name);
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -148,6 +148,7 @@ internal static partial class Program
             if (name == "ui_send_system_event")
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
             if (name == NativeKeySequence.Tool) return NativeKeySequence.HasPublicShape(args);
+            if (NativeTextKeys.IsTool(name)) return NativeTextKeys.HasPublicShape(name, args);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
             if (name == NativePhysicalClick.DragTool) return NativePhysicalClick.ValidDragArguments(args);
             if (name == NativePhysicalClick.AnnotatedTool) return NativePhysicalClick.TryReadAnnotatedArguments(args, out _, out _);
@@ -1103,15 +1104,19 @@ internal static partial class Program
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
             CancellationToken cancellationToken, JsonObject? scopedKeys)
         {
-            var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
-            using var cancellation = monitorRead
-                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
-                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var deadline = name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
+            var deadline = TimeSpan.FromSeconds(name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
                 ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
                 : name == NativePhysicalClick.DragTool && args.TryGetValue("speed_ms", out var duration)
-                    ? 15 + duration.GetInt32() / 1000d : 15;
-            if (name != "ui_monitor_wait") cancellation.CancelAfter(TimeSpan.FromSeconds(deadline));
+                    ? 15 + duration.GetInt32() / 1000d : 15);
+            if (name == NativePhysicalClick.HoverTool && NativePhysicalClick.TryHoverTimeout(args, out var hoverTimeout))
+                deadline += TimeSpan.FromMilliseconds(hoverTimeout);
+            var textKeys = NativeTextKeys.IsTool(name);
+            var started = textKeys ? Stopwatch.GetTimestamp() : 0;
+            var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+            using var cancellation = monitorRead || textKeys
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
+                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (name != "ui_monitor_wait") cancellation.CancelAfter(deadline);
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
                 Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
@@ -1171,6 +1176,31 @@ internal static partial class Program
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
+                if (textKeys)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    var keyInput = NativeTextKeys.Arguments(name, args, slot.LegacyStealthEffective);
+                    TimeSpan scheduledWait;
+                    try
+                    {
+                        var plan = NativeTextKeys.Parse(name, binding.ActionsUseConfiguredBridge, keyInput);
+                        if (!plan.TryGetScheduledWait(deadline, out scheduledWait))
+                            return LegacyError(NativeTextKeys.TimerRefusal, state);
+                    }
+                    catch (ArgumentException error) { return LegacyError(error.Message, state); }
+                    var remaining = deadline - Stopwatch.GetElapsedTime(started);
+                    if (remaining <= TimeSpan.Zero) return LegacyError("The keyboard delivery deadline expired before dispatch.", state);
+                    cancellation.CancelAfter(remaining + scheduledWait);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.SendTextKeysAsync(name, keyInput, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, Current, Handoff, cancellation.Token, scheduledWait).ConfigureAwait(false);
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when reply["data"] is JsonObject data => LegacyResponse(data, state),
+                        "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeTextKeys.Uncertain, state),
+                        _ => LegacyError((string?)reply["message"] ?? "Keyboard delivery was refused.", state),
+                    };
+                }
                 if (scopedKeys is not null)
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
@@ -1183,6 +1213,29 @@ internal static partial class Program
                         "blocked" when reply["data"] is JsonObject body => LegacyResponse(body, state),
                         "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain, state),
                         _ => LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state),
+                    };
+                }
+                if (name == NativePhysicalClick.HoverTool)
+                {
+                    if (slot.LegacyStealthEffective) return LegacyError(NativePhysicalClick.HoverStealth, state);
+                    var selectors = JsonSerializer.SerializeToNode(args)!.AsObject();
+                    if (NativePhysicalClick.ReadHover(selectors) is not { } hover)
+                        return LegacyError("timeout_ms must be an integer from 1 to 30000", state);
+                    if (!binding.ActionsUseConfiguredBridge)
+                        return LegacyResponse(NativePhysicalClick.HoverUnsupported(hover), state);
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.ChangeControlAsync(name, selectors,
+                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                        handoff: null, cancellation.Token).ConfigureAwait(false);
+                    var reason = (string?)reply["message"];
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when reply["data"] is JsonObject body && ((string?)body["status"] != "PASS" || Current()) =>
+                            RememberUiAction(LegacyResponse(body, state)),
+                        "complete" or "unknown" => RememberUiAction(LegacyResponse(NativePhysicalClick.HoverUnknown(hover, reason), state),
+                            reason ?? NativePhysicalClick.HoverUncertain),
+                        _ => LegacyResponse(NativePhysicalClick.HoverNotStarted(hover, reason), state),
                     };
                 }
                 if (name == NativePhysicalClick.DragTool)

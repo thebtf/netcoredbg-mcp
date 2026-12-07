@@ -28,9 +28,9 @@ internal static partial class NativePhysicalClick
     internal sealed record Selector(string? AutomationId, string? Name, string? ControlType, string? RootId, string? XPath);
     internal sealed record PinnedElement(PhysicalClick Point, int[] RuntimeId, Func<bool> StillReceives);
 
-    internal static bool IsTool(string? tool) => tool is Tool or AnnotatedTool or DragTool || IsGesture(tool);
+    internal static bool IsTool(string? tool) => tool is Tool or AnnotatedTool or DragTool or HoverTool || IsGesture(tool);
     internal static bool IsGesture(string? tool) => tool is RightTool or DoubleTool;
-    internal static string RequestKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "dragRequest", _ => "gestureSelector" };
+    internal static string RequestKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "dragRequest", HoverTool => "hoverSelector", _ => "gestureSelector" };
     internal static string GestureSchema(string tool) => $$$"""{"properties":{"automation_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Automation Id"},"control_type":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Control Type"},"name":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Name"},"root_id":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Root Id"},"xpath":{"anyOf":[{"type":"string"},{"type":"null"}],"default":null,"title":"Xpath"}},"title":"{{{tool}}}Arguments","type":"object"}""";
 
     internal static Intent? ReadIntent(string? tool, JsonObject args)
@@ -42,6 +42,7 @@ internal static partial class NativePhysicalClick
             return annotation is null ? null : new AnnotatedLeft(annotation, stealth, args);
         }
         if (tool == DragTool) return ReadDrag(args);
+        if (tool == HoverTool) return ReadHover(args);
         if (!IsGesture(tool) || args.Count != 2 || args["selector"] is not JsonObject selector ||
             !args.ContainsKey("cache") || !NativeControlFocus.Fits(selector)) return null;
         string? Read(string key) => (string?)selector[key] is { Length: > 0 } text ? text : null;
@@ -128,14 +129,11 @@ internal static partial class NativePhysicalClick
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern bool SetPhysicalCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern bool GetPhysicalCursorPos(out PhysicalClick point);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, [In] MouseInput[] inputs, int size);
-    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint source, uint target, bool attach);
-    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
 
     internal static bool TryReadArguments(Dictionary<string, JsonElement> args, out PhysicalClick point)
     {
@@ -197,6 +195,7 @@ internal static partial class NativePhysicalClick
             return request["physicalClick"] is JsonObject permit && ReadIntent(tool, permit) is not null &&
                 JsonNode.DeepEquals(permit, ready["physicalClick"]);
         if (tool == DragTool) return MatchesDragPrepared(request, ready);
+        if (tool == HoverTool) return MatchesHoverPrepared(request, ready);
         if (request["gestureSelector"] is not JsonObject args || ReadIntent(tool, args) is not ElementGesture gesture ||
             ready["physicalGesture"] is not JsonObject { Count: 5 } target || (string?)target["tool"] != tool ||
             target["x"] is not JsonValue x || !x.TryGetValue<int>(out var sx) || target["y"] is not JsonValue y || !y.TryGetValue<int>(out var sy) ||
@@ -207,7 +206,7 @@ internal static partial class NativePhysicalClick
             NativeUiActionContract.MatchesPreparedRuntimeId(target["elementRuntimeId"], cache.RuntimeId);
     }
 
-    internal static string PreparedKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "physicalDrag", _ => "physicalGesture" };
+    internal static string PreparedKey(string? tool) => tool switch { Tool or AnnotatedTool => "physicalClick", DragTool => "physicalDrag", HoverTool => "physicalHover", _ => "physicalGesture" };
 
     internal static bool IsReport(JsonObject request, JsonObject data)
     {
@@ -304,7 +303,7 @@ internal static partial class NativePhysicalClick
                 {
                     if (!prepareActivation() || !BeforeInput() || GetForegroundWindow() != foreground ||
                         prior is not null && !prior.IsCurrentForeground(foreground)) return Failed(Refused);
-                    requested = Activate(hwnd, foreground, attach: !stealth, () =>
+                    requested = NativeForeground.Activate(hwnd, foreground, attach: !stealth, () =>
                         GetForegroundWindow() == foreground && GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected());
                     if (!requested) return Failed(Refused);
                     var settle = Stopwatch.StartNew();
@@ -340,7 +339,7 @@ internal static partial class NativePhysicalClick
             finally
             {
                 if (requested && prior is not null)
-                    prior.RestoreFlashFrom(hwnd, pid, holds, (destination, current) => Activate(destination, hwnd, attach: true, current));
+                    prior.RestoreFlashFrom(hwnd, pid, holds, (destination, current) => NativeForeground.Activate(destination, hwnd, attach: true, current));
             }
             send(result);
             return 0;
@@ -369,25 +368,4 @@ internal static partial class NativePhysicalClick
 
     private static MouseInput Packet(uint flags) => new() { Packet = new() { Flags = flags, ExtraInfo = InputSignature.RunnerInputSignature } };
 
-    private static bool Activate(nint hwnd, nint foreground, bool attach, Func<bool> current)
-    {
-        bool Request()
-        {
-            if (!current()) return false;
-            _ = SetForegroundWindow(hwnd);
-            return true;
-        }
-        if (!attach) return Request();
-        var caller = GetCurrentThreadId();
-        var from = GetWindowThreadProcessId(foreground, out _);
-        var to = GetWindowThreadProcessId(hwnd, out _);
-        var attachedFrom = from != 0 && from != caller && AttachThreadInput(caller, from, true);
-        var attachedTo = to != 0 && to != caller && to != from && AttachThreadInput(caller, to, true);
-        try { return Request(); }
-        finally
-        {
-            if (attachedTo) _ = AttachThreadInput(caller, to, false);
-            if (attachedFrom) _ = AttachThreadInput(caller, from, false);
-        }
-    }
 }

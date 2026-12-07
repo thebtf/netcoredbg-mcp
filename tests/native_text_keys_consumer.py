@@ -1,0 +1,271 @@
+"""Observe only the three installed owned text/keys tools on isolated Windows."""
+
+import asyncio
+from functools import partial
+
+from .native_scoped_keys_consumer import EDITOR, pair, suffix, transitions
+from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, call, read_observation, require, witness_log
+
+SCOPE = 'owned-text-keys'
+LONG_BATCH_SCOPE = 'owned-text-long-batch'
+SHORTCUT_SCOPE = 'fallback-text-shortcut'
+TARGETED, FOCUSED, BATCH = TOOLS = ('ui_send_keys', 'ui_send_keys_focused', 'ui_send_keys_batch')
+NEXT = 'ScopedKeysNext'
+EDITOR_LABEL = 'Owned keyboard editor'
+
+
+class KeyboardSnapshotOracle(Oracle):
+    commands = ('snapshot-sample',)
+
+
+async def fallback_title_probe(wire, observe, before):
+    selector = {'control_type': 'Edit', 'keys': '{END}'}
+    refused = await call(wire, TARGETED, {**selector, 'name': EDITOR_LABEL})
+    after_refusal = await observe('fallback-accessible-label-refusal', fresh=True)
+    require(refused.error == 'The requested control is not a verified keyboard recipient in the selected window.'
+            and after_refusal == before, 'the accessible-label selector did not refuse without effect')
+
+    title = before['text']
+    require(bool(title) and title != EDITOR_LABEL, 'the document title does not distinguish the selectors')
+    sent = await call(wire, TARGETED, {**selector, 'name': title})
+    if sent.error:
+        await observe('fallback-document-title-refusal', fresh=True)
+    require(not sent.error and sent.body == {'sent': '{END}', 'method': 'element_search'},
+            f'document-title targeting failed: {sent.envelope}')
+    end = pair(0x23, 0x4F, True)
+    after = await observe('fallback-document-title-delivered', lambda k: len(k['packets']) >= len(before['packets']) + len(end))
+    packets = received(before, after, EDITOR, end)
+    require(after == dict(before, packets=after['packets']), 'document-title End changed the keyboard receiver state')
+    return after, packets, [refused, sent]
+
+
+def received(before, after, receiver, expected):
+    packets = suffix(before['packets'], after['packets'])
+    actual = transitions(packets, before['hwnd'])
+    require(len(actual) == len(expected) and all(p['focus'] == receiver for p in packets),
+            f'wrong packet count or focused receiver: {packets}')
+    require(all((vk, extended, down) == (want_vk, want_extended, want_down) and (want_scan is None or scan == want_scan)
+                for (vk, scan, extended, down), (want_vk, want_scan, want_extended, want_down) in zip(actual, expected)),
+            f'wrong keyboard transitions: {actual}')
+    return packets
+
+
+def unicode_pairs(text):
+    return [(0xE7, None, False, down) for _ in range(len(text.encode('utf-16-le')) // 2) for down in (True, False)]
+
+
+def unchanged_decoy(before, after):
+    require((before['pid'], before['processStartTicks'], before['handle']) ==
+            (after['pid'], after['processStartTicks'], after['handle']) and
+            before['keyboard']['packets'] == after['keyboard']['packets'] and
+            all(before['events'][key] == after['events'][key] for key in ('key', 'mouse', 'invoke')),
+            'the independent decoy received input or changed identity')
+
+
+async def long_batch(wire, observe, foreign, before, other, identity, recorder, primary):
+    args = {'automation_id': EDITOR, 'keys': ['a', '{ENTER}', 'b']}
+    refused = await call(wire, BATCH, {**args, 'delay_ms': 2147483647})
+    require(refused.error == 'The keyboard batch delay exceeds the supported operation timer range.',
+            f'an unrepresentable batch was not refused before delivery: {refused.envelope}')
+    require(await observe('long-batch-refused', fresh=True) == before, 'the unrepresentable batch changed the fixture')
+
+    delay = 8000
+    batch = await call(wire, BATCH, {**args, 'delay_ms': delay})
+    expected = {'sent': True, 'count': 3, 'delay_ms': delay, 'method': 'bridge_batch'} if primary else {
+        'sent': True, 'count': 3, 'method': 'pywinauto_sequential'
+    }
+    if batch.error or batch.body != expected:
+        await observe('long-batch-unconfirmed', fresh=True)
+        raise ValueError(f'long batch reply changed: {batch.envelope}')
+    after = await observe('long-batch-complete', fresh=True)
+    packets = received(before, after, EDITOR, unicode_pairs('a') + pair(13, 0x1C) + unicode_pairs('b'))
+    require(after['text'].replace('\r\n', '\n') == 'a\nb' and after['nextText'] == before['nextText'],
+            'the long batch did not deliver all three entries to one editor')
+    gaps = [packets[i + 2]['observedMs'] - packets[i]['observedMs'] for i in (0, 2)]
+    require(all(gap >= delay - 50 for gap in gaps) and sum(gaps) > 15000,
+            f'long batch did not cross both former deadlines at the requested cadence: {gaps}')
+    unchanged_decoy(other, await foreign('long-batch-after'))
+    require(await observe('long-batch-settled', fresh=True) == after, 'the completed batch was replayed')
+    recorder.record('tool:' + BATCH, 'one long batch delivered three signed pairs past both former deadlines',
+                    {**identity, 'text': after['text'], 'packets': packets, 'entryGapsMs': gaps}, [refused, batch])
+    return recorder
+
+
+async def fallback_shortcut_probe(wire, observe, before):
+    require(before['shortcutCommands'] == [0, 0], 'shortcut commands fired before delivery')
+    ctrl, shift, key = pair(0x11, 0x1D), pair(0x10, 0x2A), pair(0x53, None)
+    calls, deliveries = [], []
+    for keys, commands, expected in (('^S', [0, 1], ctrl[:1] + shift[:1] + key + shift[1:] + ctrl[1:]),
+                                     ('^s', [1, 1], ctrl[:1] + key + ctrl[1:])):
+        sent = await call(wire, TARGETED, {'automation_id': EDITOR, 'control_type': 'Edit', 'keys': keys})
+        after = await observe('shortcut-' + keys, fresh=True)
+        require(not sent.error and sent.body == {'sent': keys, 'method': 'element_search'},
+                f'fallback shortcut {keys} failed: {sent.envelope}')
+        require(after['shortcutCommands'] == commands,
+                f'fallback shortcut {keys} invoked the wrong command: {after["shortcutCommands"]}')
+        require(after['foreground'] == before['hwnd'] and after['focus'] == EDITOR and
+                all(after[field] == before[field] for field in ('text', 'nextText')),
+                f'fallback shortcut {keys} changed the receiver or text')
+        deliveries.append(received(before, after, EDITOR, expected))
+        calls.append(sent)
+        before = after
+    return before, deliveries, calls
+
+
+async def journey(wire, fixture, directory, decoy_directory, framework, side, *, profile='primary', long_only=False, shortcut_only=False):
+    require(framework == 'wpf' and side == 'candidate' and directory != decoy_directory, 'wrong text keys fixture cell')
+    primary = profile == 'primary'
+    require(not shortcut_only or not primary, 'shortcut proof requires the fallback route')
+    recorder = Recorder(framework, side, profile)
+    decoy = DecoyOracle(decoy_directory)
+    snapshot = KeyboardSnapshotOracle(directory)
+    birth = None
+    hwnd = None
+
+    async def observe(label, complete=lambda _: True, *, fresh=False):
+        nonlocal birth, hwnd
+        sample = snapshot.send('snapshot-sample') if fresh else None
+        async with asyncio.timeout(8):
+            while True:
+                row = read_observation(directory)
+                if isinstance(row, dict) and isinstance(keys := row.get('keyboard'), dict) and complete(keys):
+                    if sample is not None and row['seq'] != sample:
+                        await asyncio.sleep(0.025)
+                        continue
+                    if sample is not None:
+                        require(row['appliedActions'][-1:] == ['snapshot-sample'] and
+                                all(r['seq'] != sample for r in row['rejections']), 'keyboard snapshot was not acknowledged')
+                    identity = (row['pid'], row['processStartTicks'])
+                    if birth is None:
+                        birth, hwnd = identity, keys['hwnd']
+                    require(identity == birth and keys['hwnd'] == hwnd, 'a different fixture lifetime answered')
+                    witness_log(directory, label, row, next_request=wire.next_id)
+                    return keys
+                await asyncio.sleep(0.025)
+
+    async def foreign(label):
+        _, row = await decoy.bracket()
+        require(row['pid'] != birth[0] and row['keyboard']['hwnd'] != hwnd, 'decoy is the keyboard receiver')
+        witness_log(decoy_directory, label, row, next_request=wire.next_id)
+        return row
+
+    start = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
+                       'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False, 'env': {
+                           'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1',
+                           **({'NATIVE_DISCOVERY_SHORTCUT_COMMANDS': '1'} if shortcut_only else {})}})
+    require(not start.error and start.body.get('success') is True, 'the owned text fixture did not start')
+    before = await observe('text-before')
+    state = await call(wire, 'get_debug_state')
+    require(state.body.get('debuggeePid') == birth[0], 'the session did not own the keyboard recipient')
+    other = await foreign('text-before')
+    if not primary:
+        before = await observe('fallback-before-exact-id', fresh=True)
+        require(before['foreground'] == hwnd, 'the fallback receiver was not already foreground')
+
+    if shortcut_only:
+        after, deliveries, calls = await fallback_shortcut_probe(wire, observe, before)
+        unchanged_decoy(other, await foreign('shortcut-after'))
+        require(await observe('shortcut-settled', fresh=True) == after, 'a shortcut was replayed')
+        recorder.record('tool:' + TARGETED, 'uppercase and lowercase invoked distinct fallback commands on the same editor',
+                        {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd, 'commands': after['shortcutCommands'],
+                         'deliveries': deliveries}, calls)
+        return recorder
+
+    if long_only:
+        before = await observe('long-batch-before', fresh=True)
+        return await long_batch(wire, observe, foreign, before, other,
+                                {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd}, recorder, primary)
+
+    selector_calls = []
+    selector = {'automation_id': EDITOR}
+    if not primary:
+        selector['control_type'] = 'Edit'
+        found = await call(wire, 'ui_find_element', selector)
+        require(not found.error and (found.body.get('automationId'), found.body.get('name'), found.body.get('controlType'))
+                == (EDITOR, EDITOR_LABEL, 'Edit'), f'wrong fallback editor identity: {found.envelope}')
+        selector_calls.append(found)
+    text = 'Café'
+    typed = await call(wire, TARGETED, {**selector, 'keys': text})
+    if not primary and typed.error:
+        await observe('fallback-exact-id-refusal', fresh=True)
+        unchanged_decoy(other, await foreign('fallback-exact-id-refusal'))
+    expected = {'sent': True, 'keys': text, 'method': 'bridge'} if primary else {'sent': text, 'method': 'element_search'}
+    require(not typed.error and typed.body == expected, f'targeted reply changed: {typed.envelope}')
+    typed_state = await observe('targeted-text', lambda k: k['text'] == text)
+    target_packets = received(before, typed_state, EDITOR, unicode_pairs(text))
+    require(typed_state['nextText'] == '', 'targeted input reached the next editor')
+    selector_calls.append(typed)
+    if not primary:
+        require(typed_state['foreground'] == hwnd, 'exact keyboard targeting changed the foreground')
+        typed_state, title_packets, title_calls = await fallback_title_probe(wire, observe, typed_state)
+        target_packets += title_packets
+        selector_calls += title_calls
+
+    focus = await call(wire, 'ui_set_focus', {'automation_id': NEXT})
+    require(not focus.error and focus.body.get('focused') is True, f'next editor focus failed: {focus.envelope}')
+    focus_state = await observe('focused-before', lambda k: k['focus'] == NEXT)
+    require(focus_state['packets'] == typed_state['packets'], 'provider focus inserted input')
+    focused_text = '雪𐍈'
+    sent = await call(wire, FOCUSED, {'keys': focused_text})
+    expected = {'sent': focused_text, 'target': 'focused'}
+    if primary:
+        expected['method'] = 'bridge'
+    require(not sent.error and sent.body == expected, f'focused reply changed: {sent.envelope}')
+    focused_state = await observe('focused-text', lambda k: k['nextText'] == focused_text)
+    focused_packets = received(focus_state, focused_state, NEXT, unicode_pairs(focused_text))
+    require(focused_state['text'] == text, 'focused input reached the previous editor')
+
+    batch_keys = ['{END}a', '', '{ENTER}', '{NUMPADENTER}', 'b']
+    batch = await call(wire, BATCH, {'automation_id': EDITOR, 'keys': batch_keys})
+    expected = {'sent': True, 'count': 4, 'delay_ms': 50, 'method': 'bridge_batch'} if primary else {
+        'sent': True, 'count': 5, 'method': 'pywinauto_sequential'}
+    if batch.error or batch.body != expected:
+        await observe('batch-unconfirmed', fresh=True)
+        raise ValueError(f'batch reply changed: {batch.envelope}')
+    batch_state = await observe('ordered-batch', lambda k: k['text'].replace('\r\n', '\n') == text + 'a\n\nb')
+    batch_packets = received(focused_state, batch_state, EDITOR,
+                             pair(0x23, 0x4F, True) + unicode_pairs('a') + pair(13, 0x1C) +
+                             pair(13, 0x1C, True) + unicode_pairs('b'))
+    first_downs = [batch_packets[i]['observedMs'] for i in (2, 4, 6, 8)]
+    require(all(b - a >= 45 for a, b in zip(first_downs, first_downs[1:])), 'the default batch delay was not observed')
+    require(batch_state['nextText'] == focused_text, 'the batch leaked to the previous focus')
+
+    missing = await call(wire, TARGETED, {'automation_id': 'MissingKeyboardEditor', 'keys': 'wrong'})
+    disabled = await call(wire, TARGETED, {'automation_id': 'ScopedKeysDisabled', 'keys': 'wrong'})
+    malformed = await call(wire, BATCH, {'automation_id': EDITOR, 'keys': ['wrong', '{NoSuchKey}']})
+    require(all(reply.error for reply in (missing, disabled, malformed)), 'a no-effect refusal reported success')
+    refused = await observe('before-focus-drift')
+    require(refused == batch_state, 'selector or grammar rejection changed the owned fixture')
+
+    drift = await call(wire, BATCH, {'automation_id': EDITOR, 'keys': ['{TAB}', 'wrong', '{F8}']})
+    require(drift.error and 'do not automatically retry' in drift.error, f'accepted prefix was lost or replayable: {drift.envelope}')
+    moved = await observe('after-focus-drift', lambda k: k['focus'] == NEXT)
+    drift_packets = suffix(refused['packets'], moved['packets'])
+    require(transitions(drift_packets, hwnd) == pair(9, 0x0F) and drift_packets[0]['focus'] == EDITOR and
+            drift_packets[1]['focus'] in (EDITOR, NEXT), 'focus drift sent more than the one owned Tab pair')
+    require(moved['text'] == refused['text'] and moved['nextText'] == refused['nextText'], 'a focus-changing prefix leaked text')
+    unchanged_decoy(other, await foreign('text-after'))
+    require(await observe('text-settled') == moved, 'the interrupted prefix was replayed')
+
+    identity = {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd}
+    recorder.record('tool:' + TARGETED, 'signed Unicode at the selected editor, invalid recipients refused',
+                    {**identity, 'text': text, 'packets': target_packets}, [*selector_calls, missing, disabled])
+    recorder.record('tool:' + FOCUSED, 'signed Unicode at the previously focused editor',
+                    {**identity, 'text': focused_text, 'packets': focused_packets}, [focus, sent])
+    recorder.record('tool:' + BATCH, 'ordered batch and both Enter encodings; focus drift stopped the remaining input',
+                    {**identity, 'text': batch_state['text'], 'packets': batch_packets, 'prefix': drift_packets}, [batch, malformed, drift])
+    return recorder
+
+
+if __name__ == '__main__':
+    import os
+
+    from .native_window_read_pair import run
+
+    scope = os.environ['PARITY_MODE']
+    long_only = scope == LONG_BATCH_SCOPE
+    shortcut_only = scope == SHORTCUT_SCOPE
+    tools = (TARGETED,) if shortcut_only else (BATCH,) if long_only else TOOLS
+    run('NCD-032', tools, partial(journey, long_only=long_only),
+        fallback=partial(journey, profile='fallback', long_only=long_only, shortcut_only=shortcut_only),
+        candidate_slice=scope, scope=scope)

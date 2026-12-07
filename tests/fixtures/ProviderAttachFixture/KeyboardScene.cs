@@ -17,7 +17,7 @@ internal sealed class KeyboardScene
     private readonly TextBox _editor = new() { AcceptsReturn = true, Height = 45, TabIndex = 1 };
     private readonly TextBox _next = new() { Height = 24, TabIndex = 2 };
     private readonly MenuItem _parent = new() { Header = "Actions" };
-    private int _submenuInvocations;
+    private int _submenuInvocations, _plainSave, _shiftedSave;
     private nint _main;
     private nint _sibling;
     private readonly List<Packet> _siblingPackets = [];
@@ -26,11 +26,12 @@ internal sealed class KeyboardScene
     private const string EditorId = "ScopedKeysEditor";
     private const string SiblingOnlyId = "ScopedKeysSiblingOnly";
 
-    private readonly record struct Packet(string Hwnd, long Vk, long Scan, bool Extended, bool Down, long Signature, string Focus);
+    private readonly record struct Packet(string Hwnd, long Vk, long Scan, bool Extended, bool Down, long Signature, string Focus, long ObservedMs);
 
     internal void AddControls(Panel panel)
     {
         AutomationProperties.SetAutomationId(_editor, EditorId);
+        AutomationProperties.SetName(_editor, "Owned keyboard editor");
         AutomationProperties.SetAutomationId(_next, "ScopedKeysNext");
         var menu = new Menu();
         var child = new MenuItem { Header = "Run submenu action" };
@@ -42,9 +43,21 @@ internal sealed class KeyboardScene
         panel.Children.Add(menu);
         panel.Children.Add(_editor);
         panel.Children.Add(_next);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SHORTCUT_COMMANDS") == "1")
+        {
+            BindShortcut(ModifierKeys.Control, () => _plainSave++);
+            BindShortcut(ModifierKeys.Control | ModifierKeys.Shift, () => _shiftedSave++);
+        }
         var disabled = new TextBox { IsEnabled = false, Height = 24 };
         AutomationProperties.SetAutomationId(disabled, "ScopedKeysDisabled");
         panel.Children.Add(disabled);
+    }
+
+    private void BindShortcut(ModifierKeys modifiers, Action run)
+    {
+        var command = new RoutedCommand();
+        _editor.InputBindings.Add(new KeyBinding(command, Key.S, modifiers));
+        _editor.CommandBindings.Add(new CommandBinding(command, (_, _) => run()));
     }
 
     internal void Bind(Window window)
@@ -109,7 +122,7 @@ internal sealed class KeyboardScene
         if (recipient == _packets && message.hwnd != _main && GetAncestor(message.hwnd, 3) != _main) return;
         var bits = message.lParam.ToInt64();
         recipient.Add(new Packet(DiscoveryContract.HandleText(message.hwnd), message.wParam.ToInt64(), (bits >> 16) & 0xFF,
-            (bits & (1L << 24)) != 0, message.message is 0x0100 or 0x0104, GetMessageExtraInfo().ToInt64(), FocusId()));
+            (bits & (1L << 24)) != 0, message.message is 0x0100 or 0x0104, GetMessageExtraInfo().ToInt64(), FocusId(), Environment.TickCount64));
     }
 
     private static string FocusId() => Keyboard.FocusedElement is DependencyObject target ? AutomationProperties.GetAutomationId(target) : "";
@@ -120,8 +133,10 @@ internal sealed class KeyboardScene
         ["foreground"] = DiscoveryContract.HandleText(GetForegroundWindow()),
         ["focus"] = FocusId(),
         ["text"] = _editor.Text,
+        ["nextText"] = _next.Text,
         ["submenuOpen"] = _parent.IsSubmenuOpen,
         ["submenuInvocations"] = _submenuInvocations,
+        ["shortcutCommands"] = new JsonArray(_plainSave, _shiftedSave),
         ["packets"] = JsonSerializer.SerializeToNode(_packets, PacketJson),
         ["sibling"] = _sibling == 0 ? null : new JsonObject
         {
