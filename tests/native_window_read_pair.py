@@ -152,11 +152,14 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
+    owned_dialog = card == "NCD-034" and scope == "owned-file-dialog"
+    require(not owned_dialog or (profiles == ("primary",) and frameworks == ("wpf",) and reference_frameworks == ()
+            and tuple(tools) == ("ui_file_dialog",)), "owned dialog diagnostics require only the native WPF peer")
     allowed_stages = {"reads": "owned-reads", "controls": "owned-window-states",
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
-    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states", "grid-reads", "grid-selection", "grid-row-actions", "grid-offscreen-viewport") or theme_effects or scoped_keys or text_keys) and mode_ok
+    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states", "grid-reads", "grid-selection", "grid-row-actions", "grid-offscreen-viewport") or theme_effects or scoped_keys or text_keys or owned_dialog) and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
             or after_stop or qualifying or lifetime_only), "candidate-only slice cannot share a qualification or foreground run")
