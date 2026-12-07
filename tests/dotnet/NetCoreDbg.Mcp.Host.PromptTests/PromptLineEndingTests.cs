@@ -71,28 +71,26 @@ public sealed class PromptLineEndingTests
     }
 
     /// <summary>
-    /// Direct Python renders the Debug prompt identically on every platform because its
+    /// Direct Python renders these prompts identically on every platform because its
     /// triple-quoted strings are always LF in the running interpreter regardless of the
     /// source .py file's checked-out line endings. This asserts the native module matches
     /// that same LF-only baseline (not merely "no \r locally"), so a regression here would
     /// also show up as a parity failure against the live baseline.
     /// </summary>
-    [Fact]
-    public async Task GetPrompt_DebugRenderedText_MatchesPythonBaseline_NoCarriageReturn()
+    [Theory]
+    [InlineData("debug")]
+    [InlineData("debug-exception")]
+    public async Task GetPrompt_RenderedText_MatchesPythonBaseline_NoCarriageReturn(string name)
     {
         await using var native = await NativePromptsHost.StartAsync();
 
-        var nativeResult = await native.Client.GetPromptAsync("debug");
-        var pythonResult = await _python.Server.Client.GetPromptAsync("debug");
+        var nativeResult = await native.Client.GetPromptAsync(name);
+        var pythonResult = await _python.Server.Client.GetPromptAsync(name);
 
         AssertNoCarriageReturn(nativeResult);
         AssertNoCarriageReturn(pythonResult);
-        for (var i = 0; i < pythonResult.Messages.Count; i++)
-        {
-            var expectedText = ((TextContentBlock)pythonResult.Messages[i].Content).Text;
-            var actualText = ((TextContentBlock)nativeResult.Messages[i].Content).Text;
-            Assert.Equal(expectedText, actualText);
-        }
+        PromptRenderingTests.AssertResultsEqual(pythonResult, nativeResult,
+            name == "debug-exception" ? 2 : -1, [PromptRenderingTests.ExceptionOutput]);
     }
 
     /// <summary>

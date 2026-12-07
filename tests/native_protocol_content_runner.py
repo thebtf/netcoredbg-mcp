@@ -71,6 +71,7 @@ EOF_TIMEOUT = 20
 STREAM_LIMIT = 4 * 1024 * 1024
 TAIL_BYTES = 4096
 SIDES = ("reference", "candidate")
+CONSOLE_QUALIFICATION = "console-qualification"
 LIVE_MUX_SUMMARIES = {mux_active.JOURNEY: "muxActive", mux_active.STOP_JOURNEY: "muxOtherClientStop"}
 # Full mode starts a separate peer for each of the content and live breakpoint
 # captures, plus one peer per negotiation dialect and the mux process group.
@@ -542,7 +543,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
               if args.journey in (prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                   prompt_exception.JOURNEY, prompt_console.JOURNEY, *LIVE_MUX_SUMMARIES,
-                                  negotiation.PROMPT_PAGINATION, negotiation.CATALOG_GUIDANCE, execution.JOURNEY)
+                                  negotiation.PROMPT_PAGINATION, negotiation.CATALOG_GUIDANCE, execution.JOURNEY, CONSOLE_QUALIFICATION)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
@@ -556,6 +557,19 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
         execution.require_pair(result["executionProgress"])
     shutil.rmtree(scratch)
     return result
+
+
+def capture_negotiation(sides, adapter, output, label, *, separate_workspace=False, **probe):
+    records = {}
+    for side, (peer, argv, workspace) in sides.items():
+        if separate_workspace:
+            workspace = workspace.with_name(f"{side}-{label}")
+        env = pair.environment(workspace, peer, adapter)
+        if side == "candidate":
+            pair.require_no_python(env)
+        records[side] = asyncio.run(negotiation.capture(peer, argv, workspace, env, **probe))
+        pair.save(output / "raw" / f"{side}-{label}.json", records[side])
+    return records
 
 
 def run_owned(args, checkout, scratch, output):
@@ -596,7 +610,8 @@ def run_owned(args, checkout, scratch, output):
             (fixture / "Marker.cs").write_bytes(FIXTURE)
         (work / "logs").mkdir()
     full = args.journey == "full"
-    breakpoints_only = args.journey == "breakpoints"
+    qualification = args.journey == CONSOLE_QUALIFICATION
+    breakpoints_only = qualification or args.journey == "breakpoints"
     active = {}
     if prompt_exception_only:
         active = {side: prompt_exception.prepare(checkout, fixture / side) for side in SIDES}
@@ -636,6 +651,7 @@ def run_owned(args, checkout, scratch, output):
         "candidate": (executable, ["--legacy-compat"], work / "run" / "candidate"),
     }
     live_breakpoints = None
+    evidence = {}
     try:
         if args.journey == prompt_console.JOURNEY:
             result = asyncio.run(prompt_console.capture_remaining(
@@ -655,16 +671,16 @@ def run_owned(args, checkout, scratch, output):
                        "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", summary)
             return summary
-        if no_adapter or args.journey == "encoding":
-            records = {}
-            for side, (peer, argv, workspace) in sides.items():
-                env = pair.environment(workspace, peer, adapter)
-                if side == "candidate":
-                    pair.require_no_python(env)
-                records[side] = asyncio.run(negotiation.capture(
-                    peer, argv, workspace, env, encoding_fixture=None if no_adapter else fixture,
-                    roots_only=roots_only, prompt_pagination=pagination_only, catalog_guidance=catalog_only))
-                pair.save(output / "raw" / f"{side}-{args.journey}.json", records[side])
+        if qualification or no_adapter or args.journey == "encoding":
+            if qualification:
+                catalog = capture_negotiation(sides, adapter, output, "catalog-guidance",
+                                              separate_workspace=True, catalog_guidance=True)
+                evidence["catalogGuidance"] = prompt_pagination_observation(catalog, catalog_guidance=True)
+            records = capture_negotiation(
+                sides, adapter, output, "encoding" if qualification else args.journey, separate_workspace=qualification,
+                encoding_fixture=None if no_adapter else fixture, roots_only=roots_only,
+                prompt_pagination=pagination_only, catalog_guidance=catalog_only,
+            )
             if pagination_only or catalog_only:
                 require(not adapter.exists(), "headless catalog capture provisioned an unexpected debugger")
                 key = "catalogGuidance" if catalog_only else "promptPagination"
@@ -678,10 +694,12 @@ def run_owned(args, checkout, scratch, output):
                 require(measured["encoding"].get("promptArgumentContainerErrors", {}).keys() == set(SIDES),
                         "fresh encoding capture lacks paired malformed prompt container replies")
                 require((fixture / "Marker.cs").read_bytes() == FIXTURE, "read-only source marker changed")
-            result = {**args.stamp, "slice": args.journey, "hashes": hashes, **measured,
-                      "productStatus": "NOT_QUALIFIED", "receipt": None}
-            pair.save(output / "summary.json", result)
-            return result
+            evidence.update(measured)
+            if not qualification:
+                result = {**args.stamp, "slice": args.journey, "hashes": hashes, **evidence,
+                          "productStatus": "NOT_QUALIFIED", "receipt": None}
+                pair.save(output / "summary.json", result)
+                return result
         if full or breakpoints_only or prompt_only:
             recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active,
                                              breakpoints_only=breakpoints_only,
@@ -699,8 +717,12 @@ def run_owned(args, checkout, scratch, output):
             return summary
         if breakpoints_only:
             observations = {side: breakpoint_observation(row) for side, row in recorded.items()}
-            summary = {**args.stamp, "slice": "live-breakpoint-resource", "hashes": hashes,
-                       "breakpoints": observations, "frames": frames, "ownedChildren": len(recorded),
+            owned_children = len(recorded)
+            if qualification:
+                owned_children += sum(len(side) for side in catalog.values()) + sum(len(side) for side in records.values())
+                require(owned_children == args.stamp["ownedChildren"], "console proof did not capture the declared peers")
+            summary = {**args.stamp, "slice": args.journey if qualification else "live-breakpoint-resource", "hashes": hashes,
+                       "breakpoints": observations, "frames": frames, "ownedChildren": owned_children, **evidence,
                        "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", summary)
             return summary
@@ -1133,7 +1155,7 @@ def compare_sides(stamp, hashes, recorded, frames, output, mux_results, live_bre
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
-    parser.add_argument("--journey", choices=("full", "mux", *LIVE_MUX_SUMMARIES, "encoding", "breakpoints", "roots-fallback",
+    parser.add_argument("--journey", choices=("full", "mux", *LIVE_MUX_SUMMARIES, "encoding", "breakpoints", "roots-fallback", CONSOLE_QUALIFICATION,
                                               negotiation.PROMPT_PAGINATION, negotiation.CATALOG_GUIDANCE, execution.JOURNEY,
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                               prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
@@ -1171,6 +1193,8 @@ def main() -> None:
                         **dict.fromkeys(LIVE_MUX_SUMMARIES, len(SIDES) * (sum(mux.OWNED_PER_SIDE.values()) + 2)),
                         "encoding": len(SIDES) * NEGOTIATION_DIALECTS,
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
+                        CONSOLE_QUALIFICATION: (len(SIDES) * (NEGOTIATION_DIALECTS + CAPTURE_PROCESSES)
+                                                + sum(map(len, PROMPT_PAGINATION_CONNECTIONS.values()))),
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
                         negotiation.PROMPT_PAGINATION: sum(map(len, PROMPT_PAGINATION_CONNECTIONS.values())),
                         negotiation.CATALOG_GUIDANCE: sum(map(len, PROMPT_PAGINATION_CONNECTIONS.values())),
@@ -1214,7 +1238,7 @@ def main() -> None:
         require(all(row.get("cleanEof") is True for side in observations.values() for row in side.values()),
                 "installed prompt pagination differs; see the retained original frames")
         return
-    if args.journey == negotiation.CATALOG_GUIDANCE:
+    if args.journey in (negotiation.CATALOG_GUIDANCE, CONSOLE_QUALIFICATION):
         observations = summary["catalogGuidance"]
         print("NCD-043 CATALOG GUIDANCE " + json.dumps(observations, separators=(",", ":")))
         require(all(row.get("cleanEof") is True for side in observations.values() for row in side.values()),
@@ -1222,16 +1246,18 @@ def main() -> None:
         require(all("error" not in row for side in observations.values()
                     for section in ("catalog", "guidance") for row in side["legacy"][section].values()),
                 "legacy catalog or guidance differs; see the retained original frames")
-        return
+        if args.journey == negotiation.CATALOG_GUIDANCE:
+            return
     if args.journey == "roots-fallback":
         print("NCD-043 ROOTS FALLBACK " + json.dumps(summary["rootsFallback"], separators=(",", ":")))
         require_matching_roots_fallback(summary["rootsFallback"])
         return
-    if args.journey == "breakpoints":
+    if args.journey in ("breakpoints", CONSOLE_QUALIFICATION):
         print("NCD-043 LIVE BREAKPOINTS " + json.dumps(summary["breakpoints"], separators=(",", ":")))
         require_matching_breakpoint_updates(summary["breakpoints"])
-        return
-    if args.journey == "encoding":
+        if args.journey == "breakpoints":
+            return
+    if args.journey in ("encoding", CONSOLE_QUALIFICATION):
         print("NCD-043 ENCODING DIAGNOSTIC " + json.dumps(summary["encoding"], separators=(",", ":")))
         require(not summary["encoding"]["stateChangeDifferences"],
                 "the installed descriptors misstate the reach, repeatability or destructive effects of state changes")

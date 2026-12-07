@@ -346,7 +346,7 @@ def test_exactly_the_known_prefix_is_what_gets_removed():
     near = NOTICE.replace("some UI tools", "some UI tools, ")
     assert strip_notice(near)["present"] is False
     assert strip_notice(near)["body"] == near
-    altered = near.index(",") 
+    altered = near.index(",")
     assert strip_notice(near)["matched_prefix_length"] == altered
     assert strip_notice(near)["matched_prefix_length"] < len(NOTICE)
 

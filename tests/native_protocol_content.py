@@ -854,10 +854,6 @@ GUIDE_CORRECTIONS = (
     ("get-variables-argument", "get_variables(ref=", "get_variables(variables_reference="),
     ("set-variable-argument", "set_variable(ref=", "set_variable(variables_reference="),
     ("fresh-scope-value", "new_scopes[0].ref", 'new_scopes["data"][0]["variablesReference"]'),
-    ("realize-item-argument", 'ui_realize_virtualized_item(container_automation_id="VirtList", property=',
-     'ui_realize_virtualized_item(container_automation_id="VirtList", prop_name='),
-    ("realize-item-example", 'container_automation_id="CueDataGrid",\n    property="AutomationId"',
-     'container_automation_id="CueDataGrid",\n    prop_name="AutomationId"'),
 )
 
 

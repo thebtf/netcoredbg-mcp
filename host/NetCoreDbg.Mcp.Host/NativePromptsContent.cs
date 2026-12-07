@@ -15,9 +15,9 @@ namespace NetCoreDbg.Mcp.Host;
 /// </summary>
 internal static partial class NativePrompts
 {
-  // ── Main debugging guide ────────────────────────────────────────────
+    // ── Main debugging guide ────────────────────────────────────────────
 
-  internal static readonly string DebugGuideText = NormalizeSourceOwnedText("""
+    internal static readonly string DebugGuideText = NormalizeSourceOwnedText("""
 # .NET Debugger Guide
 
 You control the debugger. The user cannot see debug output, cannot interact
@@ -249,9 +249,9 @@ Subscribe to these for real-time updates (no polling needed):
 
 """);
 
-  // -- DAP escape hatch -------------------------------------------------
+    // -- DAP escape hatch -------------------------------------------------
 
-  internal static readonly string DapEscapeHatchText = NormalizeSourceOwnedText("""
+    internal static readonly string DapEscapeHatchText = NormalizeSourceOwnedText("""
 # DAP Escape Hatch
 
 Most debugger workflows should use the typed MCP tools first. When DAP exposes
@@ -291,9 +291,9 @@ workflows. The escape hatch is for rare or adapter-version-specific operations.
 
 """);
 
-  // ── GUI app debugging ───────────────────────────────────────────────
+    // ── GUI app debugging ───────────────────────────────────────────────
 
-  internal static readonly string DebugGuiText = NormalizeSourceOwnedText("""
+    internal static readonly string DebugGuiText = NormalizeSourceOwnedText("""
 # Debugging WPF / Avalonia / WinForms Apps
 
 GUI apps have a critical difference from console apps: the UI thread.
@@ -334,7 +334,7 @@ ui_click(automation_id="btnSave")
 # 6. Execution blocks until breakpoint hit — inspect
 get_call_stack()
 get_scopes(frame_id=...)
-get_variables(variables_reference=...)
+get_variables(ref=...)
 
 # 7. RESUME — the app is frozen while you inspect
 continue_execution()
@@ -415,7 +415,7 @@ pywinauto is used as fallback — works for most controls.
 | Set slider value | ui_set_value(automation_id="DurationSlider", value=75.0) — RangeValuePattern; returns {set: false, reason} on out-of-range |
 | Read clipboard | ui_clipboard_read() — returns {text: "...", has_text: bool} via STA thread |
 | Write clipboard | ui_clipboard_write(text="hello") — writes Unicode text; use before Ctrl+V |
-| Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", prop_name="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
+| Realize virtualized item | ui_realize_virtualized_item(container_automation_id="VirtList", property="AutomationId", value="VirtList_Row_150") — idempotent; safe to re-realize |
 
 PREFER ui_invoke over ui_click for buttons — it works even when the element is off-screen or obscured.
 PREFER ui_toggle over ui_click for checkboxes — it returns the actual state after toggling.
@@ -427,7 +427,7 @@ PREFER ui_toggle over ui_click for checkboxes — it returns the actual state af
 # Row 150 does not have an AutomationElement until realized.
 result = ui_realize_virtualized_item(
     container_automation_id="CueDataGrid",
-    prop_name="AutomationId",
+    property="AutomationId",
     value="CueDataGrid_Row_150"
 )
 # result: {realized: true, element_id: "CueDataGrid_Row_150", bounding_rect: {...}}
@@ -514,9 +514,9 @@ RIGHT: `"%z"`
 
 """);
 
-  // ── Exception investigation ─────────────────────────────────────────
+    // ── Exception investigation ─────────────────────────────────────────
 
-  internal static readonly string DebugExceptionText = NormalizeSourceOwnedText("""
+    internal static readonly string DebugExceptionText = NormalizeSourceOwnedText("""
 ## Exception Investigation Protocol
 
 ### Quick Path: One Call (preferred)
@@ -587,9 +587,9 @@ This enables breaking on ALL exceptions, including caught ones. Reproduce the cr
 
 """);
 
-  // ── Visual UI inspection ────────────────────────────────────────────
+    // ── Visual UI inspection ────────────────────────────────────────────
 
-  internal static readonly string DebugVisualText = NormalizeSourceOwnedText("""
+    internal static readonly string DebugVisualText = NormalizeSourceOwnedText("""
 # Visual UI Inspection
 
 Sometimes the automation tree isn't enough. You need to SEE the UI.
@@ -649,7 +649,7 @@ ui_click(automation_id="btnRefresh")
 
 # 4. Inspect at breakpoint
 get_call_stack()
-get_variables(variables_reference=...)
+get_variables(ref=...)
 
 # 5. Step through rendering logic
 step_over()
@@ -672,9 +672,9 @@ This uses SelectionItemPattern — works even for off-screen rows, no scrolling 
 
 """);
 
-  // ── Anti-patterns reference ─────────────────────────────────────────
+    // ── Anti-patterns reference ─────────────────────────────────────────
 
-  internal static readonly string DebugMistakesText = NormalizeSourceOwnedText("""
+    internal static readonly string DebugMistakesText = NormalizeSourceOwnedText("""
 # Debugging Anti-Patterns
 
 ## 1. Setting breakpoints before GUI window loads

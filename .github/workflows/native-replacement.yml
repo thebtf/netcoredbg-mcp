@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
+  ${{ inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
       inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
       inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
       inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
@@ -94,6 +95,7 @@ on:
             NCD-040,
             NCD-041,
             NCD-042,
+            NCD-043,
             NCD-046,
           ]
         default: NCD-027
@@ -105,6 +107,7 @@ on:
           [
             qualification,
             preflight,
+            console-qualification,
             winforms-modal,
             owned-reads,
             monitor-lifetime,
@@ -248,6 +251,56 @@ permissions:
   contents: read
 
 jobs:
+  console-qualification:
+    name: NCD-043 console qualification / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'console-qualification'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install proof tools and the direct Python prompt reference
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 .
+      - name: Verify exact prompt rendering and refusals
+        run: >-
+          dotnet test tests/dotnet/NetCoreDbg.Mcp.Host.PromptTests/NetCoreDbg.Mcp.Host.PromptTests.csproj
+          --filter 'FullyQualifiedName~PromptRenderingTests|FullyQualifiedName~PromptLineEndingTests|FullyQualifiedName~PromptErrorParityTests'
+      - name: Verify affected wire, progress and resource contracts
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~ModernMcpLegacyCleanupAccountingTests|FullyQualifiedName~LegacyResultEncodingTests|FullyQualifiedName~LegacyBuildLogRelayTests|FullyQualifiedName~LegacyExecutionProgressTests|FullyQualifiedName~LegacyLaunchProgressTests|FullyQualifiedName~LegacyCompat_BreakpointInspection|FullyQualifiedName~LegacyCompat_BreakpointClear_|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_RefusedSyncInvalidatesSourceResource|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_StableAdapterIdRemainsInspectableAfterUpdate|FullyQualifiedName~LegacyCompat_StateResource_|FullyQualifiedName~LegacyCompat_Inventories_ObserveEventTransitionsAndRefreshSources'
+      - name: Verify theme argument validation and idle refusal without a target
+        if: runner.os == 'Windows'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --no-build --filter FullyQualifiedName~LegacyTheme_ValidatesBeforeRefusingIdle
+      - name: Verify installed negotiation, guidance and breakpoint subscription lifecycle
+        shell: pwsh
+        run: >-
+          python -m tests.native_protocol_content_runner --journey console-qualification
+          --platform ${{ matrix.platform }} --source-sha $env:GITHUB_SHA
+          --run-id $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: diagnostic-NCD-043-console-qualification-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-console-qualification-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}
+
   instrumentation-preflight:
     name: Instrumentation contracts / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'preflight' || inputs.scope == 'instrumentation-ownership')
