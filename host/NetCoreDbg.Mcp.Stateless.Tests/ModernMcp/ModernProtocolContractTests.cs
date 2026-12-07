@@ -924,16 +924,25 @@ public sealed class ModernProtocolContractTests
         var ownFocus = await LegacyConsoleCallAsync(driver, "ui_set_focus", focusArgs.DeepClone().AsObject(), owner);
         Assert.Equal("The bound debuggee window is unavailable.", ownFocus["error"]!.GetValue<string>());
         Assert.Null(ownFocus["data"]);
-        foreach (var literal in new[] { "1280.0", "1.28e3", "1280.000000000000000000000000000001" })
+        var screenshotArgs = new JsonObject { ["format"] = "png" };
+        var unavailable = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", screenshotArgs, owner);
+        var unavailableError = unavailable["error"]!.GetValue<string>();
+        Assert.Contains("originally observed window", unavailableError);
+        foreach (var (key, literal, valid) in new[]
         {
-            var numeric = await LegacyConsoleCallAsync(driver, "ui_take_screenshot",
-                new JsonObject { ["format"] = "png", ["max_width"] = JsonNode.Parse(literal) }, owner);
-            var error = numeric["error"]!.GetValue<string>();
-            if (literal.EndsWith('1')) Assert.Contains("invalid argument", error, StringComparison.OrdinalIgnoreCase);
-            else Assert.Contains("Find the element", error);
+            ("max_width", "1280.0", true), ("max_width", "1.28e3", true),
+            ("max_width", "1280.000000000000000000000000000001", false),
+            ("evidence", "true", true), ("evidence", "\"yes\"", false),
+        })
+        {
+            var options = screenshotArgs.DeepClone().AsObject();
+            options[key] = JsonNode.Parse(literal);
+            var reply = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", options, owner);
+            var error = reply["error"]!.GetValue<string>();
+            if (valid) Assert.Equal(unavailableError, error);
+            else Assert.Contains("invalid argument", error, StringComparison.OrdinalIgnoreCase);
+            Assert.Null(reply["data"]);
         }
-        var extra = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", new JsonObject { ["format"] = "png", ["evidence"] = true }, owner);
-        Assert.Contains("invalid argument", extra["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
         var stoppedDiff = await LegacyConsoleCallAsync(driver, "ui_diff", unrelated, owner);
         Assert.Null(stoppedDiff["error"]);
@@ -7061,6 +7070,20 @@ public sealed class ModernProtocolContractTests
     [Fact]
     public Task LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
         "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
+
+    [Fact]
+    public async Task LegacyCompat_AnnotatedScreenshotCatalog_PreservesReleasedInputWithoutPublishingClick()
+    {
+        var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
+        var released = JsonNode.Parse(await File.ReadAllTextAsync(baseline))?["catalog"]?["tools"]?["ui_take_annotated_screenshot"];
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("annotation-catalog")));
+        var tools = Assert.IsType<JsonArray>(catalog["tools"]);
+        var annotation = Assert.Single(tools, tool => (string?)tool?["name"] == "ui_take_annotated_screenshot");
+        Assert.True(JsonNode.DeepEquals(Assert.IsType<JsonObject>(released?["inputSchema"]), annotation?["inputSchema"]));
+        Assert.DoesNotContain(tools, tool => (string?)tool?["name"] == "ui_click_annotated");
+    }
 
     [Fact]
     public async Task LegacyCompat_StartDebugCatalog_AcceptsABooleanWithFalseDefault()

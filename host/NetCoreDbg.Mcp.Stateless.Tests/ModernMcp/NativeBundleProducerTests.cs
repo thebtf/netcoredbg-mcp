@@ -167,6 +167,11 @@ public sealed class NativeBundleProducerTests
                 <MakeDir Directories="$(PublishDir)" />
                 <WriteLinesToFile Condition="'$(_FixtureKind)' == 'host'" File="$(PublishDir)NetCoreDbg.Mcp.Stateless.exe" Lines="host executable" Overwrite="false" />
                 <WriteLinesToFile Condition="'$(_FixtureKind)' == 'host'" File="$(PublishDir)coreclr.dll" Lines="host runtime" Overwrite="false" />
+                <MakeDir Condition="'$(_FixtureKind)' == 'host'" Directories="$(PublishDir)notices" />
+                <WriteLinesToFile Condition="'$(_FixtureKind)' == 'host'" File="$(PublishDir)SkiaSharp.dll" Lines="managed codec" />
+                <WriteLinesToFile Condition="'$(_FixtureKind)' == 'host'" File="$(PublishDir)libSkiaSharp.dll" Lines="native codec" />
+                <WriteLinesToFile Condition="'$(_FixtureKind)' == 'host'" File="$(PublishDir)notices/SkiaSharp-LICENSE.txt" Lines="codec license" />
+                <WriteLinesToFile Condition="'$(_FixtureKind)' == 'host'" File="$(PublishDir)notices/SkiaSharp-THIRD-PARTY-NOTICES.txt" Lines="codec notices" />
                 <WriteLinesToFile Condition="'$(_FixtureKind)' == 'bridge'" File="$(PublishDir)FlaUIBridge.exe" Lines="bridge executable" Overwrite="false" />
               </Target>
             </Project>

@@ -84,6 +84,7 @@ async def capture_cell(
         )
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
         env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
+        env["NETCOREDBG_MCP_ARTIFACT_ROOT"] = str(workspace / "artifacts")
     else:
         command = [host, "--project", fixture.parent]
     samples = ForegroundSamples()

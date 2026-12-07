@@ -12,6 +12,7 @@ on:
       - "tests/fixtures/TypedBitBltFallbackBridgeHost/**"
       - "tests/fixtures/WpfSmokeApp/**"
       - "tests/typed_bitblt_fallback_consumer.py"
+      - "tests/window_capture_observer.py"
   workflow_dispatch:
 
 permissions:
