@@ -770,7 +770,7 @@ def test_current_guard_original(tmp_path, side, change, error):
             value = args["probe"][key]
             args["probe"][key] = value + 1 if change == "line" else value + "-substituted"
         frame["text"] = json.dumps(message)
-        receipt.pair.save(wire, frames)
+        wire.write_text(json.dumps(frames), encoding="utf-8")
     elif change in ("missing-stack", "different-stack"):
         frame, = [frame for frame in frames if frame["direction"] == "received"
                   and json.loads(frame["text"]).get("id") == calls["before-checkpoint-stack-2"]]
@@ -783,7 +783,7 @@ def test_current_guard_original(tmp_path, side, change, error):
             data["data"]["frames"][0]["source"] += "-substituted"
             content[0]["text"] = json.dumps(data)
             frame["text"] = json.dumps(message)
-        receipt.pair.save(wire, frames)
+        wire.write_text(json.dumps(frames), encoding="utf-8")
     else:
         proof_path = target / stock.PROOF
         proof = receipt.capture.load(proof_path)
@@ -795,7 +795,7 @@ def test_current_guard_original(tmp_path, side, change, error):
             shutil.copyfile(donor / stock.PROOF, proof_path)
         elif change == "different-birth":
             proof["boundaries"]["before-run"]["create_time"] += 1
-            receipt.pair.save(proof_path, proof)
+            proof_path.write_text(json.dumps(proof), encoding="utf-8")
         elif change == "appended-after-eof":
             raw = log.read_bytes()
             log.write_bytes(raw + raw.splitlines(keepends=True)[-1])
@@ -839,7 +839,7 @@ def test_current_guard_original(tmp_path, side, change, error):
                 prefix = b"".join(physical[:cut["entries"]])
                 cut.update(bytes=len(prefix), sha256=hashlib.sha256(prefix).hexdigest())
             proof["completeSha256"] = hashlib.sha256(raw).hexdigest()
-            receipt.pair.save(proof_path, proof)
+            proof_path.write_text(json.dumps(proof), encoding="utf-8")
             log.write_bytes(raw)
 
     receipt.pair.save(copied / cell["worker"], {**worker, "members": receipt.members(target)})
