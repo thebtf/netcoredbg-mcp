@@ -37,6 +37,24 @@ internal static class NativeSceneEvidenceCommands
         if (operation is "prepare_observed_window_png" or CaptureObservedWindowPngOperation)
             return CaptureObservedWindowPng(request, boundProcessId, automation, prepare: operation != CaptureObservedWindowPngOperation);
 
+        if (operation is "prepare_observed_bitblt_png" or "capture_observed_bitblt_png")
+            return CaptureObservedWindowPng(request, boundProcessId, automation,
+                prepare: operation == "prepare_observed_bitblt_png", typedBitBlt: true);
+
+        if (operation is "prepare_observed_compositor_png" or "capture_observed_compositor_png")
+        {
+            try
+            {
+                return CaptureObservedWindowPng(request, boundProcessId, automation,
+                    prepare: operation == "prepare_observed_compositor_png", compositor: true);
+            }
+            catch (Exception error) when (error is InvalidOperationException or ArgumentException or TimeoutException or
+                PlatformNotSupportedException or ExternalException or AggregateException)
+            {
+                return new JsonObject { ["refusal"] = error.Message };
+            }
+        }
+
         if (!string.Equals(operation, CaptureElementSnapshotOperation, StringComparison.Ordinal) &&
             !string.Equals(operation, CaptureNativeSceneOperation, StringComparison.Ordinal))
         {
@@ -92,88 +110,221 @@ internal static class NativeSceneEvidenceCommands
         return PngEvidence(capture, processId, processIdentity);
     }
 
-    private static JsonObject PngEvidence(ScreenshotCommands.LosslessPngCapture capture, int processId, string processIdentity)
+    private static JsonObject PngEvidence(ScreenshotCommands.LosslessPngCapture capture, int processId, string processIdentity,
+        bool observedWindow = false)
     {
-        return new JsonObject
+        var provenance = new JsonObject
         {
-            ["pngBase64"] = Convert.ToBase64String(capture.Bytes),
-            ["byteLength"] = capture.Bytes.Length,
-            ["sha256"] = Convert.ToHexString(SHA256.HashData(capture.Bytes)).ToLowerInvariant(),
-            ["provenance"] = new JsonObject
+            ["processId"] = processId,
+            ["processIdentity"] = processIdentity,
+            ["hwnd"] = capture.Hwnd,
+            ["width"] = capture.Width,
+            ["height"] = capture.Height,
+            ["clientRect"] = new JsonObject
             {
-                ["processId"] = processId,
-                ["processIdentity"] = processIdentity,
-                ["hwnd"] = capture.Hwnd,
-                ["width"] = capture.Width,
-                ["height"] = capture.Height,
-                ["clientRect"] = new JsonObject
-                {
-                    ["left"] = capture.ClientLeft,
-                    ["top"] = capture.ClientTop,
-                    ["right"] = capture.ClientRight,
-                    ["bottom"] = capture.ClientBottom,
-                },
-                ["dpi"] = capture.Dpi,
-                ["captureMethod"] = "PrintWindow",
-                ["printWindowFlags"] = 2,
+                ["left"] = capture.ClientLeft,
+                ["top"] = capture.ClientTop,
+                ["right"] = capture.ClientRight,
+                ["bottom"] = capture.ClientBottom,
             },
+            ["dpi"] = capture.Dpi,
+            ["captureMethod"] = "PrintWindow",
+            ["printWindowFlags"] = 2,
         };
+        if (observedWindow)
+        {
+            provenance["windowBounds"] = new JsonObject
+            {
+                ["left"] = capture.WindowLeft,
+                ["top"] = capture.WindowTop,
+                ["right"] = capture.WindowRight,
+                ["bottom"] = capture.WindowBottom,
+            };
+        }
+        return PngEvidence(capture.Bytes, provenance);
     }
 
-    private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation, bool prepare)
+    private static JsonObject PngEvidence(byte[] png, JsonObject provenance) => new()
     {
+        ["pngBase64"] = Convert.ToBase64String(png),
+        ["byteLength"] = png.Length,
+        ["sha256"] = Convert.ToHexString(SHA256.HashData(png)).ToLowerInvariant(),
+        ["provenance"] = provenance,
+    };
+
+    private static JsonObject CaptureObservedWindowPng(JsonObject request, int boundProcessId, UIA3Automation automation,
+        bool prepare, bool compositor = false, bool typedBitBlt = false)
+    {
+        var hasPreparedGeometry = compositor || typedBitBlt;
         var target = ReadBoundTarget(request, boundProcessId);
         var rejectProbablyBlack = request.TryGetPropertyValue("rejectProbablyBlack", out var quality);
+        var annotated = request.TryGetPropertyValue("annotation", out var annotation);
+        var markDepth = 0;
+        var interactiveOnly = true;
+        if (annotated && (prepare || hasPreparedGeometry || !rejectProbablyBlack || annotation is not JsonObject { Count: 2 } projection ||
+            projection["maxDepth"] is not JsonValue depth || !depth.TryGetValue(out markDepth) || markDepth is < 0 or > 32 ||
+            projection["interactiveOnly"] is not JsonValue interactive || !interactive.TryGetValue(out interactiveOnly)))
+            throw new InvalidDataException("Invalid observed window annotation projection.");
         var expectedWidth = 0;
         var expectedHeight = 0;
-        if (request.Count != (prepare ? 6 : 8) + (rejectProbablyBlack ? 1 : 0) ||
-            rejectProbablyBlack && (quality is not JsonValue flag || !flag.TryGetValue<bool>(out var reject) || !reject) ||
+        var fieldCount = prepare || annotated ? 6 : hasPreparedGeometry ? 7 : 8;
+        if (request.Count != fieldCount + (rejectProbablyBlack ? 1 : 0) + (annotated ? 1 : 0) ||
+            rejectProbablyBlack && (hasPreparedGeometry || quality is not JsonValue flag || !flag.TryGetValue<bool>(out var reject) || !reject) ||
             !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
             request["maxWidth"] is not JsonValue limit || !limit.TryGetValue<int>(out var maxWidth) ||
             maxWidth is < 1 or > MaximumObservedWindowWidth ||
-            !prepare && (request["width"] is not JsonValue proposedWidth || !proposedWidth.TryGetValue(out expectedWidth) ||
+            !prepare && !hasPreparedGeometry && !annotated && (request["width"] is not JsonValue proposedWidth || !proposedWidth.TryGetValue(out expectedWidth) ||
                 request["height"] is not JsonValue proposedHeight || !proposedHeight.TryGetValue(out expectedHeight) ||
                 expectedWidth < 1 || expectedWidth > maxWidth || expectedHeight is < 1 or > MaximumObservedWindowWidth))
             throw new InvalidDataException("Invalid observed window or capture bounds.");
         using var process = Process.GetProcessById(target.ProcessId);
-        void RequireAuthority()
+        using var lifetime = hasPreparedGeometry || annotated ? JsonRpcHandler.CaptureConnectedProcess(target.ProcessId) : null;
+        bool OriginalOwnerAlive() => lifetime is null || !JsonRpcHandler.HasProcessExited(lifetime);
+        AutomationElement RequireAuthority()
         {
-            if (!IsBoundTargetCurrent(process, target) || process.MainWindowHandle != target.Hwnd ||
-                GetAncestor(target.Hwnd, GaRoot) != target.Hwnd || ScreenshotCommands.ReadCaptureAffinity(target.Hwnd) != 0)
-                throw new InvalidOperationException("Observed window identity or capture policy changed.");
+            if (!OriginalOwnerAlive() ||
+                !IsBoundTargetCurrent(process, target) || process.MainWindowHandle != target.Hwnd ||
+                GetAncestor(target.Hwnd, GaRoot) != target.Hwnd)
+                throw new InvalidOperationException("Observed window identity changed.");
+            if (!compositor && ScreenshotCommands.ReadCaptureAffinity(target.Hwnd) != 0)
+                throw new InvalidOperationException("Observed window capture policy changed.");
             var root = automation.FromHandle(target.Hwnd);
             if (!NativeUiInvokeCommand.IsRootBound(root, target.ProcessId, target.Hwnd) ||
                 !NativeUiInvokeCommand.ReadRuntimeId(root).AsSpan().SequenceEqual(expectedRoot))
                 throw new InvalidOperationException("Observed window root changed.");
+            return root;
         }
-        RequireAuthority();
-        var geometry = ScreenshotCommands.ReadWindowGeometry(target.Hwnd);
-        var width = geometry.WindowRight - geometry.WindowLeft;
-        var height = geometry.WindowBottom - geometry.WindowTop;
+        var admittedRoot = RequireAuthority();
+        var snapshot = ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd);
+        var width = snapshot.RasterWidth;
+        var height = snapshot.RasterHeight;
         if (width <= 0 || width > maxWidth || height is < 1 or > MaximumObservedWindowWidth)
             throw new InvalidOperationException("Observed window exceeds capture bounds.");
         if (prepare)
         {
             RequireAuthority();
-            return new JsonObject
+            var prepared = new JsonObject
             {
                 ["processId"] = target.ProcessId,
                 ["processIdentity"] = target.ProcessIdentity,
                 ["hwnd"] = target.Hwnd.ToInt64(),
                 ["rootRuntimeId"] = request["rootRuntimeId"]!.DeepClone(),
-                ["width"] = width,
-                ["height"] = height,
             };
+            if (hasPreparedGeometry)
+            {
+                prepared["geometry"] = ScreenshotCommands.CaptureSnapshotJson(target.Hwnd, snapshot);
+                RequireAuthority();
+                if (ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd) != snapshot)
+                    throw new InvalidOperationException("Observed window geometry changed during preparation.");
+                if (ScreenshotCommands.ReadCaptureAffinity(target.Hwnd) != 0)
+                    throw new InvalidOperationException("Capture policy forbids this window.");
+            }
+            else
+            {
+                prepared["width"] = width;
+                prepared["height"] = height;
+            }
+            return prepared;
         }
-        if (width != expectedWidth || height != expectedHeight)
+        if (hasPreparedGeometry)
+        {
+            if (!JsonNode.DeepEquals(request["geometry"], ScreenshotCommands.CaptureSnapshotJson(target.Hwnd, snapshot)))
+                throw new InvalidOperationException("Observed window geometry changed after preparation.");
+            JsonObject Assemble(byte[] png, JsonObject provenance)
+            {
+                if (png.Length > MaximumObservedWindowPngBytes ||
+                    provenance["width"]!.GetValue<int>() > maxWidth ||
+                    provenance["height"]!.GetValue<int>() > MaximumObservedWindowWidth)
+                    throw new InvalidOperationException("Observed raster exceeds capture bounds.");
+                provenance["processIdentity"] = target.ProcessIdentity;
+                return PngEvidence(png, provenance);
+            }
+            if (typedBitBlt)
+                return ScreenshotCommands.CaptureEvidenceWithPrintWindow(target.Hwnd, snapshot,
+                    () => RequireAuthority(), OriginalOwnerAlive, Assemble);
+            return ScreenshotCommands.CaptureEvidenceWithCompositorFallback(target.Hwnd, (uint)target.ProcessId,
+                () =>
+                {
+                    RequireAuthority();
+                    if (ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd) != snapshot)
+                        throw new InvalidOperationException("Observed window geometry changed during capture.");
+                },
+                "retained_observed_process", Assemble);
+        }
+        if (!annotated && (width != expectedWidth || height != expectedHeight))
             throw new InvalidOperationException("Observed raster dimensions changed after preparation.");
+        var marks = annotated ? CollectAnnotationMarks(admittedRoot, target.ProcessId, snapshot, markDepth, interactiveOnly) : null;
+        if (marks is not null)
+        {
+            RequireAuthority();
+            if (ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd) != snapshot)
+                throw new InvalidOperationException("Observed annotation geometry changed before capture.");
+        }
         var capture = ScreenshotCommands.CaptureLosslessPng(target.Hwnd, rejectProbablyBlack, ((uint)target.ProcessId, width, height));
         if (capture.Hwnd != target.Hwnd.ToInt64() || capture.Width != width || capture.Height != height ||
             capture.Bytes.Length > MaximumObservedWindowPngBytes)
             throw new InvalidOperationException("Observed raster changed or exceeds capture bounds.");
-        RequireAuthority();
-        return PngEvidence(capture, target.ProcessId, target.ProcessIdentity);
+        var finalRoot = RequireAuthority();
+        if (marks is not null &&
+            (capture.WindowLeft != snapshot.WindowLeft || capture.WindowTop != snapshot.WindowTop ||
+             capture.ClientLeft != snapshot.ClientLeft || capture.ClientTop != snapshot.ClientTop ||
+             capture.ClientRight != snapshot.ClientRight || capture.ClientBottom != snapshot.ClientBottom ||
+             capture.Dpi != snapshot.Dpi ||
+             !JsonNode.DeepEquals(marks, CollectAnnotationMarks(finalRoot, target.ProcessId, snapshot, markDepth, interactiveOnly)) ||
+             ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd) != snapshot))
+            throw new InvalidOperationException("Observed annotation identity or geometry changed during capture.");
+        if (marks is not null) RequireAuthority();
+        var evidence = PngEvidence(capture, target.ProcessId, target.ProcessIdentity, observedWindow: true);
+        if (marks is not null) evidence["marks"] = marks;
+        return evidence;
     }
+
+    private static JsonArray CollectAnnotationMarks(AutomationElement root, int pid, CaptureSnapshot window,
+        int maxDepth, bool interactiveOnly)
+    {
+        var marks = new JsonArray();
+        var walker = root.Automation.TreeWalkerFactory.GetRawViewWalker();
+        var visited = 0;
+
+        void Visit(AutomationElement element, int depth)
+        {
+            if (++visited > MaximumSceneNodes || !TryReadProcessId(element, out var processId) || processId != pid)
+                throw new InvalidOperationException("Observed annotation tree is not bounded to the admitted process.");
+
+            var type = element.ControlType.ToString();
+            if ((!interactiveOnly || IsAnnotationControl(type)) && TryReadRect(element) is { } bounds)
+            {
+                var x = bounds["x"]!.GetValue<double>();
+                var y = bounds["y"]!.GetValue<double>();
+                var width = bounds["width"]!.GetValue<double>();
+                var height = bounds["height"]!.GetValue<double>();
+                if (width > 0 && height > 0 && x < window.WindowRight && y < window.WindowBottom &&
+                    x + width > window.WindowLeft && y + height > window.WindowTop)
+                {
+                    var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(element);
+                    marks.Add(new JsonObject
+                    {
+                        ["runtimeId"] = new JsonArray(runtimeId.Select(static value => (JsonNode?)JsonValue.Create(value)).ToArray()),
+                        ["bounds"] = bounds,
+                        ["name"] = ReadBoundedText(() => element.Name).Value ?? string.Empty,
+                        ["type"] = type,
+                        ["automationId"] = ReadBoundedText(() => element.AutomationId).Value ?? string.Empty,
+                    });
+                }
+            }
+
+            if (depth == maxDepth) return;
+            for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child))
+                Visit(child, depth + 1);
+        }
+
+        Visit(root, 0);
+        return marks;
+    }
+
+    private static bool IsAnnotationControl(string type) => type is "Button" or "CheckBox" or "ComboBox" or "Edit" or
+        "Hyperlink" or "ListItem" or "MenuItem" or "RadioButton" or "ScrollBar" or "Slider" or "Spinner" or "TabItem" or
+        "Text" or "TextBox" or "ToggleButton" or "TreeItem" or "DataItem";
 
     private static bool TryReadRuntimeId(JsonNode? node, out int[] runtimeId)
     {

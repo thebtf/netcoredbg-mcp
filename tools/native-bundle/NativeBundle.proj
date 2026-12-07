@@ -31,6 +31,7 @@
     <Error Condition="Exists('$(_BridgeOutput)')" Text="Bridge output already exists; refusing to overwrite: $(_BridgeOutput)" />
     <MSBuild Projects="$(_BridgeProject)" Targets="Publish" RemoveProperties="$(_ChildPropertiesToRemove)" Properties="$(_ChildProperties);PublishDir=$(_EscapedBridgePublishDir)" />
     <Error Condition="!Exists('$(_BundleOutput)/NetCoreDbg.Mcp.Stateless.exe') Or !Exists('$(_BundleOutput)/coreclr.dll')" Text="Native host publication did not produce the expected self-contained Windows output." />
+    <Error Condition="!Exists('$(_BundleOutput)/SkiaSharp.dll') Or !Exists('$(_BundleOutput)/libSkiaSharp.dll') Or !Exists('$(_BundleOutput)/notices/SkiaSharp-LICENSE.txt') Or !Exists('$(_BundleOutput)/notices/SkiaSharp-THIRD-PARTY-NOTICES.txt')" Text="Native host publication omitted the Windows screenshot codec or its notices." />
     <Error Condition="!Exists('$(_BridgeOutput)/FlaUIBridge.exe')" Text="Bridge publication did not produce FlaUIBridge.exe in the bundle." />
   </Target>
 </Project>

@@ -296,6 +296,24 @@ public sealed class NativeSceneBridgeLifecycleTests
         Assert.Equal(2, observer.RequestsObserved);
     }
 
+    [Fact]
+    public void ObservedBitBlt_CancelledWithLostReplyPreservesUnconfirmedEffect()
+    {
+        const string hostName = "NetCoreDbg.Mcp.Stateless";
+        var host = AssemblyLoadContext.Default.LoadFromAssemblyPath(TestOutputPathResolver.ResolveManagedAssembly(
+            RepositoryLayout.Root, Path.Combine("host", hostName), hostName));
+        var registry = host.GetType(hostName + ".Program+DebugSessionRegistry", throwOnError: true)!;
+        var errorType = host.GetType(hostName + ".NativeScene.ObservedBitBltOutcomeUnknownException", throwOnError: true)!;
+        var completion = registry.GetMethod("LegacyBitBltOutcomeUnknown", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var result = (ModelContextProtocol.Protocol.CallToolResult)completion.Invoke(null,
+            [Activator.CreateInstance(errorType, nonPublic: true), "running"])!;
+
+        const string warning = "The capture result or foreground restoration could not be confirmed. Do not retry automatically.";
+        Assert.Equal(warning, LegacyCancellationMessage(result));
+        Assert.Equal(warning, result.StructuredContent!.Value.GetProperty("error").GetString());
+        Assert.False(result.StructuredContent.Value.TryGetProperty("data", out _));
+    }
+
     private static string LegacyCancellationMessage(ModelContextProtocol.Protocol.CallToolResult result)
     {
         const string assemblyName = "NetCoreDbg.Mcp.Stateless";

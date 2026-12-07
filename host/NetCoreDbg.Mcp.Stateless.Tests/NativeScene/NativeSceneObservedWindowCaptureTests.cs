@@ -21,10 +21,27 @@ public sealed class NativeSceneObservedWindowCaptureTests
     private static readonly Type BindingType = HostAssembly().GetType(
         "NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", throwOnError: true)!;
 
+    [Theory]
+    [InlineData("{}", "PrintWindow")]
+    [InlineData("{\"compositor_fallback\":false}", "PrintWindow")]
+    [InlineData("{\"compositor_fallback\":true}", null)]
+    [InlineData("{\"compositor_fallback\":1,\"evidence\":true}", null)]
+    [InlineData("{\"compositor_fallback\":null,\"evidence\":true}", null)]
+    [InlineData("{\"compositor_fallback\":true,\"evidence\":true}", "CompositorFallback")]
+    public void ObservedCompositor_OnlyExplicitTrueWithEvidenceEnablesTheRoute(string json, string? expectedRoute)
+    {
+        var registry = BindingType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
+        var read = registry.GetMethod("TryReadLegacyScreenshot", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var args = new object?[] { JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json), null };
+        Assert.Equal(expectedRoute is not null, (bool)read.Invoke(null, args)!);
+        if (expectedRoute is not null)
+            Assert.Equal(expectedRoute, args[1]!.GetType().GetProperty("Route")!.GetValue(args[1])!.ToString());
+    }
+
     [Fact]
     public void ObservedWindowRequest_ValidExpectationWithinBounds_IsAccepted()
     {
-        Assert.True(TryValidate(ValidExpectation(), 1_280));
+        Assert.True(TryValidate(WindowPin(), 1_280));
     }
 
     [Theory]
@@ -33,14 +50,15 @@ public sealed class NativeSceneObservedWindowCaptureTests
     [InlineData(MaximumWidth + 1)]
     public void ObservedWindowRequest_MaxWidthOutsideBounds_IsRefused(int maxWidth)
     {
-        Assert.False(TryValidate(ValidExpectation(), maxWidth));
+        Assert.False(TryValidate(WindowPin(), maxWidth));
     }
 
     [Theory]
-    [InlineData(0, true)]
-    [InlineData(1_280, false)]
-    [InlineData(1_280, true)]
-    public async Task ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership(int maxWidth, bool sessionCurrent)
+    [InlineData(1_280, false, true)]
+    [InlineData(0, true, true)]
+    [InlineData(1_280, true, false)]
+    [InlineData(1_280, true, true)]
+    public async Task ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership(int maxWidth, bool hasPin, bool sessionCurrent)
     {
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
         await using var binding = (IAsyncDisposable)Activator.CreateInstance(BindingType, instance, null,
@@ -48,12 +66,21 @@ public sealed class NativeSceneObservedWindowCaptureTests
         var capture = BindingType.GetMethod("CaptureObservedWindowPngAsync", instance)!;
         Func<bool> current = () => sessionCurrent;
         Func<Func<bool>, CancellationToken, Task<bool>> handoff = (_, _) => throw new InvalidOperationException("Unadmitted capture took restore ownership.");
-        var callback = Delegate.CreateDelegate(capture.GetParameters()[4].ParameterType, handoff.Target, handoff.Method);
+        var callback = Delegate.CreateDelegate(capture.GetParameters()[5].ParameterType, handoff.Target, handoff.Method);
 
-        var result = (Task<JsonObject?>)capture.Invoke(binding,
-            [ValidExpectation(), maxWidth, true, current, callback, CancellationToken.None])!;
+        var optionsType = capture.GetParameters()[2].ParameterType;
+        var encoding = Enum.Parse(optionsType.GetProperty("Encoding")!.PropertyType, "Webp");
+        var route = Enum.Parse(optionsType.GetProperty("Route")!.PropertyType, "PrintWindow");
+        var options = Activator.CreateInstance(optionsType, maxWidth, encoding, false, null, null, route);
+        var pinType = capture.GetParameters()[0].ParameterType;
+        var targetType = pinType.GetProperty("Target")!.PropertyType;
+        var target = Activator.CreateInstance(targetType, 4242, "process_4242_start_638000000000000000", "fixture.exe", "fixture-hash", null, null);
+        var pin = hasPin ? Activator.CreateInstance(pinType, target, WindowPin(), true) : null;
+        var result = (Task)capture.Invoke(binding,
+            [pin, null, options, true, current, callback, 80, CancellationToken.None, null])!;
 
-        Assert.Null(await result);
+        await result;
+        Assert.Null(result.GetType().GetProperty("Result")!.GetValue(result));
     }
 
     [Theory]
@@ -102,7 +129,7 @@ public sealed class NativeSceneObservedWindowCaptureTests
             Assert.True(joined.Task.IsCompletedSuccessfully);
             Assert.Equal(640, (int?)request["width"]);
             Assert.Equal(480, (int?)request["height"]);
-            Assert.True(JsonNode.DeepEquals(ValidExpectation()["rootRuntimeId"], request["rootRuntimeId"]));
+            Assert.True(JsonNode.DeepEquals(WindowPin()["runtimeId"], request["rootRuntimeId"]));
             Assert.Equal(stealth, request.ContainsKey("rejectProbablyBlack"));
             return Task.FromResult<JsonObject?>(image);
         }
@@ -123,13 +150,152 @@ public sealed class NativeSceneObservedWindowCaptureTests
         Assert.Equal(outcome is "unchanged" or "different-raster" ? 3 : 2, calls.Count);
     }
 
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("changed-window", false)]
+    [InlineData("wrong-item", false)]
+    [InlineData("closed", false)]
+    [InlineData("no-timestamp", false)]
+    [InlineData("protected", false)]
+    public async Task ObservedCompositor_RequiresIndependentWindowAndFrameGeometry(string scenario, bool accepted)
+    {
+        var request = CaptureRequest(1280);
+        request["operation"] = "prepare_observed_compositor_png";
+        var geometry = new JsonObject
+        {
+            ["hwnd"] = 1234L, ["process_id"] = 4242, ["dpi"] = 96,
+            ["window_bounds"] = Bounds(10, 20, 650, 500, "screen", "GetWindowRect"),
+            ["client_rect"] = Bounds(0, 0, 616, 430, "client", "GetClientRect"),
+        };
+        var processIdentity = new JsonObject
+        {
+            ["process_id"] = 4242, ["connected_process_id"] = 4242,
+            ["owner"] = "retained_observed_process",
+        };
+        var provenance = Provenance(626, 473);
+        var result = new JsonObject
+        {
+            ["method"] = "WindowsGraphicsCapture", ["hwnd"] = 1234L, ["dpi"] = 96,
+            ["process_id"] = 4242, ["width"] = 626, ["height"] = 473,
+            ["window_bounds"] = geometry["window_bounds"]!.DeepClone(),
+            ["client_rect"] = geometry["client_rect"]!.DeepClone(),
+            ["capture_stability"] = new JsonObject
+            {
+                ["before"] = geometry.DeepClone(), ["after"] = geometry.DeepClone(),
+            },
+            ["foreground"] = new JsonObject { ["mutation_attempted"] = false },
+            ["capture_policy"] = Policy(0),
+            ["bridge_assembly"] = new JsonObject { ["path"] = "bridge.exe", ["sha256"] = new string('a', 64) },
+            ["source_api"] = "GraphicsCaptureItem.CreateForWindow", ["capture_authority"] = "hwnd_compositor_frame",
+            ["evidence_grade"] = "compositor_window_raster", ["alternate_attempts"] = 1,
+            ["fallback_reason"] = "printwindow_failed",
+            ["compositor"] = new JsonObject
+            {
+                ["item_size"] = Size(scenario == "wrong-item" ? 640 : 626, 473),
+                ["frame_content_size"] = Size(626, 473),
+                ["frame_time_ticks"] = scenario == "no-timestamp" ? 0L : 42L,
+                ["window_closed"] = scenario == "closed",
+                ["policy"] = Policy(scenario == "protected" ? 17 : 0),
+                ["process_identity"] = processIdentity,
+            },
+        };
+        result["processIdentity"] = request["processIdentity"]!.DeepClone();
+        provenance["provenance"] = result;
+        if (scenario == "changed-window") result["window_bounds"]!["left"] = 9;
+
+        Task<JsonObject?> Exchange(JsonObject frame, CancellationToken _)
+        {
+            if ((string?)frame["operation"] == "capture_observed_compositor_png")
+                return Task.FromResult<JsonObject?>(provenance);
+            var prepared = PreparedWindow(frame);
+            prepared.Remove("width");
+            prepared.Remove("height");
+            prepared["geometry"] = geometry.DeepClone();
+            return Task.FromResult<JsonObject?>(prepared);
+        }
+        var reply = await ExchangeObservedWindowPngAsync(request, Exchange, () => true, (_, _) => Task.FromResult(true));
+        Assert.Same(accepted ? provenance : null, reply);
+
+        static JsonObject Bounds(int left, int top, int right, int bottom, string space, string api) => new()
+        {
+            ["left"] = left, ["top"] = top, ["right"] = right, ["bottom"] = bottom,
+            ["unit"] = "physical_px", ["coordinate_space"] = space, ["source_api"] = api,
+        };
+        static JsonObject Size(int width, int height) => new() { ["width"] = width, ["height"] = height };
+        static JsonObject Policy(int affinity) => new()
+        {
+            ["status"] = "ALLOWED", ["affinity"] = affinity, ["source_api"] = "GetWindowDisplayAffinity",
+        };
+    }
+
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("geometry-height", false)]
+    [InlineData("unverified-restoration", false)]
+    [InlineData("not-activated", false)]
+    [InlineData("second-attempt", false)]
+    [InlineData("unknown-outcome", false)]
+    public async Task ObservedBitBlt_OnlyVerifiedOriginalWindowRasterIsAccepted(string scenario, bool accepted)
+    {
+        var request = CaptureRequest(1280);
+        request["operation"] = "prepare_observed_bitblt_png";
+        var geometry = JsonNode.Parse("""
+            {"hwnd":1234,"process_id":4242,"dpi":96,
+             "window_bounds":{"left":10,"top":20,"right":650,"bottom":500,"unit":"physical_px","coordinate_space":"screen","source_api":"GetWindowRect"},
+             "client_rect":{"left":0,"top":0,"right":616,"bottom":430,"unit":"physical_px","coordinate_space":"client","source_api":"GetClientRect"}}
+            """)!.AsObject();
+        var receipt = JsonNode.Parse("""
+            {"method":"BitBlt","width":640,"height":480,"fallback":"flash-focus","fallback_reason":"probable_black_printwindow",
+             "authority":"foreground_window_gdi_raster","capture_authority":"foreground_window_gdi_raster","source_api":"GetWindowDC",
+             "rop":"SRCCOPY","evidence_grade":"typed_bitblt_fallback","alternate_attempts":1,
+             "printwindow_classification":"probable_black_discarded","printwindow_variance":0,
+             "printwindow_analysis":{"classification":"PROBABLE_BLACK_FRAME","variance":0},
+             "foreground":{"activation":{"attempted":true,"set_foreground_returned":true,"foreground_hwnd":1234,"verified":true},
+                           "restoration":{"required":true,"attempted":true,"set_foreground_returned":true,"foreground_hwnd":90,"verified":true,"process_id":5050}},
+             "capture_policy":{"status":"ALLOWED","affinity":0,"source_api":"GetWindowDisplayAffinity"},
+             "bridge_assembly":{"path":"bridge.exe","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+            """)!.AsObject();
+        foreach (var (key, value) in geometry) receipt[key] = value!.DeepClone();
+        receipt["processIdentity"] = request["processIdentity"]!.DeepClone();
+        receipt["capture_stability"] = new JsonObject { ["before"] = geometry.DeepClone(), ["after"] = geometry.DeepClone() };
+        switch (scenario)
+        {
+            case "geometry-height": receipt["height"] = 479; break;
+            case "unverified-restoration": receipt["foreground"]!["restoration"]!["verified"] = false; break;
+            case "not-activated": receipt["foreground"]!["activation"]!["set_foreground_returned"] = false; break;
+            case "second-attempt": receipt["alternate_attempts"] = 2; break;
+        }
+        var payload = new JsonObject { ["provenance"] = receipt };
+        var captureCalls = 0;
+        Task<JsonObject?> Exchange(JsonObject frame, CancellationToken _)
+        {
+            if ((string?)frame["operation"] == "prepare_observed_bitblt_png")
+            {
+                var prepared = PreparedWindow(frame);
+                prepared.Remove("width");
+                prepared.Remove("height");
+                prepared["geometry"] = geometry.DeepClone();
+                return Task.FromResult<JsonObject?>(prepared);
+            }
+            captureCalls++;
+            Assert.Equal("capture_observed_bitblt_png", (string?)frame["operation"]);
+            Assert.True(JsonNode.DeepEquals(geometry, frame["geometry"]));
+            return Task.FromResult<JsonObject?>(scenario == "unknown-outcome" ? null : payload);
+        }
+
+        var result = await ExchangeObservedWindowPngAsync(request, Exchange, () => true, (_, _) => Task.FromResult(true));
+
+        Assert.Same(accepted ? payload : null, result);
+        Assert.Equal(1, captureCalls);
+    }
+
     private static JsonObject CaptureRequest(int maxWidth) => new()
     {
         ["operation"] = "prepare_observed_window_png",
         ["processId"] = 4242,
-        ["processIdentity"] = ValidExpectation()["processIdentity"]!.DeepClone(),
+        ["processIdentity"] = "process_4242_start_638000000000000000",
         ["hwnd"] = 1234L,
-        ["rootRuntimeId"] = ValidExpectation()["rootRuntimeId"]!.DeepClone(),
+        ["rootRuntimeId"] = WindowPin()["runtimeId"]!.DeepClone(),
         ["maxWidth"] = maxWidth,
     };
 
@@ -153,13 +319,11 @@ public sealed class NativeSceneObservedWindowCaptureTests
     }
 
     [Theory]
-    [InlineData("processIdentity")]
     [InlineData("hwnd")]
-    [InlineData("rootRuntimeId")]
-    [InlineData("elementRuntimeId")]
+    [InlineData("runtimeId")]
     public void ObservedWindowRequest_WithoutRequiredExpectationField_IsRefused(string removedField)
     {
-        var expectation = ValidExpectation();
+        var expectation = WindowPin();
         expectation.Remove(removedField);
 
         Assert.False(TryValidate(expectation, 1_280));
@@ -168,18 +332,19 @@ public sealed class NativeSceneObservedWindowCaptureTests
     [Fact]
     public void ObservedWindowRequest_WithExtraField_IsRefused()
     {
-        var expectation = ValidExpectation();
-        expectation["processId"] = 4242;
+        var expectation = WindowPin();
+        expectation["elementRuntimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(42));
 
         Assert.False(TryValidate(expectation, 1_280));
     }
 
     [Theory]
-    [InlineData("processIdentity", "  ")]
-    [InlineData("hwnd", "")]
+    [InlineData("hwnd", "  ")]
+    [InlineData("hwnd", "0")]
+    [InlineData("hwnd", "-1")]
     public void ObservedWindowRequest_WithBlankStringField_IsRefused(string field, string value)
     {
-        var expectation = ValidExpectation();
+        var expectation = WindowPin();
         expectation[field] = value;
 
         Assert.False(TryValidate(expectation, 1_280));
@@ -192,8 +357,8 @@ public sealed class NativeSceneObservedWindowCaptureTests
     [InlineData("not-an-array")]
     public void ObservedWindowRequest_WithInvalidRuntimeId_IsRefused(string shape)
     {
-        var expectation = ValidExpectation();
-        expectation["rootRuntimeId"] = shape switch
+        var expectation = WindowPin();
+        expectation["runtimeId"] = shape switch
         {
             "empty" => new JsonArray(),
             "overlong" => new JsonArray(Enumerable.Range(0, 65).Select(value => (JsonNode?)JsonValue.Create(value)).ToArray()),
@@ -267,12 +432,25 @@ public sealed class NativeSceneObservedWindowCaptureTests
             maxWidth: 1_280));
     }
 
-    private static JsonObject ValidExpectation() => new()
+    [Theory]
+    [InlineData(null, 80)]
+    [InlineData("42", 42)]
+    [InlineData("100", 100)]
+    [InlineData("101", 80)]
+    [InlineData("0", 80)]
+    [InlineData("80.5", 80)]
+    public void ScreenshotProcessQuality_UsesConfiguredValueOnlyWithinBounds(string? setting, int expected)
     {
-        ["processIdentity"] = "process_4242_start_638000000000000000",
+        var formatter = BindingType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.ObservedWindowScreenshot", throwOnError: true)!;
+        var parse = formatter.GetMethod("ReadQuality", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        Assert.Equal(expected, Assert.IsType<int>(parse.Invoke(null, [setting])));
+    }
+
+    private static JsonObject WindowPin() => new()
+    {
         ["hwnd"] = "1234",
-        ["rootRuntimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(11)),
-        ["elementRuntimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(42)),
+        ["runtimeId"] = new JsonArray(JsonValue.Create(7), JsonValue.Create(11)),
     };
 
     private static JsonObject Provenance(int width, int height) => new()
@@ -291,9 +469,13 @@ public sealed class NativeSceneObservedWindowCaptureTests
             BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)
             ?? throw new InvalidOperationException("Observed window request gate was not found.");
         Assert.True(gate.IsAssembly, "The observed window request gate must stay internal.");
-        var arguments = new object?[] { expectation, maxWidth, null };
+        var arguments = new object?[] { expectation, maxWidth, null, null };
         var accepted = (bool)gate.Invoke(null, arguments)!;
-        Assert.Equal(accepted, arguments[2] is JsonObject);
+        if (accepted)
+        {
+            Assert.Equal(1234L, Assert.IsType<long>(arguments[2]));
+            Assert.Equal(new[] { 7, 11 }, Assert.IsType<int[]>(arguments[3]));
+        }
         return accepted;
     }
 
