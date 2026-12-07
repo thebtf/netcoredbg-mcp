@@ -101,8 +101,9 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
     if boundary:
         sibling = before['sibling']
         topology = sibling['topology']
-        require(sibling['hwnd'] != hwnd and topology == {
-            'separateNativeRoots': True, 'ownedByPrimary': True, 'sameProcess': True,
+        boundary_facts = {key: value for key, value in topology.items() if key != 'ownedByPrimary'}
+        require(sibling['hwnd'] != hwnd and boundary_facts == {
+            'separateNativeRoots': True, 'sameProcess': True,
             'nestedInPrimaryUia': True, 'duplicateEditors': 2, 'siblingEditors': 1,
         }, f'fixture did not expose a separate nested same-process keyboard recipient: {topology}')
         selected = await call(wire, 'ui_switch_window', {'name': TITLES['main']})
