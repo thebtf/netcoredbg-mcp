@@ -20,7 +20,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     private readonly JsonObject? _namedSelector;
     private int _commitStarted;
 
-    private enum SelectionMode { Legacy, StrictId, Observed }
+    private enum SelectionMode { Legacy, StrictId, Observed, LegacyExact }
 
     private NativeUiInvokeCommand(
         Process process, string processIdentity, IntPtr hwnd, string automationId, UIA3Automation automation,
@@ -45,12 +45,13 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         var operation = ReadString(request, "operation");
         var named = operation == "prepare_legacy_named";
         var namedSelector = request["namedSelector"] as JsonObject;
-        var observed = named || operation == "prepare_observed";
+        var legacyExact = operation == "prepare_legacy_exact";
+        var observed = named || legacyExact || operation == "prepare_observed";
         var automationId = ReadString(request, "automationId");
         if (request.Count != (named ? 7 : hasExpected ? 6 : 5) ||
             request.Any(property => property.Key is not ("operation" or "processId" or "processIdentity" or "hwnd" or "automationId" or "expectedTarget" or "namedSelector")) ||
             (hasExpected && !IsExpectation(expectedNode)) ||
-            operation is not ("prepare" or "prepare_observed" or "prepare_legacy_named") || (observed && !hasExpected) ||
+            operation is not ("prepare" or "prepare_observed" or "prepare_legacy_named" or "prepare_legacy_exact") || (observed && !hasExpected) ||
             request["processId"] is not JsonValue pidValue || !pidValue.TryGetValue<int>(out var pid) || pid != boundProcessId ||
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
@@ -60,7 +61,8 @@ internal sealed class NativeUiInvokeCommand : IDisposable
         {
             return Refused("INVALID_TOOL_ARGUMENTS");
         }
-        var selectionMode = observed ? SelectionMode.Observed : hasExpected ? SelectionMode.StrictId : SelectionMode.Legacy;
+        var selectionMode = legacyExact ? SelectionMode.LegacyExact : observed ? SelectionMode.Observed :
+            hasExpected ? SelectionMode.StrictId : SelectionMode.Legacy;
 
         Process? process = null;
         try
@@ -190,6 +192,12 @@ internal sealed class NativeUiInvokeCommand : IDisposable
             var element = NativeUiLegacyDiscoveryCommand.ResolveNamedInvoke(automation, root, pid, hwnd, namedSelector);
             return new GuardedSelectorResolution(element is null ? GuardedSelectorOutcome.Missing : GuardedSelectorOutcome.Unique,
                 element, element is null ? 0 : 1, null);
+        }
+        if (mode == SelectionMode.LegacyExact)
+        {
+            // Re-prove the discovery selector; a raw runtime-ID traversal can visit extra provider projections.
+            var windows = ElementCommands.GetProcessTopLevelWindows(automation, pid);
+            return NativeUiLegacyDiscoveryCommand.ResolveOwnedInvokeId(root, pid, windows, automationId);
         }
         if (mode == SelectionMode.Legacy)
             return ElementCommands.ResolveUniqueBoundElement(
@@ -385,7 +393,7 @@ internal sealed class NativeUiInvokeCommand : IDisposable
     private static JsonObject SelectorRefusal(GuardedSelectorOutcome outcome, SelectionMode mode) => Refused(outcome switch
     {
         GuardedSelectorOutcome.Missing => mode == SelectionMode.Legacy ? "ELEMENT_NOT_FOUND" : "UI_INVOKE_TARGET_CHANGED",
-        GuardedSelectorOutcome.Ambiguous => "ELEMENT_AMBIGUOUS",
+        GuardedSelectorOutcome.Ambiguous => mode == SelectionMode.LegacyExact ? "UI_INVOKE_NAMED_AMBIGUOUS" : "ELEMENT_AMBIGUOUS",
         _ => "UI_INVOKE_SELECTION_UNREADABLE",
     });
 
