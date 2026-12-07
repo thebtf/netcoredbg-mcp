@@ -15,6 +15,7 @@ import pytest
 from tests import native_smoke_qualification_receipt as receipt
 from tests.test_native_smoke_frozen_comparison import CASES as FROZEN_CASES, original as frozen_original
 from tests.test_native_smoke_named_input_monitor import CANARY, PLAN, result as monitor_result
+from tests.test_native_smoke_probe_profiles import guidance
 
 
 def wire_pair(ident, tool, args, data):
@@ -60,6 +61,75 @@ def test_probe_profile_reads_the_same_run_and_original_file(tmp_path):
     marker.write_text(json.dumps({"run_id": "copied-file-value"}), encoding="utf-8")
     with pytest.raises(ValueError, match="original file value"):
         replay("actual-run")
+
+
+@pytest.mark.parametrize("change", [None, "terminal-bundle", "missing", "wrong-tool", "wrong-run", "unbounded",
+                                     "refused", "wrong-event", "forged-cursor", "early-delta", "reconnected",
+                                     "missing-completion", "duplicated-admission"])
+def test_replay_advertised_evidence_binds_both_raw_requests_to_one_admitted_run(change):
+    probe = receipt.probe
+    run_id = "admitted"
+    args = {"run_id": run_id, "agent_mode": True, "event_limit": 20}
+    lifecycle = [dict(run_id=run_id, cursor=1, kind="started", status="RUNNING"),
+                 dict(run_id=run_id, cursor=2, kind="completed", status="PASS")]
+
+    def cursor(position):
+        return dict(run_id=run_id, after_cursor=position, next_cursor=position,
+                    oldest_cursor=1, dropped_count=0, stale_cursor=False)
+
+    def window(position, end):
+        return {**cursor(position), "next_cursor": end, "limit": 20}
+
+    def delta_advice(position):
+        token = cursor(position)
+        return {**guidance(probe.EVENT_DELTA, {"cursor": token, "agent_mode": True, "event_limit": 20}),
+                "cursor": token}
+
+    admission = {"agent_mode": guidance(probe.EVIDENCE_BUNDLE, args)}
+    final = change == "terminal-bundle"
+    boundary = 2 if final else 1
+    status = "PASS" if final else "RUNNING"
+    result = {"status": "PASS", "action_count": 1, "cleanup": {"status": "PASS"}} if final else None
+    bundle = dict(run_id=run_id, final=final, status=status, lifecycle_status=status, result=result,
+                  event_cursor=window(0, boundary), events=lifecycle[:boundary], agent_mode=delta_advice(boundary))
+    delta_request = bundle["agent_mode"]["next_request"]
+    delta = dict(run_id=run_id, final=True, status="PASS", events=lifecycle[boundary:],
+                 cursor=cursor(2), event_cursor=window(boundary, 2), agent_mode=delta_advice(2))
+    tool = probe.WAIT if change == "wrong-tool" else probe.EVIDENCE_BUNDLE
+    sent = {**args, "run_id": "another-run"} if change == "wrong-run" else args
+    if change == "unbounded":
+        bundle["event_cursor"]["limit"] = 50
+    if change == "refused":
+        delta["status"] = "BLOCKED"
+    if change == "wrong-event":
+        lifecycle[0]["run_id"] = "another-run"
+    if change == "forged-cursor":
+        delta_request["arguments"]["cursor"]["after_cursor"] = 2
+    if change == "missing-completion":
+        delta["events"] = []
+    start = wire_pair(5, probe.RUN_PROBE, {}, admission)
+    evidence = [] if change == "missing" else wire_pair(6, tool, sent, bundle)
+    followup = wire_pair(8, probe.EVENT_DELTA, delta_request["arguments"], delta)
+    wait = wire_pair(7, probe.WAIT, {"run_id": run_id, "timeout_ms": 8000}, {"run_id": run_id, "final": True})
+    terminal = wire_pair(9, receipt.capture.plans.RESULT, {"run_id": run_id}, {})
+    if change == "reconnected":
+        evidence.insert(0, {"direction": "sent", "method": "initialize", "id": 2})
+    if change == "duplicated-admission":
+        evidence = start + evidence
+    middle = followup + wait if change == "early-delta" else wait + followup
+    wire = receipt.Connection([*start, *evidence, *middle, *terminal])
+    calls = {"probe-run-evidence": 6, "probe-run-wait": 7, "probe-run-delta": 8}
+
+    def replay():
+        _, admitted, _, start_call = wire.take(5, probe.RUN_PROBE)
+        _, _, _, result_call = wire.take(9, receipt.capture.plans.RESULT)
+        return receipt.replay_evidence_followup(wire, calls, "probe-run", run_id, admitted, start_call, result_call)
+
+    if change in (None, "terminal-bundle"):
+        assert {label: locator["id"] for label, locator in replay().items()} == {"evidence": 6, "delta": 8}
+    else:
+        with pytest.raises(ValueError):
+            replay()
 
 
 @pytest.mark.parametrize("platform,artifact", [("windows-x64", 16032152434), ("linux-x64", 16032425689)])
@@ -218,7 +288,10 @@ def test_replay_original_formal_attempt(tmp_path, monkeypatch, platform, job, ar
     def original_image(image, expected):
         return path_type(image) == path_type(expected) and path_type(expected) in recorded_images
 
-    profiles, criteria, defaults, comparisons = receipt.replay(evidence, manifest, identity, image_check=original_image)
+    with pytest.raises(ValueError, match="runtime_smoke_evidence_bundle: missing original numeric call ID"):
+        receipt.replay(evidence, manifest, identity, image_check=original_image)
+    profiles, criteria, defaults, comparisons = receipt.replay_original_formal_attempt(
+        evidence, manifest, identity, image_check=original_image)
     for name, rows in (("profiles", profiles), ("criteria", criteria)):
         receipt.verify_trace_members(evidence, rows)
         receipt.verify_frozen_trace_members(evidence, platform, name, rows)
@@ -251,7 +324,7 @@ def test_replay_original_formal_attempt(tmp_path, monkeypatch, platform, job, ar
     seed = wrapper / "probe-profiles" / "wrapper-plan-agent-marker.json"
     seed.write_text(json.dumps({"run_id": "replacement-value"}), encoding="utf-8")
     with pytest.raises(ValueError, match="terminal evidence did not observe the original file"):
-        receipt.replay_wrapper(wrapper, original, "probe-profiles", platform)
+        receipt._replay_wrapper(wrapper, original, "probe-profiles", platform, historical=True)
 
 
 def test_original_exchange_rejects_a_fresh_connection_or_duplicate_request():

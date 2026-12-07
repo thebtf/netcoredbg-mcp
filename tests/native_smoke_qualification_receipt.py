@@ -224,7 +224,25 @@ def peer_cell(evidence, identity, scenarios, scenario, side, *, image_check=live
     return folder, original, provenance
 
 
-def probe_profile(folder, observation, label, tool, platform):
+def replay_evidence_followup(wire, calls, label, run_id, admission, start, terminal):
+    request = admission["agent_mode"]["next_request"]
+    _, bundle, _, evidence = wire.take(calls.get(f"{label}-evidence"), request["tool"], request["arguments"])
+    delta_request = probe.bundle_followup(bundle, run_id)
+    _, waited, _, wait = wire.take(calls.get(f"{label}-wait"), probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
+    _, delta, _, followup = wire.take(calls.get(f"{label}-delta"), delta_request["tool"], delta_request["arguments"])
+    require(start["received"] < evidence["sent"] < evidence["received"] < wait["sent"]
+            < wait["received"] < followup["sent"] < followup["received"] < terminal["sent"],
+            f"{label}: advertised exchanges are out of order")
+    require(not any(direction == "sent" and message.get("method") == "initialize"
+                    for direction, message in wire.frames[start["received"]:terminal["sent"]]),
+            f"{label}: evidence crossed a peer connection")
+    require(waited.get("run_id") == run_id and waited.get("final") is True,
+            f"{label}: wait did not settle the admitted run before delta")
+    probe.verify_evidence_delta(delta, bundle, run_id, delta_request["arguments"]["cursor"]["after_cursor"])
+    return {"evidence": evidence, "delta": followup}
+
+
+def probe_profile(folder, observation, label, tool, platform, *, historical=False):
     row = observation["rows"][capture.state.PROBE_PROFILES]
     wire = Connection(capture.load(folder / "frames.json"))
     args, body, envelope, locator = wire.take(row["calls"][label], tool)
@@ -258,6 +276,7 @@ def probe_profile(folder, observation, label, tool, platform):
                 f"{label}: invalid original plan marker")
         original_value = seed["run_id"]
     result = None
+    followups = {}
     if tool == probe.VALIDATE_PROBE:
         require(label not in row["runIds"] and not capture.plans.run_id_of(body)
                 and not probe.validation_error(body, args) and not probe.admission_hints_error(envelope, running=False),
@@ -268,6 +287,8 @@ def probe_profile(folder, observation, label, tool, platform):
                 and not probe.admission_error(body, run_id, agent_mode=not omitted), f"{label}: wrong durable admission")
         _, terminal, _, result = wire.take(row["calls"][f"{label}-result"], capture.plans.RESULT, {"run_id": run_id})
         require(locator["received"] < result["sent"], f"{label}: result precedes admission")
+        if not omitted and not historical:
+            followups = replay_evidence_followup(wire, row["calls"], label, run_id, body, locator, result)
         if wrapped:
             require(body.get("run_created") is True and not probe.wrapper_error(body, args),
                     f"{label}: wrong generated wrapper")
@@ -282,7 +303,8 @@ def probe_profile(folder, observation, label, tool, platform):
         if label == "default-run":
             require(not terminal.get("baseline") and not terminal["cleanup"].get("attempted"),
                     "omitted preflight or guard performed work")
-    return {"call": locator, "terminal": result, "arguments": args, "effect": member(folder, original.relative_to(folder).as_posix())}
+    return {"call": locator, "terminal": result, "arguments": args, **followups,
+            "effect": member(folder, original.relative_to(folder).as_posix())}
 
 
 def exact_profile(folder, observation, scenario, label, tool):
@@ -1238,13 +1260,27 @@ def replay_instrumentation(folder, observation, scenario, side, one, data, poll,
 
 
 def replay_wrapper(folder, observation, scenario, platform):
+    return _replay_wrapper(folder, observation, scenario, platform, historical=False)
+
+
+def _replay_wrapper(folder, observation, scenario, platform, *, historical):
     row = observation["rows"][scenario]
     wire = Connection(capture.load(folder / "frames.json"))
+    if historical:
+        require(not any(direction == "sent" and message.get("params", {}).get("name") in
+                        (probe.EVIDENCE_BUNDLE, probe.EVENT_DELTA) for direction, message in wire.frames),
+                "historical admission replay cannot contain current evidence follow-ups")
     if scenario == capture.state.PROBE_GUARD:
         original = row["calls"]
-        for label, tool in (("guard-validate", probe.VALIDATE_PROBE), ("guard-run", probe.RUN_PROBE)):
-            exact_profile(folder, observation, scenario, label, tool)
+        result = {label: exact_profile(folder, observation, scenario, label, tool) for label, tool in (
+            ("guard-validate", probe.VALIDATE_PROBE), ("guard-run", probe.RUN_PROBE))}
         run_id = row["runIds"]["guard-run"]
+        if not historical:
+            args, body, _, admission = wire.take(original["guard-run"], probe.RUN_PROBE)
+            require(args.get("agent_mode") is True and not probe.admission_error(body, run_id, agent_mode=True),
+                    "guard-run: wrong durable admission or guidance")
+            _, _, _, terminal = wire.take(original["guard-run-result"], capture.plans.RESULT, {"run_id": run_id})
+            result["guard-run"].update(replay_evidence_followup(wire, original, "guard-run", run_id, body, admission, terminal))
         _, waited, _, _ = wire.take(original["guard-run-wait"], probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
         require(waited["run_id"] == run_id and waited["final"] is True, "guard wait did not settle the original run")
         from .native_instrumentation_oracle import witness
@@ -1258,7 +1294,7 @@ def replay_wrapper(folder, observation, scenario, platform):
                      ("history-before-validation", "history-after-guard", "history-after-second-pass")]
         probe.verify_guard_history(*histories, first, second, Path(row["source"]), row["lines"]["caller"], row["callerId"])
         require(records[-1]["site"] == "exit", "guard fixture did not drain naturally")
-        return {}
+        return result
 
     labels = {"probe-validate": probe.VALIDATE_PROBE, "default-validate": probe.VALIDATE_PROBE,
               "probe-run": probe.RUN_PROBE, "default-run": probe.RUN_PROBE,
@@ -1278,7 +1314,8 @@ def replay_wrapper(folder, observation, scenario, platform):
     require(not watchers if platform == "windows-x64" else watchers.keys() == {"valid", "invalid", "default"}
             and not any(capture.state.receiver_events(sample) for sample in watchers.values()),
             "wrapper validation opened an independently seeded file")
-    result = {label: probe_profile(folder, observation, label, tool, platform) for label, tool in labels.items()}
+    result = {label: probe_profile(folder, observation, label, tool, platform, historical=historical)
+              for label, tool in labels.items()}
     for label, run_id in row["runIds"].items():
         _, waited, _, _ = wire.take(row["calls"][f"{label}-wait"], probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
         require(waited["run_id"] == run_id and waited["final"] is True, "wrapper wait did not settle the admitted run")
@@ -1339,7 +1376,20 @@ def row_sets(rows, expected):
 
 
 def replay(evidence, manifest, identity, *, image_check):
-    """Verify recorded operations without emitting or authorizing a qualification receipt."""
+    """Verify current recorded operations without emitting or authorizing a qualification receipt."""
+    return _replay(evidence, manifest, identity, image_check=image_check, historical_wrappers=False)
+
+
+def replay_original_formal_attempt(evidence, manifest, identity, *, image_check):
+    """Inspect admission-only originals from the failed formal attempt, never qualify them."""
+    require((identity["sourceSha"], identity["runId"], identity["attempt"], identity["jobId"]) == (
+        "f2bc6a8263ebae5fd4208eebd949af14f81fa0b1", 47887024660, 1,
+        {"windows-x64": 146866756780, "linux-x64": 146866756951}.get(identity["platform"]),
+    ) and manifest["productStatus"] == "NOT_QUALIFIED", "not the original failed formal attempt")
+    return _replay(evidence, manifest, identity, image_check=image_check, historical_wrappers=True)
+
+
+def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
     platform = identity["platform"]
     require(all(manifest[key] == identity[key] for key in IDENTITY[:-2])
             and manifest["captureMode"] == identity["captureMode"] == "qualification", "mixed hosted qualification identity")
@@ -1381,7 +1431,9 @@ def replay(evidence, manifest, identity, *, image_check):
             elif scenario in ("fixture-restore", "fixture-restore-v2"):
                 provenance["replay"] = replay_restore(folder, platform, version=2 if scenario.endswith("-v2") else 1)
             elif scenario in (capture.state.PROBE_PROFILES, capture.state.PROBE_GUARD):
-                wrappers[key] = replay_wrapper(folder, observation, scenario, platform)
+                wrappers[key] = _replay_wrapper(folder, observation, scenario, platform, historical=historical_wrappers)
+                if not historical_wrappers:
+                    provenance["replay"] = wrappers[key]
             elif "rows" in observation:
                 replay_state(folder, observation, platform, scenario, side)
             else:
@@ -1423,7 +1475,7 @@ def replay(evidence, manifest, identity, *, image_check):
                 sides[side] = {**frozen[scenario], "call": {"id": FROZEN_PREFLIGHT_CALLS[label]}}
                 continue
             folder, observation, artifacts = get(scenario, side)
-            original = (wrappers[scenario, side][label] if scenario == capture.state.PROBE_PROFILES
+            original = (wrappers[scenario, side][label] if (scenario, side) in wrappers
                         else exact_profile(folder, observation, scenario, label, tool))
             require(not key or key in original["arguments"], "required profile argument omitted")
             sides[side] = {**original, "artifacts": artifacts}
@@ -1597,6 +1649,16 @@ def emit(root, stamp, archive_digest, package_digest):
         row_sets(trace["records"], expected)
         verify_trace_members(evidence, trace["records"])
         verify_frozen_trace_members(evidence, identity["platform"], name, trace["records"])
+        if name == "criteria":
+            for row in trace["records"]:
+                for side in ("actual", "reference"):
+                    for scenario in row["request"]["requiredCells"]:
+                        if scenario in capture.EVIDENCE_GUIDANCE_SCENARIOS:
+                            original = row[side][scenario]
+                            folder = evidence / original["directory"]
+                            measured = replay_wrapper(folder, capture.load(folder / "observations.json"),
+                                                      scenario, identity["platform"])
+                            require(original.get("replay") == measured, "wrapper trace lacks the original evidence chain")
         require(rows == [{"id": row["id"], "observed": row["observed"], "status": "PRODUCT_WORKS", "source": source}
                          for row in trace["records"]], "index does not bind the exact trace rows")
     artifact = f"{receipt['card']}-{receipt['platform']}-{receipt['runId']}-{receipt['attempt']}"

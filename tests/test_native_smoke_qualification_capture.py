@@ -137,6 +137,7 @@ def test_only_assembled_selects_the_full_observer_matrix():
     operations = ("declared-diagnostics", "named-v1")
     assert capture.selected_scenarios() == original
     assert capture.selected_scenarios(operations=True) == operations
+    assert capture.selected_scenarios(evidence_guidance=True) == ("probe-profiles", "probe-guard")
     assert capture.selected_scenarios(file_effects=True) == ("smoke-baseline-build/plan-file", "smoke-evaluation/nested-plan-file")
     assert capture.selected_scenarios(assembled=True) == (
         *original, *operations, *STATE_JOURNEYS, "settle-contract", "root-trace-cleanup", "case-trace-cleanup",

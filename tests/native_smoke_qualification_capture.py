@@ -38,6 +38,7 @@ WINDOWS = ("windows-x64",)
 SCENARIOS = ("plan-files", "plan-file-supplement", state.PROBE_PROFILES, state.PROBE_GUARD,
              state.PLAN_SOURCE_RETENTION, "direct-plan", "debug-preflight")
 OPERATION_SCENARIOS = ("declared-diagnostics", "named-v1")
+EVIDENCE_GUIDANCE_SCENARIOS = (state.PROBE_PROFILES, state.PROBE_GUARD)
 FILE_EFFECT_SCENARIOS = (f"{output.BASELINE_BUILD}/plan-file", "smoke-evaluation/nested-plan-file")
 TOOLS = (plans.VALIDATE, plans.RUN, state.DIRECT, VALIDATE_PROBE, RUN_PROBE)
 WINDOWS_MONITOR = state.named_monitor.JOURNEY
@@ -151,7 +152,10 @@ def historical_reference(platform: str, scenario: str) -> dict | None:
     return None
 
 
-def selected_scenarios(*, operations: bool = False, assembled: bool = False, file_effects: bool = False) -> tuple[str, ...]:
+def selected_scenarios(*, operations: bool = False, assembled: bool = False, file_effects: bool = False,
+                       evidence_guidance: bool = False) -> tuple[str, ...]:
+    if evidence_guidance:
+        return EVIDENCE_GUIDANCE_SCENARIOS
     if file_effects:
         return FILE_EFFECT_SCENARIOS
     if assembled:
@@ -806,6 +810,8 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                         cell["replayedRequests"] = replay_plan_files(path, platform)
                     elif scenario == "plan-file-supplement":
                         cell["replayedRequests"] = replay_extra_files(path, platform)
+                    elif not qualification and scenario in EVIDENCE_GUIDANCE_SCENARIOS:
+                        cell["replayedRequests"] = receipt.replay_wrapper(path, observation, scenario, platform)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     cell["captureError"] = error_text(exc)
                     failures.append(f"{scenario}/{side}: {cell['captureError']}")
@@ -846,6 +852,7 @@ def main() -> int:
     parser.add_argument("platform", choices=tuple(pair.HOSTS))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
+    mode.add_argument("--evidence-guidance", action="store_true", help="observe only probe admission evidence follow-ups")
     mode.add_argument("--assembled", action="store_true", help="capture installed headless witnesses using one package and wheel")
     mode.add_argument("--file-effects", action="store_true", help="capture only the file-backed build and nested evaluation")
     mode.add_argument("--qualification", action="store_true", help="verify all required installed evidence")
@@ -891,10 +898,12 @@ def main() -> int:
         if (args.assembled or formal) and side == "reference" and historical_reference(args.platform, scenario):
             parser.error("the assembled reference observation is historical only")
         return observe_worker(root, identity, scenario, side)
-    scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled or formal, file_effects=args.file_effects)
+    scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled or formal,
+                                   file_effects=args.file_effects, evidence_guidance=args.evidence_guidance)
     if formal:
         scenarios = (*scenarios, *QUALIFICATION_CASES)
-    return capture(args.platform, stamp, root, scenarios, assembled=args.assembled or args.file_effects or formal,
+    return capture(args.platform, stamp, root, scenarios,
+                   assembled=args.assembled or args.file_effects or args.evidence_guidance or formal,
                    qualification=args.qualification)
 
 

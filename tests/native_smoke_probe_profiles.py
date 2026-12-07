@@ -16,6 +16,7 @@ from .native_install_journey import Family
 VALIDATE_PROBE = "runtime_smoke_validate_probe"
 RUN_PROBE = "runtime_smoke_run_probe"
 EVIDENCE_BUNDLE = "runtime_smoke_evidence_bundle"
+EVENT_DELTA = "runtime_smoke_get_event_delta"
 WAIT = "runtime_smoke_wait_for_result"
 REMOVE = "debug.tracepoint.remove"
 SCHEMA = "netcoredbg.runtime_smoke.v2"
@@ -137,6 +138,67 @@ def admission_error(reply: dict, run_id: str, *, agent_mode: bool) -> str | None
     return None
 
 
+def lifecycle_events(packet: dict, run_id: str, after: int) -> list[dict]:
+    smoke.require(packet.get("run_id") == run_id, "evidence returned another run or refused it")
+    cursor = packet.get("event_cursor")
+    events = packet.get("events")
+    smoke.require(isinstance(cursor, dict) and isinstance(events, list) and len(events) <= 20
+                  and type(cursor.get("limit")) is int and cursor["limit"] == 20
+                  and type(cursor.get("after_cursor")) is int and cursor["after_cursor"] == after
+                  and type(cursor.get("next_cursor")) is int and cursor["next_cursor"] >= after
+                  and cursor.get("dropped_count") == 0 and cursor.get("stale_cursor") is False,
+                  "evidence omitted its bounded lifecycle window")
+    for event in events:
+        after += 1
+        smoke.require(isinstance(event, dict) and event.get("run_id") == run_id
+                      and type(event.get("cursor")) is int and event["cursor"] == after
+                      and after <= cursor["next_cursor"], "evidence substituted or skipped lifecycle events")
+    return events
+
+
+def bundle_followup(packet: dict, run_id: str) -> dict:
+    events = lifecycle_events(packet, run_id, 0)
+    final = packet.get("final")
+    result = packet.get("result")
+    smoke.require(type(final) is bool and events and events[0].get("kind") == "started"
+                  and events[0].get("status") == "RUNNING"
+                  and packet.get("status") == packet.get("lifecycle_status") == ("PASS" if final else "RUNNING"),
+                  "evidence did not describe the admitted lifecycle")
+    if final:
+        smoke.require(isinstance(result, dict) and result.get("status") == "PASS"
+                      and type(result.get("action_count")) is int and result["action_count"] == 1
+                      and "cases" not in result and result.get("cleanup", {}).get("status") == "PASS",
+                      "evidence did not report one completed action in a bounded result")
+    else:
+        smoke.require("result" in packet and result is None, "active evidence fabricated a terminal result")
+    window = packet["event_cursor"]
+    continuation = {"run_id": run_id, "after_cursor": events[-1]["cursor"], "next_cursor": events[-1]["cursor"],
+                    "oldest_cursor": window.get("oldest_cursor"), "dropped_count": 0, "stale_cursor": False}
+    guide = packet.get("agent_mode")
+    error = guidance_error(packet, EVENT_DELTA, {"cursor": continuation, "agent_mode": True, "event_limit": 20})
+    smoke.require(not error and guide.get("cursor") == continuation,
+                  error or "bundle did not advertise the same lifecycle continuation it returned")
+    return guide["next_request"]
+
+
+def verify_evidence_delta(packet: dict, bundle: dict, run_id: str, after: int) -> None:
+    events = lifecycle_events(packet, run_id, after)
+    smoke.require(packet.get("status") == "PASS" and packet.get("final") is True,
+                  "advertised delta refused or did not observe the settled run")
+    combined = bundle["events"] + events
+    completed = [event for event in combined if event.get("kind") == "completed"]
+    smoke.require(len(completed) == 1 and completed[0] == combined[-1] and completed[0].get("status") == "PASS",
+                  "bundle and delta did not observe exactly one successful lifecycle completion")
+    window = packet["event_cursor"]
+    last = combined[-1]["cursor"]
+    continuation = {"run_id": run_id, "after_cursor": last, "next_cursor": last,
+                    "oldest_cursor": window.get("oldest_cursor"), "dropped_count": 0, "stale_cursor": False}
+    error = guidance_error(packet, EVENT_DELTA, {"cursor": continuation, "agent_mode": True, "event_limit": 20})
+    smoke.require(packet.get("cursor") == continuation and not error
+                  and packet["agent_mode"].get("cursor") == continuation,
+                  error or "terminal delta did not retain its compact lifecycle continuation")
+
+
 def terminal_probe(result: dict, run_id: str, case_id: str, transition_id: str, phase: str) -> dict:
     smoke.require(result.get("run_id") == run_id and result.get("status") == "PASS"
                   and result.get("final") is True and type(result.get("action_count")) is int
@@ -169,10 +231,25 @@ def verify_file_effect(result: dict, run_id: str, original: Path, archived: Path
                   "the durable probe did not observe the independently archived original file")
 
 
-async def collect_result(wire: ProfileWire, label: str, run_id: str, errors: list) -> dict:
+async def collect_result(wire: ProfileWire, label: str, run_id: str, errors: list,
+                         *, admission: dict | None = None) -> dict:
+    followup = None
+    if admission is not None:
+        request = admission["agent_mode"]["next_request"]
+        bundle = await wire.payload(f"{label}-evidence", request["tool"], **request["arguments"])
+        try:
+            followup = bundle_followup(bundle, run_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            errors.append(f"{label}: {exc}")
     waited = await wire.payload(f"{label}-wait", WAIT, run_id=run_id, timeout_ms=8000)
     if waited.get("run_id") != run_id or waited.get("final") is not True:
         errors.append(f"{label}: wait did not settle the original run")
+    if followup is not None:
+        delta = await wire.payload(f"{label}-delta", followup["tool"], **followup["arguments"])
+        try:
+            verify_evidence_delta(delta, bundle, run_id, followup["arguments"]["cursor"]["after_cursor"])
+        except (ValueError, TypeError, AttributeError) as exc:
+            errors.append(f"{label}: {exc}")
     return await wire.payload(f"{label}-result", smoke.RESULT, run_id=run_id)
 
 
@@ -291,8 +368,7 @@ async def exercise_data_profiles(peer: smoke.Peer, owned: smoke.Owned, project: 
         error = admission_error(started, run_id, agent_mode=agent_mode) or admission_hints_error(envelope, running=True)
         if error:
             errors.append(f"{label}: {error}")
-        # NCD-045 owns the recommended evidence bundle. Observe the retained run directly.
-        result = await collect_result(wire, label, run_id, errors)
+        result = await collect_result(wire, label, run_id, errors, admission=started if agent_mode and not error else None)
         try:
             verify_file_effect(result, run_id, path, archived, value, name, phase,
                                case_id=case_id, transition_id=transition_id)
@@ -393,7 +469,7 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
         error = wrapper_error(started, args) or admission_error(started, run_id, agent_mode=True)
         if error or started.get("run_created") is not True:
             errors.append(f"guard-run: {error or 'probe did not report run creation'}")
-        result = await collect_result(wire, "guard-run", run_id, errors)
+        result = await collect_result(wire, "guard-run", run_id, errors, admission=started if not error else None)
         try:
             record["caseTracepointId"] = verify_guard_result(result, run_id, case_line, source, caller_id)
         except (ValueError, KeyError, TypeError) as exc:

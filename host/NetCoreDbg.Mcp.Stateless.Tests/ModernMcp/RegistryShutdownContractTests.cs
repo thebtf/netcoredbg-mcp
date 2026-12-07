@@ -4959,7 +4959,8 @@ public sealed class RegistryShutdownContractTests
             }
             if (agentMode.HasValue) arguments["agent_mode"] = agentMode.Value;
 
-            var started = Content(await harness.CallLegacyAsync(tool, arguments, fileName + "-start"));
+            const string owner = "smoke-admission-owner";
+            var started = Content(await harness.CallLegacyWithMetaAsync(tool, arguments, fileName + "-start", owner));
             var data = Assert.IsType<JsonObject>(started["data"]);
             Assert.True((string?)data["status"] == "RUNNING", started.ToJsonString());
             Assert.False((bool?)data["final"]);
@@ -4994,14 +4995,78 @@ public sealed class RegistryShutdownContractTests
                 {
                     ["run_id"] = runId, ["agent_mode"] = true, ["event_limit"] = 20,
                 }), request.ToJsonString());
+
+                var evidence = Content(await harness.CallLegacyWithMetaAsync(request["tool"]!.GetValue<string>(),
+                    request["arguments"]!.AsObject(), fileName + "-evidence", owner));
+                Assert.Null(evidence["error"]);
+                var bundle = Assert.IsType<JsonObject>(evidence["data"]);
+                Assert.Equal(runId, (string?)bundle["run_id"]);
+                Assert.Equal(20, (int?)bundle["event_cursor"]?["limit"]);
+                var events = Assert.IsType<JsonArray>(bundle["events"]);
+                Assert.InRange(events.Count, 1, 20);
+                Assert.Equal("started", (string?)events[0]?["kind"]);
+                Assert.All(events, item => Assert.Equal(runId, (string?)item?["run_id"]));
+                var final = bundle["final"]!.GetValue<bool>();
+                Assert.Equal(final ? "PASS" : "RUNNING", (string?)bundle["status"]);
+                if (final) Assert.Equal(1, (int?)bundle["result"]?["action_count"]);
+                else Assert.Null(bundle["result"]);
+
+                var guide = Assert.IsType<JsonObject>(bundle["agent_mode"]);
+                Assert.Equal("compact", (string?)guide["profile"]);
+                var deltaRequest = Assert.IsType<JsonObject>(guide["next_request"]);
+                Assert.Equal("runtime_smoke_get_event_delta", (string?)deltaRequest["tool"]);
+                var deltaArgs = Assert.IsType<JsonObject>(deltaRequest["arguments"]);
+                var cursor = Assert.IsType<JsonObject>(deltaArgs["cursor"]);
+                Assert.True(JsonNode.DeepEquals(guide["cursor"], cursor));
+                Assert.Equal(runId, (string?)cursor["run_id"]);
+                Assert.Equal((int?)events[^1]?["cursor"], (int?)cursor["after_cursor"]);
+                Assert.True((bool?)deltaArgs["agent_mode"]);
+                Assert.Equal(20, (int?)deltaArgs["event_limit"]);
+
+                var foreign = Content(await harness.CallLegacyWithMetaAsync(deltaRequest["tool"]!.GetValue<string>(),
+                    deltaArgs, fileName + "-foreign-delta", "smoke-foreign-owner"));
+                Assert.Equal("FAIL", (string?)foreign["data"]?["status"]);
+                Assert.Equal("runtime smoke run not found", (string?)foreign["data"]?["reason"]);
+                Assert.Empty(Assert.IsType<JsonArray>(foreign["data"]?["events"]));
+
+                var waited = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                    new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, fileName + "-wait", owner).WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.True((bool?)waited["data"]?["final"]);
+                var observedDelta = Content(await harness.CallLegacyWithMetaAsync(deltaRequest["tool"]!.GetValue<string>(),
+                    deltaArgs, fileName + "-delta", owner));
+                Assert.Null(observedDelta["error"]);
+                var delta = Assert.IsType<JsonObject>(observedDelta["data"]);
+                Assert.Equal("PASS", (string?)delta["status"]);
+                Assert.Equal(runId, (string?)delta["run_id"]);
+                Assert.True((bool?)delta["final"]);
+                Assert.Equal(20, (int?)delta["event_cursor"]?["limit"]);
+                Assert.Equal((int?)cursor["after_cursor"], (int?)delta["event_cursor"]?["after_cursor"]);
+                var newEvents = Assert.IsType<JsonArray>(delta["events"]);
+                Assert.All(newEvents, item => Assert.Equal(runId, (string?)item?["run_id"]));
+                Assert.Single(events.Concat(newEvents), item => (string?)item?["kind"] == "completed");
+                Assert.Equal("compact", (string?)delta["agent_mode"]?["profile"]);
+
+                var page = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_evidence_bundle",
+                    new JsonObject { ["run_id"] = runId, ["agent_mode"] = true, ["event_limit"] = 1 }, fileName + "-page", owner));
+                var pageData = Assert.IsType<JsonObject>(page["data"]);
+                var firstEvent = Assert.Single(Assert.IsType<JsonArray>(pageData["events"]));
+                var pageRequest = Assert.IsType<JsonObject>(pageData["agent_mode"]?["next_request"]);
+                Assert.Equal((int?)firstEvent?["cursor"], (int?)pageRequest["arguments"]?["cursor"]?["after_cursor"]);
+                Assert.True((int?)pageData["event_cursor"]?["next_cursor"] > (int?)firstEvent?["cursor"]);
+                var nextPage = Content(await harness.CallLegacyWithMetaAsync(pageRequest["tool"]!.GetValue<string>(),
+                    pageRequest["arguments"]!.AsObject(), fileName + "-next-page", owner));
+                var remaining = Assert.Single(Assert.IsType<JsonArray>(nextPage["data"]?["events"]));
+                Assert.Equal("completed", (string?)remaining?["kind"]);
+                Assert.Equal(runId, (string?)remaining?["run_id"]);
             }
             else
+            {
                 Assert.False(data.ContainsKey("agent_mode"));
-
-            await harness.CallLegacyAsync("runtime_smoke_wait_for_result",
-                new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, fileName + "-wait").WaitAsync(TimeSpan.FromSeconds(10));
-            var retained = Content(await harness.CallLegacyAsync("runtime_smoke_get_result",
-                new JsonObject { ["run_id"] = runId }, fileName + "-result"));
+                await harness.CallLegacyWithMetaAsync("runtime_smoke_wait_for_result",
+                    new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, fileName + "-wait", owner).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            var retained = Content(await harness.CallLegacyWithMetaAsync("runtime_smoke_get_result",
+                new JsonObject { ["run_id"] = runId }, fileName + "-result", owner));
             var result = Assert.IsType<JsonObject>(retained["data"]);
             Assert.True((bool?)result["final"], retained.ToJsonString());
             Assert.Equal("PASS", (string?)result["status"]);
@@ -6556,9 +6621,9 @@ public sealed class RegistryShutdownContractTests
 
     [Theory]
     [InlineData("sources")]
-    [InlineData("delta-agent")]
+    [InlineData("sources-agent")]
     [InlineData("mark-agent")]
-    [InlineData("bundle-agent")]
+    [InlineData("wait-agent")]
     public async Task LegacyRuntimeSmoke_UnsupportedCursorSourcesAndAgentModeAreRejected(string unsupported)
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -6573,8 +6638,14 @@ public sealed class RegistryShutdownContractTests
             new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "unsupported-events-wait").WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.True(waited["data"]?["final"]?.GetValue<bool>());
         var cursor = new JsonObject { ["run_id"] = runId, ["after_cursor"] = 0 };
-        if (unsupported == "sources") cursor["sources"] = new JsonObject { ["debug_output"] = new JsonObject { ["after_sequence"] = 0 } };
-        var tool = unsupported switch { "mark-agent" => "runtime_smoke_mark_event_cursor", "bundle-agent" => "runtime_smoke_evidence_bundle", _ => "runtime_smoke_get_event_delta" };
+        if (unsupported is "sources" or "sources-agent")
+            cursor["sources"] = new JsonObject { ["debug_output"] = new JsonObject { ["after_sequence"] = 0 } };
+        var tool = unsupported switch
+        {
+            "mark-agent" => "runtime_smoke_mark_event_cursor",
+            "wait-agent" => "runtime_smoke_wait_for_result",
+            _ => "runtime_smoke_get_event_delta",
+        };
         var arguments = tool == "runtime_smoke_get_event_delta" ? new JsonObject { ["cursor"] = cursor } : new JsonObject { ["run_id"] = runId };
         if (unsupported != "sources") arguments["agent_mode"] = true;
         var response = Content(await harness.CallLegacyAsync(tool, arguments, "unsupported-events"));
