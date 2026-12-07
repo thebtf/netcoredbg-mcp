@@ -2005,7 +2005,8 @@ async def exercise_case_trace_cleanup(peer: smoke.Peer, project: Path, evidence:
         trace["cursor"] = (await fixture.call("mark_trace_cursor"))["cursor"]
         smoke.require(trace["cursor"].get("buffer_size") == 0, "the initial cursor was not empty")
         args = {"plan": plan}
-        with watch_relative_payloads({"before": marker}, row["fileObservations"]) as poll:
+        observations = row["fileObservations"] = {}
+        with watch_relative_payloads({"before": marker}, observations) as poll:
             row["validateRequestId"], validation, _ = await smoke.call(peer, smoke.VALIDATE, args)
             smoke.require(smoke.validation_error(validation, None) is None and no_run(validation)
                           and not poll(), "validation opened the arm witness or failed admission")
