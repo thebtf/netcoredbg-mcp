@@ -911,8 +911,8 @@ internal static partial class Program
                         cancellation.Token).ConfigureAwait(false);
                 if (!TryReadLegacyScreenshot(args, out var requestedWidth, out var encoding))
                     return LegacyError("Invalid screenshot arguments.", state);
-                var maxWidth = requestedWidth ?? ObservedWindowScreenshot.ReadWidth(Environment.GetEnvironmentVariable("NETCOREDBG_SCREENSHOT_MAX_WIDTH"));
-                var quality = ObservedWindowScreenshot.ReadQuality(Environment.GetEnvironmentVariable("NETCOREDBG_SCREENSHOT_QUALITY"));
+                var maxWidth = requestedWidth ?? ObservedWindowScreenshot.ConfiguredWidth;
+                var quality = ObservedWindowScreenshot.ConfiguredQuality;
                 RetainedWindowScreenshot? image;
                 try
                 {

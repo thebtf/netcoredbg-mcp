@@ -21,6 +21,10 @@ internal static class ObservedWindowScreenshot
     private const int PreviewQuality = 80;
     private const int DefaultHdQuality = 80;
 
+    internal static int ConfiguredWidth { get; } = ReadWidth(Environment.GetEnvironmentVariable("NETCOREDBG_SCREENSHOT_MAX_WIDTH"));
+    internal static int ConfiguredQuality { get; } = ReadQuality(Environment.GetEnvironmentVariable("NETCOREDBG_SCREENSHOT_QUALITY"));
+    internal static string InputSchema { get; } = $$"""{"type":"object","properties":{"format":{"type":"string","enum":["webp","png","jpeg"],"default":"webp"},"max_width":{"type":"integer","minimum":1,"maximum":{{MaximumWidth}},"default":{{ConfiguredWidth}}} },"additionalProperties":false}""";
+
     internal static int ReadWidth(string? setting) => ReadBoundedSetting(setting, MaximumWidth, DefaultWidth);
 
     internal static int ReadQuality(string? setting) => ReadBoundedSetting(setting, 100, DefaultHdQuality);

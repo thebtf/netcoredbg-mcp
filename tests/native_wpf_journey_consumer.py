@@ -168,8 +168,8 @@ async def fixture_journey(
     )
     screenshot_schema = tools["ui_take_screenshot"]["inputSchema"]["properties"]
     require(screenshot_schema["format"]["default"] == "webp"
-            and screenshot_schema["max_width"]["default"] == 1568,
-            "the installed screenshot defaults differ from the released defaults")
+            and screenshot_schema["max_width"]["default"] == (ADMISSION_WIDTH if args.raster_admission else 1568),
+            "the installed screenshot defaults differ from the process settings")
     app = root / "target"
     app.mkdir()
     started = envelope(
