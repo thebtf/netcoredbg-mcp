@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && 'Installed WPF prompt grid diagnostic / NCD-043' ||
+  ${{ inputs.card == 'NCD-031' && inputs.scope == 'display-topology' && 'Hosted display topology admission / NCD-031' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && 'Installed WPF prompt grid diagnostic / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian' && 'Installed Linux stock guardian / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
@@ -137,6 +138,7 @@ on:
             console-qualification-continue,
             console-stock-guardian,
             literal-prompt-grid,
+            display-topology,
             winforms-modal,
             owned-reads,
             grid-reads,
@@ -415,6 +417,30 @@ jobs:
           name: diagnostic-NCD-043-console-stock-guardian-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-043-console-stock-guardian-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}
+
+  display-topology:
+    name: Hosted display topology admission / NCD-031
+    if: github.repository == 'thebtf/netcoredbg-mcp' && toJSON(github.event.repository.private) == 'false' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'display-topology'
+    runs-on: windows-2025
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Observe real display offset and per-monitor HWND DPI
+        env:
+          NCD031_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: pwsh
+        run: ./tests/Invoke-HostedDisplayTopology.ps1
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: diagnostic-NCD-031-display-topology-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-031-display-topology.json
+          if-no-files-found: error
 
   pointer-witness:
     name: ${{ inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / windows-x64' || 'Pointer fixture contract / windows-x64' }}
@@ -866,7 +892,7 @@ jobs:
 
   console-inspection:
     name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038' && inputs.scope != 'literal-prompt-grid'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038' && !contains(fromJSON('["literal-prompt-grid","display-topology"]'), inputs.scope)
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1093,7 +1119,7 @@ jobs:
 
   verify-stock-metadata:
     name: Verify publisher metadata
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && inputs.scope != 'literal-prompt-grid'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && !contains(fromJSON('["literal-prompt-grid","display-topology"]'), inputs.scope)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1262,7 +1288,11 @@ jobs:
           --filter 'FullyQualifiedName~NativeUiGridContractTests|FullyQualifiedName~LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns|FullyQualifiedName~LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement'
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && !contains(fromJSON('["preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      ((inputs.scope == 'display-topology' && (inputs.card != 'NCD-031' || github.repository != 'thebtf/netcoredbg-mcp' || toJSON(github.event.repository.private) != 'false')) ||
+       (inputs.scope != 'display-topology' &&
+        ((inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && !contains(fromJSON('["preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1391,7 +1421,7 @@ jobs:
   # green build run can never be mistaken for an installed proof of NCD-008.
   expressions:
     name: ${{ (inputs.card == 'NCD-008' && inputs.mode == 'qualification') && format('NCD-008 / {0}', matrix.platform) || format('Expression preflight / {0}', matrix.platform) }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","display-topology"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
     strategy:
       fail-fast: false
       matrix:
@@ -1682,7 +1712,7 @@ jobs:
 
   bootstrap-preflight:
     name: Bootstrap preflight / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid"]'), inputs.scope)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","display-topology"]'), inputs.scope)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -1769,7 +1799,7 @@ jobs:
       (!contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) || (inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && inputs.pointer_case != 'decoy-exit') ||
-       (inputs.scope != 'literal-prompt-grid' &&
+       (!contains(fromJSON('["literal-prompt-grid","display-topology"]'), inputs.scope) &&
         ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
@@ -2480,7 +2510,7 @@ jobs:
 
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && inputs.scope != 'literal-prompt-grid' && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","display-topology"]'), inputs.scope) && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2520,7 +2550,7 @@ jobs:
 
   lifecycle:
     name: ${{ inputs.lifecycle_journey == 'qualification' && 'NCD-037' || inputs.lifecycle_journey == 'compound' && 'NCD-037 compound' || 'NCD-037 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && inputs.scope != 'literal-prompt-grid' && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","display-topology"]'), inputs.scope) && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: ${{ (inputs.lifecycle_journey == 'compound' || inputs.lifecycle_journey == 'qualification') && 180 || 60 }}
     env:
