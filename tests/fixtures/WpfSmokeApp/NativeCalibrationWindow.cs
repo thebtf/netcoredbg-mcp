@@ -1,5 +1,13 @@
 using System.ComponentModel;
+using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.Composition;
+using Windows.UI.Composition.Core;
+using Windows.UI.Composition.Desktop;
+using WinRT;
 
 namespace WpfSmokeApp;
 
@@ -12,9 +20,11 @@ internal sealed class NativeCalibrationWindow : IDisposable
     private const int SwShow = 5;
     private const int Blackness = 0x00000042;
     private const int WhiteBrush = 0;
+    private const int DispatcherQueueCurrentThread = 2;
     private const uint WsOverlappedWindow = 0x00CF0000;
     private const uint WsPopup = 0x80000000;
     private const uint WsVisible = 0x10000000;
+    private const uint WsExNoRedirectionBitmap = 0x00200000;
     private const uint CalibrationMarkerColorRef = 0x00DEC012;
     private const uint SecondMarkerColorRef = 0x00C012DE;
     private const int WmSetMarkerState = 0x802A;
@@ -26,7 +36,11 @@ internal sealed class NativeCalibrationWindow : IDisposable
     private readonly bool _drawMarker;
     private readonly bool _compositorMarker;
     private readonly bool _protectCapture;
-    private bool _secondMarkerState;
+    private DispatcherQueueController? _compositionQueue;
+    private CompositorController? _composition;
+    private DesktopWindowTarget? _compositionTarget;
+    private SpriteVisual? _markerVisual;
+    private CompositionColorBrush? _markerBrush;
     private readonly string _className = $"WpfSmokeApp.Calibration.{Environment.ProcessId}";
     private readonly IntPtr _instance = GetModuleHandle(null);
     private bool _classRegistered;
@@ -51,10 +65,10 @@ internal sealed class NativeCalibrationWindow : IDisposable
         _classRegistered = true;
         var style = _drawMarker ? WsOverlappedWindow : WsPopup;
         _hwnd = CreateWindowEx(
-            0,
+            _compositorMarker ? WsExNoRedirectionBitmap : 0,
             _className,
             "WPF Smoke Capture Calibration",
-            style | WsVisible,
+            style | (_compositorMarker ? 0 : WsVisible),
             180,
             180,
             800,
@@ -77,15 +91,88 @@ internal sealed class NativeCalibrationWindow : IDisposable
     {
         if (_protectCapture && !SetWindowDisplayAffinity(_hwnd, 0x11))
             throw new Win32Exception(Marshal.GetLastWin32Error());
-        ShowWindow(_hwnd, SwShow);
         if (_compositorMarker)
-            Repaint(_hwnd);
+        {
+            try
+            {
+                if (!SupportsComposition)
+                    throw new PlatformNotSupportedException("The composition fixture requires Windows 10 build 17134 or newer.");
+                InitializeComposition();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+        ShowWindow(_hwnd, SwShow);
     }
 
-    private static void Repaint(IntPtr hwnd)
+    [SupportedOSPlatformGuard("windows10.0.17134")]
+    private static bool SupportsComposition => OperatingSystem.IsWindowsVersionAtLeast(10, 0, 17134);
+
+    [SupportedOSPlatform("windows10.0.17134")]
+    private void InitializeComposition()
     {
-        if (!InvalidateRect(hwnd, IntPtr.Zero, false) || !UpdateWindow(hwnd))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (DispatcherQueue.GetForCurrentThread() is null)
+        {
+            var options = new DispatcherQueueOptions
+            {
+                Size = Marshal.SizeOf<DispatcherQueueOptions>(),
+                ThreadType = DispatcherQueueCurrentThread,
+                ApartmentType = 0, // WPF already initialized COM on its UI thread.
+            };
+            Marshal.ThrowExceptionForHR(CreateDispatcherQueueController(options, out var queue));
+            try
+            {
+                _compositionQueue = DispatcherQueueController.FromAbi(queue);
+            }
+            finally
+            {
+                Marshal.Release(queue);
+            }
+        }
+
+        _composition = new CompositorController();
+        var compositor = _composition.Compositor;
+        var target = compositor.As<ICompositorDesktopInterop>().CreateDesktopWindowTarget(_hwnd, true);
+        try
+        {
+            _compositionTarget = DesktopWindowTarget.FromAbi(target);
+        }
+        finally
+        {
+            Marshal.Release(target);
+        }
+
+        _markerBrush = compositor.CreateColorBrush(MarkerColor(CalibrationMarkerColorRef));
+        _markerVisual = compositor.CreateSpriteVisual();
+        _markerVisual.Offset = new Vector3(20, 20, 0);
+        _markerVisual.Size = new Vector2(40, 40);
+        _markerVisual.Brush = _markerBrush;
+        _compositionTarget.Root = _markerVisual;
+        _composition.Commit();
+    }
+
+    [SupportedOSPlatform("windows10.0.17134")]
+    private static Color MarkerColor(uint colorRef) =>
+        Color.FromArgb(255, (byte)colorRef, (byte)(colorRef >> 8), (byte)(colorRef >> 16));
+
+    private void CloseComposition()
+    {
+        if (!SupportsComposition) return;
+        if (_compositionTarget is not null)
+            _compositionTarget.Root = null;
+        _markerVisual?.Dispose();
+        _markerBrush?.Dispose();
+        _compositionTarget?.Dispose();
+        _composition?.Dispose();
+        _compositionQueue?.ShutdownQueueAsync();
+        _markerVisual = null;
+        _markerBrush = null;
+        _compositionTarget = null;
+        _composition = null;
+        _compositionQueue = null;
     }
 
     public void Dispose()
@@ -96,8 +183,15 @@ internal sealed class NativeCalibrationWindow : IDisposable
         _disposed = true;
         try
         {
-            if (_hwnd != IntPtr.Zero && IsWindow(_hwnd) && !DestroyWindow(_hwnd))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try
+            {
+                CloseComposition();
+            }
+            finally
+            {
+                if (_hwnd != IntPtr.Zero && IsWindow(_hwnd) && !DestroyWindow(_hwnd))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
         }
         finally
         {
@@ -115,23 +209,25 @@ internal sealed class NativeCalibrationWindow : IDisposable
 
     private IntPtr HandleMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam)
     {
-        if (_compositorMarker && hwnd == _hwnd && message == WmCloseCalibration)
+        if ((_compositorMarker || _protectCapture) && hwnd == _hwnd && message == WmCloseCalibration)
+        {
+            CloseComposition();
             return DestroyWindow(hwnd) ? new IntPtr(1) : IntPtr.Zero;
+        }
         if (_compositorMarker && hwnd == _hwnd && message == WmSetMarkerState)
         {
-            if (wParam != IntPtr.Zero && wParam != new IntPtr(1))
+            if (!SupportsComposition || _markerBrush is null || _composition is null ||
+                (wParam != IntPtr.Zero && wParam != new IntPtr(1)))
                 return IntPtr.Zero;
-            _secondMarkerState = wParam != IntPtr.Zero;
-            Repaint(hwnd);
+            _markerBrush.Color = MarkerColor(wParam == IntPtr.Zero ? CalibrationMarkerColorRef : SecondMarkerColorRef);
+            _composition.Commit();
             return new IntPtr(1);
         }
-        // This window paints its real marker to DWM; a synchronous print request sees black.
         if (_compositorMarker && message is WmPrint or WmPrintClient)
+            return IntPtr.Zero;
+        if (_compositorMarker && message == WmPaint)
         {
-            NativeRect rect;
-            var measured = message == WmPrint ? GetWindowRect(hwnd, out rect) : GetClientRect(hwnd, out rect);
-            if (measured)
-                PatBlt(wParam, 0, 0, rect.Right - rect.Left, rect.Bottom - rect.Top, Blackness);
+            ValidateRect(hwnd, IntPtr.Zero);
             return IntPtr.Zero;
         }
         if (message == WmEraseBackground)
@@ -168,7 +264,7 @@ internal sealed class NativeCalibrationWindow : IDisposable
 
             FillRect(hdc, ref clientRect, GetStockObject(WhiteBrush));
             var marker = new NativeRect { Left = 20, Top = 20, Right = 60, Bottom = 60 };
-            var markerBrush = CreateSolidBrush(_secondMarkerState ? SecondMarkerColorRef : CalibrationMarkerColorRef);
+            var markerBrush = CreateSolidBrush(CalibrationMarkerColorRef);
             try
             {
                 FillRect(hdc, ref marker, markerBrush);
@@ -238,19 +334,32 @@ internal sealed class NativeCalibrationWindow : IDisposable
     private static extern IntPtr DefWindowProc(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
-
-    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetClientRect(IntPtr hwnd, out NativeRect rect);
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool InvalidateRect(IntPtr hwnd, IntPtr rect, bool erase);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DispatcherQueueOptions
+    {
+        public int Size;
+        public int ThreadType;
+        public int ApartmentType;
+    }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool UpdateWindow(IntPtr hwnd);
+    [ComImport]
+    [Guid("29E691FA-4567-4DCA-B319-D0F207EB6807")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ICompositorDesktopInterop
+    {
+        IntPtr CreateDesktopWindowTarget(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool isTopmost);
+    }
+
+    [DllImport("coremessaging.dll", ExactSpelling = true)]
+    private static extern int CreateDispatcherQueueController(DispatcherQueueOptions options, out IntPtr controller);
+
+    [DllImport("user32.dll")]
+    private static extern bool ValidateRect(IntPtr hwnd, IntPtr rect);
 
     [DllImport("user32.dll")]
     private static extern int FillRect(IntPtr hdc, ref NativeRect rect, IntPtr brush);

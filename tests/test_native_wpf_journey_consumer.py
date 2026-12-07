@@ -9,7 +9,8 @@ import unittest
 from PIL import Image
 
 from tests.native_wpf_journey_consumer import (
-    COVER, FRAME, INITIAL, INVOKED, envelope, verify_lossless_evidence, verify_screenshot, verify_target_comparison,
+    COVER, FRAME, INITIAL, INVOKED, compositor_response, envelope, verify_lossless_evidence, verify_screenshot,
+    verify_target_comparison,
 )
 
 
@@ -50,6 +51,39 @@ class WindowPixelOracleTests(unittest.TestCase):
 
     def verify(self, result, size=(40, 30), *, encoding="PNG", max_width=1568):
         return verify_screenshot(result, self.report, INVOKED, size, self.root, encoding, max_width)
+
+    def test_usable_printwindow_explains_why_wgc_was_not_reached_and_archives_preview(self):
+        reply = self.reply(
+            method="PrintWindow", width=800, height=600, variance=0.028606,
+            capture_metadata={"raw_raster": {"raster_source": "PrintWindow", "bounds_source": "GetWindowRect"}},
+        )
+        row = {"stage": "physical-window-size-is-not-frame-size", "geometry": ({"left": 180}, {}, 96)}
+        path = self.root / "physical-window-size-is-not-frame-size-preview.webp"
+
+        with self.assertRaises(ValueError) as error:
+            compositor_response(reply, row, self.root)
+
+        message = str(error.exception)
+        for field in ("PrintWindow", "GetWindowRect", "0.028606", "800", "600", "180", path.name):
+            self.assertIn(field, message)
+        self.assertEqual(path.read_bytes(), base64.b64decode(reply["content"][0]["data"]))
+
+    def test_wgc_receipt_accepts_either_guarded_primary_failure_and_rejects_other_reasons(self):
+        for fields in (
+            {"fallback_reason": "printwindow_failed"},
+            {"fallback_reason": "probable_black_printwindow", "printwindow_variance": 0.0,
+             "printwindow_classification": "probable_black_discarded"},
+        ):
+            with self.subTest(fields=fields):
+                reply = self.reply(method="WindowsGraphicsCapture", compositor={"frame_time_ticks": 1})
+                block = reply["content"][1]
+                block["text"] = json.dumps({**json.loads(block["text"]), **fields})
+                metadata, _ = compositor_response(reply, {"stage": "capture", "geometry": ({}, {}, 96)}, None)
+                self.assertEqual(metadata["fallback_reason"], fields["fallback_reason"])
+        reply = self.reply(method="WindowsGraphicsCapture", compositor={"frame_time_ticks": 1},
+                           fallback_reason="probable_black_printwindow")
+        with self.assertRaisesRegex(ValueError, "missing or probable-black PrintWindow"):
+            compositor_response(reply, {"stage": "capture", "geometry": ({}, {}, 96)}, None)
 
     def test_consumes_both_images_and_independent_target(self):
         for encoding in ["PNG", "JPEG", "WEBP"]:

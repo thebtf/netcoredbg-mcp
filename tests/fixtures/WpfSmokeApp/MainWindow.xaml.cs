@@ -314,7 +314,7 @@ public partial class MainWindow : Window
         Hide();
         _captureCalibrationWindow = new NativeCalibrationWindow(
             drawMarker: _captureCalibrationMode != "black",
-            compositorMarker: _captureCalibrationMode is "compositor-marker" or "compositor-protected",
+            compositorMarker: _captureCalibrationMode == "compositor-marker",
             protectCapture: _captureCalibrationMode == "compositor-protected");
         _captureCalibrationWindow.Show();
     }
