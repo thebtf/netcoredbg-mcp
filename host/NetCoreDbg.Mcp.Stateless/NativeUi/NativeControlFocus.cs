@@ -62,7 +62,8 @@ internal static class NativeControlFocus
         if (!OperatingSystem.IsWindows() || mode is not (Mode or NativeForeground.Mode) || !NativeUiFallbackDiscovery.TryParseLaunch(arguments, mode, out var launch)) return 2;
         try
         {
-            using var pipe = new NamedPipeServerStream(launch.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
+            using var pipe = new NamedPipeServerStream(launch.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             pipe.WaitForConnection();
             JsonObject? Read(string? expected, out string? id)
             {

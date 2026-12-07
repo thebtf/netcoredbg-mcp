@@ -151,7 +151,9 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     batch = await call(wire, BATCH, {'automation_id': EDITOR, 'keys': batch_keys})
     expected = {'sent': True, 'count': 4, 'delay_ms': 50, 'method': 'bridge_batch'} if primary else {
         'sent': True, 'count': 5, 'method': 'pywinauto_sequential'}
-    require(not batch.error and batch.body == expected, f'batch reply changed: {batch.envelope}')
+    if batch.error or batch.body != expected:
+        await observe('batch-unconfirmed', fresh=True)
+        raise ValueError(f'batch reply changed: {batch.envelope}')
     batch_state = await observe('ordered-batch', lambda k: k['text'].replace('\r\n', '\n') == text + 'a\n\nb')
     batch_packets = received(focused_state, batch_state, EDITOR,
                              pair(0x23, 0x4F, True) + unicode_pairs('a') + pair(13, 0x1C) +
