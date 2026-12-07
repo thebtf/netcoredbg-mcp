@@ -2184,7 +2184,7 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
         if guard_stock is not None:
             from .native_smoke_guard_stock import Observer
 
-            stock_observer = Observer(project_root, adapter, *guard_stock)
+            stock_observer = Observer(project_root, adapter, *guard_stock, side=side)
             env.update(stock_observer.environment())
         command = [str(executable)]
         if side == "candidate":

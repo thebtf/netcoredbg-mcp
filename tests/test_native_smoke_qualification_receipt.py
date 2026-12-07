@@ -583,6 +583,144 @@ def test_historical_compact_guard_remains_replayable_but_cannot_qualify(tmp_path
         receipt.replay_guard(tmp_path, observation, {"platform": platform}, side=side, observer_pid=0)
 
 
+@pytest.mark.parametrize("side", receipt.capture.SIDES)
+def test_retained_windows_stock_guard_replays_both_peers(tmp_path, side):
+    archives = os.environ.get("NCD044_GUARD_REPLAY_ARCHIVES")
+    if not archives:
+        pytest.skip("set NCD044_GUARD_REPLAY_ARCHIVES to the retained stock guard originals")
+    path = Path(archives) / "16105533269.zip"
+    assert receipt.pair.sha256(path) == "c5f7b1789928545a5fc59009d526a17ce02916808d3e264c81c3a36d991270a0"
+    evidence = tmp_path / "evidence"
+    with ZipFile(path) as archive:
+        assert archive.testzip() is None
+        archive.extractall(evidence)
+    identity = receipt.capture.load(evidence / "identity.json")
+    scenarios = receipt.capture.load(evidence / "manifest.json")["scenarios"]
+    folder, observation, _ = receipt.peer_cell(evidence, identity, scenarios, "probe-guard", side,
+                                               image_check=lambda image, entry: PureWindowsPath(image) == PureWindowsPath(entry))
+    cell = scenarios["probe-guard"]["sides"][side]
+    worker = receipt.capture.load(evidence / cell["worker"])
+    observer_pid = worker["processFamily"]["observerPid"]
+    replayed = receipt.replay_guard(folder, observation, identity, side=side, observer_pid=observer_pid)
+    stock = replayed["guard-run"]["stock"]
+    assert stock["updates"]["baseline"] < stock["updates"]["arm"] < stock["updates"]["removal"]
+
+    proof = receipt.capture.load(folder / receipt.stock_guard.PROOF)
+    messages = receipt.stock_guard.stock_messages((folder / receipt.stock_guard.LOG).read_bytes())
+    cuts = [proof["boundaries"][name]["entries"] for name in receipt.stock_guard.BOUNDARIES]
+    row = observation["rows"]["probe-guard"]
+    source = PureWindowsPath(row["source"])
+    first = receipt.stock_guard.breakpoint_requests(messages)[0][1]["arguments"]["source"]
+    for impostor in (source.parent / "other" / source.name, PureWindowsPath("Z:/") / source.relative_to(source.anchor)):
+        first["path"] = str(impostor)
+        with pytest.raises(ValueError, match="changed their exact source key"):
+            receipt.guard_stock_updates(messages, cuts, source, row["lines"], PureWindowsPath)
+
+
+@pytest.mark.parametrize("route", ["candidate-guardian", "reference-guardian", "reference-direct"])
+@pytest.mark.parametrize("change", [None, "wrong-end", "foreign-owner", "reused-guardian", "guardian-retains-stdout"])
+def test_linux_guard_replay_binds_both_pipe_ends_to_the_original_peer(route, change):
+    side, mode = route.split("-")
+    if mode == "direct" and change in ("reused-guardian", "guardian-retains-stdout"):
+        pytest.skip("direct wheel launches have no guardian")
+    work = PurePosixPath("/run/guard")
+    launcher = str(work / "stock-phase-launch")
+    adapter = "/stock/netcoredbg"
+    log = str(work / "stock-engine.log")
+    host = "/install/NetCoreDbg.Mcp.Stateless" if side == "candidate" else "/runtime/bin/python3.12"
+    entry = host if side == "candidate" else "/oracle/env/bin/netcoredbg-mcp"
+    digest = "a" * 64
+    peer = {"pid": 11, "create_time": 1, "parent": [10, 0.5], "role": "server", "executable": host}
+    guardian = {"pid": 12, "create_time": 2, "parent": [11, 1], "role": "descendant", "executable": host}
+    parent = [12, 2] if mode == "guardian" else [11, 1]
+    stock = {"pid": 13, "create_time": 3, "parent": parent, "role": "debugger", "executable": adapter}
+    target = {"pid": 14, "create_time": 4, "parent": [13, 3], "role": "debuggee", "executable": "/runtime/dotnet"}
+    pipes = ["pipe:[35]", "pipe:[36]", "pipe:[37]"]
+    process = {"pid": 13, "create_time": 3, "parent": parent, "image": adapter, "imageSha256": digest,
+               "argv": [adapter, f"--engineLogging={log}", "--interpreter=vscode"], "pipes": pipes}
+    observed = [peer, stock, target]
+    witness = {"adapter": {"pid": 13, "create_time": 3, "parent": parent, "image": adapter,
+                            "fds": {"0": [pipes[0], 0], "1": [pipes[1], 1], "2": [pipes[2], 1]}},
+               "owner": {"pid": 11, "create_time": 1, "parent": [10, 0.5], "image": host,
+                         "fds": {"41": [pipes[0], 1], "42": [pipes[1], 0]}}, "guardian": None}
+    if mode == "guardian":
+        observed.append(guardian)
+        argv = ([host, "--unix-process-group-proxy", launcher, "151", "3"] if side == "candidate" else
+                [host, "-I", "/oracle/env/lib/python3.12/site-packages/netcoredbg_mcp/posix_process_owner.py",
+                 "--guardian", "8"])
+        witness["guardian"] = {"pid": 12, "create_time": 2, "parent": [11, 1], "image": host,
+                               "argv": argv, "fds": {"0": [pipes[0], 0]} if side == "candidate" else {}}
+    if change == "wrong-end":
+        witness["owner"]["fds"]["42"][1] = 1
+    elif change == "foreign-owner":
+        observed.append({**peer, "pid": 15, "parent": [11, 1], "role": "descendant"})
+        witness["owner"].update(pid=15, parent=[11, 1])
+    elif change == "reused-guardian":
+        witness["guardian"]["create_time"] += 1
+    elif change == "guardian-retains-stdout":
+        witness["guardian"]["fds"]["19"] = [pipes[1], 1]
+    proof = {"process": process, "log": log, "launcher": launcher,
+             "linuxCustody": {name: witness for name in receipt.stock_guard.BOUNDARIES}}
+    observation = {"cwd": str(work), "command": [entry], "cleanup": {"exitCode": 0, "stdoutTail": "", "remaining": 0,
+                   "forced_terminations": 0, "unowned_suspects": 0, "observed": observed}}
+    identity = {"stockAdapter": adapter, "stockAdapterSha256": digest, "stockArchiveMemberSha256": digest,
+                "stockRelease": receipt.pair.STOCK_RELEASE}
+    args = (proof, observation, identity, [14, 4], PurePosixPath, 10)
+    if change is None:
+        assert receipt.guard_stock_birth(*args, side=side) == (13, 3)
+    else:
+        with pytest.raises(ValueError):
+            receipt.guard_stock_birth(*args, side=side)
+
+
+@pytest.mark.parametrize("flags,mode", [("02004000", 0), ("02004001", 1), ("010000000", None)])
+def test_linux_guard_reads_proc_access_mode_not_unrelated_descriptor_flags(tmp_path, monkeypatch, flags, mode):
+    proc = tmp_path / "proc"
+    (proc / "fdinfo").mkdir(parents=True)
+    (proc / "fdinfo" / "41").write_text(f"pos:\t0\nflags:\t{flags}\nmnt_id:\t17\n", encoding="utf-8")
+    monkeypatch.setattr(type(tmp_path), "readlink", lambda _fd: "pipe:[35]")
+    assert receipt.stock_guard.pipe_descriptor(proc, "41") == ["pipe:[35]", mode]
+
+
+def test_linux_guard_retains_the_custody_attempt_before_any_boundary(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    stock = receipt.stock_guard
+    adapter = tmp_path / "netcoredbg"
+    adapter.write_bytes(b"private stock test image")
+    observer = stock.Observer(tmp_path, adapter, receipt.pair.sha256(adapter), adapter, side="reference")
+    peer_id, adapter_id = (11, 1), (13, 3)
+    executable = "/runtime/bin/python3.12"
+    rows = {peer_id: {"pid": 11, "create_time": 1, "parent": (10, 0.5), "role": "server", "executable": executable},
+            adapter_id: {"pid": 13, "create_time": 3, "parent": peer_id, "role": "debugger", "executable": str(adapter)}}
+    processes = {peer_id: SimpleNamespace(exe=lambda: executable, ppid=lambda: 10),
+                 adapter_id: SimpleNamespace(exe=lambda: str(adapter), ppid=lambda: 11)}
+    owned = SimpleNamespace(rows=rows, client=(10, 0.5), executable="/oracle/env/bin/netcoredbg-mcp", live=processes.get)
+    descriptors = {"0": ["pipe:[35]", 0], "1": ["pipe:[36]", 1], "2": ["pipe:[37]", 1]}
+    monkeypatch.setattr(stock, "pipe_descriptor", lambda proc, fd: descriptors[fd])
+    wrong_ends = {"41": ["pipe:[35]", 1], "42": ["pipe:[36]", 1]}
+    monkeypatch.setattr(stock, "related_pipes", lambda proc, links, evidence: evidence.update(wrong_ends))
+    attempt = observer.linux_custody.setdefault("before-validation", {})
+    with pytest.raises(ValueError, match="opposite directions"):
+        observer.linux_pipes(owned, adapter_id, rows[adapter_id], attempt)
+    evidence = tmp_path / "retained"
+    evidence.mkdir()
+    observer.retain(evidence)
+    retained = receipt.capture.load(evidence / stock.PROOF)
+    assert retained["process"] is None and retained["boundaries"] == {}
+    failed = retained["linuxCustody"]["before-validation"]
+    assert failed["owner"]["pid"] == 11 and failed["owner"]["fds"] == wrong_ends
+    assert failed["adapter"]["pid"] == 13 and failed["adapter"]["fds"] == descriptors
+
+
+def test_linux_guard_rejects_different_case_source():
+    messages = [{"type": "request", "command": "setBreakpoints", "seq": 1,
+                 "arguments": {"source": {"path": "/fixture/program.cs"}, "breakpoints": [{"line": 2}]}}]
+    with pytest.raises(ValueError, match="changed their exact source key"):
+        receipt.guard_stock_updates(messages, (1, 1, 1, 1), PurePosixPath("/fixture/Program.cs"),
+                                    {"checkpoint": 2, "caller": 3, "case": 4}, PurePosixPath)
+
+
 @pytest.mark.parametrize("change,error", [
     (None, None), ("path", "wrong original arguments"), ("line", "wrong original arguments"),
     ("expression", "wrong original arguments"), ("phase", "wrong original arguments"),

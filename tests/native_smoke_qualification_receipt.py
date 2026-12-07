@@ -1262,7 +1262,7 @@ def replay_instrumentation(folder, observation, scenario, side, one, data, poll,
             "original instrumentation wire did not reach natural target exit")
 
 
-def guard_stock_birth(proof, observation, identity, target, path_type, observer_pid):
+def guard_stock_birth(proof, observation, identity, target, path_type, observer_pid, *, side):
     cleanup = observation["cleanup"]
     require(cleanup["exitCode"] == 0 and cleanup["stdoutTail"] == "" and cleanup["remaining"] == 0
             and cleanup["forced_terminations"] == 0 and cleanup["unowned_suspects"] == 0,
@@ -1286,6 +1286,7 @@ def guard_stock_birth(proof, observation, identity, target, path_type, observer_
     require(fixture["role"] == "debuggee" and tuple(fixture["parent"]) == birth,
             "fixture was not born under the original stock child")
     parent = tuple(stock["parent"])
+    peer = stdio_process(cleanup, observer_pid)
     if path_type is PureWindowsPath:
         require(proof["launcher"] == identity["guardStockLauncher"]
                 and path_type(rows[parent]["executable"]) == path_type(proof["launcher"])
@@ -1295,10 +1296,13 @@ def guard_stock_birth(proof, observation, identity, target, path_type, observer_
         parent = tuple(rows[parent]["parent"])
     else:
         pipes = process["pipes"]
-        require(proof["launcher"] == str(work / "stock-phase-launch") and len(pipes) == 3
-                and all(re.fullmatch(r"pipe:\[\d+\]", pipe) for pipe in pipes[:2]) and pipes[0] != pipes[1],
-                "stock Linux adapter did not keep its original exec and DAP pipes")
-    peer = stdio_process(cleanup, observer_pid)
+        custody = proof.get("linuxCustody", {})
+        require(proof["launcher"] == str(work / "stock-phase-launch") and set(custody) == set(stock_guard.BOUNDARIES),
+                "missing original Linux DAP pipe custody at a stock guard boundary")
+        for witness in custody.values():
+            stock_guard.require_linux_custody(witness, rows, peer, stock, pipes, proof["launcher"],
+                                              observation["command"][0], side)
+        return birth
     peer_birth = peer["pid"], peer["create_time"]
     ancestry = set()
     while parent != peer_birth and parent in rows and parent not in ancestry:
@@ -1319,9 +1323,11 @@ def guard_stock_updates(messages, cuts, source, lines, path_type):
     for index, request in requests:
         arguments = request["arguments"]
         raw_path = arguments["source"]["path"]
-        require(path_type(raw_path) == source and (source_key is None or raw_path == source_key),
+        source_path = path_type(raw_path)
+        key = source_path if path_type is PureWindowsPath else raw_path
+        require(source_path == source and (source_key is None or key == source_key),
                 "stock breakpoint replacements changed their exact source key")
-        source_key = raw_path
+        source_key = key
         points = arguments["breakpoints"]
         requested = {point["line"] for point in points}
         require(len(points) == len(requested) and all(type(point["line"]) is int and not point.get("condition")
@@ -1424,7 +1430,7 @@ def replay_guard(folder, observation, identity, *, side, observer_pid):
             and caller_reply["id"] == row["callerId"] and caller_reply["breakpoint_verified"] is True,
             "original launch or caller breakpoint setup was not admitted")
     target = row["target"]
-    birth = guard_stock_birth(proof, observation, identity, target, path_type, observer_pid)
+    birth = guard_stock_birth(proof, observation, identity, target, path_type, observer_pid, side=side)
     checkpoints = []
     for label in calls:
         if re.fullmatch(r"before-checkpoint-stack(?:-[2-9]\d*)?", label):
