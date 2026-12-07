@@ -1,4 +1,4 @@
-"""Observe one ordinary installed Linux launch, allocation and stop on a hosted runner."""
+"""Observe original targets from installed Linux launches on a hosted runner."""
 from __future__ import annotations
 
 # pyright: reportAttributeAccessIssue=false
@@ -18,6 +18,7 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Literal
 
 from . import native_installed_pair as pair
 from .installed_reference_consumer import require
@@ -27,6 +28,7 @@ from .native_lifecycle_launch import (
     Peer,
     await_facts,
     await_idle,
+    classify_case_memory,
     data_of,
     entry_stop,
     live,
@@ -46,6 +48,10 @@ LABEL = "044-owned-rss"
 ARGS = ("alpha", "two words", "", "plain\\", "space trail\\", "雪")
 STOCK_TAIL = ["alpha", "two words", "plain\\", "雪"]
 INHERITED = "NCD037_INHERITED_ENV"
+MIB = 1024 ** 2
+RSS_TOLERANCE = 2
+PACK_ID = "stopped-memory"
+SOURCE_ID = "original-rss"
 
 
 def verify_helper(package: Path, install: Path, platform: str) -> dict:
@@ -259,13 +265,129 @@ async def observe_startup(host: Path, adapter: Path, program: Path, root: Path,
                 "The installed diagnostic did not reach natural EOF with its rendezvous retired")
 
 
-async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence: Path, record: dict):
+def nested_metric_plan(pid: int) -> dict:
+    pack = {"kind": "oracle_pack", "phase": "both", "schema": "netcoredbg.runtime_smoke.diagnostics.v1",
+            "id": PACK_ID, "status": "PASS", "checks": [],
+            "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32768},
+            "sources": [{"id": SOURCE_ID, "probe": {"kind": "process.metric", "pid": pid}}]}
+    return {"schema": "netcoredbg.runtime_smoke.v2", "cases": [{"id": PACK_ID, "transitions": [
+        {"id": "held-entry", "action": {"kind": "noop"}, "probes": [pack]}
+    ]}]}
+
+
+def contains_metric(node: object) -> bool:
+    if isinstance(node, dict):
+        return node.get("kind") == "process.metric" or any(contains_metric(value) for value in node.values())
+    if isinstance(node, list):
+        return any(contains_metric(value) for value in node)
+    return False
+
+
+def require_metric_wire(frames: list[dict], record: dict, *, nested_pid: int | None = None) -> None:
+    for tool, key in (("runtime_smoke_validate_plan", "validationRequestId"), ("run_runtime_smoke", "runRequestId")):
+        request, = [frame for frame in frames if frame.get("id") == record[key] and frame["direction"] == "sent"]
+        reply, = [frame for frame in frames if frame.get("id") == record[key] and frame["direction"] == "received"]
+        require(request["method"] == "tools/call" and request["params"]["name"] == tool and "result" in reply,
+                f"Missing original MCP request and reply for {tool}")
+        plan = request["params"]["arguments"]["plan"]
+        if nested_pid is None:
+            require(not contains_metric(plan), "The threshold-only request contained an explicit process.metric")
+            require(plan["metrics_thresholds"] == {"working_set_delta_mb": {"max": 16}},
+                    "The threshold-only request did not carry the 16 MiB maximum")
+        else:
+            require(plan == nested_metric_plan(nested_pid), "Wrong nested metric plan or original target PID")
+        require(plan == record["plan"], f"The recorded plan differs from the original {tool} request")
+
+
+def require_threshold_result(record: dict) -> None:
+    require(classify_case_memory(record, released=False, linux=True) == "NATIVE_THRESHOLD_ENFORCED",
+            "The implicit threshold did not enforce the original target RSS")
+    case, = data_of(record["reply"])["cases"]
+    fields = case["metrics"]["field_status"]
+    require(case["reason"] == "metric threshold exceeded" and case["cleanup"]["status"] == "PASS" and
+            fields["working_set_delta_mb"]["status"] == "PASS" and
+            fields["private_bytes_delta_mb"]["status"] == "BLOCKED",
+            "The case did not fail only on its measured RSS threshold with successful cleanup")
+
+
+def require_nested_result(record: dict) -> None:
+    result = data_of(record["reply"])
+    case, = result["cases"]
+    transition, = case["transitions"]
+    require(result["status"] == case["status"] == transition["status"] == "PASS" and result["action_count"] == 1 and
+            result["cleanup"]["status"] == case["cleanup"]["status"] == "PASS",
+            "The nested memory scenario or its cleanup failed")
+    samples = []
+    for phase in ("before", "after"):
+        observed, = transition["probes"][phase]
+        pack = observed["value"]
+        require(observed["kind"] == "oracle_pack" and observed["status"] == pack["status"] == "PASS" and
+                observed["evidence_ref"] == f"diagnostic:oracle_pack:{PACK_ID}" and
+                pack["id"] == PACK_ID and pack["source_count"] == 1, f"Wrong {phase} oracle pack")
+        source, = pack["sources"]
+        proof, = pack["manifest"]["sources"]
+        require(source["id"] == proof["id"] == SOURCE_ID and source["kind"] == proof["kind"] == "process.metric" and
+                source["status"] == proof["status"] == "PASS" and proof["classification"] == "ORACLE_SOURCE_PASS" and
+                isinstance(source["value"], dict), f"Wrong {phase} nested source or manifest")
+        samples.append(source["value"])
+    before, after = samples
+    baseline, delta = before["working_set_mb"], after["working_set_delta_mb"]
+    low = record["rssBeforeBytes"] / MIB
+    high = record["rssAfterBytes"] / MIB
+    require(low > 0 and high > 0 and abs(high - low) <= RSS_TOLERANCE and
+            type(baseline) in (int, float) and baseline > 0 and abs(baseline - low) <= RSS_TOLERANCE and
+            type(delta) in (int, float) and abs(delta - (high - low)) <= RSS_TOLERANCE and
+            abs(baseline + delta - high) <= RSS_TOLERANCE and
+            before["private_bytes_mb"] is None and after["private_bytes_delta_mb"] is None,
+            "The nested original-target baseline or delta did not match independent stopped RSS")
+
+
+async def observe_nested_memory(peer: Peer, owned: Owned, program: Path, entry: dict, top: dict, target: dict,
+                                receipt: Path, allocation: Path, record: dict) -> None:
+    pid = entry["pid"]
+    plan = record["plan"] = nested_metric_plan(pid)
+    record["validationRequestId"] = peer.next_id
+    failed, validation = await peer.call("runtime_smoke_validate_plan", {"plan": plan})
+    record["validation"] = validation
+    require(not failed and data_of(validation).get("can_run") is True, "The nested memory case did not validate")
+
+    async def verify_entry(phase: str) -> None:
+        stopped = await entry_stop(peer, owned, program)
+        failed, stack = await peer.call("get_call_stack", {"thread_id": stopped["state"]["threadId"], "levels": 1})
+        require(not failed and data_of(stack)["frames"] == [top] and stopped == entry and identity(pid) == target and
+                not receipt.exists() and not any(allocation.iterdir()),
+                f"The original managed Main entry or untouched fixture changed {phase} the nested run")
+        record[f"entry{phase.title()}"] = {"stop": stopped, "frame": top, "birth": target, "receiptAbsent": True}
+
+    def rss() -> int:
+        process = live(pid, entry["birth"])
+        require(process is not None and identity(pid) == target, "The original stopped target changed before RSS sampling")
+        sample = process.memory_info().rss
+        require(sample > 0 and identity(pid) == target, "No independent RSS sample for the original kernel birth")
+        return sample
+
+    await verify_entry("before")
+    record["runRequestId"] = peer.next_id
+    record["rssBeforeBytes"] = rss()
+    failed, reply = await peer.call("run_runtime_smoke", {"plan": plan})
+    record["rssAfterBytes"] = rss()
+    record["reply"] = reply
+    require(not failed, "The MCP peer refused the nested memory run")
+    await verify_entry("after")
+    require_nested_result(record)
+
+
+async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence: Path, record: dict,
+                  *, profile: Literal["explicit", "threshold-only", "nested-oracle"] = "explicit") -> None:
     project = program.parents[3]
-    cwd, allocation, temp = project / "launch cwd", root / "allocation", root / "t"
+    cwd = project / ("launch cwd" if profile == "explicit" else profile)
+    allocation, temp = root / "allocation", root / "t"
     for path in (cwd, allocation, temp):
         path.mkdir(mode=0o700)
     nonce = uuid.uuid4().hex
     receipt = cwd / f".ncd-entry-{nonce}.json"
+    if profile != "explicit":
+        record.update(launchCwd=str(cwd), allocationDirectory=str(allocation), launchNonce=nonce)
     env = pair.environment(root, host, adapter)
     env.update({"TMPDIR": str(temp), INHERITED: "must not reach the fixture"})
     pair.require_no_python(env)
@@ -302,6 +424,8 @@ async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence
                 require(identity(pid) == target and identity(adapter_birth["pid"]) == adapter_birth and
                         identity(guardian["pid"]) == guardian, "Owned birth changed before verification")
                 record["births"] = {"target": target, "adapter": adapter_birth, "guardian": guardian}
+                if profile != "explicit":
+                    record["births"]["peer"] = identity(process.pid)
                 active = rendezvous_entries() - previous
                 require(len(active) == 1, "No unique owned one-use rendezvous was observed during launch")
                 rendezvous, = active
@@ -312,27 +436,40 @@ async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence
                 require(not failed and top["name"].startswith("NativePauseApp.Program.Main("),
                         "The installed debugger did not stop at original managed Main")
                 record["entryTopFrame"] = top
-                await resume_to_running(peer, program, entry)
-                facts, _ = await await_facts(peer, nonce)
-                require(facts["pid"] == pid and facts["cwd"] == str(cwd) and facts["argv"] == [str(program), *STOCK_TAIL] and
-                        facts["env"] == {"NCD037_ENV_A": "custom", "NCD037_ENV_B": "spaced value", "NCD037_ENV_C": ""} and
-                        facts["inheritedEnvironmentAbsent"] is True and identity(pid) == target,
-                        "The original entry did not inherit the expected stock argv, cwd and environment")
-                entered = json.loads(receipt.read_bytes())
-                require(entered["token"] == nonce and entered["pid"] == pid and
-                        abs(entered["writerStartUnixTicks"] / 10_000 - facts["startedUnixMs"]) <= 1,
-                        "The original entry receipt did not bind to the observed birth")
-                record.update(entryReceipt=entered, facts=facts)
+                if profile != "nested-oracle":
+                    await resume_to_running(peer, program, entry)
+                    facts, _ = await await_facts(peer, nonce)
+                    require(facts["pid"] == pid and facts["cwd"] == str(cwd) and facts["argv"] == [str(program), *STOCK_TAIL] and
+                            facts["env"] == {"NCD037_ENV_A": "custom", "NCD037_ENV_B": "spaced value", "NCD037_ENV_C": ""} and
+                            facts["inheritedEnvironmentAbsent"] is True and identity(pid) == target,
+                            "The original entry did not inherit the expected stock argv, cwd and environment")
+                    entered = json.loads(receipt.read_bytes())
+                    require(entered["token"] == nonce and entered["pid"] == pid and
+                            abs(entered["writerStartUnixTicks"] / 10_000 - facts["startedUnixMs"]) <= 1,
+                            "The original entry receipt did not bind to the observed birth")
+                    record.update(entryReceipt=entered, facts=facts)
                 with private_dir(temp) as temp_fd:
                     names = pipe_names(target)
                     fifos = exact_pipe_census(temp_fd, names)
-                    await observe_case_memory(peer, (pid, entry["birth"]), cwd, allocation,
-                                              record.setdefault("memory", {}), released=False, explicit_probe=True)
-                    require(record["memory"]["kernelBirth"] == target["startTicks"] and identity(pid) == target,
-                            "The public memory plan did not retain the entry's kernel birth")
+                    memory = record.setdefault("memory", {})
+                    if profile == "nested-oracle":
+                        await observe_nested_memory(peer, owned, program, entry, top, target, receipt, allocation, memory)
+                        require_metric_wire(frames, memory, nested_pid=pid)
+                    else:
+                        await observe_case_memory(peer, (pid, entry["birth"]), cwd, allocation, memory,
+                                                  released=False, explicit_probe=profile == "explicit")
+                        require(memory["kernelBirth"] == target["startTicks"] and identity(pid) == target,
+                                "The public memory plan did not retain the entry's kernel birth")
+                        if profile == "threshold-only":
+                            require_metric_wire(frames, memory)
+                            require_threshold_result(memory)
+                    if profile != "explicit":
+                        record["stopRequestId"] = peer.next_id
                     failed, stopped = await peer.call("stop_debug", {})
                     require(refusal_of(failed, stopped) is None and data_of(stopped)["success"] is True,
                             "Public stop did not report owner cleanup")
+                    if profile != "explicit":
+                        record["stopReply"] = stopped
                     record["idle"] = await await_idle(peer)
                     require(all(exited(fd) for fd in pins.values()) and not rendezvous.exists(),
                             "The original target, adapter, guardian or rendezvous survived stop")
@@ -360,16 +497,36 @@ async def observe(host: Path, adapter: Path, program: Path, root: Path, evidence
         await sleeper.wait()
 
 
+async def observe_remaining(host: Path, adapter: Path, program: Path, root: Path, evidence: Path,
+                            record: dict) -> None:
+    first = record["thresholdOnly"] = {}
+    second = record["nestedOracle"] = {}
+    for profile, lifetime in (("threshold-only", first), ("nested-oracle", second)):
+        scratch = root / profile
+        archive = evidence / profile
+        scratch.mkdir(mode=0o700)
+        archive.mkdir(mode=0o700)
+        await observe(host, adapter, program, scratch, archive, lifetime, profile=profile)
+    for role in ("peer", "target", "guardian", "adapter"):
+        before, after = (lifetime["births"][role] for lifetime in (first, second))
+        require((before["pid"], before["startTicks"]) != (after["pid"], after["startTicks"]),
+                f"The metric journeys reused the same {role} birth")
+    require(all(first[key] != second[key] for key in ("launchCwd", "allocationDirectory", "launchNonce")),
+            "The two lifetimes did not have distinct fixture inputs")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=("linux-x64", "linux-arm64"), required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--run-id", type=int, required=True)
     parser.add_argument("--attempt", type=int, required=True)
-    parser.add_argument("--startup-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--startup-only", action="store_true")
+    mode.add_argument("--remaining-only", action="store_true")
     args = parser.parse_args()
-    if args.startup_only and args.platform != "linux-x64":
-        parser.error("--startup-only requires linux-x64")
+    if (args.startup_only or args.remaining_only) and args.platform != "linux-x64":
+        parser.error("--startup-only and --remaining-only require linux-x64")
     checkout = Path(__file__).resolve().parent.parent
     record = pair.admission("NCD-044", args.platform, checkout, args.source_sha,
                             run_id=args.run_id, attempt=args.attempt, owned_children=3)
@@ -392,7 +549,7 @@ def main() -> int:
             record["package"] = {"name": package.name, "sha256": pair.sha256(package),
                                  "hostSha256": host_sha,
                                  "helper": verify_helper(package, host.parent, args.platform)}
-            if not args.startup_only:
+            if not args.startup_only and not args.remaining_only:
                 record["helperProtocol"] = exercise_helper(host.parent / pair.LINUX_LAUNCH_HELPER,
                                                            root)
             adapter = pair.stock_adapter(args.platform, root)
@@ -403,8 +560,12 @@ def main() -> int:
                 asyncio.run(observe_startup(host, adapter, program, root, evidence, record))
                 record["verdict"] = "OBSERVED_ORIGINAL_LAUNCH_STARTUP"
                 return 0
-            asyncio.run(observe(host, adapter, program, root, evidence, record))
-        record["verdict"] = "OBSERVED_ORIGINAL_LAUNCH_RSS"
+            if args.remaining_only:
+                asyncio.run(observe_remaining(host, adapter, program, root, evidence, record))
+            else:
+                asyncio.run(observe(host, adapter, program, root, evidence, record))
+        record["verdict"] = ("OBSERVED_IMPLICIT_THRESHOLD_AND_NESTED_ORIGINAL_RSS" if args.remaining_only
+                             else "OBSERVED_ORIGINAL_LAUNCH_RSS")
     except Exception as error:
         record.update(verdict="FAILED", error=f"{type(error).__name__}: {error}")
         raise

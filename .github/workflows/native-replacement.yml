@@ -68,6 +68,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-action-threshold' && 'Owned smoke action thresholds / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-linux-launch-startup' && 'Installed Linux startup discriminator / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-linux-owned-memory' && 'Installed Linux launch memory / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-linux-owned-memory-remaining' && 'Installed Linux implicit and nested memory / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-case-memory' && 'Owned smoke case memory / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics-poll' && 'Installed diagnostic directory poll / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-app-diagnostics' && 'Installed explicit application diagnostics / NCD-044' ||
@@ -202,6 +203,7 @@ on:
             smoke-action-threshold,
             smoke-case-memory,
             smoke-linux-owned-memory,
+            smoke-linux-owned-memory-remaining,
             smoke-linux-launch-startup,
             smoke-transitions,
             smoke-file-oracle,
@@ -2686,14 +2688,14 @@ jobs:
           Write-Host "Removed $owned"
 
   linux-owned-memory:
-    name: Installed Linux ${{ inputs.scope == 'smoke-linux-launch-startup' && 'startup diagnostic' || 'owned memory' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && contains(fromJSON('["smoke-linux-owned-memory","smoke-linux-launch-startup"]'), inputs.scope) && inputs.mode == 'diagnostic'
+    name: Installed Linux ${{ inputs.scope == 'smoke-linux-launch-startup' && 'startup diagnostic' || inputs.scope == 'smoke-linux-owned-memory-remaining' && 'implicit and nested memory' || 'owned memory' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && contains(fromJSON('["smoke-linux-owned-memory","smoke-linux-owned-memory-remaining","smoke-linux-launch-startup"]'), inputs.scope) && inputs.mode == 'diagnostic'
     runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm"}')[matrix.platform] }}
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'smoke-linux-launch-startup' && '["linux-x64"]' || '["linux-x64","linux-arm64"]') }}
+        platform: ${{ fromJSON(inputs.scope == 'smoke-linux-owned-memory' && '["linux-x64","linux-arm64"]' || '["linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -2713,12 +2715,12 @@ jobs:
         run: >-
           python -m tests.native_linux_owned_memory --platform ${{ matrix.platform }}
           --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
-          ${{ inputs.scope == 'smoke-linux-launch-startup' && '--startup-only' || '' }}
+          ${{ inputs.scope == 'smoke-linux-launch-startup' && '--startup-only' || inputs.scope == 'smoke-linux-owned-memory-remaining' && '--remaining-only' || '' }}
       - name: Retain original observations and the package for qualification only
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-044-owned-rss-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-044-${{ inputs.scope == 'smoke-linux-owned-memory-remaining' && 'owned-rss-remaining' || 'owned-rss' }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-044-owned-rss-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
           overwrite: false
