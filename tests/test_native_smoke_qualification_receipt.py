@@ -132,6 +132,96 @@ def test_replay_advertised_evidence_binds_both_raw_requests_to_one_admitted_run(
             replay()
 
 
+@pytest.mark.parametrize("change", [None, "candidate", "invalid-source", "extra-source", "extra-field",
+                                     "extra-bundle-cursor", "substituted-advice", "substituted-request", "typed-request",
+                                     "source-in-delta-window", "lost-delta-source", "extra-delta-source",
+                                     "stale-delta-source", "typed-delta-cursor", "foreign-event", "duplicate-completion",
+                                     "wrong-window"])
+def test_replay_frozen_guard_forwards_live_source_without_replacing_lifecycle(change):
+    probe = receipt.probe
+    run_id = "b0308b5d28be4e12a3088557f04a1663"
+    bundle_args = {"run_id": run_id, "agent_mode": True, "event_limit": 20}
+    sources = {"app_diagnostics": {"after_index": 0, "entry_count": 0}}
+    lifecycle_window = {"oldest_cursor": 1, "dropped_count": 0, "stale_cursor": False, "limit": 20}
+
+    def continuation(position):
+        return {"run_id": run_id, "after_cursor": position, "next_cursor": position,
+                "oldest_cursor": 1, "dropped_count": 0, "stale_cursor": False,
+                "sources": {"app_diagnostics": dict(sources["app_diagnostics"])}}
+
+    def delta_args(position):
+        return {"cursor": continuation(position), "event_limit": 20, "agent_mode": True}
+
+    def event(position, kind, status):
+        return {"run_id": run_id, "cursor": position, "kind": kind, "status": status}
+
+    admission = {"agent_mode": guidance(probe.EVIDENCE_BUNDLE, bundle_args)}
+    bundle = {"run_id": run_id, "status": "RUNNING", "lifecycle_status": "RUNNING", "final": False, "result": None,
+              "event_cursor": {**lifecycle_window, "after_cursor": 0, "next_cursor": 1, "sources": sources},
+              "events": [event(1, "started", "RUNNING")],
+              "agent_mode": {**guidance(probe.EVENT_DELTA, delta_args(1)), "cursor": continuation(1)}}
+    outgoing = delta_args(1)
+    delta = {"run_id": run_id, "status": "PASS", "final": True, "events": [event(2, "completed", "PASS")],
+             "event_cursor": {**lifecycle_window, "after_cursor": 1, "next_cursor": 2}, "cursor": continuation(2),
+             "source_deltas": {"app_diagnostics": {"entries": [], "available": 0, "limit": 20,
+                                                  "limited": False, "stale_cursor": False, "dropped_count": 0}},
+             "agent_mode": {**guidance(probe.EVENT_DELTA, delta_args(2)), "cursor": continuation(2)}}
+    if change == "invalid-source":
+        sources["app_diagnostics"]["entry_count"] = False
+    elif change == "extra-source":
+        sources["trace_source"] = {}
+    elif change == "extra-field":
+        sources["app_diagnostics"]["unexpected"] = 0
+    elif change == "extra-bundle-cursor":
+        bundle["cursor"] = {"run_id": "other-run"}
+    elif change == "substituted-advice":
+        bundle["agent_mode"]["next_request"]["arguments"]["cursor"].pop("sources")
+    elif change == "substituted-request":
+        outgoing["cursor"].pop("sources")
+    elif change == "typed-request":
+        outgoing["cursor"]["sources"]["app_diagnostics"]["entry_count"] = False
+    elif change == "source-in-delta-window":
+        delta["event_cursor"]["sources"] = sources
+    elif change == "lost-delta-source":
+        delta["cursor"].pop("sources")
+        delta["agent_mode"]["cursor"].pop("sources")
+        delta["agent_mode"]["next_request"]["arguments"]["cursor"].pop("sources")
+    elif change == "extra-delta-source":
+        delta["source_deltas"]["trace_source"] = {}
+    elif change == "stale-delta-source":
+        delta["source_deltas"]["app_diagnostics"]["stale_cursor"] = True
+    elif change == "typed-delta-cursor":
+        delta["cursor"]["sources"]["app_diagnostics"]["after_index"] = False
+    elif change == "foreign-event":
+        delta["events"][0]["run_id"] = "other-run"
+    elif change == "duplicate-completion":
+        delta["events"].append(event(3, "completed", "PASS"))
+        delta["event_cursor"]["next_cursor"] = 3
+    elif change == "wrong-window":
+        delta["event_cursor"]["next_cursor"] = 3
+
+    wire = receipt.Connection([
+        *wire_pair(12, probe.RUN_PROBE, {}, admission),
+        *wire_pair(13, probe.EVIDENCE_BUNDLE, bundle_args, bundle),
+        *wire_pair(14, probe.WAIT, {"run_id": run_id, "timeout_ms": 8000}, {"run_id": run_id, "final": True}),
+        *wire_pair(15, probe.EVENT_DELTA, outgoing, delta),
+        *wire_pair(16, receipt.capture.plans.RESULT, {"run_id": run_id}, {}),
+    ])
+    calls = {"guard-run-evidence": 13, "guard-run-wait": 14, "guard-run-delta": 15}
+
+    def replay():
+        _, admitted, _, start = wire.take(12, probe.RUN_PROBE)
+        _, _, _, terminal = wire.take(16, receipt.capture.plans.RESULT)
+        return receipt.replay_evidence_followup(wire, calls, "guard-run", run_id, admitted, start, terminal,
+                                                allow_live_app_diagnostics=change != "candidate")
+
+    if change is None:
+        assert {label: locator["id"] for label, locator in replay().items()} == {"evidence": 13, "delta": 15}
+    else:
+        with pytest.raises(ValueError):
+            replay()
+
+
 @pytest.mark.parametrize("platform,artifact", [("windows-x64", 16032152434), ("linux-x64", 16032425689)])
 @pytest.mark.parametrize("side", receipt.capture.SIDES)
 def test_cancellation_replays_original_watch_and_wire(tmp_path, platform, artifact, side):
@@ -324,7 +414,7 @@ def test_replay_original_formal_attempt(tmp_path, monkeypatch, platform, job, ar
     seed = wrapper / "probe-profiles" / "wrapper-plan-agent-marker.json"
     seed.write_text(json.dumps({"run_id": "replacement-value"}), encoding="utf-8")
     with pytest.raises(ValueError, match="terminal evidence did not observe the original file"):
-        receipt._replay_wrapper(wrapper, original, "probe-profiles", platform, historical=True)
+        receipt._replay_wrapper(wrapper, original, "probe-profiles", platform, side="reference", historical=True)
 
 
 def test_original_exchange_rejects_a_fresh_connection_or_duplicate_request():

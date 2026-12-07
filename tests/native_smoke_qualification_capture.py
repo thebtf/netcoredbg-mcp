@@ -811,7 +811,7 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     elif scenario == "plan-file-supplement":
                         cell["replayedRequests"] = replay_extra_files(path, platform)
                     elif not qualification and scenario in EVIDENCE_GUIDANCE_SCENARIOS:
-                        cell["replayedRequests"] = receipt.replay_wrapper(path, observation, scenario, platform)
+                        cell["replayedRequests"] = receipt.replay_wrapper(path, observation, scenario, platform, side=side)
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     cell["captureError"] = error_text(exc)
                     failures.append(f"{scenario}/{side}: {cell['captureError']}")

@@ -224,12 +224,14 @@ def peer_cell(evidence, identity, scenarios, scenario, side, *, image_check=live
     return folder, original, provenance
 
 
-def replay_evidence_followup(wire, calls, label, run_id, admission, start, terminal):
+def replay_evidence_followup(wire, calls, label, run_id, admission, start, terminal, *, allow_live_app_diagnostics=False):
     request = admission["agent_mode"]["next_request"]
     _, bundle, _, evidence = wire.take(calls.get(f"{label}-evidence"), request["tool"], request["arguments"])
-    delta_request = probe.bundle_followup(bundle, run_id)
+    delta_request = probe.bundle_followup(bundle, run_id, allow_live_app_diagnostics=allow_live_app_diagnostics)
     _, waited, _, wait = wire.take(calls.get(f"{label}-wait"), probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
-    _, delta, _, followup = wire.take(calls.get(f"{label}-delta"), delta_request["tool"], delta_request["arguments"])
+    arguments, delta, _, followup = wire.take(calls.get(f"{label}-delta"), delta_request["tool"], delta_request["arguments"])
+    require(json.dumps(arguments, sort_keys=True) == json.dumps(delta_request["arguments"], sort_keys=True),
+            f"{label}: raw delta request changed the advertised cursor types")
     require(start["received"] < evidence["sent"] < evidence["received"] < wait["sent"]
             < wait["received"] < followup["sent"] < followup["received"] < terminal["sent"],
             f"{label}: advertised exchanges are out of order")
@@ -238,7 +240,7 @@ def replay_evidence_followup(wire, calls, label, run_id, admission, start, termi
             f"{label}: evidence crossed a peer connection")
     require(waited.get("run_id") == run_id and waited.get("final") is True,
             f"{label}: wait did not settle the admitted run before delta")
-    probe.verify_evidence_delta(delta, bundle, run_id, delta_request["arguments"]["cursor"]["after_cursor"])
+    probe.verify_evidence_delta(delta, bundle, run_id)
     return {"evidence": evidence, "delta": followup}
 
 
@@ -1259,11 +1261,11 @@ def replay_instrumentation(folder, observation, scenario, side, one, data, poll,
             "original instrumentation wire did not reach natural target exit")
 
 
-def replay_wrapper(folder, observation, scenario, platform):
-    return _replay_wrapper(folder, observation, scenario, platform, historical=False)
+def replay_wrapper(folder, observation, scenario, platform, *, side):
+    return _replay_wrapper(folder, observation, scenario, platform, side=side, historical=False)
 
 
-def _replay_wrapper(folder, observation, scenario, platform, *, historical):
+def _replay_wrapper(folder, observation, scenario, platform, *, side, historical):
     row = observation["rows"][scenario]
     wire = Connection(capture.load(folder / "frames.json"))
     if historical:
@@ -1280,7 +1282,9 @@ def _replay_wrapper(folder, observation, scenario, platform, *, historical):
             require(args.get("agent_mode") is True and not probe.admission_error(body, run_id, agent_mode=True),
                     "guard-run: wrong durable admission or guidance")
             _, _, _, terminal = wire.take(original["guard-run-result"], capture.plans.RESULT, {"run_id": run_id})
-            result["guard-run"].update(replay_evidence_followup(wire, original, "guard-run", run_id, body, admission, terminal))
+            result["guard-run"].update(replay_evidence_followup(
+                wire, original, "guard-run", run_id, body, admission, terminal,
+                allow_live_app_diagnostics=side == "reference"))
         _, waited, _, _ = wire.take(original["guard-run-wait"], probe.WAIT, {"run_id": run_id, "timeout_ms": 8000})
         require(waited["run_id"] == run_id and waited["final"] is True, "guard wait did not settle the original run")
         from .native_instrumentation_oracle import witness
@@ -1431,7 +1435,8 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
             elif scenario in ("fixture-restore", "fixture-restore-v2"):
                 provenance["replay"] = replay_restore(folder, platform, version=2 if scenario.endswith("-v2") else 1)
             elif scenario in (capture.state.PROBE_PROFILES, capture.state.PROBE_GUARD):
-                wrappers[key] = _replay_wrapper(folder, observation, scenario, platform, historical=historical_wrappers)
+                wrappers[key] = _replay_wrapper(folder, observation, scenario, platform,
+                                                side=side, historical=historical_wrappers)
                 if not historical_wrappers:
                     provenance["replay"] = wrappers[key]
             elif "rows" in observation:
@@ -1657,7 +1662,7 @@ def emit(root, stamp, archive_digest, package_digest):
                             original = row[side][scenario]
                             folder = evidence / original["directory"]
                             measured = replay_wrapper(folder, capture.load(folder / "observations.json"),
-                                                      scenario, identity["platform"])
+                                                      scenario, identity["platform"], side=side)
                             require(original.get("replay") == measured, "wrapper trace lacks the original evidence chain")
         require(rows == [{"id": row["id"], "observed": row["observed"], "status": "PRODUCT_WORKS", "source": source}
                          for row in trace["records"]], "index does not bind the exact trace rows")

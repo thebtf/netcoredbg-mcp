@@ -142,25 +142,29 @@ def lifecycle_events(packet: dict, run_id: str, after: int) -> list[dict]:
     smoke.require(packet.get("run_id") == run_id, "evidence returned another run or refused it")
     cursor = packet.get("event_cursor")
     events = packet.get("events")
-    smoke.require(isinstance(cursor, dict) and isinstance(events, list) and len(events) <= 20
-                  and type(cursor.get("limit")) is int and cursor["limit"] == 20
+    if not isinstance(cursor, dict) or not isinstance(events, list):
+        raise ValueError("evidence omitted its bounded lifecycle window")
+    smoke.require(len(events) <= 20 and type(cursor.get("limit")) is int and cursor["limit"] == 20
                   and type(cursor.get("after_cursor")) is int and cursor["after_cursor"] == after
-                  and type(cursor.get("next_cursor")) is int and cursor["next_cursor"] >= after
-                  and cursor.get("dropped_count") == 0 and cursor.get("stale_cursor") is False,
-                  "evidence omitted its bounded lifecycle window")
-    for event in events:
-        after += 1
+                  and type(cursor.get("next_cursor")) is int and cursor["next_cursor"] == after + len(events)
+                  and type(cursor.get("oldest_cursor")) is int and cursor["oldest_cursor"] == 1
+                  and type(cursor.get("dropped_count")) is int and cursor["dropped_count"] == 0
+                  and cursor.get("stale_cursor") is False, "evidence omitted its bounded lifecycle window")
+    for position, event in enumerate(events, after + 1):
         smoke.require(isinstance(event, dict) and event.get("run_id") == run_id
-                      and type(event.get("cursor")) is int and event["cursor"] == after
-                      and after <= cursor["next_cursor"], "evidence substituted or skipped lifecycle events")
+                      and type(event.get("cursor")) is int and event["cursor"] == position,
+                      "evidence substituted or skipped lifecycle events")
     return events
 
 
-def bundle_followup(packet: dict, run_id: str) -> dict:
+_EMPTY_APP_DIAGNOSTICS_CURSOR = {"app_diagnostics": {"after_index": 0, "entry_count": 0}}
+
+
+def bundle_followup(packet: dict, run_id: str, *, allow_live_app_diagnostics: bool = False) -> dict:
     events = lifecycle_events(packet, run_id, 0)
     final = packet.get("final")
     result = packet.get("result")
-    smoke.require(type(final) is bool and events and events[0].get("kind") == "started"
+    smoke.require(type(final) is bool and bool(events) and events[0].get("kind") == "started"
                   and events[0].get("status") == "RUNNING"
                   and packet.get("status") == packet.get("lifecycle_status") == ("PASS" if final else "RUNNING"),
                   "evidence did not describe the admitted lifecycle")
@@ -171,32 +175,58 @@ def bundle_followup(packet: dict, run_id: str) -> dict:
                       "evidence did not report one completed action in a bounded result")
     else:
         smoke.require("result" in packet and result is None, "active evidence fabricated a terminal result")
+    smoke.require("cursor" not in packet and "source_deltas" not in packet,
+                  "bundle injected a delta cursor or source payload")
     window = packet["event_cursor"]
     continuation = {"run_id": run_id, "after_cursor": events[-1]["cursor"], "next_cursor": events[-1]["cursor"],
                     "oldest_cursor": window.get("oldest_cursor"), "dropped_count": 0, "stale_cursor": False}
-    guide = packet.get("agent_mode")
+    if "sources" in window:
+        sources = window["sources"]
+        # The frozen running guard exposed this empty buffer. General source-cursor behavior belongs to NCD-045.
+        smoke.require(allow_live_app_diagnostics and not final
+                      and json.dumps(sources, sort_keys=True) == json.dumps(_EMPTY_APP_DIAGNOSTICS_CURSOR, sort_keys=True),
+                      "bundle returned an unsupported app-diagnostics source cursor")
+        continuation["sources"] = sources
+    verify_delta_guidance(packet, continuation)
+    return packet["agent_mode"]["next_request"]
+
+
+def verify_delta_guidance(packet: dict, continuation: dict) -> None:
     error = guidance_error(packet, EVENT_DELTA, {"cursor": continuation, "agent_mode": True, "event_limit": 20})
-    smoke.require(not error and guide.get("cursor") == continuation,
-                  error or "bundle did not advertise the same lifecycle continuation it returned")
-    return guide["next_request"]
+    if error:
+        raise ValueError(error)
+    guide = packet["agent_mode"]
+    smoke.require(guide["next_request"].keys() == {"tool", "arguments"}
+                  and json.dumps(guide.get("cursor"), sort_keys=True) == json.dumps(continuation, sort_keys=True),
+                  "evidence guidance did not advertise the same bounded cursor")
 
 
-def verify_evidence_delta(packet: dict, bundle: dict, run_id: str, after: int) -> None:
-    events = lifecycle_events(packet, run_id, after)
+def verify_evidence_delta(packet: dict, bundle: dict, run_id: str) -> None:
+    events = lifecycle_events(packet, run_id, bundle["event_cursor"]["next_cursor"])
     smoke.require(packet.get("status") == "PASS" and packet.get("final") is True,
                   "advertised delta refused or did not observe the settled run")
     combined = bundle["events"] + events
     completed = [event for event in combined if event.get("kind") == "completed"]
-    smoke.require(len(completed) == 1 and completed[0] == combined[-1] and completed[0].get("status") == "PASS",
+    smoke.require(len(completed) == 1 and completed[0] == combined[-1] and completed[0].get("status") == "PASS"
+                  and bundle["final"] is (not events),
                   "bundle and delta did not observe exactly one successful lifecycle completion")
     window = packet["event_cursor"]
     last = combined[-1]["cursor"]
     continuation = {"run_id": run_id, "after_cursor": last, "next_cursor": last,
                     "oldest_cursor": window.get("oldest_cursor"), "dropped_count": 0, "stale_cursor": False}
-    error = guidance_error(packet, EVENT_DELTA, {"cursor": continuation, "agent_mode": True, "event_limit": 20})
-    smoke.require(packet.get("cursor") == continuation and not error
-                  and packet["agent_mode"].get("cursor") == continuation,
-                  error or "terminal delta did not retain its compact lifecycle continuation")
+    smoke.require("sources" not in window, "terminal delta injected a source into its lifecycle window")
+    sources = bundle["event_cursor"].get("sources")
+    if sources is None:
+        smoke.require("source_deltas" not in packet, "terminal delta returned an unrequested source")
+    else:
+        empty_delta = {"app_diagnostics": {"entries": [], "available": 0, "limit": 20,
+                                          "limited": False, "stale_cursor": False, "dropped_count": 0}}
+        smoke.require(json.dumps(packet.get("source_deltas"), sort_keys=True) == json.dumps(empty_delta, sort_keys=True),
+                      "terminal delta did not retain the frozen guard's empty app-diagnostics buffer")
+        continuation["sources"] = sources
+    smoke.require(json.dumps(packet.get("cursor"), sort_keys=True) == json.dumps(continuation, sort_keys=True),
+                  "terminal delta did not retain its compact continuation")
+    verify_delta_guidance(packet, continuation)
 
 
 def terminal_probe(result: dict, run_id: str, case_id: str, transition_id: str, phase: str) -> dict:
@@ -232,22 +262,22 @@ def verify_file_effect(result: dict, run_id: str, original: Path, archived: Path
 
 
 async def collect_result(wire: ProfileWire, label: str, run_id: str, errors: list,
-                         *, admission: dict | None = None) -> dict:
-    followup = None
+                         *, admission: dict | None = None, allow_live_app_diagnostics: bool = False) -> dict:
+    bundle = followup = None
     if admission is not None:
         request = admission["agent_mode"]["next_request"]
         bundle = await wire.payload(f"{label}-evidence", request["tool"], **request["arguments"])
         try:
-            followup = bundle_followup(bundle, run_id)
+            followup = bundle_followup(bundle, run_id, allow_live_app_diagnostics=allow_live_app_diagnostics)
         except (ValueError, TypeError, AttributeError) as exc:
             errors.append(f"{label}: {exc}")
     waited = await wire.payload(f"{label}-wait", WAIT, run_id=run_id, timeout_ms=8000)
     if waited.get("run_id") != run_id or waited.get("final") is not True:
         errors.append(f"{label}: wait did not settle the original run")
-    if followup is not None:
+    if bundle is not None and followup is not None:
         delta = await wire.payload(f"{label}-delta", followup["tool"], **followup["arguments"])
         try:
-            verify_evidence_delta(delta, bundle, run_id, followup["arguments"]["cursor"]["after_cursor"])
+            verify_evidence_delta(delta, bundle, run_id)
         except (ValueError, TypeError, AttributeError) as exc:
             errors.append(f"{label}: {exc}")
     return await wire.payload(f"{label}-result", smoke.RESULT, run_id=run_id)
@@ -469,7 +499,8 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
         error = wrapper_error(started, args) or admission_error(started, run_id, agent_mode=True)
         if error or started.get("run_created") is not True:
             errors.append(f"guard-run: {error or 'probe did not report run creation'}")
-        result = await collect_result(wire, "guard-run", run_id, errors, admission=started if not error else None)
+        result = await collect_result(wire, "guard-run", run_id, errors, admission=started if not error else None,
+                                      allow_live_app_diagnostics=side == "reference")
         try:
             record["caseTracepointId"] = verify_guard_result(result, run_id, case_line, source, caller_id)
         except (ValueError, KeyError, TypeError) as exc:
