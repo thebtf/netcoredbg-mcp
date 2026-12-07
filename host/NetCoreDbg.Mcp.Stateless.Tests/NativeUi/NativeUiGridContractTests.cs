@@ -118,20 +118,63 @@ public sealed class NativeUiGridContractTests
     [InlineData("click_row")]
     [InlineData("right_click_row")]
     [InlineData("double_click_row")]
-    public void MutationNeverProducesAProviderRequest(string action)
+    public void GridGestureRequiresItsOwnWriteKindAndCannotCrossObservationPipe(string action)
     {
-        var args = Parse($$"""{"action":"{{action}}","automation_id":"Grid","row_index":0,"start_index":0,"end_index":0}""");
-        var (result, observation) = Admit(args);
-        Assert.Null(observation);
-        Assert.Equal("BLOCKED", (string?)result!["status"]);
-        Assert.Equal(action, (string?)result["canonical_action"]);
-        Assert.False(BridgeAccepts(new JsonObject { ["action"] = action, ["automation_id"] = "Grid" }));
+        var (result, request) = Admit(Parse($$"""{"action":"{{action}}","automation_id":"Grid","root_id":"Pane","row_index":120,"row_key":"Other","column":"Name","columns":["Name"],"ensure_visible":true,"max_scrolls":2}"""));
+        Assert.Null(result);
+        Assert.NotNull(request);
+        Assert.Equal("Name", (string?)request["column"]);
+        Assert.Equal(120, (int?)request["row_index"]);
+        var contract = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.NativeUiActionContract", throwOnError: true)!;
+        var read = contract.GetMethod("TryReadSelector", Static)!;
+        var kind = read.GetParameters()[0].ParameterType;
+        var expected = Enum.Parse(kind, action switch
+        {
+            "click_row" => "GridClick", "right_click_row" => "GridRightClick", _ => "GridDoubleClick",
+        });
+        Assert.True((bool)read.Invoke(null, [expected, request, null])!);
+        Assert.False((bool)read.Invoke(null, [Enum.Parse(kind, "GridSingle"), request, null])!);
+        Assert.False(BridgeAccepts(request));
+        request["row_witness"] = new JsonObject();
+        Assert.False((bool)read.Invoke(null, [expected, request, null])!);
+    }
+
+    [Theory]
+    [InlineData("selectedHwnd", "99")]
+    [InlineData("logicalIndex", "2")]
+    [InlineData("searchRootRuntimeId", "[]")]
+    [InlineData("point", "{\"x\":99,\"y\":3}")]
+    [InlineData("column", "null")]
+    [InlineData("receiverHwnd", "0")]
+    public void PointerPermitRejectsAnUnboundWindowRowColumnOrPoint(string key, string value)
+    {
+        var contract = Host.GetType("FlaUIBridge.Commands.NativeUiGridContract", throwOnError: true)!;
+        var valid = contract.GetMethod("ValidGestureWitness", Static)!.CreateDelegate<Func<JsonObject, JsonObject, bool, bool>>();
+        var request = JsonNode.Parse("""
+            {"hwnd":81,"expectedTarget":{"rootRuntimeId":[42]},
+             "selector":{"action":"right_click_row","row_index":120,"column":"Label"}}
+            """)!.AsObject();
+        var witness = JsonNode.Parse("""
+            {"gesture":"right_click_row","selectedHwnd":81,"rootRuntimeId":[42],"searchRootRuntimeId":[43],"gridRuntimeId":[44],
+             "rowRuntimeId":[45],"logicalIndex":120,"visibleOrdinal":3,
+             "rowIdentityDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "column":{"requested":"Label","actual":"Label","gridColumn":1,"cellRuntimeId":[46]},
+             "point":{"x":2,"y":3},"targetBounds":{"left":1,"top":2,"right":5,"bottom":7},
+             "windowBounds":{"left":0,"top":0,"right":30,"bottom":30},"dpi":96,"hitRuntimeId":[47],"receiverHwnd":81}
+            """)!.AsObject();
+        Assert.True(valid(witness, request, false));
+        Assert.False(valid(witness, request, true));
+        witness[key] = JsonNode.Parse(value);
+        Assert.False(valid(witness, request, false));
     }
 
     [Theory]
     [InlineData("select_range")]
     [InlineData("select_row")]
     [InlineData("ensure_visible")]
+    [InlineData("click_row")]
+    [InlineData("right_click_row")]
+    [InlineData("double_click_row")]
     public void AGridWriteNeverDropsXPathAndMutatesTheFirstGrid(string action)
     {
         var args = Parse($$"""{"action":"{{action}}","xpath":"//*[@AutomationId='OtherGrid']","row_index":0,"start_index":0,"end_index":0}""");

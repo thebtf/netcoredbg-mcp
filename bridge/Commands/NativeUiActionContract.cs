@@ -16,6 +16,9 @@ internal enum UiActionKind
     GridRange,
     GridVisibility,
     GridSingle,
+    GridClick,
+    GridRightClick,
+    GridDoubleClick,
 }
 
 /// <summary>
@@ -262,7 +265,7 @@ internal static class NativeUiActionContract
         UiActionKind.SetValue => ToolSetValue,
         UiActionKind.SelectItems => ToolSelectItems,
         UiActionKind.Realize => ToolRealize,
-        UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle => NativeUiGridContract.ToolGrid,
+        _ when IsGridAction(kind) => NativeUiGridContract.ToolGrid,
         _ => ToolCollapse,
     };
 
@@ -277,6 +280,9 @@ internal static class NativeUiActionContract
         UiActionKind.GridRange => "grid_select_range",
         UiActionKind.GridVisibility => "grid_ensure_visible",
         UiActionKind.GridSingle => "grid_select_row",
+        UiActionKind.GridClick => "grid_click_row",
+        UiActionKind.GridRightClick => "grid_right_click_row",
+        UiActionKind.GridDoubleClick => "grid_double_click_row",
         _ => "collapse",
     };
 
@@ -294,6 +300,9 @@ internal static class NativeUiActionContract
             case "grid_select_range": kind = UiActionKind.GridRange; return true;
             case "grid_ensure_visible": kind = UiActionKind.GridVisibility; return true;
             case "grid_select_row": kind = UiActionKind.GridSingle; return true;
+            case "grid_click_row": kind = UiActionKind.GridClick; return true;
+            case "grid_right_click_row": kind = UiActionKind.GridRightClick; return true;
+            case "grid_double_click_row": kind = UiActionKind.GridDoubleClick; return true;
             default: kind = default; return false;
         }
     }
@@ -320,7 +329,13 @@ internal static class NativeUiActionContract
     /// mode for <c>ui_select_items</c>, and a non-empty string for the automation-id-only
     /// actions.
     /// </summary>
-    internal static bool IsGridAction(UiActionKind kind) => kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
+    internal static bool IsGridGesture(UiActionKind kind) => kind is UiActionKind.GridClick or UiActionKind.GridRightClick or UiActionKind.GridDoubleClick;
+
+    internal static bool IsGridGestureRequest(JsonObject request) =>
+        TryParseKind(ReadText(request, "action"), out var kind) && IsGridGesture(kind);
+
+    internal static bool IsGridAction(UiActionKind kind) =>
+        IsGridGesture(kind) || kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
 
     internal static bool IsGridActionRequest(JsonObject request) =>
         TryParseKind(ReadText(request, "action"), out var kind) && IsGridAction(kind);

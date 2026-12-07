@@ -273,7 +273,9 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
-                result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
+                result = action && NativeUiActionContract.IsGridGestureRequest(request)
+                    ? await client.SendGridGestureAsync(nonce, request, authorizeDispatch, launch.Process, operation.Token).ConfigureAwait(false)
+                    : bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
                     : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token).ConfigureAwait(false)
@@ -319,7 +321,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         }
 
         bool? dragExitedNaturally = null;
-        if ((physical || keys || textKeys) && launch is not null)
+        if ((physical || keys || textKeys || action && NativeUiActionContract.IsGridGestureRequest(request)) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));

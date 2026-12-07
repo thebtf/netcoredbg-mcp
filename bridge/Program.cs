@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
@@ -244,11 +246,10 @@ public static class Program
         }
     }
 
-    /// <summary>
-    /// The action exchange: one prepare frame, then — only for a prepared command — one
-    /// commit frame. The commit names the action again and must match the prepared one, so
-    /// neither pipe frame alone can dispatch. A read-only exchange can never reach this path.
-    /// </summary>
+    [DllImport("kernel32.dll")]
+    private static extern bool PeekNamedPipe(SafePipeHandle pipe, nint buffer, uint size, nint read, out uint available, nint message);
+
+    // An opt-in Grid reveal has its own permit. It cannot authorize the later pointer batch.
     private static async Task RunNativeUiActionPipeAsync(string pipeName, string nonce, int processId)
     {
         const int maximumActionFrameBytes = 8_192;
@@ -276,6 +277,21 @@ public static class Program
                 if (command is null)
                     return;
 
+                if (NativeUiActionContract.IsGridGestureRequest(request))
+                {
+                    var ready = prepared;
+                    if (NativeUiActionContract.ReadStatus(ready) == NativeUiGridContract.RevealReady)
+                    {
+                        if (!await HoldsPermitAsync(NativeUiGridContract.RevealCommit, NativeUiGridContract.RevealWitness, ready)) return;
+                        ready = command.RevealGridGesture(ConnectedAndIdle);
+                        await WriteInvokeResponseAsync(pipe, nonce, correlationId, ready, grid: true);
+                    }
+                    if (NativeUiActionContract.ReadStatus(ready) != "ready" ||
+                        !await HoldsPermitAsync(NativeUiActionContract.OperationCommit, NativeUiGridContract.RowWitness, ready)) return;
+                    await WriteInvokeResponseAsync(pipe, nonce, correlationId, command.CommitGridGesture(ConnectedAndIdle), grid: true);
+                    return;
+                }
+
                 payload = await ReadFrameAsync(pipe, maximumActionFrameBytes);
                 if (payload is null || JsonNode.Parse(payload) is not JsonObject commit || commit.Count != 3 ||
                     !string.Equals(commit["nonce"]?.GetValue<string>(), nonce, StringComparison.Ordinal) ||
@@ -289,6 +305,18 @@ public static class Program
                 }
 
                 await WriteInvokeResponseAsync(pipe, nonce, correlationId, command.Execute(), grid);
+            }
+
+            bool ConnectedAndIdle() => PeekNamedPipe(pipe.SafePipeHandle, 0, 0, 0, out var available, 0) && available == 0;
+
+            async Task<bool> HoldsPermitAsync(string operation, string key, JsonObject ready)
+            {
+                var frame = await ReadFrameAsync(pipe, maximumActionFrameBytes);
+                return frame is not null && JsonNode.Parse(frame) is JsonObject commit && commit.Count == 3 &&
+                    NativeUiActionContract.ReadText(commit, "nonce") == nonce && NativeUiActionContract.ReadText(commit, "correlationId") == correlationId &&
+                    commit["request"] is JsonObject action && action.Count == 2 &&
+                    NativeUiActionContract.ReadText(action, "operation") == operation && ready[key] is JsonObject permit &&
+                    JsonNode.DeepEquals(permit, action[key]);
             }
         }
         catch (Exception)

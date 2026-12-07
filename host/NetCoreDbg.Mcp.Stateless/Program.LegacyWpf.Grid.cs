@@ -54,23 +54,41 @@ internal static partial class Program
             args.TryGetValue(key, out var input) && JsonIntegerInput.TryRead(input, out var index) ? index : null;
 
         private static async Task<CallToolResult> CallLegacyGridAsync(JsonObject observation, string action, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, Func<bool> current, CancellationToken token)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, bool stealth, Func<bool> current, CancellationToken token)
         {
+            var write = NativeUiGridContract.TryGetWriteKind(observation, out var kind);
+            if (write && NativeUiActionContract.IsGridGesture(kind) && stealth)
+            {
+                var gesture = kind switch
+                {
+                    UiActionKind.GridRightClick => "right click", UiActionKind.GridDoubleClick => "double click", _ => "click",
+                };
+                return LegacyResponse(NativeUiGridContract.Project(new JsonObject
+                {
+                    ["status"] = "BLOCKED", ["reason"] = $"grid row {gesture} requires foreground mouse input",
+                    ["requested"] = new JsonObject { ["mode"] = "stealth" },
+                    ["accepted"] = new JsonObject { ["mode"] = "non-stealth FlaUI bridge" },
+                    ["next_step"] = "Disable stealth mode or use a non-coordinate UIA action.",
+                    ["action_skipped"] = true,
+                }, action), state);
+            }
             if (!binding.ActionsUseConfiguredBridge)
                 return LegacyError("The owned Grid read requires a configured provider.", state);
             if (scope.Window is null) await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
             if (!current() || (scope.Window ?? scope.InitialStateWindow?.Window) is not { } selected)
                 return LegacyError("The selected window is no longer observable.", state);
 
-            if (NativeUiGridContract.TryGetWriteKind(observation, out var kind))
+            if (write)
             {
                 var command = new UiActionRequest(kind, null, null, null, null, null, GridRequest: observation);
                 var reply = await binding.ActAsync(kind, command, current, token, selected).ConfigureAwait(false);
+                if (reply["result"] is JsonObject evidence)
+                    NativeUiGridContract.Project(evidence, action);
                 if (LegacyActionCompletionIssue(kind, reply, current(), state) is { } issue) return issue;
                 var status = NativeUiActionContract.ReadStatus(reply);
                 if ((status is "succeeded" or "blocked") && reply["result"] is JsonObject selection)
                 {
-                    var response = LegacyResponse(NativeUiGridContract.Project(selection, action), state);
+                    var response = LegacyResponse(selection, state);
                     return status == "succeeded" ? RememberUiAction(response) : response;
                 }
                 return LegacyError(NativeUiActionContract.ReadMessage(reply) ?? RefusalText(reply), state);

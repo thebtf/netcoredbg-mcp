@@ -74,7 +74,8 @@ internal sealed partial class NativeSceneSessionBinding
             bool SelectedCurrent() => Current() && GetWindowThreadProcessId(new IntPtr(selectedHwnd), out var owner) != 0 &&
                 owner == (uint)target.ProcessId;
             if (!SelectedCurrent()) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
-            return await _uiInvoke.ActAsync(bridgePath, target, selectedHwnd, selectedId, kind, selector, SelectedCurrent, token)
+            return await _uiInvoke.ActAsync(bridgePath, target, selectedHwnd, selectedId, kind, selector, SelectedCurrent, token,
+                root.Handle, root.RuntimeId)
                 .ConfigureAwait(false);
         }
         if (!NativeUiFallbackDiscovery.SelectedWindowHolds(selectedWindow, root.Handle, root.RuntimeId))

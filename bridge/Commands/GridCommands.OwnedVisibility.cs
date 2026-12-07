@@ -23,7 +23,7 @@ public static partial class GridCommands
         Func<bool> gridCurrent, JsonObject request) => EnsureOwnedVisible(grid, newScope, gridCurrent, request, null, out _, out _);
 
     private static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
-        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow)
+        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow, bool allowMovement = true)
     {
         dispatched = false;
         visibleRow = null;
@@ -89,14 +89,17 @@ public static partial class GridCommands
             }
 
             Dictionary<string, OwnedVisibilitySelection>? selection = null;
+            if (!allowMovement) return OwnedRowNotVisible(rowIndex, rowKey);
             var scan = Search("current", 0);
             if (scan.Match is null && scan.Blocked is null)
                 scan = ScanForRowWithBoundedScroll(grid, rowIndex, rowKey, maxScrolls, Search, MoveViewport);
             RequireCurrent();
-            if (scan.Blocked is not null)
-                return scan.Blocked;
             if (scan.Match is not { } found)
-                return EnsureVisibleScanMiss(rowIndex, rowKey, maxScrolls, scan.Attempts);
+            {
+                var refusal = scan.Blocked ?? EnsureVisibleScanMiss(rowIndex, rowKey, maxScrolls, scan.Attempts);
+                return attempted && NativeUiGridContract.IsGesture(NativeUiGridContract.Text(request, "action"))
+                    ? AttachOwnedVisibilityDelta(refusal, before, CompactOwnedVisibility(view, identity)) : refusal;
+            }
 
             // The released bridge scans by index or key, but the public resolver confirms by index when supplied.
             // A key-only hit cannot authorize scrolling the matched row into view or selecting it.
@@ -186,7 +189,8 @@ public static partial class GridCommands
             {
                 phase = "scan_matches";
                 RequireCurrent();
-                var candidates = MatchOwnedVisibilityRows(view, rowIndex, rowKey, identity, includeKey: true);
+                var candidates = MatchOwnedVisibilityRows(view, rowIndex, rowKey, identity,
+                    includeKey: !NativeUiGridContract.IsGesture(NativeUiGridContract.Text(request, "action")));
                 var attempt = ScanAttempt(grid, scanPhase, step, view.Rows.Length,
                     view.Rows.Length == 0 ? null : view.Rows[0].Row,
                     view.Rows.Length == 0 ? null : view.Rows[^1].Row, candidates);

@@ -18,7 +18,7 @@ namespace FlaUIBridge.Commands;
 /// re-verified against the runtime identity captured by prepare immediately before the
 /// provider call.
 ///
-/// Provider writes do not click or send input. Once a write has been attempted, an
+/// Pattern writes do not send input. A Grid gesture needs its own row permit. Once a write has been attempted, an
 /// unconfirmed outcome is reported as unknown and is never retried.
 ///
 /// Selection follows the released bridge: <c>ui_toggle</c> runs the released priority
@@ -67,7 +67,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                 "processIdentity" or "hwnd" or "selector" or "expectedTarget")) ||
             ReadString(request, "operation") != NativeUiActionContract.OperationPrepare ||
             !NativeUiActionContract.TryParseKind(ReadString(request, "action"), out var kind) ||
-            kind == UiActionKind.Invoke || !IsExpectation(expected) ||
+            kind == UiActionKind.Invoke || !IsExpectation(expected, NativeUiActionContract.IsGridGesture(kind)) ||
             request["processId"] is not JsonValue pidValue || !pidValue.TryGetValue<int>(out var pid) || pid != boundProcessId ||
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
@@ -100,6 +100,24 @@ internal sealed partial class NativeUiActionCommand : IDisposable
 
             var rootId = NativeUiInvokeCommand.ReadRuntimeId(main);
             if (!RuntimeIdMatches(expected["rootRuntimeId"], rootId)) return Refused(NativeUiActionContract.RefusedTargetChanged);
+
+            if (NativeUiActionContract.IsGridGesture(kind))
+            {
+                var grid = ResolveGridForMutation(main, handle, rootId, pid, windows, action.GridRequest!,
+                    out var current, out var gridScope, out var searchRoot, out var denial);
+                if (grid is null) return denial!;
+                if (!current!()) return Refused(NativeUiActionContract.RefusedTargetChanged);
+                var gridId = NativeUiInvokeCommand.ReadRuntimeId(grid);
+                var pending = new NativeUiActionCommand(process, identity, handle, kind, action, automation, rootId,
+                    gridId, new GridMutation(gridId, searchRoot!, null, null));
+                var reply = pending.PrepareGridGesture(expected, grid, gridScope!);
+                if (NativeUiActionContract.ReadStatus(reply) is "ready" or NativeUiGridContract.RevealReady)
+                {
+                    command = pending;
+                    process = null;
+                }
+                return reply;
+            }
 
             if (NativeUiActionContract.IsGridAction(kind))
             {
@@ -903,8 +921,9 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     /// holds, including the previously observed top-level root runtime identity. The element
     /// itself is independently resolved in prepare and compared again before dispatch.
     /// </summary>
-    private static bool IsExpectation(JsonNode? node) => node is JsonObject expected && expected.Count == 3 && IsRuntimeId(expected["rootRuntimeId"]) &&
-        expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId") &&
+    private static bool IsExpectation(JsonObject expected, bool gesture) => expected.Count == (gesture ? 5 : 3) &&
+        IsRuntimeId(expected["rootRuntimeId"]) &&
+        (!gesture || IsPositiveInteger(ReadString(expected, "anchorHwnd")) && IsRuntimeId(expected["anchorRuntimeId"])) &&
         !string.IsNullOrWhiteSpace(ReadString(expected, "processIdentity")) &&
         IsPositiveInteger(ReadString(expected, "hwnd"));
 

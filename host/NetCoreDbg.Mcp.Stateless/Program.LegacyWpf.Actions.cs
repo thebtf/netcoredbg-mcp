@@ -179,8 +179,11 @@ internal static partial class Program
             if (current && !cleanup && status != "unknown") return null;
             var detail = status switch
             {
+                "unknown" when NativeUiActionContract.IsGridGesture(kind) => UnknownGridGestureText(result["result"] as JsonObject),
                 "unknown" => UnknownActionText(kind),
                 "succeeded" => AcknowledgedUiAction,
+                "blocked" when NativeUiActionContract.IsGridGesture(kind) && result["result"]?["ensure_visible_result"] is JsonObject =>
+                    "The row gesture was skipped. See the viewport receipt before retrying.",
                 "blocked" or "refused" => "This request was refused without applying the action.",
                 "failed" => "The provider reported a failure on the original request. Do not automatically retry.",
                 _ => UnknownActionText(kind),
@@ -188,7 +191,7 @@ internal static partial class Program
             if (!current) detail += " The original session is no longer current.";
             if (cleanup) detail += " Owned helper cleanup is unconfirmed; new helpers remain blocked.";
             var responseState = current ? state : "unknown";
-            var response = current && status == "succeeded" && result["result"] is JsonObject data
+            var response = (current && status == "succeeded" || NativeUiActionContract.IsGridGesture(kind)) && result["result"] is JsonObject data
                 ? LegacyUncertainError(detail, responseState, data)
                 : LegacyUncertainError(detail, responseState);
             return status is "unknown" or "succeeded" ? RememberUiAction(response, detail) : response;
@@ -196,6 +199,15 @@ internal static partial class Program
 
         private static string RefusalText(JsonObject result) =>
             NativeUiActionRefusals.Describe(NativeUiActionContract.ReadCode(result));
+
+        private static string UnknownGridGestureText(JsonObject? receipt)
+        {
+            if (receipt?["viewport_effect_unconfirmed"]?.GetValue<bool>() == true)
+                return "The grid viewport may have moved. The row gesture was skipped. Do not automatically retry.";
+            if (receipt?["action_skipped"]?.GetValue<bool>() == true)
+                return "The grid reveal was confirmed, but the row gesture was skipped. See the viewport receipt before retrying.";
+            return "The grid row pointer gesture may have been delivered. Do not automatically retry. Inspect the original grid.";
+        }
 
         private static string UnknownActionText(UiActionKind kind) => kind switch
         {

@@ -1,0 +1,161 @@
+using Rectangle = System.Drawing.Rectangle;
+using System.Text.Json.Nodes;
+using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
+using static FlaUIBridge.Commands.OwnedPointerInput;
+
+namespace FlaUIBridge.Commands;
+
+public static partial class GridCommands
+{
+    internal sealed record GestureCell(AutomationElement Element, string Name, int Index, int[] Id, string Text);
+    internal sealed record GestureTarget(OwnedRowBinding Row, GestureCell? Cell, AutomationElement Hit, int[] HitId,
+        Point Screen, Rect Bounds, Receiver Receiver, int Dpi);
+
+    internal static JsonObject? ResolveGestureRow(AutomationElement grid, GridReadScope scope, JsonObject request,
+        out OwnedRowBinding? binding)
+    {
+        var refusal = ResolveOwnedVisibleRow(grid, scope, request, out var match);
+        binding = match is null ? null : PinOwnedRow(match, NativeUiInvokeCommand.ReadRuntimeId(grid), scope,
+            ReadOptionalInt(request, "row_index"));
+        return refusal;
+    }
+
+    internal static bool CanRevealGesture(JsonObject? refusal) =>
+        refusal is not null && NativeUiGridContract.Text(refusal, "reason") == "grid row is not visible";
+
+    internal static JsonObject? RevealGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
+        JsonObject request, OwnedRowBinding? original, out (int[] Id, JsonObject Row)? visible) =>
+        EnsureOwnedVisible(grid, newScope, current, request, original, out _, out visible);
+
+    internal static JsonObject? ConfirmVisibleGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
+        JsonObject request, OwnedRowBinding original, out (int[] Id, JsonObject Row)? visible) =>
+        EnsureOwnedVisible(grid, newScope, current, request, original, out _, out visible, allowMovement: false);
+
+    internal static bool MatchesRevealedGestureRow(OwnedRowBinding row, (int[] Id, JsonObject Row) revealed) =>
+        row.Id.AsSpan().SequenceEqual(revealed.Id) && SameOwnedVisibilityRow(row.Match.Row, revealed.Row);
+
+    internal static GestureTarget? PinGestureTarget(AutomationElement grid, GridReadScope scope, OwnedRowBinding row,
+        JsonObject request, nint hwnd, int pid, GestureTarget? expected = null)
+    {
+        var gridId = NativeUiInvokeCommand.ReadRuntimeId(grid);
+        var element = row.Match.Element;
+        if (!OwnsGestureAncestry(element, grid, scope, passive: false)) return null;
+        GestureCell? cell = null;
+        if (NativeUiGridContract.Text(request, "column") is { } column)
+        {
+            var headers = ColumnHeaders(grid, scope);
+            var columns = ReadColumns(request);
+            foreach (var candidate in new GridRow(element.FrameworkAutomationElement).Cells)
+            {
+                scope.Admit(candidate);
+                if (!candidate.Patterns.GridItem.TryGetPattern(out var item) ||
+                    !item.Column.TryGetValue(out var col) || col < 0 ||
+                    !item.Row.TryGetValue(out var index) || index < 0 || index != row.LogicalIndex ||
+                    !item.ContainingGrid.TryGetValue(out var container) || container is null ||
+                    !MatchesOwnedGrid(container, gridId, scope) || !OwnsGestureAncestry(candidate, element, scope, passive: false))
+                    return null;
+                var actual = CellKey(candidate, col, columns, headers);
+                if (actual != column) continue;
+                if (cell is not null) return null;
+                cell = new(candidate, actual, col, NativeUiInvokeCommand.ReadRuntimeId(candidate), ReadCellText(candidate, scope));
+            }
+            if (cell is null) return null;
+        }
+
+        var target = cell?.Element ?? element;
+        if (!target.Properties.IsEnabled.TryGetValue(out var enabled) || !enabled || ProviderReportsOffscreen(target) ||
+            !target.Properties.BoundingRectangle.TryGetValue(out var rect) || rect.Width <= 0 || rect.Height <= 0 ||
+            !grid.Properties.BoundingRectangle.TryGetValue(out var viewport)) return null;
+        var intersection = Rectangle.Intersect(rect, viewport);
+        if (intersection.Width <= 0 || intersection.Height <= 0) return null;
+        var bounds = new Rect(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        var dpi = checked((int)GetDpiForWindow(hwnd));
+        if (dpi <= 0) return null;
+        if (expected is not null)
+        {
+            if (!expected.Row.Match.Element.Equals(element) || !expected.Row.Id.AsSpan().SequenceEqual(row.Id) ||
+                expected.Row.LogicalIndex != row.LogicalIndex || !SameOwnedVisibilityRow(expected.Row.Match.Row, row.Match.Row) ||
+                IntValue(expected.Row.Match.Row["index"]) != IntValue(row.Match.Row["index"]) ||
+                !SameCell(expected.Cell, cell) || expected.Bounds != bounds || expected.Dpi != dpi) return null;
+            return TryPoint(expected.Screen);
+        }
+        if (target.TryGetClickablePoint(out var clickable) && TryPoint(new Point(clickable.X, clickable.Y)) is { } provider)
+            return provider;
+        return TryPoint(new Point(intersection.Left + intersection.Width / 2, intersection.Top + intersection.Height / 2));
+
+        GestureTarget? TryPoint(Point screen)
+        {
+            if (!intersection.Contains(screen.X, screen.Y) || Pin(hwnd, pid, screen) is not { } receiver ||
+                expected is not null && expected.Receiver != receiver) return null;
+            var hit = target.Automation.FromPoint(new System.Drawing.Point(screen.X, screen.Y));
+            if (hit is null || !OwnsGestureAncestry(hit, target, scope, passive: true,
+                allowCell: cell is null ? IsRowCell : null)) return null;
+            var hitId = NativeUiInvokeCommand.ReadRuntimeId(hit);
+            if (expected is not null && (!expected.Hit.Equals(hit) || !expected.HitId.AsSpan().SequenceEqual(hitId))) return null;
+            return new(row, cell, hit, hitId, screen, bounds, receiver, dpi);
+        }
+
+        bool IsRowCell(AutomationElement candidate) =>
+            candidate.Patterns.GridItem.TryGetPattern(out var item) &&
+            item.Row.TryGetValue(out var index) && index >= 0 && index == row.LogicalIndex &&
+            item.Column.TryGetValue(out var col) && col >= 0 &&
+            item.ContainingGrid.TryGetValue(out var container) && container is not null && MatchesOwnedGrid(container, gridId, scope) &&
+            new GridRow(element.FrameworkAutomationElement).Cells.Any(member => member.Equals(candidate));
+
+        static bool SameCell(GestureCell? a, GestureCell? b) => a is null ? b is null :
+            b is not null && a.Index == b.Index && a.Name == b.Name && a.Text == b.Text &&
+            a.Element.Equals(b.Element) && a.Id.AsSpan().SequenceEqual(b.Id);
+    }
+
+    private static bool OwnsGestureAncestry(AutomationElement start, AutomationElement target, GridReadScope scope, bool passive, Func<AutomationElement, bool>? allowCell = null)
+    {
+        var walker = start.Automation.TreeWalkerFactory.GetRawViewWalker();
+        AutomationElement? element = start;
+        for (var depth = 0; element is not null && depth < 128; depth++, element = walker.GetParent(element))
+        {
+            scope.Admit(element);
+            if (target.Equals(element)) return true;
+            if (!passive || allowCell?.Invoke(element) == true) continue;
+            if (!element.Properties.ControlType.TryGetValue(out var type) || type is not
+                (ControlType.Text or ControlType.Custom or ControlType.Pane or ControlType.Group) ||
+                element.Patterns.Invoke.TryGetPattern(out _) || element.Patterns.Toggle.TryGetPattern(out _) ||
+                element.Patterns.ExpandCollapse.TryGetPattern(out _) || element.Patterns.SelectionItem.TryGetPattern(out _) ||
+                element.Patterns.RangeValue.TryGetPattern(out _) || element.Patterns.Value.TryGetPattern(out _)) return false;
+        }
+        return false;
+    }
+
+    internal static JsonObject ProjectGesture(GestureTarget target, string action, JsonObject request)
+    {
+        var row = target.Row.Match.Row;
+        var (_, identity) = OwnedVisibilityColumns(request);
+        var resolved = CompactOwnedVisibilityRow(row, identity);
+        var payload = new JsonObject
+        {
+            ["status"] = "PASS", ["clicked"] = true, ["row_index"] = IntValue(row["index"]),
+            ["row"] = row.DeepClone(), ["resolved_row"] = resolved,
+            ["x"] = target.Screen.X, ["y"] = target.Screen.Y,
+        };
+        var result = new JsonObject { ["x"] = target.Screen.X, ["y"] = target.Screen.Y };
+        switch (action)
+        {
+            case "right_click_row":
+                payload["click_kind"] = "right";
+                payload["right_clicked"] = result["rightClicked"] = true;
+                break;
+            case "double_click_row":
+                payload["click_kind"] = "double";
+                payload["double_clicked"] = result["doubleClicked"] = true;
+                break;
+            default: result["clicked"] = true; break;
+        }
+        payload["click_result"] = result;
+        if (target.Cell is { } cell)
+        {
+            payload["column"] = request["column"]!.DeepClone();
+            payload["actual_column"] = cell.Name;
+        }
+        return payload;
+    }
+}

@@ -1386,7 +1386,7 @@ internal static partial class Program
                         WindowStateReply(state, null, (string?)answer["message"] ?? "Window state change could not be confirmed; do not automatically retry.");
                 }
                 if (gridRead is not null)
-                    return await CallLegacyGridAsync(gridRead, args["action"].GetString()!, state, scope, binding, Current, cancellation.Token)
+                    return await CallLegacyGridAsync(gridRead, args["action"].GetString()!, state, scope, binding, slot.LegacyStealthEffective, Current, cancellation.Token)
                         .ConfigureAwait(false);
                 if (IsLegacyDiscoveryTool(name))
                     return await CallLegacyDiscoveryAsync(name, args, state, scope, binding, Current, cancellation.Token).ConfigureAwait(false);
