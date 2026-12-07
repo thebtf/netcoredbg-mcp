@@ -75,6 +75,17 @@ def pointer_effects(before, after, nonce, *, decoy=False):
             if packet["signature"] == SIGNATURE or packet["kind"].startswith(("left-", "right-"))]
 
 
+def require_reveal_start(raw):
+    current = grid(raw)
+    selected, target = row(raw, 2), row(raw, 120)
+    gestures = current["gestures"]
+    require(current["selectedRowNames"] == ["Virtual row 2"] and current["selectionChanges"] == 1 and
+            gestures["offset"] == 0 and not gestures["menuOpen"] and
+            selected["containerId"] is not None and selected["containerMatchesItem"] and selected["visibleInViewport"] and
+            target["containerId"] is None and not target["visibleInViewport"],
+            "fresh fixture did not reproduce the original reveal precondition")
+
+
 def require_selection_same(before, after):
     for field in ("selectedRowNames", "selectionChanges"):
         require(grid(before)[field] == grid(after)[field], "the Grid selection changed")
@@ -484,7 +495,12 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
         "env": environment,
         "pre_build": False, "stop_at_entry": False, "stealth_mode": False})
     require(not started.error and started.body.get("success") is True, f"{side} did not launch the owned receiver")
-    bound = await wait_for_phase(own, "main", required=("main",))
+    try:
+        bound = await wait_for_phase(own, "main", required=("main",))
+    except TimeoutError as error:
+        if not remaining:
+            raise
+        raise TimeoutError("seeded Grid fixture did not publish its main window observation before any Grid call") from error
     debug = await call(wire, "get_debug_state")
     require(not debug.error and debug.body.get("debuggeePid") == bound["pid"], "adapter did not attest this fixture")
     trace["receiver"] = dict(zip(("pid", "birthTicks", "hwnd"), incarnation(bound)))
@@ -512,12 +528,12 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
         before = await sample(action + "/before")
         foreign_before = await foreign(action + "/decoy-before")
         if remaining:
-            require(grid(before)["selectedRowNames"] == ["Virtual row 2"] and grid(before)["gestures"]["offset"] == 0,
-                    "fresh fixture did not reproduce the original reveal precondition")
-        initial = row(before, index)
-        require(not grid(before)["gestures"]["menuOpen"] and
-                (initial["containerId"] is None and not initial["visibleInViewport"] if index == 120 else initial["visibleInViewport"]),
-                f"{action}: not the initial owned receiver")
+            require_reveal_start(before)
+        else:
+            initial = row(before, index)
+            require(not grid(before)["gestures"]["menuOpen"] and
+                    (initial["containerId"] is None and not initial["visibleInViewport"] if index == 120 else initial["visibleInViewport"]),
+                    f"{action}: not the initial owned receiver")
         args = {**SELECTOR, **options, "action": action, **({"column": column} if column else {})}
         request_id = wire.next_id
         trace["public"][action] = {"requestId": request_id}
@@ -602,8 +618,7 @@ def replay_public(wire, receiver, trace, *, remaining=False):
         require(actual.arguments == args, "raw MCP request does not match the original gesture")
         before, after = bracket(receiver, action, i)
         if remaining:
-            require(grid(before)["selectedRowNames"] == ["Virtual row 2"] and grid(before)["gestures"]["offset"] == 0,
-                    "the corrective reveal did not start from the original viewport and selection")
+            require_reveal_start(before)
         assert_observed = observed_case(actual, number, column, before, after, nonce, native=native)
         require(assert_observed == trace["public"][action], "replayed gesture differs from its original MCP and WPF observations")
         if native:

@@ -113,6 +113,7 @@ internal sealed class DiscoveryScene
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1") _main.ShowActivated = false;
             _main.Show();
             _main.UpdateLayout();
+            _virtualGrid?.SeedGestureSelection();
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY") == "1")
                 _keyboard?.ShowOwnedSibling(_main);
             _focus?.Start(_main);

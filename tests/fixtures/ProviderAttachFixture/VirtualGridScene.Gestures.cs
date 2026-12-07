@@ -25,6 +25,12 @@ internal sealed partial class VirtualGridScene
 
     internal bool ObservesGestures => _observeGestures;
 
+    internal void SeedGestureSelection()
+    {
+        if (_observeGestures && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_GESTURE_PRESELECT") == "1")
+            _grid.SelectedItem = _rows[ViewportSelectionIndex];
+    }
+
     private void BindGestures(DataGrid grid, ObservableCollection<GridRow> rows)
     {
         grid.Columns[0].Width = new DataGridLength(2, DataGridLengthUnitType.Star);
@@ -59,8 +65,6 @@ internal sealed partial class VirtualGridScene
             RecordGesture("down", fact);
         }), handledEventsToo: true);
         grid.SelectionChanged += (_, _) => RecordGesture("selection");
-        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_GESTURE_PRESELECT") == "1")
-            grid.SelectedItem = rows[2];
         grid.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, e) =>
         {
             if (e.VerticalChange == 0) return;

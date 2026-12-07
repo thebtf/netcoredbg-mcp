@@ -7,7 +7,7 @@ import pytest
 
 from .native_grid_gesture_consumer import (
     GRID, SIGNATURE, observed_case, original_gesture, pipe_messages, require_menu_closed, require_no_effect,
-    require_no_extra_input, verified_delivery,
+    require_no_extra_input, require_reveal_start, verified_delivery,
 )
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call
 
@@ -114,6 +114,32 @@ def test_replayed_double_requires_actual_signed_packets_original_cell_and_scroll
             verified_delivery(*args, signed=True)
     else:
         assert verified_delivery(*args, signed=True) == {"row": 120, "column": "Name", "point": list(POINT), "signed": True}
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("selectedRowNames", []), ("selectionChanges", 0), ("offset", 1), ("menuOpen", True),
+    ("seedContainer", None), ("seedVisible", False), ("targetContainer", 130), ("targetVisible", True),
+])
+def test_seeded_reveal_requires_the_original_ready_viewport(field, value):
+    ready = sample(1)
+    observation = ready["virtualGrid"]
+    gestures = observation["gestures"]
+    selected, target = gestures["rows"][1:]
+    selected.update(containerId=12, containerMatchesItem=True, visibleInViewport=True)
+    require_reveal_start(ready)
+    owner, key = {
+        "selectedRowNames": (observation, "selectedRowNames"),
+        "selectionChanges": (observation, "selectionChanges"),
+        "offset": (gestures, "offset"),
+        "menuOpen": (gestures, "menuOpen"),
+        "seedContainer": (selected, "containerId"),
+        "seedVisible": (selected, "visibleInViewport"),
+        "targetContainer": (target, "containerId"),
+        "targetVisible": (target, "visibleInViewport"),
+    }[field]
+    owner[key] = value
+    with pytest.raises(ValueError, match="original reveal precondition"):
+        require_reveal_start(ready)
 
 
 def test_wheel_success_on_the_wrong_menu_remains_a_distinct_observation():
