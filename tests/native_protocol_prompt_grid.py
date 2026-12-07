@@ -213,21 +213,25 @@ def _point_hit(sample, identity, clicked, point):
 
     def contains(node):
         rect = node["bounds"]
-        return rect["x"] <= point[0] < rect["x"] + rect["width"] and rect["y"] <= point[1] < rect["y"] + rect["height"]
+        return (rect["x"] <= point[0] < rect["x"] + rect["width"]
+                and rect["y"] <= point[1] < rect["y"] + rect["height"])
 
     def kind(node):
         return node["kind"], node["class"], node["framework"]
 
     text_hit = kind(hit) == ("Text", "TextBlock", "WPF")
     cell_depth = int(text_hit)
-    require(len(ancestry) >= 4 + cell_depth, "UIA hit is not a direct provider cell of the original row")
+    require(len(ancestry) >= 4 + cell_depth,
+            "UIA hit is not a direct provider cell of the original row")
     cell, raw_row, raw_grid = ancestry[cell_depth:cell_depth + 3]
     require(raw_row["runtimeId"] == row["runtimeId"] and raw_grid["runtimeId"] == grid["runtimeId"]
-            and sample["rowParent"] == sample.get("selectionContainer") == sample.get("containingGrid") == grid["runtimeId"]
+            and sample["rowParent"] == sample.get("selectionContainer")
+            == sample.get("containingGrid") == grid["runtimeId"]
             and kind(cell) == ("Custom", "DataGridCell", "WPF")
             and sample.get("providerRow") == INDEX < sample["gridRows"]
             and type(sample.get("providerColumn")) is int and 0 <= sample["providerColumn"] < sample["gridColumns"]
-            and all(contains(node) for node in (row, grid, cell)), "UIA hit is not a direct provider cell of the original row")
+            and all(contains(node) for node in (row, grid, cell)),
+            "UIA hit is not a direct provider cell of the original row")
     if not text_hit:
         return "direct-provider-cell"
 
@@ -237,9 +241,11 @@ def _point_hit(sample, identity, clicked, point):
             and all(exact_json(observed_cell.get(key), cell[key]) for key in cell)
             and observed_cell.get("readOnly") is True and observed_cell.get("invoke") is False
             and observed_cell.get("selectionItem") is False
-            and all(hit["runtimeId"] != node["runtimeId"] for node in ancestry[1:]) and contains(hit)
+            and all(hit["runtimeId"] != node["runtimeId"] for node in ancestry[1:])
+            and contains(hit)
             and hit.get("keyboardFocusable") is False and hit.get("hasRawChild") is False
             and isinstance(patterns, list)
-            and all(type(pattern) is int and pattern == SYNCHRONIZED_INPUT_PATTERN_ID for pattern in patterns),
+            and all(type(pattern) is int and pattern == SYNCHRONIZED_INPUT_PATTERN_ID
+                    for pattern in patterns),
             "UIA hit is not a direct provider cell or passive text of the original row")
     return "direct-provider-cell-text"
