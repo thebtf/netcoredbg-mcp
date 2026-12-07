@@ -1904,11 +1904,11 @@ public sealed class RegistryShutdownContractTests
         Assert.NotNull(slot);
         var teardown = new JsonObject { ["reset_runtime_smoke"] = false };
         var target = Path.Combine(root, "owned-teardown-target.txt");
+        var baseline = Path.Combine(root, "owned-teardown-original.txt");
         var original = "original\r\nbytes\n"u8.ToArray();
         var modified = "modified\n"u8.ToArray();
         if (restoreOnly)
         {
-            var baseline = Path.Combine(root, "owned-teardown-original.txt");
             await File.WriteAllBytesAsync(baseline, original, deadline.Token);
             await File.WriteAllBytesAsync(target, modified, deadline.Token);
             teardown["restore_files"] = new JsonArray(new JsonObject { ["path"] = target, ["baseline_file"] = baseline });
@@ -1952,7 +1952,9 @@ public sealed class RegistryShutdownContractTests
                 Assert.Equal(new[] { $"restore_file:{target}" }, cleanup["attempted"]?.Deserialize<string[]>());
                 var restored = Assert.Single(Assert.IsType<JsonArray>(cleanup["restored_files"]));
                 Assert.Equal(target, (string?)restored?["path"]);
-                Assert.Equal(original, await File.ReadAllBytesAsync(target, deadline.Token));
+                var restoredBytes = System.Text.Encoding.UTF8.GetBytes($"original{Environment.NewLine}bytes{Environment.NewLine}");
+                Assert.Equal(restoredBytes, await File.ReadAllBytesAsync(target, deadline.Token));
+                Assert.Equal(original, await File.ReadAllBytesAsync(baseline, deadline.Token));
                 Assert.True((bool?)(await Call("stop_debug", new()))["data"]?["success"]);
             }
             else
@@ -2015,48 +2017,66 @@ public sealed class RegistryShutdownContractTests
     {
         const string owner = "nested-case-stop-owner";
         int disposeAttempts = 0;
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDisposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"),
-            disposeSession: session => Interlocked.Increment(ref disposeAttempts) == 1
-                ? ValueTask.FromException(new InvalidOperationException("controlled first disposal failure"))
-                : RegistryHostHarness.DisposeSessionAsync(session));
+            disposeSession: async session =>
+            {
+                if (Interlocked.Increment(ref disposeAttempts) == 1)
+                {
+                    disposing.TrySetResult();
+                    await releaseDisposal.Task;
+                    throw new InvalidOperationException("controlled first disposal failure");
+                }
+                await RegistryHostHarness.DisposeSessionAsync(session);
+            });
         harness.EnableLegacyCompat();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var draining = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         harness.SetLegacySmokeTestSynchronization(static () => Task.CompletedTask, () => draining.TrySetResult());
         async Task<JsonObject> Call(string tool, JsonObject args, string caller = owner) =>
             Content(await harness.CallLegacyWithMetaAsync(tool, args, "nested-stop-" + tool, caller, deadline.Token));
-        var launch = await Call("start_debug", new() { ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true });
-        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
-        var original = harness.LegacySessionId;
-        var slot = harness.OwnedSlot(original);
-        Assert.NotNull(slot);
-        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
-        var stack = await Call("get_call_stack", new());
-        Assert.NotEmpty(Assert.IsType<JsonArray>(stack["data"]?["frames"]));
-        var run = await Call("runtime_smoke_run_plan", new()
-        {
-            ["plan"] = JsonNode.Parse("""
-                {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"owned-case",
-                 "transitions":[{"settle":{"idle_ms":0},"probes":[{"kind":"debug.evaluate","phase":"after","expression":"fixture:hold"}]}],
-                 "cleanup":[{"kind":"debug.stop","mode":"graceful"}]}]}
-                """),
-        });
-        var runId = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+        SemaphoreSlim? admission = null;
         Task<JsonObject>? stop = null;
         try
         {
-            await harness.Fixture.WaitForTranscriptKindAsync("evaluate-response-gated", deadline.Token);
+            var launch = await Call("start_debug", new() { ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true });
+            Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+            var original = harness.LegacySessionId;
+            var slot = harness.OwnedSlot(original);
+            Assert.NotNull(slot);
+            await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+            var stack = await Call("get_call_stack", new());
+            Assert.NotEmpty(Assert.IsType<JsonArray>(stack["data"]?["frames"]));
+            var gate = harness.LegacySessionAdmissionGate;
+            await gate.WaitAsync(deadline.Token);
+            admission = gate;
+            var run = await Call("runtime_smoke_run_plan", new()
+            {
+                ["plan"] = JsonNode.Parse("""
+                    {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"owned-case",
+                     "transitions":[{"settle":{"idle_ms":0},"probes":[{"kind":"debug.evaluate","phase":"after","expression":"fixture:hold"}]}],
+                     "cleanup":[{"kind":"debug.stop","mode":"graceful"}]}]}
+                    """),
+            });
+            var runId = Assert.IsType<string>((string?)run["data"]?["run_id"]);
+            await harness.WaitForLegacyCompositeEvaluationAsync(deadline.Token);
             stop = restart ? Call("restart_debug", new() { ["rebuild"] = false }) : Call("stop_debug", new());
             Assert.Same(draining.Task, await Task.WhenAny(draining.Task, stop).WaitAsync(deadline.Token));
-            harness.Fixture.ReleaseStackTraceResponse();
+            admission.Release();
+            admission = null;
+            Assert.Same(disposing.Task, await Task.WhenAny(disposing.Task, stop).WaitAsync(deadline.Token));
+            releaseDisposal.TrySetResult();
             var outer = await stop;
             var result = await Call("runtime_smoke_get_result", new() { ["run_id"] = runId });
             Assert.True((bool?)result["data"]?["final"], result.ToJsonString());
             var cleanup = Assert.IsType<JsonObject>(result["data"]?["cleanup"]);
             Assert.Null(cleanup["debug_stop"]);
-            var caseFailure = Assert.Single(Assert.IsType<JsonArray>(cleanup["failures"]).OfType<JsonObject>(),
-                row => (string?)row["kind"] == "case.cleanup");
-            Assert.Equal("owned-case", (string?)caseFailure?["case_id"]);
+            var caseFailures = Assert.IsType<JsonArray>(cleanup["failures"]).OfType<JsonObject>()
+                .Where(row => (string?)row["kind"] == "case.cleanup").ToArray();
+            Assert.True(caseFailures.Length == 1, result.ToJsonString());
+            var caseFailure = caseFailures[0];
+            Assert.Equal("owned-case", (string?)caseFailure["case_id"]);
             var failure = Assert.Single(Assert.IsType<JsonArray>(caseFailure?["failures"]));
             Assert.Equal("debug.stop", (string?)failure?["kind"]);
             Assert.Equal("graceful", (string?)failure?["result"]?["mode"]);
@@ -2067,6 +2087,7 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(1, Volatile.Read(ref disposeAttempts));
             Assert.Same(slot, harness.OwnedSlot(original));
             var transcript = await harness.Fixture.ReadTranscriptAsync();
+            Assert.DoesNotContain(transcript, entry => entry.Kind == "request" && entry.Command == "evaluate");
             Assert.Single(transcript, entry => entry.Kind == "request" && entry.Command == "launch");
             Assert.Single(transcript, entry => entry.Kind == "request" && entry.Command == "disconnect");
             var foreign = await Call("stop_debug", new(), "foreign-owner");
@@ -2080,6 +2101,8 @@ public sealed class RegistryShutdownContractTests
         }
         finally
         {
+            admission?.Release();
+            releaseDisposal.TrySetResult();
             harness.Fixture.ReleaseStackTraceResponse();
             if (stop is not null) await Record.ExceptionAsync(async () => await stop);
         }
