@@ -110,6 +110,21 @@ internal sealed class PromptGridScene
         };
     }
 
+    private Task<JsonObject>? _pointRead;
+
+    internal async Task<JsonObject?> SamplePointAsync(nint hwnd)
+    {
+        if (TargetContainer() is not { } row || !ReferenceEquals(row.Item, _target) || !VisibleInViewport(row))
+            return null;
+        if (_pointRead is { IsCompleted: false })
+            return new JsonObject { ["status"] = "previous-read-pending" };
+        string rowId = _target.AutomationId;
+        // UI Automation must query the fixture off the dispatcher it is reading.
+        _pointRead = Task.Run(() => PromptGridPointObservation.Read(hwnd, GridId, rowId));
+        try { return await _pointRead.WaitAsync(TimeSpan.FromSeconds(3)); }
+        catch (TimeoutException) { return new JsonObject { ["status"] = "timed-out" }; }
+    }
+
     private DataGridRow? TargetContainer() => _grid.ItemContainerGenerator.ContainerFromItem(_target) as DataGridRow;
 
     private int ItemId(GridItem item)

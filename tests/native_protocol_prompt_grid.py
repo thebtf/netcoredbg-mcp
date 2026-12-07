@@ -174,6 +174,7 @@ def replay(frames, samples, processes, retirement, program, oracle_dir):
             and exact_json(after["targetPointerDown"], {"packetSeq": down["seq"], "itemId": row["itemId"],
                                                         "containerId": row["containerId"]}),
             "signed button input did not reach the original row container")
+    observed_hit = _point_hit(own[1].get("promptGridPoint"), identity, clicked.body, point[:2])
     require(type(retirement["frameCount"]) is int and positions[-1] < retirement["frameCount"] <= len(frames)
             and exact_json(retirement["target"], {"pid": identity[0], "processStartTicks": identity[1],
                                                    "hwnd": identity[2]})
@@ -184,4 +185,33 @@ def replay(frames, samples, processes, retirement, program, oracle_dir):
             and _in_inventory(processes["decoy"], decoy), "cleanup did not drain the original lifetimes naturally")
     return {"bindings": [{**step, "toolRequestId": call.request["id"]}
                          for step, call in zip(bindings, (realized, clicked), strict=True)],
-            "row": row, "signedPackets": packets, "stopRequestId": stop.request["id"]}
+            "row": row, "observedHit": observed_hit, "signedPackets": packets, "stopRequestId": stop.request["id"]}
+
+
+def _point_hit(sample, identity, clicked, point):
+    require(isinstance(sample, dict) and sample.get("status") == "observed"
+            and sample.get("source") in ("provider", "bounds-center")
+            and exact_json(sample.get("point"), {"x": point[0], "y": point[1]})
+            and exact_json(sample.get("nativeReceiver"), {"hwnd": int(identity[2]), "pid": identity[0]})
+            and (clicked.get("x"), clicked.get("y")) == point,
+            "independent UIA observation does not match the signed click point and original receiver")
+    ancestry = sample["rawHitAncestry"]
+    row, grid, root = (sample[key] for key in ("row", "grid", "root"))
+    require(1 <= len(ancestry) <= 16 and all(node["runtimeId"] for node in [row, grid, root, *ancestry])
+            and ancestry[-1]["runtimeId"] == root["runtimeId"], "UIA hit ancestry does not reach the original root")
+    hit = ancestry[0]
+    if hit["runtimeId"] == row["runtimeId"]:
+        return "exact-row"
+
+    def contains(node):
+        rect = node["bounds"]
+        return rect["x"] <= point[0] < rect["x"] + rect["width"] and rect["y"] <= point[1] < rect["y"] + rect["height"]
+
+    require(len(ancestry) >= 4 and ancestry[1]["runtimeId"] == row["runtimeId"]
+            and ancestry[2]["runtimeId"] == grid["runtimeId"]
+            and sample["rowParent"] == sample.get("selectionContainer") == sample.get("containingGrid") == grid["runtimeId"]
+            and (hit["kind"], hit["class"], hit["framework"]) == ("Custom", "DataGridCell", "WPF")
+            and sample.get("providerRow") == INDEX < sample["gridRows"]
+            and type(sample.get("providerColumn")) is int and 0 <= sample["providerColumn"] < sample["gridColumns"]
+            and all(contains(node) for node in (row, grid, hit)), "UIA hit is not a direct provider cell of the original row")
+    return "direct-provider-cell"

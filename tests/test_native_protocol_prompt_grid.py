@@ -73,6 +73,15 @@ def recorded_grid(tmp_path):
         owned = {**window(21, 200, "1001", seq, **effects), "schemaVersion": 1, "phase": "main", "rejections": [],
                  "markerNames": MARKERS, "markerAutomationId": MARKER_ID, "rootAutomationId": ROOT_ID,
                  "windows": [main], "markers": [{**marker, "windowRole": "main"}]}
+        if effects.get("target_visible"):
+            rect = {"x": 180, "y": 290, "width": 120, "height": 20}
+            root, grid, row, cell = ({"runtimeId": [4, i], "bounds": rect} for i in range(1, 5))
+            cell.update(kind="Custom", framework="WPF", **{"class": "DataGridCell"})
+            owned["promptGridPoint"] = {"status": "observed", "source": "provider", "point": {"x": 200, "y": 300},
+                                        "nativeReceiver": {"hwnd": 1001, "pid": 21}, "root": root, "grid": grid,
+                                        "row": row, "rawHitAncestry": [cell, row, grid, root], "rowParent": [4, 2],
+                                        "selectionContainer": [4, 2], "containingGrid": [4, 2], "providerRow": 150,
+                                        "providerColumn": 0, "gridRows": 160, "gridColumns": 1}
         foreign = {**window(31, 100, "1002", seq), "sampledSeq": seq,
                    "events": {"activated": 0, "focus": 0, "key": 0, "mouse": 0, "invoke": 0},
                    "childEvents": {"focus": 0, "mouse": 0}}
@@ -90,7 +99,7 @@ def recorded_grid(tmp_path):
                                            "value": "CueDataGrid_Row_150"}, {"realized": True,
          "element_id": "CueDataGrid_Row_150", "bounding_rect": {"x": 180, "y": 290, "width": 120, "height": 20}})
     sample("before-click", 2, target_visible=True)
-    tool(5, "ui_click", {"automation_id": "CueDataGrid_Row_150"}, {"clicked": True})
+    tool(5, "ui_click", {"automation_id": "CueDataGrid_Row_150"}, {"clicked": True, "x": 200, "y": 300})
     sample("before-stop", 3, target_visible=True, clicked=True)
     tool(6, "stop_debug", {}, {"success": True}, state="idle")
     clean = {"exit_code": 0, "forced": False, "remaining_observed_processes": 0}
@@ -107,6 +116,7 @@ def test_exact_grid_example_binds_wire_row_packets_and_cleanup(recorded_grid):
     assert [(step["promptRequestId"], step["toolRequestId"]) for step in result["bindings"]] == [(2, 4), (2, 5)]
     assert result["row"]["automationId"] == "CueDataGrid_Row_150"
     assert result["row"]["itemId"] == 151
+    assert result["observedHit"] == "direct-provider-cell"
     assert [packet["kind"] for packet in result["signedPackets"]] == ["left-down", "left-up"]
     assert result["stopRequestId"] == 6
 
@@ -138,6 +148,11 @@ def test_grid_oracle_refuses_unpublished_receiver_sample(tmp_path, recorded_grid
     ((1, 2, "observation", "pointer", "packets", 0, "signature"), 0, "did not reach the original row"),
     ((1, 2, "observation", "pointer", "packets", 0, "kind"), "move", "missing physical click packet pair"),
     ((1, 2, "decoy", "virtualGrid", "selectionChanges"), 1, "decoy grid received an action"),
+    ((1, 1, "observation", "promptGridPoint", "point", "x"), 201, "does not match the signed click point"),
+    ((1, 1, "observation", "promptGridPoint", "nativeReceiver", "hwnd"), 1002, "does not match the signed click point"),
+    ((1, 1, "observation", "promptGridPoint", "containingGrid"), [4, 5], "not a direct provider cell"),
+    ((1, 1, "observation", "promptGridPoint", "providerRow"), 149, "not a direct provider cell"),
+    ((1, 1, "observation", "promptGridPoint", "rawHitAncestry", 0, "class"), "TextBlock", "not a direct provider cell"),
     ((1, 1, "frameCount"), 3, "outside its original request bracket"),
     ((2, "peer", "inventory", 0, "birth"), 201.0, "did not drain the original lifetimes"),
     ((3, "targetAlive"), True, "did not retire the target before MCP EOF"),

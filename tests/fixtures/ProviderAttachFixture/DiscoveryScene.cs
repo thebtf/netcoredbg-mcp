@@ -388,9 +388,12 @@ internal sealed class DiscoveryScene
         return window;
     }
 
-    private void OnTick(object? sender, EventArgs e)
+    private bool _samplingPromptGrid;
+    private System.Text.Json.Nodes.JsonObject? _promptGridPoint;
+
+    private async void OnTick(object? sender, EventArgs e)
     {
-        if (_exitRequested)
+        if (_exitRequested || _samplingPromptGrid)
             return;
 
         var decoy = _decoy is not null;
@@ -399,6 +402,17 @@ internal sealed class DiscoveryScene
         {
             Publish();
             return;
+        }
+
+        if (!decoy && _promptGrid is not null && command.Action == DiscoveryContract.PromptGridSample &&
+            _mainHandle is { } handle && long.TryParse(handle, out long hwnd))
+        {
+            _samplingPromptGrid = true;
+            try
+            {
+                _promptGridPoint = await _promptGrid.SamplePointAsync((nint)hwnd);
+            }
+            finally { _samplingPromptGrid = false; }
         }
 
         _sequence = command.Sequence;
@@ -870,6 +884,7 @@ internal sealed class DiscoveryScene
         if (_promptGrid is not null && _pointer is not null && !_exitRequested)
         {
             observation["virtualGrid"] = _promptGrid.Observe();
+            observation["promptGridPoint"] = _promptGridPoint?.DeepClone();
             var pointer = _pointer.Snapshot();
             pointer["seq"] = _sequence;
             observation["pointer"] = pointer;
