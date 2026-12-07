@@ -7725,17 +7725,96 @@ public sealed class ModernProtocolContractTests
             }), startupTimeout: TimeSpan.FromSeconds(10));
         var owner = new JsonObject { ["muxSessionId"] = "state-reader-failure-owner" };
         Assert.True((await LegacyConsoleCallAsync(driver, "start_debug", new JsonObject { ["program"] = driver.InertProgramPath, ["pre_build"] = false }, owner))["data"]?["success"]?.GetValue<bool>());
+        Exception? eofFailure = null;
         try
         {
             _ = await ReadLegacyStateResourceAsync(driver, "state-before-reader-failure");
             _ = ModernMcpProcessDriver.RequireResult(await driver.SendRawRequestAsync("resources/subscribe",
                 new JsonObject { ["uri"] = "debug://state" }, new RequestId("state-reader-failure-subscribe")));
-            Assert.NotNull((await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner))["error"]);
-            Assert.True(await notifications.WaitAsync(TimeSpan.FromSeconds(5)), "A reader failure must invalidate the current subscribed state.");
-            var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await ReadLegacyStateResourceAsync(driver, "state-after-reader-failure"));
-            Assert.Equal(McpErrorCode.InvalidRequest, error.ErrorCode);
+            var witness = OperatingSystem.IsLinux() && mode == "eof" ? await CaptureLinuxEofWitnessAsync(driver) : null;
+            var notificationObserved = false;
+            try
+            {
+                Assert.NotNull((await LegacyConsoleCallAsync(driver, "get_threads", new JsonObject(), owner))["error"]);
+                notificationObserved = await notifications.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(notificationObserved, "A reader failure must invalidate the current subscribed state.");
+                var error = await Assert.ThrowsAsync<McpProtocolException>(async () => await ReadLegacyStateResourceAsync(driver, "state-after-reader-failure"));
+                Assert.Equal(McpErrorCode.InvalidRequest, error.ErrorCode);
+            }
+            catch (Exception failure) when (witness is not null)
+            {
+                var notified = notificationObserved || notifications.CurrentCount > 0;
+                var processes = witness.DescribeProcesses();
+                var transcript = await driver.ReadFixtureTranscriptAsync();
+                var wire = transcript.Where(static entry => entry.Kind == "threads-eof" ||
+                    (entry.Kind == "request" && entry.Command == "threads"))
+                    .Select(static entry => $"{entry.Kind}:{entry.Sequence}");
+                string state;
+                try
+                {
+                    _ = await ReadLegacyStateResourceAsync(driver, "state-eof-diagnostic");
+                    state = "readable";
+                }
+                catch (McpProtocolException error) { state = $"MCP error {error.ErrorCode}"; }
+                catch (Exception error) { state = error.GetType().Name; }
+                eofFailure = new InvalidOperationException(
+                    $"Linux DAP EOF evidence: fixture [{string.Join(", ", wire)}]; state notification observed {notified}; " +
+                    $"state {state}; {processes}", failure);
+            }
         }
-        finally { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+        finally
+        {
+            try { await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner); }
+            catch (Exception cleanupFailure) when (eofFailure is not null) { throw new AggregateException(eofFailure, cleanupFailure); }
+        }
+        if (eofFailure is not null) throw eofFailure;
+    }
+
+    private static async Task<LinuxEofWitness> CaptureLinuxEofWitnessAsync(ModernMcpProcessDriver driver)
+    {
+        var transcript = await driver.ReadFixtureTranscriptAsync();
+        var startup = Assert.Single(transcript, static entry => entry.Kind == "startup");
+        var adapter = Assert.IsType<int>(startup.ProcessId);
+        var guardian = LinuxEofWitness.ParentOf(adapter);
+        return new LinuxEofWitness(adapter, guardian, guardian is { } pid ? LinuxEofWitness.ParentOf(pid) : null,
+            LinuxEofWitness.ReadProc(() => new FileInfo($"/proc/{adapter}/fd/1").LinkTarget));
+    }
+
+    private sealed record LinuxEofWitness(int Adapter, int? Guardian, int? Server, string? OutputPipe)
+    {
+        internal string DescribeProcesses() =>
+            $"adapter stdout before threads {OutputPipe ?? "unknown"}; {Describe("adapter", Adapter)}; " +
+            $"{Describe("guardian", Guardian)}; {Describe("MCP server", Server)}";
+
+        private string Describe(string role, int? pid)
+        {
+            if (pid is null) return $"{role} PID unavailable";
+            var state = ReadProc(() => File.ReadLines($"/proc/{pid}/status")
+                .FirstOrDefault(static line => line.StartsWith("State:", StringComparison.Ordinal)));
+            var holders = OutputPipe is null ? null : ReadProc(() => string.Join(", ", Directory.EnumerateFileSystemEntries($"/proc/{pid}/fd")
+                .Where(path => ReadProc(() => new FileInfo(path).LinkTarget) == OutputPipe)
+                .Select(path =>
+                {
+                    var fd = Path.GetFileName(path);
+                    var flags = ReadProc(() => File.ReadLines($"/proc/{pid}/fdinfo/{fd}")
+                        .FirstOrDefault(static line => line.StartsWith("flags:", StringComparison.Ordinal)));
+                    return $"fd {fd} {flags ?? "flags unavailable"}";
+                })));
+            return $"{role} {pid} {state ?? "state unavailable"}, matching fds [{holders ?? "unavailable"}]";
+        }
+
+        internal static int? ParentOf(int pid)
+        {
+            var parent = ReadProc(() => File.ReadLines($"/proc/{pid}/status")
+                .FirstOrDefault(static line => line.StartsWith("PPid:", StringComparison.Ordinal)));
+            return parent is not null && int.TryParse(parent.AsSpan(5), out var result) && result > 0 ? result : null;
+        }
+
+        internal static string? ReadProc(Func<string?> read)
+        {
+            try { return read(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+        }
     }
 
     [Fact]
