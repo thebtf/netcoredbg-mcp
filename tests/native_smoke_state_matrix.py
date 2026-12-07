@@ -457,6 +457,7 @@ CANCEL_WAIT_MS = 8000
 NS_PER_MS = 1_000_000
 WORKER_ARGUMENT = "--linux-file-observation-worker"
 IN_ACCESS, IN_CLOSE_NOWRITE = 0x1, 0x10
+IN_OPEN = 0x20
 IN_MODIFY, IN_CLOSE_WRITE, IN_DELETE_SELF, IN_MOVE_SELF = 0x2, 0x8, 0x400, 0x800
 INOTIFY_MASK = IN_ACCESS | IN_CLOSE_NOWRITE | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF
 INOTIFY_EVENT = struct.Struct("=iIII")
@@ -541,14 +542,14 @@ def stopped_result(data: dict, run_id: str) -> bool:
             and not cleanup.get("pending_file_worker"))
 
 
-def receiver_events(receiver: dict) -> list[tuple[int, int]]:
+def receiver_events(receiver: dict, *, masks: frozenset[int] = frozenset({IN_ACCESS, IN_CLOSE_NOWRITE})) -> list[tuple[int, int]]:
     events = []
     for read in receiver["reads"]:
         raw = bytes.fromhex(read["bytes"])
         smoke.require(len(raw) % INOTIFY_EVENT.size == 0, "incomplete file receiver event")
         for watch, mask, cookie, length in INOTIFY_EVENT.iter_unpack(raw):
             smoke.require(watch == receiver["watch"] and length == cookie == 0
-                          and mask in {IN_ACCESS, IN_CLOSE_NOWRITE}, "invalid file receiver event or lost watch")
+                          and mask in masks, "invalid file receiver event or lost watch")
             events.append((read["atNs"], mask))
     return events
 
@@ -636,13 +637,13 @@ def cancel_errors(frames: list[dict], row: dict, marker: PurePath, recovery: Pur
 
 
 @contextmanager
-def watch_file(marker: Path, receiver: dict):
+def watch_file(marker: Path, receiver: dict, *, mask: int = INOTIFY_MASK):
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.inotify_init1(getattr(os, "O_NONBLOCK") | getattr(os, "O_CLOEXEC"))
     if fd < 0:
         raise OSError(ctypes.get_errno(), "cannot open inotify file receiver")
     try:
-        watch = libc.inotify_add_watch(fd, os.fsencode(marker), INOTIFY_MASK)
+        watch = libc.inotify_add_watch(fd, os.fsencode(marker), mask)
         if watch < 0:
             raise OSError(ctypes.get_errno(), "cannot watch cancellation marker")
         receiver.update(path=str(marker), watch=watch, reads=[])
@@ -1428,6 +1429,27 @@ def watch_relative_payloads(paths: dict[str, Path], observations: dict):
         yield poll
 
 
+@contextmanager
+def watch_owned_settle_opens(paths: dict[str, Path], observations: dict):
+    with ExitStack() as stack:
+        fds = {phase: stack.enter_context(watch_file(path, observations.setdefault(phase, {}), mask=IN_OPEN))
+               for phase, path in paths.items()}
+        opened = set()
+
+        def poll() -> list[str]:
+            for phase, fd in fds.items():
+                started = time.monotonic_ns()
+                receiver = observations[phase]
+                read_receiver(fd, receiver)
+                read = receiver["reads"][-1]
+                read["startedNs"] = started
+                if receiver_events({"watch": receiver["watch"], "reads": [read]}, masks=frozenset({IN_OPEN})):
+                    opened.add(phase)
+            return sorted(opened)
+
+        yield poll
+
+
 async def exercise_relative_probe(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
     evidence.mkdir()
     target = project / RELATIVE_MARKER.format(group="enter_commit", route="enter")
@@ -1506,7 +1528,7 @@ def settle_contract_plan(mode: str, paths: dict[str, Path], trace_id: str) -> di
             "cases": [{"id": mode, "transitions": [transition]}]}
 
 
-def verify_settle_contract(side: str, mode: str, plan: dict, row: dict) -> str:
+def verify_settle_contract(side: str, mode: str, plan: dict, row: dict, *, linux: bool = False) -> str:
     validation, admission = row["validation"], row["admission"]
     dispatch, finished = row["dispatchNs"], row["finishedNs"]
     first_open = row["firstOpenNs"]
@@ -1546,6 +1568,15 @@ def verify_settle_contract(side: str, mode: str, plan: dict, row: dict) -> str:
         if phase not in phases:
             continue
         probe, = transition["probes"][phase]
+        if owned and linux:
+            receiver = row["fileObservations"][phase]
+            opens = receiver_events(receiver, masks=frozenset({IN_OPEN}))
+            smoke.require(opens and smoke.same_path(receiver["path"], marker["path"])
+                          and dispatch <= opens[0][0] <= first_open[phase], "missing actual Linux file-open witness")
+            if phase == "after":
+                last_negative = row.get("lastNoOpenNs", {}).get(phase, -1)
+                smoke.require(any(not read["bytes"] and last_negative <= read["startedNs"] <= read["atNs"] < opens[0][0]
+                                  for read in receiver["reads"]), "missing original negative Linux file-open sample")
         smoke.require(dispatch <= first_open[phase] <= finished and probe["status"] == "PASS"
                       and probe["kind"] == "file.json" and probe["jsonpath"] == marker["jsonpath"]
                       and smoke.same_path(probe["resolved_path"], marker["path"])
@@ -1591,7 +1622,9 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
     first_open = row["firstOpenNs"] = {}
     last_closed = row["lastNoOpenNs"] = {}
     observations = row["fileObservations"] = {}
-    with watch_relative_payloads(paths, observations) as poll:
+    linux = os.name != "nt"
+    watch = watch_owned_settle_opens if linux and mode == OWNED_TRACEPOINT_SETTLE else watch_relative_payloads
+    with watch(paths, observations) as poll:
         def sample() -> list[str]:
             checked = time.monotonic_ns()
             opened = poll()
@@ -1670,7 +1703,7 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
             for outcome in await asyncio.gather(watcher, return_exceptions=True):
                 if isinstance(outcome, Exception):
                     raise outcome
-    row["verdict"] = verify_settle_contract(side, mode, plan, row)
+    row["verdict"] = verify_settle_contract(side, mode, plan, row, linux=linux)
 
 
 class SettleTraceWire:

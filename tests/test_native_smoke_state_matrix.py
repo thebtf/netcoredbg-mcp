@@ -12,13 +12,16 @@ import pytest
 from tests import native_smoke_state_matrix as matrix
 
 
-@pytest.mark.parametrize(("last_closed_ns", "observed_after_ns", "ordered"), [
-    (700_000_000, 800_000_000, False),
-    (900_000_000, 1_200_000_000, False),
-    (1_000_000_000, 1_200_000_000, False),
-    (1_100_000_000, 1_200_000_000, True),
+@pytest.mark.parametrize(("last_closed_ns", "observed_after_ns", "linux_event", "ordered"), [
+    (700_000_000, 800_000_000, None, False),
+    (900_000_000, 1_200_000_000, None, False),
+    (1_000_000_000, 1_200_000_000, None, False),
+    (1_100_000_000, 1_200_000_000, None, True),
+    (1_100_000_000, 1_200_000_000, matrix.IN_ACCESS, False),
+    (900_000_000, 1_200_000_000, matrix.IN_OPEN, False),
+    (1_100_000_000, 1_200_000_000, matrix.IN_OPEN, True),
 ])
-def test_owned_settle_requires_after_open_interval_after_recorded_hit(last_closed_ns, observed_after_ns, ordered):
+def test_owned_settle_requires_after_open_interval_after_recorded_hit(last_closed_ns, observed_after_ns, linux_event, ordered):
     mode, trace_id, run_id = matrix.OWNED_TRACEPOINT_SETTLE, "tp-original", "original-run"
     paths = {phase: Path(f"{phase}.json") for phase in ("before", "after")}
     plan = matrix.settle_contract_plan(mode, paths, trace_id)
@@ -44,11 +47,19 @@ def test_owned_settle_requires_after_open_interval_after_recorded_hit(last_close
                      "delta": {"entries": [{"tracepoint_id": trace_id, "timestamp": 1.0}]}},
            "durableResult": {"run_id": run_id, "final": True, "status": "PASS", "action_count": 1,
                              "cleanup": {"status": "PASS"}, "cases": [case]}}
+    if linux_event is not None:
+        row["fileObservations"] = {
+            phase: {"path": str(paths[phase]), "watch": 1, "reads": [
+                {"startedNs": last_closed_ns if phase == "after" else 150_000_000,
+                 "atNs": last_closed_ns if phase == "after" else 150_000_000, "bytes": ""},
+                {"atNs": row["firstOpenNs"][phase], "bytes": matrix.INOTIFY_EVENT.pack(1, linux_event, 0, 0).hex()},
+            ]} for phase in paths
+        }
     if not ordered:
-        with pytest.raises(ValueError, match="after witness .*follow(?:ed)? the exact owned hit"):
-            matrix.verify_settle_contract("candidate", mode, plan, row)
+        with pytest.raises(ValueError, match="after witness .*follow(?:ed)? the exact owned hit|invalid file receiver event"):
+            matrix.verify_settle_contract("candidate", mode, plan, row, linux=linux_event is not None)
     else:
-        assert matrix.verify_settle_contract("candidate", mode, plan, row) == "NATIVE_OWNED_TRACEPOINT_HIT"
+        assert matrix.verify_settle_contract("candidate", mode, plan, row, linux=linux_event is not None) == "NATIVE_OWNED_TRACEPOINT_HIT"
 
 
 @pytest.mark.parametrize("scenario", [None, "co-sampled-boundary", "wrong-run", "no-reads", "skipped-action-wait",

@@ -828,9 +828,11 @@ def replay_state(folder, observation, platform, scenario, side):
             else:
                 phases = ("before", "after")
                 witnesses = {phase: capture.load(directory / f"{label}-{phase}.json")["witness"] for phase in phases}
-                require(watch_names(row) == row["firstOpenNs"].keys(), "settle open records differ from the receiver")
+                linux = platform == "linux-x64"
+                if not (linux and label == state.OWNED_TRACEPOINT_SETTLE):
+                    require(watch_names(row) == row["firstOpenNs"].keys(), "settle open records differ from the receiver")
                 checked = {**row, "admission": admitted, "durableResult": result, "runId": run_id, "witnesses": witnesses}
-                require(state.verify_settle_contract(side, label, plan, checked) == state.SETTLE_EXPECTED[label][side],
+                require(state.verify_settle_contract(side, label, plan, checked, linux=linux) == state.SETTLE_EXPECTED[label][side],
                         "wrong original settle outcome")
                 if label == state.OWNED_TRACEPOINT_SETTLE:
                     replay_trace_journal(directory, row["trace"], wire)

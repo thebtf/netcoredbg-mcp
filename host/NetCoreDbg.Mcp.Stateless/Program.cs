@@ -599,10 +599,10 @@ internal static partial class Program
 
         private enum LegacyTraceAttemptState { Pending, Recorded, Abandoned, Unknown }
 
-        private sealed class LegacyTraceAttempt(LegacyTracepoint point, LegacyTraceHitScope scope, bool tracksSmoke)
+        private sealed class LegacyTraceAttempt(LegacyTracepoint point, LegacyTraceHitScope? scope)
         {
             internal LegacyTracepoint Point { get; } = point;
-            internal LegacyTraceHitScope Scope { get; } = scope;
+            internal LegacyTraceHitScope? Scope { get; } = scope;
             internal string? Value { get; set; }
             internal LegacyRuntimeSmokeTraceHit Failure { get; set; }
             internal LegacyTraceAttemptState State { get; private set; }
@@ -611,7 +611,7 @@ internal static partial class Program
             {
                 if (State != LegacyTraceAttemptState.Pending) return;
                 State = state;
-                if (!tracksSmoke || state == LegacyTraceAttemptState.Unknown || Point.SmokeHits.Scope != Scope) return;
+                if (Scope is null || state == LegacyTraceAttemptState.Unknown || Point.SmokeHits.Scope != Scope) return;
                 var hits = Point.SmokeHits;
                 Point.SmokeHits = state == LegacyTraceAttemptState.Recorded
                     ? hits with { Pending = hits.Pending - 1, Recorded = hits.Recorded + 1,
@@ -2799,6 +2799,7 @@ internal static partial class Program
                     _legacyTraceRevision++;
                     traceResumeRevision = _legacyTracePauseRevision;
                 }
+                LegacyTraceExecution? legacyExecution = name == ContinueExecution ? new(_legacySessionGeneration, muxId) : null;
                 _legacyGate.Release();
                 gateHeld = false;
                 if (name == ApplyCodeChange)
@@ -2851,7 +2852,7 @@ internal static partial class Program
                     StepInto => StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Into, cancellationToken, legacyStop, onAcknowledged),
                     StepOut => StepAsync(request, context.JsonRpcRequest.Id, DapStepKind.Out, cancellationToken, legacyStop, onAcknowledged),
                     ContinueExecution => ContinueAsync(request, context.JsonRpcRequest.Id, cancellationToken, legacyStop,
-                        traceResumePending, traceResumeRevision, onAcknowledged),
+                        traceResumePending, traceResumeRevision, onAcknowledged, legacyExecution),
                     _ => default,
                 };
                 var result = legacyStop is not null
@@ -3236,7 +3237,7 @@ internal static partial class Program
         }
 
         private async Task<(DapContinueResult? Next, bool Unknown)> ProcessLegacyTraceAsync(long generation,
-            DapExecutionStop? requestedStop = null, CancellationToken traceToken = default)
+            DapExecutionStop? requestedStop = null, CancellationToken traceToken = default, LegacyTraceExecution? execution = null)
         {
             NetCoreDbgSession? session = null;
             SessionSlot? slot = null;
@@ -3247,8 +3248,7 @@ internal static partial class Program
             var revision = 0L;
             var counted = false;
             var close = false;
-            string? executionOwner = null;
-            var hasExecutionOwner = false;
+            LegacyTraceStopEvidence? stopEvidence = null;
             LegacyTraceAttempt[]? attempts = null;
             var callerClassifies = requestedStop is not null;
             var diagnostic = callerClassifies && LegacyTraceDiagnostics?.IsEnabled(LogLevel.Debug) == true
@@ -3286,8 +3286,7 @@ internal static partial class Program
                             threadId = thread;
                             context = stopped.Context;
                             revision = _legacyTraceRevision;
-                            executionOwner = _legacyOwner;
-                            hasExecutionOwner = _legacyHasOwner;
+                            stopEvidence = stopped.Evidence;
                             _legacyTraceLastContext = context;
                             _legacyCompositeEvaluations++;
                             counted = true;
@@ -3355,15 +3354,28 @@ internal static partial class Program
                             mayContinue = false;
                         else condition = user.Condition;
                     }
+                    LegacyBreakpointObservation? hitBinding = null;
+                    if (execution is { } admitted && stopEvidence is { } evidence && evidence.Execution == admitted)
+                    {
+                        foreach (var binding in evidence.Breakpoints)
+                        {
+                            if (binding.Removed || !_legacyBreakpointPathComparer.Equals(binding.File, file)
+                                || (binding.DapLine ?? binding.Line) != frame.Line) continue;
+                            if (hitBinding is not null) { hitBinding = null; break; }
+                            hitBinding = binding;
+                        }
+                    }
                     attempts = new LegacyTraceAttempt[points.Length];
                     for (int index = 0; index < points.Length; index++)
                     {
                         var point = points[index];
                         point.HitCount++;
-                        var scope = point.HitScope(generation, executionOwner);
-                        var tracksSmoke = hasExecutionOwner && point.Caller == executionOwner;
-                        attempts[index] = new LegacyTraceAttempt(point, scope, tracksSmoke);
-                        if (!tracksSmoke) continue;
+                        LegacyTraceHitScope? scope = hitBinding is { Verified: true, Id: not null } hit && execution is { } origin
+                            && hit.Line == point.Line && hit.Incarnation == point.ObservedIncarnation
+                            && hit.Id == point.BreakpointId && hit.DapLine == point.DapLine && point.Caller == origin.Owner
+                            ? point.HitScope(origin.Generation, origin.Owner) : null;
+                        attempts[index] = new LegacyTraceAttempt(point, scope);
+                        if (scope is null) continue;
                         var hits = point.SmokeHits.Scope == scope ? point.SmokeHits : new LegacySmokeTraceHits(scope, 0, 0, default);
                         point.SmokeHits = hits with { Pending = hits.Pending + 1 };
                     }
@@ -3427,7 +3439,7 @@ internal static partial class Program
                         {
                             var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                             TraceProgress("trace-only-resume");
-                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation, classifyLegacyTrace: callerClassifies);
+                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation, execution);
                             await admitted.Task.ConfigureAwait(false);
                         }
                         finally { _legacyBreakpointGate.Release(); }
@@ -3438,8 +3450,8 @@ internal static partial class Program
                         {
                             var point = attempt.Point;
                             if (!point.Armed || attempt.Value is not { } value) continue;
-                            var originalBinding = hasExecutionOwner && _legacyTracepoints.Contains(point)
-                                && point.HitScope(generation, executionOwner) == attempt.Scope
+                            var originalBinding = attempt.Scope is { } scope && _legacyTracepoints.Contains(point)
+                                && point.HitScope(generation, scope.ExecutionOwner) == scope
                                 && IsLegacyTraceSourceConfirmed(point.File) && LegacyTraceObservationCurrent(point)
                                 && session.LegacyBreakpointEventsComplete;
                             var entry = new LegacyTraceEntry(point.File, point.Line, point.Expression, value, threadId, point.Id)
@@ -3448,8 +3460,8 @@ internal static partial class Program
                             _legacyTraceLog.Enqueue(entry);
                             _legacyTraceAppendCount++;
                             // Readers hold the registry gate, so this timestamp bounds the completed append.
-                            entry.MarkPublished();
                             attempt.Finish(originalBinding ? LegacyTraceAttemptState.Recorded : LegacyTraceAttemptState.Abandoned);
+                            entry.MarkPublished();
                         }
                         return true;
                     });
@@ -8659,13 +8671,14 @@ internal static partial class Program
             }
         }
 
-        private async Task<long?> SettleLegacyContinueAdmissionAsync(NetCoreDbgSession session, DapContinueResult result,
+        private async Task<bool> SettleLegacyContinueAdmissionAsync(NetCoreDbgSession session, LegacyTraceExecution execution, DapContinueResult result,
             TaskCompletionSource<bool>? pending, long pauseRevision)
         {
             await _legacyGate.WaitAsync().ConfigureAwait(false);
             try
             {
-                var current = ReferenceEquals(_legacyBreakpointObserverSession, session) && !_legacyStopping;
+                var current = _legacySessionGeneration == execution.Generation
+                    && ReferenceEquals(_legacyBreakpointObserverSession, session) && !_legacyStopping;
                 if (pending is not null && ReferenceEquals(_legacyTraceResumePending, pending))
                 {
                     if (current && pauseRevision == _legacyTracePauseRevision
@@ -8675,12 +8688,12 @@ internal static partial class Program
                     _legacyTraceResumePending = null;
                     pending.TrySetResult(true);
                 }
-                return current && _legacyTracepoints.Any(static point => point.Armed) ? _legacySessionGeneration : null;
+                return current && _legacyTracepoints.Any(static point => point.Armed);
             }
             finally { _legacyGate.Release(); }
         }
 
-        private async Task<(DapContinueResult Outcome, bool Unknown)> FollowLegacyTraceContinuesAsync(long generation,
+        private async Task<(DapContinueResult Outcome, bool Unknown)> FollowLegacyTraceContinuesAsync(LegacyTraceExecution execution,
             NetCoreDbgSession session, DapContinueResult result, long started, CancellationToken operationToken)
         {
             var remaining = TimeSpan.FromSeconds(30) - Stopwatch.GetElapsedTime(started);
@@ -8693,7 +8706,7 @@ internal static partial class Program
                 bool unknown;
                 try
                 {
-                    (next, unknown) = await ProcessLegacyTraceAsync(generation, stop, deadline.Token).ConfigureAwait(false);
+                    (next, unknown) = await ProcessLegacyTraceAsync(execution.Generation, stop, deadline.Token, execution).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException exception) when (!operationToken.IsCancellationRequested && deadline.IsCancellationRequested)
                 {
@@ -8720,7 +8733,7 @@ internal static partial class Program
             CancellationToken cancellationToken,
             LegacyExecutionObservation? legacyStop = null,
             TaskCompletionSource<bool>? pendingResume = null,
-            long pauseRevision = 0, Action? onAcknowledged = null)
+            long pauseRevision = 0, Action? onAcknowledged = null, LegacyTraceExecution? legacyExecution = null)
         {
             if (!TryReadContinueArguments(request.Arguments, out var arguments))
             {
@@ -8754,14 +8767,14 @@ internal static partial class Program
 
                 var started = Stopwatch.GetTimestamp();
                 var continued = await session.ContinueForOptionalThreadAsync(arguments.ThreadId, operation.Token,
-                    classifyLegacyTrace: legacyStop is not null, onAcknowledged: onAcknowledged).ConfigureAwait(false);
+                    legacyExecution: legacyExecution, onAcknowledged: onAcknowledged).ConfigureAwait(false);
                 closeAfterLease = continued.RequiresDrain;
-                if (legacyStop is not null)
+                if (legacyExecution is { } admitted)
                 {
-                    var generation = await SettleLegacyContinueAdmissionAsync(session, continued, pendingResume, pauseRevision).ConfigureAwait(false);
-                    if (generation is { } ownerGeneration && continued is { Reason: "breakpoint", Stop: not null })
+                    var classifyTrace = await SettleLegacyContinueAdmissionAsync(session, admitted, continued, pendingResume, pauseRevision).ConfigureAwait(false);
+                    if (classifyTrace && continued is { Reason: "breakpoint", Stop: not null })
                     {
-                        var result = await FollowLegacyTraceContinuesAsync(ownerGeneration, session, continued, started,
+                        var result = await FollowLegacyTraceContinuesAsync(admitted, session, continued, started,
                             operation.Token).ConfigureAwait(false);
                         if (result.Unknown)
                         {

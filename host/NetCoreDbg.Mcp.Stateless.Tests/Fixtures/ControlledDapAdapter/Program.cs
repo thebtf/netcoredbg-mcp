@@ -2250,10 +2250,12 @@ internal sealed class ControlledDapAdapter
         await WritePauseStoppedEventAsync(sequence, cancellationToken);
     }
 
-    private async Task CompleteHeldContinueAcknowledgementAsync(int sequence, CancellationToken cancellationToken)
+    private async Task CompleteHeldContinueAcknowledgementAsync(int sequence, CancellationToken cancellationToken, int? stoppedThread = null)
     {
         await WaitForControlReleaseAsync(PauseControlPath("continue-response"), cancellationToken);
         await RecordAsync(new { kind = "continue-response-releasing", sequence }, cancellationToken);
+        if (stoppedThread is { } thread)
+            await WriteStoppedEventAsync(thread, allThreadsStopped: true, cancellationToken, reason: "breakpoint");
         await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
         await RecordAsync(new { kind = "continue-acknowledged", sequence }, cancellationToken);
     }
@@ -2302,6 +2304,14 @@ internal sealed class ControlledDapAdapter
                 await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
                 await RecordAsync(new { kind = "continue-acknowledged", sequence }, cancellationToken);
                 return false;
+            case "continue-hold-breakpoint":
+                await RecordAsync(new { kind = "trace-stop-gated", sequence }, cancellationToken);
+                _heldPauseControls.Add(CompleteHeldContinueAcknowledgementAsync(sequence, _lifecycleEventsCancellation.Token, threadId));
+                return false;
+            case "continue-breakpoint-hold-ack":
+                await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken,
+                    recordKind: "trace-stopped-before-ack", reason: "breakpoint");
+                goto case "continue-hold-ack";
             case "continue-hold-ack":
                 await RecordAsync(new { kind = "continue-response-gated", sequence }, cancellationToken);
                 _heldPauseControls.Add(CompleteHeldContinueAcknowledgementAsync(sequence, _lifecycleEventsCancellation.Token));
