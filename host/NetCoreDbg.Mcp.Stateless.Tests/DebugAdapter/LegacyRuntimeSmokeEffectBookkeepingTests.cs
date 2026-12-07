@@ -291,6 +291,79 @@ public sealed class LegacyRuntimeSmokeEffectBookkeepingTests
         Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    public async Task LegacyRuntimeSmoke_CaseMemoryThresholdRejectsAnObservationThatReturnsAfterDeadline(
+        bool inputConfidence, bool afterAction, bool withAfterProbe)
+    {
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v2", "budgets":{"max_elapsed_seconds":2},
+             "run_confidence":{"no_operator":true},
+             "cases":[{"transitions":[{"action":{"kind":"noop"},"settle":{"idle_ms":0},"probes":[]}]}]}
+            """)!;
+        if (withAfterProbe) plan["cases"]![0]!["transitions"]![0]!["probes"]!.AsArray().Add(Output("tail"));
+        var effect = NewEffect();
+        int samples = 0, releases = 0, afterProbes = 0;
+        var expired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task ReturnAfterDeadline(CancellationToken token)
+        {
+            using var registration = token.Register(() => expired.TrySetResult());
+            await expired.Task;
+        }
+        Func<int?, CancellationToken, ValueTask<(int, ulong, ulong, ulong?)?>> capture = async (_, token) =>
+        {
+            int sample = ++samples;
+            if (!inputConfidence && sample == (afterAction ? 2 : 1)) await ReturnAfterDeadline(token);
+            return (17, 70, 4_194_304UL * (ulong)sample, 2_097_152UL * (ulong)sample);
+        };
+        Func<string, string, bool, CancellationToken, Task<JsonObject>> window = async (_, _, after, token) =>
+        {
+            if (inputConfidence && after == afterAction) await ReturnAfterDeadline(token);
+            return new JsonObject { ["status"] = "PASS" };
+        };
+        Effect.GetProperty("ProcessMetric", Any)!.SetValue(effect, capture);
+        Effect.GetProperty("InputWindow", Any)!.SetValue(effect, window);
+        Effect.GetProperty("InputRelease", Any)!.SetValue(effect, new Func<ValueTask>(() =>
+        {
+            releases++;
+            return ValueTask.CompletedTask;
+        }));
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        Func<JsonObject, CancellationToken, Task<JsonObject>> observe = (_, _) =>
+        {
+            afterProbes++;
+            return Task.FromResult(new JsonObject { ["status"] = "PASS" });
+        };
+        var execution = (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, observe, "test", effect, CancellationToken.None])!;
+        var result = await execution.WaitAsync(TimeSpan.FromSeconds(15));
+
+        Assert.True(expired.Task.IsCompletedSuccessfully);
+        Assert.Equal("IMPASSE", (string?)result["status"]);
+        Assert.Equal("elapsed time budget exhausted", (string?)result["reason"]);
+        Assert.Equal(afterAction ? 1 : 0, (int?)result["action_count"]);
+        var row = Assert.Single(Assert.IsType<JsonArray>(result["cases"]));
+        var transition = Assert.Single(Assert.IsType<JsonArray>(row?["transitions"]));
+        Assert.Equal("IMPASSE", (string?)transition?["status"]);
+        var actions = Assert.IsType<JsonArray>(transition?["actions"]);
+        if (afterAction) Assert.Equal("PASS", (string?)Assert.Single(actions)?["status"]);
+        else Assert.Empty(actions);
+        Assert.Empty(Assert.IsType<JsonArray>(transition?["probes"]?["after"]));
+        Assert.Equal(0, afterProbes);
+        if (!inputConfidence)
+        {
+            Assert.Null(transition?["metrics"]?["working_set_delta_mb"]);
+            Assert.Equal("BLOCKED", (string?)transition?["metrics"]?["field_status"]?["working_set_delta_mb"]?["status"]);
+        }
+        else Assert.False((bool?)result["run_confidence"]?["product_verdict_allowed"]);
+        Assert.Equal("PASS", (string?)result["cleanup"]?["status"]);
+        Assert.Equal(1, releases);
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_OraclePackStopsBeforeDispatchingAfterAnUnknownEvaluation()
     {

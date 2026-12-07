@@ -301,8 +301,7 @@ internal static class LegacySmokeAppDiagnostics
                 {
                     string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(artifact, directory));
                     display = Path.IsPathRooted(artifact) ? full : Path.GetRelativePath(directory, full);
-                    using var file = root?.OpenFile(full, MaximumBytes);
-                    if (file is not null && file.Length <= MaximumBytes)
+                    if (root?.HasDiagnosticArtifact(full) == true)
                     {
                         existing.Add(display);
                         continue;

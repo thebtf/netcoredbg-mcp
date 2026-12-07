@@ -1022,8 +1022,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                             CheckDeadline();
                             if (inputWindow is not null)
                             {
-                                transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(
-                                    await inputWindow(Text(item.Data["id"]) ?? "", Text(transition.Data["id"]) ?? "", false, executionToken).ConfigureAwait(false));
+                                var window = await inputWindow(Text(item.Data["id"]) ?? "", Text(transition.Data["id"]) ?? "", false, executionToken).ConfigureAwait(false);
+                                CheckDeadline();
+                                transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(window);
                                 if (transitionConfidence["product_verdict_allowed"]?.GetValue<bool>() != true)
                                 {
                                     confidenceBlocked = LegacyRuntimeSmokeConfidence.BlockedDetails(transitionConfidence);
@@ -1035,12 +1036,13 @@ internal static class LegacyRuntimeSmokeFileRunner
                             if (beforeComplete && confidenceBlocked is null)
                             {
                                 var originalMemory = captureMemory is null ? null : await captureMemory(null, executionToken).ConfigureAwait(false);
+                                CheckDeadline();
                                 metricClock.Start();
                                 if (transition.Action is { } action)
                                 {
                                     var completed = await ExecuteHeadlessActionAsync(action, executionToken).ConfigureAwait(false);
-                                    CheckDeadline();
                                     actions.Add(completed);
+                                    CheckDeadline();
                                 }
                                 var settled = await ExecuteSettleAsync(transition.Settle, tracepoints, executionToken).ConfigureAwait(false);
                                 CheckDeadline();
@@ -1049,6 +1051,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 if (originalMemory is { } first)
                                 {
                                     var end = await captureMemory!(null, executionToken).ConfigureAwait(false);
+                                    CheckDeadline();
                                     if (end is { } last)
                                     {
                                         memory = first.Pid == last.Pid && first.Birth == last.Birth
@@ -1061,8 +1064,9 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 if (settled.Completed) await ObservePhaseAsync(transition.After, after, afterPhase: true).ConfigureAwait(false);
                                 if (inputWindow is not null && confidenceBlocked is null)
                                 {
-                                    transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(
-                                        await inputWindow(Text(item.Data["id"]) ?? "", Text(transition.Data["id"]) ?? "", true, executionToken).ConfigureAwait(false));
+                                    var window = await inputWindow(Text(item.Data["id"]) ?? "", Text(transition.Data["id"]) ?? "", true, executionToken).ConfigureAwait(false);
+                                    CheckDeadline();
+                                    transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(window);
                                     if (transitionConfidence["product_verdict_allowed"]?.GetValue<bool>() != true)
                                         confidenceBlocked = LegacyRuntimeSmokeConfidence.BlockedDetails(transitionConfidence);
                                 }
@@ -1075,6 +1079,13 @@ internal static class LegacyRuntimeSmokeFileRunner
                         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && DeadlineExpired())
                         {
                             timedOut = true;
+                            if (inputWindow is not null)
+                                transitionConfidence = LegacyRuntimeSmokeConfidence.FromWindow(new JsonObject
+                                {
+                                    ["status"] = "BLOCKED",
+                                    ["basis"] = "monitor_blocked",
+                                    ["reason"] = TimeoutReason(effect),
+                                });
                             if (!beforeComplete) before.Clear();
                             after.Clear();
                         }

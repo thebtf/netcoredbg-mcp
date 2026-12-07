@@ -589,10 +589,10 @@ internal sealed class NativeShimStage
         return (next, name);
     }
 
-    internal static SafeFileHandle? PinScopedDiagnosticFile(SafeFileHandle directory, string name)
+    internal static SafeFileHandle? PinScopedDiagnosticFile(SafeFileHandle directory, string name, bool exactName = true)
     {
         SafeFileHandle handle;
-        try { handle = OpenRelativeName(directory, name, 0x00100000 | 0x80, 1 | 2 | 4, 1, directory: false, exactName: true); }
+        try { handle = OpenRelativeName(directory, name, 0x00100000 | 0x80, 1 | 2 | 4, 1, directory: false, exactName: exactName); }
         catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 }) { return null; }
         try
         {

@@ -60,6 +60,20 @@ internal sealed class PinnedFrameSourceRoot(string prefix, SafeFileHandle direct
             : OpenDarwinSource(relative);
     }
 
+    internal bool HasDiagnosticArtifact(string full)
+    {
+        var relative = RelativeWorkspacePath(full);
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux())
+        {
+            using var source = OpenDarwinSource(relative);
+            return true;
+        }
+        using var identity = OperatingSystem.IsWindows()
+            ? NativeShimStage.PinScopedDiagnosticFile(directory, relative, exactName: false)
+            : LinuxRegularJsonFile.PinScopedDiagnosticFile(directory, relative);
+        return identity is not null;
+    }
+
     internal (FileStream? File, string Path, decimal Modified)? FindNewestDiagnostic(string full, Func<string, bool> matches,
         (decimal Modified, string Name)? since, int maximumBytes, bool open, CancellationToken token)
     {

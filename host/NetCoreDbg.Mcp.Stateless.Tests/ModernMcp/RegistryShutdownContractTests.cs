@@ -4649,6 +4649,23 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal(1, (int?)items[1]?["omitted_count"]);
 
         var probe = plan["cases"]![0]!["transitions"]![0]!["probes"]![0]!;
+        var largeArtifact = Path.Combine(root, "large-artifact.bin");
+        using (var artifact = File.Create(largeArtifact)) artifact.SetLength(16 * 1024 * 1024 + 1);
+        probe["artifacts"] = new JsonArray(largeArtifact);
+        var withLargeArtifact = await Observe(true);
+        Assert.Equal("PASS", (string?)withLargeArtifact?["status"]);
+        Assert.Equal(largeArtifact, (string?)Assert.Single(Assert.IsType<JsonArray>(withLargeArtifact?["value"]?["freshness"]?["artifacts"]?["existing"])));
+
+        var missingArtifact = Path.Combine(root, "missing-artifact.bin");
+        var outsideArtifact = Path.Combine(scratch, "outside-artifact.bin");
+        File.WriteAllText(outsideArtifact, "existing outside the configured project");
+        probe["artifacts"] = new JsonArray(missingArtifact, outsideArtifact);
+        var absentArtifacts = await Observe(true);
+        Assert.Equal("FAIL", (string?)absentArtifacts?["status"]);
+        Assert.Equal(new[] { missingArtifact, outsideArtifact },
+            Assert.IsType<JsonArray>(absentArtifacts?["value"]?["freshness"]?["artifacts"]?["missing"]).Select(item => (string?)item));
+        probe.AsObject().Remove("artifacts");
+
         var run = Content(await harness.CallLegacyAsync("runtime_smoke_run_probe",
             new JsonObject { ["probe"] = probe.DeepClone() }, "diagnostics-probe"));
         var id = Assert.IsType<string>((string?)run["data"]?["run_id"]);

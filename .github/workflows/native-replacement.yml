@@ -839,7 +839,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && (inputs.scope != 'qualification' || steps.output-archive.outcome != 'success')
         with:
-          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}${{ (inputs.scope == 'smoke-output-phases' || inputs.scope == 'smoke-launch-diagnostics') && '-output-stock' || '' }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 

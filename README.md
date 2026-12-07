@@ -1526,7 +1526,10 @@ Supported probes are `file.json`, `output.since`, `output.field`,
 `file.json`, `output.field`, or `output.since` sources. Each source counts
 toward the case's probe limit. File probes, tracepoints, process metrics, and
 oracle packs with only file sources support before and after phases. Output
-probes, oracle packs with output sources, and evaluation probes are after-only.
+comparisons, including expected matches and oracle packs with output sources,
+can run in the after phase. If you omit the phase for a `debug.evaluate` probe,
+it evaluates before and after the action and compares `expected` only after.
+Set `"phase": "after"` to evaluate only after the action.
 `app_diagnostics.wait_json` reads an explicit file under the resolved project
 root in either phase. It can wait for a JSONPath condition and compare reported
 freshness expectations with the owned debug session. Directory polling and

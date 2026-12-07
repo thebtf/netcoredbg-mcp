@@ -222,19 +222,26 @@ def test_replay_frozen_guard_forwards_live_source_without_replacing_lifecycle(ch
             replay()
 
 
-@pytest.mark.parametrize("platform,artifact", [("windows-x64", 16032152434), ("linux-x64", 16032425689)])
+@pytest.mark.parametrize("platform,artifact,digest", [
+    ("windows-x64", 16032152434, "bf87e3f0429e187a6e8a4be28b7a1c9c43d1d54a3fab89d0d167f55fe3442868"),
+    ("linux-x64", 16032425689, "991f060c32755d8655dbd089edecb8f4bb15adac4c688b269e52a169a7444efa"),
+])
 @pytest.mark.parametrize("side", receipt.capture.SIDES)
-def test_cancellation_replays_original_watch_and_wire(tmp_path, platform, artifact, side):
+def test_cancellation_replays_original_watch_and_wire(tmp_path, platform, artifact, digest, side):
     archives = os.environ.get("NCD044_CANCEL_ARCHIVES")
     if not archives:
         pytest.skip("set NCD044_CANCEL_ARCHIVES to the original assembled diagnostic archives")
+    original = Path(archives) / f"{artifact}.zip"
+    assert original.stat().st_size <= 4 * 1024**2 and receipt.pair.sha256(original) == digest
+    members = ["observations.json", "frames.json", "cancel/cancel.json", "cancel/recovery.json"]
+    if platform == "windows-x64":
+        members.append("cancel/after.json")
     prefix = f"scenarios/cancel/{side}/"
-    with ZipFile(Path(archives) / f"{artifact}.zip") as archive:
-        for name in archive.namelist():
-            if name.startswith(prefix) and name.endswith(".json"):
-                path = tmp_path / name.removeprefix(prefix)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(archive.read(name))
+    with ZipFile(original) as archive:
+        for member in members:
+            path = tmp_path / member
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(archive.read(prefix + member))
     observation = receipt.capture.load(tmp_path / "observations.json")
     receipt.replay_cancel(tmp_path, observation, platform, side)
     row = observation["rows"]["cancel"]
