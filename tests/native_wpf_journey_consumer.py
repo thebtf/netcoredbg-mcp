@@ -32,7 +32,7 @@ INITIAL = (36, 59, 225)
 INVOKED = (26, 196, 86)
 COVER = (221, 40, 156)
 FRAME = (243, 226, 193)
-ADMISSION_WIDTH = 173
+IGNORED_SCREENSHOT_DEFAULT_WIDTH = 173
 ADMISSION_QUALITY = 42
 
 
@@ -168,8 +168,8 @@ async def fixture_journey(
     )
     screenshot_schema = tools["ui_take_screenshot"]["inputSchema"]["properties"]
     require(screenshot_schema["format"]["default"] == "webp"
-            and screenshot_schema["max_width"]["default"] == (ADMISSION_WIDTH if args.raster_admission else 1568),
-            "the installed screenshot defaults differ from the process settings")
+            and screenshot_schema["max_width"]["default"] == 1568,
+            "the installed screenshot defaults differ from the ordinary tool contract")
     app = root / "target"
     app.mkdir()
     started = envelope(
@@ -310,7 +310,7 @@ async def fixture_journey(
 
 
 async def raster_admission_journey(wire, app, original, target, artifacts, capture, measured, captures):
-    sha, first = await capture("first-ui-call", original, INITIAL, measured(original)[0], "WEBP", ADMISSION_WIDTH,
+    sha, first = await capture("first-ui-call", original, INITIAL, measured(original)[0], "WEBP", 1568,
                                distinct_hd=True)
     (app / "replace.request").touch()
     replacement = await next_report(app, lambda report: report["hwnd"] != original["hwnd"])
@@ -328,8 +328,8 @@ async def raster_admission_journey(wire, app, original, target, artifacts, captu
     switched = envelope(await tool_call(wire, "ui_switch_window", name=title))["data"]
     require(switched.get("switched") is True and switched.get("title") == title,
             "the replacement window was not explicitly selected")
-    _, rebound = await capture("explicit-recovery", replacement, INITIAL, measured(replacement)[0], "PNG", 217,
-                               format="png", max_width=217)
+    _, rebound = await capture("explicit-recovery", replacement, INITIAL, measured(replacement)[0], "WEBP", 217,
+                               format="unknown-format", max_width=217, distinct_hd=True)
     require(first.is_file() and rebound.is_file(), "HD retention ended before stop")
     captures.append({"stage": "stop", "requestId": wire.next_id})
     stopped = envelope(await tool_call(wire, "stop_debug"))
@@ -371,7 +371,7 @@ async def qualify(args: argparse.Namespace) -> dict:
                     "NETCOREDBG_PATH": str(args.debugger),
                     "FLAUI_BRIDGE_PATH": str(args.bridge),
                     "NETCOREDBG_MCP_ARTIFACT_ROOT": str(artifacts),
-                    **({"NETCOREDBG_SCREENSHOT_MAX_WIDTH": str(ADMISSION_WIDTH),
+                    **({"NETCOREDBG_SCREENSHOT_MAX_WIDTH": str(IGNORED_SCREENSHOT_DEFAULT_WIDTH),
                         "NETCOREDBG_SCREENSHOT_QUALITY": str(ADMISSION_QUALITY)} if args.raster_admission else {}),
                 },
                 stdout=subprocess.PIPE,

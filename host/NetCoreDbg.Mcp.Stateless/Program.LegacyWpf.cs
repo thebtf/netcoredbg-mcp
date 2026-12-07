@@ -218,9 +218,9 @@ internal static partial class Program
             });
         }
 
-        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out int? width, out ScreenshotEncoding encoding)
+        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out int width, out ScreenshotEncoding encoding)
         {
-            width = null;
+            width = ObservedWindowScreenshot.DefaultWidth;
             encoding = ScreenshotEncoding.Webp;
             if (!args.Keys.All(key => key is "format" or "max_width")) return false;
             if (args.TryGetValue("format", out var format))
@@ -228,10 +228,8 @@ internal static partial class Program
                 if (format.ValueKind != JsonValueKind.String) return false;
                 switch (format.GetString())
                 {
-                    case "webp": break;
                     case "png": encoding = ScreenshotEncoding.Png; break;
                     case "jpeg": encoding = ScreenshotEncoding.Jpeg; break;
-                    default: return false;
                 }
             }
             if (!args.TryGetValue("max_width", out var raw)) return true;
@@ -909,9 +907,8 @@ internal static partial class Program
                 if (name == "ui_snapshot")
                     return await CallLegacySnapshotAsync(LegacySnapshotArguments(args), state, scope, binding, Current,
                         cancellation.Token).ConfigureAwait(false);
-                if (!TryReadLegacyScreenshot(args, out var requestedWidth, out var encoding))
+                if (!TryReadLegacyScreenshot(args, out var maxWidth, out var encoding))
                     return LegacyError("Invalid screenshot arguments.", state);
-                var maxWidth = requestedWidth ?? ObservedWindowScreenshot.ConfiguredWidth;
                 var quality = ObservedWindowScreenshot.ConfiguredQuality;
                 RetainedWindowScreenshot? image;
                 try

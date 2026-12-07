@@ -274,21 +274,16 @@ public sealed class NativeSceneObservedWindowCaptureTests
     }
 
     [Theory]
-    [InlineData("ReadWidth", null, 1568)]
-    [InlineData("ReadWidth", "173", 173)]
-    [InlineData("ReadWidth", "4096", 4096)]
-    [InlineData("ReadWidth", "4097", 1568)]
-    [InlineData("ReadWidth", "-1", 1568)]
-    [InlineData("ReadQuality", null, 80)]
-    [InlineData("ReadQuality", "42", 42)]
-    [InlineData("ReadQuality", "100", 100)]
-    [InlineData("ReadQuality", "101", 80)]
-    [InlineData("ReadQuality", "0", 80)]
-    [InlineData("ReadQuality", "80.5", 80)]
-    public void ScreenshotProcessSettings_UseConfiguredValueOnlyWithinBounds(string parser, string? setting, int expected)
+    [InlineData(null, 80)]
+    [InlineData("42", 42)]
+    [InlineData("100", 100)]
+    [InlineData("101", 80)]
+    [InlineData("0", 80)]
+    [InlineData("80.5", 80)]
+    public void ScreenshotProcessQuality_UsesConfiguredValueOnlyWithinBounds(string? setting, int expected)
     {
         var formatter = BindingType.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.ObservedWindowScreenshot", throwOnError: true)!;
-        var parse = formatter.GetMethod(parser, BindingFlags.NonPublic | BindingFlags.Static)!;
+        var parse = formatter.GetMethod("ReadQuality", BindingFlags.NonPublic | BindingFlags.Static)!;
 
         Assert.Equal(expected, Assert.IsType<int>(parse.Invoke(null, [setting])));
     }
