@@ -234,6 +234,28 @@ def test_requires_both_crash_corrections_without_losing_the_rest_of_the_body(tru
         assert crash["documentedChanges"] == ["investigate-crash-launch-first", "investigate-output-tail"]
 
 
+def test_guidance_keeps_existing_argument_corrections_without_waiving_other_text_changes():
+    from tests.native_protocol_content_runner import prompt_pagination_observation
+
+    left = with_guidance({**catalog_recording(False), "peerPid": 1}, candidate=False)
+    right = with_guidance({**catalog_recording(False), "peerPid": 2}, candidate=True)
+    modern = {**catalog_recording(True), "peerPid": 3}
+    for trace, argument in ((left, "ref"), (right, "variables_reference")):
+        change(trace, -1, lambda msg: msg["result"]["messages"][0]["content"].update(
+            text=msg["result"]["messages"][0]["content"]["text"] + f"Inspect `get_variables({argument}=42)`.\n",
+        ))
+    records = {"reference": {"legacy": left}, "candidate": {"legacy": right, "modern": modern}}
+    report = prompt_pagination_observation(records, catalog_guidance=True)
+    assert report["candidate"]["legacy"]["guidance"]["crash"]["documentedChanges"] == [
+        "investigate-crash-launch-first", "investigate-output-tail", "get-variables-argument",
+    ]
+    change(right, -1, lambda msg: msg["result"]["messages"][0]["content"].update(
+        text=msg["result"]["messages"][0]["content"]["text"].replace("Inspect", "Change"),
+    ))
+    report = prompt_pagination_observation(records, catalog_guidance=True)
+    assert "beyond the documented" in report["candidate"]["legacy"]["guidance"]["crash"]["error"]
+
+
 @pytest.mark.parametrize(("mutate", "reason"), [
     (lambda row: row["frames"].pop(), "unanswered"),
     (lambda row: row["afterClose"].update(text="unexpected"), "clean EOF"),

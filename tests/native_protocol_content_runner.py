@@ -924,10 +924,11 @@ def prompt_pagination_observation(records, *, catalog_guidance=False):
                 continue
             changes = content.explained_body_changes(
                 reference[symptom], candidate_body, prompt_name="investigate", message_index=0)
-            expected = ["investigate-output-tail"]
+            required = {"investigate-output-tail"}
             if symptom == "crash":
-                expected.insert(0, "investigate-crash-launch-first")
-            if changes == expected:
+                required.add("investigate-crash-launch-first")
+            allowed = required | {"get-variables-argument", "set-variable-argument"}
+            if changes is not None and required <= set(changes) <= allowed:
                 row["documentedChanges"] = changes
             else:
                 row["error"] = "native body differs beyond the documented guidance changes"
