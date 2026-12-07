@@ -18,9 +18,12 @@ internal sealed class VirtualGridScene
     private const int RowCount = 160;
     private const int TargetIndex = 120;
     private const int ViewportSelectionIndex = 2;
+    private const int UnbindableIndex = TargetIndex + 1;
 
     private readonly bool _observeViewport =
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS") == "1";
+    private readonly bool _observeDetachedSelection =
+        Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_DETACHED_SELECTION") == "1";
     private readonly bool _retainRows =
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_RETAIN_ROWS") == "1";
 
@@ -35,6 +38,7 @@ internal sealed class VirtualGridScene
     private int _nextContainerId;
     private DataGrid? _detachedGrid;
     private int _selectionChanges;
+    private bool _preparedDetachedExtra;
 
     internal VirtualGridScene(Panel host)
     {
@@ -76,6 +80,13 @@ internal sealed class VirtualGridScene
             }
             observation["visibleIndices"] = visible;
         }
+        if (_observeDetachedSelection)
+        {
+            observation["selectedOrderIds"] = new JsonArray(_grid.SelectedItems.Cast<GridRow>()
+                .Select(row => (JsonNode?)JsonValue.Create(row.OrderId)).ToArray());
+            observation["primarySelectedOrderId"] = (_grid.SelectedItem as GridRow)?.OrderId;
+            observation["unbindableExtra"] = ObserveRow(UnbindableIndex);
+        }
         return observation;
     }
 
@@ -98,6 +109,7 @@ internal sealed class VirtualGridScene
 
     internal bool AddViewportSelection()
     {
+        if (_observeDetachedSelection) return PrepareDetachedExtra();
         if (!_observeViewport || _grid.SelectedItems.Count != 1 ||
             !ReferenceEquals(_grid.SelectedItem, _rows[ViewportSelectionIndex]) ||
             _grid.ItemContainerGenerator.ContainerFromItem(_rows[ViewportSelectionIndex]) is not null ||
@@ -106,6 +118,28 @@ internal sealed class VirtualGridScene
             return false;
         _grid.SelectedItems.Add(_rows[ViewportTargetIndex]);
         _grid.UpdateLayout();
+        return true;
+    }
+
+    private bool PrepareDetachedExtra()
+    {
+        var primary = _rows[ViewportSelectionIndex];
+        if (!_observeViewport || !ReferenceEquals(_grid.SelectedItem, primary)) return false;
+        if (!_preparedDetachedExtra)
+        {
+            _grid.ScrollIntoView(_rows[0]);
+            _grid.UpdateLayout();
+        }
+        var extra = _rows[_preparedDetachedExtra ? UnbindableIndex : TargetIndex];
+        if (_grid.ItemContainerGenerator.ContainerFromItem(primary) is not DataGridRow row ||
+            !ReferenceEquals(row.Item, primary) || !VisibleInViewport(row) ||
+            _grid.ItemContainerGenerator.ContainerFromItem(extra) is not null)
+            return false;
+        if (_preparedDetachedExtra && _grid.SelectedItems.Contains(_rows[TargetIndex]))
+            _grid.SelectedItems.Remove(_rows[TargetIndex]);
+        _grid.SelectedItems.Add(extra);
+        _grid.UpdateLayout();
+        _preparedDetachedExtra = true;
         return true;
     }
 
@@ -222,7 +256,7 @@ internal sealed class VirtualGridScene
         // reference checks distinguish this exact item from another row in a recycled visual.
         bool matches = container is not null && ReferenceEquals(container.Item, item) &&
             ReferenceEquals(generator.ItemFromContainer(container), item);
-        return new JsonObject
+        var observation = new JsonObject
         {
             ["rowIndex"] = index,
             ["name"] = item.Name,
@@ -231,6 +265,12 @@ internal sealed class VirtualGridScene
             ["containerMatchesItem"] = matches,
             ["visibleInViewport"] = matches && VisibleInViewport(container!),
         };
+        if (_observeDetachedSelection)
+        {
+            observation["orderId"] = item.OrderId;
+            observation["providerName"] = item.ProviderName;
+        }
+        return observation;
     }
 
     private static bool VisibleInViewport(DataGridRow row)
@@ -265,7 +305,8 @@ internal sealed class VirtualGridScene
     {
         var largeEvidence = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_LARGE_EVIDENCE") == "1";
         var rows = new ObservableCollection<GridRow>(Enumerable.Range(0, _retainRows ? 24 : RowCount)
-            .Select(index => new GridRow(index, largeNote: largeEvidence && index is 1 or 2)));
+            .Select(index => new GridRow(index, largeNote: largeEvidence && index is 1 or 2,
+                noProviderIdentity: _observeDetachedSelection && index == UnbindableIndex)));
         var grid = new DataGrid
         {
             AutoGenerateColumns = false,
@@ -284,6 +325,8 @@ internal sealed class VirtualGridScene
                 new DataGridTextColumn { Header = "Note", Binding = new Binding(nameof(GridRow.Note)) },
             },
         };
+        if (_observeDetachedSelection)
+            grid.Columns.Insert(1, new DataGridTextColumn { Header = "OrderId", Binding = new Binding(nameof(GridRow.OrderId)) });
         if (largeEvidence) grid.ColumnWidth = new DataGridLength(1, DataGridLengthUnitType.Star);
         ScrollViewer.SetCanContentScroll(grid, true);
         VirtualizingPanel.SetIsVirtualizing(grid, !_retainRows);
@@ -294,7 +337,7 @@ internal sealed class VirtualGridScene
         grid.LoadingRow += (_, e) =>
         {
             var item = (GridRow)e.Row.Item;
-            AutomationProperties.SetName(e.Row, item.Name);
+            AutomationProperties.SetName(e.Row, item.ProviderName);
             AutomationProperties.SetAutomationId(e.Row, item.AutomationId);
         };
         grid.ItemsSource = rows;
@@ -302,13 +345,15 @@ internal sealed class VirtualGridScene
         return (grid, rows);
     }
 
-    private sealed class GridRow(int index, bool replacement = false, bool largeNote = false)
+    private sealed class GridRow(int index, bool replacement = false, bool largeNote = false, bool noProviderIdentity = false)
     {
         public string Name { get; } = "Virtual row " + index.ToString(CultureInfo.InvariantCulture) + (replacement ? " replacement" : string.Empty);
         internal string AutomationId { get; } = "VirtualRow" + index.ToString(CultureInfo.InvariantCulture) + (replacement ? "Replacement" : string.Empty);
         public string Note { get; } = largeNote ? $"Row {index}: " + new string((char)('a' + index), 18_000) :
             index % 3 == 0 ? string.Empty : "Note " + index.ToString(CultureInfo.InvariantCulture);
-        public override string ToString() => Name;
+        public string OrderId => "ORDER-" + index.ToString("D4", CultureInfo.InvariantCulture);
+        internal string ProviderName => noProviderIdentity ? "System.Object" : Name;
+        public override string ToString() => ProviderName;
     }
 
     private sealed record ContainerIdentity(int Id);

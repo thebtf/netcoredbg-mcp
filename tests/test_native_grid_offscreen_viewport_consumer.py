@@ -2,7 +2,10 @@ import asyncio
 
 import pytest
 
-from .native_grid_offscreen_viewport_consumer import KEY, MIXED_KEY, SCOPE, TOOL, compare_observations, verify_candidate
+from .native_grid_offscreen_viewport_consumer import (
+    CONFIGURED_KEY_UNAVAILABLE, KEY, MIXED_KEY, SCOPE, TOOL, compare_observations, require_detached_row,
+    require_identity_refusal, require_range_effect, verify_candidate,
+)
 from .native_window_discovery_consumer import Call, Recorder
 
 SELECTED = {"index": 2, "identity": "Virtual row 2", "derived": False}
@@ -75,3 +78,65 @@ def test_candidate_requires_both_viewport_replies_to_prove_selection(offscreen, 
     else:
         with pytest.raises(ValueError, match=rf"'{invalid}':"):
             asyncio.run(verify_candidate(None, recorder))
+
+
+def detached_reply(action, **payload):
+    arguments = {"action": action}
+    request = {"id": 9, "method": "tools/call", "params": {"name": TOOL, "arguments": arguments}}
+    response = {"id": 9, "result": {"structuredContent": {"data": {
+        "requested_action": action, "canonical_action": action, **payload,
+    }}}}
+    return Call(TOOL, arguments, request, response)
+
+
+@pytest.mark.parametrize("status,body,error", [
+    ("BLOCKED", {"check": CONFIGURED_KEY_UNAVAILABLE}, None),
+    ("PASS", {"snapshot": {"selected_rows": [{"index": None, "identity": "Virtual row 2", "derived": False}]}},
+     "unexpected Grid result"),
+    ("BLOCKED", {"check": CONFIGURED_KEY_UNAVAILABLE, "snapshot": {"selected_rows": []}}, "explicitly refuse"),
+])
+def test_detached_configured_identity_cannot_relabel_or_hide_selection(status, body, error):
+    reply = detached_reply("viewport", status=status, **body)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            require_identity_refusal(reply, CONFIGURED_KEY_UNAVAILABLE)
+    else:
+        require_identity_refusal(reply, CONFIGURED_KEY_UNAVAILABLE)
+
+
+@pytest.mark.parametrize("change", [{}, {"containerId": 71}, {"visibleInViewport": True}, {"containerMatchesItem": True}])
+def test_detached_witness_requires_no_receiver_container_even_when_row_is_selected(change):
+    row = {"rowIndex": 120, "orderId": "ORDER-0120", "containerId": None,
+           "containerMatchesItem": False, "visibleInViewport": False, **change}
+    sample = {"visibleIndices": [0, 1, 2, 3], "selectedOrderIds": ["ORDER-0002", "ORDER-0120"]}
+    if change:
+        with pytest.raises(ValueError, match="did not hold detached selected row"):
+            require_detached_row(sample, row, 120)
+    else:
+        require_detached_row(sample, row, 120)
+
+
+@pytest.mark.parametrize("case", ["replacement", "retained-extra", "wrong-reported-row", "refusal", "refusal-changed-receiver"])
+def test_range_result_requires_independent_exact_effect_or_separate_unchanged_refusal(case):
+    primary = {"name": "Virtual row 2", "orderId": "ORDER-0002", "automationId": "VirtualRow2"}
+    before = {"rangeRows": [{}, primary], "selectedRowNames": ["Virtual row 2", "Virtual row 120"],
+              "selectedOrderIds": ["ORDER-0002", "ORDER-0120"], "selectionChanges": 2}
+    replaced = {**before, "selectedRowNames": ["Virtual row 2"], "selectedOrderIds": ["ORDER-0002"], "selectionChanges": 3}
+    mutates = not case.startswith("refusal")
+    if mutates:
+        row = {"automation_id": "VirtualRow2", "row_index": 2, "selected": True,
+               "cells": {"Name": primary["name"], "OrderId": primary["orderId"], "Note": "Note 2"}}
+        if case == "wrong-reported-row":
+            row["cells"]["OrderId"] = "ORDER-0120"
+        reply = detached_reply("select_range", status="PASS", confirmed_selection=True, observed_selected_indices=[2],
+                               selected_range={"start": 2, "end": 2}, selected_rows=[row])
+    else:
+        reply = detached_reply("select_range", status="BLOCKED", selection_mutated=False)
+    after = before if case in ("retained-extra", "refusal") else replaced
+    errors = {"retained-extra": "did not remove only the detached extra", "wrong-reported-row": "did not confirm the exact",
+              "refusal-changed-receiver": "did not produce an unchanged pre-action refusal"}
+    if case in errors:
+        with pytest.raises(ValueError, match=errors[case]):
+            require_range_effect(reply, {"before": before, "after": after}, mutates=mutates)
+    else:
+        require_range_effect(reply, {"before": before, "after": after}, mutates=mutates)
