@@ -54,7 +54,7 @@ internal sealed partial class NativeUiActionCommand
         var boundary = new NativeRootBoundary(windows, root);
         bool Current() => NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd) &&
             NativeUiInvokeCommand.ReadRuntimeId(root).AsSpan().SequenceEqual(_rootRuntimeId) && selected!();
-        GridCommands.GridReadScope NewScope() => new(pid, boundary, windows.Count);
+        GridCommands.GridReadScope NewScope() => new(pid, boundary, windows.Count, boundActionEvidence: true);
         if (!Current()) return Refused(NativeUiActionContract.RefusedTargetChanged);
         var result = _kind switch
         {

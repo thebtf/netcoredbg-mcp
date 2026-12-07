@@ -58,8 +58,16 @@ public static partial class GridCommands
         try
         {
             var columns = ReadColumns(request);
-            if (!gridCurrent() || !CurrentOwnedRange(grid, newScope(), range, out _) || !gridCurrent())
+            if (!gridCurrent() || !CurrentOwnedRange(grid, newScope(), range, out var preparedView) || !gridCurrent())
                 return Changed();
+            var evidenceScope = newScope();
+            evidenceScope.Admit(grid);
+            var headers = ColumnHeaders(grid, evidenceScope);
+            for (var index = range.Start; index <= range.End; index++)
+            {
+                evidenceScope.Admit(preparedView!.Rows[index]);
+                BuildRow(preparedView.Rows[index], index, columns, headers, evidenceScope);
+            }
             for (var offset = 0; offset < range.Rows.Length; offset++)
             {
                 var scope = newScope();
@@ -74,6 +82,10 @@ public static partial class GridCommands
             }
 
             return ConfirmOwnedRange(grid, newScope, range, gridCurrent, columns);
+        }
+        catch (OwnedGridEvidenceLimitException) when (!attempted)
+        {
+            return OwnedRangeRefusal("BLOCKED", "requested grid row evidence exceeds the action limit");
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {

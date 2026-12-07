@@ -78,19 +78,31 @@ public static partial class GridCommands
         private readonly NativeRootBoundary _boundary;
         private readonly int _pid;
         private readonly int _excludedLimit;
+        private readonly bool _boundActionEvidence;
         private int _excluded;
         private int _inspections;
+        private int _projectedBytes;
 
         /// <summary>
         /// A read of one grid. <paramref name="rootCount"/> is the already enumerated live
         /// top-level window count of the bound process: at most that many direct children
         /// can be another root's content and be left out of this grid.
         /// </summary>
-        internal GridReadScope(int pid, NativeRootBoundary boundary, int rootCount)
+        internal GridReadScope(int pid, NativeRootBoundary boundary, int rootCount, bool boundActionEvidence = false)
         {
             _pid = pid;
             _boundary = boundary;
             _excludedLimit = Math.Clamp(rootCount, 0, MaximumNodes);
+            _boundActionEvidence = boundActionEvidence;
+        }
+
+        internal void AdmitProjectedRow(JsonObject row)
+        {
+            if (!_boundActionEvidence) return;
+            var bytes = GridEvidenceBytes(row);
+            if (bytes > NativeUiGridContract.MaximumProjectedViewBytes - _projectedBytes)
+                throw new OwnedGridEvidenceLimitException();
+            _projectedBytes += bytes;
         }
 
         /// <summary>
@@ -752,7 +764,7 @@ public static partial class GridCommands
         GridReadScope? scope = null)
     {
         var cells = BuildCells(row, columns, headers, scope);
-        return new JsonObject
+        var projected = new JsonObject
         {
             ["index"] = index,
             ["row_index"] = RowIndex(row, index, scope),
@@ -764,7 +776,13 @@ public static partial class GridCommands
             ["cells"] = cells.Object,
             ["cell_values"] = cells.Array
         };
+        scope?.AdmitProjectedRow(projected);
+        return projected;
     }
+
+    private static int GridEvidenceBytes(JsonObject value) => System.Text.Encoding.UTF8.GetByteCount(value.ToJsonString()) + 1;
+
+    private sealed class OwnedGridEvidenceLimitException : Exception;
 
     private static JsonArray BuildSelectedRows(
         AutomationElement grid,

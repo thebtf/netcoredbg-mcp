@@ -1736,7 +1736,7 @@ jobs:
       - name: Prepare the released reference bridge and owned desktop fixtures
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -1973,9 +1973,9 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeUiGridContractTests|FullyQualifiedName~ActionPipe_'
           python -m tests.native_grid_range_consumer
 
-      - name: Verify actual scrolling and single-row selection
+      - name: Verify installed grid deadlines, cancellation, and large selection evidence
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-actions'
-        run: python -m tests.native_grid_row_actions_consumer
+        run: python -m tests.native_grid_row_actions_consumer --review-regressions
 
       - name: Verify offscreen and mixed selection in the installed native viewport
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport'

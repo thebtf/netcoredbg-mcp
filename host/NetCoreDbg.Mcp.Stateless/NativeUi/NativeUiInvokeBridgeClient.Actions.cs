@@ -11,7 +11,6 @@ namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 internal sealed partial class NativeUiInvokeBridgeClient
 {
     private const int MaximumActionFrameBytes = 8_192;
-    private const int MaximumGridActionFrameBytes = 64 * 1024;
 
     /// <summary>
     /// Runs one authorized pattern action. The caller has already admitted the released
@@ -34,16 +33,15 @@ internal sealed partial class NativeUiInvokeBridgeClient
         }
 
         var dispatchStarted = false;
-        var grid = NativeUiActionContract.ReadText(request, "action") is "grid_ensure_visible" or "grid_select_row" or "grid_select_range";
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(_timeout);
+        var grid = NativeUiActionContract.IsGridActionRequest(request);
+        var maximumBytes = grid ? NativeUiGridContract.MaximumActionResponseBytes : MaximumActionFrameBytes;
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(authorizationNonce);
             var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-            await _pipe.ConnectAsync(deadline.Token).ConfigureAwait(false);
-            await WriteRequestAsync(authorizationNonce, correlationId, request, deadline.Token).ConfigureAwait(false);
-            var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token)
+            await _pipe.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
+            var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, cancellationToken, maximumBytes)
                 .ConfigureAwait(false);
             TraceProviderRefusal(request, prepared);
             var status = NativeUiActionContract.ReadStatus(prepared);
@@ -56,10 +54,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
             // Preparation cannot dispatch. Authorize the commit only after the potentially
             // slow UIA reads, and name the prepared element so the commit cannot be replayed
             // against a different one.
-            deadline.Token.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             if (!authorizeDispatch())
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
-            deadline.Token.ThrowIfCancellationRequested();
+            cancellationToken.ThrowIfCancellationRequested();
             dispatchStarted = true;
             await WriteRequestAsync(
                 authorizationNonce,
@@ -70,10 +68,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
                     ["elementRuntimeId"] = new JsonArray(
                         elementRuntimeId.Select(value => (JsonNode)JsonValue.Create(value)!).ToArray()),
                 },
-                deadline.Token).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(false);
 
-            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, deadline.Token,
-                    grid ? MaximumGridActionFrameBytes : MaximumActionFrameBytes).ConfigureAwait(false);
+            var response = await ReadActionResponseAsync(authorizationNonce, correlationId, cancellationToken, maximumBytes)
+                .ConfigureAwait(false);
             TraceProviderRefusal(request, response);
             return NativeUiActionContract.ReadStatus(response) switch
             {
@@ -98,7 +96,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
     }
 
     private async Task<JsonObject> ReadActionResponseAsync(string nonce, string correlationId,
-        CancellationToken cancellationToken, int maximumBytes = MaximumActionFrameBytes)
+        CancellationToken cancellationToken, int maximumBytes)
     {
         var header = new byte[sizeof(int)];
         await _pipe.ReadExactlyAsync(header, cancellationToken).ConfigureAwait(false);

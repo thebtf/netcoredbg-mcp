@@ -56,7 +56,7 @@ internal static partial class NativeUiLegacyDiscoveryCommand
             error = GridTargetNotFound;
             return null;
         }
-        readScope = new GridCommands.GridReadScope(pid, boundary, windows.Count);
+        readScope = new GridCommands.GridReadScope(pid, boundary, windows.Count, boundActionEvidence: forMutation);
         var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(grid);
         var originalScope = NativeUiInvokeCommand.ReadRuntimeId(root);
         searchRootId = originalScope;

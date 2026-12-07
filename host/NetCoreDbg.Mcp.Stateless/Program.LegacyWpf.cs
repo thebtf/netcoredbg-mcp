@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using FlaUIBridge.Commands;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.DebugAdapter;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
@@ -1101,7 +1102,8 @@ internal static partial class Program
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var deadline = name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
                 ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30) : 15;
-            if (name != "ui_monitor_wait") cancellation.CancelAfter(TimeSpan.FromSeconds(deadline));
+            if (name != "ui_monitor_wait")
+                cancellation.CancelAfter((gridRead is null ? null : NativeUiGridContract.RowActionBudget(gridRead)) ?? TimeSpan.FromSeconds(deadline));
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
                 Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&

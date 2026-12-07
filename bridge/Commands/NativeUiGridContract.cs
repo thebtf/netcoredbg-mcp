@@ -28,6 +28,31 @@ internal static class NativeUiGridContract
     };
 
     private const string ViewportExpectation = "selected_payload_preserved";
+    internal const int DefaultMaxScrolls = 40;
+    internal const int DefaultScrollSettleMs = 80;
+    internal const int MaximumScrolls = 250;
+    internal const int MaximumScrollSettleMs = 2_000;
+
+    internal const int MaximumProjectedViewBytes = 1024 * 1024;
+    internal const int MaximumScanEvidenceBytes = 1024 * 1024;
+
+    // A single-row response can contain the entire range mismatch (three copies of the
+    // selected rows), two viewport snapshots, a full visible row and a compact resolution.
+    // The remaining allowance covers the envelope, indices, and bounded request echoes.
+    internal const int MaximumActionResponseBytes = 7 * MaximumProjectedViewBytes + MaximumScanEvidenceBytes + 128 * 1024;
+
+    internal static TimeSpan? RowActionBudget(JsonObject arguments)
+    {
+        var action = Text(arguments, "action");
+        if (action is not ("ensure_visible" or "select_row")) return null;
+        if (action == "select_row" && arguments["ensure_visible"]?.GetValue<bool>() != true)
+            return TimeSpan.FromSeconds(15);
+        var moves = arguments["max_scrolls"]?.GetValue<int>() ?? DefaultMaxScrolls;
+        var settle = arguments["scroll_settle_ms"]?.GetValue<int>() ?? DefaultScrollSettleMs;
+        // Two downward legs, a rewind with up to twice the leg length, and ScrollItem.
+        // Each move can settle twice. Target rebinding and final confirmation can reread three more times.
+        return TimeSpan.FromMilliseconds(15_000 + ((4 * moves + 2) * 2 + 3) * settle);
+    }
 
     internal static bool ValidArgument(string key, JsonElement value, Func<JsonElement, bool> isInteger) => key switch
     {
@@ -161,8 +186,8 @@ internal static class NativeUiGridContract
         {
             if (rowIndex is long index) observation["row_index"] = (int)index;
             if (Text(args, "row_key") is { } key) observation["row_key"] = key;
-            if (maxScrolls is long max) observation["max_scrolls"] = (int)Math.Clamp(max, 0, 250);
-            if (scrollSettle is long settle) observation["scroll_settle_ms"] = (int)Math.Clamp(settle, 0, 2_000);
+            if (maxScrolls is long max) observation["max_scrolls"] = (int)Math.Clamp(max, 0, MaximumScrolls);
+            if (scrollSettle is long settle) observation["scroll_settle_ms"] = (int)Math.Clamp(settle, 0, MaximumScrollSettleMs);
             if (canonical == "select_row" && args["ensure_visible"] is JsonValue flag && flag.TryGetValue<bool>(out var reveal) && reveal)
                 observation["ensure_visible"] = true;
         }
@@ -212,8 +237,8 @@ internal static class NativeUiGridContract
             "identity" => (byRow || action is "get_state" or "viewport") && pair.Value is JsonObject,
             "row_index" => byRow && TryIndex(pair.Value, out var row) && row >= 0,
             "row_key" => byRow && pair.Value is JsonValue key && key.TryGetValue<string>(out _),
-            "max_scrolls" => byRow && TryIndex(pair.Value, out var maximum) && maximum is >= 0 and <= 250,
-            "scroll_settle_ms" => byRow && TryIndex(pair.Value, out var settle) && settle is >= 0 and <= 2_000,
+            "max_scrolls" => byRow && TryIndex(pair.Value, out var maximum) && maximum is >= 0 and <= MaximumScrolls,
+            "scroll_settle_ms" => byRow && TryIndex(pair.Value, out var settle) && settle is >= 0 and <= MaximumScrollSettleMs,
             "ensure_visible" => action == "select_row" && pair.Value is JsonValue reveal && reveal.TryGetValue<bool>(out var revealRow) && revealRow,
             "phase" or "probe_name" => action == "viewport" && pair.Value is JsonValue textValue && textValue.TryGetValue<string>(out _),
             "expect" => action == "viewport" && pair.Value is JsonObject { Count: 1 } expected &&

@@ -322,6 +322,9 @@ internal static class NativeUiActionContract
     /// </summary>
     internal static bool IsGridAction(UiActionKind kind) => kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
 
+    internal static bool IsGridActionRequest(JsonObject request) =>
+        TryParseKind(ReadText(request, "action"), out var kind) && IsGridAction(kind);
+
     internal static bool TryReadSelector(UiActionKind kind, JsonObject selector, out UiActionRequest request)
     {
         if (kind == UiActionKind.Realize)

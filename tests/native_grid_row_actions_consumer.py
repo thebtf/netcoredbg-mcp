@@ -1,5 +1,10 @@
 """Observe owned single-row selection and scrolling through installed MCP."""
 
+import argparse
+import asyncio
+import json
+from time import monotonic
+
 from .native_grid_reads_consumer import action_body
 from .native_replacement_verify import require
 from .native_virtualized_item_consumer import GRID, PROFILE, GridOracle, grid_sample
@@ -98,5 +103,81 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
     return recorder
 
 
+async def review_regressions(wire, fixture, oracle_dir, decoy_dir, framework, side):
+    own, foreign = GridOracle(oracle_dir), DecoyOracle(decoy_dir)
+    recorder = Recorder(framework, side)
+    started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
+        "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir),
+                "NATIVE_DISCOVERY_GRID_LARGE_EVIDENCE": "1", "NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS": "1"},
+        "pre_build": False, "stop_at_entry": False})
+    require(not started.error and started.body.get("success") is True, "installed client did not launch owned Grid")
+    bound = await wait_for_phase(own, "main", required=("main",))
+    decoy = await foreign.bracket()
+    witness_log(decoy_dir, "review:foreign-before", decoy[1], next_request=wire.next_id)
+    before = await own.sample(bound, wire, "review:before")
+    require(before["selectedRowNames"] == [] and before["target"]["containerId"] is None,
+            "the owned grid was already selected or scrolled")
+
+    args = {"automation_id": GRID, "columns": ["Name", "Note"]}
+    selection = await call(wire, TOOL, {**args, "action": "select_range", "start_index": 0, "end_index": 2})
+    after_range = await own.sample(bound, wire, "review:range-confirmed")
+    actual = action_body(selection, "select_range", "select_range")
+    names = [f"Virtual row {index}" for index in range(3)]
+    require(after_range["selectedRowNames"] == names and actual.get("confirmed_selection") is True and
+            actual.get("observed_selected_indices") == [0, 1, 2], "the receiver or result did not confirm the full selection")
+    require(len(json.dumps(actual).encode("utf-8")) > 65_536, "confirmed evidence did not cross the old frame bound")
+    rows = actual["selected_rows"]
+    require(actual.get("selected_range") == {"start": 0, "end": 2} and len(rows) == len(names),
+            "the public result did not return the full selected range")
+    for index, row in enumerate(rows):
+        note = f"Row {index}: " + chr(ord("a") + index) * 18_000
+        values = [cell["text"] for cell in row["cell_values"] if cell["column"] == "Note"]
+        require(row["cells"].get("Name") == names[index] and (row["cells"].get("Note"), values) ==
+                ((None, []) if index == 0 else (note, [note])), "cell data or its released alias was altered")
+    recorder.record(f"tool:{TOOL}", "A response above 64 KiB confirmed the receiver's exact selection", {"indices": [0, 1, 2]}, [selection])
+
+    scroller = {"automation_id": GRID, "columns": ["Name"], "identity": {"column": "Name"},
+                "max_scrolls": 40, "scroll_settle_ms": 2000}
+    started_at = monotonic()
+    shown = await call(wire, TOOL, {**scroller, "action": "ensure_visible", "row_index": 120})
+    elapsed = monotonic() - started_at
+    after_show = await own.sample(bound, wire, "review:long-visible")
+    require(elapsed > 15, "the viewport operation did not exercise the former tool deadline")
+    visibility = action_body(shown, "ensure_visible", "ensure_visible")
+    witnessed(120, after_show, visibility, select=False)
+    require(any(attempt.get("scroll_step", 0) >= 8 for attempt in visibility["attempts"]),
+            "the request did not exercise eight viewport moves")
+    require(after_show["target"]["visibleInViewport"] and after_show["selectedRowNames"] == names,
+            "long scroll did not reach the owned row or changed selection")
+    recorder.record("ui_grid/long-visibility", "A bounded viewport request completed beyond the former deadline", {"row": 120}, [shown])
+
+    pending = await wire.begin("tools/call", {"name": TOOL, "arguments": {**scroller, "action": "select_row",
+        "row_index": 0, "ensure_visible": True}})
+    async with asyncio.timeout(10):
+        while True:
+            held = await own.sample(bound, wire, "review:waiting-for-held-scroll")
+            if held["visibleIndices"] != after_show["visibleIndices"]:
+                break
+        await wire.abandon(pending, "owned viewport move observed while selection was pending")
+        await asyncio.sleep(2 * scroller["scroll_settle_ms"] / 1000)
+        follow_up = await call(wire, TOOL, {"automation_id": GRID, "action": "selected_rows", "columns": ["Name"]})
+    after_cancel = await own.sample(bound, wire, "review:after-cancel")
+    action_body(follow_up, "selected_rows", "selected_rows")
+    require(after_cancel["selectedRowNames"] == names and after_cancel["visibleIndices"] == held["visibleIndices"] and
+            after_cancel["selectionChanges"] == after_show["selectionChanges"],
+            "held cancellation dispatched selection or left the helper slot occupied")
+    end_decoy = await foreign.bracket()
+    witness_log(decoy_dir, "review:foreign-after", end_decoy[1], next_request=wire.next_id)
+    require_fresh_pair(decoy, end_decoy, bound)
+    require(grid_sample(decoy[1]) == grid_sample(end_decoy[1]), "the foreign grid changed")
+    recorder.record("ui_grid/held-cancellation", "A canceled held viewport request did not change selection", {"requestId": pending}, [follow_up])
+    return recorder
+
+
 if __name__ == "__main__":
-    run("NCD-034", (TOOL,), journey, profiles=("primary",), scope="grid-row-actions", decoy_environment=PROFILE)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--review-regressions", action="store_true")
+    options = parser.parse_args()
+    run("NCD-034", (TOOL,), review_regressions if options.review_regressions else journey,
+        profiles=("primary",), scope="grid-row-actions", decoy_environment=PROFILE,
+        reference_frameworks=() if options.review_regressions else None)

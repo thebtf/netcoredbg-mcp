@@ -9,8 +9,8 @@ namespace FlaUIBridge.Commands;
 
 public static partial class GridCommands
 {
-    private const int DefaultMaxEnsureVisibleScrolls = 40;
-    private const int DefaultEnsureVisibleSettleMs = 80;
+    private const int DefaultMaxEnsureVisibleScrolls = NativeUiGridContract.DefaultMaxScrolls;
+    private const int DefaultEnsureVisibleSettleMs = NativeUiGridContract.DefaultScrollSettleMs;
     private const double ScrollPercentEpsilon = 0.01;
 
     public static JsonNode EnsureVisible(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)

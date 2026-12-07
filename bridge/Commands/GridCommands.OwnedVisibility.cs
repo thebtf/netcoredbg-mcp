@@ -29,6 +29,7 @@ public static partial class GridCommands
         var lastEffect = "none";
         var phase = "initial_view";
         var confirmationRead = 0;
+        var scanEvidenceBytes = 0;
         var rowIndex = ReadOptionalInt(request, "row_index");
         var rowKey = StringValue(request["row_key"]);
         if (rowIndex is null && string.IsNullOrEmpty(rowKey))
@@ -39,8 +40,8 @@ public static partial class GridCommands
         try
         {
             var (columns, identity) = OwnedVisibilityColumns(request);
-            var maxScrolls = ReadBoundedInt(request, "max_scrolls", DefaultMaxEnsureVisibleScrolls, 0, 250);
-            var settleMs = ReadBoundedInt(request, "scroll_settle_ms", DefaultEnsureVisibleSettleMs, 0, 2_000);
+            var maxScrolls = ReadBoundedInt(request, "max_scrolls", DefaultMaxEnsureVisibleScrolls, 0, NativeUiGridContract.MaximumScrolls);
+            var settleMs = ReadBoundedInt(request, "scroll_settle_ms", DefaultEnsureVisibleSettleMs, 0, NativeUiGridContract.MaximumScrollSettleMs);
             RequireCurrent();
             var scope = newScope();
             scope.Admit(grid);
@@ -168,9 +169,14 @@ public static partial class GridCommands
                 phase = "scan_matches";
                 RequireCurrent();
                 var candidates = MatchOwnedVisibilityRows(view, rowIndex, rowKey, identity, includeKey: true);
-                var attempts = new JsonArray(ScanAttempt(grid, scanPhase, step, view.Rows.Length,
+                var attempt = ScanAttempt(grid, scanPhase, step, view.Rows.Length,
                     view.Rows.Length == 0 ? null : view.Rows[0].Row,
-                    view.Rows.Length == 0 ? null : view.Rows[^1].Row, candidates));
+                    view.Rows.Length == 0 ? null : view.Rows[^1].Row, candidates);
+                var attemptBytes = GridEvidenceBytes(attempt);
+                if (attemptBytes > NativeUiGridContract.MaximumScanEvidenceBytes - scanEvidenceBytes)
+                    throw new OwnedVisibilityEvidenceException("grid_evidence_limit_exceeded");
+                scanEvidenceBytes += attemptBytes;
+                var attempts = new JsonArray(attempt);
                 if (candidates.Count <= 1)
                     return new RowSearchResult(candidates.FirstOrDefault(), null, attempts);
                 var ambiguous = AmbiguousOwnedVisibility(rowIndex, rowKey, candidates, identity);
@@ -289,7 +295,8 @@ public static partial class GridCommands
                     ["phase"] = phase,
                     ["read"] = confirmationRead,
                     ["check"] = error is OwnedVisibilityEvidenceException evidence ? evidence.Message :
-                        error is NativeWindowReadException boundary ? boundary.Stage.ToString() : "provider_read_or_action_failed",
+                        error is NativeWindowReadException boundary ? boundary.Stage.ToString() :
+                        error is OwnedGridEvidenceLimitException ? "grid_evidence_limit_exceeded" : "provider_read_or_action_failed",
                 },
                 ["next_step"] = "Inspect the original grid before retrying. Do not automatically replay this action."
             } : OwnedVisibilityUnavailable(rowIndex, rowKey);

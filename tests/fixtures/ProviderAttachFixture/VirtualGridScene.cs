@@ -257,7 +257,9 @@ internal sealed class VirtualGridScene
 
     private (DataGrid Grid, ObservableCollection<GridRow> Rows) CreateGrid()
     {
-        var rows = new ObservableCollection<GridRow>(Enumerable.Range(0, RowCount).Select(index => new GridRow(index)));
+        var largeEvidence = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_LARGE_EVIDENCE") == "1";
+        var rows = new ObservableCollection<GridRow>(Enumerable.Range(0, RowCount)
+            .Select(index => new GridRow(index, largeNote: largeEvidence && index is 1 or 2)));
         var grid = new DataGrid
         {
             AutoGenerateColumns = false,
@@ -276,6 +278,7 @@ internal sealed class VirtualGridScene
                 new DataGridTextColumn { Header = "Note", Binding = new Binding(nameof(GridRow.Note)) },
             },
         };
+        if (largeEvidence) grid.ColumnWidth = new DataGridLength(1, DataGridLengthUnitType.Star);
         ScrollViewer.SetCanContentScroll(grid, true);
         VirtualizingPanel.SetIsVirtualizing(grid, true);
         VirtualizingPanel.SetVirtualizationMode(grid, VirtualizationMode.Recycling);
@@ -293,11 +296,12 @@ internal sealed class VirtualGridScene
         return (grid, rows);
     }
 
-    private sealed class GridRow(int index, bool replacement = false)
+    private sealed class GridRow(int index, bool replacement = false, bool largeNote = false)
     {
         public string Name { get; } = "Virtual row " + index.ToString(CultureInfo.InvariantCulture) + (replacement ? " replacement" : string.Empty);
         internal string AutomationId { get; } = "VirtualRow" + index.ToString(CultureInfo.InvariantCulture) + (replacement ? "Replacement" : string.Empty);
-        public string Note { get; } = index % 3 == 0 ? string.Empty : "Note " + index.ToString(CultureInfo.InvariantCulture);
+        public string Note { get; } = largeNote ? $"Row {index}: " + new string((char)('a' + index), 18_000) :
+            index % 3 == 0 ? string.Empty : "Note " + index.ToString(CultureInfo.InvariantCulture);
         public override string ToString() => Name;
     }
 
