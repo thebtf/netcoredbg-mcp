@@ -85,7 +85,7 @@ internal static partial class NativePrompts
             "```\n" +
             "get_exception_info()      # if exception\n" +
             "get_call_stack()          # where\n" +
-            "get_variables(ref=...)    # state\n" +
+            "get_variables(variables_reference=...)    # state\n" +
             "get_output_tail(lines=30) # recent output\n" +
             "```\n" +
             "\n" +
@@ -163,7 +163,7 @@ internal static partial class NativePrompts
         steps.Add("```");
         steps.Add("get_call_stack()           # where are we?");
         steps.Add("get_scopes(frame_id=...)   # scope references");
-        steps.Add("get_variables(ref=...)     # actual values");
+        steps.Add("get_variables(variables_reference=...)     # actual values");
         steps.Add("get_output_tail(lines=20)  # recent log output");
         steps.Add("```\n");
 

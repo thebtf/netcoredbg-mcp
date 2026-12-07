@@ -14,6 +14,12 @@ internal static class Program
             return 2;
 
         using var oracle = new Oracle(directory, nonce);
+        if (Environment.GetEnvironmentVariable("NCD043_LITERAL_COUNT") == "1")
+        {
+            InspectCount(oracle, nonce.ToByteArray()[0]);
+            return 0;
+        }
+
         var callerSentinel = 909;
         oracle.Write("entry", callerSentinel);
         Inspect(oracle);
@@ -40,6 +46,14 @@ internal static class Program
         }
         if (!oracle.FinishRequested()) throw new TimeoutException("The independent consumer did not request fixture completion.");
         oracle.Write("final", selectedValue + numbers[3] + model.Child.Branch.Number);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static void InspectCount(Oracle oracle, int seed)
+    {
+        var collection = new List<int>(Enumerable.Range(0, 11 + seed % 17));
+        oracle.Write("before", collection.Count);
+        oracle.Write("after", collection.Count); // NCD043_LITERAL_COUNT_STOP
     }
 
     private sealed class Model(Nested child, string name)

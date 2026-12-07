@@ -178,27 +178,40 @@ def test_tail_text_refuses_a_missing_stream(tmp_path):
 # ── candidate package ────────────────────────────────────────────────────
 
 
-def test_build_packages_the_host_as_an_executable(monkeypatch, tmp_path):
+def test_linux_package_preserves_published_executables(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
     scratch = tmp_path / "work"
     scratch.mkdir()
     host = pair.HOSTS["linux-x64"]
+    modes = {host: 0o100755, "native-helper": 0o104750, "coreclr.dll": 0o100640}
+    stat_path = Path.stat
+
+    def published_stat(path, **kwargs):
+        if path.parent == scratch / "bundle" and path.name in modes:
+            return SimpleNamespace(st_mode=modes[path.name])
+        return stat_path(path, **kwargs)
 
     def fake_command(argv, cwd, timeout):
         assert argv[0] == "dotnet"
         target = Path(argv[argv.index("-o") + 1])
         target.mkdir(parents=True)
-        (target / host).write_bytes(b"host-bytes")
-        (target / "coreclr.dll").write_bytes(b"runtime")
+        for name in modes:
+            (target / name).write_bytes(name.encode())
 
+    monkeypatch.setattr(Path, "stat", published_stat)
     monkeypatch.setattr(pair, "command", fake_command)
     package = pair.build("linux-x64", tmp_path, scratch)
     with zipfile.ZipFile(package) as archive:
-        names = archive.namelist()
-        assert set(names) == {host, "coreclr.dll"}
-        mode = (archive.getinfo(host).external_attr >> 16) & 0o777
-        assert mode == 0o755
-        assert (archive.getinfo("coreclr.dll").external_attr >> 16) & 0o777 == 0o644
-    assert pair.sha256(package) == pair.sha256(package)
+        assert {entry.filename: (entry.create_system, entry.external_attr >> 16)
+                for entry in archive.infolist()} == {
+                    host: (3, 0o100755), "native-helper": (3, 0o100750), "coreclr.dll": (3, 0o100644),
+                }
+    installed = pair.unpack(package, tmp_path / "install", host)
+    assert (installed.parent / "native-helper").read_bytes() == b"native-helper"
+    if pair.os.name != "nt":
+        assert (installed.parent / "native-helper").stat().st_mode & 0o777 == 0o750
+        assert (installed.parent / "coreclr.dll").stat().st_mode & 0o111 == 0
 
 
 def test_build_refuses_a_build_output_that_already_exists(monkeypatch, tmp_path):

@@ -623,8 +623,10 @@ internal sealed class ModernMcpProcessDriver : IAsyncDisposable
     internal static void ValidateWitness(Process process, FixtureTranscriptEntry entry)
     {
         var handle = process.SafeHandle;
-        if (handle.IsInvalid || entry.ProcessId != process.Id || entry.ProcessStartTimeUtcTicks is not { } expectedStart
-            || process.StartTime.ToUniversalTime().Ticks != expectedStart || process.HasExited)
+        var matchesBirth = OperatingSystem.IsLinux()
+            ? entry.LinuxStartTicks is { } linux && ControlledLinuxBirth.Read(process.Id) == linux
+            : entry.ProcessStartTimeUtcTicks is { } expectedStart && process.StartTime.ToUniversalTime().Ticks == expectedStart;
+        if (handle.IsInvalid || entry.ProcessId != process.Id || !matchesBirth || process.HasExited)
         {
             throw new InvalidOperationException("The controlled process witness does not match a live fixture instance.");
         }

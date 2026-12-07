@@ -17,7 +17,8 @@ internal static class DapBuildUnixRunner
         IReadOnlyList<string> arguments,
         string workingDirectory,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<string, bool, Task>? lineObserver = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         workingDirectory = Path.GetFullPath(workingDirectory);
@@ -52,8 +53,8 @@ internal static class DapBuildUnixRunner
 
         using var guardian = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Could not start the build command guardian.");
-        var stdout = DapBuildOutput.ReadAsync(guardian.StandardOutput.BaseStream);
-        var stderr = DapBuildOutput.ReadAsync(guardian.StandardError.BaseStream);
+        var stdout = DapBuildOutput.ReadAsync(guardian.StandardOutput.BaseStream, lineObserver);
+        var stderr = DapBuildOutput.ReadAsync(guardian.StandardError.BaseStream, lineObserver, standardError: true);
         var childExit = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var terminating = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var statusReader = ReadStatusAsync(status, childExit, terminating);

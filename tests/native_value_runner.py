@@ -208,7 +208,7 @@ async def inspect_values(wire, witness, source, marker, *, side):
     return evaluation
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, source, marker):
+async def observe(side, entry, adapter, environment, cwd, out, program, source, marker, *, exercise=None):
     family = Family()
     nonce = uuid4().hex
     witness = ValueWitness(cwd / f"{nonce}.jsonl", nonce, family, program)
@@ -228,7 +228,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             await wire.send(method="notifications/initialized", params={})
             family.sample()
             family.begin()
-            evaluation = await inspect_values(wire, witness, source, marker, side=side)
+            evaluation = (await inspect_values(wire, witness, source, marker, side=side) if exercise is None
+                          else await exercise(wire, witness, source, marker))
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
@@ -255,7 +256,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
                 shutil.copyfile(witness.path, out / "fixture.jsonl")
             save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
                  "calls": wire.calls, "target": witness.target, "nonce": nonce, "eof": eof, "forced": forced,
-                 "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure, "runningEvaluation": evaluation})
+                 "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure,
+                 ("runningEvaluation" if exercise is None else "scenario"): evaluation})
     require(failure is None, f"{side} stock values: {failure}")
     require(eof and not forced and proc.returncode == 0 and cleanup["complete"] and not cleanup["remaining"]
             and witness.target is not None and family.current_adapters(str(adapter)), "Original value family did not drain")
