@@ -264,24 +264,67 @@ internal static class LegacyRuntimeSmokeValidation
         if (op == "fixture.restore") Restore(prefix, args, errors);
     }
 
+    private const string DefaultDiagnosticDirectory = ".agent/runtime-smoke/app-diagnostics";
+    private const string DefaultDiagnosticFile = "app-diagnostics.json";
+
+    internal static JsonObject NormalizeAppDiagnosticsLaunch(JsonObject launch)
+    {
+        var evidence = launch["evidence"] as JsonObject;
+        var rawDirectory = evidence?["directory"];
+        var rawPath = evidence?["path"];
+        string? directory = Truth(rawDirectory) ? NormalizeDiagnosticPath(LegacyRuntimeSmokeV2.PyString(rawDirectory)) : null;
+        string? file = null;
+        if (Truth(rawPath))
+        {
+            var path = NormalizeDiagnosticPath(LegacyRuntimeSmokeV2.PyString(rawPath));
+            var separator = path.LastIndexOf('/');
+            if (directory is null && separator >= 0) directory = path[..separator];
+            file = SafeDiagnosticSegment(path[(separator + 1)..], DefaultDiagnosticFile);
+        }
+        return AppDiagnosticsLaunchContract(null, directory, file);
+    }
+
+    private static string NormalizeDiagnosticPath(string value)
+    {
+        string path = value.Replace('\\', '/');
+        int driveEnd = path.IndexOf(":/", StringComparison.Ordinal);
+        if ((driveEnd == 1 || driveEnd == 2 && char.IsSurrogatePair(path, 0)) && char.IsLetter(path, 0))
+            path = path[(driveEnd + 2)..];
+        var parts = new List<string>();
+        foreach (string part in path.Split('/'))
+        {
+            if (part.Length == 0 || part is "." or "..") continue;
+            var safe = SafeDiagnosticCharacters(part).Trim('-');
+            if (safe.Length != 0 && safe is not ("." or "..")) parts.Add(safe);
+        }
+        if (parts.Count == 0) return DefaultDiagnosticDirectory;
+        return (path.StartsWith('/') ? "/" : "") + string.Join('/', parts);
+    }
+
+    private static string SafeDiagnosticSegment(string part, string fallback)
+    {
+        var safe = SafeDiagnosticCharacters(part).Trim('.', '-');
+        return safe.Length == 0 ? fallback : safe;
+    }
+
+    private static string SafeDiagnosticCharacters(string part)
+    {
+        var builder = new StringBuilder(part.Length);
+        foreach (var rune in part.EnumerateRunes())
+        {
+            var category = Rune.GetUnicodeCategory(rune);
+            if (Rune.IsLetterOrDigit(rune) || category is UnicodeCategory.LetterNumber or UnicodeCategory.OtherNumber || rune.Value is '-' or '_' or '.') builder.Append(rune.ToString());
+            else builder.Append('-');
+        }
+        return builder.ToString();
+    }
+
     internal static JsonObject AppDiagnosticsLaunchContract(string? name, string? evidenceDirectory = null, string? fileName = null)
     {
-        const string baseDir = ".agent/runtime-smoke/app-diagnostics";
-        string directory = string.IsNullOrEmpty(evidenceDirectory) ? baseDir : evidenceDirectory.Replace('\\', '/');
+        string directory = string.IsNullOrEmpty(evidenceDirectory) ? DefaultDiagnosticDirectory : evidenceDirectory.Replace('\\', '/');
         if (!string.IsNullOrEmpty(name))
-        {
-            var part = name.Replace('\\', '/').Split('/')[^1];
-            var builder = new StringBuilder(part.Length);
-            foreach (var rune in part.EnumerateRunes())
-            {
-                var category = Rune.GetUnicodeCategory(rune);
-                if (Rune.IsLetterOrDigit(rune) || category is UnicodeCategory.LetterNumber or UnicodeCategory.OtherNumber || rune.Value is '-' or '_' or '.') builder.Append(rune.ToString());
-                else builder.Append('-');
-            }
-            var safe = builder.ToString().Trim('.', '-');
-            directory += "/" + (safe.Length == 0 ? "app-diagnostics" : safe);
-        }
-        return new JsonObject { ["kind"] = "app_diagnostics", ["schema"] = Diagnostic, ["env_var_names"] = EnvNames(), ["evidence"] = new JsonObject { ["directory"] = directory, ["path"] = directory + "/" + (string.IsNullOrEmpty(fileName) ? "app-diagnostics.json" : fileName) }, ["redacted_env_values"] = true };
+            directory += "/" + SafeDiagnosticSegment(name.Replace('\\', '/').Split('/')[^1], "app-diagnostics");
+        return new JsonObject { ["kind"] = "app_diagnostics", ["schema"] = Diagnostic, ["env_var_names"] = EnvNames(), ["evidence"] = new JsonObject { ["directory"] = directory, ["path"] = directory + "/" + (string.IsNullOrEmpty(fileName) ? DefaultDiagnosticFile : fileName) }, ["redacted_env_values"] = true };
     }
     private static JsonObject EnvNames() => new() { ["directory"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_DIR", ["path"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_PATH", ["schema"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_SCHEMA" };
     private static JsonObject Limits() => new() { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 };

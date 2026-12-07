@@ -56,30 +56,53 @@ internal static class LegacySmokeAppDiagnostics
         return null;
     }
 
-    internal sealed class LaunchSource(JsonObject contract, string project, string workingDirectory, string fullDirectory, string fullFile,
-        (decimal Modified, string Name)? boundary)
+    private const string DeclaredLaunchField = "_declared_diagnostic_launch";
+
+    internal static JsonObject BindDeclaredLaunch(JsonObject probe, JsonObject contract)
+    {
+        if (probe["wait_json"] is not null || probe["poll"] is not null) return probe;
+        var bound = probe.DeepClone().AsObject();
+        bound[DeclaredLaunchField] = contract.DeepClone();
+        return bound;
+    }
+
+    internal sealed class LaunchSource(JsonObject contract, string? workingDirectory, (decimal Modified, string Name)? boundary)
     {
         internal JsonObject Contract => contract;
 
-        internal JsonObject Apply(JsonObject probe, CancellationToken token)
+        internal JsonObject Apply(JsonObject probe, PinnedFrameSourceRoot? root, CancellationToken token)
         {
-            if (probe["wait_json"] is not null || probe["poll"] is not null) return probe;
-            using var root = PinnedFrameSourceRoot.TryOpen(project);
-            var advertised = Inspect(root, fullFile, null, token);
-            var since = boundary;
-            if (advertised is { } file && (since is null || Compare(file, since.Value) > 0)) since = file;
-            bool directoryFallback = advertised is null || Inspect(root, fullDirectory, since, token) is not null;
             var evidence = contract["evidence"]!.AsObject();
+            var since = boundary;
+            bool directoryFallback = false;
+            if (root is not null && workingDirectory is not null)
+            {
+                try
+                {
+                    var fullDirectory = Path.GetFullPath(Text(evidence["directory"])!, workingDirectory);
+                    var fullFile = Path.GetFullPath(Text(evidence["path"])!, workingDirectory);
+                    root.RequireDiagnosticPathWithinProject(fullDirectory);
+                    root.RequireDiagnosticPathWithinProject(fullFile);
+                    var advertised = Inspect(root, fullFile, null, token);
+                    if (advertised is { } file && (since is null || Compare(file, since.Value) > 0)) since = file;
+                    directoryFallback = advertised is null || Inspect(root, fullDirectory, since, token) is not null;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                {
+                    // Let the bounded file read report the path or access failure.
+                }
+            }
             var source = new JsonObject { ["path"] = evidence[directoryFallback ? "directory" : "path"]?.DeepClone(),
                 ["timeout_ms"] = 0, ["poll_interval_ms"] = 50 };
             if (directoryFallback && since is { } cursor)
                 source["since"] = Cursor(cursor);
             var bound = probe.DeepClone().AsObject();
+            bound.Remove(DeclaredLaunchField);
             bound[directoryFallback ? "poll" : "wait_json"] = source;
             return bound;
         }
 
-        internal string WorkingDirectory => workingDirectory;
+        internal string? WorkingDirectory => workingDirectory;
 
         internal static JsonObject Cursor((decimal Modified, string Name) cursor) => new()
         {
@@ -96,6 +119,7 @@ internal static class LegacySmokeAppDiagnostics
         string file = Path.GetFullPath(Text(evidence["path"])!, cwd);
         using var root = PinnedFrameSourceRoot.TryOpen(project) ?? throw new IOException("Diagnostic launch project root is not available.");
         root.RequireDiagnosticPathWithinProject(directory);
+        root.RequireDiagnosticPathWithinProject(file);
         var boundary = Inspect(root, directory, null, token);
         var copy = contract.DeepClone().AsObject();
         if (boundary is { } cursor) copy["_launch_boundary_since"] = LaunchSource.Cursor(cursor);
@@ -105,7 +129,7 @@ internal static class LegacySmokeAppDiagnostics
         environment[Text(names["directory"])!] = evidence["directory"]?.DeepClone();
         environment[Text(names["path"])!] = evidence["path"]?.DeepClone();
         environment[Text(names["schema"])!] = Schema;
-        return new(copy, project, cwd, directory, file, boundary);
+        return new(copy, cwd, boundary);
     }
 
     private static (decimal Modified, string Name)? Inspect(PinnedFrameSourceRoot? root, string path,
@@ -131,16 +155,19 @@ internal static class LegacySmokeAppDiagnostics
         Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver, CancellationToken token,
         LaunchSource? launch = null)
     {
+        if (launch is null && probe[DeclaredLaunchField] is JsonObject declared)
+            launch = new(declared, Environment.CurrentDirectory, boundary: null);
+        var acquisition = FileSource(probe);
+        using var root = project is not null && (acquisition is not null || launch is not null || probe["artifacts"] is not null)
+            ? PinnedFrameSourceRoot.TryOpen(project) : null;
         string? launchDirectory = null;
-        if (launch is not null && probe["wait_json"] is null && probe["poll"] is null)
+        if (launch is not null && acquisition is null)
         {
-            probe = launch.Apply(probe, token);
+            probe = launch.Apply(probe, root, token);
+            acquisition = FileSource(probe);
             launchDirectory = launch.WorkingDirectory;
         }
-        var acquisition = FileSource(probe);
         string sourceId = $"{Kind}.{acquisition?.Field ?? "observations"}";
-        using var root = project is not null && (acquisition is not null || probe["artifacts"] is not null)
-            ? PinnedFrameSourceRoot.TryOpen(project) : null;
         JsonObject? payload = null, acquisitionEvidence = null;
         if (acquisition is not null)
             (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, token).ConfigureAwait(false);

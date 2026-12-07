@@ -141,21 +141,22 @@ internal static class LegacyRuntimeSmokeFileRunner
     }
 
     internal static JsonObject Validate(JsonNode? plan) => LegacyRuntimeSmokeV1.IsPlan(plan)
-        ? LegacyRuntimeSmokeV1.Validate(plan!.AsObject()) : Prepare(plan, out _, out _, out _);
+        ? LegacyRuntimeSmokeV1.Validate(plan!.AsObject()) : Prepare(plan, out _, out _, out _, out _);
 
     private static JsonObject Prepare(JsonNode? plan, out List<SmokeCase> executable, out PreparedCleanup? planCleanup,
-        out List<BaselineStep>? baseline)
+        out List<BaselineStep>? baseline, out JsonObject? declaredDiagnostics)
     {
         executable = [];
         planCleanup = null;
         baseline = null;
+        declaredDiagnostics = null;
         var result = LegacyRuntimeSmokeValidation.ValidateNative(plan, out var generated);
         result["accepted_action_kinds"] = new JsonArray("noop", "ui.noop", "wait");
         result["accepted_probe_kinds"] = new JsonArray("file.json", "output.since", "output.field", "debug.evaluate", "debug.tracepoint", "process.metric", "oracle_pack", "app_diagnostics");
         result["accepted_probe_phases"] = new JsonArray("after", "before", "both");
         result["native_execution_subset"] = ExecutionSubset;
         if (Text(result["status"]) == "INVALID_SETUP") return result;
-        string? reason = Unsupported(plan, generated, executable, out planCleanup, out baseline);
+        string? reason = Unsupported(plan, generated, executable, out planCleanup, out baseline, out declaredDiagnostics);
         if (reason is null && plan?["metrics_thresholds"] is JsonObject thresholds)
         {
             long budget = CaseEvidenceBudget(planCleanup, ReadMetricBounds(thresholds));
@@ -184,27 +185,28 @@ internal static class LegacyRuntimeSmokeFileRunner
     }
 
     private static string? Unsupported(JsonNode? plan, List<JsonObject> generated, List<SmokeCase> executable,
-        out PreparedCleanup? planCleanup, out List<BaselineStep>? baseline)
+        out PreparedCleanup? planCleanup, out List<BaselineStep>? baseline, out JsonObject? declaredDiagnostics)
     {
         planCleanup = null;
         baseline = null;
+        declaredDiagnostics = null;
         if (plan is not JsonObject root || Text(root["schema"]) != "netcoredbg.runtime_smoke.v2") return "only v2 plans are supported";
         if (!Only(root, "schema", "name", "description", "cases", "generate", "budgets", "diagnostics", "cleanup", "baseline", "stop_on_first_failed_assertion", "metrics_thresholds", "input_policy", "run_confidence")) return "unsupported plan field";
         bool noGlobalInput = NoGlobalInput(root["input_policy"]);
-        var generatedDiagnostics = root["diagnostics"] is JsonObject diagnostics && diagnostics["app_diagnostics"] is JsonObject app
-            ? app["diagnostic_launch"] as JsonObject : null;
-        if (PrepareBaseline(root["baseline"], generatedDiagnostics, noGlobalInput, out baseline) is { } baselineError) return baselineError;
-        bool hasLaunchDiagnostics = baseline?.Exists(static step => step is BaselineLaunchStep { Diagnostics: not null }) == true;
+        if (root.TryGetPropertyValue("diagnostics", out var metadata))
+        {
+            if (metadata is not JsonObject diagnostics || !Only(diagnostics, "app_diagnostics") ||
+                diagnostics["app_diagnostics"] is not JsonObject app ||
+                !Only(app, "diagnostic_launch") || app["diagnostic_launch"] is not JsonObject launch || !UsesAppDiagnostics(root))
+                return "only app diagnostic launch plan metadata paired with an app_diagnostics probe is supported";
+            declaredDiagnostics = LegacyRuntimeSmokeValidation.NormalizeAppDiagnosticsLaunch(launch);
+            var evidence = declaredDiagnostics["evidence"]!.AsObject();
+            if (Text(evidence["path"]) is not { Length: <= 4096 }) return "diagnostic JSON path must be bounded";
+        }
+        if (PrepareBaseline(root["baseline"], declaredDiagnostics, noGlobalInput, out baseline) is { } baselineError) return baselineError;
+        bool hasLaunchDiagnostics = declaredDiagnostics is not null || baseline?.Exists(static step => step is BaselineLaunchStep { Diagnostics: not null }) == true;
         if (root["cleanup"] is JsonObject rootCleanup && !TryPreparePlanCleanup(rootCleanup, out planCleanup))
             return "only plan cleanup with up to 16 supported steps is allowed: debug.stop, process.registry.assert_empty, fixture.restore, debug.trace_log.clear or exact-ID debug.tracepoint.remove";
-        if (root.TryGetPropertyValue("diagnostics", out var diagnosticMetadata) &&
-            (!JsonNode.DeepEquals(diagnosticMetadata, new JsonObject
-            {
-                ["app_diagnostics"] = new JsonObject
-                {
-                    ["diagnostic_launch"] = LegacyRuntimeSmokeValidation.AppDiagnosticsLaunchContract(Text(root["name"]))
-                }
-            }) || !UsesAppDiagnostics(root))) return "only generated app diagnostic plan metadata is supported";
         if (root["budgets"] is JsonObject budgets && !Only(budgets, "max_actions", "max_elapsed_seconds")) return "unsupported budget field";
         if (root["generate"] is JsonObject generate && !Only(generate, "template", "matrix", "id_pattern")) return "unsupported generate field";
         foreach (var (item, rendered) in Cases(root, generated))
@@ -719,7 +721,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         if (cancellationToken.IsCancellationRequested && !usesFixtureRestore && !UsesCaseDebugCleanup(plan) &&
             !UsesPlanCleanup(plan) && !UsesTracepoint(plan)) cancellationToken.ThrowIfCancellationRequested();
         var started = Stopwatch.StartNew();
-        JsonObject admission = Prepare(plan, out var executable, out var planCleanup, out var baseline);
+        JsonObject admission = Prepare(plan, out var executable, out var planCleanup, out var baseline, out var declaredDiagnostics);
         if (Text(admission["status"]) != "PASS")
         {
             admission["cleanup"] = Cleanup();
@@ -739,6 +741,7 @@ internal static class LegacyRuntimeSmokeFileRunner
         double? maxSeconds = budgets?["max_elapsed_seconds"] is { } elapsedLimit
             ? double.Parse(elapsedLimit.ToJsonString(), CultureInfo.InvariantCulture) : null;
         var result = CreateRunResult(admission, metricsThresholds, NoGlobalInput(plan!["input_policy"]));
+        if (declaredDiagnostics is not null) result["diagnostic_launch"] = declaredDiagnostics.DeepClone();
         var cases = result["cases"]!.AsArray();
         var refs = result["evidence_refs"]!.AsArray();
         var cleanup = result["cleanup"]!.AsObject();
@@ -940,10 +943,14 @@ internal static class LegacyRuntimeSmokeFileRunner
                                     afterPhase, executionToken).ConfigureAwait(false);
                             else if (kind == "process.metric")
                                 observation = await ObserveMetricAsync(probe, afterPhase, pack, source).ConfigureAwait(false);
+                            else if (probeObserver is null || kind == "debug.tracepoint")
+                                observation = MissingObserver(probe, kind);
                             else
-                                observation = probeObserver is null || kind == "debug.tracepoint"
-                                    ? MissingObserver(probe, kind)
-                                    : await probeObserver(probe, executionToken).ConfigureAwait(false);
+                            {
+                                var request = kind == "app_diagnostics" && declaredDiagnostics is not null && effect?.DiagnosticLaunch is null
+                                    ? LegacySmokeAppDiagnostics.BindDeclaredLaunch(probe, declaredDiagnostics) : probe;
+                                observation = await probeObserver(request, executionToken).ConfigureAwait(false);
+                            }
                             if (kind == "output.field") ApplyOutputFieldExpectation(probe, observation, afterPhase);
                             if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
                             {
