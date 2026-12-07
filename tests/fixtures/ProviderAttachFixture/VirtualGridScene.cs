@@ -24,6 +24,8 @@ internal sealed class VirtualGridScene
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS") == "1";
     private readonly bool _observeDetachedSelection =
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_DETACHED_SELECTION") == "1";
+    private readonly bool _observeWriteFence =
+        Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_WRITE_FENCE") == "1";
     private readonly bool _retainRows =
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_GRID_RETAIN_ROWS") == "1";
 
@@ -39,6 +41,8 @@ internal sealed class VirtualGridScene
     private DataGrid? _detachedGrid;
     private int _selectionChanges;
     private bool _preparedDetachedExtra;
+    private readonly JsonArray _writeFenceEvents = new();
+    private bool _writeFenceReplacementApplied;
 
     internal VirtualGridScene(Panel host)
     {
@@ -72,13 +76,24 @@ internal sealed class VirtualGridScene
         {
             observation["primarySelectedRowName"] = (_grid.SelectedItem as GridRow)?.Name;
             var visible = new JsonArray();
+            var visibleKeys = _observeWriteFence ? new JsonArray() : null;
             for (var index = 0; index < _rows.Count; index++)
             {
                 if (_grid.ItemContainerGenerator.ContainerFromIndex(index) is DataGridRow row &&
                     ReferenceEquals(row.Item, _rows[index]) && VisibleInViewport(row))
+                {
                     visible.Add(index);
+                    visibleKeys?.Add(_rows[index].OrderId);
+                }
             }
             observation["visibleIndices"] = visible;
+            if (visibleKeys is not null)
+            {
+                observation["visibleOrderIds"] = visibleKeys;
+                observation["writeFenceRow"] = ObserveRow(3);
+                observation["writeFenceEvents"] = _writeFenceEvents.DeepClone();
+                observation["writeFenceReplacementApplied"] = _writeFenceReplacementApplied;
+            }
         }
         if (_observeDetachedSelection)
         {
@@ -296,7 +311,9 @@ internal sealed class VirtualGridScene
         return identity.Id;
     }
 
-    private static JsonArray SelectedNames(DataGrid grid) => new(grid.SelectedItems.Cast<GridRow>()
+    private static JsonArray SelectedNames(DataGrid grid) => RowNames(grid.SelectedItems.Cast<GridRow>());
+
+    private static JsonArray RowNames(IEnumerable<GridRow> rows) => new(rows
         .Select(row => (JsonNode?)JsonValue.Create(row.Name)).ToArray());
 
     private int ViewportTargetIndex => _retainRows ? 20 : TargetIndex;
@@ -342,6 +359,39 @@ internal sealed class VirtualGridScene
         };
         grid.ItemsSource = rows;
         grid.SelectionChanged += (_, _) => ++_selectionChanges;
+        if (_observeWriteFence)
+        {
+            rows.CollectionChanged += (_, e) => _writeFenceEvents.Add(new JsonObject
+            {
+                ["kind"] = e.Action.ToString(),
+                ["index"] = e.NewStartingIndex,
+                ["old"] = (e.OldItems?[0] as GridRow)?.Name,
+                ["new"] = (e.NewItems?[0] as GridRow)?.Name,
+            });
+            grid.SelectionChanged += (_, e) =>
+            {
+                _writeFenceEvents.Add(new JsonObject
+                {
+                    ["kind"] = "SelectionChanged",
+                    ["added"] = RowNames(e.AddedItems.Cast<GridRow>()),
+                    ["removed"] = RowNames(e.RemovedItems.Cast<GridRow>()),
+                    ["selected"] = SelectedNames(grid),
+                });
+                // Replace the third prepared item synchronously inside Select, leaving the next Add target intact.
+                if (e.AddedItems.Count == 1 && ReferenceEquals(e.AddedItems[0], rows[1]) &&
+                    e.RemovedItems.Count == 1 && ReferenceEquals(e.RemovedItems[0], rows[2]) &&
+                    _writeFenceEvents.Count == 2)
+                {
+                    var previous = rows[3];
+                    var nextTarget = rows[2];
+                    var replacement = new GridRow(3, replacement: true);
+                    rows[3] = replacement;
+                    grid.UpdateLayout();
+                    _writeFenceReplacementApplied = !grid.Items.Contains(previous) &&
+                        ReferenceEquals(grid.Items[3], replacement) && ReferenceEquals(grid.Items[2], nextTarget);
+                }
+            };
+        }
         return (grid, rows);
     }
 
