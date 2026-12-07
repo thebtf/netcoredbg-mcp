@@ -342,7 +342,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
                             "applicationOutcome": answer.body["application_outcome"],
                             "receiverAccepted": case != "veto", "fileOkCount": closed["fileOkCount"],
                             "marker": closed[FILES[kind][1]]}, [answer])
-        await refusal_controls(wire, own, decoy)
+        await refusal_controls(wire, own, decoy, recorder)
         await stale_prepared_dialog(wire, own, decoy, paths, output)
     finally:
         await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
@@ -365,7 +365,7 @@ async def refuse_auxiliary(wire, own):
     require(closed["dialogDestroyed"] is True and closed["fileOkCount"] == 0, "auxiliary case submitted the Save dialog")
 
 
-async def refusal_controls(wire, own, decoy):
+async def refusal_controls(wire, own, decoy, recorder):
     await own.command(wire, "open-file-dialog", "open", "refusals:opened")
     before = await own.command(wire, "sample-file-dialog", "open", "refusals:before")
     for name, args in (
@@ -376,6 +376,11 @@ async def refusal_controls(wire, own, decoy):
         after = await own.command(wire, "sample-file-dialog", "open", name + ":after")
         require_refused(refused)
         unchanged_dialog(before, after)
+        if name == "invalid-path":
+            require(refused.error == PATH_REFUSAL, "the malformed path did not receive the path-specific refusal")
+        recorder.record(f"{TOOL}/{name}", "The original picker stayed live and unchanged after refusal",
+                        {"reason": refused.error, "fileOkCount": after["fileOkCount"]}, [refused])
+        before = after
     await switch(wire, TITLE)
     closed = await own.command(wire, "close-file-dialog", "closed", "closed:before")
     require(closed["dialogDestroyed"] and closed["fileOkCount"] == 0, "refused original dialog did not close unchanged")
@@ -385,11 +390,19 @@ async def refusal_controls(wire, own, decoy):
     await unchanged_on_refusal(wire, own, {"path": before["expectedPath"]}, "stale-selection")
     await own.command(wire, "close-file-dialog", "closed", "stale-selection:cleanup")
     await switch(wire, TITLES["main"])
+    retired = await own.command(wire, "sample-file-dialog", "closed", "foreign:owned-before")
     foreign = await decoy.command(wire, "sample-file-dialog", "open", "foreign:before")
     refused = await call(wire, TOOL, {"path": before["expectedPath"]})
     after = await decoy.command(wire, "sample-file-dialog", "open", "foreign:after")
+    terminal = await own.command(wire, "sample-file-dialog", "closed", "foreign:owned-after")
     require_refused(refused)
     unchanged_dialog(foreign, after)
+    require({**retired, "seq": terminal["seq"]} == terminal and terminal["dialogDestroyed"] is True
+            and terminal["fileOkCount"] == 0 and terminal["acceptedPath"] is None,
+            "the closed owned picker or its recorded result changed")
+    recorder.record(f"{TOOL}/closed-and-foreign", "The closed original was not acknowledged and the live foreign picker stayed untouched",
+                    {"reason": refused.error, "ownedFileOkCount": terminal["fileOkCount"],
+                     "foreignFileOkCount": after["fileOkCount"]}, [refused])
 
 
 TARGET_REFUSAL = "The session, process, main window, or the element resolved for this action changed before dispatch."

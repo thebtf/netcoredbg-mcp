@@ -577,19 +577,24 @@ async def clipped_controls(wire, bound, trace, sample, foreign, nonce):
         check_clipped_call(label, original_gesture(wire.frames, request_id), before, after, nonce)
 
 
-async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, nonce, remaining):
-    require(framework == "wpf" and (not remaining or side == "candidate"), "wrong installed Grid gesture receiver")
-    schema = "grid-row-gestures/reveal-v2" if remaining else "grid-row-gestures/v2"
+LEADING_GESTURES = (GESTURES[0], ("right_click_row", 1, "Note", {"row_index": 1}))
+
+
+async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output, nonce, remaining, leading=False):
+    require(framework == "wpf" and (not remaining or side == "candidate") and not (leading and remaining),
+            "wrong installed Grid gesture receiver")
+    schema = ("grid-row-gestures/leading-v1" if leading else
+              "grid-row-gestures/reveal-v2" if remaining else "grid-row-gestures/v2")
     trace = {"schema": schema, "side": side, "nonce": nonce, "pipes": {}, "controls": {}, "public": {}}
     if remaining:
         trace["initialClip"] = {}
     try:
-        return await exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace, remaining)
+        return await exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace, remaining, leading)
     finally:
         save(output / f"wpf-{side}-grid-gestures.json", trace)
 
 
-async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace, remaining):
+async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths, output, nonce, trace, remaining, leading):
     wire.response_timeout = 100
     own, decoy = GestureOracle(oracle_dir), DecoyOracle(decoy_dir)
     recorder = Recorder(framework, side)
@@ -629,7 +634,8 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
             require(grid(before) == grid(after) and not pointer_effects(before, after, nonce, decoy=True), "foreign receiver changed")
         return observed
 
-    for action, index, column, options in GESTURES[1:] if remaining else GESTURES:
+    cases = LEADING_GESTURES if leading else GESTURES[1:] if remaining else GESTURES
+    for action, index, column, options in cases:
         before = await sample(action + "/before")
         foreign_before = await foreign(action + "/decoy-before")
         if remaining:
@@ -655,11 +661,15 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
         issue = (result["resultIssue"] or "").lower()
         require(not any(marker in issue for marker in ("outcome is unknown", "do not automatically retry")),
                 "original gesture outcome is unknown; no further writes authorized")
+        if action == "right_click_row" and grid(after)["gestures"]["menuOpen"]:
+            require_menu_closed(after, await sample(action + "/menu-closed", "close-virtual-grid-menu"), nonce)
     points = [tuple(value["delivery"]["point"]) for value in trace["public"].values() if value["delivery"]]
     require(len(set(points)) == len(points), "separate gestures used the same physical point")
     if side == "candidate":
         require(all(row["delivery"] is not None and row["reportedSuccess"] and row["resultIssue"] is None
                     for row in trace["public"].values()), "candidate gesture proof incomplete; no additional writes authorized")
+        if leading:
+            return recorder
         await cancel_reveal(wire, sample, foreign, trace, nonce)
         original_gesture(wire.frames, trace["cancelRequestId"], cancelled=True)
         await stale_controls(paths, oracle_dir.parent, output, trace, bound, sample, foreign, nonce, remaining=remaining)
@@ -715,7 +725,8 @@ def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
     nonce = trace["nonce"]
     native = trace["side"] == "candidate"
     allowed = []
-    cases = GESTURES[1:] if remaining else GESTURES
+    leading = trace["schema"] == "grid-row-gestures/leading-v1"
+    cases = LEADING_GESTURES if leading else GESTURES[1:] if remaining else GESTURES
     require(set(trace["public"]) == {case[0] for case in cases}, "wrong public Grid gesture set")
     for action, number, column, options in cases:
         i = trace["public"][action]["requestId"]
@@ -731,6 +742,10 @@ def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
             require(assert_observed["delivery"] is not None and assert_observed["reportedSuccess"] and
                     assert_observed["resultIssue"] is None, "native replay did not prove its original gesture")
         allowed.extend(pointer_effects(before, after, nonce))
+        if leading and action == "right_click_row":
+            close, = (sample for sample in receiver if sample["label"] == action + "/menu-closed")
+            require(close["nextRequest"] == i + 1 and receiver[-1] == close, "right menu cleanup was not observed")
+            require_menu_closed(after, close["observation"], nonce)
     clipped = trace["schema"] == "grid-row-gestures/reveal-v2"
     if clipped:
         require(set(trace["initialClip"]) == set(CLIPPED_CASES), "missing initially clipped row controls")
@@ -752,14 +767,14 @@ def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
     actions = [msg["params"]["arguments"]["action"] for msg in attempts if msg.get("method") == "tools/call"
                and msg["params"].get("name") == TOOL]
     expected = [case[0] for case in cases]
-    if native:
+    if native and not leading:
         expected += ["double_click_row"]
         if not remaining:
             expected += ["right_click_row"] * 3
         elif clipped:
             expected += [CLIPPED["action"]] * len(CLIPPED_CASES)
     require(actions == expected, "a gesture was missing, replayed or added to the installed journey")
-    if native:
+    if native and not leading:
         replay_cancel_reveal(wire, receiver, trace)
 
 
