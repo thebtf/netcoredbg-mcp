@@ -203,6 +203,21 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 AnchorCurrent(), handoff, token);
     }
 
+    internal Task<JsonObject> KeySequenceAsync(JsonObject sequence, JsonObject? selected, InitialStateRoot? initial, bool stealth,
+        Func<bool> current, CancellationToken token)
+    {
+        Task<JsonObject> Deny(string reason) => Task.FromResult(NativeKeySequence.Refused(reason));
+        if (_bridgePath is null) return Task.FromResult(NativeKeySequence.Unsupported());
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() ||
+            !TryGetBridgePath(out var bridge) || _session is not { } session || initial is not { Packaged: true } ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !target.Equals(initial.Target) || !TryGetBoundWindowHandle(out var hwnd))
+            return Deny("The original debuggee process and window could not be verified.");
+        return _uiInvoke.KeySequenceAsync(bridge, target, hwnd, sequence, selected ?? initial.Window, stealth,
+            () => Volatile.Read(ref _disposed) == 0 && current() &&
+                session.TryGetNativeUiInvokeTargetIdentity(out var live) && live.Equals(target) &&
+                TryGetBoundWindowHandle(out var bound) && hwnd == bound, token);
+    }
+
     internal Task<JsonObject> ChangeThemeAsync(string mode, InitialStateRoot? initial, Func<bool> current, CancellationToken token)
     {
         static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });

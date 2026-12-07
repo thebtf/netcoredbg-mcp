@@ -134,6 +134,19 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(bridgePath, target, hwnd, request, false, authorize, token);
     }
 
+    internal Task<JsonObject> KeySequenceAsync(string bridgePath, NativeSceneTargetIdentity target, long hwnd, JsonObject sequence,
+        JsonObject window, bool stealth, Func<bool> authorize, CancellationToken token)
+    {
+        var request = TargetRequest("prepare_scoped_keys", target, hwnd);
+        request["tool"] = NativeKeySequence.Tool;
+        request["selectedWindow"] = window.DeepClone();
+        request["stealth"] = stealth;
+        request["keySequence"] = sequence;
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridgePath, target, hwnd, request, false, authorize, token)
+            : Task.FromResult(NativeKeySequence.Refused("The key sequence exceeds the private frame limit."));
+    }
+
     internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
         Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
     {
@@ -166,7 +179,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         bool packagedObserver = false, StealthRestoreHandoff? handoff = null)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
-        var windowState = foreground || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
+        var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
+        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
         var physical = NativeUiDiscoveryContract.Text(request, "tool") == NativePhysicalClick.Tool;
         bool OwnedWindow(JsonObject window) => NativeUiDiscoveryContract.IsWindowIdentity(window) &&
@@ -296,7 +310,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             result = Refused("UNAVAILABLE");
         }
 
-        if (physical && launch is not null)
+        if ((physical || keys) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
@@ -318,6 +332,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         completion.TrySetResult(cleaned);
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
             return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? NativePhysicalClick.Uncertain) + " Window helper cleanup was not confirmed." };
+        if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)

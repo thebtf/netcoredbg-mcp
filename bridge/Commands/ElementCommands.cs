@@ -1481,6 +1481,20 @@ public static class ElementCommands
         return text;
     }
 
+    internal static IReadOnlyList<AutomationElement> MatchGuardedCandidates(IReadOnlyList<AutomationElement> candidates, JsonObject criteria)
+    {
+        var selector = ReadGuardedSelectorCriteria(criteria);
+        var matches = new List<AutomationElement>(2);
+        foreach (var candidate in candidates)
+        {
+            if (!TryMatchesGuardedSelector(candidate, selector, out var match))
+                throw new InvalidOperationException("Exact selector properties could not be verified.");
+            if (match) matches.Add(candidate);
+            if (matches.Count == 2) break;
+        }
+        return matches;
+    }
+
     private static bool MatchesGuardedSelector(
         AutomationElement element,
         string? automationId,

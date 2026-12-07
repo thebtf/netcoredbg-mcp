@@ -91,6 +91,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
     {
         var scroll = (string?)request["tool"] == NativeProviderScroll.Tool;
         var theme = (string?)request["tool"] == "ui_send_system_event";
+        var keys = (string?)request["tool"] == NativeKeySequence.Tool;
         var physical = (string?)request["tool"] == NativePhysicalClick.Tool;
         var windowPreparationApproved = false;
         JsonObject Failed(string message)
@@ -129,7 +130,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError)
                 return Failed(beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
-            var control = focus || scroll;
+            var control = focus || scroll || keys;
             if (ready.Count != (control || physical ? 3 : 2) ||
                 physical && !JsonNode.DeepEquals(request["physicalClick"], ready["physicalClick"]) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
@@ -141,7 +142,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             if (control) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
             if (physical) decision["physicalClick"] = ready["physicalClick"]!.DeepClone();
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
-            var reply = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            var reply = keys ? await ReadKeyCompletionAsync(nonce, id, token).ConfigureAwait(false)
+                : await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
             if (physical && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 reply["releaseAccepted"] is JsonValue release && release.TryGetValue<bool>(out var released))
@@ -178,10 +180,32 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         catch (Exception) { /* A lost commit reply does not mean the window was unchanged. */ }
         finally { ClosePipe(); }
+        if (keys && commitStarted) return NativeKeySequence.Unknown();
         if (physical && commitStarted) return PhysicalUncertain();
         if (theme && commitStarted) return Failed("Theme change could not be confirmed; do not automatically retry.");
         return Failed(commitStarted ? (scroll ? NativeProviderScroll.Unconfirmed : "Window state change could not be confirmed; do not automatically retry.")
             : "The window state provider was unavailable before dispatch.");
+    }
+
+    private async Task<JsonObject> ReadKeyCompletionAsync(string nonce, string id, CancellationToken token)
+    {
+        // Keep the same read across cancellation. A canceled frame read may have already consumed its header.
+        using var cleanup = new CancellationTokenSource();
+        var pending = ReadResponseAsync(nonce, id, cleanup.Token);
+        try
+        {
+            return await pending.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            cleanup.CancelAfter(TimeSpan.FromMilliseconds(400));
+            try
+            {
+                await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "cancel_scoped_keys" }, cleanup.Token).ConfigureAwait(false);
+            }
+            catch (IOException) { /* Read any terminal frame the helper published before it closed. */ }
+            return await pending.ConfigureAwait(false);
+        }
     }
 
     internal static JsonObject PhysicalUncertain(bool? releaseAccepted = null) => new()
@@ -207,6 +231,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 from is ("light" or "dark") && to is ("light" or "dark") && (mode == "toggle" ? from != to : mode == to);
         }
         if (tool == NativeForeground.Tool) return NativeForeground.MatchesPin(request, prepared) && NativeForeground.IsReport(request, body);
+        if (tool == NativeKeySequence.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeKeySequence.IsReport(request, body);
         if (tool == NativePhysicalClick.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativePhysicalClick.IsReport(request, body);
         if (tool == NativeProviderScroll.Tool) return JsonNode.DeepEquals(request["selectedWindow"], prepared) && NativeProviderScroll.IsReport(request, body);
         if (tool == "ui_set_focus")

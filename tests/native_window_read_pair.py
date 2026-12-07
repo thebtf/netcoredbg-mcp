@@ -65,7 +65,7 @@ def diagnostic_profiles(selection):
 
 def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_slice, reference_frameworks):
     require(candidate_slice in (None, "invoke-pins", "first-named", "named-no-id", "named-scope", "selected-read",
-                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click"),
+                                "duplicate-ids", "invoke-reply-loss", "invoke-cancel", "physical-click", "scoped-keys"),
             "unknown candidate-only slice")
     if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named"):
         expected = ("wpf", "winforms", "avalonia") if candidate_slice == "first-named" else ("wpf",)
@@ -74,6 +74,9 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
     if candidate_slice == "physical-click":
         require(card == "NCD-031" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_click_at",),
                 "physical click requires only the installed native primary WPF route")
+    if candidate_slice == "scoped-keys":
+        require(card == "NCD-032" and profiles == ("primary",) and frameworks == ("wpf",) and tuple(tools) == ("ui_key_sequence",),
+                "scoped keys require only the installed native primary WPF route")
     if reference_frameworks is None:
         reference_frameworks = () if candidate_slice else frameworks
     require(set(reference_frameworks) <= set(frameworks) and not (candidate_slice and reference_frameworks), "wrong reference fixture set")
@@ -113,6 +116,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     env = os.environ
     mode = env["PARITY_MODE"]
     theme_effects = card == "NCD-032" and scope == "theme-effects"
+    scoped_keys = card == "NCD-032" and scope == "scoped-keys" and candidate_slice == scope
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"
@@ -120,7 +124,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                       "foreground": "owned-window-states", "foreground-denial": "owned-window-states"}
     mode_ok = (mode == "qualification" and card == "NCD-029" and allowed_stages.get(qualification_stage) == scope
                if qualification_stage is not None else mode == scope or qualifying or lifetime_only or provider_qualification)
-    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states") or theme_effects) and mode_ok
+    require(env["PARITY_CARD"] == card and (scope in ("owned-reads", "owned-window-states") or theme_effects or scoped_keys) and mode_ok
             and (not primary_only or scope == "owned-reads"), "wrong hosted diagnostic scope")
     require(not candidate_slice or not (qualification_stage or maintained_foreground or primary_only or prior_bridge
             or after_stop or qualifying or lifetime_only), "candidate-only slice cannot share a qualification or foreground run")
@@ -182,7 +186,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     assembled_diagnostic = {"wpf-assembled": "assembled-wpf-diagnostic", "avalonia-assembled": "assembled-avalonia-diagnostic"}
     stamp["journey"] = (assembled_diagnostic.get(provider_scope, "assembled-provider-matrix")
                         if provider_idle else candidate_slice
-                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click") else
+                        if candidate_slice in ("invoke-reply-loss", "invoke-cancel", "first-named", "physical-click", "scoped-keys") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
                         else env.get("PARITY_STATE_CASE"))

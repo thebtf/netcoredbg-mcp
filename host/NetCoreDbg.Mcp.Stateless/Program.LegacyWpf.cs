@@ -85,7 +85,7 @@ internal static partial class Program
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
-                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or NativeProviderScroll.Tool or NativePhysicalClick.Tool;
+                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or NativeProviderScroll.Tool or NativePhysicalClick.Tool or NativeKeySequence.Tool;
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -102,6 +102,7 @@ internal static partial class Program
         {
             if (name == "ui_send_system_event")
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
+            if (name == NativeKeySequence.Tool) return NativeKeySequence.HasPublicShape(args);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_clipboard_read") return args.Count == 0;
@@ -810,7 +811,8 @@ internal static partial class Program
         }
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
+            CancellationToken cancellationToken, JsonObject? scopedKeys)
         {
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
             using var cancellation = monitorRead
@@ -877,6 +879,20 @@ internal static partial class Program
                     if (!Current()) data["activated"] = false;
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
+                }
+                if (scopedKeys is not null)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.KeySequenceAsync(scopedKeys, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, slot.LegacyStealthEffective, Current, cancellation.Token).ConfigureAwait(false);
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when reply["data"] is JsonObject body => LegacyResponse(body, state),
+                        "blocked" when reply["data"] is JsonObject body => LegacyResponse(body, state),
+                        "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain, state),
+                        _ => LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state),
+                    };
                 }
                 if (name == NativePhysicalClick.Tool)
                 {
