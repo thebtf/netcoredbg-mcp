@@ -68,7 +68,7 @@ def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path
 
     first = initial / f"{capture.output.FIXTURE}.csproj"
     fixture(first, capture.output.FIXTURE)
-    sources = tmp_path / "tests" / "fixtures" / capture.VALUE_FIXTURE
+    sources = tmp_path / "tests" / "fixtures" / capture.values.FIXTURE
     sources.mkdir(parents=True)
     (sources / "Program.cs").write_text("// retained independent fixture", encoding="utf-8")
     monkeypatch.setattr(capture.install, "TESTS", tmp_path / "tests")
@@ -78,16 +78,16 @@ def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path
     def build(sdk, command, project, *_, cwd):
         built.append(project.stem)
         assert (sdk, command) == (sdk_bin, "build")
-        assert project.parent == cwd and project.stem == capture.VALUE_FIXTURE
-        fixture(project, capture.VALUE_FIXTURE)
+        assert project.parent == cwd and project.stem == capture.values.FIXTURE
+        fixture(project, capture.values.FIXTURE)
 
     monkeypatch.setattr(capture.install, "run", build)
     staged = capture.prepare_fixtures(root, {"project": str(first), "buildSdk": sdk_bin}, scenarios)
 
-    assert built == [capture.VALUE_FIXTURE]
+    assert built == [capture.values.FIXTURE]
 
     for key, archived, name in (("outputFixture", "output-fixture", capture.output.FIXTURE),
-                                ("valueFixture", "value-fixture", capture.VALUE_FIXTURE)):
+                                ("valueFixture", "value-fixture", capture.values.FIXTURE)):
         program = Path(staged[key]["program"])
         assert program.is_relative_to(root) and program.read_bytes() == f"{name}:dll".encode()
         assert (root / "evidence" / archived / program.name).read_bytes() == program.read_bytes()
@@ -119,8 +119,10 @@ def test_only_assembled_selects_the_full_observer_matrix():
     assert capture.selected_scenarios() == original
     assert capture.selected_scenarios(operations=True) == operations
     assert capture.selected_scenarios(assembled=True) == (
-        *original, *operations, *STATE_JOURNEYS, "fixture-restore", "fixture-restore-v2",
-        *(output_key(journey, mode) for journey, mode in OUTPUT_CELLS),
+        *original, *operations, *STATE_JOURNEYS, "settle-contract", "root-trace-cleanup", "case-trace-cleanup",
+        "fixture-restore", "fixture-restore-v2", *(output_key(journey, mode) for journey, mode in OUTPUT_CELLS),
+        *(f"smoke-evaluation/{mode}" for mode in ("stopped", "running", "nested", "nested-diagnostic")),
+        "smoke-tracepoint", "smoke-nested-tracepoint", "smoke-process-metric",
     )
 
 
@@ -170,6 +172,26 @@ def test_assembled_routes_keep_observer_arguments_and_evidence_paths(tmp_path, m
         assert calls == [(route, (side, entry, adapter, {"PATH": ""}, work / relative, evidence / relative,
                                   program, journey, mode), {})]
         assert (evidence / relative / "candidate-python-path.json").exists() is (side == "candidate")
+
+
+@pytest.mark.parametrize("unexpected", [None, "WHEEL_RUNTIME_BLOCKED", "NATIVE_ADMISSION_REFUSED"])
+def test_assembled_settle_does_not_credit_a_missing_or_wrong_native_hit(unexpected):
+    name = capture.state.OWNED_TRACEPOINT_SETTLE
+    case = capture._ASSEMBLED_CASES[capture.state.SETTLE_JOURNEY]
+    assert capture.assembled_row_status(case, name, {
+        "candidate": {name: {"errors": [], "verdict": unexpected}},
+    }) == "NATIVE_UNPROVEN"
+    assert capture.assembled_row_status(case, name, {
+        "candidate": {name: {"errors": [], "verdict": "NATIVE_OWNED_TRACEPOINT_HIT"}},
+    }) == "NATIVE_VERIFIED"
+
+
+def test_case_owned_cleanup_is_not_inferred_from_a_successful_reference():
+    name = capture.state.CASE_TRACE_CLEANUP
+    case = capture._ASSEMBLED_CASES[name]
+    row = {name: {"errors": [], "verdict": capture.state.CASE_TRACE_VERDICT}}
+    assert capture.assembled_row_status(case, name, {"reference": row}) == "NATIVE_UNPROVEN"
+    assert capture.assembled_row_status(case, name, {"candidate": row}) == "NATIVE_VERIFIED"
 
 
 @pytest.mark.parametrize("platform, active, assembled", [

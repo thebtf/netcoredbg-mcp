@@ -71,6 +71,7 @@ run-name: >-
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-transitions' && 'Installed ordered smoke transitions / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-operations' && 'Installed smoke operations / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-assembled' && 'Assembled installed smoke diagnostic / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-compatibility-controls' && 'Smoke compatibility controls / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-case-trace-cleanup' && 'Installed native case trace guard / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope == 'smoke-root-trace-cleanup' && 'Installed exact-ID root trace cleanup / NCD-044' ||
@@ -164,6 +165,7 @@ on:
             smoke-compatibility-controls,
             smoke-package-profiles,
             smoke-package-operations,
+            smoke-package-assembled,
             smoke-fixture-restore,
             smoke-fixture-restore-v2,
             smoke-state-matrix,
@@ -1163,6 +1165,48 @@ jobs:
         if: ${{ !cancelled() && steps.package-controls.outcome == 'failure' }}
         shell: bash
         run: exit 1
+
+  smoke-assembled-diagnostic:
+    name: Assembled installed smoke diagnostic / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && inputs.scope == 'smoke-package-assembled'
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe the installed headless smoke journeys from one package
+        run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} --assembled
+      - name: Retain the exact package installed by the observer
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/candidate.*
+          if-no-files-found: warn
+      - name: Retain raw diagnostic observations without a qualification receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-assembled-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
 
   smoke-plan-files:
     name: ${{ inputs.scope == 'smoke-case-trace-cleanup' && 'Native case trace guard' || inputs.scope == 'smoke-root-trace-cleanup' && 'Exact-ID root trace cleanup' || inputs.scope == 'smoke-owned-settle-hit' && 'Owned settle hit' || inputs.scope == 'smoke-settle-contract' && 'Headless settle contract' || inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostics' || inputs.scope == 'smoke-no-operator-confidence' && 'No-operator confidence' || inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
