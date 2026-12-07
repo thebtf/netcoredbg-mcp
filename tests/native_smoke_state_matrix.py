@@ -2071,6 +2071,90 @@ async def exercise_case_trace_cleanup(peer: smoke.Peer, project: Path, evidence:
                 shutil.copyfile(release, evidence / release.name)
 
 
+PLAN_SOURCE_RETENTION = "plan-source-retention"
+
+
+def require_retained_plan_file(result: dict, run_id: str, marker: Path, value: str) -> None:
+    smoke.require(result["final"] is True and result["run_id"] == run_id
+                  and result["status"] == result["cleanup"]["status"] == "PASS",
+                  "the admitted plan did not retain a clean original result")
+    (case,) = result["cases"]
+    (transition,) = case["transitions"]
+    (probe,) = transition["probes"]["after"]
+    smoke.require(probe["kind"] == "file.json" and probe["status"] == "PASS"
+                  and probe["jsonpath"] == smoke.EXPRESSION and probe["value"] == value
+                  and smoke.same_path(probe["resolved_path"], marker),
+                  "the admitted plan did not read its independently seeded payload")
+
+
+async def exercise_plan_source_retention(peer: smoke.Peer, project: Path, evidence: Path, row: dict) -> None:
+    evidence.mkdir()
+    paths = {name: project / f"{name}.json" for name in ("before", "original", "replacement")}
+    values = {name: uuid.uuid4().hex for name in paths}
+    for name, path in paths.items():
+        pair.save(evidence / path.name, {"run_id": values[name]})
+        shutil.copyfile(evidence / path.name, path)
+    declared = make_cancel_plan(paths["before"], paths["original"])
+    replacement = make_recovery_plan(paths["replacement"])
+    decl, alternate = evidence / "admitted-plan.json", evidence / "replacement-plan.json"
+    pair.save(decl, declared)
+    pair.save(alternate, replacement)
+    submitted, staged = project / "import.json", project / "replacement-plan.json"
+    shutil.copyfile(decl, submitted)
+    shutil.copyfile(alternate, staged)
+    row["planPath"] = str(submitted)
+    arguments = {"plan_path": str(submitted)}
+    source = smoke.plan_source(submitted, "json")
+    observations = row["fileObservations"] = {}
+    with watch_relative_payloads(paths, observations) as poll:
+        async def monitor():
+            while True:
+                poll()
+                await asyncio.sleep(0.01)
+
+        observer = asyncio.create_task(monitor())
+        try:
+            row["validateRequestId"], validation, _ = await smoke.call(peer, smoke.VALIDATE, arguments)
+            smoke.require(not smoke.validation_error(validation, source) and not poll(),
+                          "validation opened a plan payload or did not return file provenance")
+            row["dispatchNs"] = time.monotonic_ns()
+            row["runRequestId"], admission, _ = await smoke.call(peer, smoke.RUN, arguments)
+            run_id = row["runId"] = smoke.run_id_of(admission)
+            if run_id is None or not active_result(admission, run_id) or smoke.validation_error(admission["validation"], source):
+                raise ValueError("the original file plan was not admitted")
+            async with asyncio.timeout(4):
+                while "before" not in poll():
+                    await asyncio.sleep(0.01)
+            row["pendingRequestId"], pending, _ = await smoke.call(peer, smoke.RESULT, {"run_id": run_id})
+            smoke.require(active_result(pending, run_id) and poll() == ["before"],
+                          "the original run was not held before its after probe")
+            os.replace(staged, submitted)
+            row["replacedNs"] = time.monotonic_ns()
+            smoke.require(row["replacedNs"] < row["dispatchNs"] + CANCEL_WAIT_MS * NS_PER_MS
+                          and submitted.read_bytes() == alternate.read_bytes(),
+                          "the replacement was not published while the original plan was running")
+            result = await smoke.durable(peer, run_id, row)
+            require_retained_plan_file(result, run_id, paths["original"], values["original"])
+            smoke.require(poll() == ["before", "original"], "the in-flight run opened the replacement payload")
+            row["originalOpens"] = poll()
+            row["replacementRequestId"], alternate_admission, _ = await smoke.call(peer, smoke.RUN, arguments)
+            alternate_id = smoke.run_id_of(alternate_admission)
+            if alternate_id is None or alternate_id == run_id or smoke.validation_error(alternate_admission["validation"], source):
+                raise ValueError("a distinct call did not admit the replacement plan at the original path")
+            replacement_row = row["replacement"] = {}
+            result = await smoke.durable(peer, alternate_id, replacement_row)
+            require_retained_plan_file(result, alternate_id, paths["replacement"], values["replacement"])
+            row["replacementOpens"] = poll()
+            smoke.require(row["replacementOpens"] == ["before", "original", "replacement"],
+                          "the subsequent run did not observe the replacement payload")
+        finally:
+            observer.cancel()
+            (outcome,) = await asyncio.gather(observer, return_exceptions=True)
+            if isinstance(outcome, Exception):
+                raise outcome
+    row["errors"] = []
+
+
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix", program: Path | None = None) -> dict:
     project = project_root / "project"
@@ -2140,6 +2224,9 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                     elif journey == "relative-probe":
                         row = record["rows"][journey] = {}
                         await exercise_relative_probe(peer, project, evidence / journey, row)
+                    elif journey == PLAN_SOURCE_RETENTION:
+                        row = record["rows"][journey] = {}
+                        await exercise_plan_source_retention(peer, project, evidence / journey, row)
                     elif journey in (SETTLE_JOURNEY, SETTLE_HIT_JOURNEY):
                         for mode, expected in settle_expectations(journey).items():
                             if side not in expected:

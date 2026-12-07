@@ -857,6 +857,28 @@ def test_case_trace_cleanup_requires_only_caller_hits_on_second_pass(tmp_path, m
             verify(second, "second")
 
 
+@pytest.mark.parametrize("mutation", [None, "new-run", "new-file", "new-value", "unclean"])
+def test_plan_source_retention_refuses_substituted_terminal_evidence(tmp_path, mutation):
+    original = tmp_path / "original.json"
+    probe = {"kind": "file.json", "status": "PASS", "jsonpath": "$.run_id",
+             "value": "original-nonce", "resolved_path": str(original)}
+    result = {"run_id": "admitted", "final": True, "status": "PASS", "cleanup": {"status": "PASS"},
+              "cases": [{"transitions": [{"probes": {"after": [probe]}}]}]}
+    if mutation == "new-run":
+        result["run_id"] = "later"
+    elif mutation == "new-file":
+        probe["resolved_path"] = str(tmp_path / "replacement.json")
+    elif mutation == "new-value":
+        probe["value"] = "replacement-nonce"
+    elif mutation == "unclean":
+        result["cleanup"]["status"] = "FAIL"
+    if mutation is None:
+        matrix.require_retained_plan_file(result, "admitted", original, "original-nonce")
+    else:
+        with pytest.raises(ValueError):
+            matrix.require_retained_plan_file(result, "admitted", original, "original-nonce")
+
+
 @pytest.mark.parametrize("platform, journey", [
     ("linux-x64", "cancel"), ("windows-x64", "cancel"), ("windows-x64", "phases"),
     ("linux-x64", "transitions"), ("windows-x64", "file-oracle"), ("windows-x64", None),
