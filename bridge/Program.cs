@@ -186,6 +186,20 @@ public static class Program
                 return; // A read-only exchange never accepts a second frame or enters the action commit.
             }
 
+            if ((string?)request["operation"] == "prepare_scoped_keys")
+            {
+                async Task<JsonObject?> ReadDecisionAsync()
+                {
+                    var frame = await ReadFrameAsync(pipe, maximumInvokeFrameBytes);
+                    return frame is not null && DiscoveryResponseJson.Parse(frame) is JsonObject decision && decision.Count == 3 &&
+                        (string?)decision["nonce"] == nonce && (string?)decision["correlationId"] == correlationId
+                        ? decision["request"] as JsonObject : null;
+                }
+                await NativeScopedKeys.ExchangeAsync(request, processId, JsonRpcHandler.Automation,
+                    result => WriteInvokeResponseAsync(pipe, nonce, correlationId, result), ReadDecisionAsync);
+                return;
+            }
+
             if ((string?)request["operation"] == "prepare_window_state")
             {
                 var first = NativeWindowStateCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var window);

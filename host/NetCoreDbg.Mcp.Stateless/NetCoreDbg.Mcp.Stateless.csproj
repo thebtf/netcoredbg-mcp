@@ -41,6 +41,7 @@
     <Compile Include="../../bridge/Commands/NativeUiGridContract.cs" Link="NativeUi/NativeUiGridContract.cs" />
     <Compile Include="../../bridge/Commands/ActivationWindowPair.cs" Link="NativeUi/ActivationWindowPair.cs" />
     <Compile Include="../../bridge/Commands/InputSignature.cs" Link="NativeUi/InputSignature.cs" />
+    <Compile Include="../../bridge/Commands/ScopedKeyGrammar.cs" Link="NativeUi/ScopedKeyGrammar.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/ProjectRootResolver.cs" Link="ProjectRootResolver.cs" />

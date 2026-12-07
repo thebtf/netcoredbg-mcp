@@ -132,7 +132,7 @@ internal static partial class Program
                 "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
                 "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or
                 "ui_bring_to_front" or "ui_hover" or "ui_send_system_event" or "ui_click" or
-                NativeProviderScroll.Tool || NativePhysicalClick.IsTool(name);
+                NativeProviderScroll.Tool or NativeKeySequence.Tool || NativePhysicalClick.IsTool(name);
 
         private static string ThemeMode(Dictionary<string, JsonElement> args) =>
             args.TryGetValue("mode", out var raw) ? raw.GetString()!.Trim().ToLowerInvariant() : "toggle";
@@ -149,6 +149,7 @@ internal static partial class Program
         {
             if (name == "ui_send_system_event")
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
+            if (name == NativeKeySequence.Tool) return NativeKeySequence.HasPublicShape(args);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
             if (name == NativePhysicalClick.AnnotatedTool) return NativePhysicalClick.TryReadAnnotatedArguments(args, out _, out _);
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
@@ -961,7 +962,8 @@ internal static partial class Program
             if ((scope.Selection ?? scope.NamedObservation) is { } pinned &&
                 ((named is null) != (scope.NamedObservation is null) || !JsonNode.DeepEquals(target, pinned)))
                 return LegacyError("The invocation target changed since the previous find.", state);
-            var result = await binding.InvokeAsync(id, current, token, target, observed: true, legacyNamedSelector: string.IsNullOrWhiteSpace(request.Name) ? null : selectors).ConfigureAwait(false);
+            var result = await binding.InvokeAsync(id, current, token, target, observed: true,
+                legacySelector: selectors).ConfigureAwait(false);
             if (result["kind"]?.GetValue<string>() != "ui_invoke_observed_success")
             {
                 var message = result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.";
@@ -1100,8 +1102,8 @@ internal static partial class Program
             RememberUiAction(LegacyUncertainError(error.Message, state), error.Message);
 
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
-            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken,
-            JsonObject? gridRead)
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId,
+            CancellationToken cancellationToken, JsonObject? gridRead, JsonObject? scopedKeys)
         {
             var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
             using var cancellation = monitorRead
@@ -1169,6 +1171,20 @@ internal static partial class Program
                     if (!Current()) data["activated"] = false;
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
+                }
+                if (scopedKeys is not null)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.KeySequenceAsync(scopedKeys, scope.WindowExplicitlySelected ? scope.Window : null,
+                        scope.InitialStateWindow, slot.LegacyStealthEffective, Current, cancellation.Token).ConfigureAwait(false);
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when reply["data"] is JsonObject body => LegacyResponse(body, state),
+                        "blocked" when reply["data"] is JsonObject body => LegacyResponse(body, state),
+                        "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain, state),
+                        _ => LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state),
+                    };
                 }
                 if (NativePhysicalClick.IsTool(name))
                 {
