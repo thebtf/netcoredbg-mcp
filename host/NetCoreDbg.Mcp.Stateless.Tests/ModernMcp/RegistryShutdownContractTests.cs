@@ -5525,8 +5525,10 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(birth.ProcessStartTimeUtcTicks, adapter.StartTime.ToUniversalTime().Ticks);
         var before = await Call("cleanup_processes", new JsonObject(), "inventory-before");
         Assert.True((bool?)before["data"]?["observations_complete"], before.ToJsonString());
-        Assert.Contains(Assert.IsType<JsonArray>(before["data"]?["processes"]), entry =>
-            (int?)entry?["pid"] == adapterPid && (string?)entry?["session_id"] == originalSession && (bool?)entry?["alive"] == true);
+        Assert.True(Assert.IsType<JsonArray>(before["data"]?["processes"]).Any(entry =>
+            (string?)entry?["session_id"] == originalSession && (bool?)entry?["alive"] == true &&
+            (adapterPidfd is not null ? (string?)entry?["role"] == "adapter_guardian" : (int?)entry?["pid"] == adapterPid)),
+            before.ToJsonString());
 
         var result = await Call(durable ? "runtime_smoke_run_plan" : "run_runtime_smoke", new JsonObject { ["plan"] = plan }, "start");
         if (durable)
