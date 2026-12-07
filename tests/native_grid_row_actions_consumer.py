@@ -131,10 +131,11 @@ async def review_regressions(wire, fixture, oracle_dir, decoy_dir, framework, si
     require(actual.get("selected_range") == {"start": 0, "end": 2} and len(rows) == len(names),
             "the public result did not return the full selected range")
     for index, row in enumerate(rows):
-        note = f"Row {index}: " + chr(ord("a") + index) * 18_000
+        note = (f"Item: {names[index]}, Column Display Index: 1" if index == 0 else
+                f"Row {index}: " + chr(ord("a") + index) * 18_000)
         values = [cell["text"] for cell in row["cell_values"] if cell["column"] == "Note"]
-        require(row["cells"].get("Name") == names[index] and (row["cells"].get("Note"), values) ==
-                ((None, []) if index == 0 else (note, [note])), "cell data or its released alias was altered")
+        require(row["cells"].get("Name") == names[index] and (row["cells"].get("Note"), values) == (note, [note]),
+                "cell data or its released alias was altered")
     recorder.record(f"tool:{TOOL}", "A response above 64 KiB confirmed the receiver's exact selection", {"indices": [0, 1, 2]}, [selection])
 
     scroller = {"automation_id": GRID, "columns": ["Name"], "identity": {"column": "Name"},
