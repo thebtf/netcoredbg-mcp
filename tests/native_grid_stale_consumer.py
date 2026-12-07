@@ -399,7 +399,7 @@ async def review_retained_visibility(wire, pipe, sample, prepare):
     witnessed(target["rowIndex"], before, visibility, select=False)
     require(read_grid(await sample("afterVisibleRead")) == before, "visibility reads changed the receiver")
 
-    selector = {**args, "row_index": 2, "ensure_visible": True}
+    selector = {**args, "action": "select_row", "row_index": 2, "ensure_visible": True}
     prepare = {**prepare, "action": "grid_select_row", "selector": selector}
     async with pipe("offscreen-row-old") as exchange:
         old_id = prepared_id(await exchange("prepare", prepare))
@@ -423,7 +423,7 @@ async def review_retained_visibility(wire, pipe, sample, prepare):
             settled = read_grid(await sample("settled"))
         require_retained_row_refusal(response, replacement, immediate, settled)
 
-    selected = await call(wire, "ui_grid", {**selector, "action": "select_row"})
+    selected = await call(wire, "ui_grid", selector)
     after = read_grid(await sample("freshSelection"))
     result = action_body(selected, "select_row", "select_row")
     row = after["rangeRows"][1]
