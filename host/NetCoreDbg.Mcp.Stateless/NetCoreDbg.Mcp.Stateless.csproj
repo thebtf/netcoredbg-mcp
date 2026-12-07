@@ -40,6 +40,7 @@
     <Compile Include="../../bridge/Commands/NativeUiSelectionContract.cs" Link="NativeUi/NativeUiSelectionContract.cs" />
     <Compile Include="../../bridge/Commands/ActivationWindowPair.cs" Link="NativeUi/ActivationWindowPair.cs" />
     <Compile Include="../../bridge/Commands/InputSignature.cs" Link="NativeUi/InputSignature.cs" />
+    <Compile Include="../../bridge/Commands/SignedKeyboardInput.cs" Link="NativeUi/SignedKeyboardInput.cs" />
     <Compile Include="../../bridge/Commands/ScopedKeyGrammar.cs" Link="NativeUi/ScopedKeyGrammar.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />

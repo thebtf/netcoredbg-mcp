@@ -2,15 +2,15 @@ namespace FlaUIBridge.Commands;
 
 internal static class ScopedKeyGrammar
 {
-    internal static readonly IReadOnlyDictionary<string, string> Special = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+    internal static readonly IReadOnlyDictionary<string, ushort> Special = new Dictionary<string, ushort>(StringComparer.OrdinalIgnoreCase)
     {
-        ["ENTER"] = "RETURN", ["RETURN"] = "RETURN", ["TAB"] = "TAB",
-        ["ESCAPE"] = "ESCAPE", ["ESC"] = "ESCAPE", ["BACKSPACE"] = "BACK",
-        ["DELETE"] = "DELETE", ["DEL"] = "DELETE", ["UP"] = "UP", ["DOWN"] = "DOWN",
-        ["LEFT"] = "LEFT", ["RIGHT"] = "RIGHT", ["HOME"] = "HOME", ["END"] = "END",
-        ["PGUP"] = "PRIOR", ["PGDN"] = "NEXT", ["SPACE"] = "SPACE",
-        ["F1"] = "F1", ["F2"] = "F2", ["F3"] = "F3", ["F4"] = "F4", ["F5"] = "F5", ["F6"] = "F6",
-        ["F7"] = "F7", ["F8"] = "F8", ["F9"] = "F9", ["F10"] = "F10", ["F11"] = "F11", ["F12"] = "F12",
+        ["ENTER"] = 0x0D, ["RETURN"] = 0x0D, ["TAB"] = 0x09,
+        ["ESCAPE"] = 0x1B, ["ESC"] = 0x1B, ["BACKSPACE"] = 0x08,
+        ["DELETE"] = 0x2E, ["DEL"] = 0x2E, ["UP"] = 0x26, ["DOWN"] = 0x28,
+        ["LEFT"] = 0x25, ["RIGHT"] = 0x27, ["HOME"] = 0x24, ["END"] = 0x23,
+        ["PGUP"] = 0x21, ["PGDN"] = 0x22, ["SPACE"] = 0x20,
+        ["F1"] = 0x70, ["F2"] = 0x71, ["F3"] = 0x72, ["F4"] = 0x73, ["F5"] = 0x74, ["F6"] = 0x75,
+        ["F7"] = 0x76, ["F8"] = 0x77, ["F9"] = 0x78, ["F10"] = 0x79, ["F11"] = 0x7A, ["F12"] = 0x7B,
     };
 
     internal static readonly IReadOnlyDictionary<string, ushort> Keypad = new Dictionary<string, ushort>(StringComparer.OrdinalIgnoreCase)

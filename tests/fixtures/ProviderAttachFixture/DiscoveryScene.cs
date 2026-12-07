@@ -502,7 +502,7 @@ internal sealed class DiscoveryScene
                 _otherPatterns.ExpandBranch();
                 return true;
             case DiscoveryContract.SnapshotSample:
-                return _snapshotScene is not null || Refuse("snapshot scene not enabled");
+                return _snapshotScene is not null || _keyboard is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:
                 return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
             case DiscoveryContract.SnapshotRestore:

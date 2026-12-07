@@ -219,6 +219,29 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 AnchorCurrent(), handoff, token);
     }
 
+    internal Task<JsonObject> SendTextKeysAsync(string tool, JsonObject input, JsonObject? selected, InitialStateRoot? initial,
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, TimeSpan scheduledWait)
+    {
+        static Task<JsonObject> Deny(string message) => Task.FromResult(new JsonObject { ["message"] = message });
+        var primary = _bridgePath is not null;
+        if (primary && !TryGetBridgePath(out _)) return Deny("The configured window provider is unavailable.");
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
+            return Deny("The bound debuggee window is unavailable.");
+        if (selected is null)
+        {
+            if (initial is null || !target.Equals(initial.Target) || !initial.Packaged && (string?)initial.Window["hwnd"] != hwnd.ToString(CultureInfo.InvariantCulture))
+                return Deny("The original keyboard window could not be verified.");
+            selected = initial.Window;
+        }
+        if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _))
+            return Deny("The selected keyboard window is unavailable.");
+        if (NativeControlFocus.ResolveLaunch() is not { } launch) return Deny("The packaged keyboard helper is unavailable.");
+        return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, input, primary, selected,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) &&
+                live.Equals(target) && TryGetBoundWindowHandle(out var bound) && (bound == hwnd || bound == selectedHwnd), handoff, token, scheduledWait);
+    }
+
     internal Task<JsonObject> KeySequenceAsync(JsonObject sequence, JsonObject? selected, InitialStateRoot? initial, bool stealth,
         Func<bool> current, CancellationToken token)
     {

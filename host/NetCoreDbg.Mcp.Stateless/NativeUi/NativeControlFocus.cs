@@ -71,7 +71,8 @@ internal static class NativeControlFocus
         if (!OperatingSystem.IsWindows() || mode is not (Mode or NativeForeground.Mode) || !NativeUiFallbackDiscovery.TryParseLaunch(arguments, mode, out var launch)) return 2;
         try
         {
-            using var pipe = new NamedPipeServerStream(launch.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
+            using var pipe = new NamedPipeServerStream(launch.PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
             pipe.WaitForConnection();
             JsonObject? Read(string? expected, out string? id)
             {
@@ -87,14 +88,25 @@ internal static class NativeControlFocus
             var tool = (string?)req["tool"];
             var scroll = tool == NativeProviderScroll.Tool;
             var physical = NativePhysicalClick.IsTool(tool);
+            var textKeys = NativeTextKeys.IsTool(tool);
             if (req.Count != 9 || (string?)req["operation"] != "prepare_window_state" ||
-                tool != "ui_set_focus" && !scroll && !physical || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
+                tool != "ui_set_focus" && !scroll && !physical && !textKeys || (int?)req["processId"] != launch.ProcessId || (string?)req["processIdentity"] != launch.ProcessIdentity ||
                 (long?)req["hwnd"] != launch.RootHwnd || !req.ContainsKey("windowTitle") || req["windowTitle"] is not null ||
-                !req.ContainsKey("selectedWindow") || req[physical ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : "focusSelector"] is not JsonObject args || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
+                !req.ContainsKey("selectedWindow") || req[physical ? NativePhysicalClick.RequestKey(tool) : scroll ? "scrollSelector" : textKeys ? "keySend" : "focusSelector"] is not JsonObject input || req["primary"] is not JsonValue raw || !raw.TryGetValue<bool>(out var primary)) return 1;
+            int Fail(string reason) { Send(new JsonObject { ["status"] = "failed", ["message"] = reason }); return 0; }
+            NativeTextKeys.Plan? keyPlan = null;
+            var args = input;
+            if (textKeys)
+            {
+                try { keyPlan = NativeTextKeys.Parse(tool!, primary, input); }
+                catch (ArgumentException error) { return Fail(error.Message); }
+                args = input["selector"]!.AsObject();
+                if (args.Count != 0 && args["automation_id"] is null && args["name"] is null && args["control_type"] is null)
+                    return Fail("Keyboard targeting requires an AutomationId, name or control type.");
+            }
             var intent = physical ? NativePhysicalClick.ReadIntent(tool, args) : null;
             if (physical && intent is null) return 1;
-            int Fail(string reason) { Send(new JsonObject { ["status"] = "failed", ["message"] = reason }); return 0; }
-            if (!physical && !scroll && SelectorRefusal(args, primary) is { } reason) return Fail(reason);
+            if (!physical && !scroll && !textKeys && SelectorRefusal(args, primary) is { } reason) return Fail(reason);
             using var retained = Process.GetProcessById(launch.ProcessId);
             _ = retained.SafeHandle;
             var anchor = new IntPtr(launch.RootHwnd);
@@ -110,7 +122,7 @@ internal static class NativeControlFocus
             int[]? required = null;
             if (req["selectedWindow"] is JsonObject pin)
             {
-                if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(pin, out handle, out required) || !primary && !physical && handle != launch.RootHwnd) return 1;
+                if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(pin, out handle, out required) || !primary && !physical && !textKeys && handle != launch.RootHwnd) return 1;
             }
             else return Fail(scroll ? "No confirmed original window is available for the requested control operation." : "No confirmed original window is available for control focus.");
             var hwnd = new IntPtr(handle);
@@ -195,13 +207,21 @@ internal static class NativeControlFocus
                         automation.CompareElements(captured, fresh) != 0;
                 };
             }
-            var pair = primary || physical ? FlaUIBridge.Commands.ActivationWindowPair.Capture(anchor, hwnd, PinRoot) : null;
-            if ((primary || physical) && (pair is null || !SessionHolds() || !pair.Matches(anchor))) return Fail("Original focus windows could not be pinned.");
+            var pair = primary || physical || textKeys ? FlaUIBridge.Commands.ActivationWindowPair.Capture(anchor, hwnd, PinRoot) : null;
+            if ((primary || physical || textKeys) && (pair is null || !SessionHolds() || !pair.Matches(anchor))) return Fail("Original focus windows could not be pinned.");
             bool PrepareActivation()
             {
                 if (pair is null || !SessionHolds() || !pair.Matches(anchor)) return false;
                 activation = pair;
                 return true;
+            }
+            if (keyPlan is not null)
+            {
+                var hasSelector = args.Count != 0;
+                IUIAutomationElement? Choose(IUIAutomationElement top) => hasSelector ? Resolve(top) : automation.GetFocusedElement();
+                return NativeTextKeys.Exchange(keyPlan, hasSelector, hwnd, launch.ProcessId, window,
+                    () => automation.ElementFromHandle(hwnd), HoldsRoot, InPinnedRoot, Choose, automation.GetFocusedElement,
+                    SessionHolds, PrepareActivation, Send, () => Read(id, out _));
             }
             if (intent is NativePhysicalClick.Hover hover)
             {
