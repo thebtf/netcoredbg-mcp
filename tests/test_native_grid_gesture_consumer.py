@@ -6,8 +6,8 @@ from copy import deepcopy
 import pytest
 
 from .native_grid_gesture_consumer import (
-    CLIPPED_CASES, GRID, SIGNATURE, check_clipped_call, observed_case, original_gesture, pipe_messages,
-    require_clipped_start, require_menu_closed, require_no_effect, require_no_extra_input, require_reveal_start,
+    CLIPPED_CASES, GRID, SIGNATURE, cancel_arguments, check_clipped_call, observed_case, original_gesture, pipe_messages,
+    replay_cancel_reveal, require_clipped_start, require_menu_closed, require_no_effect, require_no_extra_input, require_reveal_start,
     verified_delivery,
 )
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call
@@ -317,25 +317,79 @@ def test_cancelled_request_is_one_original_send_with_optional_late_reply(defect)
         assert original_gesture(wire, 9, cancelled=True) == {"action": "double_click_row"}
 
 
-@pytest.mark.parametrize("corruption", [None, "truncated", "different-envelope", "different-server", "late-frame"])
+@pytest.mark.parametrize("defect", [None, "later-notification", "early-notification", "wrong-request", "replayed-request",
+                                    "substituted-notification", "substituted-sample", "missing-sample", "misordered-samples",
+                                    "no-motion", "input", "selection"])
+def test_cancel_replay_requires_original_ordered_motion_and_no_input_even_on_the_same_tick(defect):
+    request = frame("sent", id=6, method="tools/call", params={"name": "ui_grid", "arguments": cancel_arguments()})
+    reason = "fixture observed Grid motion; do not dispatch the pointer phase"
+    notification = frame("sent", method="notifications/cancelled", params={
+        "requestId": 7 if defect == "wrong-request" else 6,
+        "reason": "substitute" if defect == "substituted-notification" else reason,
+    })
+    sent_ns = {"early-notification": 29, "later-notification": 31}.get(defect, 30)
+    wire = [request, {**notification, "monotonicNs": sent_ns}]
+    if defect == "replayed-request":
+        wire.append(request)
+    before, waiting, moved, settled = (sample(seq, realized=seq <= 2) for seq in range(1, 5))
+    for raw in (before, waiting):
+        raw["virtualGrid"]["gestures"]["offset"] = 117
+    if defect == "no-motion":
+        moved["virtualGrid"]["gestures"]["offset"] = 117
+    if defect == "input":
+        moved["pointer"].update(lastSequence=1, packets=packets("left-down"))
+    if defect == "selection":
+        moved["virtualGrid"]["selectionChanges"] += 1
+    labels = ["before", "waiting", "waiting", "settled"]
+    receiver = [{"label": f"cancel-reveal/{label}", "nextRequest": 6 if label == "before" else 7, "observation": raw}
+                for label, raw in zip(labels, (before, waiting, moved, settled))]
+    stamps = [{"label": item["label"], "nextRequest": item["nextRequest"], "seq": item["observation"]["seq"],
+               "monotonicNs": tick, "command": "virtual-grid-sample"} for item, tick in zip(receiver, (10, 20, 30, 40))]
+    if defect == "substituted-sample":
+        stamps[2]["seq"] = stamps[1]["seq"]
+    if defect == "missing-sample":
+        receiver.pop(2)
+    if defect == "misordered-samples":
+        receiver[1:3] = reversed(receiver[1:3])
+    trace = {"nonce": NONCE, "cancelRequestId": 6, "cancelObservedNs": 30, "cancelSentNs": sent_ns,
+             "receiverSamples": stamps}
+    if defect in (None, "later-notification"):
+        replay_cancel_reveal(wire, receiver, trace)
+    else:
+        with pytest.raises(ValueError):
+            replay_cancel_reveal(wire, receiver, trace)
+
+
+@pytest.mark.parametrize("corruption", [None, "same-tick", "truncated", "different-envelope", "different-server",
+                                        "reversed-frames", "late-frame", "exit-before-close"])
 def test_raw_helper_replay_rejects_partial_or_substituted_original(corruption):
-    message = {"nonce": "same", "correlationId": "one", "response": {"status": "blocked"}}
-    data = json.dumps(message).encode("utf-8")
+    request = {"nonce": "same", "correlationId": "one", "request": {"operation": "action"}}
+    response = {"nonce": "same", "correlationId": "one", "response": {"status": "blocked"}}
+    frames = []
+    for direction, tick, envelope in (("sent", 35, request), ("received", 40, response)):
+        data = json.dumps(envelope).encode("utf-8")
+        frames.append({"stage": "commit", "direction": direction, "monotonicNs": tick, "envelope": envelope,
+                       "rawHex": (len(data).to_bytes(4, "little") + data).hex()})
     helper = {"launchedPid": 123, "pipeServerPid": 123, "pipeCloseStartedNs": 45, "helperExitedNs": 90,
               "process": {"pid": 123, "exit_code": 0, "forced": False, "remaining_observed_processes": 0},
-              "frames": [{"stage": "commit", "direction": "received", "monotonicNs": 40,
-                          "envelope": message, "rawHex": (len(data).to_bytes(4, "little") + data).hex()}]}
-    row = helper["frames"][0]
-    if corruption == "truncated":
+              "frames": frames}
+    row = frames[-1]
+    if corruption == "same-tick":
+        row["monotonicNs"] = helper["helperExitedNs"] = helper["pipeCloseStartedNs"]
+    elif corruption == "truncated":
         row["rawHex"] = row["rawHex"][:-4]
     elif corruption == "different-envelope":
-        row["envelope"] = {**message, "response": {"status": "succeeded"}}
+        row["envelope"] = {**response, "response": {"status": "succeeded"}}
     elif corruption == "different-server":
         helper["pipeServerPid"] = 999
+    elif corruption == "reversed-frames":
+        frames.reverse()
     elif corruption == "late-frame":
-        row["monotonicNs"] = helper["helperExitedNs"] + 1
-    if corruption:
+        row["monotonicNs"] = helper["pipeCloseStartedNs"] + 1
+    elif corruption == "exit-before-close":
+        helper["helperExitedNs"] = helper["pipeCloseStartedNs"] - 1
+    if corruption not in (None, "same-tick"):
         with pytest.raises(ValueError, match="helper"):
             pipe_messages(helper)
     else:
-        assert pipe_messages(helper) == [("commit", "received", message)]
+        assert pipe_messages(helper) == [("commit", "sent", request), ("commit", "received", response)]

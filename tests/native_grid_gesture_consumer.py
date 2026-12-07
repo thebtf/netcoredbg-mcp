@@ -473,6 +473,9 @@ async def stale_controls(paths, workspace, output, trace, bound, sample, foreign
                            "selector": selector, "expectedTarget": expected}, target, trace, sample, foreign, nonce)
 
 
+CANCEL_REASON = "fixture observed Grid motion; do not dispatch the pointer phase"
+
+
 def cancel_arguments():
     return {**SELECTOR, **REVEAL, "action": "double_click_row", "row_index": 0, "column": "Note",
             "max_scrolls": 0, "scroll_settle_ms": 2500}
@@ -495,7 +498,7 @@ async def cancel_reveal(wire, sample, foreign, trace, nonce):
         require_selection_same(before, moved)
         require(not pointer_effects(before, moved, nonce), "the reveal reached pointer input before cancellation")
     finally:
-        await wire.abandon(request_id, "fixture observed Grid motion; do not dispatch the pointer phase")
+        await wire.abandon(request_id, CANCEL_REASON)
         trace["cancelSentNs"] = wire.frames[-1]["monotonicNs"]
     await asyncio.sleep(5)
     after = await sample("cancel-reveal/settled")
@@ -757,25 +760,73 @@ def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
             expected += [CLIPPED["action"]] * len(CLIPPED_CASES)
     require(actions == expected, "a gesture was missing, replayed or added to the installed journey")
     if native:
-        pending = original_gesture(wire, trace["cancelRequestId"], cancelled=True)
-        require(pending == cancel_arguments(), "the original cancellation did not target the bounded rewind")
-        require(trace["cancelObservedNs"] < trace["cancelSentNs"], "cancellation was not after fixture-observed movement")
+        replay_cancel_reveal(wire, receiver, trace)
+
+
+def replay_cancel_reveal(wire, receiver, trace):
+    request_id, nonce = trace["cancelRequestId"], trace["nonce"]
+    require(original_gesture(wire, request_id, cancelled=True) == cancel_arguments(),
+            "the original cancellation did not target the bounded rewind")
+    cancellations = [(frame, message) for frame in wire if frame["direction"] == "sent"
+                     if (message := json.loads(frame["text"])).get("method") == "notifications/cancelled"]
+    require(len(cancellations) == 1, "missing or extra original cancellation notification")
+    frame, message = cancellations[0]
+    require(message == {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": {"requestId": request_id, "reason": CANCEL_REASON}} and
+            frame["monotonicNs"] == trace["cancelSentNs"], "cancellation did not match the original MCP notification")
+
+    labels = ("cancel-reveal/before", "cancel-reveal/waiting", "cancel-reveal/settled")
+    samples = [entry for entry in receiver if entry["label"] in labels]
+    stamps = [entry for entry in trace["receiverSamples"] if entry["label"] in labels]
+    require(len(samples) == len(stamps) >= 3 and
+            [entry["label"] for entry in samples] == [labels[0], *[labels[1]] * (len(samples) - 2), labels[2]],
+            "missing or unordered cancellation fixture observations")
+    seq = samples[0]["observation"]["seq"]
+    for index, (sample, stamp) in enumerate(zip(samples, stamps)):
+        next_request = request_id + 1 if index else request_id
+        require(stamp["label"] == sample["label"] and stamp["command"] == "virtual-grid-sample" and
+                stamp["seq"] == sample["observation"]["seq"] == seq + index and
+                stamp["nextRequest"] == sample["nextRequest"] == next_request,
+                "cancellation fixture observation did not match the original sample")
+    # The driver reads the final waiting sample before abandoning the request, even within one clock tick.
+    require(all(left["monotonicNs"] <= right["monotonicNs"] for left, right in zip(stamps, stamps[1:])) and
+            stamps[-2]["monotonicNs"] <= trace["cancelObservedNs"] <= frame["monotonicNs"] <= stamps[-1]["monotonicNs"],
+            "cancellation was not after fixture-observed movement")
+
+    before, *waiting, settled = (entry["observation"] for entry in samples)
+    initial = grid(before)
+    require(initial["anchor"]["containerId"] is None, "the rewind target was not initially absent")
+    pointer = finger(before, nonce)
+    for index, sample in enumerate(waiting):
+        current = grid(sample)
+        anchor = current["anchor"]
+        moved = anchor["visibleInViewport"] and current["gestures"]["offset"] != initial["gestures"]["offset"]
+        require(moved == (index == len(waiting) - 1) and anchor["name"] == initial["anchor"]["name"] and
+                anchor["rowIndex"] == initial["anchor"]["rowIndex"], "no original observed rewind")
+        require_selection_same(before, sample)
+        require(current["gestures"]["menuOpen"] == initial["gestures"]["menuOpen"] and
+                not delta(pointer, finger(sample, nonce)), "cancelled rewind already dispatched physical input")
+    require_no_grid_effect(waiting[-1], settled, nonce)
+    require(not delta(pointer, finger(settled, nonce)), "cancelled rewind dispatched physical input after cancellation")
 
 
 def pipe_messages(trace):
     require(trace["launchedPid"] == trace["pipeServerPid"] == trace["process"]["pid"] and exited_cleanly(trace["process"]),
             "wrong packaged helper or incomplete drain")
     rows = []
+    previous_ns = None
     for frame in trace["frames"]:
         raw = bytes.fromhex(frame["rawHex"])
         require(4 < len(raw) and int.from_bytes(raw[:4], "little", signed=True) == len(raw) - 4,
                 "lost or partial authenticated helper frame")
         original = json.loads(raw[4:])
-        require(original == frame["envelope"] and frame["monotonicNs"] < trace["pipeCloseStartedNs"],
-                "helper trace disagrees with original frames")
+        tick = frame["monotonicNs"]
+        require(original == frame["envelope"] and (previous_ns is None or previous_ns <= tick) and
+                tick <= trace["pipeCloseStartedNs"], "helper trace disagrees with original frames")
+        previous_ns = tick
         rows.append((frame["stage"], frame["direction"], original))
     require(len({(row[2]["nonce"], row[2]["correlationId"]) for row in rows}) == 1 and
-            trace["pipeCloseStartedNs"] < trace["helperExitedNs"], "helper protocol lifetime changed")
+            trace["pipeCloseStartedNs"] <= trace["helperExitedNs"], "helper protocol lifetime changed")
     return rows
 
 
@@ -790,6 +841,8 @@ def replay_controls(wire, receiver, trace, *, decoy=(), remaining=False):
         require(set(trace["controls"]) == {"stale-row", "stale-cell", "stale-scope", "stale-reveal", "covered", "cancel-reveal"},
                 "wrong corrective refusal set")
     require(set(pipes) == cases, "missing or extra packaged action exchange")
+    require([row[:2] for row in pipes["grid-root"]] == [("observe", "sent"), ("observe", "received")],
+            "missing or repeated packaged Grid root observation")
     for case, index in (("row", 2), ("cell", 1), ("scope", 1)):
         prefix = "stale-" + case
         original, current = (pipes[f"{prefix}-{version}"] for version in ("original", "current"))
@@ -832,17 +885,6 @@ def replay_controls(wire, receiver, trace, *, decoy=(), remaining=False):
             reply = original_gesture(wire, ident)
             require_public_refusal(label, reply)
             require_no_effect(samples[label + "/before"], samples[label + "/after"], nonce)
-    before = samples["cancel-reveal/before"]
-    moved = [row["observation"] for row in receiver if row["label"] == "cancel-reveal/waiting"][-1]
-    require(grid(before)["anchor"]["containerId"] is None and grid(moved)["anchor"]["visibleInViewport"] and
-            grid(before)["gestures"]["offset"] != grid(moved)["gestures"]["offset"], "no original observed rewind")
-    require_selection_same(before, moved)
-    require(not pointer_effects(before, moved, nonce), "cancelled rewind already dispatched physical input")
-    require_no_grid_effect(moved, samples["cancel-reveal/settled"], nonce)
-    cancellations = [frame for frame in wire if frame["direction"] == "sent" and
-                     json.loads(frame["text"]).get("method") == "notifications/cancelled"]
-    require(len(cancellations) == 1 and cancellations[0]["monotonicNs"] == trace["cancelSentNs"],
-            "cancellation timing is not from the original MCP notification")
 
 
 def replay_archive(output):
