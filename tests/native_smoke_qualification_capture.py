@@ -367,13 +367,32 @@ def file_row_errors(rows: dict) -> dict:
             for name, row in rows.items()}
 
 
-def capture(platform: str, stamp: dict, root: Path, *, operations: bool) -> int:
+def prepare_fixtures(root: Path, inputs: dict, scenarios: tuple[str, ...]) -> dict:
+    selected = [(key, fixture, archived) for scenario, key, fixture, archived in (
+        ("debug-preflight", "outputFixture", output.FIXTURE, "output-fixture"),
+        ("named-v1", "valueFixture", VALUE_FIXTURE, "value-fixture"),
+    ) if scenario in scenarios]
+    evidence: dict = {}
+    for key, fixture, archived in selected:
+        project = Path(inputs["project"])
+        if project.stem != fixture:
+            destination = root / "fixtures" / fixture
+            shutil.copytree(install.TESTS / "fixtures" / fixture, destination,
+                            ignore=shutil.ignore_patterns("bin", "obj"))
+            project = destination / f"{fixture}.csproj"
+            install.run(inputs["buildSdk"], "build", project, "-c", "Debug", "--disable-build-servers", cwd=destination)
+        program = project.parent / "bin/Debug/net8.0" / f"{fixture}.dll"
+        evidence[key] = retained_fixture(project, program, root / "evidence" / archived)
+    return evidence
+
+
+def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...]) -> int:
     install.require(not root.exists(), "this hosted attempt already has an install directory")
     evidence = root / "evidence"
     manifest = {**stamp, "scenarios": {}, "failures": []}
     failures = manifest["failures"]
     try:
-        fixture = VALUE_FIXTURE if operations else output.FIXTURE
+        fixture = output.FIXTURE if "debug-preflight" in scenarios else VALUE_FIXTURE
         prepared, inputs = install.prepare(platform, fixture)
         install.require(root == prepared and inputs["sourceSha"] == stamp["sourceSha"], "install identity changed")
         stock_dir = root / "stock-input"
@@ -389,17 +408,15 @@ def capture(platform: str, stamp: dict, root: Path, *, operations: bool) -> int:
                         "installed apphost is not the packaged member")
         install.require(install.archive_member(stock_archive, stock_member) == stock_digest,
                         "stock adapter is not the published archive member")
-        project = Path(inputs["project"])
-        program = project.parent / "bin/Debug/net8.0" / f"{fixture}.dll"
-        fixture_key = "valueFixture" if operations else "outputFixture"
+        fixtures = prepare_fixtures(root, inputs, scenarios)
         identity = {**stamp, **inputs, "wheelSha256": wheel_digest, "referenceReleaseCommit": RELEASE,
                     "referenceVersion": "0.23.17", "referenceEntrySha256": pair.sha256(Path(inputs["reference"])),
                     "stockRelease": pair.STOCK_RELEASE, "stockAdapter": str(stock), "stockAdapterSha256": stock_digest,
                     "stockArchive": str(stock_archive), "stockArchiveSha256": pinned_archive,
                     "stockArchiveMember": stock_member, "stockArchiveMemberSha256": stock_digest,
-                    fixture_key: retained_fixture(project, program, evidence / ("value-fixture" if operations else "output-fixture"))}
+                    **fixtures}
         pair.save(evidence / "identity.json", identity)
-        for scenario in OPERATION_SCENARIOS if operations else SCENARIOS:
+        for scenario in scenarios:
             archive = evidence / "scenarios" / scenario
             archive.mkdir(parents=True)
             (root / "work" / scenario).mkdir(parents=True)
@@ -440,7 +457,7 @@ def capture(platform: str, stamp: dict, root: Path, *, operations: bool) -> int:
         if evidence.is_dir():
             try:
                 manifest["profiles"] = locate_profiles(manifest["scenarios"], evidence, failures)
-                if not operations:
+                if "plan-files" in scenarios:
                     manifest["missingResponses"] = {
                         profile: missing for profile, peers in manifest["profiles"].items()
                         if (missing := [side for side, hits in peers.items() if not any(hit["responseObserved"] for hit in hits)])
@@ -454,7 +471,9 @@ def capture(platform: str, stamp: dict, root: Path, *, operations: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=tuple(pair.HOSTS))
-    parser.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--operations", action="store_true", help="observe only declared diagnostics and named v1 operations")
+    mode.add_argument("--assembled", action="store_true", help="use one package and wheel for the combined diagnostic")
     parser.add_argument("--observe", nargs=2, metavar=("SCENARIO", "SIDE"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = install.admit(args.platform)
@@ -469,7 +488,8 @@ def main() -> int:
         install.require(all(identity[key] == stamp[key] for key in ("sourceSha", "platform", "runId", "attempt")),
                         "worker identity differs from the installed capture")
         return observe_worker(root, identity, scenario, side)
-    return capture(args.platform, stamp, root, operations=args.operations)
+    scenarios = (*SCENARIOS, *OPERATION_SCENARIOS) if args.assembled else OPERATION_SCENARIOS if args.operations else SCENARIOS
+    return capture(args.platform, stamp, root, scenarios)
 
 
 if __name__ == "__main__":

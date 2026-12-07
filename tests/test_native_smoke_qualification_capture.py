@@ -45,3 +45,42 @@ def test_profile_locator_separates_partial_and_failed_peer_exchanges(monkeypatch
     }
     assert indexed[f"tool:{tool}/debug_preflight"]["candidate"][0]["responseObserved"] is False
     assert indexed[f"tool:{tool}/probe"]["reference"][0]["responseObserved"] is True
+
+
+def test_combined_capture_retains_both_fixture_builds_under_one_install(tmp_path, monkeypatch):
+    root = tmp_path / "hosted-install"
+    initial = root / "project"
+    sdk_bin = str(tmp_path / "sdk" / "dotnet")
+    initial.mkdir(parents=True)
+
+    def fixture(project, expected):
+        project.write_text(f"project:{expected}", encoding="utf-8")
+        build = project.parent / "bin" / "Debug" / "net8.0"
+        build.mkdir(parents=True)
+        for ext in ("dll", "pdb"):
+            (build / f"{expected}.{ext}").write_bytes(f"{expected}:{ext}".encode())
+
+    first = initial / f"{capture.output.FIXTURE}.csproj"
+    fixture(first, capture.output.FIXTURE)
+    sources = tmp_path / "tests" / "fixtures" / capture.VALUE_FIXTURE
+    sources.mkdir(parents=True)
+    (sources / "Program.cs").write_text("// retained independent fixture", encoding="utf-8")
+    monkeypatch.setattr(capture.install, "TESTS", tmp_path / "tests")
+
+    def build(sdk, command, project, *_, cwd):
+        assert (sdk, command) == (sdk_bin, "build")
+        assert project.parent == cwd and project.stem == capture.VALUE_FIXTURE
+        fixture(project, capture.VALUE_FIXTURE)
+
+    monkeypatch.setattr(capture.install, "run", build)
+    staged = capture.prepare_fixtures(root, {"project": str(first), "buildSdk": sdk_bin},
+                                      ("debug-preflight", "named-v1"))
+
+    for key, archived, name in (("outputFixture", "output-fixture", capture.output.FIXTURE),
+                                ("valueFixture", "value-fixture", capture.VALUE_FIXTURE)):
+        program = Path(staged[key]["program"])
+        assert program.is_relative_to(root) and program.read_bytes() == f"{name}:dll".encode()
+        assert (root / "evidence" / archived / program.name).read_bytes() == program.read_bytes()
+        assert staged[key]["files"][program.name] == capture.pair.sha256(program)
+    assert Path(staged["outputFixture"]["project"]) == first
+    assert (root / "evidence" / "value-fixture" / "source" / "Program.cs").read_text(encoding="utf-8") == "// retained independent fixture"
