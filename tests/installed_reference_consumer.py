@@ -58,8 +58,9 @@ def provenance(wheel: Path) -> dict:
 
 
 class Wire:
-    def __init__(self, process: asyncio.subprocess.Process, *, frames: list[dict] | None = None):
+    def __init__(self, process: asyncio.subprocess.Process, *, frames: list[dict] | None = None, response_timeout=15):
         self.process = process
+        self.response_timeout = response_timeout
         self.next_id = 1
         self.frames = frames
 
@@ -71,7 +72,7 @@ class Wire:
             self.frames.append({"direction": "sent", "text": payload})
 
     async def receive(self) -> dict:
-        line = await asyncio.wait_for(self.process.stdout.readline(), 15)
+        line = await asyncio.wait_for(self.process.stdout.readline(), self.response_timeout)
         require(bool(line), "unexpected server EOF")
         if self.frames is not None:
             self.frames.append({"direction": "received", "text": line.decode("utf-8")})

@@ -147,7 +147,7 @@ def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp
     monkeypatch.setattr(runner, "private_environment", lambda *_: {"PATH": ""})
     monkeypatch.setattr(runner.shutil, "which", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(runner, "installed_entry", lambda host, env, *_: ([host], env))
-    monkeypatch.setattr(runner, "RecordingWire", lambda _: Wire())
+    monkeypatch.setattr(runner, "RecordingWire", lambda _, *, response_timeout: Wire())
     fixture, host, debugger, dotnet = [tmp_path / f"{name}.exe" for name in ("fixture", "host", "debugger", "dotnet")]
     paths = fixture, host, None, debugger, dotnet
     proof = {}

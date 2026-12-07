@@ -16,72 +16,11 @@ public static class KeySequenceCommands
     private static extern IntPtr GetForegroundWindow();
 
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-
-    [DllImport("user32.dll")]
-    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
-
     private const int INPUT_SETTLE_MS = 30;
     private const int MODIFIER_OBSERVATION_MS = 100;
-    private const uint INPUT_KEYBOARD = 1;
-    private const uint MAPVK_VK_TO_VSC = 0;
-    private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
-    private const uint KEYEVENTF_KEYUP = 0x0002;
-    private const uint KEYEVENTF_UNICODE = 0x0004;
-    private const uint KEYEVENTF_SCANCODE = 0x0008;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct INPUT
-    {
-        public uint type;
-        public InputUnion U;
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct InputUnion
-    {
-        [FieldOffset(0)]
-        public MOUSEINPUT mi;
-
-        [FieldOffset(0)]
-        public KEYBDINPUT ki;
-
-        [FieldOffset(0)]
-        public HARDWAREINPUT hi;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MOUSEINPUT
-    {
-        public int dx;
-        public int dy;
-        public uint mouseData;
-        public uint dwFlags;
-        public uint time;
-        public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KEYBDINPUT
-    {
-        public ushort wVk;
-        public ushort wScan;
-        public uint dwFlags;
-        public uint time;
-        public IntPtr dwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct HARDWAREINPUT
-    {
-        public uint uMsg;
-        public ushort wParamL;
-        public ushort wParamH;
-    }
 
     private static readonly IReadOnlyDictionary<string, VirtualKeyShort> SpecialKeys = ScopedKeyGrammar.Special
-        .ToDictionary(p => p.Key, p => Enum.Parse<VirtualKeyShort>(p.Value), StringComparer.OrdinalIgnoreCase);
+        .ToDictionary(p => p.Key, p => (VirtualKeyShort)p.Value, StringComparer.OrdinalIgnoreCase);
 
     internal static readonly IReadOnlyDictionary<string, VirtualKeyShort> KeypadKeys = ScopedKeyGrammar.Keypad
         .ToDictionary(p => p.Key, p => (VirtualKeyShort)p.Value, StringComparer.OrdinalIgnoreCase);
@@ -348,97 +287,11 @@ public static class KeySequenceCommands
             SendUnicodeChar(ch);
     }
 
-    private static void SendUnicodeChar(char ch)
-    {
-        var inputs = new[]
-        {
-            new INPUT
-            {
-                type = INPUT_KEYBOARD,
-                U = new InputUnion
-                {
-                    ki = new KEYBDINPUT
-                    {
-                        wVk = 0,
-                        wScan = ch,
-                        dwFlags = KEYEVENTF_UNICODE,
-                        time = 0,
-                        dwExtraInfo = InputSignature.RunnerInputSignatureIntPtr
-                    }
-                }
-            },
-            new INPUT
-            {
-                type = INPUT_KEYBOARD,
-                U = new InputUnion
-                {
-                    ki = new KEYBDINPUT
-                    {
-                        wVk = 0,
-                        wScan = ch,
-                        dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time = 0,
-                        dwExtraInfo = InputSignature.RunnerInputSignatureIntPtr
-                    }
-                }
-            }
-        };
+    private static void SendUnicodeChar(char ch) => SignedKeyboardInput.SendTextPair(ch);
 
-        var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-        if (sent != inputs.Length)
-        {
-            var error = Marshal.GetLastWin32Error();
-            throw new InvalidOperationException(
-                $"SendInput failed for character U+{(int)ch:X4}: Win32 error {error}");
-        }
-    }
-
-    private static void SendKey(VirtualKeyShort key, bool keyUp, bool keypadEnter)
-    {
-        var input = new INPUT
-        {
-            type = INPUT_KEYBOARD,
-            U = new InputUnion
-            {
-                ki = new KEYBDINPUT
-                {
-                    wVk = 0,
-                    wScan = (ushort)MapVirtualKey((uint)key, MAPVK_VK_TO_VSC),
-                    dwFlags = KEYEVENTF_SCANCODE |
-                              (keypadEnter || IsExtendedKey(key) ? KEYEVENTF_EXTENDEDKEY : 0) |
-                              (keyUp ? KEYEVENTF_KEYUP : 0),
-                    time = 0,
-                    dwExtraInfo = InputSignature.RunnerInputSignatureIntPtr
-                }
-            }
-        };
-        var sent = SendInput(1, [input], Marshal.SizeOf<INPUT>());
-        if (sent != 1)
-        {
-            var error = Marshal.GetLastWin32Error();
-            var direction = keyUp ? "up" : "down";
-            throw new InvalidOperationException(
-                $"SendInput failed for {key} {direction}: Win32 error {error}");
-        }
-    }
-
-    private static bool IsExtendedKey(VirtualKeyShort key)
-    {
-        return key is VirtualKeyShort.UP or
-            VirtualKeyShort.DOWN or
-            VirtualKeyShort.LEFT or
-            VirtualKeyShort.RIGHT or
-            VirtualKeyShort.HOME or
-            VirtualKeyShort.END or
-            VirtualKeyShort.PRIOR or
-            VirtualKeyShort.NEXT or
-            VirtualKeyShort.INSERT or
-            VirtualKeyShort.DELETE or
-            VirtualKeyShort.RCONTROL or
-            VirtualKeyShort.RMENU or
-            VirtualKeyShort.LWIN or
-            (VirtualKeyShort)0x6F;
-    }
+    private static void SendKey(VirtualKeyShort key, bool keyUp, bool keypadEnter) => SignedKeyboardInput.Send(
+        new((ushort)key, keypadEnter ? SignedKeyboardInput.Encoding.KeypadEnter : SignedKeyboardInput.Encoding.VirtualKey),
+        keyUp, $"{key} {(keyUp ? "up" : "down")}");
 
     private static List<string> ReadStringArray(JsonNode? node, string name)
     {

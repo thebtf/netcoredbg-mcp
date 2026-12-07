@@ -42,6 +42,7 @@
     <Compile Include="../../bridge/Commands/InputSignature.cs" Link="NativeUi/InputSignature.cs" />
     <Compile Include="../../bridge/Commands/NativeSelectorClickWire.cs" Link="NativeUi/NativeSelectorClickWire.cs" />
     <Compile Include="../../bridge/Commands/NativeOwnedPointer.cs" Link="NativeUi/NativeOwnedPointer.cs" />
+    <Compile Include="../../bridge/Commands/SignedKeyboardInput.cs" Link="NativeUi/SignedKeyboardInput.cs" />
     <Compile Include="../../bridge/Commands/ScopedKeyGrammar.cs" Link="NativeUi/ScopedKeyGrammar.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />

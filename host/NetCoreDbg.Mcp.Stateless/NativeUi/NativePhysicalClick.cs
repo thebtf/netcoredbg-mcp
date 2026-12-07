@@ -129,13 +129,11 @@ internal static partial class NativePhysicalClick
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
-
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern bool SetPhysicalCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern bool GetPhysicalCursorPos(out PhysicalClick point);
     [DllImport("user32.dll")] private static extern uint SendInput(uint count, [In] MouseInput[] inputs, int size);
-
 
 
     internal static bool TryReadArguments(Dictionary<string, JsonElement> args, out PhysicalClick point)
@@ -298,7 +296,7 @@ internal static partial class NativePhysicalClick
                 {
                     if (!prepareActivation() || !BeforeInput() || GetForegroundWindow() != foreground ||
                         prior is not null && !prior.IsCurrentForeground(foreground)) return Failed(Refused);
-                    requested = Activate(hwnd, foreground, attach: !stealth, () =>
+                    requested = NativeForeground.Activate(hwnd, foreground, attach: !stealth, () =>
                         GetForegroundWindow() == foreground && GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected());
                     if (!requested) return Failed(Refused);
                     var settle = Stopwatch.StartNew();
@@ -334,7 +332,7 @@ internal static partial class NativePhysicalClick
             finally
             {
                 if (requested && prior is not null)
-                    prior.RestoreFlashFrom(hwnd, pid, holds, (destination, current) => Activate(destination, hwnd, attach: true, current));
+                    prior.RestoreFlashFrom(hwnd, pid, holds, (destination, current) => NativeForeground.Activate(destination, hwnd, attach: true, current));
             }
             send(result);
             return 0;
@@ -348,6 +346,5 @@ internal static partial class NativePhysicalClick
 
     private static MouseInput Packet(uint flags) => new() { Packet = new() { Flags = flags, ExtraInfo = InputSignature.RunnerInputSignature } };
 
-    private static bool Activate(nint hwnd, nint foreground, bool attach, Func<bool> current) =>
-        NativeOwnedPointer.Activate(hwnd, foreground, attach, current);
+
 }
