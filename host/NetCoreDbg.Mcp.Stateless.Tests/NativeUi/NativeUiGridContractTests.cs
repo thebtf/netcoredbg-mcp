@@ -19,14 +19,15 @@ public sealed class NativeUiGridContractTests
     public void BoundedGridScanSkipsSyntheticKeyButFindsTheSameRealAutomationId()
     {
         var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
-        var matches = grid.GetMethod("MatchesOwnedVisibilityRow", Static)!;
-        var anonymousRow = Parse("""{"row_index":7,"cells":{}}""");
-        var actualRow = Parse("""{"row_index":120,"automation_id":"row:7","cells":{}}""");
+        var matches = grid.GetMethod("MatchesOwnedVisibilityRow", Static)!
+            .CreateDelegate<Func<JsonObject, int?, string?, List<string>, bool, bool>>();
+        var anonymousRow = JsonNode.Parse("""{"row_index":7,"cells":{}}""")!.AsObject();
+        var actualRow = JsonNode.Parse("""{"row_index":120,"automation_id":"row:7","cells":{}}""")!.AsObject();
         var identityColumns = new List<string>();
 
-        Assert.False((bool)matches.Invoke(null, [anonymousRow, null, "row:7", identityColumns, true])!);
-        Assert.True((bool)matches.Invoke(null, [actualRow, null, "row:7", identityColumns, true])!);
-        Assert.True((bool)matches.Invoke(null, [anonymousRow, null, "row:7", identityColumns, false])!);
+        Assert.False(matches(anonymousRow, null, "row:7", identityColumns, true));
+        Assert.True(matches(actualRow, null, "row:7", identityColumns, true));
+        Assert.True(matches(anonymousRow, null, "row:7", identityColumns, false));
     }
 
     [Fact]
