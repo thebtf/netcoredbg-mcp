@@ -9,38 +9,6 @@ internal sealed class LinuxFileObservationTimeoutException(string message) : IOE
 
 internal sealed class LinuxFileObservationUnavailableException(string message) : IOException(message);
 
-internal static class FileJsonDiagnosticAlias
-{
-    private const string Latest = "diagnostic-latest.json";
-
-    internal static bool Matches(string path) => Path.GetFileName(path) == Latest;
-
-    internal static FileStream Open(string path, int maximumBytes, CancellationToken token, out string resolved)
-    {
-        var parent = Path.GetDirectoryName(path)!;
-        if (OperatingSystem.IsLinux() && parent.Split('/').Any(static part => part is "." or ".."))
-            throw new IOException("The diagnostic alias requires an ordinary local directory.");
-        token.ThrowIfCancellationRequested();
-        using var root = PinnedFrameSourceRoot.TryOpen(parent)
-            ?? throw new IOException("The diagnostic alias directory could not be safely accessed.");
-        parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent));
-        resolved = Path.Combine(parent, Latest);
-        try { return root.OpenFile(resolved, maximumBytes); }
-        catch (IOException exception) when (exception is FileNotFoundException ||
-            OperatingSystem.IsWindows() && exception.InnerException is Win32Exception { NativeErrorCode: 2 })
-        {
-            token.ThrowIfCancellationRequested();
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            var selected = root.FindNewestDiagnostic(parent, name => name != Latest &&
-                name.StartsWith("diagnostic-", comparison) && name.EndsWith(".json", comparison),
-                since: null, maximumBytes, open: true, token);
-            if (selected is not { } winner) throw new FileNotFoundException("JSON file not found.", resolved);
-            resolved = winner.Path;
-            return winner.File!;
-        }
-    }
-}
-
 /// <summary>
 /// A path lookup, metadata read or file read on Linux can block inside the kernel where no
 /// managed deadline reaches it. Potentially blocking observation of one already validated
@@ -183,9 +151,7 @@ internal static class LinuxFileObservationWire
             return FailedReply("The file observation path is not an absolute local Linux path.");
         try
         {
-            using var stream = FileJsonDiagnosticAlias.Matches(path)
-                ? FileJsonDiagnosticAlias.Open(path, maximumBytes, CancellationToken.None, out var resolved)
-                : LinuxRegularJsonFile.Open(path, maximumBytes, out resolved);
+            using var stream = LinuxRegularJsonFile.Open(path, maximumBytes, out var resolved);
             var resolvedBytes = Encoding.UTF8.GetBytes(resolved);
             if (resolvedBytes.Length > MaximumPathBytes)
                 return FailedReply("The resolved JSON path exceeded its bound.");

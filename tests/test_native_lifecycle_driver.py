@@ -64,19 +64,6 @@ def test_observation_only_summary_cannot_credit_unrequested_restarts():
         }
 
 
-def test_attach_memory_diagnostic_keeps_its_own_card_without_qualification():
-    stamp = {**STAMP, "card": "NCD-044"}
-    hashes = {**HASHES, "journey": "attach-metric"}
-    sides = {name: passed(name) for name in ("candidate", "reference")}
-    success = driver.summarize(stamp, hashes, sides)
-    gap = driver.gap_summary(stamp, hashes, TimeoutError("hosted deadline"))
-    assert success["complete"] is True and gap["complete"] is False
-    for summary in (success, gap):
-        assert summary["card"] == "NCD-044"
-        assert summary["receipt"] is None
-        assert summary["productStatus"] == "NOT_QUALIFIED"
-
-
 def test_the_diagnostic_has_no_receipt_and_no_product_claim():
     summary = driver.summarize(
         STAMP, HASHES, {"candidate": passed("candidate"), "reference": passed("reference")}

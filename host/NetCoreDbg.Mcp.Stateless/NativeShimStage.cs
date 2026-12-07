@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Globalization;
 using System.Numerics;
@@ -504,20 +503,6 @@ internal sealed class NativeShimStage
     internal static SafeFileHandle CreateReceiptTemporary(SafeFileHandle parent, string name) =>
         OpenRelative(parent, name, directory: false, create: true, deleteAccess: true);
 
-    internal static FileStream CreateFixtureSpool()
-    {
-        var root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        using var parent = OpenScopedSourceDirectory(root);
-        const uint access = 0xc0000000u | 0x00100000u | 0x00010000u | 0x80u;
-        var handle = OpenRelativeName(parent, $".ncd-fixture-{Guid.NewGuid():N}.tmp", access, 0, 2, directory: false, deleteOnClose: true);
-        try
-        {
-            RequireFixtureRegularFile(handle);
-            return new FileStream(handle, FileAccess.ReadWrite, 8192, isAsync: false);
-        }
-        catch { handle.Dispose(); throw; }
-    }
-
     internal static void EnsureStableIdentity(SafeFileHandle handle) => _ = GetStableIdentity(handle);
 
     private static SafeFileHandle OpenRelative(SafeFileHandle parent, string component, bool directory, bool create, bool deleteAccess = false)
@@ -530,94 +515,17 @@ internal sealed class NativeShimStage
         return OpenRelativeName(parent, component, access, share, create ? 2u : 1u, directory);
     }
 
-    internal static SafeFileHandle OpenScopedSourceDirectory(string path, bool list = false)
+    internal static SafeFileHandle OpenScopedSourceDirectory(string path)
     {
         var volume = Path.GetPathRoot(path);
         if (volume is not { Length: 3 } || volume[1] != ':' || volume.Length == path.Length || GetDriveTypeWindows(volume) != 3)
             throw new IOException("Workspace source requires a directory on a fixed drive.");
         using var root = OpenPath(volume, 0x80 | 0x20, 1 | 2 | 4, directory: true);
         RequireDirectoryHandle(root);
-        var directory = OpenRelativeName(root, path[volume.Length..], 0x00100000 | 0x80 | 0x20 | (list ? 1u : 0u),
+        var directory = OpenRelativeName(root, path[volume.Length..], 0x00100000 | 0x80 | 0x20,
             1 | 2 | 4, 1, directory: true);
         try { RequireDirectoryHandle(directory); return directory; }
         catch { directory.Dispose(); throw; }
-    }
-
-    internal static SafeFileHandle OpenScopedDiagnosticDirectory(SafeFileHandle root, string relative)
-    {
-        var directory = OpenRelativeName(root, relative, 0x00100000 | 0x80 | 0x20 | 1, 1 | 2 | 4, 1, directory: true);
-        try { RequireDirectoryHandle(directory); return directory; }
-        catch { directory.Dispose(); throw; }
-    }
-
-    internal static void VerifyDiagnosticDirectoryIdentity(SafeFileHandle original, SafeFileHandle current) =>
-        RequireSameHandle(original, current, directory: true);
-
-    internal static IEnumerable<string> EnumerateScopedDiagnosticNames(SafeFileHandle directory)
-    {
-        const int restart = 15, next = 14, headerSize = 68;
-        var buffer = new byte[16 * 1024];
-        var operation = restart;
-        while (ReadDirectoryInformation(directory, operation, buffer, (uint)buffer.Length))
-        {
-            operation = next;
-            int offset = 0;
-            while (true)
-            {
-                var (distance, name) = ReadDiagnosticDirectoryRecord(buffer, offset, headerSize);
-                if (name is not null) yield return name;
-                if (distance == 0) break;
-                offset += distance;
-            }
-        }
-        var error = Marshal.GetLastPInvokeError();
-        if (error != 18) throw new IOException("Could not enumerate the scoped diagnostic directory.", new Win32Exception(error));
-    }
-
-    private static (int Next, string? Name) ReadDiagnosticDirectoryRecord(byte[] buffer, int offset, int headerSize)
-    {
-        var row = buffer.AsSpan(offset);
-        if (row.Length < headerSize) throw new IOException("Incomplete diagnostic directory record.");
-        int next = BinaryPrimitives.ReadInt32LittleEndian(row);
-        uint attributes = BinaryPrimitives.ReadUInt32LittleEndian(row[56..]);
-        int nameLength = BinaryPrimitives.ReadInt32LittleEndian(row[60..]);
-        if (nameLength <= 0 || (nameLength & 1) != 0 || nameLength > row.Length - headerSize ||
-            next != 0 && (next < headerSize + nameLength || next > row.Length - headerSize || (next & 7) != 0))
-            throw new IOException("Invalid diagnostic directory record.");
-        string? name = (attributes & (0x10 | 0x40 | 0x400)) == 0
-            ? System.Text.Encoding.Unicode.GetString(row.Slice(headerSize, nameLength)) : null;
-        return (next, name);
-    }
-
-    internal static SafeFileHandle? PinScopedDiagnosticFile(SafeFileHandle directory, string name)
-    {
-        SafeFileHandle handle;
-        try { handle = OpenRelativeName(directory, name, 0x00100000 | 0x80, 1 | 2 | 4, 1, directory: false, exactName: true); }
-        catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 or 3 }) { return null; }
-        try
-        {
-            if (GetFileTypeWindows(handle) != 1) { handle.Dispose(); return null; }
-            if (!GetFileInformationByHandle(handle, out var info))
-                throw new IOException("Could not inspect the diagnostic candidate.", new Win32Exception(Marshal.GetLastPInvokeError()));
-            if ((info.Attributes & (0x10 | 0x40 | 0x400)) == 0 && info.NumberOfLinks == 1) return handle;
-            handle.Dispose();
-            return null;
-        }
-        catch { handle.Dispose(); throw; }
-    }
-
-    internal static FileStream OpenScopedDiagnosticFile(SafeFileHandle directory, string name, SafeFileHandle original)
-    {
-        var handle = OpenRelativeName(directory, name, 0x80000000u | 0x00100000 | 0x80,
-            1 | 2 | 4, 1, directory: false, exactName: true);
-        try
-        {
-            RequireSameHandle(original, handle, directory: false);
-            if (!GetFileInformationByHandle(handle, out var info) || info.NumberOfLinks != 1)
-                throw new IOException("Diagnostic source is no longer a single-link file.");
-            return new FileStream(handle, FileAccess.Read, 8192, isAsync: false);
-        }
-        catch { handle.Dispose(); throw; }
     }
 
     internal static void VerifyScopedSourceDirectoryAlias(SafeFileHandle directory, string alternative)
@@ -640,83 +548,8 @@ internal sealed class NativeShimStage
         catch { handle.Dispose(); throw; }
     }
 
-    internal static List<SafeFileHandle> PinFixtureAncestors(string path)
-    {
-        var volume = Path.GetPathRoot(path);
-        if (volume is not { Length: 3 } || volume[1] != ':' || GetDriveTypeWindows(volume) != 3)
-            throw new IOException("Fixture restore requires a project on a fixed local drive.");
-
-        var handles = PinAncestors(path);
-        try
-        {
-            var expected = NativeDbgshimCache.ToExtendedPath(path);
-            var buffer = new System.Text.StringBuilder(expected.Length + 1);
-            var length = GetFinalPathNameByHandle(handles[^1], buffer, (uint)buffer.Capacity, 0);
-            if (length == 0 || length >= buffer.Capacity || !buffer.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase))
-                throw new IOException("Fixture project root could not be pinned without aliases.");
-            return handles;
-        }
-        catch
-        {
-            for (var index = handles.Count - 1; index >= 0; index--) handles[index].Dispose();
-            throw;
-        }
-    }
-
-    internal static SafeFileHandle? PinScopedDestinationFile(SafeFileHandle parent, string name)
-    {
-        SafeFileHandle identity;
-        try { identity = OpenRelativeName(parent, name, 0x00100000 | 0x80, 1 | 2 | 4, 1, directory: false); }
-        catch (IOException exception) when (exception.InnerException is Win32Exception { NativeErrorCode: 2 })
-        {
-            return null;
-        }
-        try
-        {
-            RequireFixtureRegularFile(identity);
-            EnsureStableIdentity(identity);
-            return identity;
-        }
-        catch { identity.Dispose(); throw; }
-    }
-
-    internal static FileStream OpenScopedDestinationFile(SafeFileHandle parent, string name, ref SafeFileHandle? identity)
-    {
-        var writer = OpenRelativeName(parent, name, 0x40000000u | 0x00100000 | 0x80,
-            0, identity is null ? 2u : 1u, directory: false);
-        SafeFileHandle? createdIdentity = null;
-        try
-        {
-            RequireFixtureRegularFile(writer);
-            var admitted = identity ?? (createdIdentity = PinScopedDestinationFile(parent, name)
-                ?? throw new IOException("Could not retain the created fixture destination."));
-            RequireSameHandle(admitted, writer, directory: false);
-            var stream = new FileStream(writer, FileAccess.Write, 8192, isAsync: false);
-            identity = admitted;
-            return stream;
-        }
-        catch (Exception exception)
-        {
-            createdIdentity?.Dispose();
-            writer.Dispose();
-            if (identity is null)
-                throw new LegacyFixtureWriteUnconfirmedException("Fixture was created but could not be bound for writing; do not retry automatically.", exception);
-            throw;
-        }
-    }
-
-    private static void RequireFixtureRegularFile(SafeFileHandle handle)
-    {
-        if (GetFileTypeWindows(handle) != 1 || !GetFileInformationByHandle(handle, out var info)
-            || (info.Attributes & (0x400 | 0x40 | 0x10)) != 0 || info.NumberOfLinks != 1)
-            throw new IOException("Fixture destination is not an admitted regular file.");
-    }
-
-    [DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, System.Text.StringBuilder path, uint capacity, uint flags);
-
     private static SafeFileHandle OpenRelativeName(SafeFileHandle parent, string relative, uint access, uint share,
-        uint disposition, bool directory, bool deleteOnClose = false, bool exactName = false)
+        uint disposition, bool directory)
     {
         if (relative.Length is 0 or > 32766) throw new IOException("Invalid relative file name.");
         var text = Marshal.StringToHGlobalUni(relative);
@@ -730,9 +563,9 @@ internal sealed class NativeShimStage
                 Length = Marshal.SizeOf<ObjectAttributes>(),
                 RootDirectory = parent.DangerousGetHandle(),
                 ObjectName = namePointer,
-                Attributes = (exactName ? 0u : 0x40u) | 0x1000u,
+                Attributes = 0x40 | 0x1000,
             };
-            var options = 0x00200000u | 0x20u | (directory ? 0x01u : 0x40u) | (deleteOnClose ? 0x1000u : 0u);
+            var options = 0x00200000u | 0x20u | (directory ? 0x01u : 0x40u);
             var status = NtCreateFile(out var handle, access, ref attributes, out _, IntPtr.Zero, 0, share, disposition, options, IntPtr.Zero, 0);
             if (status < 0)
             {
@@ -891,9 +724,6 @@ internal sealed class NativeShimStage
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass,
         out FileIdInformation information, uint size);
-    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ReadDirectoryInformation(SafeFileHandle file, int informationClass, [Out] byte[] buffer, uint size);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass,

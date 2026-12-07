@@ -4,6 +4,25 @@ on:
   push:
     branches: [task/NCD-004, task/NCD-005]
   workflow_dispatch:
+    inputs:
+      journey:
+        description: Installed window journey to run
+        type: choice
+        options:
+          [
+            binding,
+            raster-formats,
+            raster-admission,
+            raster-evidence,
+            raster-geometry,
+            raster-annotations,
+            raster-compositor,
+            raster-compositor-retry,
+            raster-compositor-stock,
+            raster-compositor-diagnostic,
+            raster-bitblt-diagnostic,
+          ]
+        default: binding
 
 permissions:
   contents: read
@@ -28,6 +47,8 @@ jobs:
           python-version: "3.12"
       - name: Build and exercise the standalone bundle on the runner desktop
         shell: pwsh
+        env:
+          JOURNEY: ${{ inputs.journey || 'binding' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -39,6 +60,17 @@ jobs:
           $scratch = Join-Path $env:RUNNER_TEMP 'native-binding-proof'
           New-Item -ItemType Directory -Path $scratch | Out-Null
           try {
+            if ($env:JOURNEY -in @('raster-admission', 'raster-evidence')) {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-bitblt-diagnostic') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests.ObservedBitBlt_' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-compositor') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests|FullyQualifiedName~CompositorFallbackContractTests' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-annotations') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_AnnotatedScreenshotCatalog|FullyQualifiedName~LegacyCompat_WpfProfile_RejectsOtherOwnerAndUnobservedTargetWithoutNativeInput|FullyQualifiedName~ObservedBitBlt_CancelledWithLostReplyPreservesUnconfirmedEffect' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-geometry') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests.ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership' --nologo
+            }
             $bundle = Join-Path $scratch 'bundle'
             dotnet msbuild tools/native-bundle/NativeBundle.proj -restore -target:Publish -p:Configuration=Release "-p:NativeBundleOutput=$bundle" -nr:false
             $fixture = Join-Path $scratch 'fixture'
@@ -51,8 +83,39 @@ jobs:
             $adapter = @(Get-ChildItem -LiteralPath $adapterDir -File -Recurse -Filter netcoredbg.exe)
             if ($adapter.Count -ne 1) { throw 'Expected one stock adapter.' }
             python -m pip install psutil==7.2.2 Pillow==12.2.0
-            python -m tests.native_target_binding_consumer --sha $sha --host (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe') --bridge (Join-Path $bundle 'bridge/FlaUIBridge.exe') --debugger $adapter[0].FullName --fixture (Join-Path $fixture 'ProviderAttachFixture.dll') --root (Join-Path $scratch 'oracle')
-            python -m tests.native_wpf_journey_consumer --sha $sha --host (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe') --bridge (Join-Path $bundle 'bridge/FlaUIBridge.exe') --debugger $adapter[0].FullName --fixture (Join-Path $fixture 'ProviderAttachFixture.dll') --root (Join-Path $scratch 'wpf-journey')
+            $bridge = Join-Path $bundle 'bridge/FlaUIBridge.exe'
+            if ($env:JOURNEY -in @('raster-compositor-diagnostic', 'raster-bitblt-diagnostic')) {
+              $controlled = Join-Path $scratch 'controlled'
+              dotnet build tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj -c Release -p:BridgeTestHost=true -o $controlled
+              $bridge = Join-Path $controlled 'TypedBitBltFallbackBridgeHost.exe'
+            }
+            $inputs = @(
+              '--sha', $sha, '--host', (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe'),
+              '--bridge', $bridge, '--debugger', $adapter[0].FullName,
+              '--fixture', (Join-Path $fixture 'ProviderAttachFixture.dll')
+            )
+            $evidenceArgs = @()
+            $compositorJourney = $env:JOURNEY -in @('raster-compositor', 'raster-compositor-retry', 'raster-compositor-stock', 'raster-compositor-diagnostic')
+            if ($compositorJourney -or $env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry', 'raster-annotations', 'raster-bitblt-diagnostic')) {
+              $evidenceArgs = @('--evidence', (Join-Path $env:RUNNER_TEMP "raster-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"))
+              if ($env:JOURNEY -ne 'raster-formats') { $evidenceArgs += "--$env:JOURNEY" }
+              if ($compositorJourney) {
+                $calibration = Join-Path $scratch 'calibration'
+                dotnet publish tests/fixtures/WpfSmokeApp/WpfSmokeApp.csproj -c Debug -o $calibration
+                $evidenceArgs += @('--calibration-fixture', (Join-Path $calibration 'WpfSmokeApp.dll'))
+              }
+            } else {
+              python -m tests.native_target_binding_consumer @inputs --root (Join-Path $scratch 'oracle')
+            }
+            python -m tests.native_wpf_journey_consumer @inputs --root (Join-Path $scratch 'wpf-journey') @evidenceArgs
           } finally {
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }
+      - name: Retain original raster observations
+        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-annotations' || inputs.journey == 'raster-compositor' || inputs.journey == 'raster-compositor-retry' || inputs.journey == 'raster-compositor-stock' || inputs.journey == 'raster-compositor-diagnostic' || inputs.journey == 'raster-bitblt-diagnostic') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-036-${{ inputs.journey }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/raster-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          overwrite: false

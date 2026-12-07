@@ -1,0 +1,163 @@
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Interop;
+using NativeDiscoveryFixture;
+
+namespace ProviderAttachFixture;
+
+// Records only messages received by this fixture window. No desktop hook or input synthesis.
+internal sealed class PointerScene
+{
+    private const int Capacity = 256;
+    private readonly record struct Packet(long Sequence, string Kind, int ClientX, int ClientY,
+        int ScreenX, int ScreenY, bool Mapped, uint Dpi, bool Left, bool Right, int Delta, long Signature);
+    private readonly Queue<Packet> _packets = new(Capacity);
+    private readonly Button _button = new() { Content = "Pointer target", Width = 120, Height = 32 };
+    private readonly ScrollViewer _scroll = new()
+    {
+        Height = 62,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Visible,
+        CanContentScroll = false,
+    };
+    private long _last;
+    private int _clicks;
+    private int _menusOpened;
+    private int _doubleClicks;
+    private ContextMenu? _menu;
+    private IntPtr _hwnd;
+
+    internal void AddControls(Panel panel)
+    {
+        AutomationProperties.SetAutomationId(_button, "PointerTarget");
+        AutomationProperties.SetAutomationId(_scroll, "PointerScroll");
+        _scroll.Content = new TextBlock
+        {
+            MinWidth = 2_400,
+            Text = string.Join('\n', Enumerable.Range(1, 24).Select(n => $"Row {n}")),
+        };
+        _button.Click += (_, _) => ++_clicks;
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_ELEMENT_GESTURES") == "1")
+        {
+            _menu = new ContextMenu();
+            _menu.Items.Add(new MenuItem { Header = "Original pointer menu action" });
+            _button.ContextMenu = _menu;
+            _menu.Opened += (_, _) => ++_menusOpened;
+            _button.MouseDoubleClick += (_, e) => { if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_doubleClicks; };
+        }
+        panel.Children.Add(_button);
+        panel.Children.Add(_scroll);
+        for (var index = 0; index < 2; index++)
+        {
+            var duplicate = new Button { Content = $"Ambiguous pointer target {index + 1}" };
+            AutomationProperties.SetAutomationId(duplicate, "PointerAmbiguous");
+            duplicate.Click += (_, _) => ++_clicks;
+            panel.Children.Add(duplicate);
+        }
+    }
+
+    internal void Bind(Window window)
+    {
+        _hwnd = new WindowInteropHelper(window).Handle;
+        var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
+        source.AddHook(Receive);
+        window.Closed += (_, _) => { if (!source.IsDisposed) source.RemoveHook(Receive); };
+    }
+
+    private IntPtr Receive(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (hwnd != _hwnd) return IntPtr.Zero;
+        string? kind = message switch
+        {
+            0x0200 => "move",
+            0x0201 => "left-down",
+            0x0202 => "left-up",
+            0x0203 => "left-double",
+            0x0204 => "right-down",
+            0x0205 => "right-up",
+            0x0206 => "right-double",
+            0x020A => "wheel",
+            0x020E => "horizontal-wheel",
+            _ => null,
+        };
+        if (kind is null) return IntPtr.Zero;
+        long coordinates = lParam.ToInt64(), flags = wParam.ToInt64();
+        var original = new PixelPoint { X = unchecked((short)coordinates), Y = unchecked((short)(coordinates >> 16)) };
+        var other = original;
+        bool wheel = message is 0x020A or 0x020E;
+        // The wheel messages carry screen pixels; button and move messages carry client pixels.
+        bool mapped = wheel ? ScreenToClient(hwnd, ref other) : ClientToScreen(hwnd, ref other);
+        var client = wheel ? other : original;
+        var screen = wheel ? original : other;
+        if (_packets.Count == Capacity) _packets.Dequeue();
+        _packets.Enqueue(new Packet(++_last, kind, client.X, client.Y, screen.X, screen.Y, mapped,
+            GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0,
+            GetMessageExtraInfo().ToInt64()));
+        return IntPtr.Zero;
+    }
+
+    internal JsonObject Snapshot()
+    {
+        var rows = new JsonArray();
+        foreach (var p in _packets)
+            rows.Add(new JsonObject
+            {
+                ["seq"] = p.Sequence,
+                ["kind"] = p.Kind,
+                ["mapped"] = p.Mapped,
+                ["clientX"] = p.ClientX,
+                ["clientY"] = p.ClientY,
+                ["screenX"] = p.ScreenX,
+                ["screenY"] = p.ScreenY,
+                ["dpi"] = p.Dpi,
+                ["left"] = p.Left,
+                ["right"] = p.Right,
+                ["delta"] = p.Delta,
+                ["signature"] = p.Signature
+            });
+        return new JsonObject
+        {
+            ["pid"] = Environment.ProcessId,
+            ["processStartTicks"] = DiscoveryContract.ProcessStartTicks(),
+            ["hwnd"] = DiscoveryContract.HandleText(_hwnd),
+            ["lastSequence"] = _last,
+            ["dropped"] = _last - rows.Count,
+            ["packets"] = rows,
+            ["buttonClicks"] = _clicks,
+            ["menuOpens"] = _menusOpened,
+            ["menuOpen"] = _menu?.IsOpen == true,
+            ["menuOwnsButton"] = _menu?.PlacementTarget == _button,
+            ["doubleClicks"] = _doubleClicks,
+            ["dpi"] = GetDpiForWindow(_hwnd),
+            ["foregroundHwnd"] = DiscoveryContract.HandleText(GetForegroundWindow()),
+            ["buttonPoint"] = _button.IsLoaded && PresentationSource.FromVisual(_button) is not null ? ButtonPoint() : null,
+            ["scrollOffset"] = _scroll.VerticalOffset,
+            ["scrollExtent"] = _scroll.ScrollableHeight,
+            ["scrollViewport"] = _scroll.ViewportHeight,
+            ["horizontalOffset"] = _scroll.HorizontalOffset,
+            ["horizontalExtent"] = _scroll.ScrollableWidth,
+            ["horizontalViewport"] = _scroll.ViewportWidth
+        };
+    }
+
+    private JsonObject ButtonPoint()
+    {
+        var point = _button.PointToScreen(new Point(_button.ActualWidth / 2, _button.ActualHeight / 2));
+        return new JsonObject { ["x"] = (int)Math.Round(point.X), ["y"] = (int)Math.Round(point.Y) };
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PixelPoint { internal int X, Y; }
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref PixelPoint point);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref PixelPoint point);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
+
+    // The disposable receiver grants the next helper ordinary activation only while it owns foreground.
+    internal bool AllowFlashActivation() => GetForegroundWindow() == _hwnd && AllowSetForegroundWindow(uint.MaxValue);
+}

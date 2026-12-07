@@ -924,16 +924,25 @@ public sealed class ModernProtocolContractTests
         var ownFocus = await LegacyConsoleCallAsync(driver, "ui_set_focus", focusArgs.DeepClone().AsObject(), owner);
         Assert.Equal("The bound debuggee window is unavailable.", ownFocus["error"]!.GetValue<string>());
         Assert.Null(ownFocus["data"]);
-        foreach (var literal in new[] { "1280.0", "1.28e3", "1280.000000000000000000000000000001" })
+        var screenshotArgs = new JsonObject { ["format"] = "png" };
+        var unavailable = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", screenshotArgs, owner);
+        var unavailableError = unavailable["error"]!.GetValue<string>();
+        Assert.Contains("originally observed window", unavailableError);
+        foreach (var (key, literal, valid) in new[]
         {
-            var numeric = await LegacyConsoleCallAsync(driver, "ui_take_screenshot",
-                new JsonObject { ["format"] = "png", ["max_width"] = JsonNode.Parse(literal) }, owner);
-            var error = numeric["error"]!.GetValue<string>();
-            if (literal.EndsWith('1')) Assert.Contains("invalid argument", error, StringComparison.OrdinalIgnoreCase);
-            else Assert.Contains("Find the element", error);
+            ("max_width", "1280.0", true), ("max_width", "1.28e3", true),
+            ("max_width", "1280.000000000000000000000000000001", false),
+            ("evidence", "true", true), ("evidence", "\"yes\"", false),
+        })
+        {
+            var options = screenshotArgs.DeepClone().AsObject();
+            options[key] = JsonNode.Parse(literal);
+            var reply = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", options, owner);
+            var error = reply["error"]!.GetValue<string>();
+            if (valid) Assert.Equal(unavailableError, error);
+            else Assert.Contains("invalid argument", error, StringComparison.OrdinalIgnoreCase);
+            Assert.Null(reply["data"]);
         }
-        var extra = await LegacyConsoleCallAsync(driver, "ui_take_screenshot", new JsonObject { ["format"] = "png", ["evidence"] = true }, owner);
-        Assert.Contains("invalid argument", extra["error"]!.GetValue<string>(), StringComparison.OrdinalIgnoreCase);
         _ = await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
         var stoppedDiff = await LegacyConsoleCallAsync(driver, "ui_diff", unrelated, owner);
         Assert.Null(stoppedDiff["error"]);
@@ -2164,64 +2173,6 @@ public sealed class ModernProtocolContractTests
         finally { Assert.True((await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner))["data"]?["success"]?.GetValue<bool>()); }
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause(bool breakpoint)
-    {
-        var pauseMode = breakpoint ? "ack-before-breakpoint-held" : "ack-before-stopped-held";
-        await using var driver = await ModernMcpProcessDriver.StartAsync(QuickEvaluateOptions(pauseMode));
-        var owner = new JsonObject { ["muxSessionId"] = "smoke-running-evaluation-owner" };
-        await StartQuickEvaluateSessionAsync(driver, owner);
-        try
-        {
-            var args = new JsonObject { ["plan"] = JsonNode.Parse("""
-                {"schema":"netcoredbg.runtime_smoke.v2","cases":[{"id":"running","transitions":[{
-                  "settle":{"idle_ms":0},"probes":[{"kind":"debug.evaluate","phase":"after","expression":"tupleVar"}]}]}]}
-                """) };
-            var before = (await driver.ReadNativeActionsAsync()).Count;
-            var validation = await LegacyConsoleCallAsync(driver, "runtime_smoke_validate_plan", args, owner);
-            Assert.True((bool?)validation["data"]?["can_run"], validation.ToJsonString());
-            Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(before), a => a.Command is "pause" or "evaluate" or "continue");
-
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var pending = LegacyConsoleCallAsync(driver, "run_runtime_smoke", args, owner);
-            var pause = driver.WaitForFixtureRecordAsync("pause-stop-gated", deadline.Token);
-            if (await Task.WhenAny(pending, pause) == pending)
-            {
-                await deadline.CancelAsync();
-                Assert.Fail($"Smoke returned before requesting the owned pause: {await pending}");
-            }
-            await pause;
-            Assert.DoesNotContain((await driver.ReadNativeActionsAsync()).Skip(before), a => a.Command is "evaluate" or "continue");
-            driver.ReleasePauseStoppedEvent();
-            var result = await pending.WaitAsync(deadline.Token);
-            var probe = result["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0];
-            var actions = (await driver.ReadNativeActionsAsync()).Skip(before)
-                .Where(a => a.Command is "pause" or "stackTrace" or "evaluate" or "continue").ToArray();
-            if (breakpoint)
-            {
-                Assert.Equal(new[] { "pause" }, actions.Select(a => a.Command));
-                Assert.Equal("BLOCKED", (string?)probe?["status"]);
-                Assert.Null(probe?["value"]);
-            }
-            else
-            {
-                Assert.Equal(new[] { "pause", "stackTrace", "evaluate", "continue" }, actions.Select(a => a.Command));
-                Assert.Equal(1, (int?)JsonNode.Parse(actions[2].Detail!)?["arguments"]?["frameId"]);
-                Assert.Equal("PASS", (string?)probe?["status"]);
-                Assert.Equal("(\"test\", 123)", (string?)probe?["value"]);
-            }
-            var state = await LegacyConsoleCallAsync(driver, "get_debug_state", new JsonObject(), owner);
-            Assert.Equal(breakpoint ? "stopped" : "running", (string?)state["state"]);
-        }
-        finally
-        {
-            driver.ReleasePauseStoppedEvent();
-            await LegacyConsoleCallAsync(driver, "stop_debug", new JsonObject(), owner);
-        }
-    }
-
     [Fact]
     public async Task LegacyCompat_QuickEvaluate_RunningWaitsForStopEvaluatesFrameAndResumesOnce()
     {
@@ -2385,7 +2336,7 @@ public sealed class ModernProtocolContractTests
         var dispatch = target.GetType().GetMethod("DispatchMessage", flags)!;
         dispatch.Invoke(target, [JsonSerializer.SerializeToElement(new { seq = 10000, type = "event", @event = "continued", body = new { threadId = 1, allThreadsContinued = true } })]);
         var quick = target.GetType().GetMethod("QuickEvaluateAsync", flags)!;
-        var operation = Assert.IsAssignableFrom<Task>(quick.Invoke(target, ["fixture:hold", null, deadline.Token, null]));
+        var operation = Assert.IsAssignableFrom<Task>(quick.Invoke(target, ["fixture:hold", null, deadline.Token]));
         try
         {
             await session.Fixture.WaitForTranscriptKindAsync("pause-stop-gated", deadline.Token);
@@ -6986,6 +6937,20 @@ public sealed class ModernProtocolContractTests
     [Fact]
     public Task LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
         "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
+
+    [Fact]
+    public async Task LegacyCompat_AnnotatedScreenshotCatalog_PreservesReleasedInputWithoutPublishingClick()
+    {
+        var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
+        var released = JsonNode.Parse(await File.ReadAllTextAsync(baseline))?["catalog"]?["tools"]?["ui_take_annotated_screenshot"];
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("annotation-catalog")));
+        var tools = Assert.IsType<JsonArray>(catalog["tools"]);
+        var annotation = Assert.Single(tools, tool => (string?)tool?["name"] == "ui_take_annotated_screenshot");
+        Assert.True(JsonNode.DeepEquals(Assert.IsType<JsonObject>(released?["inputSchema"]), annotation?["inputSchema"]));
+        Assert.DoesNotContain(tools, tool => (string?)tool?["name"] == "ui_click_annotated");
+    }
 
     [Fact]
     public async Task LegacyCompat_StartDebugCatalog_AcceptsABooleanWithFalseDefault()

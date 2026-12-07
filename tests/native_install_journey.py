@@ -258,8 +258,7 @@ class Family:
         note['asked'] = program
         observed = self._probe(process, program)
         if observed is GONE:
-            if row['image'] is None:
-                del self.seen[key], self.state[key]
+            del self.seen[key], self.state[key]
             return
         if observed is None:
             note['unread'] += 1

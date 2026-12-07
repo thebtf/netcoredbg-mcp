@@ -135,8 +135,10 @@ internal static class NativeUiDiscoveryContract
     internal static bool IsLegacyObservation(JsonObject result, JsonObject request, string processIdentity, long mainHwnd,
         long? attestedOwnedWindow = null)
     {
-        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "namedObservation" or "observedElement" or "error" or "errorType")))
+        if (Text(result, "kind") != "legacy_discovery" || result.Any(field => field.Key is not ("kind" or "data" or "window" or "target" or "namedObservation" or "observedElement" or "error" or "errorType" or FlaUIBridge.Commands.NativeGestureObservation.Key)))
             return false;
+        if (result.TryGetPropertyValue(FlaUIBridge.Commands.NativeGestureObservation.Key, out var cache) &&
+            (Text(request, "tool") != "ui_get_window_tree" || cache is not JsonObject || result.ContainsKey("error"))) return false;
         var named = result.ContainsKey("namedObservation");
         if (named && (result.ContainsKey("error") || result.ContainsKey("target") || result.ContainsKey("observedElement"))) return false;
         if (result.ContainsKey("observedElement") && (Text(request, "tool") != "ui_find_element" ||

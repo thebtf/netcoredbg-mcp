@@ -150,7 +150,11 @@ def _open_scenario_scratch(tmp_path: Path, *, extended_gui: bool) -> tuple[Path,
 
 
 def run_two_application_verification(
-    tmp_path: Path, *, extended_gui: bool = False, compositor_gui: bool = False
+    tmp_path: Path,
+    *,
+    extended_gui: bool = False,
+    compositor_gui: bool = False,
+    bitblt_case: str | None = None,
 ) -> dict:
     """Install one wheel, prove the journeys, retire only this run's scratch on success."""
     if sys.platform != "win32":
@@ -160,7 +164,7 @@ def run_two_application_verification(
     assert debugger_path and Path(debugger_path).is_file(), (
         "installed two-application GUI proof requires NETCOREDBG_PATH or netcoredbg on PATH"
     )
-    extended_gui = extended_gui or compositor_gui
+    extended_gui = extended_gui or compositor_gui or bitblt_case is not None
     scratch, owned_base = _open_scenario_scratch(tmp_path, extended_gui=extended_gui)
     try:
         identity = scratch.lstat()
@@ -169,6 +173,7 @@ def run_two_application_verification(
             debugger_path=debugger_path,
             extended_gui=extended_gui,
             compositor_gui=compositor_gui,
+            bitblt_case=bitblt_case,
         )
         if owned_base is None:
             return {**evidence, "durable_evidence": str(scratch)}
@@ -181,7 +186,12 @@ def run_two_application_verification(
 
 
 def _run_two_application_verification(
-    tmp_path: Path, *, debugger_path: str, extended_gui: bool, compositor_gui: bool
+    tmp_path: Path,
+    *,
+    debugger_path: str,
+    extended_gui: bool,
+    compositor_gui: bool,
+    bitblt_case: str | None,
 ) -> dict:
     source_identity = _source_identity() if extended_gui else None
 
@@ -306,6 +316,9 @@ def _run_two_application_verification(
                 "NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256": source_identity,
             }
         )
+    if bitblt_case is not None:
+        environment["NETCOREDBG_TYPED_BITBLT_CASES"] = bitblt_case
+
     consumer = subprocess.run(
         [str(consumer_python), str(CONSUMER_PROOF)],
         cwd=tmp_path,
@@ -338,6 +351,8 @@ def _run_two_application_verification(
                 "compositor_unknown",
                 "compositor_closed",
             ], captures
+        elif bitblt_case is not None:
+            assert [case["case"] for case in captures] == [bitblt_case], captures
         else:
             assert len(captures) == 9, captures
         evidence = {"mode": "regression", "status": "PASS", "capture_cases": captures}
@@ -364,6 +379,11 @@ def test_installed_public_strict_bitblt_fallback_has_real_transport_proof(tmp_pa
     evidence = run_two_application_verification(tmp_path, extended_gui=True)
     assert len(evidence["capture_cases"]) == 9
     assert evidence["status"] == "PASS"
+
+
+@pytest.mark.gui_regression
+def test_installed_legacy_bitblt_size_mismatch_returns_preview_only(tmp_path: Path) -> None:
+    run_two_application_verification(tmp_path, bitblt_case="dimension_mismatch")
 
 
 @pytest.mark.gui_regression

@@ -21,8 +21,6 @@ internal sealed class LegacyOutputEvidence
         _incomplete.Clear();
     }
 
-    internal string[] CheckpointNames() => _checkpoints.Keys.Order(StringComparer.Ordinal).ToArray();
-
     internal void InvalidateForUnpublishedStart()
     {
         _incomplete.UnionWith(_checkpoints.Keys);

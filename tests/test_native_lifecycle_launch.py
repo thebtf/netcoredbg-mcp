@@ -279,30 +279,6 @@ def test_installed_idle_stop_is_not_a_substitute_for_detach_and_cleanup(differen
             observer.require_installed_passive_stop(facts, stopped)
 
 
-@pytest.mark.parametrize(("pid", "delta", "private", "latency", "error"), [
-    (47, 0.125, None, 200, None),
-    (48, 0.125, None, 200, "original attached PID"),
-    (47, 10, None, 200, "original-process reads"),
-    (47, 0.125, 0, 200, "fabricated private bytes"),
-    (47, 0.125, None, 1, "span the requested wait"),
-])
-def test_attached_memory_requires_original_pid_and_external_rss_bracket(pid, delta, private, latency, error):
-    before = {"kind": "process.metric", "status": "PASS", "pid": 47,
-              "value": {"working_set_mb": 31, "private_bytes_mb": None}}
-    after = {"kind": "process.metric", "status": "PASS", "pid": pid,
-             "value": {"working_set_delta_mb": delta, "private_bytes_delta_mb": private,
-                       "action_latency_ms": latency}}
-    reply = {"status": "PASS", "cleanup": {"status": "PASS"}, "cases": [{"transitions": [
-        {"probes": {"before": [before], "after": [after]}}
-    ]}]}
-    args = reply, 47, 31 * 1024 * 1024, 31 * 1024 * 1024
-    if error is None:
-        observer.require_attached_memory(*args)
-    else:
-        with pytest.raises(ValueError, match=error):
-            observer.require_attached_memory(*args)
-
-
 def stop_frame(**fields):
     return {"jsonrpc": "2.0", "id": 9, **fields}
 

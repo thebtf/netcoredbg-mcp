@@ -129,11 +129,10 @@ public sealed class FileJsonResponseBudgetTests
     }
 
     [Theory]
-    [InlineData(30_000, 1, 0, false)] // The selected strings fit individually, but five projections do not.
-    [InlineData(20_000, 2, 1, false)] // One full result still fits and must be preserved.
-    [InlineData(10_000, 2, 2, false)]
-    [InlineData(20_000, 2, 1, true)]
-    public async Task KeepsWholeSelectionsOrExplainsWhichDidNotFit(int length, int count, int expectedPasses, bool separateTransitions)
+    [InlineData(30_000, 1, 0)] // The selected strings fit individually, but five projections do not.
+    [InlineData(20_000, 2, 1)] // One full result still fits and must be preserved.
+    [InlineData(10_000, 2, 2)]
+    public async Task KeepsWholeSelectionsOrExplainsWhichDidNotFit(int length, int count, int expectedPasses)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         // The probe requires a supported filesystem. On Linux the default temp location may be
@@ -156,52 +155,37 @@ public sealed class FileJsonResponseBudgetTests
                 ["path"] = path,
                 ["jsonpath"] = "$.items[*]"
             });
-            var transitions = new JsonArray();
-            if (separateTransitions)
-            {
-                foreach (var probe in probes)
-                    transitions.Add(new JsonObject { ["probes"] = new JsonArray(probe!.DeepClone()), ["settle"] = new JsonObject { ["idle_ms"] = 0 } });
-            }
-            else transitions.Add(new JsonObject { ["probes"] = probes, ["settle"] = new JsonObject { ["idle_ms"] = 0 } });
             var plan = new JsonObject
             {
                 ["schema"] = "netcoredbg.runtime_smoke.v2",
-                ["cases"] = new JsonArray(new JsonObject { ["id"] = "bounded", ["transitions"] = transitions })
+                ["cases"] = new JsonArray(new JsonObject
+                { ["id"] = "bounded", ["transitions"] = new JsonArray(new JsonObject { ["probes"] = probes, ["settle"] = new JsonObject { ["idle_ms"] = 0 } }) })
             };
             var run = Runner.GetMethod("RunAsync", BindingFlags.Static | BindingFlags.NonPublic, null,
                 [typeof(JsonNode), typeof(CancellationToken)], null)!;
             var result = await (Task<JsonObject>)run.Invoke(null, [plan, CancellationToken.None])!;
             var item = result["cases"]![0]!;
-            var returned = item["transitions"]!.AsArray();
-            Assert.Equal(separateTransitions ? count : 1, returned.Count);
-            var rows = returned.SelectMany(transition => transition!["probes"]!["after"]!.AsArray().OfType<JsonObject>()
-                .Select(row => (Row: row, Transition: transition))).ToArray();
-            Assert.Equal(count, rows.Length);
-            if (separateTransitions)
-            {
-                Assert.Equal("PASS", (string?)rows[0].Row["status"]);
-                Assert.Equal("BLOCKED", (string?)rows[1].Row["status"]);
-            }
-            Assert.Equal(expectedPasses, rows.Count(entry => (string?)entry.Row["status"] == "PASS"));
+            var transition = item["transitions"]![0]!;
+            var rows = transition["probes"]!["after"]!.AsArray();
+            Assert.Equal(count, rows.Count);
+            Assert.Equal(expectedPasses, rows.Count(row => (string?)row!["status"] == "PASS"));
             Assert.Equal(expectedPasses == count ? "PASS" : "BLOCKED", (string?)result["status"]);
             Assert.Equal("PASS", (string?)result["cleanup"]!["status"]);
             Assert.InRange(Encoding.UTF8.GetByteCount(result.ToJsonString()), 1, 256 * 1024);
-            foreach (var (row, transition) in rows)
+            foreach (var row in rows.OfType<JsonObject>())
             {
                 var key = row["path"]!.GetValue<string>();
                 if ((string?)row["status"] == "BLOCKED")
                 {
                     Assert.Contains("response budget", (string?)row["reason"]);
                     Assert.Null(row["value"]);
-                    Assert.Null(transition!["after"]![key]);
-                    Assert.Null(item["after"]![key]);
+                    Assert.Null(transition["after"]![key]);
                     Assert.Null(item["diff"]![key]);
                 }
                 else
                 {
                     Assert.Equal(items, row["value"]!.Deserialize<string[]>());
-                    Assert.True(JsonNode.DeepEquals(row["value"], transition!["after"]![key]));
-                    Assert.True(JsonNode.DeepEquals(row["value"], item["after"]![key]));
+                    Assert.True(JsonNode.DeepEquals(row["value"], transition["after"]![key]));
                     Assert.True(JsonNode.DeepEquals(row["value"], item["diff"]![key]!["to"]));
                 }
             }

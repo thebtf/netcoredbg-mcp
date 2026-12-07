@@ -247,16 +247,14 @@ internal sealed class PythonRegexMatcher
             return lower is >= 'a' and <= 'z' && ((lo <= lower && lower <= hi) || (lo <= lower - 32 && lower - 32 <= hi));
         return Unicode.RangeContainsCase(lo, hi, lower);
     }
-    private static int Lower(int cp, int flags) => cp <= 0x7f || (flags & PythonRegexFlags.Ascii) != 0
-        ? (cp is >= 'A' and <= 'Z' ? cp + ('a' - 'A') : cp)
-        : Unicode.ToLower(cp);
+    private static int Lower(int cp, int flags) => (flags & PythonRegexFlags.Ascii) != 0
+        ? (cp is >= 'A' and <= 'Z' ? cp + 32 : cp) : Unicode.ToLower(cp);
     private static bool Equal(int a, int b, int flags)
     {
         if (a == b) return true;
         if ((flags & PythonRegexFlags.IgnoreCase) == 0) return false;
         int x = Lower(a, flags), y = Lower(b, flags);
-        return x == y || ((a > 0x7f || b > 0x7f) && (flags & PythonRegexFlags.Ascii) == 0 &&
-            Array.IndexOf(Unicode.CaseExtras(x), y) >= 0);
+        return x == y || ((flags & PythonRegexFlags.Ascii) == 0 && Array.IndexOf(Unicode.CaseExtras(x), y) >= 0);
     }
     private static bool Category(PythonRegexCategory kind, int cp, int flags) => kind switch
     {

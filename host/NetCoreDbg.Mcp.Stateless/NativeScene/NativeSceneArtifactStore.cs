@@ -56,6 +56,7 @@ internal sealed class NativeSceneArtifactStore : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(maximumAggregateBytes));
         }
 
+        root = Path.GetFullPath(root);
         Directory.CreateDirectory(root);
         _timeProvider = timeProvider;
         _maximumArtifactCount = maximumArtifactCount;
@@ -68,13 +69,29 @@ internal sealed class NativeSceneArtifactStore : IAsyncDisposable
             Timeout.InfiniteTimeSpan);
     }
 
-    internal async Task<NativeSceneArtifactStaging> StageAsync(
+    internal Task<NativeSceneArtifactStaging> StageAsync(
         string debugSessionId,
         string captureId,
         string mediaType,
         string artifactSchemaVersion,
         ReadOnlyMemory<byte> bytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) =>
+        StageCoreAsync(debugSessionId, captureId, mediaType, artifactSchemaVersion, bytes, string.Empty, cancellationToken);
+
+    internal Task<NativeSceneArtifactStaging> StageRasterFileAsync(
+        string debugSessionId, string captureId, string mediaType, string artifactSchemaVersion,
+        ReadOnlyMemory<byte> bytes, CancellationToken cancellationToken) =>
+        StageCoreAsync(debugSessionId, captureId, mediaType, artifactSchemaVersion, bytes, mediaType switch
+        {
+            "image/webp" => ".webp",
+            "image/png" => ".png",
+            "image/jpeg" => ".jpeg",
+            _ => throw new ArgumentOutOfRangeException(nameof(mediaType)),
+        }, cancellationToken);
+
+    private async Task<NativeSceneArtifactStaging> StageCoreAsync(
+        string debugSessionId, string captureId, string mediaType, string artifactSchemaVersion,
+        ReadOnlyMemory<byte> bytes, string extension, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(debugSessionId);
         ArgumentException.ThrowIfNullOrWhiteSpace(captureId);
@@ -105,7 +122,8 @@ internal sealed class NativeSceneArtifactStore : IAsyncDisposable
                 mediaType,
                 artifactSchemaVersion,
                 bytes.Length,
-                stagingPath);
+                stagingPath,
+                Path.Combine(session.CommittedDirectory, artifactId + extension));
 
             try
             {
@@ -297,6 +315,24 @@ internal sealed class NativeSceneArtifactStore : IAsyncDisposable
         }
     }
 
+    internal async Task DiscardCommittedRasterAsync(NativeSceneArtifactStaging staged)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_artifacts.TryGetValue(staged.ArtifactId, out var artifact) &&
+                ReferenceEquals(artifact.Session, staged.Session))
+            {
+                ExpireArtifact(artifact);
+                ScheduleExpiryTimer(_timeProvider.GetUtcNow());
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         await _gate.WaitAsync().ConfigureAwait(false);
@@ -329,7 +365,8 @@ internal sealed class NativeSceneArtifactStore : IAsyncDisposable
 
     internal async Task<NativeSceneArtifactCommitResult> CommitAsync(
         NativeSceneArtifactStaging staged,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<bool>? isCurrent = null)
     {
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -346,19 +383,22 @@ internal sealed class NativeSceneArtifactStore : IAsyncDisposable
                 return staged.Complete(NativeSceneArtifactCommitResult.WriteFailed());
             }
 
-            var committedPath = Path.Combine(staged.Session.CommittedDirectory, staged.ArtifactId);
+            var committedPath = staged.CommittedPath;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (isCurrent?.Invoke() == false)
+                    return FailStaging(staged, committedPath);
                 File.Move(staged.StagingPath, committedPath, overwrite: false);
-                await using var stream = new FileStream(
-                    committedPath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read,
-                    InternalChunkBytes,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan);
-                var digest = await DescribeCommittedFileAsync(stream, committedPath, cancellationToken).ConfigureAwait(false);
+                CommittedArtifactDigest digest;
+                await using (var stream = new FileStream(
+                    committedPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    InternalChunkBytes, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                {
+                    digest = await DescribeCommittedFileAsync(stream, committedPath, cancellationToken).ConfigureAwait(false);
+                }
+                if (isCurrent?.Invoke() == false)
+                    return FailStaging(staged, committedPath);
                 if (digest.ByteLength > GetMaximumArtifactBytes(staged.MediaType) ||
                     digest.ByteLength - staged.ByteLength > _maximumAggregateBytes - _aggregateBytes)
                 {
@@ -678,7 +718,7 @@ internal sealed class NativeSceneArtifactStore : IAsyncDisposable
     private static int GetMaximumArtifactBytes(string mediaType) => mediaType switch
     {
         "application/vnd.netcoredbg.native-scene+json" => MaximumSceneArtifactBytes,
-        "image/png" or "image/webp" => MaximumRasterArtifactBytes,
+        "image/png" or "image/webp" or "image/jpeg" => MaximumRasterArtifactBytes,
         _ => throw new ArgumentOutOfRangeException(nameof(mediaType)),
     };
     private void EnsureCapacityFor(int byteLength)
@@ -915,7 +955,8 @@ internal sealed class NativeSceneArtifactStaging
         string mediaType,
         string artifactSchemaVersion,
         int byteLength,
-        string stagingPath)
+        string stagingPath,
+        string committedPath)
     {
         _store = store;
         Session = session;
@@ -925,6 +966,7 @@ internal sealed class NativeSceneArtifactStaging
         ArtifactSchemaVersion = artifactSchemaVersion;
         ByteLength = byteLength;
         StagingPath = stagingPath;
+        CommittedPath = committedPath;
     }
 
     public string ArtifactId { get; }
@@ -939,13 +981,20 @@ internal sealed class NativeSceneArtifactStaging
     internal int ByteLength { get; }
 
     internal string StagingPath { get; }
+    internal string CommittedPath { get; }
 
     internal NativeSceneArtifactCommitResult? CommitResult { get; private set; }
 
     internal Task<NativeSceneArtifactCommitResult> CommitAsync(CancellationToken cancellationToken) =>
         _store.CommitAsync(this, cancellationToken);
+    internal Task<NativeSceneArtifactCommitResult> CommitWhileCurrentAsync(Func<bool> isCurrent, CancellationToken cancellationToken) =>
+        _store.CommitAsync(this, cancellationToken, isCurrent);
     internal Task AbortAsync(CancellationToken cancellationToken) =>
         _store.AbortAsync(this, cancellationToken);
+
+    internal Task DiscardRasterAsync() => CommitResult?.Descriptor is null
+        ? AbortAsync(CancellationToken.None)
+        : _store.DiscardCommittedRasterAsync(this);
 
     internal NativeSceneArtifactCommitResult Complete(NativeSceneArtifactCommitResult result) =>
         CommitResult ??= result;

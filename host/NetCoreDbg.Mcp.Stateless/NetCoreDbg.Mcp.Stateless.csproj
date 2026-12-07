@@ -5,10 +5,19 @@
     <TargetFramework Condition="'$(NativeBundleRuntime)' == 'true'">net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <DefineConstants>$(DefineConstants);NETCOREDBG_MODERN_MCP</DefineConstants>
   </PropertyGroup>
+  <PropertyGroup Condition="$([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-')) Or ('$(RuntimeIdentifier)' == '' And $([MSBuild]::IsOSPlatform('Windows')))">
+    <DefineConstants>$(DefineConstants);WINDOWS_SCREENSHOT_CODEC</DefineConstants>
+    <_IncludeWindowsScreenshotCodec>true</_IncludeWindowsScreenshotCodec>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_IncludeWindowsScreenshotCodec)' == 'true'">
+    <PackageReference Include="SkiaSharp" Version="[3.119.4]" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="[3.119.4]" GeneratePathProperty="true" />
+    <None Include="$(PkgSkiaSharp_NativeAssets_Win32)/LICENSE.txt" Link="notices/SkiaSharp-LICENSE.txt" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgSkiaSharp_NativeAssets_Win32)/THIRD-PARTY-NOTICES.txt" Link="notices/SkiaSharp-THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="ModelContextProtocol" Version="2.1.0" />
     <PackageReference Include="System.Drawing.Common" Version="8.0.10" Condition="'$(NativeBundleRuntime)' != 'true'" />
@@ -22,6 +31,7 @@
     <Compile Include="../../bridge/Commands/ProviderTextWire.cs" Link="NativeUi/ProviderTextWire.cs" />
     <Compile Include="../../bridge/Commands/NativeWindowReadDiagnostic.cs" Link="NativeUi/NativeWindowReadDiagnostic.cs" />
     <Compile Include="../../bridge/Commands/DiscoveryResponseJson.cs" Link="NativeUi/DiscoveryResponseJson.cs" />
+    <Compile Include="../../bridge/Commands/NativeGestureObservation.cs" Link="NativeUi/NativeGestureObservation.cs" />
     <Compile Include="../../bridge/Commands/NativeTextObservation.cs" Link="NativeUi/NativeTextObservation.cs" />
     <Compile Include="../../bridge/Commands/LegacyQueryProjection.cs" Link="NativeUi/LegacyQueryProjection.cs" />
     <Compile Include="../../bridge/Commands/NativeUiPropertyContract.cs" Link="NativeUi/NativeUiPropertyContract.cs" />
@@ -29,6 +39,7 @@
     <Compile Include="../../bridge/Commands/NativeUiReadContract.cs" Link="NativeUi/NativeUiReadContract.cs" />
     <Compile Include="../../bridge/Commands/NativeUiSelectionContract.cs" Link="NativeUi/NativeUiSelectionContract.cs" />
     <Compile Include="../../bridge/Commands/ActivationWindowPair.cs" Link="NativeUi/ActivationWindowPair.cs" />
+    <Compile Include="../../bridge/Commands/InputSignature.cs" Link="NativeUi/InputSignature.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
     <Compile Include="../../bridge/Commands/NativeUiFocusObservation.cs" Link="NativeUi/NativeUiFocusObservation.cs" />
     <Compile Include="../NetCoreDbg.Mcp.Host/ProjectRootResolver.cs" Link="ProjectRootResolver.cs" />
@@ -52,35 +63,6 @@
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/parity-corpus-v2.json" Link="NativeScene/parity-corpus-v2.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.parity-corpus-v2.json" />
     <EmbeddedResource Include="IntelNet8Debugger.json" LogicalName="NetCoreDbg.Mcp.Stateless.IntelNet8Debugger.json" />
   </ItemGroup>
-  <PropertyGroup Condition="'$(NativeBundleRuntime)' == 'true' and ('$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == 'linux-arm64')">
-    <LinuxLaunchHelperEnabled>true</LinuxLaunchHelperEnabled>
-    <LinuxLaunchHelperName>netcoredbg-mcp-linux-launch</LinuxLaunchHelperName>
-  </PropertyGroup>
-  <Target Name="CompileLinuxLaunchHelper" BeforeTargets="GetAssemblyAttributes"
-          Condition="'$(LinuxLaunchHelperEnabled)' == 'true'">
-    <PropertyGroup>
-      <LinuxLaunchHelperPath>$(IntermediateOutputPath)$(LinuxLaunchHelperName)</LinuxLaunchHelperPath>
-    </PropertyGroup>
-    <Error Condition="!$([MSBuild]::IsOSPlatform('Linux'))" Text="Package the Linux launch helper on a native Linux build worker." />
-    <MakeDir Directories="$(IntermediateOutputPath)" />
-    <Exec Condition="'$(RuntimeIdentifier)' == 'linux-x64'" Command="test &quot;`uname -m`&quot; = x86_64" />
-    <Exec Condition="'$(RuntimeIdentifier)' == 'linux-arm64'" Command="test &quot;`uname -m`&quot; = aarch64" />
-    <Exec Command="cc -static -O2 -Wall -Wextra -Werror -o &quot;$(LinuxLaunchHelperPath)&quot; &quot;$(MSBuildProjectDirectory)/DebugAdapter/linux_launch_helper.c&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
-    <GetFileHash Files="$(LinuxLaunchHelperPath)" Algorithm="SHA256">
-      <Output TaskParameter="Items" ItemName="LinuxLaunchHelperHash" />
-    </GetFileHash>
-    <ItemGroup>
-      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
-        <_Parameter1>LinuxLaunchHelperSha256</_Parameter1>
-        <_Parameter2>@(LinuxLaunchHelperHash->'%(FileHash)')</_Parameter2>
-      </AssemblyAttribute>
-    </ItemGroup>
-  </Target>
-  <Target Name="PublishLinuxLaunchHelper" AfterTargets="Publish"
-          Condition="'$(LinuxLaunchHelperEnabled)' == 'true'" DependsOnTargets="CompileLinuxLaunchHelper">
-    <Copy SourceFiles="$(LinuxLaunchHelperPath)" DestinationFolder="$(PublishDir)" />
-    <Exec Command="chmod 755 &quot;$(PublishDir)/$(LinuxLaunchHelperName)&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
-  </Target>
   <PropertyGroup Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
     <DefineConstants>$(DefineConstants);NETCOREDBG_INTEL_NET8_BUNDLE</DefineConstants>
   </PropertyGroup>
