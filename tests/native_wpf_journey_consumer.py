@@ -748,7 +748,6 @@ async def raster_annotated_click_journey(wire, app, cover_root, original, cover,
                    "foregroundBefore": foreground}
             captures.append(row)
             response = envelope(await tool_call(wire, tool, **args), refused=error is not None)
-            # Read a fresh report after observing the end of the request, then wait one more tick for queued input.
             current, other = await asyncio.gather(observation(app, before["sequence"]), observation(cover_root, foreign["sequence"]))
             current, other = await asyncio.gather(observation(app, current["sequence"]), observation(cover_root, other["sequence"]))
             row.update(after=current, foreignAfter=other, foregroundAfter=desktop.foreground())

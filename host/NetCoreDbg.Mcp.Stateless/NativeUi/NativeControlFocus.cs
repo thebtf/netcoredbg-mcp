@@ -222,7 +222,7 @@ internal static class NativeControlFocus
                 }
                 return NativePhysicalClick.Exchange(point, stealth, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
                     () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero),
-                    annotation is null ? null : args, annotation?.WindowBounds, annotation is null ? null : HoldsAnnotation);
+                    annotation is null ? null : new NativePhysicalClick.AnnotationDispatch(args, annotation.WindowBounds, HoldsAnnotation));
             }
             var minimized = primary && IsIconic(hwnd);
             var element = minimized ? null : Resolve(root);

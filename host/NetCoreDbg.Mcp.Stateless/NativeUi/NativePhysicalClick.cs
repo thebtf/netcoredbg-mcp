@@ -155,9 +155,11 @@ internal static class NativePhysicalClick
 
     private static JsonObject Failed(string reason) => new() { ["status"] = "failed", ["message"] = reason };
 
+    internal readonly record struct AnnotationDispatch(JsonObject Permit, WindowRect WindowBounds, Func<bool> Matches);
+
     internal static int Exchange(PhysicalClick point, bool stealth, nint hwnd, int pid, JsonObject window,
         Func<bool> holds, Func<bool> prepareActivation, Action<JsonObject> send, Func<JsonObject?> readCommit, Func<bool> connected,
-        JsonObject? scopedPermit = null, WindowRect? windowBounds = null, Func<bool>? holdsAnnotation = null)
+        AnnotationDispatch? annotation = null)
     {
         int Fail(string reason) { send(Failed(reason)); return 0; }
         var oldDpi = SetThreadDpiAwarenessContext(new nint(-4));
@@ -186,9 +188,9 @@ internal static class NativePhysicalClick
             var receiver = Hit();
             if (receiver == 0 || !bounds.Contains(point) || !Uncovered())
                 return Fail("The physical point does not identify a visible receiver in the original window.");
-            if (windowBounds is { } captured && captured != bounds || holdsAnnotation?.Invoke() == false)
+            if (annotation is { } guard && (guard.WindowBounds != bounds || !guard.Matches()))
                 return Fail("The annotated mark or its receiver changed; no click was dispatched.");
-            var permit = scopedPermit ?? Permit(point, stealth);
+            var permit = annotation?.Permit ?? Permit(point, stealth);
             send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["physicalClick"] = permit.DeepClone() });
             if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
                 !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit["physicalClick"], permit)) return 1;
@@ -216,13 +218,13 @@ internal static class NativePhysicalClick
                         Thread.Sleep(10);
                 }
                 bool InFront() => GetForegroundWindow() == hwnd && GetWindowThreadProcessId(hwnd, out var owned) != 0 && owned == (uint)pid;
-                if (holdsAnnotation?.Invoke() == false || !BeforeInput() || !InFront() || !SetPhysicalCursorPos(point.X, point.Y)) return Failed(Refused);
+                if (annotation?.Matches() == false || !BeforeInput() || !InFront() || !SetPhysicalCursorPos(point.X, point.Y)) return Failed(Refused);
                 var input = new[] { Packet(LeftDown), Packet(LeftUp) };
                 var release = new[] { Packet(LeftUp) };
                 var size = Marshal.SizeOf<MouseInput>();
                 return Dispatch(point, () =>
                 {
-                    if (holdsAnnotation?.Invoke() == false || !BeforeInput()) return false;
+                    if (annotation?.Matches() == false || !BeforeInput()) return false;
                     var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
                     // Foreground alone does not rule out mouse capture or a system menu.
                     return GetGUIThreadInfo(0, ref gui) && gui.Capture == 0 && (gui.Flags & 0x1e) == 0 &&
