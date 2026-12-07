@@ -55,24 +55,27 @@ class InspectionWire(Wire):
                     "Unexpected or duplicate response in inspection stream")
             self.inbox[incoming] = frame
         self.outstanding.pop(key)
-        frame = self.inbox.pop(key)
-        if "error" in frame:
-            return {"protocolError": frame["error"]}
-        result = frame["result"]
-        content, = result["content"]
-        require(content["type"] == "text", "The tool did not deliver a released text reply")
-        text = content["text"]
-        try:
-            body = json.loads(text)
-        except json.JSONDecodeError:
-            require(result.get("isError") is True, "Non-JSON success in inspection stream")
-            return {"error": text}
-        require(isinstance(body, dict), "Inspection tool body is not an object")
-        require(not result.get("isError") or "error" in body, "Tool error arrived without an explicit refusal")
-        return body
+        return tool_body(self.inbox.pop(key))
 
     async def tool(self, label, name=None, /, **arguments):
         return await self.take(await self.request_tool(label, name or label, **arguments))
+
+
+def tool_body(frame):
+    if "error" in frame:
+        return {"protocolError": frame["error"]}
+    result = frame["result"]
+    content, = result["content"]
+    require(content["type"] == "text", "The tool did not deliver a released text reply")
+    text = content["text"]
+    try:
+        body = json.loads(text)
+    except json.JSONDecodeError:
+        require(result.get("isError") is True, "Non-JSON success in inspection stream")
+        return {"error": text}
+    require(isinstance(body, dict), "Inspection tool body is not an object")
+    require(not result.get("isError") or "error" in body, "Tool error arrived without an explicit refusal")
+    return body
 
 
 def data(reply, *, state=None):
@@ -366,7 +369,7 @@ async def inspect(wire, journal, source, program, lines):
     require(not mismatches, f"Stopped coordinates or excerpts disagree with the fixture: {mismatches}")
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, source, lines, *, controlled=None):
+async def observe(side, entry, adapter, environment, cwd, out, program, source, lines, *, controlled=None, exercise=inspect):
     family = Family()
     journal = Journal(cwd, uuid4().hex, family, program)
     args = ["--legacy-compat"] if side == "candidate" else []
@@ -379,6 +382,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
                                                    stderr=stderr, limit=4 * 1024 * 1024)
         wire = InspectionWire(proc)
         failure, eof, forced = None, False, False
+        scenario = None
         try:
             init = await wire.request("initialize", {"protocolVersion": PROTOCOL,
                                       "clientInfo": {"name": "native-inspection", "version": "1"}, "capabilities": {}})
@@ -387,7 +391,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
             family.sample()
             family.begin()
             if controlled is None:
-                await inspect(wire, journal, source, program, lines)
+                scenario = await exercise(wire, journal, source, program, lines)
             else:
                 await controlled.capture(wire, family, program)
         except (ValueError, KeyError, TypeError, TimeoutError, OSError) as exc:
@@ -418,7 +422,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
                 save(out / "controlled-observations.json", {"adapterBirth": controlled.adapter_birth, "replies": controlled.observed})
             save(out / "observation.json", {"side": side, "peer": str(entry), "arguments": args,
                  "calls": wire.calls, "target": journal.target, "nonce": journal.nonce, "eof": eof,
-                 "forced": forced, "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure})
+                 "forced": forced, "peerExit": proc.returncode, "cleanup": cleanup, "failure": failure,
+                 **({"scenario": scenario} if scenario is not None else {})})
     require(failure is None, f"{side} inspection reached a real difference or failed: {failure}")
     fixture_proved = (journal.target is not None if controlled is None
                       else controlled.adapter_birth is not None and not family.current_targets())
@@ -431,6 +436,7 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
                             for row in cleanup["observed"]), "Native inspection did not stay on the standalone route")
     if controlled is None:
         journal.rows(closed=True)
+    return scenario
 
 
 async def capture_controlled(root, inputs, evidence, *, prompt_step=False):
