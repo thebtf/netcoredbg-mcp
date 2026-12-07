@@ -27,7 +27,8 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         current = null;
         readScope = null;
         searchRootId = null;
-        refusal = ResolveSearchRoot(scope, GridSelectorText(arguments, "root_id"), pid, windows, out var root, out error,
+        var rootId = GridSelectorText(arguments, "root_id");
+        refusal = ResolveSearchRoot(scope, rootId, pid, windows, out var root, out error,
             releasedFocusError: true);
         if (refusal is not null || error is not null) return null;
         var type = NativeUiGridContract.Text(arguments, "control_type") ?? "DataGrid";
@@ -61,7 +62,10 @@ internal static partial class NativeUiLegacyDiscoveryCommand
         var originalScope = NativeUiInvokeCommand.ReadRuntimeId(root);
         searchRootId = originalScope;
         bool OtherRoot(AutomationElement element) => !boundary.IsContentOfRoot(element);
+        var windowIsSearchRoot = ReferenceEquals(root, scope.Root);
         current = () => NativeUiInvokeCommand.ReadRuntimeId(root).AsSpan().SequenceEqual(originalScope) &&
+            (!forMutation || rootId is null || (windowIsSearchRoot ? MatchesSelectedRootIdentity(root, rootId) :
+                root.Properties.AutomationId.TryGetValue(out var liveRootId) && liveRootId == rootId)) &&
             ScopedDiscoveryXPath.WithinRoot(root, scope.Root, pid, OtherRoot) &&
             ScopedDiscoveryXPath.WithinRoot(grid, root, pid, OtherRoot) &&
             NativeUiInvokeCommand.ReadRuntimeId(grid).AsSpan().SequenceEqual(runtimeId) &&

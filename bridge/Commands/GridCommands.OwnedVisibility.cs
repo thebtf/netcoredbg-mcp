@@ -23,7 +23,9 @@ public static partial class GridCommands
         Func<bool> gridCurrent, JsonObject request) => EnsureOwnedVisible(grid, newScope, gridCurrent, request, null, out _, out _);
 
     private static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
-        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow)
+        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow,
+        bool allowMovement = true, Func<bool>? connected = null, bool alignRevealedRow = false,
+        Func<OwnedRowBinding, bool>? confirmInitialClip = null)
     {
         dispatched = false;
         visibleRow = null;
@@ -70,7 +72,7 @@ public static partial class GridCommands
                 RequireOwnedRowBinding(prepared, matches[0], gridId, newScope());
                 RequireCurrent();
             }
-            if (matches.Count == 1 && OwnedVisibilityIntersects(grid, matches[0].Element))
+            if (confirmInitialClip is null && matches.Count == 1 && OwnedVisibilityIntersects(grid, matches[0].Element))
             {
                 var binding = prepared ?? PinOwnedRow(matches[0], gridId, newScope(), rowIndex);
                 var current = RefreshTarget(binding);
@@ -89,14 +91,19 @@ public static partial class GridCommands
             }
 
             Dictionary<string, OwnedVisibilitySelection>? selection = null;
-            var scan = Search("current", 0);
+            if (!allowMovement) return OwnedRowNotVisible(rowIndex, rowKey);
+            var scan = confirmInitialClip is not null
+                ? new RowSearchResult(matches[0], null, new JsonArray())
+                : Search("current", 0);
             if (scan.Match is null && scan.Blocked is null)
                 scan = ScanForRowWithBoundedScroll(grid, rowIndex, rowKey, maxScrolls, Search, MoveViewport);
             RequireCurrent();
-            if (scan.Blocked is not null)
-                return scan.Blocked;
             if (scan.Match is not { } found)
-                return EnsureVisibleScanMiss(rowIndex, rowKey, maxScrolls, scan.Attempts);
+            {
+                var refusal = scan.Blocked ?? EnsureVisibleScanMiss(rowIndex, rowKey, maxScrolls, scan.Attempts);
+                return attempted && NativeUiGridContract.IsGesture(NativeUiGridContract.Text(request, "action"))
+                    ? AttachOwnedVisibilityDelta(refusal, before, CompactOwnedVisibility(view, identity)) : refusal;
+            }
 
             // The released bridge scans by index or key, but the public resolver confirms by index when supplied.
             // A key-only hit cannot authorize scrolling the matched row into view or selecting it.
@@ -112,7 +119,10 @@ public static partial class GridCommands
             RowMatch ConfirmTarget() => RefreshTarget(targetBinding);
             var target = attempted ? ConfirmAfterEffect(ConfirmTarget) : ConfirmTarget();
             phase = "scroll_item_pattern";
-            var usedScrollItem = !OwnedVisibilityIntersects(grid, target.Element) && target.Element.Patterns.ScrollItem.TryGetPattern(out _);
+            // Focus on a clipped WPF cell can scroll the row between the two mouse downs.
+            var usedScrollItem = confirmInitialClip is not null ||
+                (alignRevealedRow || !OwnedVisibilityIntersects(grid, target.Element)) &&
+                target.Element.Patterns.ScrollItem.TryGetPattern(out _);
             if (usedScrollItem)
             {
                 ObserveSelection();
@@ -121,6 +131,9 @@ public static partial class GridCommands
                 phase = "scroll_item_pattern";
                 if (!target.Element.Patterns.ScrollItem.TryGetPattern(out var item))
                     throw new OwnedVisibilityEvidenceException("scroll_item_pattern_unavailable");
+                if (confirmInitialClip is not null &&
+                    !confirmInitialClip(new OwnedRowBinding(target, targetBinding.Id, targetBinding.LogicalIndex)))
+                    throw new OwnedVisibilityEvidenceException("original_viewport_clip_changed");
                 Dispatch("scroll_item", item.ScrollIntoView);
             }
 
@@ -186,7 +199,8 @@ public static partial class GridCommands
             {
                 phase = "scan_matches";
                 RequireCurrent();
-                var candidates = MatchOwnedVisibilityRows(view, rowIndex, rowKey, identity, includeKey: true);
+                var candidates = MatchOwnedVisibilityRows(view, rowIndex, rowKey, identity,
+                    includeKey: !NativeUiGridContract.IsGesture(NativeUiGridContract.Text(request, "action")));
                 var attempt = ScanAttempt(grid, scanPhase, step, view.Rows.Length,
                     view.Rows.Length == 0 ? null : view.Rows[0].Row,
                     view.Rows.Length == 0 ? null : view.Rows[^1].Row, candidates);
@@ -218,11 +232,13 @@ public static partial class GridCommands
             void Dispatch(string effect, Action invoke)
             {
                 phase = "dispatch";
-                RequireCurrent();
-                attempted = true;
-                lastEffect = effect;
-                confirmationRead = 0;
-                invoke();
+                if (!TryDispatchOwnedViewport(gridCurrent, connected, () =>
+                {
+                    attempted = true;
+                    lastEffect = effect;
+                    confirmationRead = 0;
+                    invoke();
+                })) throw new OwnedVisibilityEvidenceException("grid_not_current");
                 if (settleMs > 0)
                     Thread.Sleep(settleMs);
             }
@@ -315,6 +331,13 @@ public static partial class GridCommands
         {
             dispatched = attempted;
         }
+    }
+
+    private static bool TryDispatchOwnedViewport(Func<bool> gridCurrent, Func<bool>? connected, Action invoke)
+    {
+        if (!gridCurrent() || connected?.Invoke() == false) return false;
+        invoke();
+        return true;
     }
 
     private static JsonObject? ResolveOwnedVisibleRow(AutomationElement grid, GridReadScope scope, JsonObject request,

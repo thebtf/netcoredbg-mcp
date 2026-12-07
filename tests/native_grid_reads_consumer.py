@@ -262,8 +262,10 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, incl
     if side == "candidate":
         for action in ("click_row", "right_click_row", "double_click_row"):
             refusal = await call(wire, TOOL, {"action": action, "automation_id": GRID, "row_index": 120,
-                                "start_index": 0, "end_index": 0, "ensure_visible": True})
-            action_body(refusal, action, action, "BLOCKED")
+                                "ensure_visible": False})
+            blocked = action_body(refusal, action, action, "BLOCKED")
+            require(blocked.get("reason") == "grid row is not visible" and blocked.get("action_skipped") is True,
+                    f"{action}: expected an offscreen refusal without reveal: {blocked}")
 
     foreign_after = await decoy.bracket()
     witness_log(decoy_dir, "after-grid-reads", foreign_after[1], next_request=wire.next_id)

@@ -44,8 +44,8 @@ internal static class NativeUiGridContract
     internal static TimeSpan? RowActionBudget(JsonObject arguments)
     {
         var action = Text(arguments, "action");
-        if (action is not ("ensure_visible" or "select_row")) return null;
-        if (action == "select_row" && arguments["ensure_visible"]?.GetValue<bool>() != true)
+        if (action is not ("ensure_visible" or "select_row") && !IsGesture(action)) return null;
+        if (action != "ensure_visible" && arguments["ensure_visible"]?.GetValue<bool>() != true)
             return TimeSpan.FromSeconds(15);
         var moves = arguments["max_scrolls"]?.GetValue<int>() ?? DefaultMaxScrolls;
         var settle = arguments["scroll_settle_ms"]?.GetValue<int>() ?? DefaultScrollSettleMs;
@@ -166,13 +166,14 @@ internal static class NativeUiGridContract
         long? maxScrolls, long? scrollSettle)
     {
         var canonical = CanonicalAction(action);
+        var gesture = IsGesture(canonical);
         var observation = new JsonObject { ["action"] = canonical };
         foreach (var key in new[] { "automation_id", "name", "control_type", "root_id" })
             if (Text(args, key) is { Length: > 0 } text) observation[key] = text;
         // ResolveGrid never applies XPath. It counts for the public selector check but does not narrow the grid search.
-        if ((canonical is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && args["columns"] is { } columns)
+        if ((gesture || canonical is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && args["columns"] is { } columns)
             observation["columns"] = columns.DeepClone();
-        if ((canonical is "get_state" or "viewport" or "ensure_visible" or "select_row") && args["identity"] is { } identity)
+        if ((gesture || canonical is "get_state" or "viewport" or "ensure_visible" or "select_row") && args["identity"] is { } identity)
             observation["identity"] = identity.DeepClone();
         if (canonical == "viewport")
         {
@@ -182,13 +183,15 @@ internal static class NativeUiGridContract
                 flag.TryGetValue<bool>(out var required) && required)
                 observation["expect"] = new JsonObject { [ViewportExpectation] = true };
         }
-        if (canonical is "ensure_visible" or "select_row")
+        if (gesture || canonical is "ensure_visible" or "select_row")
         {
+            if (gesture && Text(args, "column") is { } column && !string.IsNullOrWhiteSpace(column))
+                observation["column"] = column;
             if (rowIndex is long index) observation["row_index"] = (int)index;
             if (Text(args, "row_key") is { } key) observation["row_key"] = key;
             if (maxScrolls is long max) observation["max_scrolls"] = (int)Math.Clamp(max, 0, MaximumScrolls);
             if (scrollSettle is long settle) observation["scroll_settle_ms"] = (int)Math.Clamp(settle, 0, MaximumScrollSettleMs);
-            if (canonical == "select_row" && args["ensure_visible"] is JsonValue flag && flag.TryGetValue<bool>(out var reveal) && reveal)
+            if ((gesture || canonical == "select_row") && args["ensure_visible"] is JsonValue flag && flag.TryGetValue<bool>(out var reveal) && reveal)
                 observation["ensure_visible"] = true;
         }
         if (canonical is "assert_range" or "select_range")
@@ -202,7 +205,9 @@ internal static class NativeUiGridContract
     internal static bool IsReadObservation(JsonObject arguments) =>
         Text(arguments, "action") is { } action && IsReadAction(action) && ValidProviderArguments(arguments, action);
 
-    private static bool IsWriteAction(string action) => action is "select_range" or "ensure_visible" or "select_row";
+    internal static bool IsGesture(string? action) => action is "click_row" or "right_click_row" or "double_click_row";
+
+    private static bool IsWriteAction(string action) => IsGesture(action) || action is "select_range" or "ensure_visible" or "select_row";
 
     private static bool HasEffectiveWriteSelector(JsonObject args) => string.IsNullOrEmpty(Text(args, "xpath")) &&
         (!string.IsNullOrWhiteSpace(Text(args, "automation_id")) || !string.IsNullOrWhiteSpace(Text(args, "name")) ||
@@ -215,6 +220,9 @@ internal static class NativeUiGridContract
             "select_range" => UiActionKind.GridRange,
             "ensure_visible" => UiActionKind.GridVisibility,
             "select_row" => UiActionKind.GridSingle,
+            "click_row" => UiActionKind.GridClick,
+            "right_click_row" => UiActionKind.GridRightClick,
+            "double_click_row" => UiActionKind.GridDoubleClick,
             _ => default,
         };
         return NativeUiActionContract.IsGridAction(kind) && HasEffectiveWriteSelector(arguments) &&
@@ -225,27 +233,114 @@ internal static class NativeUiGridContract
     {
         if (action is ("assert_range" or "select_range") && (!TryIndex(arguments["start_index"], out var start) ||
             !TryIndex(arguments["end_index"], out var end) || start < 0 || end < start)) return false;
-        var byRow = action is "ensure_visible" or "select_row";
+        var gesture = IsGesture(action);
+        var byRow = gesture || action is "ensure_visible" or "select_row";
         if (byRow && arguments["row_index"] is null && string.IsNullOrEmpty(Text(arguments, "row_key"))) return false;
         return arguments.All(pair => pair.Key switch
         {
             "action" => true,
             "automation_id" or "name" or "control_type" or "root_id" =>
                 pair.Value is JsonValue value && value.TryGetValue<string>(out var text) && text.Length != 0,
-            "columns" => (action is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && pair.Value is JsonArray columns &&
+            "column" => gesture && pair.Value is JsonValue cell && cell.TryGetValue<string>(out var columnName) && !string.IsNullOrWhiteSpace(columnName),
+            "columns" => (gesture || action is "snapshot" or "selected_rows" or "get_state" or "select_range" or "ensure_visible" or "select_row") && pair.Value is JsonArray columns &&
                 columns.All(static column => column is JsonValue item && item.TryGetValue<string>(out _)),
             "identity" => (byRow || action is "get_state" or "viewport") && pair.Value is JsonObject,
             "row_index" => byRow && TryIndex(pair.Value, out var row) && row >= 0,
             "row_key" => byRow && pair.Value is JsonValue key && key.TryGetValue<string>(out _),
             "max_scrolls" => byRow && TryIndex(pair.Value, out var maximum) && maximum is >= 0 and <= MaximumScrolls,
             "scroll_settle_ms" => byRow && TryIndex(pair.Value, out var settle) && settle is >= 0 and <= MaximumScrollSettleMs,
-            "ensure_visible" => action == "select_row" && pair.Value is JsonValue reveal && reveal.TryGetValue<bool>(out var revealRow) && revealRow,
+            "ensure_visible" => (gesture || action == "select_row") && pair.Value is JsonValue reveal && reveal.TryGetValue<bool>(out var revealRow) && revealRow,
             "phase" or "probe_name" => action == "viewport" && pair.Value is JsonValue textValue && textValue.TryGetValue<string>(out _),
             "expect" => action == "viewport" && pair.Value is JsonObject { Count: 1 } expected &&
                 expected[ViewportExpectation] is JsonValue requested && requested.TryGetValue<bool>(out var preserve) && preserve,
             "start_index" or "end_index" => action is "assert_range" or "select_range",
             _ => false,
         });
+    }
+
+    internal const string RevealReady = "reveal_ready";
+    internal const string RevealCommit = "reveal_grid_row";
+    internal const string RowWitness = "row_witness";
+    internal const string RevealWitness = "reveal_witness";
+
+    internal static string Digest(JsonNode value) => Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value.ToJsonString())));
+
+    internal static bool ValidGestureWitness(JsonObject witness, JsonObject request, bool reveal)
+    {
+        if (request["selector"] is not JsonObject selector || request["expectedTarget"] is not JsonObject target ||
+            Text(witness, "gesture") != Text(selector, "action") || !Number(witness["selectedHwnd"], out var hwnd) || hwnd <= 0 ||
+            !JsonNode.DeepEquals(witness["selectedHwnd"], request["hwnd"]) ||
+            !JsonNode.DeepEquals(witness["rootRuntimeId"], target["rootRuntimeId"]) || !Id(witness["rootRuntimeId"]) ||
+            !Id(witness["searchRootRuntimeId"]) || !Id(witness["gridRuntimeId"])) return false;
+        if (reveal)
+            return witness.Count == 6 && selector["ensure_visible"]?.GetValue<bool>() == true &&
+                Text(witness, "lookupDigest") == Digest(selector);
+        if (witness.Count != (witness.ContainsKey("logicalIndex") ? 16 : 15) || !Id(witness["rowRuntimeId"]) ||
+            !Id(witness["hitRuntimeId"]) || !Number(witness["receiverHwnd"], out var receiver) || receiver <= 0 ||
+            !Index(witness["visibleOrdinal"]) || !Index(witness["dpi"], 1) ||
+            Text(witness, "rowIdentityDigest") is not { Length: 64 } digest || !digest.All(Uri.IsHexDigit) ||
+            witness.ContainsKey("logicalIndex") && !Index(witness["logicalIndex"]) ||
+            selector["row_index"] is { } requestedIndex && !JsonNode.DeepEquals(requestedIndex, witness["logicalIndex"]) ||
+            witness["point"] is not JsonObject { Count: 2 } point || !Coordinate(point["x"], out var x) || !Coordinate(point["y"], out var y) ||
+            !Inside(witness["targetBounds"], x, y) || !Inside(witness["windowBounds"], x, y) ||
+            !witness.ContainsKey("column")) return false;
+        var column = Text(selector, "column");
+        var doubleClick = Text(selector, "action") == "double_click_row";
+        if (!doubleClick && column is null) return witness["column"] is null;
+        return witness["column"] is JsonObject { Count: 4 } cell && cell.ContainsKey("requested") &&
+            JsonNode.DeepEquals(cell["requested"], selector["column"]) &&
+            Text(cell, "actual") is { Length: > 0 } actual && (column is null || actual == column) &&
+            Index(cell["gridColumn"]) && Id(cell["cellRuntimeId"]) &&
+            (!doubleClick || AtInteriorCenter((JsonObject)witness["targetBounds"]!, x, y));
+
+        static bool Id(JsonNode? node) => NativeUiActionContract.ReadPreparedRuntimeId(node).Length != 0;
+        static bool Number(JsonNode? node, out long n) { n = 0; return node is JsonValue value && value.TryGetValue(out n); }
+        static bool Coordinate(JsonNode? node, out int n) { n = 0; return node is JsonValue value && value.TryGetValue(out n); }
+        static bool Index(JsonNode? node, int minimum = 0) => Coordinate(node, out var n) && n >= minimum;
+        static bool Inside(JsonNode? node, int x, int y) => node is JsonObject { Count: 4 } rect &&
+            Coordinate(rect["left"], out var l) && Coordinate(rect["top"], out var t) &&
+            Coordinate(rect["right"], out var r) && Coordinate(rect["bottom"], out var b) && x >= l && x < r && y >= t && y < b;
+        static bool AtInteriorCenter(JsonObject rect, int x, int y)
+        {
+            var left = rect["left"]!.GetValue<int>();
+            var top = rect["top"]!.GetValue<int>();
+            var width = (long)rect["right"]!.GetValue<int>() - left;
+            var height = (long)rect["bottom"]!.GetValue<int>() - top;
+            return width >= 4 && height >= 4 && x == left + width / 2 && y == top + height / 2;
+        }
+    }
+
+    internal static string GestureIdentityDigest(JsonObject row)
+    {
+        var semantics = new JsonObject();
+        foreach (var key in new[] { "automation_id", "name", "control_type", "cells", "cell_values" })
+            semantics[key] = row[key]?.DeepClone();
+        return Digest(semantics);
+    }
+
+    internal static bool MatchesGestureResult(JsonObject witness, JsonObject result)
+    {
+        if (Text(result, "status") != "PASS" || result["clicked"]?.GetValue<bool>() != true ||
+            !JsonNode.DeepEquals(result["row_index"], witness["visibleOrdinal"]) ||
+            result["row"] is not JsonObject row || !JsonNode.DeepEquals(row["index"], witness["visibleOrdinal"]) ||
+            GestureIdentityDigest(row) != Text(witness, "rowIdentityDigest") ||
+            result["resolved_row"] is not JsonObject resolved || !JsonNode.DeepEquals(resolved["row_index"], witness["logicalIndex"]) ||
+            result["click_result"] is not JsonObject { Count: 3 } click || witness["point"] is not JsonObject point ||
+            !JsonNode.DeepEquals(result["x"], point["x"]) || !JsonNode.DeepEquals(result["y"], point["y"]) ||
+            !JsonNode.DeepEquals(click["x"], point["x"]) || !JsonNode.DeepEquals(click["y"], point["y"]) ||
+            !JsonNode.DeepEquals(result["column"], witness["column"]?["requested"]) ||
+            !JsonNode.DeepEquals(result["actual_column"], witness["column"]?["requested"] is null ? null : witness["column"]?["actual"])) return false;
+        return Text(witness, "gesture") switch
+        {
+            "click_row" => click["clicked"]?.GetValue<bool>() == true,
+            "right_click_row" => Text(result, "click_kind") == "right" &&
+                result["right_clicked"]?.GetValue<bool>() == true && click["rightClicked"]?.GetValue<bool>() == true,
+            "double_click_row" => Text(result, "click_kind") == "double" &&
+                result["double_clicked"]?.GetValue<bool>() == true && click["doubleClicked"]?.GetValue<bool>() == true &&
+                result["pointer_submitted"]?.GetValue<bool>() == true && result["application_delivery_confirmed"]?.GetValue<bool>() == false,
+            _ => false,
+        };
     }
 
     internal static JsonObject Project(JsonObject data, string action)

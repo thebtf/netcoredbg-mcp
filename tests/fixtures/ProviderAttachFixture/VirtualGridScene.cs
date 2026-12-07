@@ -11,7 +11,7 @@ using System.Windows.Media;
 
 namespace ProviderAttachFixture;
 
-internal sealed class VirtualGridScene
+internal sealed partial class VirtualGridScene
 {
     private const string GridAutomationId = "DiscoveryVirtualGrid";
     private const string ScopeAutomationId = "DiscoveryVirtualGridScope";
@@ -95,6 +95,7 @@ internal sealed class VirtualGridScene
                 observation["writeFenceReplacementApplied"] = _writeFenceReplacementApplied;
             }
         }
+        if (_observeGestures) observation["gestures"] = ObserveGestures();
         if (_observeDetachedSelection)
         {
             observation["selectedOrderIds"] = new JsonArray(_grid.SelectedItems.Cast<GridRow>()
@@ -392,6 +393,7 @@ internal sealed class VirtualGridScene
                 }
             };
         }
+        if (_observeGestures) BindGestures(grid, rows);
         return (grid, rows);
     }
 

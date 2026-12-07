@@ -69,15 +69,26 @@ def fixture_runtime(installed_dotnet, directory, *, major=8):
 
 
 def installed_entry(host, env, fixture, expected_bridge, output):
-    setup = subprocess.run(
-        [host, "--legacy-compat", "--setup"],
-        cwd=fixture.parent,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    retain_exit = os.environ.get("PARITY_MODE") == "grid-row-gestures"
+    exit_path = output.with_name(output.stem + "-exit.json")
+    try:
+        setup = subprocess.run(
+            [host, "--legacy-compat", "--setup"],
+            cwd=fixture.parent,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if retain_exit:
+            save(exit_path, {"exitCode": None, "timeout": True,
+                "stdoutHex": (exc.stdout or b"").hex(), "stderrHex": (exc.stderr or b"").hex()})
+        raise
+    if retain_exit:
+        save(exit_path, {"exitCode": setup.returncode, "timeout": False,
+            "stdoutHex": setup.stdout.hex(), "stderrHex": setup.stderr.hex()})
     require(
         setup.returncode == 0,
         f"native setup failed: {setup.stderr.decode(errors='replace')[-800:]}",

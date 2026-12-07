@@ -41,6 +41,7 @@ internal sealed class DiscoveryScene
     private int _decoyStateChanges;
     private bool? _physicalActivationAllowed;
     private HostedForegroundGuard? _foregroundGuard;
+    private FileDialogScene? _fileDialogs;
 
     private string _rejectionReason = string.Empty;
 
@@ -70,6 +71,8 @@ internal sealed class DiscoveryScene
         _directory = directory;
         _virtualGridEnabled = Environment.GetEnvironmentVariable(DiscoveryContract.VirtualGridVariable) == "1";
         if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS") == "1") _keyboard = new KeyboardScene();
+        if (Environment.GetEnvironmentVariable(VirtualGridScene.GestureProfile) == "1")
+            _pointer = new PointerScene();
         if (decoy)
         {
             _decoy = new DecoySceneState();
@@ -114,12 +117,15 @@ internal sealed class DiscoveryScene
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1") _main.ShowActivated = false;
             _main.Show();
             _main.UpdateLayout();
+            _virtualGrid?.SeedGestureSelection();
             if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY") == "1")
                 _keyboard?.ShowOwnedSibling(_main);
             _focus?.Start(_main);
             _theme?.Start(_main);
         }
 
+        if (Environment.GetEnvironmentVariable(FileDialogContract.EnableVariable) == "1")
+            _fileDialogs = new FileDialogScene(_main, _directory, decoy, OpenPopup, () => _popup);
         _timer.Start();
         Publish(force: true);
     }
@@ -145,7 +151,7 @@ internal sealed class DiscoveryScene
         if (role == "main" && _pointer is not null)
         {
             if (_literalPromptGrid) _promptGrid = new PromptGridScene(content, _pointer);
-            else _pointer.AddControls(content);
+            else if (_pointerWriter is not null) _pointer.AddControls(content);
         }
         if (role == "main") _keyboard?.AddControls(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
@@ -459,7 +465,7 @@ internal sealed class DiscoveryScene
         switch (command.Action)
         {
             case DiscoveryContract.RenamePointerReceiver or DiscoveryContract.PointerSample or DiscoveryContract.PointerMinimize
-                when _pointer is not null && _main is { IsVisible: true }:
+                when _pointer is not null && _pointerWriter is not null && _main is { IsVisible: true }:
                 bool minimizedClick = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_MINIMIZED_CLICK") == "1";
                 if (command.Action == DiscoveryContract.PointerMinimize)
                 {
@@ -547,6 +553,14 @@ internal sealed class DiscoveryScene
                 _patterns.ExpandBranch();
                 _otherPatterns.ExpandBranch();
                 return true;
+            case DiscoveryContract.CloseVirtualGridMenu:
+                return _virtualGrid?.CloseGestureMenu() == true || Refuse("no open grid menu");
+            case DiscoveryContract.ReplaceVirtualGridCell:
+                return _virtualGrid?.ReplaceGestureColumn() == true || Refuse("no original gesture column");
+            case DiscoveryContract.ResetVirtualGridGestureViewport:
+                return _virtualGrid?.ResetGestureViewport() == true || Refuse("no gesture viewport");
+            case DiscoveryContract.ClipVirtualGridGestureViewport:
+                return _virtualGrid?.ClipGestureViewport() == true || Refuse("no realized Grid row to clip");
             case DiscoveryContract.VirtualGridSample:
                 return _virtualGrid is not null || Refuse("virtual grid scene not enabled");
             case DiscoveryContract.SelectVirtualGridViewportRow:
@@ -744,6 +758,14 @@ internal sealed class DiscoveryScene
         _exitRequested = true;
         _foregroundGuard?.End("exit");
         _timer.Stop();
+        if (_fileDialogs is not null)
+            _fileDialogs.StopThen(FinishExit);
+        else
+            FinishExit();
+    }
+
+    private void FinishExit()
+    {
         _popup?.Close();
         _modal?.Close();
         _focus?.CloseRemainingWindow();
@@ -803,7 +825,7 @@ internal sealed class DiscoveryScene
             if (_virtualGrid is not null) snapshot["virtualGrid"] = _virtualGrid.Observe();
             if (_pointer is not null)
             {
-                var witness = _pointer.Snapshot();
+                var witness = _pointer.Snapshot(includeOrigin: _virtualGrid?.ObservesGestures == true);
                 witness["seq"] = snapshot["seq"]!.DeepClone();
                 snapshot["pointer"] = witness;
                 snapshot["activationAllowed"] = _physicalActivationAllowed;
@@ -901,6 +923,12 @@ internal sealed class DiscoveryScene
             var pointer = _pointer.Snapshot();
             pointer["seq"] = _sequence;
             observation["pointer"] = pointer;
+        }
+        else if (_virtualGrid?.ObservesGestures == true && _pointer is not null)
+        {
+            var witness = _pointer.Snapshot(includeOrigin: true);
+            witness["seq"] = _sequence;
+            observation["pointer"] = witness;
         }
         if (_theme is not null) observation["theme"] = _theme.Observation();
         if (_keyboard is not null) observation["keyboard"] = _keyboard.Snapshot();
