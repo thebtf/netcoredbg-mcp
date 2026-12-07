@@ -149,6 +149,7 @@ internal static partial class Program
                 return args.ContainsKey("event") && args.All(p => p.Key is "event" or "mode" && p.Value.ValueKind == JsonValueKind.String);
             if (name == NativeKeySequence.Tool) return NativeKeySequence.HasPublicShape(args);
             if (name == NativePhysicalClick.Tool) return NativePhysicalClick.TryReadArguments(args, out _);
+            if (name == NativePhysicalClick.DragTool) return NativePhysicalClick.ValidDragArguments(args);
             if (name == NativePhysicalClick.AnnotatedTool) return NativePhysicalClick.TryReadAnnotatedArguments(args, out _, out _);
             if (name == NativeProviderScroll.Tool) return NativeProviderScroll.TryReadArguments(args, out _);
             if (name == "ui_clipboard_read") return args.Count == 0;
@@ -1107,7 +1108,9 @@ internal static partial class Program
                 ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, scope.Retirement)
                 : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var deadline = name == "ui_wait_for" && args.TryGetValue("timeout", out var timeout)
-                ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30) : 15;
+                ? 15 + Math.Clamp(timeout.GetDouble(), 0.5, 30)
+                : name == NativePhysicalClick.DragTool && args.TryGetValue("speed_ms", out var duration)
+                    ? 15 + duration.GetInt32() / 1000d : 15;
             if (name != "ui_monitor_wait") cancellation.CancelAfter(TimeSpan.FromSeconds(deadline));
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
             bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
@@ -1180,6 +1183,28 @@ internal static partial class Program
                         "blocked" when reply["data"] is JsonObject body => LegacyResponse(body, state),
                         "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain, state),
                         _ => LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state),
+                    };
+                }
+                if (name == NativePhysicalClick.DragTool)
+                {
+                    if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (slot.LegacyStealthEffective) return LegacyError(NativePhysicalClick.StealthRefusal(name), state);
+                    await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
+                    var chosen = scope.WindowExplicitlySelected ? scope.Window : scope.InitialStateWindow?.Window;
+                    var cache = scope.GestureCache is { } dragCache && JsonNode.DeepEquals(chosen, dragCache.Window)
+                        ? dragCache.Entries : null;
+                    if (NativePhysicalClick.PrepareDragArguments(args, cache) is not { } prepared)
+                        return LegacyError("Drag endpoints are not verified. For AutomationIds, refresh the selected window tree first.", state);
+                    var reply = await binding.ChangeControlAsync(name, prepared,
+                        scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,
+                        handoff: null, cancellation.Token).ConfigureAwait(false);
+                    var message = (string?)reply["message"];
+                    return (string?)reply["status"] switch
+                    {
+                        "complete" when Current() && reply["data"] is JsonObject dragged => RememberUiAction(LegacyResponse(dragged, state)),
+                        "complete" or "unknown" => RememberUiAction(
+                            LegacyUncertainError(message ?? NativePhysicalClick.DragUnknown, state), message ?? NativePhysicalClick.DragUnknown),
+                        _ => LegacyError(message ?? NativePhysicalClick.DragRefused, state),
                     };
                 }
                 if (NativePhysicalClick.IsTool(name))
