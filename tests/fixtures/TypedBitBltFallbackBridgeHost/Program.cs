@@ -14,15 +14,25 @@ internal static class Program
 {
     private const string TraceFileEnvironmentVariable = "NETCOREDBG_TYPED_BITBLT_TRACE_FILE";
 
-    private static void Main()
+    private const string ControlledNullPrimaryEnvironmentVariable = "NETCOREDBG_TYPED_BITBLT_CONTROLLED_NULL_PRIMARY";
+
+    private static async Task Main(string[] args)
     {
         var traceFile = Environment.GetEnvironmentVariable(TraceFileEnvironmentVariable);
         if (string.IsNullOrWhiteSpace(traceFile))
             throw new InvalidOperationException($"Missing {TraceFileEnvironmentVariable}.");
         WriteIdentity(traceFile);
 
+        var controlledNullPrimary = args.Length > 0 && args[0] == "--native-scene-pipe" &&
+            Environment.GetEnvironmentVariable(ControlledNullPrimaryEnvironmentVariable) == "1";
         using var scope = ScreenshotCommands.PushCaptureTransportForTesting(
-            new BlackPrimaryCaptureTransport(traceFile));
+            new TestCaptureTransport(traceFile, controlledNullPrimary));
+        if (controlledNullPrimary)
+        {
+            await FlaUIBridge.Program.Main(args);
+            return;
+        }
+
         try
         {
             FlaUIBridge.Program.RunStdin();
@@ -69,17 +79,17 @@ internal static class Program
             sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant(),
         };
     }
-    private sealed class BlackPrimaryCaptureTransport(string traceFile) : IScreenshotCaptureTransport
+    private sealed class TestCaptureTransport(string traceFile, bool controlledNullPrimary) : IScreenshotCaptureTransport
     {
-        private readonly bool _shortPrimary = string.Equals(
+        private readonly bool _shortPrimary = !controlledNullPrimary && string.Equals(
             Environment.GetEnvironmentVariable("NETCOREDBG_TYPED_BITBLT_PRIMARY_SHAPE"),
             "short",
             StringComparison.Ordinal);
-        private readonly bool _foreignSnapshotProcess = string.Equals(
+        private readonly bool _foreignSnapshotProcess = !controlledNullPrimary && string.Equals(
             Environment.GetEnvironmentVariable("NETCOREDBG_TYPED_BITBLT_SNAPSHOT_PROCESS"),
             "foreign",
             StringComparison.Ordinal);
-        private readonly string? _compositorMode =
+        private readonly string? _compositorMode = controlledNullPrimary ? null :
             Environment.GetEnvironmentVariable("NETCOREDBG_TEST_COMPOSITOR_MODE");
         private readonly NativeScreenshotCaptureTransport _native = new();
         private readonly string _traceFile = Path.GetFullPath(traceFile);
@@ -99,6 +109,12 @@ internal static class Program
 
         public Bitmap? CapturePrintWindow(IntPtr hwnd, int width, int height)
         {
+            if (controlledNullPrimary)
+            {
+                AppendTrace("primary-unavailable-injected");
+                return null;
+            }
+
             if (_compositorMode is not null)
                 AppendTrace("primary");
             using var actual = _native.CapturePrintWindow(hwnd, width, height);

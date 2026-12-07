@@ -6930,6 +6930,20 @@ public sealed class ModernProtocolContractTests
         "get_output", "get_output_tail", "search_output", "output_checkpoint", "output_assert_since");
 
     [Fact]
+    public async Task LegacyCompat_AnnotatedScreenshotCatalog_PreservesReleasedInputWithoutPublishingClick()
+    {
+        var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
+        var released = JsonNode.Parse(await File.ReadAllTextAsync(baseline))?["catalog"]?["tools"]?["ui_take_annotated_screenshot"];
+        await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(
+            ClientProtocolVersion: "2025-11-25", HostArguments: ["--legacy-compat"]));
+        var catalog = ModernMcpProcessDriver.RequireResult(await driver.ListToolsRawAsync(new JsonObject(), new RequestId("annotation-catalog")));
+        var tools = Assert.IsType<JsonArray>(catalog["tools"]);
+        var annotation = Assert.Single(tools, tool => (string?)tool?["name"] == "ui_take_annotated_screenshot");
+        Assert.True(JsonNode.DeepEquals(Assert.IsType<JsonObject>(released?["inputSchema"]), annotation?["inputSchema"]));
+        Assert.DoesNotContain(tools, tool => (string?)tool?["name"] == "ui_click_annotated");
+    }
+
+    [Fact]
     public async Task LegacyCompat_StartDebugCatalog_AcceptsABooleanWithFalseDefault()
     {
         await using var driver = await ModernMcpProcessDriver.StartAsync(new ModernMcpStartOptions(

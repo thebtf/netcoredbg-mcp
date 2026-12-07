@@ -282,6 +282,11 @@ async def fixture_journey(
     require(screenshot_schema["format"]["default"] == "webp"
             and screenshot_schema["max_width"]["default"] == 1568,
             "the installed screenshot defaults differ from the ordinary tool contract")
+    if args.raster_annotations:
+        annotation_schema = tools["ui_take_annotated_screenshot"]["inputSchema"]["properties"]
+        require({key: item["default"] for key, item in annotation_schema.items()}
+                == dict(max_depth=3, interactive_only=True, max_width=1568, format="webp", compact=True),
+                "wrong installed annotation schema")
     if args.raster_geometry:
         for field in ("expected_hwnd", "expected_physical_width", "expected_physical_height"):
             require(screenshot_schema[field]["type"] == ["integer", "null"] and screenshot_schema[field]["default"] is None,
@@ -300,7 +305,8 @@ async def fixture_journey(
             program=str(args.fixture),
             cwd=str(args.fixture.parent),
             env={"PROVIDER_ATTACH_ORACLE_DIR": str(app), "NATIVE_WPF_JOURNEY_ROLE": "target",
-                 **({"NATIVE_WPF_JOURNEY_WIDE": "1"} if args.raster_evidence else {})},
+                 **({"NATIVE_WPF_JOURNEY_WIDE": "1"} if args.raster_evidence else {}),
+                 **({"NATIVE_WPF_JOURNEY_ANNOTATIONS": "1"} if args.raster_annotations else {})},
             pre_build=False,
             stop_at_entry=False,
         )
@@ -317,7 +323,7 @@ async def fixture_journey(
     seen.update(children)
     require(original["invokeCount"] == 0, "fixture did not start at zero")
     selector = {"automation_id": ACTION}
-    if not (args.raster_admission or args.raster_evidence or args.raster_geometry):
+    if not (args.raster_admission or args.raster_evidence or args.raster_geometry or args.raster_annotations):
         found = envelope(await tool_call(wire, "ui_find_element", **selector))["data"]
         require(
             found.get("found") is True
@@ -374,6 +380,8 @@ async def fixture_journey(
             return await raster_evidence_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
         if args.raster_geometry:
             return await raster_geometry_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
+        if args.raster_annotations:
+            return await raster_annotations_journey(wire, app, original, other, target, artifacts, args.evidence, captures)
         raster_paths = set()
         cases = [("default", {}, "WEBP", 1568), ("narrow", {"format": "webp", "max_width": 113}, "WEBP", 113),
                  ("jpeg", {"format": "jpeg", "max_width": 320}, "JPEG", 320),
@@ -625,6 +633,137 @@ async def raster_geometry_journey(wire, original, cover, target, artifacts, size
     return sha
 
 
+def verify_annotation_pixels(data, encoding, size, boxes, *, marked):
+    with Image.open(io.BytesIO(data)) as image:
+        require(image.format == encoding and image.size == size, "wrong annotated image encoding or dimensions")
+        rgb = image.convert("RGB")
+        center = rgb.getpixel((rgb.width // 2, rgb.height // 2))
+        require(max(abs(a - b) for a, b in zip(center, INITIAL, strict=True)) <= 20,
+                "the annotated picture does not show the original fixture")
+        require(not any(color == COVER for color in rgb.getdata()), "capture contains cover pixels")
+
+        def red(x, y):
+            r, g, b = rgb.getpixel((x, y))
+            if encoding == "PNG":
+                return r >= 240 and max(g, b) <= 16
+            # Lossy chroma subsampling mixes a two-pixel red line with its neighbors.
+            return r >= 130 and r - max(g, b) >= 27
+
+        glyphs = []
+        for left, top, right, bottom in boxes:
+            x = (left + right) // 2
+            y = (top + bottom) // 2
+            border = [(x, bottom), (right, y), (left, y)]
+            for px, py in border:
+                require(any(red(px + dx, py + dy) for dx, dy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)))
+                        == marked, f"unexpected box pixels at the independently mapped coordinate {px, py}")
+            if marked:
+                plate = [rgb.getpixel((px, py)) for px in range(left + 2, left + 9)
+                         for py in range(top - 12, top - 2)]
+                threshold = 190 if encoding == "PNG" else 150
+                glyph = tuple(min(color) >= threshold for color in plate)
+                require(any(glyph) and any(c[0] >= 155 and max(c[1:]) <= 95 for c in plate),
+                        f"missing visible number on its red label above {left, top}")
+                glyphs.append(glyph)
+        if marked and encoding == "PNG":
+            require(len(set(glyphs)) == len(boxes), "different element labels drew the same numeral")
+
+
+async def raster_annotations_journey(wire, app, original, cover, target, artifacts, evidence, captures):
+    expected = {ACTION: ("Record fixture action", "Button"),
+                "nativeAnnotationText": ("Annotation text witness", "Text")}
+    files = {}
+
+    async def capture(stage, report, options, encoding, *, marked=True):
+        hwnd, cover_hwnd = int(report["hwnd"]), int(cover["hwnd"])
+        geometry, covered = window_geometry(hwnd, cover_hwnd)
+        bounds, _, dpi = geometry
+        require(covered and bounds["left"] < 0 and report["annotationGeometry"],
+                "the signed-origin annotation fixture is not covered or has no layout witness")
+        width, height = bounds["right"] - bounds["left"], bounds["bottom"] - bounds["top"]
+        output_width = min(options.get("max_width", 1568), width)
+        size = output_width, max(1, height * output_width // width)
+        boxes = [tuple(int((rect[key] - bounds[origin]) * size[axis] / (width, height)[axis])
+                       for key, origin, axis in (("left", "left", 0), ("top", "top", 1),
+                                                 ("right", "left", 0), ("bottom", "top", 1)))
+                 for rect in report["annotationGeometry"].values()]
+        row = {"stage": stage, "requestId": wire.next_id, "window": report, "cover": cover,
+               "geometry": geometry, "mappedBoxes": boxes, "arguments": options}
+        captures.append(row)
+        before = _foreground_hwnd()
+        with foreground_observer() as transitions:
+            result = await tool_call(wire, "ui_take_annotated_screenshot", **options)
+        require(before == _foreground_hwnd() and not transitions, "annotation mutated foreground")
+        require(window_geometry(hwnd, cover_hwnd) == (geometry, True), "annotation changed fixture geometry")
+        require(not result.get("isError") and [b["type"] for b in result["content"]] == ["image", "text"], str(result))
+        image, text = result["content"]
+        meta = json.loads(text["text"])
+        inline = base64.b64decode(image["data"], validate=True)
+        require(image["mimeType"] == "image/webp" and meta["preview_sha256"] == hashlib.sha256(inline).hexdigest()
+                and (meta["width"], meta["height"], meta["preview_width"]) == (*size, size[0])
+                and meta["element_count"] == len(meta["elements"]) and meta["state"] == "running"
+                and meta["method"] == "PrintWindow" and meta["hwnd"] == hwnd and meta["process_id"] == report["pid"]
+                and meta["window_bounds"] == bounds and meta["dpi"] == dpi, "wrong annotation metadata")
+        path, hd = retained_raster(meta["hd_path"], artifacts, encoding)
+        require(path not in files and meta["sha256"] == hashlib.sha256(hd).hexdigest()
+                and meta["format"] == encoding.lower(), "wrong retained annotation bytes or digest")
+        files[path] = meta["sha256"]
+        row.update(hdSha256=meta["sha256"], generation=meta["generation"], foregroundBefore=before,
+                   foregroundAfter=_foreground_hwnd(), foregroundEvents=transitions)
+        if evidence is not None:
+            (evidence / f"{stage}-hd.{encoding.lower()}").write_bytes(hd)
+            (evidence / f"{stage}-inline.webp").write_bytes(inline)
+        verify_annotation_pixels(hd, encoding, size, boxes, marked=marked)
+        verify_annotation_pixels(inline, "WEBP", size, boxes, marked=marked)
+        report_after = await observation(app)
+        require(report_after["hwnd"] == report["hwnd"] and report_after["invokeCount"] == 0
+                and report_after["annotationGeometry"] == report["annotationGeometry"], "annotation mutated the fixture")
+        return meta
+
+    captures.append({"stage": "invalid-annotation-arguments", "requestId": wire.next_id})
+    invalid = envelope(await tool_call(wire, "ui_take_annotated_screenshot", compositor_fallback=True), refused=True)
+    require("argument" in invalid["error"].lower() and not any(artifacts.rglob("*")),
+            "annotation accepted a separate capture route")
+    compact = await capture("compact-default", original, {}, "WEBP")
+    full = await capture("full-reduced", original, {"compact": False, "max_width": 389, "format": "png"}, "PNG")
+    require(compact["generation"] == 1 and full["generation"] == 2, "success did not publish a fresh generation")
+    rows = full["elements"]
+    require([row["id"] for row in rows] == list(range(1, len(rows) + 1))
+            and all(set(row) == {"id", "name", "type", "automationId"} for row in rows), "wrong full index contract")
+    found = {row["automationId"]: (row["name"], row["type"]) for row in rows if row["automationId"] in expected}
+    require(found == expected and [row["automationId"] for row in rows if row["automationId"] in expected]
+            == list(expected), "independently known controls missing or out of order in the index")
+    require(compact["elements"] == [f"{row['id']}: {row['name'] or row['automationId'] or row['type']}" for row in rows],
+            "compact labels or ordering differ from the full index")
+    root = await capture("root-only", original, {"compact": False, "max_depth": 0, "interactive_only": False,
+                                               "format": "jpeg"}, "JPEG", marked=False)
+    require(root["generation"] == 3 and root["element_count"] == 1 and root["elements"][0]["type"] == "Window",
+            "annotation depth does not start at the window root")
+
+    (app / "replace.request").touch()
+    replacement = await next_report(app, lambda r: r["hwnd"] != original["hwnd"])
+    require(replacement["processStartTicks"] == original["processStartTicks"] and replacement["pid"] == target.pid,
+            "fixture replacement did not keep the original process birth")
+    captures.append({"stage": "stale-root", "requestId": wire.next_id, "window": original, "replacement": replacement})
+    refused = envelope(await tool_call(wire, "ui_take_annotated_screenshot"), refused=True)
+    require("generation" not in refused and "hd_path" not in refused
+            and {p: digest(p) for p in artifacts.rglob("*") if p.is_file()} == files,
+            "stale root returned a generation or changed retained files")
+    switched = envelope(await tool_call(wire, "ui_switch_window", name="Provider attach fixture"))["data"]
+    require(switched.get("switched") is True, "fixture replacement was not explicitly selected")
+    fresh = await capture("reselected-fallback", replacement, {"format": "unsupported"}, "WEBP")
+    require(fresh["generation"] == 4 and fresh["elements"] == compact["elements"],
+            "failed capture advanced generation or reselected index drifted")
+    captures.append({"stage": "stop", "requestId": wire.next_id})
+    stopped = envelope(await tool_call(wire, "stop_debug"))
+    require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left annotation files")
+    await asyncio.to_thread(target.wait, 10)
+    captures.append({"stage": "after-stop", "requestId": wire.next_id})
+    after_stop = envelope(await tool_call(wire, "ui_take_annotated_screenshot"), refused=True)
+    require("generation" not in after_stop and not any(artifacts.rglob("*")), "retired capture returned an annotation")
+    return fresh["sha256"]
+
+
 @contextmanager
 def foreground_observer():
     user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -702,6 +841,8 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
     calibration_title = "WPF Smoke Capture Calibration"
     artifacts = root / "artifacts"
     settings = {"evidence": True, "format": "png", "compositor_fallback": True}
+    diagnostic = args.raster_compositor == "diagnostic"
+    bridge_sha = digest(args.bridge.with_name("FlaUIBridge.dll")) if diagnostic else None
 
     async def launch(fixture, env):
         started = envelope(await tool_call(wire, "start_debug", program=str(fixture), cwd=str(fixture.parent),
@@ -774,6 +915,10 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
                 and metadata["alternate_attempts"] == 1
                 and metadata["capture_policy"] == compositor["policy"] == {
                     "status": "ALLOWED", "affinity": 0, "source_api": "GetWindowDisplayAffinity"}, str(metadata))
+        if diagnostic:
+            require(metadata["bridge_assembly"]["sha256"] == bridge_sha
+                    and metadata["fallback_reason"] == "printwindow_failed",
+                    "the frame did not come from the real capture assembly after the controlled primary failure")
         bounds, client, dpi = row["geometry"]
         require(all(metadata["window_bounds"][key] == value for key, value in bounds.items())
                 and all(metadata["client_rect"][key] == value for key, value in client.items())
@@ -856,14 +1001,15 @@ async def raster_compositor_journey(wire, parent, args, root, seen, captures):
     _enable_per_monitor_dpi_coordinates()
     async with unbound_witness(args.fixture, root / "cover", role="cover") as cover:
         cover = {**cover, "hwnd": int(cover["hwnd"])}
-        target, report, _ = await calibration("compositor-protected")
-        require(effective_affinity(report["hwnd"]) == 0x11, "fixture is not protected by Windows")
-        refusal, row = await screenshot("protected-affinity", report, cover, settings)
-        error = envelope(refusal, refused=True)
-        row.update(affinity=0x11, refusal=error)
-        require(error.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
-                and "policy forbids" in error["error"] and not files(), str(error))
-        await stop(target)
+        if not diagnostic:
+            target, report, _ = await calibration("compositor-protected")
+            require(effective_affinity(report["hwnd"]) == 0x11, "fixture is not protected by Windows")
+            refusal, row = await screenshot("protected-affinity", report, cover, settings)
+            error = envelope(refusal, refused=True)
+            row.update(affinity=0x11, refusal=error)
+            require(error.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE"
+                    and "policy forbids" in error["error"] and not files(), str(error))
+            await stop(target)
 
         if args.raster_compositor == "full":
             await verify_printwindow(cover)
@@ -920,6 +1066,15 @@ async def qualify(args: argparse.Namespace) -> dict:
         watched = {args.host, args.bridge, args.debugger, args.fixture.with_suffix(".exe")}
         if args.raster_compositor:
             watched.add(args.calibration_fixture.with_suffix(".exe"))
+        controlled_env = {}
+        if args.raster_compositor == "diagnostic":
+            require(args.bridge.name == "TypedBitBltFallbackBridgeHost.exe", "diagnostic requires the test-only bridge")
+            source = Path(__file__).resolve().parents[1] / "bridge/Commands/ScreenshotCommands.cs"
+            controlled_env = {
+                "NETCOREDBG_TYPED_BITBLT_CONTROLLED_NULL_PRIMARY": "1",
+                "NETCOREDBG_TYPED_BITBLT_TRACE_FILE": str(root / "controlled-primary.log"),
+                "NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256": digest(source),
+            }
         require(not bundle_processes(watched), "bundle processes already present")
         with (root / "host.stderr").open("wb") as diagnostics:
             host = await asyncio.create_subprocess_exec(
@@ -931,6 +1086,7 @@ async def qualify(args: argparse.Namespace) -> dict:
                     "NETCOREDBG_PATH": str(args.debugger),
                     "FLAUI_BRIDGE_PATH": str(args.bridge),
                     "NETCOREDBG_MCP_ARTIFACT_ROOT": str(artifacts),
+                    **controlled_env,
                     **({"NETCOREDBG_SCREENSHOT_MAX_WIDTH": str(IGNORED_SCREENSHOT_DEFAULT_WIDTH),
                         "NETCOREDBG_SCREENSHOT_QUALITY": str(ADMISSION_QUALITY)} if args.raster_admission or args.raster_evidence else {}),
                 },
@@ -965,6 +1121,14 @@ async def qualify(args: argparse.Namespace) -> dict:
             not any(artifacts.rglob("*")) and not any(root.rglob("*.png")),
             "unexpected capture files",
         )
+        if controlled_env:
+            trace = root / "controlled-primary.log"
+            require(trace.read_text(encoding="utf-8").splitlines() == ["primary-unavailable-injected", "compositor"] * 3,
+                    "controlled diagnostic did not observe one primary fault and one real compositor call per request")
+            identity = json.loads(trace.with_suffix(".log.identity.json").read_text(encoding="utf-8"))
+            require(identity["source_identity"] == controlled_env["NETCOREDBG_TYPED_BITBLT_SOURCE_SHA256"]
+                    and identity["bridge_assembly"]["sha256"] == digest(args.bridge.with_name("FlaUIBridge.dll")),
+                    "controlled bridge identity differs from the exact test assembly")
     except BaseException:
         if (root / "host.stderr").exists():
             print(
@@ -979,6 +1143,9 @@ async def qualify(args: argparse.Namespace) -> dict:
                 (args.evidence / "captures.json").write_text(json.dumps(captures), encoding="utf-8")
                 if (root / "host.stderr").is_file():
                     shutil.copyfile(root / "host.stderr", args.evidence / "host.stderr")
+                for name in ("controlled-primary.log", "controlled-primary.log.identity.json"):
+                    if (root / name).is_file():
+                        shutil.copyfile(root / name, args.evidence / name)
         finally:
             shutil.rmtree(root)
     require(not root.exists(), "journey scratch remains")
@@ -991,14 +1158,19 @@ async def qualify(args: argparse.Namespace) -> dict:
         **({"wrong_hwnd_refused": True, "matched_geometry": True, "size_mismatch_preview_only": True,
             "stop_removed_evidence_files": True} if args.raster_geometry else {}),
         **({"guarded_wgc_frames": True, "distinct_frame_geometry": True, "protected_fixture_refused": True,
-            "foreground_unchanged": True} if args.raster_compositor else {}),
+            "foreground_unchanged": True} if args.raster_compositor in ("full", "retry") else {}),
+        **({"real_wgc_frames_diagnostic": True, "controlled_primary_failure": True,
+            "natural_fallback_proven": False} if args.raster_compositor == "diagnostic" else {}),
         **({"printwindow_grade_preserved": True} if args.raster_compositor == "full" else {}),
+        **({"original_window_annotation_pixels": True, "compact_and_full_index": True,
+            "stale_annotation_capture_refused": True, "stop_removed_hd_files": True} if args.raster_annotations else {}),
         **({"stale_capture_refused": True, "decoy_unchanged": True}
-           if not (args.raster_evidence or args.raster_geometry or args.raster_compositor) else {}),
+           if not (args.raster_evidence or args.raster_geometry or args.raster_compositor or args.raster_annotations) else {}),
         **({"capture_before_lookup": True, "explicit_recovery": True, "stop_removed_hd_files": True}
            if args.raster_admission else {}),
         **({"found": True, "invoked_once": True, "post_action_window_pixels": True, "stale_action_refused": True}
-           if not (args.raster_admission or args.raster_evidence or args.raster_geometry or args.raster_compositor) else {}),
+           if not (args.raster_admission or args.raster_evidence or args.raster_geometry or args.raster_compositor
+                   or args.raster_annotations) else {}),
         "clean": True,
         "natural_eof": True,
         "image_sha256": sha,
@@ -1020,9 +1192,12 @@ if __name__ == "__main__":
     branch.add_argument("--raster-admission", action="store_true")
     branch.add_argument("--raster-evidence", action="store_true")
     branch.add_argument("--raster-geometry", action="store_true")
+    branch.add_argument("--raster-annotations", action="store_true")
     branch.add_argument("--raster-compositor", dest="raster_compositor", action="store_const", const="full")
     branch.add_argument("--raster-compositor-retry", dest="raster_compositor", action="store_const", const="retry",
                         help="run only the protected-affinity and guarded WGC cases")
+    branch.add_argument("--raster-compositor-diagnostic", dest="raster_compositor", action="store_const", const="diagnostic",
+                        help="exercise real WGC with a controlled failed primary in a test-only bridge")
     options = parser.parse_args()
     summary = asyncio.run(qualify(options))
     if options.evidence is not None:

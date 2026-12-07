@@ -26,6 +26,8 @@ public partial class MainWindow : Window
     private readonly string? _role;
     private readonly bool _replacementHandled;
     private Border? _marker;
+    private Button? _annotationButton;
+    private TextBlock? _annotationText;
     private TextBox? _readOnlyWitness;
     private bool _replacing;
 
@@ -135,7 +137,23 @@ public partial class MainWindow : Window
         };
         AutomationProperties.SetAutomationId(action, "nativeBindingAction");
         action.Click += RecordAction;
-        _marker.Child = action;
+        if (Environment.GetEnvironmentVariable("NATIVE_WPF_JOURNEY_ANNOTATIONS") == "1")
+        {
+            Left = -96;
+            _annotationButton = action;
+            _annotationText = new TextBlock
+            {
+                Text = "Annotation text witness", Width = 150, Height = 26, Background = Brushes.LightYellow,
+                HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 55, 35, 0),
+            };
+            AutomationProperties.SetAutomationId(_annotationText, "nativeAnnotationText");
+            _marker.Child = new Grid { Children = { action, _annotationText } };
+        }
+        else
+        {
+            _marker.Child = action;
+        }
         Content = _marker;
     }
 
@@ -170,6 +188,13 @@ public partial class MainWindow : Window
         }
     }
 
+    private static object ScreenBounds(FrameworkElement element)
+    {
+        var topLeft = element.PointToScreen(new Point(0, 0));
+        var bottomRight = element.PointToScreen(new Point(element.ActualWidth, element.ActualHeight));
+        return new { left = topLeft.X, top = topLeft.Y, right = bottomRight.X, bottom = bottomRight.Y };
+    }
+
     private void Observe(object? sender, EventArgs e)
     {
         if (_role == "target" && !_replacementHandled && !_replacing &&
@@ -185,6 +210,8 @@ public partial class MainWindow : Window
             processStartTicks = _processStartTicks,
             hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle.ToInt64().ToString(CultureInfo.InvariantCulture),
             invokeCount = _invokeCount,
+            annotationGeometry = _annotationButton is { } button && _annotationText is { } text
+                ? new { button = ScreenBounds(button), text = ScreenBounds(text) } : null,
             sequence = ++_sequence,
             target = _clipboard is null || TargetBox.Text == "initial target" ? TargetBox.Text : "[unexpected field]",
             selectionStart = TargetBox.SelectionStart,

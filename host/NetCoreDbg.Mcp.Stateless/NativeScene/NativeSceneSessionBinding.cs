@@ -327,6 +327,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             }
 
             var compositor = options.Route == ScreenshotRoute.CompositorFallback;
+            var annotation = options.Annotation;
             var request = new JsonObject
             {
                 ["operation"] = compositor ? "prepare_observed_compositor_png" : "prepare_observed_window_png",
@@ -336,7 +337,16 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 ["rootRuntimeId"] = JsonSerializer.SerializeToNode(runtimeId),
                 ["maxWidth"] = MaximumObservedWindowWidth,
             };
-            if (!compositor && (rejectProbablyBlack || options.Evidence)) request["rejectProbablyBlack"] = true;
+            if (!compositor && (rejectProbablyBlack || options.Evidence || annotation.HasValue)) request["rejectProbablyBlack"] = true;
+            if (annotation is { } markOptions)
+            {
+                request["operation"] = "capture_observed_window_png";
+                request["annotation"] = new JsonObject
+                {
+                    ["maxDepth"] = markOptions.MaxDepth,
+                    ["interactiveOnly"] = markOptions.InteractiveOnly,
+                };
+            }
             async Task<JsonObject?> ExchangeCapture(JsonObject frame, CancellationToken token)
             {
                 var reply = await Exchange(frame, token).ConfigureAwait(false);
@@ -345,7 +355,15 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return reply;
             }
 
-            var payload = await ExchangeObservedWindowPngAsync(request, ExchangeCapture, Current, handoff, cancellationToken).ConfigureAwait(false);
+            var payload = annotation.HasValue
+                ? await ExchangeCapture(request, cancellationToken).ConfigureAwait(false)
+                : await ExchangeObservedWindowPngAsync(request, ExchangeCapture, Current, handoff, cancellationToken).ConfigureAwait(false);
+            JsonNode? marks = null;
+            if (annotation.HasValue && payload is not null)
+            {
+                marks = payload["marks"];
+                payload.Remove("marks");
+            }
             if (payload is null ||
                 !IsWithinObservedWindowBounds(payload, hwnd, MaximumObservedWindowWidth) ||
                 !TryReadPng(payload, target, out var png, observedWindow: true, compositor: compositor) ||
@@ -358,7 +376,12 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 return null;
 
             var provenance = (JsonObject)payload["provenance"]!;
-            var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(), provenance["height"]!.GetValue<int>());
+            var markProjection = annotation.HasValue ? ReadWindowAnnotation(marks, provenance, target, hwnd, runtimeId) : null;
+            if (annotation.HasValue && markProjection is null) return null;
+            var raster = new ObservedWindowPng(png, provenance["width"]!.GetValue<int>(), provenance["height"]!.GetValue<int>())
+            {
+                Annotation = markProjection,
+            };
             ScreenshotTargetComparison? comparison = options.Target is { } expected
                 ? new ScreenshotTargetComparison(expected, new ScreenshotPhysicalTarget(hwnd, raster.Width, raster.Height))
                 : null;
@@ -421,7 +444,10 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                     return null;
 
                 var result = new RetainedWindowScreenshot(formatted.Preview, format,
-                    formatted.Width, formatted.Height, provenance, hd, raw, cropped, comparison, Current);
+                    formatted.Width, formatted.Height, provenance, hd, raw, cropped, comparison, Current)
+                {
+                    Annotation = markProjection,
+                };
                 retained = true;
                 return result;
             }
@@ -499,6 +525,49 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return payload?["provenance"] is JsonObject provenance &&
             TryGetInt32(provenance, "width", out var actualWidth) && actualWidth == width &&
             TryGetInt32(provenance, "height", out var actualHeight) && actualHeight == height ? payload : null;
+    }
+
+    private static WindowAnnotation? ReadWindowAnnotation(JsonNode? node, JsonObject provenance,
+        NativeSceneTargetIdentity target, long hwnd, int[] rootRuntimeId)
+    {
+        if (node is not JsonArray { Count: <= 4096 } rows || provenance["windowBounds"] is not JsonObject window ||
+            !TryGetInt32(window, "left", out var left) || !TryGetInt32(window, "top", out var top) ||
+            !TryGetInt32(window, "right", out var right) || !TryGetInt32(window, "bottom", out var bottom) ||
+            !TryGetInt32(provenance, "dpi", out var dpi))
+            return null;
+
+        var marks = new WindowAnnotationMark[rows.Count];
+        for (var i = 0; i < marks.Length; i++)
+        {
+            if (rows[i] is not JsonObject { Count: 5 } row || row["bounds"] is not JsonObject { Count: 4 } bounds ||
+                !Coordinate(bounds, "x", out var x) || !Coordinate(bounds, "y", out var y) ||
+                !Coordinate(bounds, "width", out var width) || !Coordinate(bounds, "height", out var height) ||
+                width <= 0 || height <= 0 || x >= right || y >= bottom || x + width <= left || y + height <= top ||
+                !ReadMarkLabel(row, "name", out var name) || !TryGetString(row, "type", out var type) ||
+                !ReadMarkLabel(row, "automationId", out var automationId))
+                return null;
+            var runtimeId = FlaUIBridge.Commands.NativeUiActionContract.ReadPreparedRuntimeId(row["runtimeId"]);
+            if (runtimeId.Length == 0) return null;
+            marks[i] = new WindowAnnotationMark(runtimeId, new PhysicalAnnotationBounds(x, y, x + width, y + height),
+                name, type, automationId);
+        }
+
+        return new WindowAnnotation(target, hwnd, rootRuntimeId, new PhysicalAnnotationBounds(left, top, right, bottom), dpi, marks);
+
+        static bool ReadMarkLabel(JsonObject row, string key, out string value)
+        {
+            value = string.Empty;
+            if (row[key] is not JsonValue item || !item.TryGetValue<string>(out var label) || label is null) return false;
+            value = label;
+            return true;
+        }
+
+        static bool Coordinate(JsonObject bounds, string key, out double result)
+        {
+            result = 0;
+            return bounds[key] is JsonValue value && value.TryGetValue(out result) &&
+                result >= int.MinValue && result <= int.MaxValue;
+        }
     }
 
     private static bool IsPreparedWindow(JsonObject? prepared, JsonObject request, int count) =>

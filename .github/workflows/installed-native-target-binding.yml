@@ -15,8 +15,10 @@ on:
             raster-admission,
             raster-evidence,
             raster-geometry,
+            raster-annotations,
             raster-compositor,
             raster-compositor-retry,
+            raster-compositor-diagnostic,
           ]
         default: binding
 
@@ -60,6 +62,8 @@ jobs:
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests' --nologo
             } elseif ($env:JOURNEY -eq 'raster-compositor') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests|FullyQualifiedName~CompositorFallbackContractTests' --nologo
+            } elseif ($env:JOURNEY -eq 'raster-annotations') {
+              dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~LegacyCompat_AnnotatedScreenshotCatalog' --nologo
             } elseif ($env:JOURNEY -eq 'raster-geometry') {
               dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -c Release --filter 'FullyQualifiedName~NativeSceneObservedWindowCaptureTests.ObservedWindowRequest_UnadmittedTargetNeverTakesRestoreOwnership' --nologo
             }
@@ -75,14 +79,20 @@ jobs:
             $adapter = @(Get-ChildItem -LiteralPath $adapterDir -File -Recurse -Filter netcoredbg.exe)
             if ($adapter.Count -ne 1) { throw 'Expected one stock adapter.' }
             python -m pip install psutil==7.2.2 Pillow==12.2.0
+            $bridge = Join-Path $bundle 'bridge/FlaUIBridge.exe'
+            if ($env:JOURNEY -eq 'raster-compositor-diagnostic') {
+              $controlled = Join-Path $scratch 'controlled'
+              dotnet publish tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj -c Release -o $controlled
+              $bridge = Join-Path $controlled 'TypedBitBltFallbackBridgeHost.exe'
+            }
             $inputs = @(
               '--sha', $sha, '--host', (Join-Path $bundle 'NetCoreDbg.Mcp.Stateless.exe'),
-              '--bridge', (Join-Path $bundle 'bridge/FlaUIBridge.exe'), '--debugger', $adapter[0].FullName,
+              '--bridge', $bridge, '--debugger', $adapter[0].FullName,
               '--fixture', (Join-Path $fixture 'ProviderAttachFixture.dll')
             )
             $evidenceArgs = @()
-            $compositorJourney = $env:JOURNEY -in @('raster-compositor', 'raster-compositor-retry')
-            if ($compositorJourney -or $env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry')) {
+            $compositorJourney = $env:JOURNEY -in @('raster-compositor', 'raster-compositor-retry', 'raster-compositor-diagnostic')
+            if ($compositorJourney -or $env:JOURNEY -in @('raster-formats', 'raster-admission', 'raster-evidence', 'raster-geometry', 'raster-annotations')) {
               $evidenceArgs = @('--evidence', (Join-Path $env:RUNNER_TEMP "raster-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"))
               if ($env:JOURNEY -ne 'raster-formats') { $evidenceArgs += "--$env:JOURNEY" }
               if ($compositorJourney) {
@@ -98,7 +108,7 @@ jobs:
             Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
           }
       - name: Retain original raster observations
-        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-compositor' || inputs.journey == 'raster-compositor-retry') }}
+        if: ${{ !cancelled() && (inputs.journey == 'raster-formats' || inputs.journey == 'raster-admission' || inputs.journey == 'raster-evidence' || inputs.journey == 'raster-geometry' || inputs.journey == 'raster-annotations' || inputs.journey == 'raster-compositor' || inputs.journey == 'raster-compositor-retry' || inputs.journey == 'raster-compositor-diagnostic') }}
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-036-${{ inputs.journey }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

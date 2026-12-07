@@ -2,6 +2,8 @@
 using SkiaSharp;
 #endif
 
+using System.Globalization;
+
 namespace NetCoreDbg.Mcp.Stateless.NativeScene;
 
 internal enum ScreenshotEncoding { Webp, Png, Jpeg }
@@ -24,6 +26,8 @@ internal readonly record struct ScreenshotTargetComparison(ScreenshotPhysicalTar
 internal readonly record struct ScreenshotOptions(int MaxWidth, ScreenshotEncoding Encoding, bool Evidence,
     ScreenshotCrop? Crop, ScreenshotPhysicalTarget? Target, ScreenshotRoute Route)
 {
+    internal ScreenshotAnnotationOptions? Annotation { get; init; }
+
     internal string Format => Encoding switch
     {
         ScreenshotEncoding.Png => "png",
@@ -34,7 +38,20 @@ internal readonly record struct ScreenshotOptions(int MaxWidth, ScreenshotEncodi
 
 internal sealed class ObservedCompositorRefusalException(string message) : Exception(message) { }
 
-internal readonly record struct ObservedWindowPng(byte[] Bytes, int Width, int Height);
+internal readonly record struct ScreenshotAnnotationOptions(int MaxDepth, bool InteractiveOnly, bool Compact);
+
+internal readonly record struct PhysicalAnnotationBounds(double Left, double Top, double Right, double Bottom);
+
+internal sealed record WindowAnnotationMark(int[] RuntimeId, PhysicalAnnotationBounds PhysicalBounds,
+    string Name, string Type, string AutomationId);
+
+internal sealed record WindowAnnotation(NativeSceneTargetIdentity Target, long Hwnd, int[] RootRuntimeId,
+    PhysicalAnnotationBounds WindowBounds, int Dpi, WindowAnnotationMark[] Marks);
+
+internal readonly record struct ObservedWindowPng(byte[] Bytes, int Width, int Height)
+{
+    internal WindowAnnotation? Annotation { get; init; }
+}
 
 internal sealed record FormattedWindowScreenshot(
     byte[] Preview, byte[]? Hd, int Width, int Height, byte[]? Crop);
@@ -44,6 +61,8 @@ internal sealed record RetainedWindowScreenshot(
     NativeSceneArtifactStaging? HdFile, NativeSceneArtifactStaging? RawFile, NativeSceneArtifactStaging? CropFile,
     ScreenshotTargetComparison? Comparison, Func<bool> IsCurrent)
 {
+    internal WindowAnnotation? Annotation { get; init; }
+
     internal async Task DiscardAsync()
     {
         if (HdFile is not null) await HdFile.DiscardRasterAsync().ConfigureAwait(false);
@@ -75,6 +94,16 @@ internal static class ObservedWindowScreenshot
           "expected_physical_width":{"type":["integer","null"],"minimum":1,"default":null},
           "expected_physical_height":{"type":["integer","null"],"minimum":1,"default":null}
         },"additionalProperties":false}
+        """;
+
+    internal const string AnnotatedInputSchema = """
+        {"type":"object","title":"ui_take_annotated_screenshotArguments","properties":{
+          "max_depth":{"type":"integer","title":"Max Depth","default":3},
+          "interactive_only":{"type":"boolean","title":"Interactive Only","default":true},
+          "max_width":{"type":"integer","title":"Max Width","default":1568},
+          "format":{"type":"string","title":"Format","default":"webp"},
+          "compact":{"type":"boolean","title":"Compact","default":true}
+        }}
         """;
 
     internal static int ReadQuality(string? setting) => ReadBoundedSetting(setting, 100, DefaultHdQuality);
@@ -123,6 +152,8 @@ internal static class ObservedWindowScreenshot
             return null;
 
         var output = resized ?? bitmap;
+        var drawMarks = raster.Annotation is { Marks.Length: > 0 };
+        if (drawMarks) DrawAnnotations(output, raster, raster.Annotation!);
         using var webp = output.Encode(SKEncodedImageFormat.Webp, PreviewQuality);
         if (webp is null)
             return null;
@@ -132,7 +163,7 @@ internal static class ObservedWindowScreenshot
             return new(preview, null, width, height, null);
         if (encoding == ScreenshotEncoding.Webp && quality == PreviewQuality)
             return new(preview, preview, width, height, cropPng);
-        if (encoding == ScreenshotEncoding.Png && resized is null)
+        if (encoding == ScreenshotEncoding.Png && resized is null && !drawMarks)
             return new(preview, raster.Bytes, width, height, cropPng);
 
         var format = encoding switch
@@ -147,4 +178,40 @@ internal static class ObservedWindowScreenshot
         return null;
 #endif
     }
+
+#if WINDOWS_SCREENSHOT_CODEC
+    private static void DrawAnnotations(SKBitmap output, ObservedWindowPng raster, WindowAnnotation annotation)
+    {
+        var origin = annotation.WindowBounds;
+        var scaleX = (double)output.Width / raster.Width;
+        var scaleY = (double)output.Height / raster.Height;
+        using var canvas = new SKCanvas(output);
+        using var border = new SKPaint { Color = SKColors.Red, Style = SKPaintStyle.Stroke, StrokeWidth = 2 };
+        using var badge = new SKPaint { Color = SKColors.Red };
+        using var digits = new SKPaint { Color = SKColors.White, IsAntialias = true };
+        using var font = new SKFont(SKTypeface.Default, 12);
+        var rects = new SKRect[annotation.Marks.Length];
+        for (var i = 0; i < rects.Length; i++)
+        {
+            var box = annotation.Marks[i].PhysicalBounds;
+            var rect = new SKRect(
+                (float)Math.Clamp((box.Left - origin.Left) * scaleX, 0, output.Width - 1),
+                (float)Math.Clamp((box.Top - origin.Top) * scaleY, 0, output.Height - 1),
+                (float)Math.Clamp((box.Right - origin.Left) * scaleX, 0, output.Width - 1),
+                (float)Math.Clamp((box.Bottom - origin.Top) * scaleY, 0, output.Height - 1));
+            rects[i] = rect;
+            canvas.DrawRect(rect, border);
+        }
+        for (var i = 0; i < rects.Length; i++)
+        {
+            var label = (i + 1).ToString(CultureInfo.InvariantCulture);
+            var width = font.MeasureText(label) + 4;
+            var left = Math.Clamp(rects[i].Left, 0, Math.Max(0, output.Width - width));
+            var top = Math.Clamp(rects[i].Top - 15, 0, Math.Max(0, output.Height - 15));
+            canvas.DrawRect(new SKRect(left, top, left + width, top + 15), badge);
+            canvas.DrawText(label, left + 2, top + 12, SKTextAlign.Left, font, digits);
+        }
+        canvas.Flush();
+    }
+#endif
 }

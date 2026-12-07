@@ -153,21 +153,28 @@ internal static class NativeSceneEvidenceCommands
     {
         var target = ReadBoundTarget(request, boundProcessId);
         var rejectProbablyBlack = request.TryGetPropertyValue("rejectProbablyBlack", out var quality);
+        var annotated = request.TryGetPropertyValue("annotation", out var annotation);
+        var markDepth = 0;
+        var interactiveOnly = true;
+        if (annotated && (prepare || compositor || !rejectProbablyBlack || annotation is not JsonObject { Count: 2 } projection ||
+            projection["maxDepth"] is not JsonValue depth || !depth.TryGetValue(out markDepth) || markDepth is < 0 or > 32 ||
+            projection["interactiveOnly"] is not JsonValue interactive || !interactive.TryGetValue(out interactiveOnly)))
+            throw new InvalidDataException("Invalid observed window annotation projection.");
         var expectedWidth = 0;
         var expectedHeight = 0;
-        var fieldCount = prepare ? 6 : compositor ? 7 : 8;
-        if (request.Count != fieldCount + (rejectProbablyBlack ? 1 : 0) ||
+        var fieldCount = prepare || annotated ? 6 : compositor ? 7 : 8;
+        if (request.Count != fieldCount + (rejectProbablyBlack ? 1 : 0) + (annotated ? 1 : 0) ||
             rejectProbablyBlack && (compositor || quality is not JsonValue flag || !flag.TryGetValue<bool>(out var reject) || !reject) ||
             !TryReadRuntimeId(request["rootRuntimeId"], out var expectedRoot) ||
             request["maxWidth"] is not JsonValue limit || !limit.TryGetValue<int>(out var maxWidth) ||
             maxWidth is < 1 or > MaximumObservedWindowWidth ||
-            !prepare && !compositor && (request["width"] is not JsonValue proposedWidth || !proposedWidth.TryGetValue(out expectedWidth) ||
+            !prepare && !compositor && !annotated && (request["width"] is not JsonValue proposedWidth || !proposedWidth.TryGetValue(out expectedWidth) ||
                 request["height"] is not JsonValue proposedHeight || !proposedHeight.TryGetValue(out expectedHeight) ||
                 expectedWidth < 1 || expectedWidth > maxWidth || expectedHeight is < 1 or > MaximumObservedWindowWidth))
             throw new InvalidDataException("Invalid observed window or capture bounds.");
         using var process = Process.GetProcessById(target.ProcessId);
-        using var lifetime = compositor ? JsonRpcHandler.CaptureConnectedProcess(target.ProcessId) : null;
-        void RequireAuthority()
+        using var lifetime = compositor || annotated ? JsonRpcHandler.CaptureConnectedProcess(target.ProcessId) : null;
+        AutomationElement RequireAuthority()
         {
             if ((lifetime is not null && JsonRpcHandler.HasProcessExited(lifetime)) ||
                 !IsBoundTargetCurrent(process, target) || process.MainWindowHandle != target.Hwnd ||
@@ -179,8 +186,9 @@ internal static class NativeSceneEvidenceCommands
             if (!NativeUiInvokeCommand.IsRootBound(root, target.ProcessId, target.Hwnd) ||
                 !NativeUiInvokeCommand.ReadRuntimeId(root).AsSpan().SequenceEqual(expectedRoot))
                 throw new InvalidOperationException("Observed window root changed.");
+            return root;
         }
-        RequireAuthority();
+        var admittedRoot = RequireAuthority();
         var snapshot = ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd);
         var width = snapshot.RasterWidth;
         var height = snapshot.RasterHeight;
@@ -234,15 +242,80 @@ internal static class NativeSceneEvidenceCommands
                     return PngEvidence(png, provenance);
                 });
         }
-        if (width != expectedWidth || height != expectedHeight)
+        if (!annotated && (width != expectedWidth || height != expectedHeight))
             throw new InvalidOperationException("Observed raster dimensions changed after preparation.");
+        var marks = annotated ? CollectAnnotationMarks(admittedRoot, target.ProcessId, snapshot, markDepth, interactiveOnly) : null;
+        if (marks is not null)
+        {
+            RequireAuthority();
+            if (ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd) != snapshot)
+                throw new InvalidOperationException("Observed annotation geometry changed before capture.");
+        }
         var capture = ScreenshotCommands.CaptureLosslessPng(target.Hwnd, rejectProbablyBlack, ((uint)target.ProcessId, width, height));
         if (capture.Hwnd != target.Hwnd.ToInt64() || capture.Width != width || capture.Height != height ||
             capture.Bytes.Length > MaximumObservedWindowPngBytes)
             throw new InvalidOperationException("Observed raster changed or exceeds capture bounds.");
-        RequireAuthority();
-        return PngEvidence(capture, target.ProcessId, target.ProcessIdentity, observedWindow: true);
+        var finalRoot = RequireAuthority();
+        if (marks is not null &&
+            (capture.WindowLeft != snapshot.WindowLeft || capture.WindowTop != snapshot.WindowTop ||
+             capture.ClientLeft != snapshot.ClientLeft || capture.ClientTop != snapshot.ClientTop ||
+             capture.ClientRight != snapshot.ClientRight || capture.ClientBottom != snapshot.ClientBottom ||
+             capture.Dpi != snapshot.Dpi ||
+             !JsonNode.DeepEquals(marks, CollectAnnotationMarks(finalRoot, target.ProcessId, snapshot, markDepth, interactiveOnly)) ||
+             ScreenshotCommands.ReadCaptureSnapshot(target.Hwnd) != snapshot))
+            throw new InvalidOperationException("Observed annotation identity or geometry changed during capture.");
+        if (marks is not null) RequireAuthority();
+        var evidence = PngEvidence(capture, target.ProcessId, target.ProcessIdentity, observedWindow: true);
+        if (marks is not null) evidence["marks"] = marks;
+        return evidence;
     }
+
+    private static JsonArray CollectAnnotationMarks(AutomationElement root, int pid, CaptureSnapshot window,
+        int maxDepth, bool interactiveOnly)
+    {
+        var marks = new JsonArray();
+        var walker = root.Automation.TreeWalkerFactory.GetRawViewWalker();
+        var visited = 0;
+
+        void Visit(AutomationElement element, int depth)
+        {
+            if (++visited > MaximumSceneNodes || !TryReadProcessId(element, out var processId) || processId != pid)
+                throw new InvalidOperationException("Observed annotation tree is not bounded to the admitted process.");
+
+            var type = element.ControlType.ToString();
+            if ((!interactiveOnly || IsAnnotationControl(type)) && TryReadRect(element) is { } bounds)
+            {
+                var x = bounds["x"]!.GetValue<double>();
+                var y = bounds["y"]!.GetValue<double>();
+                var width = bounds["width"]!.GetValue<double>();
+                var height = bounds["height"]!.GetValue<double>();
+                if (width > 0 && height > 0 && x < window.WindowRight && y < window.WindowBottom &&
+                    x + width > window.WindowLeft && y + height > window.WindowTop)
+                {
+                    var runtimeId = NativeUiInvokeCommand.ReadRuntimeId(element);
+                    marks.Add(new JsonObject
+                    {
+                        ["runtimeId"] = new JsonArray(runtimeId.Select(static value => (JsonNode?)JsonValue.Create(value)).ToArray()),
+                        ["bounds"] = bounds,
+                        ["name"] = ReadBoundedText(() => element.Name).Value ?? string.Empty,
+                        ["type"] = type,
+                        ["automationId"] = ReadBoundedText(() => element.AutomationId).Value ?? string.Empty,
+                    });
+                }
+            }
+
+            if (depth == maxDepth) return;
+            for (var child = walker.GetFirstChild(element); child is not null; child = walker.GetNextSibling(child))
+                Visit(child, depth + 1);
+        }
+
+        Visit(root, 0);
+        return marks;
+    }
+
+    private static bool IsAnnotationControl(string type) => type is "Button" or "CheckBox" or "ComboBox" or "Edit" or
+        "Hyperlink" or "ListItem" or "MenuItem" or "RadioButton" or "ScrollBar" or "Slider" or "Spinner" or "TabItem" or
+        "Text" or "TextBox" or "ToggleButton" or "TreeItem" or "DataItem";
 
     private static bool TryReadRuntimeId(JsonNode? node, out int[] runtimeId)
     {

@@ -39,6 +39,7 @@ internal static partial class Program
             internal void Retire()
             {
                 _retired.Cancel();
+                InvalidateAnnotation();
                 Snapshots.Dispose();
             }
             internal JsonObject? Window;
@@ -49,6 +50,46 @@ internal static partial class Program
             internal JsonObject? TextWindow;
             internal bool WindowExplicitlySelected;
             internal NativeSceneSessionBinding.InitialStateRoot? InitialStateWindow;
+            private readonly object _annotationGate = new();
+            private long _annotationGeneration;
+            private NetCoreDbgSession? _annotationSession;
+            internal long NextAnnotationGeneration => _annotationGeneration + 1;
+            internal PublishedAnnotation? LatestAnnotation { get; private set; }
+
+            internal sealed record PublishedAnnotation(long Generation, WindowAnnotation Frame);
+
+            private void ClearAnnotation()
+            {
+                if (_annotationSession is { } session)
+                    session.NativeUiInvokeAuthorityRevoked -= OnAnnotationAuthorityRevoked;
+                _annotationSession = null;
+                LatestAnnotation = null;
+            }
+
+            private void OnAnnotationAuthorityRevoked(NetCoreDbgSession _) => InvalidateAnnotation();
+
+            internal void InvalidateAnnotation()
+            {
+                lock (_annotationGate) ClearAnnotation();
+            }
+
+            internal bool TryPublishAnnotation(long generation, WindowAnnotation annotation, NetCoreDbgSession session, Func<bool> current)
+            {
+                lock (_annotationGate)
+                {
+                    if (Retirement.IsCancellationRequested) return false;
+                    _annotationSession = session;
+                    session.NativeUiInvokeAuthorityRevoked += OnAnnotationAuthorityRevoked;
+                    if (!current())
+                    {
+                        ClearAnnotation();
+                        return false;
+                    }
+                    LatestAnnotation = new PublishedAnnotation(generation, annotation);
+                    _annotationGeneration = generation;
+                    return true;
+                }
+            }
             internal NativeUi.LegacyUiSnapshotStore Snapshots { get; } = new();
             internal NativeUi.LegacyUiEventBufferStore Events { get; } = new();
         }
@@ -85,7 +126,7 @@ internal static partial class Program
         private static bool IsLegacyWpfTool(string name) =>
             IsLegacyDiscoveryTool(name) || IsLegacyActionTool(name) || IsLegacySnapshotTool(name) || IsLegacyEventTool(name) ||
             IsWindowStateTool(name) || name is "ui_text" or "ui_clipboard_read" or "ui_clipboard_write" or
-                "ui_invoke" or "ui_take_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover";
+                "ui_invoke" or "ui_take_screenshot" or "ui_take_annotated_screenshot" or "ui_set_focus" or "ui_bring_to_front" or "ui_hover";
 
         private static bool ValidLegacyWpfArguments(string name, Dictionary<string, JsonElement> args)
         {
@@ -112,6 +153,7 @@ internal static partial class Program
             if (name == "ui_invoke")
                 return FlaUIBridge.Commands.NativeUiActionContract.TryReadSelector(FlaUIBridge.Commands.UiActionKind.Invoke,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out _);
+            if (name == "ui_take_annotated_screenshot") return TryReadLegacyAnnotation(args, out _);
             if (name == "ui_take_screenshot")
                 return TryReadLegacyScreenshot(args, out _);
             if (name == "ui_diff")
@@ -218,15 +260,41 @@ internal static partial class Program
             });
         }
 
-        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out ScreenshotOptions options)
+        private static bool TryReadLegacyAnnotation(Dictionary<string, JsonElement> args, out ScreenshotOptions options)
         {
             options = default;
-            var width = ObservedWindowScreenshot.DefaultWidth;
-            var encoding = ScreenshotEncoding.Webp;
-            var evidence = false;
-            if (!args.Keys.All(key => key is "format" or "max_width" or "evidence" or "crop_x" or "crop_y" or "crop_width" or "crop_height" or
-                "expected_hwnd" or "expected_physical_width" or "expected_physical_height" or "compositor_fallback"))
+            if (!args.Keys.All(key => key is "max_depth" or "interactive_only" or "max_width" or "format" or "compact") ||
+                !TryReadScreenshotEncodingAndWidth(args, out var encoding, out var width))
                 return false;
+            var depth = 3;
+            if (args.TryGetValue("max_depth", out var maxDepth))
+            {
+                if (!JsonIntegerInput.TryRead(maxDepth, out var exact) || exact is < 0 or > 32) return false;
+                depth = (int)exact;
+            }
+
+            bool ReadFlag(string name, out bool value)
+            {
+                value = true;
+                if (!args.TryGetValue(name, out var flag)) return true;
+                if (flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+                value = flag.GetBoolean();
+                return true;
+            }
+
+            if (!ReadFlag("interactive_only", out var interactiveOnly) || !ReadFlag("compact", out var compact)) return false;
+            options = new(width, encoding, false, null, null, ScreenshotRoute.PrintWindow)
+            {
+                Annotation = new ScreenshotAnnotationOptions(depth, interactiveOnly, compact),
+            };
+            return true;
+        }
+
+        private static bool TryReadScreenshotEncodingAndWidth(Dictionary<string, JsonElement> args,
+            out ScreenshotEncoding encoding, out int width)
+        {
+            width = ObservedWindowScreenshot.DefaultWidth;
+            encoding = ScreenshotEncoding.Webp;
             if (args.TryGetValue("format", out var format))
             {
                 if (format.ValueKind != JsonValueKind.String) return false;
@@ -242,6 +310,17 @@ internal static partial class Program
                 if (!JsonIntegerInput.TryRead(raw, out var exact) || exact is < 1 or > ObservedWindowScreenshot.MaximumWidth) return false;
                 width = (int)exact;
             }
+            return true;
+        }
+
+        private static bool TryReadLegacyScreenshot(Dictionary<string, JsonElement> args, out ScreenshotOptions options)
+        {
+            options = default;
+            var evidence = false;
+            if (!args.Keys.All(key => key is "format" or "max_width" or "evidence" or "crop_x" or "crop_y" or "crop_width" or "crop_height" or
+                "expected_hwnd" or "expected_physical_width" or "expected_physical_height" or "compositor_fallback") ||
+                !TryReadScreenshotEncodingAndWidth(args, out var encoding, out var width))
+                return false;
             if (args.TryGetValue("evidence", out var evidenceValue))
             {
                 if (evidenceValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
@@ -736,6 +815,7 @@ internal static partial class Program
                 scope.Window = result["window"]!.DeepClone().AsObject();
             if (name == "ui_switch_window")
             {
+                scope.InvalidateAnnotation();
                 scope.WindowExplicitlySelected = true;
                 scope.FindRequested = false;
             }
@@ -908,6 +988,87 @@ internal static partial class Program
             }
         }
 
+        private static async Task<CallToolResult> CallLegacyAnnotatedScreenshotAsync(Dictionary<string, JsonElement> args,
+            string state, LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session,
+            Func<bool> current, NativeUi.StealthRestoreHandoff handoff, CancellationToken token)
+        {
+            scope.InvalidateAnnotation();
+            if (!TryReadLegacyAnnotation(args, out var options))
+                return LegacyError("Invalid annotated screenshot arguments.", state);
+            RetainedWindowScreenshot? image;
+            try
+            {
+                await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
+                image = await binding.CaptureObservedWindowPngAsync(scope.InitialStateWindow,
+                    scope.WindowExplicitlySelected ? scope.Window : null, options, rejectProbablyBlack: true,
+                    current, handoff, ObservedWindowScreenshot.ConfiguredQuality, token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or TypeInitializationException)
+            {
+                return LegacyError("Could not encode or retain the annotated window.", state);
+            }
+            if (image is null)
+                return LegacyError("No usable nonactivating raster and stable marks are available for the originally observed window.", state);
+
+            var delivered = false;
+            try
+            {
+                if (image.Annotation is not { } annotation || image.HdFile is not { } hd || !image.IsCurrent())
+                    return LegacyError("Window authority changed before annotation delivery.", state);
+                var compact = options.Annotation!.Value.Compact;
+                var elements = new JsonArray();
+                for (var index = 0; index < annotation.Marks.Length; index++)
+                {
+                    var mark = annotation.Marks[index];
+                    var id = index + 1;
+                    if (compact)
+                    {
+                        var label = mark.Name.Length != 0 ? mark.Name : mark.AutomationId.Length != 0 ? mark.AutomationId : mark.Type;
+                        elements.Add(id.ToString(CultureInfo.InvariantCulture) + ": " + label);
+                    }
+                    else
+                    {
+                        elements.Add(new JsonObject { ["id"] = id, ["name"] = mark.Name,
+                            ["type"] = mark.Type, ["automationId"] = mark.AutomationId });
+                    }
+                }
+                var generation = scope.NextAnnotationGeneration;
+                var metadata = new JsonObject
+                {
+                    ["width"] = image.Width,
+                    ["height"] = image.Height,
+                    ["preview_width"] = image.Width,
+                    ["format"] = image.Format,
+                    ["state"] = state,
+                    ["elements"] = elements,
+                    ["element_count"] = elements.Count,
+                    ["generation"] = generation,
+                    ["hd_path"] = hd.CommittedPath,
+                    ["sha256"] = hd.CommitResult!.Descriptor!.Sha256,
+                    ["preview_sha256"] = Convert.ToHexString(SHA256.HashData(image.Preview)).ToLowerInvariant(),
+                    ["method"] = image.Provenance["captureMethod"]!.DeepClone(),
+                    ["hwnd"] = annotation.Hwnd,
+                    ["process_id"] = annotation.Target.ProcessId,
+                    ["window_bounds"] = image.Provenance["windowBounds"]!.DeepClone(),
+                    ["dpi"] = annotation.Dpi,
+                };
+                var result = new CallToolResult
+                {
+                    ResultType = "complete",
+                    Content = [
+                        new ImageContentBlock { Data = Encoding.UTF8.GetBytes(Convert.ToBase64String(image.Preview)), MimeType = "image/webp" },
+                        new TextContentBlock { Text = metadata.ToJsonString() }],
+                };
+                delivered = scope.TryPublishAnnotation(generation, annotation, session, image.IsCurrent);
+                return delivered ? result : LegacyError("Window authority changed before annotation delivery.", state);
+            }
+            finally
+            {
+                if (!delivered) await image.DiscardAsync().ConfigureAwait(false);
+            }
+        }
+
         private async Task<CallToolResult> CallLegacyWpfAsync(string name, Dictionary<string, JsonElement> args, string state,
             LegacyWpfScope scope, NativeSceneSessionBinding binding, NetCoreDbgSession session, SessionSlot slot, RequestId requestId, CancellationToken cancellationToken)
         {
@@ -992,6 +1153,7 @@ internal static partial class Program
                 }
                 if (IsWindowStateTool(name))
                 {
+                    scope.InvalidateAnnotation();
                     var title = args.TryGetValue("window_title", out var raw) ? raw.GetString() : null;
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var stateWindow = string.IsNullOrEmpty(title) && scope.WindowExplicitlySelected ? scope.Window : null;
@@ -1011,6 +1173,11 @@ internal static partial class Program
                 if (name == "ui_snapshot")
                     return await CallLegacySnapshotAsync(LegacySnapshotArguments(args), state, scope, binding, Current,
                         cancellation.Token).ConfigureAwait(false);
+                if (name == "ui_take_annotated_screenshot")
+                {
+                    await slot.WaitForStealthRestoreAsync(cancellation.Token).ConfigureAwait(false);
+                    return await CallLegacyAnnotatedScreenshotAsync(args, state, scope, binding, session, Current, Handoff, cancellation.Token).ConfigureAwait(false);
+                }
                 if (!TryReadLegacyScreenshot(args, out var options))
                     return LegacyError("Invalid screenshot arguments.", state);
                 var compositorRoute = options.Route == ScreenshotRoute.CompositorFallback;
