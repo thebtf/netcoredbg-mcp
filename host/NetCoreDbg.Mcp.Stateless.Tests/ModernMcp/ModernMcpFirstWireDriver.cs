@@ -34,7 +34,8 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         JsonNode? parameters,
         RequestId id,
         CancellationToken cancellationToken = default, TimeSpan? timeout = null,
-        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest = null)
+        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest = null,
+        Action<JsonRpcNotification>? observeNotification = null)
     {
         if (Interlocked.CompareExchange(ref _requestInFlight, 1, 0) != 0)
         {
@@ -42,7 +43,8 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         }
         try
         {
-            return await SendFirstRequestCoreAsync(method, parameters, id, cancellationToken, timeout, answerServerRequest).ConfigureAwait(false);
+            return await SendFirstRequestCoreAsync(method, parameters, id, cancellationToken, timeout, answerServerRequest,
+                observeNotification).ConfigureAwait(false);
         }
         finally
         {
@@ -57,7 +59,10 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
         _fixture.WaitForEventAsync("stopped", cancellationToken);
 
     internal Task WaitForHeldNextAsync(CancellationToken cancellationToken) =>
-        _fixture.WaitForTranscriptKindAsync("next-response-gated", cancellationToken);
+        WaitForFixtureRecordAsync("next-response-gated", cancellationToken);
+
+    internal Task WaitForFixtureRecordAsync(string kind, CancellationToken cancellationToken) =>
+        _fixture.WaitForTranscriptKindAsync(kind, cancellationToken);
 
     internal void ReleaseNextResponse() => _fixture.ReleaseNextResponse();
 
@@ -80,7 +85,7 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
 
     private async Task<JsonRpcMessage> SendFirstRequestCoreAsync(
         string method, JsonNode? parameters, RequestId id, CancellationToken cancellationToken, TimeSpan? timeout,
-        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest)
+        Func<JsonRpcRequest, JsonRpcMessage>? answerServerRequest, Action<JsonRpcNotification>? observeNotification)
     {
         var start = method == "tools/call"
             && parameters?["name"] is JsonValue name
@@ -115,6 +120,7 @@ internal sealed class ModernMcpFirstWireDriver : IAsyncDisposable
                 await _transport.SendMessageAsync(answerServerRequest(serverRequest), token).ConfigureAwait(false);
                 continue;
             }
+            if (incoming is JsonRpcNotification notification) observeNotification?.Invoke(notification);
             if (incoming is JsonRpcMessageWithId correlated && correlated.Id == id)
             {
                 if (start && !priorStartUnconfirmed

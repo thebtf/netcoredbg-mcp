@@ -2,7 +2,7 @@ namespace NetCoreDbg.Mcp.Host;
 
 /// <summary>
 /// The exception-specific investigation knowledge base and symptom-keyword mapping used by
-/// <c>investigate</c>, ported verbatim from <c>src/netcoredbg_mcp/prompts.py</c>'s
+/// <c>investigate</c>, based on <c>src/netcoredbg_mcp/prompts.py</c>'s
 /// <c>_EXCEPTION_PLAYBOOKS</c> and <c>_SYMPTOM_MAPPING</c>. See the remarks on
 /// <see cref="NativePrompts"/> in <c>NativePromptsContent.cs</c> for why the playbook text
 /// blocks below are flush-left.
@@ -18,14 +18,14 @@ This is the #1 .NET exception. Something is null that shouldn't be.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
 Find the null:
 ```
 get_scopes(frame_id=...)
-get_variables(ref=...)    # scan locals for null values
+get_variables(variables_reference=...)    # scan locals for null values
 ```
 
 ### Step 3: Trace the null backwards
@@ -45,11 +45,14 @@ restart_debug(rebuild=False)
 - Race condition: value set after null check but before use
 
 ### Step 5: Verify fix
+Fix the assignment that produced null, or handle null before the dereference if null is valid.
+Save the source. Make sure the debug launch has `build_project` set.
+Remove the diagnostic breakpoint if you no longer need it.
 ```
-set_variable(ref=..., name="suspect", value="new object()")
-continue_execution()
-# If it works → confirms the null was the issue
+restart_debug(rebuild=True)
+continue_execution()  # if the debugger stops
 ```
+Use the same input. Confirm the formerly failing operation completes and produces the expected result.
 
 """);
 
@@ -62,7 +65,7 @@ Something was called at the wrong time or in the wrong state.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
@@ -73,7 +76,7 @@ Read the message carefully — it usually tells you EXACTLY what's wrong:
 
 Inspect state:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # Look for: disposed objects, empty collections, wrong phase of lifecycle
 ```
 
@@ -94,13 +97,13 @@ An async operation was cancelled — usually a timeout or explicit cancellation.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
 Check cancellation source:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # Look for: CancellationToken.IsCancellationRequested
 # Look for: HttpClient.Timeout value
 # Look for: Task.Delay with cancellation
@@ -124,7 +127,7 @@ Using a resource after it was disposed.
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 2: Deeper investigation (if needed)
 
@@ -184,25 +187,27 @@ restart_debug()
 
 App terminates unexpectedly.
 
-### Step 1: Catch everything
+### Step 1: Start and configure the debug session
 ```
+start_debug(program="...", build_project="...", stop_at_entry=True)
 configure_exceptions(filters=["all"])
-start_debug(program="...", build_project="...")
 ```
 
 ### Step 2: Reproduce the crash
-If GUI app: interact with UI to trigger crash path.
-If console: let it run — exception will be caught.
+```
+continue_execution()
+```
+If the crash needs GUI input, reproduce it after resuming.
 
 ### Step 3: When exception hits
 ```
 get_exception_context()
 ```
-This returns exception info + call stack + variables + recent output in ONE call.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 
 ### Step 4: Deeper investigation (if needed)
 ```
-get_variables(ref=...)    # specific scope inspection
+get_variables(variables_reference=...)    # specific scope inspection
 get_output_tail(lines=50) # last log messages before crash
 ```
 
@@ -238,10 +243,13 @@ step_over()  # one line at a time
 
 ### Step 3: Inspect the bottleneck
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 evaluate_expression("collection.Count")  # large collection?
-evaluate_expression("query.ToQueryString()")  # N+1 query?
 ```
+
+For an EF Core query, assign `var sql = query.ToQueryString();` in the app.
+Break on the next line and read the `sql` local with `get_variables`.
+This shows the SQL for one query. Count executed commands separately when investigating N+1 queries.
 
 ### Step 4: Common causes
 - N+1 database queries (loop calling DB per item)

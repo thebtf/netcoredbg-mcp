@@ -523,7 +523,7 @@ RIGHT: `"%z"`
 ```
 get_exception_context()
 ```
-Returns exception info + call stack + local variables + recent output in ONE call.
+Returns exception info + call stack + local variables in one call. Use `get_output_tail(lines=30)` for recent output.
 Use this FIRST. Only use the manual steps below if you need more detail.
 
 Execute in order. Do NOT skip steps.
@@ -713,16 +713,16 @@ continue_execution()   # BLOCKS until stopped. One call. Done.
 WRONG:
 ```
 scopes = get_scopes(frame_id=1)
-vars = get_variables(ref=42)
+vars = get_variables(variables_reference=42)
 continue_execution()         # refs invalidated!
-get_variables(ref=42)        # GARBAGE or error
+get_variables(variables_reference=42)        # GARBAGE or error
 ```
 
 CORRECT:
 ```
 continue_execution()
 new_scopes = get_scopes(frame_id=...)   # fresh refs
-get_variables(ref=new_scopes[0].ref)    # valid
+get_variables(variables_reference=new_scopes["data"][0]["variablesReference"])    # valid
 ```
 
 ## 4. Telling user to "check the console"
@@ -744,14 +744,14 @@ output = get_output_tail(lines=30)
 WRONG:
 ```
 get_call_stack()
-get_variables(ref=...)
+get_variables(variables_reference=...)
 # ... thinking for 30 seconds while app is frozen ...
 ```
 
 CORRECT:
 ```
 get_call_stack()
-get_variables(ref=...)
+get_variables(variables_reference=...)
 continue_execution()  # resume THEN think about findings
 ```
 
@@ -764,7 +764,7 @@ WRONG:
 
 CORRECT:
 ```
-get_variables(ref=...)
+get_variables(variables_reference=...)
 "The variable `customer` IS null. The `LoadCustomer()` returned null
 because the query found 0 results for ID=42."
 ```

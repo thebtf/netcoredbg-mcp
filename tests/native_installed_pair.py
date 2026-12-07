@@ -277,8 +277,11 @@ def build(platform_key: str, checkout: Path, scratch: Path) -> Path:
             name = path.relative_to(target).as_posix()
             require("\\" not in name, "the candidate build produced a non-portable member name")
             info = zipfile.ZipInfo(name)
+            info.create_system = 3
             info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = (0o100755 if path == host else 0o100644) << 16
+            published_mode = path.stat().st_mode if platform_key == "linux-x64" else (0o755 if path == host else 0o644)
+            mode = published_mode & 0o755 if published_mode & 0o111 else 0o644
+            info.external_attr = (0o100000 | mode) << 16
             with path.open("rb") as source, archive.open(info, "w") as member:
                 shutil.copyfileobj(source, member)
     return package
@@ -324,10 +327,13 @@ def unpack(package: Path, root: Path, host: str) -> Path:
                 "unexpected link in the native package",
             )
         archive.extractall(root)
+        if os.name != "nt":
+            for member in archive.infolist():
+                mode = (member.external_attr >> 16) & 0o755
+                if member.create_system == 3 and not member.is_dir() and mode & 0o111:
+                    (root / member.filename).chmod(mode)
     executable = root / host
     require(executable.is_file(), f"the extracted install has no {host}")
-    if os.name != "nt":
-        executable.chmod(0o755)
     return executable
 
 
