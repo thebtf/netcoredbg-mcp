@@ -434,10 +434,23 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
-            case DiscoveryContract.RenamePointerReceiver or DiscoveryContract.PointerSample when _pointer is not null && _main is { IsVisible: true }:
+            case DiscoveryContract.RenamePointerReceiver or DiscoveryContract.PointerSample or DiscoveryContract.PointerMinimize
+                when _pointer is not null && _main is { IsVisible: true }:
+                bool minimizedClick = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_MINIMIZED_CLICK") == "1";
+                if (command.Action == DiscoveryContract.PointerMinimize)
+                {
+                    if (!minimizedClick || _main.WindowState != WindowState.Normal)
+                        return Refuse("no normal minimized-click receiver");
+                    _main.WindowState = WindowState.Minimized;
+                }
                 if (command.Action == DiscoveryContract.RenamePointerReceiver && !_pointer.RenameReceiver())
                     return Refuse("no selector click receiver to rename");
                 var observation = _pointer.Snapshot();
+                if (minimizedClick)
+                {
+                    observation["iconic"] = _pointer.IsMinimized();
+                    observation["windowState"] = _main.WindowState.ToString();
+                }
                 observation["seq"] = command.Sequence;
                 return _pointerWriter!.Write(observation, force: true) || Refuse("could not save the pointer sample");
             case DiscoveryContract.OpenModal:

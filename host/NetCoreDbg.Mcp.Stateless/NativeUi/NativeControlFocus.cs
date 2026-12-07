@@ -234,7 +234,8 @@ internal static class NativeControlFocus
             {
                 if (intent is NativePhysicalClick.AnnotatedLeft { Mark: var permitMark } && (permitMark.Hwnd != handle || permitMark.ProcessId != launch.ProcessId))
                     return Fail("The annotation refers to a different process or window.");
-                bool HoldsClick() => SessionHolds() && pair!.Matches(retained.MainWindowHandle) && !IsIconic(hwnd);
+                bool SameWindow() => SessionHolds() && pair!.Matches(retained.MainWindowHandle);
+                bool HoldsClick() => SameWindow() && !IsIconic(hwnd);
                 NativePhysicalClick.PinnedElement? PinElement(string? endpointAutomationId, NativePhysicalClick.CachePin? cache)
                 {
                     NativePhysicalClick.PinnedElement? Deny(string message) { Fail(message); return null; }
@@ -334,8 +335,15 @@ internal static class NativeControlFocus
                     Fail("The annotated mark or its receiver changed; no click was dispatched.");
                     return null;
                 }
-                return NativePhysicalClick.Exchange(intent, PinElement, PinAnnotation, hwnd, launch.ProcessId, window, HoldsClick, PrepareActivation, Send,
-                    () => Read(id, out _), () => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero));
+                JsonObject? ReadClick() => Read(id, out _);
+                bool Connected() => PeekNamedPipe(pipe.SafePipeHandle, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                if (primary && intent is NativePhysicalClick.CoordinateLeft coordinate && IsIconic(hwnd))
+                    return NativePhysicalClick.ExchangeMinimized(coordinate, hwnd, launch.ProcessId, window, SameWindow,
+                        () => IsIconic(hwnd), () => ShowWindowAsync(hwnd, 9), PrepareActivation, Connected, Send, ReadClick,
+                        (foreground, send) => NativePhysicalClick.Exchange(coordinate, PinElement, PinAnnotation, hwnd, launch.ProcessId,
+                            window, HoldsClick, PrepareActivation, send, ReadClick, Connected, foreground));
+                return NativePhysicalClick.Exchange(intent, PinElement, PinAnnotation, hwnd, launch.ProcessId, window, HoldsClick,
+                    PrepareActivation, Send, ReadClick, Connected);
             }
             var minimized = primary && IsIconic(hwnd);
             var element = minimized ? null : Resolve(root);
