@@ -40,6 +40,7 @@ from . import native_installed_pair as pair
 from . import native_protocol_active as active_stage
 from . import native_protocol_content as content
 from . import native_protocol_encoding as encoding
+from . import native_protocol_execution as execution
 from . import native_protocol_mux as mux
 from . import native_protocol_mux_active as mux_active
 from . import native_protocol_mux_journey as mux_journey
@@ -540,7 +541,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     output = (pair.owned_evidence(f"043-{args.journey}", args.platform, args.run_id, args.attempt)
               if args.journey in (prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                   prompt_exception.JOURNEY, prompt_console.JOURNEY, mux_active.JOURNEY,
-                                  negotiation.PROMPT_PAGINATION)
+                                  negotiation.PROMPT_PAGINATION, execution.JOURNEY)
               else evidence_root(args.platform, args.run_id, args.attempt))
     require(not scratch.exists(), f"this run's scratch already exists: {scratch}")
     require(not output.exists(), f"this run's evidence already exists: {output}")
@@ -550,6 +551,8 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     result = run_owned(args, checkout, scratch, output)
     if args.journey == prompt_console.JOURNEY:
         prompt_console.require_remaining(result["console"], args.console_case)
+    if args.journey == execution.JOURNEY:
+        execution.require_pair(result["executionProgress"])
     shutil.rmtree(scratch)
     return result
 
@@ -583,7 +586,7 @@ def run_owned(args, checkout, scratch, output):
     prompt_snapshot_only = args.journey == prompt_examples.SNAPSHOT_JOURNEY
     prompt_function_only = args.journey == prompt_examples.FUNCTION_JOURNEY
     prompt_only = prompt_examples_only or prompt_exception_only or prompt_snapshot_only or prompt_function_only
-    if not no_adapter and args.journey != prompt_console.JOURNEY:
+    if not no_adapter and args.journey not in (prompt_console.JOURNEY, execution.JOURNEY):
         fixture.mkdir()
         if not prompt_only:
             (fixture / "Marker.cs").write_bytes(FIXTURE)
@@ -637,6 +640,14 @@ def run_owned(args, checkout, scratch, output):
             ))
             summary = {**args.stamp, "slice": args.journey, "hashes": hashes, "console": result,
                        "caseSelection": list(args.console_case),
+                       "productStatus": "NOT_QUALIFIED", "receipt": None}
+            pair.save(output / "summary.json", summary)
+            return summary
+        if args.journey == execution.JOURNEY:
+            observed = asyncio.run(execution.capture(
+                checkout, work, output / "raw", adapter, {side: peer for side, (peer, _, _) in sides.items()},
+            ))
+            summary = {**args.stamp, "slice": args.journey, "hashes": hashes, "executionProgress": observed,
                        "productStatus": "NOT_QUALIFIED", "receipt": None}
             pair.save(output / "summary.json", summary)
             return summary
@@ -1071,7 +1082,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--platform", choices=sorted(pair.HOSTS), required=True)
     parser.add_argument("--journey", choices=("full", "mux", mux_active.JOURNEY, "encoding", "breakpoints", "roots-fallback",
-                                              negotiation.PROMPT_PAGINATION,
+                                              negotiation.PROMPT_PAGINATION, execution.JOURNEY,
                                               prompt_examples.JOURNEY, prompt_examples.SNAPSHOT_JOURNEY, prompt_examples.FUNCTION_JOURNEY,
                                               prompt_exception.JOURNEY, prompt_console.JOURNEY), default="full")
     parser.add_argument("--console-case", action="append", choices=prompt_console.CONSOLE_CASES,
@@ -1108,6 +1119,7 @@ def main() -> None:
                         "breakpoints": len(SIDES) * CAPTURE_PROCESSES,
                         "roots-fallback": len(SIDES) * CAPTURE_PROCESSES,
                         negotiation.PROMPT_PAGINATION: sum(map(len, PROMPT_PAGINATION_CONNECTIONS.values())),
+                        execution.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.SNAPSHOT_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
                         prompt_examples.FUNCTION_JOURNEY: len(SIDES) * CAPTURE_PROCESSES,
@@ -1116,6 +1128,9 @@ def main() -> None:
     )
     args.stamp = stamp
     summary = run(args, checkout)
+    if args.journey == execution.JOURNEY:
+        print("NCD-043 INSTALLED EXECUTION PROGRESS " + json.dumps(summary["executionProgress"], separators=(",", ":")))
+        return
     if args.journey == prompt_console.JOURNEY:
         print("NCD-043 CONSOLE DIAGNOSTIC " + json.dumps({case: {
             side: {"recordedExamples": row.get("recordedExamples", 0), "gaps": row.get("gaps", [])}
