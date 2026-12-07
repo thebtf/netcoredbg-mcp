@@ -116,7 +116,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     env = os.environ
     mode = env["PARITY_MODE"]
     theme_effects = card == "NCD-032" and scope == "theme-effects"
-    scoped_keys = card == "NCD-032" and scope == "scoped-keys" and candidate_slice == scope
+    scoped_keys = card == "NCD-032" and scope in ("scoped-keys", "scoped-keys-remaining") and candidate_slice == "scoped-keys"
     qualifying = card == "NCD-035" and mode == "qualification"
     provider_qualification = card == "NCD-030" and mode == "qualification"
     lifetime_only = card == "NCD-035" and mode == "monitor-lifetime"

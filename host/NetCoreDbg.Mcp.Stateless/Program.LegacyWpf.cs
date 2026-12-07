@@ -795,7 +795,8 @@ internal static partial class Program
             if ((scope.Selection ?? scope.NamedObservation) is { } pinned &&
                 ((named is null) != (scope.NamedObservation is null) || !JsonNode.DeepEquals(target, pinned)))
                 return LegacyError("The invocation target changed since the previous find.", state);
-            var result = await binding.InvokeAsync(id, current, token, target, observed: true, legacyNamedSelector: string.IsNullOrWhiteSpace(request.Name) ? null : selectors).ConfigureAwait(false);
+            var result = await binding.InvokeAsync(id, current, token, target, observed: true,
+                legacySelector: selectors).ConfigureAwait(false);
             if (result["kind"]?.GetValue<string>() != "ui_invoke_observed_success")
             {
                 var message = result["message"]?.GetValue<string>() ?? "Invocation could not be confirmed.";

@@ -109,7 +109,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     private void OnUiInvokeAuthorityRevoked(NetCoreDbgSession _) => _uiInvoke.Retire();
 
     internal Task<JsonObject> InvokeAsync(string automationId, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
-        JsonObject? expectedTarget = null, bool observed = false, JsonObject? legacyNamedSelector = null)
+        JsonObject? expectedTarget = null, bool observed = false, JsonObject? legacySelector = null)
     {
         if (Volatile.Read(ref _disposed) != 0 || !isSessionCurrent())
             return Task.FromResult(NativeUiInvokeResult.Refused("DEBUG_SESSION_NOT_FOUND", observed));
@@ -130,9 +130,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
             session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
             TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
-        if (legacyNamedSelector is not null)
+        if (legacySelector is not null)
             return observed && expectedTarget is not null
-                ? _uiInvoke.InvokeLegacyNamedAsync(bridgePath, target, hwnd, automationId, legacyNamedSelector, expectedTarget, Current, cancellationToken)
+                ? _uiInvoke.InvokeLegacySelectorAsync(bridgePath, target, hwnd, automationId, legacySelector, expectedTarget, Current, cancellationToken)
                 : Task.FromResult(NativeUiInvokeResult.Refused("INVALID_TOOL_ARGUMENTS", observed));
         return _uiInvoke.InvokeAsync(bridgePath, target, hwnd, automationId, Current, cancellationToken, expectedTarget, observed);
     }

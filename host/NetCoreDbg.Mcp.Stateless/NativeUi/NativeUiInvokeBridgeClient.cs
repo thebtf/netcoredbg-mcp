@@ -33,7 +33,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         Func<bool> authorizeDispatch,
         CancellationToken cancellationToken)
     {
-        var observed = NativeUiDiscoveryContract.Text(request, "operation") is "prepare_observed" or "prepare_legacy_named";
+        var observed = NativeUiDiscoveryContract.Text(request, "operation") is "prepare_observed" or "prepare_legacy_named" or "prepare_legacy_exact";
         if (Interlocked.Exchange(ref _started, 1) != 0)
             return NativeUiInvokeResult.Refused("UI_INVOKE_ALREADY_USED", observed);
 
