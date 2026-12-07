@@ -9,14 +9,16 @@ from .native_window_read_pair import run
 
 TOOL = "ui_grid"
 KEY = f"tool:{TOOL}"
+MIXED_KEY = f"mixed/{KEY}"
 SCOPE = "grid-offscreen-viewport"
 ENVIRONMENT = {**PROFILE, "NATIVE_DISCOVERY_GRID_VIEWPORT_WITNESS": "1"}
 SELECT = "select-virtual-grid-viewport-row"
 SCROLL = "scroll-virtual-grid-viewport"
+SELECT_TARGET = "select-virtual-grid-viewport-target"
 
 
 class ViewportOracle(GridOracle):
-    commands = (*GridOracle.commands, SELECT, SCROLL)
+    commands = (*GridOracle.commands, SELECT, SCROLL, SELECT_TARGET)
 
 
 def require_offscreen_selection(initial, selected, before):
@@ -39,20 +41,24 @@ def require_offscreen_selection(initial, selected, before):
     return {"index": row["rowIndex"], "identity": row["name"], "derived": False}
 
 
-def viewport_facts(reply, facts):
+def viewport_facts(reply, facts, *, virtual_index_unavailable=False):
     require(facts["receiver_error"] is None, facts["receiver_error"])
     body = action_body(reply, "viewport", "viewport")
     snapshot = body.get("snapshot")
     require(isinstance(snapshot, dict) and body.get("phase") == "before" and body.get("probe_name") == SCOPE and
             snapshot.get("row_count") == 160, f"unexpected public viewport envelope: {body}")
-    expected = facts["expected_selection"]
+    offscreen = facts["expected_selection"]
+    expected = [{**offscreen, "index": None} if virtual_index_unavailable else offscreen]
+    if "expected_visible_selection" in facts:
+        expected.append(facts["expected_visible_selection"])
     received = snapshot.get("selected_rows")
     require(received != [], f"selection underreported: viewport returned PASS with selected_rows=[] while WPF held {expected}")
-    require(exact_json(received, [expected]),
-            f"viewport returned {received!r} instead of the independently selected row {expected}")
+    require(isinstance(received, list) and len(received) == len(expected) and
+            all(any(exact_json(row, wanted) for row in received) for wanted in expected),
+            f"viewport returned {received!r} instead of the independently selected rows {expected}")
     visible = snapshot.get("visible_rows")
     require(isinstance(visible, list) and all(isinstance(row, dict) for row in visible) and
-            not any(row.get("index") == expected["index"] for row in visible) and
+            not any(row.get("index") == offscreen["index"] or row.get("identity") == offscreen["identity"] for row in visible) and
             exact_json([row for row in visible if row.get("index") == 120], [
                 {"index": 120, "identity": "Virtual row 120", "derived": False}]),
             f"public viewport did not report visible row 120 apart from offscreen row 2: {visible}")
@@ -95,26 +101,54 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side):
     before = await oracle.sample(bound, wire, "viewport:selected-offscreen-before", command=SCROLL)
     expected = require_offscreen_selection(initial, selected, before)
 
-    reply = await call(wire, TOOL, {"action": "viewport", "automation_id": GRID,
-        "identity": {"column": "Name"}, "expect": {"selected_payload_preserved": True},
-        "phase": "before", "probe_name": SCOPE})
-    after = await oracle.sample(bound, wire, "viewport:selected-offscreen-after")
-    decoy_after = await decoy.bracket()
-    witness_log(decoy_dir, "viewport:decoy-after", decoy_after[1], next_request=wire.next_id)
+    async def read_viewport(baseline, label, first_decoy, decoy_label):
+        reply = await call(wire, TOOL, {"action": "viewport", "automation_id": GRID,
+            "identity": {"column": "Name"}, "expect": {"selected_payload_preserved": True},
+            "phase": "before", "probe_name": SCOPE})
+        after = await oracle.sample(bound, wire, label + "-after")
+        last_decoy = await decoy.bracket()
+        witness_log(decoy_dir, decoy_label, last_decoy[1], next_request=wire.next_id)
+        receiver_error = None
+        try:
+            require_fresh_pair(first_decoy, last_decoy, bound)
+            require(foreign == grid_sample(last_decoy[1]), "viewport read changed the decoy grid")
+            require(baseline == after, "viewport read changed the owned WPF viewport, row realization or selection")
+        except ValueError as exc:
+            receiver_error = str(exc)
+        return reply, {"expected_selection": expected, "receiver_error": receiver_error}
 
-    receiver_error = None
-    try:
-        require_fresh_pair(decoy_before, decoy_after, bound)
-        require(foreign == grid_sample(decoy_after[1]), "viewport read changed the decoy grid")
-        require(before == after, "viewport read changed the owned WPF viewport, row realization or selection")
-    except ValueError as exc:
-        receiver_error = str(exc)
+    reply, facts = await read_viewport(before, "viewport:selected-offscreen", decoy_before, "viewport:decoy-after")
+    mixed_decoy = await decoy.bracket()
+    witness_log(decoy_dir, "viewport:mixed-decoy-before", mixed_decoy[1], next_request=wire.next_id)
+    require(foreign == grid_sample(mixed_decoy[1]), "mixed-selection decoy already changed")
+    mixed = await oracle.sample(bound, wire, "viewport:mixed-before", command=SELECT_TARGET)
+    target = mixed["target"]
+    names = mixed["selectedRowNames"]
+    require(target["rowIndex"] == 120 and target["name"] == "Virtual row 120" and
+            target["containerMatchesItem"] is True and target["visibleInViewport"] is True and
+            sorted(names) == ["Virtual row 120", "Virtual row 2"] and
+            mixed == {**before, "selectedRowNames": names, "selectionChanges": before["selectionChanges"] + 1},
+            "fixture did not add visible row 120 while keeping the original row 2 selected and unrealized")
+    mixed_reply, mixed_facts = await read_viewport(mixed, "viewport:mixed", mixed_decoy, "viewport:mixed-decoy-after")
+    mixed_facts["expected_visible_selection"] = {"index": target["rowIndex"], "identity": target["name"], "derived": False}
+
     recorder = Recorder(framework, side)
-    recorder.record(KEY, "Compared one viewport reply to the independently selected offscreen WPF row",
-                    {"expected_selection": expected, "receiver_error": receiver_error}, [reply])
+    for key, observed, witness in ((KEY, reply, facts), (MIXED_KEY, mixed_reply, mixed_facts)):
+        recorder.record(key, "Observed the public viewport and the independently selected WPF rows", witness, [observed])
     return recorder
+
+
+async def verify_candidate(_wire, recorder):
+    errors = {}
+    for key in (KEY, MIXED_KEY):
+        row = recorder.rows[key]
+        try:
+            row["facts"].update(viewport_facts(row["calls"][0], row["facts"], virtual_index_unavailable=True))
+        except ValueError as exc:
+            errors[key] = str(exc)
+    require(not errors, f"installed viewport selection discrepancies: {errors}")
 
 
 if __name__ == "__main__":
     run("NCD-034", (TOOL,), journey, profiles=("primary",), scope=SCOPE, decoy_environment=ENVIRONMENT,
-        compare_observations=compare_observations)
+        reference_frameworks=(), after_stop=verify_candidate)

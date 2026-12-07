@@ -76,6 +76,7 @@ public static class DiscoveryContract
     public const string VirtualGridSample = "virtual-grid-sample";
     public const string SelectVirtualGridViewportRow = "select-virtual-grid-viewport-row";
     public const string ScrollVirtualGridViewport = "scroll-virtual-grid-viewport";
+    public const string SelectVirtualGridViewportTarget = "select-virtual-grid-viewport-target";
     public const string ReplaceVirtualGrid = "replace-virtual-grid";
     public const string ReplaceVirtualGridLaterRow = "replace-virtual-grid-later-row";
     public const string RestoreVirtualGridLaterRow = "restore-virtual-grid-later-row";
@@ -609,6 +610,7 @@ public static class DiscoveryCommands
         DiscoveryContract.VirtualGridSample,
         DiscoveryContract.SelectVirtualGridViewportRow,
         DiscoveryContract.ScrollVirtualGridViewport,
+        DiscoveryContract.SelectVirtualGridViewportTarget,
         DiscoveryContract.ReplaceVirtualGrid,
         DiscoveryContract.ReplaceVirtualGridLaterRow,
         DiscoveryContract.RestoreVirtualGridLaterRow,

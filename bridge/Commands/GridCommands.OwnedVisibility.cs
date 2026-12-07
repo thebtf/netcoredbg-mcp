@@ -184,7 +184,7 @@ public static partial class GridCommands
             {
                 phase = "selection";
                 RequireCurrent();
-                var observation = ReadOwnedVisibilitySelection(grid, newScope(), gridId, view, selection);
+                var observation = ReadOwnedVisibilitySelection(grid, newScope(), gridId, view.Rows, selection);
                 RequireCurrent();
                 if (attempted && (selection is null) != (observation is null))
                     throw new OwnedVisibilityEvidenceException("selection_pattern_changed");
@@ -432,11 +432,11 @@ public static partial class GridCommands
             ? percent : throw new OwnedVisibilityEvidenceException("scroll_percent_unavailable", retryable: true);
 
     private static Dictionary<string, OwnedVisibilitySelection>? ReadOwnedVisibilitySelection(AutomationElement grid,
-        GridReadScope scope, int[] gridId, OwnedVisibilityView view, Dictionary<string, OwnedVisibilitySelection>? retained)
+        GridReadScope scope, int[] gridId, IEnumerable<RowMatch> projected, Dictionary<string, OwnedVisibilitySelection>? retained)
     {
         scope.Admit(grid);
         var visible = new Dictionary<string, RowMatch>(StringComparer.Ordinal);
-        foreach (var candidate in view.Rows)
+        foreach (var candidate in projected)
         {
             if (!ViewportTrue(candidate.Row["selected"]))
                 continue;

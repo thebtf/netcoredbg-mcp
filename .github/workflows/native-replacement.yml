@@ -1551,7 +1551,7 @@ jobs:
             dotnet publish tests/fixtures/AvaloniaSmokeApp/AvaloniaSmokeApp.csproj -c Debug -o (Join-Path $scratch 'AvaloniaSmokeApp')
             return
           }
-          if ($env:FILE_DIALOG_PENDING_OPEN -ne 'true' -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
+          if ($env:PARITY_MODE -ne 'grid-offscreen-viewport' -and $env:FILE_DIALOG_PENDING_OPEN -ne 'true' -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -1778,7 +1778,7 @@ jobs:
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-actions'
         run: python -m tests.native_grid_row_actions_consumer
 
-      - name: Compare selected offscreen row in the public viewport
+      - name: Verify offscreen and mixed selection in the installed native viewport
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport'
         run: python -m tests.native_grid_offscreen_viewport_consumer
 

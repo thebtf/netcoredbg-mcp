@@ -1,6 +1,8 @@
+import asyncio
+
 import pytest
 
-from .native_grid_offscreen_viewport_consumer import KEY, SCOPE, TOOL, compare_observations
+from .native_grid_offscreen_viewport_consumer import KEY, MIXED_KEY, SCOPE, TOOL, compare_observations, verify_candidate
 from .native_window_discovery_consumer import Call, Recorder
 
 SELECTED = {"index": 2, "identity": "Virtual row 2", "derived": False}
@@ -53,3 +55,23 @@ def test_exact_selection_reports_both_original_replies():
     for peer, key in ((reference, "reference"), (candidate, "actual")):
         assert result[key]["facts"]["selected_rows"] == [SELECTED]
         assert result[key]["calls"] == peer.rows[KEY]["raw"]
+
+
+@pytest.mark.parametrize(("offscreen", "mixed", "invalid"), [
+    ([{**SELECTED, "index": None}], [VISIBLE, {**SELECTED, "index": None}], None),
+    ([], [VISIBLE, {**SELECTED, "index": None}], KEY),
+    ([{**SELECTED, "index": None}], [VISIBLE], MIXED_KEY),
+    ([{**SELECTED, "index": None}], [VISIBLE, SELECTED], MIXED_KEY),
+    ([{**SELECTED, "index": None}], [VISIBLE, {**SELECTED, "index": None, "derived": True}], MIXED_KEY),
+])
+def test_candidate_requires_both_viewport_replies_to_prove_selection(offscreen, mixed, invalid):
+    recorder = observation("candidate", offscreen)
+    recorder.rows[MIXED_KEY] = observation("candidate", mixed).rows[KEY]
+    recorder.rows[MIXED_KEY]["facts"]["expected_visible_selection"] = VISIBLE
+    if invalid is None:
+        asyncio.run(verify_candidate(None, recorder))
+        assert recorder.rows[KEY]["facts"]["selected_rows"] == offscreen
+        assert recorder.rows[MIXED_KEY]["facts"]["selected_rows"] == mixed
+    else:
+        with pytest.raises(ValueError, match=rf"'{invalid}':"):
+            asyncio.run(verify_candidate(None, recorder))

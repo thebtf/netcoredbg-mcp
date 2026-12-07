@@ -477,6 +477,8 @@ internal sealed class DiscoveryScene
                 return _virtualGrid?.SelectViewportRow() == true || Refuse("no unselected viewport diagnostic grid");
             case DiscoveryContract.ScrollVirtualGridViewport:
                 return _virtualGrid?.ScrollViewport() == true || Refuse("no selected viewport diagnostic row");
+            case DiscoveryContract.SelectVirtualGridViewportTarget:
+                return _virtualGrid?.AddViewportSelection() == true || Refuse("no visible target beside the selected offscreen row");
             case DiscoveryContract.ReplaceVirtualGrid:
                 if (_virtualGrid is null) return Refuse("virtual grid scene not enabled");
                 _virtualGrid.Replace(command.Sequence);

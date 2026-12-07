@@ -20,6 +20,7 @@ public static partial class GridCommands
         var snapshot = VisibleRowsResult(grid, gridPattern.RowCount.Value, rows, columns, scope);
         var observedRows = snapshot["visible_rows"]!.AsArray();
 
+        var preserveSelection = ViewportTrue((request["expect"] as JsonObject)?["selected_payload_preserved"]);
         var visibleRows = new JsonArray();
         var selectedRows = new JsonArray();
         int? firstIndex = null;
@@ -31,7 +32,7 @@ public static partial class GridCommands
         {
             var rowRef = ProjectViewportRow(row, column, out var index, out var derived);
             visibleRows.Add(rowRef);
-            if (ViewportTrue(row["selected"]))
+            if (!preserveSelection && ViewportTrue(row["selected"]))
                 selectedRows.Add(rowRef.DeepClone());
             if (index is int value)
             {
@@ -42,17 +43,42 @@ public static partial class GridCommands
                 identityStrategy["derived"] = true;
         }
 
-        if (selectedRows.Count == 0 && ViewportTrue((request["expect"] as JsonObject)?["selected_payload_preserved"]))
+        if (preserveSelection)
         {
-            if (!grid.Patterns.Selection.TryGetPattern(out _))
+            try
             {
-                var unsupported = Unsupported("SelectionPattern");
-                unsupported["status"] = "BLOCKED";
-                return unsupported;
+                var gridId = ReadOwnedVisibilityRuntimeId(grid, "selection_grid_runtime_id_unavailable");
+                var projected = rows.Zip(observedRows, static (element, row) => new RowMatch(element, row!.AsObject()));
+                var selection = ReadOwnedVisibilitySelection(grid, scope, gridId, projected, retained: null)
+                    ?? throw new OwnedVisibilityEvidenceException("selection_pattern_unavailable");
+                foreach (var selected in selection.Values)
+                {
+                    if (selected.RealizedRow is { } row)
+                    {
+                        var rowRef = ProjectViewportRow(row, column, out _, out _);
+                        rowRef["index"] = selected.LogicalIndex < 0 ? null : JsonValue.Create(selected.LogicalIndex);
+                        selectedRows.Add(rowRef);
+                    }
+                    else
+                    {
+                        selectedRows.Add(new JsonObject
+                        {
+                            ["index"] = null,
+                            ["identity"] = selected.Name,
+                            ["derived"] = false,
+                        });
+                    }
+                }
             }
-
-            foreach (var row in BuildSelectedRows(grid, rows, columns, scope).OfType<JsonObject>())
-                selectedRows.Add(ProjectViewportRow(row, column, out _, out _));
+            catch (OwnedVisibilityEvidenceException error)
+            {
+                return new JsonObject
+                {
+                    ["status"] = "BLOCKED",
+                    ["reason"] = "current grid selection could not be confirmed",
+                    ["check"] = error.Message,
+                };
+            }
         }
 
         return new JsonObject

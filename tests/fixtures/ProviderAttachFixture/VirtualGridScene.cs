@@ -92,6 +92,19 @@ internal sealed class VirtualGridScene
         return true;
     }
 
+    internal bool AddViewportSelection()
+    {
+        if (!_observeViewport || _grid.SelectedItems.Count != 1 ||
+            !ReferenceEquals(_grid.SelectedItem, _rows[ViewportSelectionIndex]) ||
+            _grid.ItemContainerGenerator.ContainerFromItem(_rows[ViewportSelectionIndex]) is not null ||
+            _grid.ItemContainerGenerator.ContainerFromItem(_rows[TargetIndex]) is not DataGridRow target ||
+            !ReferenceEquals(target.Item, _rows[TargetIndex]) || !VisibleInViewport(target))
+            return false;
+        _grid.SelectedItems.Add(_rows[TargetIndex]);
+        _grid.UpdateLayout();
+        return true;
+    }
+
     internal void Replace(long sequence)
     {
         var before = Observe();
