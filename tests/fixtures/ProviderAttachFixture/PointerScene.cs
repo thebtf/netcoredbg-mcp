@@ -177,6 +177,13 @@ internal sealed class PointerScene
     internal long? LeftDownSequence(int timestamp) =>
         _leftDown is { } down && down.Timestamp == timestamp ? down.Sequence : null;
 
+    internal bool CloseMenu()
+    {
+        if (_menu is not { IsOpen: true }) return false;
+        _menu.IsOpen = false;
+        return true;
+    }
+
     internal JsonObject Snapshot(bool includeOrigin = false)
     {
         var rows = new JsonArray();

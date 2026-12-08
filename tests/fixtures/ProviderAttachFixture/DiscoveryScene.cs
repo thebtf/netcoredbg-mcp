@@ -467,7 +467,7 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
-            case DiscoveryContract.RenamePointerReceiver or DiscoveryContract.PointerSample or DiscoveryContract.PointerMinimize
+            case DiscoveryContract.RenamePointerReceiver or DiscoveryContract.PointerSample or DiscoveryContract.PointerMinimize or DiscoveryContract.ClosePointerMenu
                 when _pointer is not null && _pointerWriter is not null && _main is { IsVisible: true }:
                 bool minimizedClick = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_MINIMIZED_CLICK") == "1";
                 if (command.Action == DiscoveryContract.PointerMinimize)
@@ -478,6 +478,8 @@ internal sealed class DiscoveryScene
                 }
                 if (command.Action == DiscoveryContract.RenamePointerReceiver && !_pointer.RenameReceiver())
                     return Refuse("no selector click receiver to rename");
+                if (command.Action == DiscoveryContract.ClosePointerMenu && !_pointer.CloseMenu())
+                    return Refuse("no open pointer menu");
                 var observation = _pointer.Snapshot();
                 if (minimizedClick)
                 {

@@ -102,6 +102,7 @@ public static class DiscoveryContract
     public const string FocusSample = "focus-sample";
     public const string PointerSample = "pointer-sample";
     public const string PointerMinimize = "pointer-minimize";
+    public const string ClosePointerMenu = "close-pointer-menu";
     public const string PromptGridSample = "virtual-grid-sample";
     public const string RenamePointerReceiver = "rename-pointer-receiver";
     public const string DeferFocusField = "defer-control-a2";
@@ -636,6 +637,7 @@ public static class DiscoveryCommands
         DiscoveryContract.FocusSample,
         DiscoveryContract.PointerSample,
         DiscoveryContract.PointerMinimize,
+        DiscoveryContract.ClosePointerMenu,
         DiscoveryContract.PromptGridSample,
         DiscoveryContract.RenamePointerReceiver,
         DiscoveryContract.DeferFocusField,
