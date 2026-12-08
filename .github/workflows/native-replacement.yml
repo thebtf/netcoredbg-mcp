@@ -3061,7 +3061,7 @@ jobs:
           --filter 'FullyQualifiedName~NativePhysicalDragContractTests'
 
       - name: Check owned hover evidence without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'owned-hover'
+        if: env.PARITY_CARD == 'NCD-031' && (env.PARITY_MODE == 'qualification' || (env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'owned-hover'))
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~NativePhysicalHoverContractTests'

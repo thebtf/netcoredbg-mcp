@@ -38,6 +38,61 @@ public sealed class NativePhysicalHoverContractTests
     }
 
     [Theory]
+    [InlineData(25, "move_pointer", 0, 50)]
+    [InlineData(50, "move_pointer", 0, 50)]
+    [InlineData(51, "move_pointer", 0, null)]
+    [InlineData(51, "move_pointer", 1, 50)]
+    [InlineData(180, "resolve_root", 179, null)]
+    [InlineData(180, "resolve_root", 180, 0)]
+    [InlineData(180, "resolve_target", 180, 0)]
+    [InlineData(180, "validate_target", 182, 0)]
+    public void HoverRefusesBeforeMutationOnlyWhenItsBudgetCannotCoverThePhase(
+        int timeout, string phase, int elapsed, int? reserve)
+    {
+        var selectors = new JsonObject { ["automation_id"] = "Target", ["timeout_ms"] = timeout };
+        var hover = Invoke("ReadHover", selectors);
+        var result = Invoke("HoverDeadline", hover, phase, (long)elapsed);
+        if (reserve is null)
+        {
+            Assert.Null(result);
+            return;
+        }
+        var body = Assert.IsType<JsonObject>(result);
+        Assert.Equal("BLOCKED", (string?)body["status"]);
+        Assert.Equal("not_started", (string?)body["pointerMutationState"]);
+        Assert.Equal(phase, (string?)body["phase"]);
+        Assert.Equal(timeout, (int?)body["requested"]?["timeoutMs"]);
+        Assert.Equal(reserve, (int?)body["requiredRemainingMs"]);
+        Assert.Equal(Math.Max(0, timeout - elapsed), (long?)body["remainingMs"]);
+    }
+
+    [Theory]
+    [InlineData(null, "null", true)]
+    [InlineData("elapsedMs", "130", false)]
+    [InlineData("elapsedMs", "-1", false)]
+    [InlineData("phase", "\"postconditions\"", false)]
+    [InlineData("pointerMutationState", "\"moved\"", false)]
+    [InlineData("requiredRemainingMs", "0", false)]
+    [InlineData("timeoutMs", "25", false)]
+    public void HelperDeadlineMustMatchTheRequestAndProveNoMutation(string? field, string value, bool accepted)
+    {
+        var window = Parse("""{"hwnd":"98","runtimeId":[7,1]}""");
+        var request = Parse("""{"primary":true,"processId":41,"hoverSelector":{"automation_id":"Target","timeout_ms":181}}""");
+        request["selectedWindow"] = window.DeepClone();
+        var permit = Parse("""{"point":{"x":-10,"y":31},"receiver":98,"elementRuntimeId":[7,2],"resolvedSelector":{"criterion":"automationId","automationId":"Target"}}""");
+        var body = Parse("""
+            {"status":"BLOCKED","pointerMutationState":"not_started","phase":"move_pointer",
+             "reason":"hover deadline cannot accommodate required pre-mutation work",
+             "timeoutMs":181,"elapsedMs":131,"requiredRemainingMs":50,"remainingMs":50,
+             "requested":{"timeoutMs":181},"accepted":{"deadline":"elapsedMs + requiredRemainingMs must be less than 181"},
+             "next_step":"Use a responsive foreground target or increase timeout_ms within 1..30000."}
+            """);
+        if (field is not null) body[field] = JsonNode.Parse(value);
+        Assert.Equal(accepted, (bool)Invoke("IsHoverDeadlineReport", request, body)!);
+        Assert.Equal(accepted, (bool)Invoke("IsHoverReport", request, permit, window, body)!);
+    }
+
+    [Theory]
     [InlineData(null, "null", true)]
     [InlineData("click", "true", false)]
     [InlineData("focusUnchanged", "false", false)]

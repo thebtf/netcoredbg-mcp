@@ -1228,6 +1228,8 @@ internal static partial class Program
                     if (!binding.ActionsUseConfiguredBridge)
                         return LegacyResponse(NativePhysicalClick.HoverUnsupported(hover), state);
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                    if (NativePhysicalClick.HoverDeadline(hover, "move_pointer", 0) is { } deadlineRefusal)
+                        return LegacyResponse(deadlineRefusal, state);
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
                     var reply = await binding.ChangeControlAsync(name, selectors,
                         scope.WindowExplicitlySelected ? scope.Window : null, scope.InitialStateWindow, Current,

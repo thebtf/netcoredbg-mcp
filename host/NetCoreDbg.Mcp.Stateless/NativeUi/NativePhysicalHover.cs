@@ -17,8 +17,39 @@ internal static partial class NativePhysicalClick
     internal const string HoverStealth = "ui_hover is unavailable in stealth mode because it moves the real pointer; call ui_bring_to_front to exit stealth mode first";
     internal const string HoverUncertain = "The physical hover outcome is unknown; do not automatically retry.";
     private const string HoverCapability = "selector-scoped pointer hover";
+    private const int HoverSettleMs = 50;
 
     internal sealed record Hover(Selector Criteria, int TimeoutMs) : Intent;
+    private sealed class HoverDeadlineReached(string phase, long elapsedMs) : TimeoutException
+    {
+        internal string Phase { get; } = phase;
+        internal long ElapsedMs { get; } = elapsedMs;
+    }
+
+    internal static JsonObject? HoverDeadline(Hover hover, string phase, long elapsedMs)
+    {
+        var reserve = HoverReserve(phase);
+        if (elapsedMs < hover.TimeoutMs - reserve) return null;
+        return new JsonObject
+        {
+            ["status"] = "BLOCKED", ["pointerMutationState"] = "not_started", ["phase"] = phase,
+            ["reason"] = reserve > 0 ? "hover deadline cannot accommodate required pre-mutation work" : "hover deadline exceeded",
+            ["timeoutMs"] = hover.TimeoutMs, ["elapsedMs"] = elapsedMs, ["requiredRemainingMs"] = reserve,
+            ["remainingMs"] = Math.Max(0, hover.TimeoutMs - elapsedMs),
+            ["requested"] = new JsonObject { ["timeoutMs"] = hover.TimeoutMs },
+            ["accepted"] = new JsonObject { ["deadline"] = $"elapsedMs + requiredRemainingMs must be less than {hover.TimeoutMs}" },
+            ["next_step"] = "Use a responsive foreground target or increase timeout_ms within 1..30000.",
+        };
+    }
+
+    private static int HoverReserve(string phase) => phase == "move_pointer" ? HoverSettleMs : 0;
+
+    internal static bool IsHoverDeadlineReport(JsonObject request, JsonObject data) =>
+        (bool?)request["primary"] == true && request["hoverSelector"] is JsonObject args && ReadHover(args) is { } hover &&
+        data["phase"] is JsonValue phase && phase.TryGetValue<string>(out var label) &&
+        label is "resolve_root" or "resolve_target" or "validate_target" or "move_pointer" &&
+        data["elapsedMs"] is JsonValue elapsed && elapsed.TryGetValue<long>(out var ms) && ms >= 0 &&
+        JsonNode.DeepEquals(data, HoverDeadline(hover, label, ms));
 
     internal static bool TryHoverTimeout(Dictionary<string, JsonElement> arguments, out int timeout)
     {
@@ -104,6 +135,7 @@ internal static partial class NativePhysicalClick
         if (request["hoverSelector"] is not JsonObject args || ReadHover(args) is not { } hover ||
             !JsonNode.DeepEquals(request["selectedWindow"], window) || prepared is not JsonObject permit ||
             (int?)data["timeoutMs"] != hover.TimeoutMs) return false;
+        if (IsHoverDeadlineReport(request, data)) return true;
         if ((string?)data["status"] == "BLOCKED" && (string?)data["pointerMutationState"] == "unknown")
             return (string?)data["reason"] == HoverUncertain;
         if ((string?)data["status"] == "FAIL" && (string?)data["pointerMutationState"] == "moved")
@@ -138,12 +170,18 @@ internal static partial class NativePhysicalClick
         {
             var walker = automation.RawViewWalker;
             bool TimeLeft() => clock.ElapsedMilliseconds < hover.TimeoutMs && connected();
+            bool CheckBeforeMove(string phase)
+            {
+                var elapsed = clock.ElapsedMilliseconds;
+                if (elapsed >= hover.TimeoutMs - HoverReserve(phase)) throw new HoverDeadlineReached(phase, elapsed);
+                return connected();
+            }
             (IUIAutomationElement Element, string Relation)? Hit(IUIAutomationElement target, PhysicalClick point)
             {
                 var hit = automation.ElementFromPoint(new tagPOINT { x = point.X, y = point.Y });
                 if (hit is null || !inWindow(hit)) return null;
                 var element = hit;
-                for (int i = 0; i < 64 && element is not null && TimeLeft(); i++, element = walker.GetParentElement(element))
+                for (int i = 0; i < 64 && element is not null && (dispatched ? TimeLeft() : CheckBeforeMove("validate_target")); i++, element = walker.GetParentElement(element))
                 {
                     if (automation.CompareElements(target, element) != 0) return (hit, i == 0 ? "self" : "descendant");
                     if (automation.CompareElements(root, element) != 0) break;
@@ -158,7 +196,7 @@ internal static partial class NativePhysicalClick
             }
             if (!holds() || !Foreground(out _) || !inWindow(root))
                 return Fail("The selected window is not the original foreground window.");
-            var selection = ResolveHover(root, hover.Criteria, automation, hwnd, pid, inWindow, TimeLeft);
+            var selection = ResolveHover(root, hover.Criteria, automation, hwnd, pid, inWindow, CheckBeforeMove);
             if (selection.Element is not { } target) return Fail(selection.Reason!);
             if (!inWindow(target) || target.GetRuntimeId() is not { Length: > 0 and <= 64 } targetId ||
                 target.CurrentIsOffscreen != 0) return Fail("The hover target is not visible in the selected window.");
@@ -169,7 +207,7 @@ internal static partial class NativePhysicalClick
             bool OwnsPoint() => bounds.Left < bounds.Right && bounds.Top < bounds.Bottom && MonitorFromPoint(point, 0) != 0 &&
                 GetClipCursor(out var clip) && clip.Contains(point) && GetWindowRect(hwnd, out var area) && area.Contains(point) &&
                 receiver != 0 && OwnedHit(hwnd, pid, point) == receiver && Uncovered(hwnd, point) && Desktop.Read() == desktop;
-            if (desktop.Move(point) is not { } move || !OwnsPoint() || Hit(target, point) is null || !TimeLeft())
+            if (desktop.Move(point) is not { } move || !OwnsPoint() || Hit(target, point) is null || !CheckBeforeMove("validate_target"))
                 return Fail("The physical point does not hit the original hover target or is covered.");
             var permit = new JsonObject
             {
@@ -180,7 +218,7 @@ internal static partial class NativePhysicalClick
             if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
                 !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit["physicalHover"], permit)) return 1;
 
-            var fresh = ResolveHover(root, hover.Criteria, automation, hwnd, pid, inWindow, TimeLeft);
+            var fresh = ResolveHover(root, hover.Criteria, automation, hwnd, pid, inWindow, CheckBeforeMove);
             if (fresh.Element is not { } live || automation.CompareElements(target, live) == 0 || !inWindow(live) ||
                 !targetId.AsSpan().SequenceEqual(live.GetRuntimeId()) || HoverBounds(live) != bounds ||
                 !JsonNode.DeepEquals(selection.Selector, fresh.Selector) || live.CurrentIsOffscreen != 0 || Hit(live, point) is null)
@@ -190,16 +228,17 @@ internal static partial class NativePhysicalClick
             var focus = automation.GetFocusedElement();
             if (focus is null || !inWindow(focus)) return Fail("Keyboard focus in the selected window could not be verified.");
             var focusBefore = HoverElementInfo(focus);
-            if (Hit(live, point) is null || !holds() || !OwnsPoint() || !Foreground(out var before) || before.Focus != guiAtFocusRead.Focus || !TimeLeft() ||
+            if (Hit(live, point) is null || !holds() || !OwnsPoint() || !Foreground(out var before) || before.Focus != guiAtFocusRead.Focus ||
                 GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 || GetAsyncKeyState(4) < 0 ||
                 GetAsyncKeyState(5) < 0 || GetAsyncKeyState(6) < 0)
                 return Fail("The foreground, receiver or mouse button state changed before movement.");
+            if (!CheckBeforeMove("move_pointer")) return 1;
             if (SendDragInput(1, in move, Marshal.SizeOf<DragInput>()) != 1)
                 return Fail("Windows did not accept the hover move packet.");
             dispatched = true;
             var settling = Stopwatch.StartNew();
             bool Arrived() => GetPhysicalCursorPos(out var actual) && actual == point;
-            while (!Arrived() && TimeLeft() && settling.ElapsedMilliseconds < 50) Thread.Sleep(1);
+            while (!Arrived() && TimeLeft() && settling.ElapsedMilliseconds < HoverSettleMs) Thread.Sleep(1);
             if (!Arrived()) return Report(HoverUnknown(hover));
             var hit = Hit(live, point);
             var hitInfo = hit is { } observed ? HoverElementInfo(observed.Element) : null;
@@ -227,6 +266,10 @@ internal static partial class NativePhysicalClick
                 ["click"] = false, ["button"] = "none", ["timeoutMs"] = hover.TimeoutMs, ["elapsedMs"] = clock.ElapsedMilliseconds,
             });
         }
+        catch (HoverDeadlineReached deadline)
+        {
+            return Report(HoverDeadline(hover, deadline.Phase, deadline.ElapsedMs)!);
+        }
         catch (Exception ex) when (ex is not IOException)
         {
             return dispatched ? Report(HoverUnknown(hover)) : Fail("The original hover selector, hit or focus could not be verified.");
@@ -236,8 +279,10 @@ internal static partial class NativePhysicalClick
     }
     private static (IUIAutomationElement? Element, JsonObject? Selector, string? Reason) ResolveHover(
         IUIAutomationElement root, Selector criteria, IUIAutomation automation, nint hwnd, int pid,
-        Func<IUIAutomationElement, bool> inWindow, Func<bool> timeLeft)
+        Func<IUIAutomationElement, bool> inWindow, Func<string, bool> checkBudget)
     {
+        var phase = "resolve_root";
+        bool TimeLeft() => checkBudget(phase);
         bool Local(IUIAutomationElement element) => element.CurrentProcessId == pid &&
             (element.CurrentNativeWindowHandle == 0 || GetAncestor(new nint(element.CurrentNativeWindowHandle), 2) == hwnd);
         List<IUIAutomationElement> Find(IUIAutomationCondition condition)
@@ -246,14 +291,15 @@ internal static partial class NativePhysicalClick
             var found = new List<IUIAutomationElement>(2);
             for (int i = 0; i < elements.Length && found.Count < 2; i++)
             {
-                if (!timeLeft()) throw new InvalidOperationException("Hover selector resolution expired.");
+                if (!TimeLeft()) throw new IOException("The hover client disconnected during selector resolution.");
                 var element = elements.GetElement(i);
                 if (Local(element) && inWindow(element)) found.Add(element);
             }
+            if (!TimeLeft()) throw new IOException("The hover client disconnected during selector resolution.");
             return found;
         }
         IUIAutomationCondition ById(string value) => automation.CreatePropertyCondition(30011, value);
-        if (!timeLeft()) return (null, null, "Hover expired before selector resolution.");
+        if (!TimeLeft()) throw new IOException("The hover client disconnected before selector resolution.");
         if (!string.IsNullOrWhiteSpace(criteria.RootId))
         {
             var scopes = Find(ById(criteria.RootId));
@@ -261,19 +307,21 @@ internal static partial class NativePhysicalClick
             if (scopes.Count != 1) return (null, null, "The hover root selector is missing or ambiguous in the selected window.");
             root = scopes[0];
         }
+        phase = "resolve_target";
         static (IUIAutomationElement?, JsonObject?, string?) Result(List<IUIAutomationElement> matches, JsonObject selector) => matches.Count == 1
             ? (matches[0], selector, null) : (null, null, "The hover target selector is ambiguous.");
-        if (timeLeft() && !string.IsNullOrWhiteSpace(criteria.AutomationId))
+        if (TimeLeft() && !string.IsNullOrWhiteSpace(criteria.AutomationId))
         {
             var matches = Find(ById(criteria.AutomationId));
             if (matches.Count != 0) return Result(matches, new JsonObject { ["criterion"] = "automationId", ["automationId"] = criteria.AutomationId });
         }
-        if (timeLeft() && !string.IsNullOrWhiteSpace(criteria.XPath))
+        if (TimeLeft() && !string.IsNullOrWhiteSpace(criteria.XPath))
         {
-            var matches = FindHoverXPath(root, automation.ControlViewWalker, criteria.XPath, Local, timeLeft);
+            var matches = FindHoverXPath(root, automation.ControlViewWalker, criteria.XPath, Local, TimeLeft);
+            if (!TimeLeft()) throw new IOException("The hover client disconnected during XPath resolution.");
             if (matches.Count != 0) return Result(matches, new JsonObject { ["criterion"] = "xpath", ["xpath"] = criteria.XPath });
         }
-        if (timeLeft() && (!string.IsNullOrWhiteSpace(criteria.Name) || !string.IsNullOrWhiteSpace(criteria.ControlType)))
+        if (TimeLeft() && (!string.IsNullOrWhiteSpace(criteria.Name) || !string.IsNullOrWhiteSpace(criteria.ControlType)))
         {
             var condition = string.IsNullOrWhiteSpace(criteria.Name) ? null : automation.CreatePropertyCondition(30005, criteria.Name);
             if (!string.IsNullOrWhiteSpace(criteria.ControlType))
@@ -291,7 +339,7 @@ internal static partial class NativePhysicalClick
                 ["criterion"] = "name+controlType", ["name"] = criteria.Name, ["controlType"] = criteria.ControlType,
             });
         }
-        return (null, null, "The hover target selector did not resolve within the selected window before the deadline.");
+        return (null, null, "The hover target selector did not resolve within the selected window.");
     }
 
     private static List<IUIAutomationElement> FindHoverXPath(IUIAutomationElement root, IUIAutomationTreeWalker walker,

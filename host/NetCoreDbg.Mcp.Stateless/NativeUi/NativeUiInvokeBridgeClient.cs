@@ -148,6 +148,9 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 await WriteRequestAsync(nonce, id, NativePhysicalClick.RestorePermission(minimized, ready["physicalClick"]!), token).ConfigureAwait(false);
                 ready = await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             }
+            if (tool == NativePhysicalClick.HoverTool && ready.Count == 2 && (string?)ready["status"] == "complete" &&
+                ready["data"] is JsonObject deadline && NativePhysicalClick.IsHoverDeadlineReport(request, deadline))
+                return ready;
             if (ready.Count == 2 && (string?)ready["status"] == "failed" && (string?)ready["message"] is { Length: > 0 } beforeError)
                 return Failed(beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;

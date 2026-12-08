@@ -187,16 +187,17 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
             start, foreign_before = await sample(mark + '/before'), await foreign(mark + '/before')
             refused = await call(wire, TOOL, selector)
             calls.append(refused)
+            end = await sample(mark + '/after')
+            foreign_after = await foreign(mark + '/after')
             require(not refused.error and refused.body.get('status') == 'BLOCKED' and
                     refused.body.get('pointerMutationState') == 'not_started' and reason in refused.body.get('reason', '').lower(),
                     f'{mark}: not a pre-dispatch refusal: {refused.response}')
-            end = await sample(mark + '/after')
             require(start['cursor'] == end['cursor'] == origin and start['foregroundHwnd'] == end['foregroundHwnd'] == str(own),
                     'a blocked hover moved the real pointer or changed foreground')
             require_no_input(start, end)
             if mark == DEADLINE_CASE:
                 require_deadline_refusal(refused, start, end)
-            unchanged_decoy(foreign_before, await foreign(mark + '/after'))
+            unchanged_decoy(foreign_before, foreign_after)
 
         if qualify:
             require(desktop.hit(point) == (own, pid) and desktop.foreground() == own,
