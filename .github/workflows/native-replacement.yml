@@ -56,6 +56,7 @@ run-name: >-
       inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'qualification' && 'Native replacement / NCD-041' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors' && 'Live smoke cursors / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-wait-contract' && 'Held wait contract / NCD-045' ||
       inputs.card == 'NCD-042' && inputs.scope == 'preflight' && 'Output contracts without a desktop / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'output-stock' && 'Installed stock output / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'qualification' && 'Native replacement / NCD-042' ||
@@ -196,6 +197,7 @@ on:
             smoke-package-operations,
             smoke-evidence-guidance,
             smoke-live-cursors,
+            smoke-wait-contract,
             smoke-probe-guard,
             smoke-package-assembled,
             smoke-package-file-effects,
@@ -787,6 +789,34 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           -p:EnableWindowsTargeting=true --disable-build-servers
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
+
+  smoke-wait-contract:
+    name: Held smoke wait / Linux
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && inputs.scope == 'smoke-wait-contract' && inputs.mode == 'diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Run only the gated wait contract
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_ZeroWaitKeepsHeldRunAndReturnsOriginalFinalBundle'
+          --results-directory "${{ runner.temp }}/wait-contract" --logger 'trx;LogFileName=held-wait.trx'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-NCD-045-held-wait-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wait-contract
+          if-no-files-found: warn
 
   output-stock:
     name: ${{ inputs.scope == 'smoke-live-cursors' && 'Installed live cursors' || inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight' || inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene' || inputs.scope == 'smoke-v1-launch' && 'Installed legacy smoke launch' || inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-launch-diagnostics' && 'Installed launch diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' && 'Diagnostic directory poll' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
