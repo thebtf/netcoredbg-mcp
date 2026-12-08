@@ -116,6 +116,49 @@ def display_receipt(stamp) -> dict[str, Any]:
 
 
 class HostedRasterAdmissionTests(unittest.TestCase):
+    def test_prepared_inputs_refuse_different_jobs_and_changed_binary_bytes(self):
+        from unittest.mock import patch
+
+        from . import native_raster_qualification as qualification
+        from .installed_python_reference import WHEEL
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            relative_paths = (
+                "packages/netcoredbg-mcp-native-windows-x64.zip",
+                "work/installed-native/NetCoreDbg.Mcp.Stateless.exe", "work/installed-native/bridge/FlaUIBridge.exe",
+                "work/stock/netcoredbg/netcoredbg.exe", "work/fixture/ProviderAttachFixture.dll", f"work/{WHEEL}",
+                "work/installed-reference/env/Scripts/netcoredbg-mcp.exe", "work/frozen-bridge/FlaUIBridge.exe",
+                "work/controlled/TypedBitBltFallbackBridgeHost.exe", "work/controlled/TypedBitBltFallbackBridgeHost.dll",
+                "work/controlled/FlaUIBridge.dll", "work/calibration/WpfSmokeApp.dll",
+            )
+            for relative in relative_paths:
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(relative.encode())
+            stamp = dict(sourceSha="a" * 40, runId=31, attempt=1, jobId=92)
+            wheel_digest = hashlib.sha256(f"work/{WHEEL}".encode()).hexdigest()
+            with patch.object(qualification, "DIGEST", wheel_digest):
+                files, digests = qualification.prepared_inputs(root, None)
+                manifest = root / "work/prepared.json"
+                manifest.write_text(json.dumps({"job": stamp, "sha256": digests}), encoding="utf-8")
+                prepared, _ = qualification.load_prepared(root, stamp)
+                self.assertEqual(prepared["host"], root / relative_paths[1])
+                self.assertEqual(prepared["adapter"], root / relative_paths[3])
+                for change in (dict(sourceSha="b" * 40), dict(runId=32), dict(attempt=2), dict(jobId=93)):
+                    with self.subTest(other_job=change), self.assertRaisesRegex(ValueError, "different hosted job"):
+                        qualification.load_prepared(root, {**stamp, **change})
+                for role in ("host", "bridge", "controlledBridgeAssembly", "calibration", "package"):
+                    target = files[role]
+                    original = target.read_bytes()
+                    target.write_bytes(b"different bytes under the same path")
+                    with self.subTest(changed=role), self.assertRaisesRegex(ValueError, "inputs changed"):
+                        qualification.load_prepared(root, stamp)
+                    target.write_bytes(original)
+                files["controlled"].unlink()
+                with self.assertRaisesRegex(ValueError, "missing or relocated"):
+                    qualification.load_prepared(root, stamp)
+
     def test_display_evidence_binds_actual_samples_and_cleanup_to_the_raster_job(self):
         from .native_raster_receipt import _display_evidence
 

@@ -694,9 +694,12 @@ jobs:
           "RASTER_ROOT=$env:RUNNER_TEMP/ncd-036-raster-windows-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_ENV
       - name: Install observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2 Pillow==12.2.0
+      - name: Prepare both packages and desktop fixtures
+        shell: pwsh
+        run: python -m tests.native_raster_qualification prepare $env:RASTER_ROOT $env:RASTER_JOB_ID
       - name: Observe the exact installed native and frozen peers
         shell: pwsh
-        run: python -m tests.native_raster_qualification $env:RASTER_ROOT $env:RASTER_JOB_ID
+        run: python -m tests.native_raster_qualification capture $env:RASTER_ROOT $env:RASTER_JOB_ID
       - name: Replay original raster observations before publication
         shell: pwsh
         run: python -m tests.native_raster_receipt capture "$env:RASTER_ROOT/evidence" "$env:RASTER_ROOT/packages/netcoredbg-mcp-native-windows-x64.zip" $env:RASTER_JOB_ID

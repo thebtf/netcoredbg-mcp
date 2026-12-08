@@ -12,7 +12,7 @@ from zipfile import ZipFile
 import psutil
 
 from . import native_installed_pair as pair
-from .installed_python_reference import DIGEST, RELEASE, fetch_wheel, install_reference, release_dependencies
+from .installed_python_reference import DIGEST, RELEASE, WHEEL, fetch_wheel, install_reference, release_dependencies
 from .installed_reference_consumer import CLIENT, PROTOCOL, Wire, require
 from .native_physical_click_consumer import DesktopWitness, require_delivery, require_no_delivery
 from .native_raster_receipt import (
@@ -352,8 +352,10 @@ def publish(checkout, project, target, config="Debug", *properties):
                  checkout, pair.BUILD_TIMEOUT)
 
 
-def capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity, display):
+def capture_journeys(work, output, files, identity, display):
     plans = {"candidate": {}, "reference": {}}
+    native, bridge, adapter, fixture = (files[name] for name in ("host", "bridge", "adapter", "fixture"))
+    controlled = files["controlled"]
 
     def confirm(side, journey, stages):
         directory = output / side / journey
@@ -366,7 +368,7 @@ def capture_journeys(checkout, work, output, native, reference, bridge, frozen_b
         plans[side][journey] = list(stages)
 
     both = CASES["AC-036-1"] + PAIRED_NEGATIVES
-    asyncio.run(observe(reference, frozen_bridge, adapter, fixture, work / "reference-core",
+    asyncio.run(observe(files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
                         output / "reference/core", identity, reference=True, display=display))
     confirm("reference", "core", both)
     asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
@@ -374,15 +376,10 @@ def capture_journeys(checkout, work, output, native, reference, bridge, frozen_b
     confirm("candidate", "core", (*both, "opt-in-printwindow", "failed-cohort-publication", "no-marks",
                                    "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark", "stale-root"))
 
-    controlled = work / "controlled/TypedBitBltFallbackBridgeHost.exe"
-    publish(checkout, "tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj",
-            controlled.parent, "Release", "-p:BridgeTestHost=true")
     asyncio.run(observe(native, controlled, adapter, fixture, work / "candidate-affinity",
                         output / "candidate/affinity", identity, controlled=True))
     confirm("candidate", "affinity", ("unknown-affinity",))
 
-    calibration = work / "calibration/WpfSmokeApp.dll"
-    publish(checkout, "tests/fixtures/WpfSmokeApp/WpfSmokeApp.csproj", calibration.parent)
     for journey, supplied_bridge, compositor, stages in (
         ("protected", bridge, "protected", ("protected-affinity",)),
         ("stock-compositor", bridge, "stock", ("stock-compositor-frame",)),
@@ -390,8 +387,8 @@ def capture_journeys(checkout, work, output, native, reference, bridge, frozen_b
     ):
         directory = output / "candidate" / journey
         args = argparse.Namespace(sha=identity["sourceSha"], host=native, bridge=supplied_bridge,
-            debugger=adapter, fixture=fixture, calibration_fixture=calibration, root=work / journey, evidence=directory,
-            raster_compositor=compositor, raster_bitblt_diagnostic=compositor is None,
+            debugger=adapter, fixture=fixture, calibration_fixture=files["calibration"], root=work / journey,
+            evidence=directory, raster_compositor=compositor, raster_bitblt_diagnostic=compositor is None,
             raster_admission=False, raster_evidence=False, raster_geometry=False,
             raster_annotations=False, raster_annotated_click=False)
         summary = asyncio.run(stock_observer.qualify(args))
@@ -400,51 +397,97 @@ def capture_journeys(checkout, work, output, native, reference, bridge, frozen_b
     pair.save(output / "journeys.json", plans)
 
 
-def capture(root, job):
+def hosted_job(root, job):
     checkout = Path(__file__).resolve().parents[1]
     source, run, attempt = os.environ["GITHUB_SHA"], int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
     require_runner(source)
     pair.admission(CARD, PLATFORM, checkout, source, run_id=run, attempt=attempt, owned_children=0)
-    require(job > 0 and root.resolve() == pair.owned_scratch("036-raster", PLATFORM, run, attempt), "wrong hosted job or scratch")
-    active_topology = os.environ.get("NCD031_LIVE_TOPOLOGY", "")
-    display = live_secondary(active_topology)
-    root.mkdir()
+    require(job > 0 and os.environ.get("RASTER_JOB_ID") == str(job)
+            and root.resolve() == pair.owned_scratch("036-raster", PLATFORM, run, attempt), "wrong hosted job or scratch")
+    return checkout, dict(card=CARD, platform=PLATFORM, sourceSha=source, runId=run, attempt=attempt, jobId=job)
+
+
+def prepared_inputs(root, digests):
     work = root / "work"
+    native = work / "installed-native" / pair.HOSTS[PLATFORM]
+    controlled = work / "controlled/TypedBitBltFallbackBridgeHost.exe"
+    adapter_name = pair.STOCK[PLATFORM][2]
+    adapters = tuple((work / "stock").rglob(adapter_name))
+    require(len(adapters) == 1, "expected exactly one prepared stock adapter")
+    files = {
+        "package": root / "packages" / f"netcoredbg-mcp-native-{PLATFORM}.zip",
+        "host": native,
+        "bridge": native.parent / "bridge/FlaUIBridge.exe",
+        "adapter": adapters[0],
+        "fixture": work / "fixture/ProviderAttachFixture.dll",
+        "wheel": work / WHEEL,
+        "reference": work / "installed-reference/env/Scripts/netcoredbg-mcp.exe",
+        "frozenBridge": work / "frozen-bridge/FlaUIBridge.exe",
+        "controlled": controlled,
+        "controlledHostAssembly": controlled.with_suffix(".dll"),
+        "controlledBridgeAssembly": controlled.with_name("FlaUIBridge.dll"),
+        "calibration": work / "calibration/WpfSmokeApp.dll",
+    }
+    require(all(path.is_file() and path.resolve() == path for path in files.values()),
+            "missing or relocated prepared raster input")
+    observed = {name: pair.sha256(path) for name, path in files.items()}
+    require(observed["wheel"] == DIGEST, "wrong frozen wheel")
+    if digests is not None:
+        require(observed == digests, "prepared raster inputs changed")
+    return files, observed
+
+
+def prepare(root, job):
+    checkout, stamp = hosted_job(root, job)
+    require(not os.environ.get("NCD031_LIVE_TOPOLOGY"), "prepare raster inputs before changing the display")
+    work = root / "work"
+    root.mkdir()
     work.mkdir()
-    output = root / "evidence"
-    output.mkdir()
     packages = root / "packages"
     packages.mkdir()
-    try:
-        built = pair.build(PLATFORM, checkout, work)
-        package = built.rename(packages / built.name)
-        native = pair.unpack(package, work / "installed-native", pair.HOSTS[PLATFORM])
-        bridge = native.parent / "bridge/FlaUIBridge.exe"
-        adapter = pair.stock_adapter(PLATFORM, work)
-        fixture = work / "fixture/ProviderAttachFixture.dll"
-        publish(checkout, "tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj", fixture.parent)
-        wheel = fetch_wheel(work)
-        _, reference = install_reference(work / "installed-reference", wheel, release_dependencies(work))
-        archive = work / "frozen-bridge.zip"
-        pair.command(["git", "archive", "--format=zip", f"--output={archive}", RELEASE, "bridge"], checkout, 60)
-        with ZipFile(archive) as exported:
-            exported.extractall(work / "released-source")
-        frozen_bridge = work / "frozen-bridge/FlaUIBridge.exe"
-        publish(checkout, work / "released-source/bridge/FlaUIBridge.csproj", frozen_bridge.parent, "Release")
-        identity = dict(card=CARD, platform=PLATFORM, sourceSha=source, runId=run, attempt=attempt, jobId=job,
-                        packageSha256=pair.sha256(package), hostSha256=pair.sha256(native),
-                        bridgeSha256=pair.sha256(bridge), wheelSha256=pair.sha256(wheel))
-        require(identity["wheelSha256"] == DIGEST, "wrong frozen wheel")
-        pair.save(output / "identity.json", identity)
-        (output / "active-topology.json").write_text(active_topology, encoding="utf-8")
-        capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity, display)
-    finally:
-        shutil.rmtree(work)
+    built = pair.build(PLATFORM, checkout, work)
+    package = built.rename(packages / built.name)
+    pair.unpack(package, work / "installed-native", pair.HOSTS[PLATFORM])
+    pair.stock_adapter(PLATFORM, work)
+    publish(checkout, "tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj", work / "fixture")
+    wheel = fetch_wheel(work)
+    install_reference(work / "installed-reference", wheel, release_dependencies(work))
+    archive = work / "frozen-bridge.zip"
+    pair.command(["git", "archive", "--format=zip", f"--output={archive}", RELEASE, "bridge"], checkout, 60)
+    with ZipFile(archive) as exported:
+        exported.extractall(work / "released-source")
+    publish(checkout, work / "released-source/bridge/FlaUIBridge.csproj", work / "frozen-bridge", "Release")
+    pair.command(["dotnet", "build", "tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj",
+                  "-c", "Release", "-p:BridgeTestHost=true", "-o", str(work / "controlled")], checkout, pair.BUILD_TIMEOUT)
+    publish(checkout, "tests/fixtures/WpfSmokeApp/WpfSmokeApp.csproj", work / "calibration")
+    _, digests = prepared_inputs(root, None)
+    pair.save(work / "prepared.json", {"job": stamp, "sha256": digests})
+
+
+def load_prepared(root, stamp):
+    manifest = json.loads((root / "work/prepared.json").read_bytes())
+    require(manifest["job"] == stamp and isinstance(manifest["sha256"], dict),
+            "raster preparation belongs to a different hosted job or lacks input digests")
+    return prepared_inputs(root, manifest["sha256"])
+
+
+def capture(root, job):
+    _, stamp = hosted_job(root, job)
+    active_topology = os.environ.get("NCD031_LIVE_TOPOLOGY", "")
+    display = live_secondary(active_topology)
+    files, digests = load_prepared(root, stamp)
+    identity = {**stamp, **{f"{name}Sha256": digests[name] for name in ("package", "host", "bridge", "wheel")}}
+    output = root / "evidence"
+    pair.save(output / "identity.json", identity)
+    with (output / "active-topology.json").open("x", encoding="utf-8") as handle:
+        handle.write(active_topology)
+    capture_journeys(root / "work", output, files, identity, display)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("prepare", "capture"))
     parser.add_argument("root", type=Path)
     parser.add_argument("job", type=int)
     args = parser.parse_args()
-    capture(args.root, args.job)
+    (prepare if args.phase == "prepare" else capture)(args.root.resolve(), args.job)
