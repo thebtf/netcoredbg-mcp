@@ -3753,7 +3753,7 @@ public sealed class RegistryShutdownContractTests
                 }
             }
             Assert.Equal(session, harness.LegacySessionId);
-            var delta = (await Call("get_trace_delta", new JsonObject { ["cursor"] = cursor }))["data"];
+            var delta = (await Call("get_trace_delta", new JsonObject { ["cursor"] = cursor.DeepClone() }))["data"];
             Assert.False((bool?)delta?["stale"]);
             Assert.Equal(id, (string?)Assert.Single(Assert.IsType<JsonArray>(delta?["entries"]))?["tracepoint_id"]);
             var settle = await Run(new JsonObject { ["await_tracepoint_id"] = id, ["tracepoint_timeout_ms"] = 0 });
@@ -3761,10 +3761,13 @@ public sealed class RegistryShutdownContractTests
             var probe = Trace();
             probe["kind"] = "debug.tracepoint";
             probe["phase"] = "after";
-            probe["expected"] = shouldRecord ? (JsonNode)"contains:'hit_count': 1" :
-                new JsonObject { ["hit_count"] = 0, ["logs"] = new JsonArray() };
+            var expectedHits = shouldRecord ? 1 : 0;
+            probe["expected_hit_count"] = expectedHits;
             var observation = await Run(new JsonObject { ["idle_ms"] = 0 }, probe);
             Assert.Equal("PASS", (string?)observation["data"]?["status"]);
+            var observed = observation["data"]?["cases"]?[0]?["transitions"]?[0]?["probes"]?["after"]?[0]?["value"];
+            Assert.Equal(expectedHits, (int?)observed?["hit_count"]);
+            Assert.Equal(expectedHits, Assert.IsType<JsonArray>(observed?["logs"]).Count);
             var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = id });
             Assert.Equal(scenario == "abandoned" ? 2 : 1, (int?)removed["data"]?["hit_count"]);
         }
