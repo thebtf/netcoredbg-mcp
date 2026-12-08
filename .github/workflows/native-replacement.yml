@@ -6,6 +6,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian' && 'Installed Linux stock guardian / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
+      inputs.card == 'NCD-031' && inputs.scope == 'qualification' && 'Native replacement / NCD-031' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
@@ -1280,7 +1281,7 @@ jobs:
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter ($tests -join '|')
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary' || inputs.pointer_case == 'decoy-exit')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.card == 'NCD-031' && inputs.scope == 'qualification' && !(inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1')) || (inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary' || inputs.pointer_case == 'decoy-exit')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -1790,6 +1791,7 @@ jobs:
        (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && inputs.pointer_case != 'decoy-exit') ||
        (!contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) &&
         ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
+         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'qualification' && inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
@@ -1811,7 +1813,7 @@ jobs:
       - name: Create the isolated runner scratch for this run
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-          WRONG_GUEST_SCOPE: ${{ inputs.mode == 'guest-publisher' && !(github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case == 'physical-click' && inputs.read_profile == 'primary' && github.run_attempt == '1') }}
+          WRONG_GUEST_SCOPE: ${{ inputs.mode == 'guest-publisher' && !(github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.read_profile == 'primary' && github.run_attempt == '1' && ((inputs.scope == 'owned-reads' && inputs.pointer_case == 'physical-click') || (inputs.scope == 'qualification' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64'))) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2011,7 +2013,7 @@ jobs:
         env:
           POINTER_CASE: ${{ inputs.card == 'NCD-031' && inputs.pointer_case || '' }}
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030","NCD-034"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), env.PARITY_MODE)
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030","NCD-031","NCD-034"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2249,14 +2251,14 @@ jobs:
         run: ./tests/Invoke-HostedDisplayTopology.ps1 -Mode guest-publisher
 
       - uses: actions/upload-artifact@v7
-        if: always() && env.PARITY_CARD == 'NCD-031' && inputs.mode == 'guest-publisher'
+        if: always() && env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode == 'guest-publisher'
         with:
           name: diagnostic-NCD-031-live-topology-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-031-display-topology.json
           if-no-files-found: warn
 
       - uses: actions/upload-artifact@v7
-        if: always() && env.PARITY_CARD == 'NCD-031' && inputs.mode == 'guest-publisher'
+        if: always() && env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode == 'guest-publisher'
         with:
           name: diagnostic-NCD-031-native-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.PARITY_PACKAGE }}
@@ -2527,8 +2529,26 @@ jobs:
             gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > (Join-Path $originals "$id.zip")
           }
 
+      - name: Fetch the retained original pointer counterparts
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $originals = Join-Path $env:PARITY_SCRATCH 'pointer-originals'
+          New-Item -ItemType Directory -Path $originals | Out-Null
+          $ids = @(python -m tests.native_pointer_qualification originals)
+          foreach ($id in $ids) {
+            if ($id -cnotmatch '^[0-9]+$') { throw 'Invalid retained pointer artifact ID.' }
+            gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > (Join-Path $originals "$id.zip")
+          }
+
       - name: Capture the two-sided installed evidence
         id: capture
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
         if: env.PARITY_MODE == 'qualification'
         shell: pwsh
         run: |
@@ -2548,6 +2568,8 @@ jobs:
           } elseif ($env:PARITY_CARD -eq 'NCD-034') {
             $env:PROVIDER_SLICE = 'all'
             python -m tests.native_grid_qualification capture
+          } elseif ($env:PARITY_CARD -eq 'NCD-031') {
+            python -m tests.native_pointer_qualification capture
           } elseif ($env:PARITY_CARD -eq 'NCD-028') {
             python -m tests.native_window_discovery_runner @capture --reference-bridge (Join-Path $scratch 'reference-bridge/FlaUIBridge.exe') --wpf (Join-Path $scratch 'ProviderAttachFixture/ProviderAttachFixture.dll') --winforms (Join-Path $scratch 'SmokeTestApp/SmokeTestApp.dll') --avalonia (Join-Path $scratch 'AvaloniaSmokeApp/AvaloniaSmokeApp.dll')
           } elseif ($env:PARITY_CARD -eq 'NCD-029') {
@@ -2556,6 +2578,31 @@ jobs:
           } else {
             python -m tests.native_replacement_bootstrap @capture
           }
+
+      - name: Capture the installed offset click and restore the guest display
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        timeout-minutes: 7
+        env:
+          PARITY_READ_PROFILE: primary
+          PARITY_POINTER_CASE: physical-click
+          NCD031_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NCD031_DISPLAY_MODE: guest-publisher
+        shell: pwsh
+        run: |
+          try {
+            ./tests/Invoke-HostedDisplayTopology.ps1 -Mode guest-publisher
+          } finally {
+            $trace = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
+            if (Test-Path -LiteralPath $trace) {
+              Copy-Item -LiteralPath $trace -Destination (Join-Path $env:PARITY_SCRATCH 'evidence/raw/display-topology.json')
+            }
+          }
+
+      - name: Replay and index all original pointer observations
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        env:
+          PARITY_READ_PROFILE: primary
+        run: python -m tests.native_pointer_qualification index
 
       - name: Retain the exact native ZIP used in the installed observation
         id: native-package
@@ -2583,6 +2630,7 @@ jobs:
         env:
           PARITY_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
           PARITY_PACKAGE_ARCHIVE_DIGEST: ${{ steps.native-package.outputs.artifact-digest }}
+          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -2597,6 +2645,10 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-034') {
             $env:PROVIDER_SLICE = 'all'
             python -m tests.native_grid_qualification receipt
+            exit $LASTEXITCODE
+          }
+          if ($env:PARITY_CARD -eq 'NCD-031') {
+            python -m tests.native_pointer_qualification receipt
             exit $LASTEXITCODE
           }
           if ($env:PARITY_CARD -eq 'NCD-035') {

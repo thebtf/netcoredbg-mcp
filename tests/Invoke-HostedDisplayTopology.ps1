@@ -6,7 +6,8 @@ $PSNativeCommandUseErrorActionPreference = $false
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
     $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $env:NCD031_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $Mode -cne 'guest-publisher' -or $env:GITHUB_JOB -cne 'parity' -or
-    $env:PARITY_CARD -cne 'NCD-031' -or $env:PARITY_MODE -cne 'owned-reads' -or
+    $env:PARITY_CARD -cne 'NCD-031' -or $env:PARITY_MODE -cnotin @('owned-reads', 'qualification') -or
+    ($env:PARITY_MODE -ceq 'qualification' -and !$env:PARITY_JOB_ID) -or
     $env:PARITY_POINTER_CASE -cne 'physical-click' -or $env:PARITY_READ_PROFILE -cne 'primary' -or
     $env:NCD031_DISPLAY_MODE -cne $Mode -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP -or
@@ -26,7 +27,7 @@ $evidence = [ordered]@{
         imageVersion = $env:ImageVersion; os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
         session = $null; sha = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
-        attempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB
+        attempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB; jobId = $env:PARITY_JOB_ID
     }
     archive = [ordered]@{ version = '26.12.3'; assetId = 825458097; sha256 = $null; signatures = @() }
     pnp = [ordered]@{
@@ -822,7 +823,11 @@ try
                 $env:NCD031_LIVE_TOPOLOGY = ConvertTo-Json -InputObject $pair -Depth 5 -Compress
                 try
                 {
-                    & python -m tests.native_pointer_scroll_consumer
+                    if ($env:PARITY_MODE -ceq 'qualification')
+                    { & python -m tests.native_pointer_qualification capture-offset
+                    } else
+                    { & python -m tests.native_pointer_scroll_consumer
+                    }
                     if ($LASTEXITCODE -ne 0)
                     { throw "Installed mixed-DPI click exited $LASTEXITCODE."
                     }

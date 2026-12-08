@@ -81,7 +81,7 @@ def require_drift_abort(before, after, *, local):
 
 
 async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modifier_drift=False):
-    require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong owned drag fixture cell')
+    require(framework == 'wpf' and side in ('candidate', 'reference') and directory != decoy_dir, 'wrong owned drag fixture cell')
     catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
     require_catalog(catalog)
     recorder = Recorder(framework, side)
@@ -128,7 +128,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
 
     with DesktopWitness() as desktop:
         def released():
-            return not desktop.left_down() and all(desktop.user.GetAsyncKeyState(key) >= 0 for key in (0x10, 0x11, 0x12, 0x5b, 0x5c))
+            return not desktop.left_down() and all(desktop.user.GetAsyncKeyState(key) >= 0
+                                                   for key in (0x02, 0x10, 0x11, 0x12, 0x5b, 0x5c))
 
         original = await sample('original')
         own, pid = int(original['hwnd']), original['pid']
@@ -170,6 +171,14 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             unchanged(foreign_before, await foreign(mark + '/after'))
             require(released(), 'physical buttons or modifiers remained down')
             return proof
+
+        if side == 'reference':
+            tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})
+            require(not tree.error, 'released element cache could not be populated')
+            observed = await drag({**SELECTORS, 'speed_ms': 350, 'hold_modifiers': ['ctrl']}, 'released-cache', True)
+            recorder.record('tool:' + TOOL, 'released installed drag delivered a signed copy to the owned endpoint',
+                            {'cache': observed}, calls)
+            return recorder
 
         if modifier_drift:
             mark = DRIFT_CASE
@@ -272,6 +281,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             while not released():
                 await asyncio.sleep(.02)
         aborted = require_drag(before, await sample('cancel/after'), control=True, route=None, local=local)
+        witness_log(directory, 'cancel/desktop', {'released': released(), 'foregroundHwnd': own},
+                    next_request=wire.next_id)
         unchanged(foreign_before, await foreign('cancel/after'))
         recovered = await drag(coords, 'after-cancel', False)
 

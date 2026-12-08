@@ -176,7 +176,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
             after = await sample(mark + '/after')
             async with asyncio.timeout(3):
                 while after[effect] == before[effect]:
-                    after = await sample(mark + '/pending')
+                    after = await sample(mark + '/after')
             packets = require_element_delivery(before, after, point, client=client, dpi=dpi, right=right)
             require(released() and desktop.foreground() == int(after['foregroundHwnd']) == own, 'gesture left the wrong foreground or button state')
             unchanged_decoy(other_before, await foreign(mark + '/after'))

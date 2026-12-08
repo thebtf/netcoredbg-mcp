@@ -480,7 +480,7 @@ internal sealed class DiscoveryScene
                     return Refuse("no selector click receiver to rename");
                 if (command.Action == DiscoveryContract.ClosePointerMenu && !_pointer.CloseMenu())
                     return Refuse("no open pointer menu");
-                var observation = _pointer.Snapshot();
+                var observation = _pointer.Snapshot(includeOrigin: true);
                 if (minimizedClick)
                 {
                     observation["iconic"] = _pointer.IsMinimized();

@@ -295,7 +295,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
     return recorder
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profile, action='scroll'):
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profile, action='scroll', qualify=False):
     require(framework == 'wpf' and directory != decoy_dir, 'wrong owned fixture or foreign witness')
     recorder = Recorder(framework, side, profile)
     started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
@@ -308,7 +308,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
     witness_log(decoy_dir, 'before-' + action, witness[1], next_request=wire.next_id)
     sequence = 0
 
-    async def sample():
+    async def sample(label=action + '-sample'):
         nonlocal sequence
         sequence += 1
         command(directory, sequence, 'pointer-sample')
@@ -326,7 +326,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
         for key in {part for axis in AXES.values() for part in axis[:3]}:
             require(type(reading[key]) in (int, float) and isfinite(reading[key]) and reading[key] >= 0,
                     f'missing or invalid scroll observation {key}')
-        witness_log(directory, action + '-sample', reading, next_request=wire.next_id)
+        witness_log(directory, label, reading, next_request=wire.next_id)
         return reading
 
     previous = await sample()
@@ -342,7 +342,12 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
         cases += [({'automation_id': name, **extra}, None, 0) for name, extra in
                   (('MissingPointerScroll', {}), ('PointerTarget', {}), (CONTROL, {'direction': 'diagonal'}))]
     default = None
-    for args, direction, amount in cases:
+    for index, (args, direction, amount) in enumerate(cases):
+        mark = f'scroll-{index}'
+        if qualify:
+            previous = await sample(mark + '/before')
+            other = await decoy.bracket()
+            witness_log(decoy_dir, mark + '/before', other[1], next_request=wire.next_id)
         reply = await call(wire, TOOL, args)
         calls.append(reply)
         if reply.error:
@@ -352,22 +357,28 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, profi
             require(direction is not None, f'invalid scroll accepted: {args}')
             require(reply.body == {'scrolled': True, 'direction': direction, 'amount': amount},
                     f'unexpected scroll reply: {reply.body}')
-        after = await sample()
+        label = mark + '/after' if qualify else action + '-sample'
+        after = await sample(label)
         if direction is not None:
             expected = expected_scroll(previous, direction, amount)
             async with asyncio.timeout(3):
                 while not match_offsets(after, expected):
-                    after = await sample()
+                    after = await sample(label)
         else:
             require_effect(previous, after)
-            after = await sample()
+            after = await sample(label)
         require_effect(previous, after, direction, amount)
+        if qualify:
+            foreign_after = require_fresh_pair(other, await decoy.bracket(), bound)
+            require_effect(other[1]['pointer'], foreign_after['pointer'])
+            witness_log(decoy_dir, mark + '/after', foreign_after, next_request=wire.next_id)
         if default is None:
             default = {'error': reply.error, 'result': reply.body if not reply.error else None,
                        'movedDown': after['scrollOffset'] > previous['scrollOffset']}
         previous = after
-    after = require_fresh_pair(witness, await decoy.bracket(), bound)
-    witness_log(decoy_dir, 'after-scroll', after, next_request=wire.next_id)
+    if not qualify:
+        after = require_fresh_pair(witness, await decoy.bracket(), bound)
+        witness_log(decoy_dir, 'after-scroll', after, next_request=wire.next_id)
     recorder.record('tool:' + TOOL, 'the WPF receiver observed the actual scroll offset after each call', default, calls)
     return recorder
 

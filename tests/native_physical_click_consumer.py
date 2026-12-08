@@ -218,7 +218,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topol
             after = await sample('after')
             async with asyncio.timeout(3):
                 while after['buttonClicks'] == before['buttonClicks']:
-                    after = await sample('delivery-pending')
+                    after = await sample('after')
             packets = require_delivery(before, after, point, client=client, dpi=dpi)
             require(not desktop.left_down(), 'installed click left the physical button held')
             expected = cover if stealth else own
@@ -239,15 +239,25 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topol
                 async with asyncio.timeout(3):
                     while desktop.owner(own) == pid:
                         await asyncio.sleep(.05)
+                d0 = await foreign('retired/before')
+                witness_log(directory, 'retired/before', {'receiver': after, 'ownerNow': desktop.owner(own),
+                                                         'leftDown': desktop.left_down()}, next_request=wire.next_id)
                 idle = await call(wire, TOOL, point)
-                require(idle.error, 'a retired session accepted its last physical point')
+                require(idle.error and desktop.owner(own) != pid and not desktop.left_down(),
+                        'a retired session accepted its last physical point or held input')
                 calls.append(idle)
+                witness_log(directory, 'retired/after', {'ownerNow': desktop.owner(own), 'leftDown': desktop.left_down()},
+                            next_request=wire.next_id)
+                foreign_unchanged(d0, await foreign('retired/after'))
                 continue
 
             async def refused(mark, at, expected_hit):
                 initial = await sample(mark + '-before')
                 other_before = await foreign(mark + '/before')
                 require(desktop.hit(at) == expected_hit, f'{mark}: wrong pre-click hit window')
+                witness_log(directory, mark + '/hit', {'point': at, 'hit': expected_hit, 'targetHwnd': own,
+                                                     'targetPid': pid, 'decoyHwnd': cover,
+                                                     'decoyPid': other['pid']}, next_request=wire.next_id)
                 denied = await call(wire, TOOL, at)
                 calls.append(denied)
                 require(denied.error and 'unknown' not in denied.error.lower(), f'{mark}: not a pre-dispatch refusal')
