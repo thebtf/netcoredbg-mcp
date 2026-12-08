@@ -368,10 +368,12 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
 async def refuse_auxiliary(wire, own, decoy):
     opened = await own.command(wire, "save-file-dialog", "open", "auxiliary:save-picker")
     await switch(wire, TITLE)
-    found = await call(wire, "ui_find_element", {"xpath": "//Button[@Name='New folder']"})
-    require(not found.error and found.body.get("found") is True and found.body.get("matchCount") == 1
-            and found.body.get("automationId") != "1" and "Invoke" in found.body.get("patterns", []),
-            f"the Save picker did not expose a unique invokable New folder button: {found.body}")
+    folder_id = "{E44616AD-6DF1-4B94-85A4-E465AE8A19DB}"
+    found = await call(wire, "ui_find_element", {"automation_id": folder_id, "name": "New folder", "control_type": "Button"})
+    require(not found.error and found.body.get("found") is True and found.body.get("automationId") == folder_id
+            and found.body.get("name") == "New folder" and found.body.get("controlType") == "Button"
+            and "Invoke" in found.body.get("patterns", []),
+            f"the Save picker did not expose its invokable New folder command: {found.body}")
     await switch(wire, TITLES["main"])
     directory = Path(opened["expectedPath"]).parent
     contents = set(directory.iterdir())
