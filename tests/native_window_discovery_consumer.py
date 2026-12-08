@@ -27,7 +27,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 TOOLS = ("ui_find_element", "ui_get_window_tree", "ui_query", "ui_switch_window", "ui_wait_for")
 FRAMEWORKS = ("wpf", "winforms", "avalonia")
@@ -151,7 +151,19 @@ def witness_log(directory: Path, label: str, observation: dict, *, next_request:
         )
 
 
-def state(raw: Any, *, required: tuple[str, ...]) -> dict:
+class FixtureState(TypedDict):
+    pid: int
+    seq: int
+    phase: str
+    windows: dict[str, dict]
+    markers: dict[str, str]
+    closed: dict[str, str]
+    started: str
+    input: Any
+    post: Any
+
+
+def state(raw: Any, *, required: tuple[str, ...]) -> FixtureState:
     require(isinstance(raw, dict), f"the fixture published no observation: {raw!r}")
     require(
         raw.get("schemaVersion") == 1, f"unexpected fixture schema {raw.get('schemaVersion')!r}"
@@ -1759,7 +1771,7 @@ async def journey(
 
 async def wait_for_phase(
     oracle: Oracle, phase: str, *, seconds: float = 40, required: tuple[str, ...] = ROLES, next_request: int | None = None
-) -> dict:
+) -> FixtureState:
     async with asyncio.timeout(seconds):
         while True:
             raw = read_observation(oracle.directory)
