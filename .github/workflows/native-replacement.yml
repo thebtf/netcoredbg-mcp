@@ -731,7 +731,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-NCD-036-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.RASTER_ROOT }}/evidence
+          path: |
+            ${{ env.RASTER_ROOT }}/evidence
+            ${{ env.RASTER_ROOT }}/work/prepared.json
           if-no-files-found: warn
           overwrite: false
       - name: Remove this run's retained scratch after upload
