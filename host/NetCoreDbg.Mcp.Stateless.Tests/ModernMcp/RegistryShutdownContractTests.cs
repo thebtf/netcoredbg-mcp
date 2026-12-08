@@ -3691,8 +3691,8 @@ public sealed class RegistryShutdownContractTests
                 await harness.Fixture.WaitForTranscriptKindAsync("continue-acknowledged", deadline.Token);
                 var timedOut = await continuing;
                 Assert.Null(timedOut["error"]);
-                Assert.True((bool?)timedOut["data"]?["timed_out"], timedOut.ToJsonString());
-                Assert.Equal("running", (string?)timedOut["data"]?["state"]);
+                Assert.True((bool?)timedOut["timed_out"], timedOut.ToJsonString());
+                Assert.Equal("running", (string?)timedOut["state"]);
                 harness.Fixture.ReleaseNextResponse();
                 await harness.Fixture.WaitForTranscriptKindAsync("continue-later-stop", deadline.Token);
                 while (((await Call("get_trace_delta", new JsonObject { ["cursor"] = cursor.DeepClone() }))["data"]?["entries"] as JsonArray)?.Count == 0)
