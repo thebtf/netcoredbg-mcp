@@ -36,6 +36,9 @@ internal sealed partial class VirtualGridScene
 
     private void BindGestures(DataGrid grid, ObservableCollection<GridRow> rows)
     {
+        if (rows.Count <= TargetIndex)
+            throw new InvalidOperationException("The Grid gesture profile cannot be combined with the retained-row profile.");
+
         grid.Columns[0].Width = new DataGridLength(2, DataGridLengthUnitType.Star);
         grid.Columns[1].Width = new DataGridLength(1, DataGridLengthUnitType.Star);
         grid.Height = 190;
@@ -112,22 +115,96 @@ internal sealed partial class VirtualGridScene
 
     internal bool ClipGestureViewport()
     {
-        if (!_observeGestures || _clippedGestureViewport) return false;
-        _grid.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
-        _grid.Columns[0].Width = new DataGridLength(_grid.Columns[0].ActualWidth);
-        _grid.Columns[1].Width = new DataGridLength(_grid.ActualWidth);
-        _grid.Height += _grid.RowHeight;
-        _grid.UpdateLayout();
-        if (_grid.ItemContainerGenerator.ContainerFromItem(_rows[ClippedGestureIndex]) is not DataGridRow row ||
-            VisualAncestor<ScrollContentPresenter>(row) is not { } viewport ||
-            HorizontalScrollBar(viewport) is not { IsVisible: true, Maximum: > 0 }) return false;
-        row.DetailsVisibility = Visibility.Collapsed;
-        _grid.UpdateLayout();
-        var rowTop = row.TranslatePoint(new Point(), viewport).Y;
-        _grid.Height += rowTop + _grid.RowHeight * 0.75 - viewport.ActualHeight;
-        _grid.UpdateLayout();
-        _clippedGestureViewport = true;
-        return true;
+        if (!_observeGestures || _clippedGestureViewport ||
+            _grid.Template?.FindName("DG_ScrollViewer", _grid) is not ScrollViewer scrollHost ||
+            scrollHost.Template?.FindName("PART_ScrollContentPresenter", scrollHost) is not ScrollContentPresenter viewport ||
+            HorizontalScrollBar(viewport) is not { } chrome) return false;
+
+        var first = _grid.Columns[0];
+        var second = _grid.Columns[1];
+        var initialHeight = _grid.Height;
+        var gridWidth = _grid.ActualWidth;
+        var firstActualWidth = first.ActualWidth;
+        if (gridWidth <= 0 || firstActualWidth <= 0) return false;
+
+        var firstWidth = first.Width;
+        var secondWidth = second.Width;
+        var scrollBarProperty = DataGrid.HorizontalScrollBarVisibilityProperty;
+        var scrollBarVisibility = _grid.ReadLocalValue(scrollBarProperty);
+        var (horizontalOffset, verticalOffset) = (scrollHost.HorizontalOffset, scrollHost.VerticalOffset);
+        var item = _rows[ClippedGestureIndex];
+        var detailsProperty = DataGridRow.DetailsVisibilityProperty;
+        object detailsVisibility = DependencyProperty.UnsetValue;
+        DataGridRow? detailsRow = null;
+
+        bool HasClipRow(DataGridRow row) => ReferenceEquals(row.Item, item) &&
+            ReferenceEquals(VisualAncestor<ScrollContentPresenter>(row), viewport);
+
+        void RestoreDetails()
+        {
+            if (detailsRow is not { } row) return;
+            detailsRow = null;
+            RestoreLocalValue(row, detailsProperty, detailsVisibility);
+        }
+
+        // WPF saves local row details state when recycling a container.
+        void RestoreUnloadingRow(object? sender, DataGridRowEventArgs e)
+        {
+            if (ReferenceEquals(e.Row, detailsRow)) RestoreDetails();
+        }
+
+        _grid.UnloadingRow += RestoreUnloadingRow;
+        try
+        {
+            _grid.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+            first.Width = new DataGridLength(firstActualWidth);
+            second.Width = new DataGridLength(gridWidth);
+            _grid.Height = initialHeight + _grid.RowHeight;
+            _grid.UpdateLayout();
+            if (_grid.ItemContainerGenerator.ContainerFromItem(item) is not DataGridRow row ||
+                !HasClipRow(row) || !chrome.IsVisible || chrome.Maximum <= 0) return false;
+
+            detailsVisibility = row.ReadLocalValue(detailsProperty);
+            detailsRow = row;
+            row.DetailsVisibility = Visibility.Collapsed;
+            _grid.UpdateLayout();
+            if (detailsRow is null || !HasClipRow(row)) return false;
+            var rowTop = row.TranslatePoint(new Point(), viewport).Y;
+            var clippedHeight = _grid.Height + rowTop + _grid.RowHeight * 0.75 - viewport.ActualHeight;
+            if (!double.IsFinite(clippedHeight) || clippedHeight <= 0) return false;
+
+            _grid.Height = clippedHeight;
+            _grid.UpdateLayout();
+            if (detailsRow is null || !HasClipRow(row) || !chrome.IsVisible || chrome.Maximum <= 0 ||
+                !VisibleInViewport(row)) return false;
+            rowTop = row.TranslatePoint(new Point(), viewport).Y;
+            if (rowTop < 0 || rowTop + row.ActualHeight <= viewport.ActualHeight) return false;
+
+            _clippedGestureViewport = true;
+            return true;
+        }
+        finally
+        {
+            _grid.UnloadingRow -= RestoreUnloadingRow;
+            if (!_clippedGestureViewport)
+            {
+                RestoreDetails();
+                RestoreLocalValue(_grid, scrollBarProperty, scrollBarVisibility);
+                first.Width = firstWidth;
+                second.Width = secondWidth;
+                _grid.Height = initialHeight;
+                _grid.UpdateLayout();
+                if (scrollHost.HorizontalOffset != horizontalOffset) scrollHost.ScrollToHorizontalOffset(horizontalOffset);
+                if (scrollHost.VerticalOffset != verticalOffset) scrollHost.ScrollToVerticalOffset(verticalOffset);
+                _grid.UpdateLayout();
+            }
+        }
+    }
+
+    private static void RestoreLocalValue(DependencyObject owner, DependencyProperty property, object value)
+    {
+        if (value == DependencyProperty.UnsetValue) owner.ClearValue(property);
+        else owner.SetValue(property, value);
     }
 
     private static ScrollBar? HorizontalScrollBar(ScrollContentPresenter viewport) =>

@@ -26,6 +26,8 @@ internal sealed class DiscoveryScene
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
     private readonly PointerScene? _pointer;
+    private readonly bool _physicalClickWitness =
+        Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS") == "1";
     private readonly bool _literalPromptGrid =
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PROMPT_GRID") == "1";
     private PromptGridScene? _promptGrid;
@@ -76,7 +78,7 @@ internal sealed class DiscoveryScene
         if (decoy)
         {
             _decoy = new DecoySceneState();
-            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS") == "1") _pointer = new PointerScene();
+            if (_physicalClickWitness && _pointer is null) _pointer = new PointerScene();
         }
         else if (focus)
             _focus = new FocusSceneState();
@@ -447,7 +449,8 @@ internal sealed class DiscoveryScene
             if (command.Action == DiscoveryContract.Sample)
             {
                 _decoy.AcknowledgeSample(command.Sequence);
-                if (_promptGrid is null) _physicalActivationAllowed = _pointer?.AllowFlashActivation();
+                if (_promptGrid is null && _pointer is not null)
+                    _physicalActivationAllowed = _physicalClickWitness && _pointer.AllowFlashActivation();
                 Publish(force: true);
                 return true;
             }
