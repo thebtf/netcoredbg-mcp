@@ -1,7 +1,6 @@
 """Hold the literal Open fixture handles in the hosted runner, outside the debug session."""
 
 import ctypes
-import time
 from ctypes import wintypes
 
 READ_ATTRIBUTES = 0x80
@@ -114,7 +113,6 @@ class LiteralOpenLease:
             self._close_handle(root)
 
     def retire(self, status, receipt):
-        deadline = time.monotonic() + 3
         order, errors = [], []
 
         def observe_close(kind, handle, path):
@@ -122,9 +120,6 @@ class LiteralOpenLease:
                 self._close_handle(handle)
                 order.append(kind)
                 observed = status(path)
-                while observed is not None and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                    observed = status(path)
                 receipt[kind + "After"] = observed
                 if observed is not None:
                     errors.append(f"{kind} still exists after closing the original lease handle")
