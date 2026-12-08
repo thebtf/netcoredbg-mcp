@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from zipfile import ZipFile
 
 from .installed_python_reference import DIGEST
@@ -86,7 +87,116 @@ class OriginalRasterReplayTests(unittest.TestCase):
             replay.image("png", SCREEN)
 
 
+def display_receipt(stamp) -> dict[str, Any]:
+    primary = dict(Name="primary", Primary=True, Left=0, Top=0, Right=1024, Bottom=768,
+                   Dpi=96, ObserverError=None, ObserverCloseError=None, Interfaces=["primary-interface"], Hwnd=11)
+    secondary = dict(primary, Name="secondary", Primary=False, Left=-3840, Right=0, Bottom=2160, Dpi=288,
+                     Interfaces=[r"\\?\DISPLAY#NCDD031#owned"], Hwnd=12)
+    publisher = dict(policy="guest-only-leaf", store=r"LocalMachine\TrustedPublisher", signerSha256="B" * 64,
+                     presentBefore=False, addState="owned", presentAtStaging=True, removeState="removed",
+                     presentAfter=False, baselineRestored=True)
+    pnp = dict(instanceId=r"ROOT\MttVDD\owned", registerState="registered", started=True, publishedInf="oem12.inf",
+               stage={"nativeStatus": "copied", "publishedInf": "oem12.inf"})
+    # Snapshot order and observer HWNDs can change without changing the display layout.
+    return dict(status="INSTALLED_RASTER_OBSERVED", mode="guest-publisher",
+                runner=dict(sha=stamp["sourceSha"], runId=str(stamp["runId"]), attempt=str(stamp["attempt"]),
+                            jobId=str(stamp["jobId"]), job="raster-qualification", environment="github-hosted",
+                            architecture="X64"),
+                before=[primary], during=[primary, secondary],
+                afterRaster=[dict(secondary, Hwnd=24), dict(primary, Hwnd=25)], after=[dict(primary, Hwnd=26)],
+                edid={"hardwareId": "NCDD031", "admission": "ADMITTED"}, pnp=pnp, publisher=publisher,
+                cleanup=dict(status="completed", errors=[], deviceAbsent=True, packageAbsent=True, layoutRestored=True),
+                stages=[dict(name=name, state=state, detail=detail) for name, state, detail in (
+                    ("raster.installed-capture", "start", None), ("raster.installed-capture", "completed", None),
+                    ("device.verify-absent", "absent", pnp["instanceId"]),
+                    ("driver.inventory.before-cleanup", "exited", dict(state="exited", exitCode=0, processExited=True,
+                                                                       stdout="", stdoutTruncated=False)),
+                    ("publisher.restore", "completed", publisher),
+                )])
+
+
 class HostedRasterAdmissionTests(unittest.TestCase):
+    def test_display_evidence_binds_actual_samples_and_cleanup_to_the_raster_job(self):
+        from .native_raster_receipt import _display_evidence
+
+        stamp = dict(sourceSha="a" * 40, runId=31, attempt=2, jobId=92)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            original = display_receipt(stamp)
+            (output / "active-topology.json").write_text(json.dumps(original["during"]), encoding="utf-8")
+            path = output / "ncd-031-display-topology.json"
+            path.write_text(json.dumps(original), encoding="utf-8")
+            self.assertEqual(_display_evidence(output, stamp), (
+                {"bounds": {"left": -3840, "top": 0, "right": 0, "bottom": 2160}, "dpi": 288},
+                {"path": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+            ))
+
+            for label, invalidate in (
+                ("historical source", lambda row: row["runner"].update(sha="c" * 40)),
+                ("foreign run", lambda row: row["runner"].update(runId="32")),
+                ("foreign attempt", lambda row: row["runner"].update(attempt="1")),
+                ("foreign job ID", lambda row: row["runner"].update(jobId="93")),
+                ("foreign job key", lambda row: row["runner"].update(job="parity")),
+                ("pointer status", lambda row: row.update(status="INSTALLED_CLICK_OBSERVED")),
+                ("not admitted", lambda row: row["edid"].update(admission="PARTIAL")),
+                ("same geometry, swapped device", lambda row: row["afterRaster"][0].update(
+                    Interfaces=[r"\\?\DISPLAY#NCDD031#foreign"])),
+                ("duplicate display name", lambda row: row["afterRaster"][0].update(Name="primary")),
+                ("unchanged layout claim with different bounds", lambda row: row["afterRaster"][0].update(Top=1)),
+                ("baseline replaced", lambda row: row["after"][0].update(Interfaces=["foreign"])),
+                ("inventory not restored", lambda row: row["after"].append(row["during"][1])),
+                ("malformed layout", lambda row: row.update(afterRaster="not a sample")),
+                ("dead observer", lambda row: row["afterRaster"][0].update(Hwnd=0)),
+                ("observer did not close", lambda row: row["after"][0].update(ObserverCloseError=1400)),
+                ("missing cleanup", lambda row: row.pop("cleanup")),
+                ("unknown cleanup", lambda row: row["cleanup"].update(status="unknown")),
+                ("reported cleanup error", lambda row: row["cleanup"].update(errors=["device still present"])),
+                ("device retained", lambda row: row["cleanup"].update(deviceAbsent=False)),
+                ("package retained", lambda row: row["cleanup"].update(packageAbsent=1)),
+                ("publisher retained", lambda row: row["publisher"].update(presentAfter=True)),
+                ("foreign package", lambda row: row["pnp"]["stage"].update(publishedInf="oem13.inf")),
+                ("missing package observation", lambda row: row["stages"].pop(3)),
+                ("package still in final inventory", lambda row: row["stages"][3]["detail"].update(
+                    stdout="Published Name: oem12.inf\r\nOriginal Name: MttVDD.inf")),
+                ("truncated final package inventory", lambda row: row["stages"][3]["detail"].update(stdoutTruncated=True)),
+                ("wrong device removal", lambda row: row["stages"][2].update(detail=r"ROOT\MttVDD\foreign")),
+                ("cleanup before capture", lambda row: row["stages"].insert(0, row["stages"].pop(2))),
+                ("duplicate capture", lambda row: row["stages"].append(row["stages"][1])),
+                ("malformed stage", lambda row: row["stages"].append(None)),
+            ):
+                with self.subTest(label=label):
+                    row = json.loads(json.dumps(original))
+                    invalidate(row)
+                    path.write_text(json.dumps(row), encoding="utf-8")
+                    with self.assertRaises((AssertionError, ValueError)):
+                        _display_evidence(output, stamp)
+
+            removed_package = json.loads(json.dumps(original))
+            inventory = removed_package["stages"][3]["detail"]
+            removed_package["stages"][4:4] = [
+                dict(name="driver.delete", state="start", detail={"arguments": ["/delete-driver", "oem12.inf"]}),
+                dict(name="driver.delete", state="exited", detail={**inventory, "stdout": "Driver package deleted."}),
+                dict(name="driver.inventory.after-cleanup", state="exited", detail=dict(inventory)),
+            ]
+            inventory["stdout"] = "Published Name: oem12.inf\r\nOriginal Name: MttVDD.inf"
+            path.write_text(json.dumps(removed_package), encoding="utf-8")
+            self.assertEqual(_display_evidence(output, stamp)[0]["dpi"], 288)
+            removed_package["stages"][4]["detail"]["arguments"][1] = "oem13.inf"
+            path.write_text(json.dumps(removed_package), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing exact driver deletion"):
+                _display_evidence(output, stamp)
+
+            path.write_text(json.dumps(original), encoding="utf-8")
+            original["during"][1]["Interfaces"] = [r"\\?\DISPLAY#NCDD031#foreign"]
+            (output / "active-topology.json").write_text(json.dumps(original["during"]), encoding="utf-8")
+            with self.assertRaisesRegex((AssertionError, ValueError), "active attestation"):
+                _display_evidence(output, stamp)
+
+            path.write_text("{", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _display_evidence(output, stamp)
+
+
     def test_geometry_requires_real_non_unit_dpi_and_default_width_sentinel(self):
         from .native_raster_qualification import geometry_admission
 
@@ -230,6 +340,11 @@ class HostedRasterAdmissionTests(unittest.TestCase):
             write("candidate/copy/captures.json", [])
             write("candidate/copy/frames.json", [])
             write("candidate/copy/summary.json", {"sha": source, "host_sha256": host, "runId": 30, "attempt": 2, "jobId": 92})
+            with self.assertRaisesRegex((AssertionError, ValueError), "missing final display receipt"):
+                assemble(output, package, source=source, run=31, attempt=2, job=92, store=True)
+            topology = display_receipt(stamp)
+            write("ncd-031-display-topology.json", topology)
+            write("active-topology.json", topology["during"])
             with self.assertRaisesRegex((AssertionError, ValueError), "historical capture"):
                 assemble(output, package, source=source, run=31, attempt=2, job=92, store=True)
             self.assertFalse((output / "qualification.json").exists())

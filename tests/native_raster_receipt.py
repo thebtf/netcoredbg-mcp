@@ -7,7 +7,8 @@ Media locators are archive basenames; the HD/crop paths in MCP replies are
 runner paths and must never be opened by replay.
 
 Capture mode creates trace indexes before upload. Receipt mode reconstructs
-those indexes and includes the two actual CI upload digests. Diagnostic ZIPs
+those indexes and includes the two actual CI upload digests. Both modes require
+the final guest display receipt from the same job. Diagnostic ZIPs
 can be read by RasterReplay, but have no exact-run qualification identity.
 """
 
@@ -64,7 +65,10 @@ def _origin(report):
 
 def live_secondary(raw):
     require(raw, "NCD-036 BLOCKED: no independently attested NCD031_LIVE_TOPOLOGY")
-    pair = json.loads(raw)
+    return _secondary(json.loads(raw))
+
+
+def _secondary(pair):
     require(isinstance(pair, list) and len(pair) == 2, "expected the attested primary and secondary pair")
     for row in pair:
         require(isinstance(row, dict) and isinstance(row.get("Name"), str) and bool(row["Name"])
@@ -489,10 +493,129 @@ def _receipt_inputs(output, package, source, run, attempt, job):
     return header, stamp, bridge_hash
 
 
-def _replay_journeys(output, header, stamp, bridge_hash):
+def _display_layout(rows):
+    require(isinstance(rows, list) and bool(rows), "missing or malformed display layout")
+    layout = {}
+    for row in rows:
+        fields = ("Left", "Top", "Right", "Bottom", "Dpi")
+        require(isinstance(row, dict) and isinstance(row.get("Name"), str) and bool(row["Name"])
+                and type(row.get("Hwnd")) is int and row["Hwnd"] > 0
+                and type(row.get("Primary")) is bool and all(type(row.get(key)) is int for key in fields)
+                and row["Left"] < row["Right"] and row["Top"] < row["Bottom"] and row["Dpi"] > 0
+                and "ObserverError" in row and row["ObserverError"] is None
+                and "ObserverCloseError" in row and row["ObserverCloseError"] is None,
+                "malformed display layout observation")
+        interfaces = row.get("Interfaces")
+        require(isinstance(interfaces, list) and bool(interfaces)
+                and all(isinstance(interface, str) and bool(interface) for interface in interfaces)
+                and row["Name"] not in layout, "unidentified or duplicate display in layout")
+        layout[row["Name"]] = (row["Primary"], *(row[key] for key in fields), tuple(sorted(interfaces)))
+    return layout
+
+
+def _display_cleanup(info):
+    cleanup = info.get("cleanup")
+    require(isinstance(cleanup, dict) and cleanup.get("status") == "completed" and cleanup.get("errors") == []
+            and all(cleanup.get(key) is True for key in ("deviceAbsent", "packageAbsent", "layoutRestored")),
+            "guest display device, package or layout was not restored")
+    pnp = info.get("pnp")
+    require(isinstance(pnp, dict) and pnp.get("registerState") == "registered" and pnp.get("started") is True,
+            "missing owned display device")
+    instance = pnp.get("instanceId")
+    package = pnp.get("publishedInf")
+    staged = pnp.get("stage")
+    require(isinstance(instance, str) and re.fullmatch(r"ROOT\\MttVDD\\[^\\]+", instance, re.IGNORECASE)
+            and isinstance(package, str) and re.fullmatch(r"oem[0-9]+\.inf", package, re.IGNORECASE)
+            and isinstance(staged, dict) and staged.get("nativeStatus") == "copied" and staged.get("publishedInf") == package,
+            "missing exact owned display device or staged package identity")
+    publisher = info.get("publisher")
+    require(isinstance(publisher, dict) and publisher.get("policy") == "guest-only-leaf"
+            and publisher.get("store") == r"LocalMachine\TrustedPublisher"
+            and isinstance(publisher.get("signerSha256"), str)
+            and re.fullmatch(r"[a-fA-F0-9]{64}", publisher["signerSha256"])
+            and publisher.get("presentAtStaging") is True and publisher.get("baselineRestored") is True
+            and type(publisher.get("presentBefore")) is bool and publisher.get("presentAfter") is publisher["presentBefore"]
+            and (publisher.get("addState"), publisher.get("removeState")) == (
+                ("preexisting", "not-attempted") if publisher["presentBefore"] else ("owned", "removed")),
+            "guest publisher baseline was not restored")
+    return instance, package, publisher
+
+
+def _completed_driver_command(state, detail):
+    return (state == "exited" and isinstance(detail, dict) and detail.get("state") == "exited"
+            and type(detail.get("exitCode")) is int and detail["exitCode"] == 0 and detail.get("processExited") is True)
+
+
+def _package_absent(stages, package):
+    require(len(stages) in (1, 4), "missing complete driver cleanup inventory")
+    name, state, inventory = stages[0]
+    require(name == "driver.inventory.before-cleanup" and _completed_driver_command(state, inventory)
+            and inventory.get("stdoutTruncated") is False and isinstance(inventory.get("stdout"), str),
+            "missing complete driver inventory before cleanup")
+    if len(stages) == 4:
+        _, _, command = stages[1]
+        _, deleted, result = stages[2]
+        name, state, final = stages[3]
+        require([entry[:2] for entry in stages[1:3]] == [("driver.delete", "start"), ("driver.delete", "exited")]
+                and re.search(rf"(?im):[ \t]*{re.escape(package)}[ \t]*\r?$", inventory["stdout"]) is not None
+                and isinstance(command, dict) and command.get("arguments") == ["/delete-driver", package]
+                and _completed_driver_command(deleted, result) and name == "driver.inventory.after-cleanup"
+                and _completed_driver_command(state, final) and final.get("stdoutTruncated") is False,
+                "missing exact driver deletion and final inventory")
+        inventory = final
+    require(inventory.get("stdout") == "", "display driver package still in final inventory")
+
+
+def _display_evidence(output, stamp):
+    path = output / "ncd-031-display-topology.json"
+    require(path.is_file(), "missing final display receipt")
+    raw = path.read_bytes()
+    info = json.loads(raw)
+    require(isinstance(info, dict) and info.get("status") == "INSTALLED_RASTER_OBSERVED"
+            and info.get("mode") == "guest-publisher", "missing completed installed raster observation")
+    runner = info.get("runner")
+    require(isinstance(runner, dict) and runner.get("sha") == stamp["sourceSha"]
+            and all(runner.get(key) == str(stamp[key]) for key in ("runId", "attempt", "jobId"))
+            and runner.get("job") == "raster-qualification" and runner.get("environment") == "github-hosted"
+            and runner.get("architecture") == "X64", "foreign exact hosted raster display observation")
+    edid = info.get("edid")
+    require(isinstance(edid, dict) and edid.get("hardwareId") == "NCDD031" and edid.get("admission") == "ADMITTED",
+            "guest display was not admitted")
+    active_path = output / "active-topology.json"
+    require(active_path.is_file(), "missing active display attestation")
+    pair = json.loads(active_path.read_bytes())
+    display = _secondary(pair)
+    primary, secondary = pair
+    active = _display_layout(pair)
+    interfaces = active[secondary["Name"]][-1]
+    require(len(interfaces) == 1 and interfaces[0].upper().startswith(r"\\?\DISPLAY#NCDD031#")
+            and interfaces[0] not in active[primary["Name"]][-1],
+            "active attestation has no admitted secondary device")
+    require(_display_layout(info.get("during")) == active, "active attestation differs from the provisioner layout")
+    require(_display_layout(info.get("afterRaster")) == active, "live display layout changed during raster capture")
+    baseline = {primary["Name"]: active[primary["Name"]]}
+    require(_display_layout(info.get("before")) == baseline and _display_layout(info.get("after")) == baseline,
+            "original display baseline was not restored")
+
+    instance, package, publisher = _display_cleanup(info)
+    stages = info.get("stages")
+    require(isinstance(stages, list) and all(isinstance(stage, dict) for stage in stages), "malformed display stages")
+    capture = "raster.installed-capture"
+    inventories = ("driver.inventory.before-cleanup", "driver.inventory.after-cleanup")
+    selected = [(stage.get("name"), stage.get("state"), stage.get("detail")) for stage in stages
+                if stage.get("name") in (capture, "device.verify-absent", "publisher.restore", "driver.delete", *inventories)
+                and not (stage.get("state") == "start" and stage.get("name") in ("publisher.restore", *inventories))]
+    require(selected[:3] == [(capture, "start", None), (capture, "completed", None),
+                             ("device.verify-absent", "absent", instance)]
+            and selected[-1:] == [("publisher.restore", "completed", publisher)],
+            "raster capture and subsequent exact display cleanup were not observed in order")
+    _package_absent(selected[3:-1], package)
+    return display, {"path": path.name, "sha256": _digest(raw)}
+
+
+def _replay_journeys(output, header, stamp, bridge_hash, display):
     label_map = json.loads((output / "journeys.json").read_bytes())
     peers = {}
-    display = None
     for side in ("candidate", "reference"):
         observed = {}
         plans = label_map[side]
@@ -518,8 +641,6 @@ def _replay_journeys(output, header, stamp, bridge_hash):
             else:
                 require(summary["wheelSha256"] == DIGEST, f"{prefix}: reference is not the pinned wheel")
             if "click-explicit-generation" in stages:
-                if display is None:
-                    display = live_secondary((output / "active-topology.json").read_text(encoding="utf-8"))
                 require(replay.core_display() == display, f"{prefix}: placement differs from the active attestation")
             cleanup = replay.cleanup(expect_retained=any(stage not in ("unknown-affinity", "protected-affinity") for stage in stages))
             for stage in stages:
@@ -539,8 +660,10 @@ def _replay_journeys(output, header, stamp, bridge_hash):
 
 def assemble(output, package, *, source, run, attempt, job, store):
     header, stamp, bridge_hash = _receipt_inputs(output, package, source, run, attempt, job)
-    peers = _replay_journeys(output, header, stamp, bridge_hash)
+    display, display_receipt = _display_evidence(output, stamp)
+    peers = _replay_journeys(output, header, stamp, bridge_hash, display)
     pending, receipt = _documents(header, stamp, peers, package.name)
+    receipt["displayTopology"] = display_receipt
     receipt["packageMembers"] = {"bridge/FlaUIBridge.exe": bridge_hash}
     if store:
         (output / "traces").mkdir()
