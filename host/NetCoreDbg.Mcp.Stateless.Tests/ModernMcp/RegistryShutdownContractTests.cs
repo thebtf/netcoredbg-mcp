@@ -3510,7 +3510,7 @@ public sealed class RegistryShutdownContractTests
         JsonObject Trace()
         {
             var trace = Location(2);
-            trace["expression"] = expressionFails ? "traceExpressionFailure" : "traceExpressionHeld";
+            trace["expression"] = initialLaunch ? "6 * 7" : expressionFails ? "traceExpressionFailure" : "traceExpressionHeld";
             return trace;
         }
         JsonObject After(string key, JsonNode expected)
@@ -3566,7 +3566,7 @@ public sealed class RegistryShutdownContractTests
                     await gate.WriteAsync(new byte[] { 1 }, deadline.Token);
                 }
                 var result = await Call("run_runtime_smoke", Input(After("expected_hit_count", 1), id));
-                Assert.Equal("PASS", (string?)result["data"]?["status"]);
+                Assert.True((string?)result["data"]?["status"] == "PASS", result.ToJsonString());
                 Assert.Equal(1, (int?)Observation(result)?["value"]?["hit_count"]);
                 Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Command == "continue");
                 return;
