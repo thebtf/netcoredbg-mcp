@@ -97,7 +97,7 @@ function Read-Child
     }
 }
 
-function Write-Result([hashtable]$state)
+function Write-Result($state)
 {
     $state | ConvertTo-Json -Depth 6 | Tee-Object -FilePath $resultPath
 }
@@ -172,7 +172,8 @@ try
     }
     Write-Result $result
 
-    $route = Join-Path $out 'route'
+    $route = Join-Path $env:RUNNER_TEMP "ncd-032-child-session-route-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+    if (Test-Path -LiteralPath $route) { throw 'Unexpected existing route output.' }
     dotnet publish ./tests/fixtures/ChildSessionRouteClient/ChildSessionRouteClient.csproj -c Release -o $route | Out-Null
 
     $start = New-Object System.Diagnostics.ProcessStartInfo
