@@ -240,9 +240,12 @@ async def capture_stage(root, workspace, stamp, stage, paths, journey, pointer_c
     previous = os.environ.get('PARITY_POINTER_CASE')
     os.environ['PARITY_POINTER_CASE'] = pointer_case
     try:
+        decoy_environment = {'NATIVE_DISCOVERY_POINTER': '1'}
+        if stage == 'scroll':
+            decoy_environment['NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS'] = '1'
         await capture_side('reference' if stage == 'released-drag' else 'candidate', 'wpf', paths, workspace / stage,
                            output, {}, journey=journey, tools=replay.TOOLS,
-                           decoy_environment={'NATIVE_DISCOVERY_POINTER': '1'})
+                           decoy_environment=decoy_environment)
     finally:
         if previous is None:
             os.environ.pop('PARITY_POINTER_CASE')

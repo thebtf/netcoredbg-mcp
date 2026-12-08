@@ -281,7 +281,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             while not released():
                 await asyncio.sleep(.02)
         aborted = require_drag(before, await sample('cancel/after'), control=True, route=None, local=local)
-        witness_log(directory, 'cancel/desktop', {'released': released(), 'foregroundHwnd': own},
+        witness_log(directory, 'cancel/desktop',
+                    {'released': released(), 'foregroundHwnd': desktop.foreground()},
                     next_request=wire.next_id)
         unchanged(foreign_before, await foreign('cancel/after'))
         recovered = await drag(coords, 'after-cancel', False)

@@ -12,6 +12,11 @@ TOOL = 'ui_hover'
 CASE = 'owned-hover'
 TARGET = 'PointerTarget'
 FOCUS = 'PointerHoverFocus'
+ROOT = 'DiscoveryMainWindow'
+QUALIFICATION_TIMEOUT_MS = 4000
+DEADLINE_CASE = 'deadline-before-move'
+# The bridge reserves 50 ms for settling before it will move the pointer.
+DEADLINE_ARGUMENTS = {'automation_id': TARGET, 'root_id': ROOT, 'timeout_ms': 25}
 
 
 def require_no_input(before, after):
@@ -19,6 +24,35 @@ def require_no_input(before, after):
             before['focusChanges'] == after['focusChanges'] and
             all(row['kind'] == 'move' and not row['left'] and not row['right'] and row['signature'] != SIGNATURE
                 for row in delta(before, after)), 'a refused or foreign receiver saw input or a focus change')
+
+
+def require_deadline_refusal(reply, before, after):
+    result = reply.body
+    timeout = DEADLINE_ARGUMENTS['timeout_ms']
+    elapsed, required = result.get('elapsedMs'), result.get('requiredRemainingMs')
+    phase = result.get('phase')
+    require(
+        reply.name == TOOL and reply.arguments == DEADLINE_ARGUMENTS and not reply.error and
+        result.get('status') == 'BLOCKED' and
+        result.get('pointerMutationState') == 'not_started' and
+        result.get('timeoutMs') == timeout and result.get('requested') == {'timeoutMs': timeout} and
+        type(required) is int and (
+            phase in ('resolve_root', 'resolve_target', 'validate_target') and required == 0 or
+            phase == 'move_pointer' and required > 0
+        ) and type(elapsed) is int and elapsed >= 0 and elapsed + required >= timeout and
+        result.get('remainingMs') == max(0, timeout - elapsed),
+        'hover did not report a pre-mutation deadline refusal',
+    )
+    cursor = before['cursor']
+    require(
+        cursor is not None and cursor == after['cursor'] != before['buttonPoint'] and
+        before['mouseOverTarget'] is after['mouseOverTarget'] is False and
+        before['foregroundHwnd'] == after['foregroundHwnd'] == before['hwnd'] and
+        all((row['screenX'], row['screenY']) == (cursor['x'], cursor['y'])
+            for row in delta(before, after)),
+        'hover deadline changed the actual pointer or foreground',
+    )
+    require_no_input(before, after)
 
 
 def require_hover(before, after, point, *, client, dpi):
@@ -111,7 +145,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
             require(before['cursor'] == origin and before['mouseOverTarget'] is False and before['focus'] == FOCUS,
                     'the test did not start outside the hover target with focus on the witness')
             other = await foreign(mark + '/before')
-            reply = await call(wire, TOOL, {**selector, 'root_id': 'DiscoveryMainWindow', 'timeout_ms': 5000})
+            timeout = QUALIFICATION_TIMEOUT_MS if qualify else 5000
+            reply = await call(wire, TOOL, {**selector, 'root_id': ROOT, 'timeout_ms': timeout})
             calls.append(reply)
             result = reply.body
             require(not reply.error and result.get('status') == 'PASS' and result.get('pointerMutationState') == 'moved' and
@@ -122,7 +157,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
                     result['focusBefore']['automationId'] == result['focusAfter']['automationId'] == FOCUS and
                     result['target']['automationId'] == TARGET and result.get('hitRelation') in ('self', 'descendant') and
                     result.get('underPointer') is True and result.get('hovered') is True and result.get('click') is False and
-                    result.get('button') == 'none' and result.get('timeoutMs') == 5000,
+                    result.get('button') == 'none' and result.get('timeoutMs') == timeout,
                     f'hover returned incomplete receiver evidence: {reply.response}')
             actual = result['actualPointer']
             require(actual == result['requestedPoint'] and desktop.hit(actual) == (own, pid) and
@@ -159,8 +194,14 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
             require(start['cursor'] == end['cursor'] == origin and start['foregroundHwnd'] == end['foregroundHwnd'] == str(own),
                     'a blocked hover moved the real pointer or changed foreground')
             require_no_input(start, end)
+            if mark == DEADLINE_CASE:
+                require_deadline_refusal(refused, start, end)
             unchanged_decoy(foreign_before, await foreign(mark + '/after'))
 
+        if qualify:
+            require(desktop.hit(point) == (own, pid) and desktop.foreground() == own,
+                    'the deadline probe did not have an uncovered foreground target')
+            await refuse(DEADLINE_CASE, DEADLINE_ARGUMENTS, 'hover deadline')
         await refuse('ambiguous', {'automation_id': 'PointerAmbiguous', 'name': 'Ambiguous pointer target 1'}, 'ambiguous')
         left, top = desktop.location(cover)
         desktop.place(cover, cover_pid, point['x'] - 70, point['y'] - 70, -1)
@@ -172,6 +213,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
     evidence = {**moves['hover'], 'refusals': ['ambiguous', 'covered']}
     if qualify:
         evidence['moves'] = moves
+        evidence['refusals'].append(DEADLINE_CASE)
     recorder.record('tool:' + TOOL, 'the owned WPF receiver saw signed moves without keyboard focus or click effects',
                     evidence, calls)
     return recorder

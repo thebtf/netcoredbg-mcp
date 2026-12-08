@@ -144,10 +144,18 @@ def records(cell, stage):
         return cell.checked(mark, refusal, **labels)
 
     if stage == 'click':
-        result = [success(mark, selector_click) for mark in (
+        def selector(mark, check, *, require_settled=False):
+            after = tuple(f'{mark}/{phase}' for phase in ('after', 'pending', 'settled'))
+            row = cell.checked(mark, check, end=after)
+            require(not require_settled or row['target'][-1]['label'] == after[-1],
+                    f'{mark}: refusal lacks its final settled receiver witness')
+            return row
+
+        result = [selector(mark, selector_click) for mark in (
             'flash', 'stealth-provider', 'provider', 'exact', 'ordinary-with-secondary', 'scoped-compound',
             'new-name', 'scoped-xpath')]
-        return result + [refused(mark) for mark in ('stale-name', 'independent-child', 'ambiguous', 'foreign', 'covered')]
+        return result + [selector(mark, refusal, require_settled=True) for mark in (
+            'stale-name', 'independent-child', 'ambiguous', 'foreign', 'covered')]
     if stage in ('physical', 'offset'):
         if stage == 'offset':
             row = success('offset', coordinate_click, first='ordinary/after-placement', end=('ordinary/after',),
@@ -191,8 +199,10 @@ def records(cell, stage):
                                        'duplicate-id', 'foreign-only-selector', 'unsupported-xpath', 'contradictory-selector',
                                        'covered', 'stale-cache')]
     if stage == 'hover':
+        deadline = cell.checked(hover.DEADLINE_CASE, hover_deadline)
+        hover.require_no_input(*(row['observation']['pointer'] for row in deadline['decoy']))
         return [success(mark, hover_move) for mark in ('hover', 'automation-id', 'name-and-type')] + [
-            refused(mark) for mark in ('ambiguous', 'covered')]
+            refused('ambiguous'), refused('covered'), deadline]
     if stage in ('drag', 'released-drag'):
         if stage == 'released-drag':
             return [success('released-cache', drag_move)]
@@ -301,7 +311,9 @@ def element_click(reply, before, after):
 def hover_move(reply, before, after):
     require(reply.name == hover.TOOL and not reply.error and reply.body.get('status') == 'PASS' and
             reply.body.get('targetRootHwnd') == int(before['hwnd']) and reply.body.get('targetProcessId') == before['pid'] and
-            reply.body.get('timeoutMs') == reply.arguments.get('timeout_ms', 5000) and reply.body.get('click') is False,
+            reply.arguments.get('timeout_ms') == hover.QUALIFICATION_TIMEOUT_MS and
+            reply.body.get('timeoutMs') == hover.QUALIFICATION_TIMEOUT_MS and
+            reply.body.get('click') is False,
             'hover did not report owned motion')
     point = reply.body['actualPointer']
     require(point == reply.body['requestedPoint'] and all(abs(point[k] - before['buttonPoint'][k]) <= 1 for k in ('x', 'y')),
@@ -309,6 +321,11 @@ def hover_move(reply, before, after):
     client, dpi = local(before, point)
     hover.require_hover(before, after, point, client=client, dpi=dpi)
     return 'signed-hover-without-click'
+
+
+def hover_deadline(reply, before, after):
+    hover.require_deadline_refusal(reply, before, after)
+    return refusal(reply, before, after)
 
 
 def drag_move(reply, before, after):

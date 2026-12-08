@@ -1,9 +1,20 @@
+import json
 from copy import deepcopy
 
 import pytest
 
+from .native_physical_click_consumer import SIGNATURE
 from .native_pointer_qualification import group_profiles
-from .native_pointer_qualification_replay import bind_decoy, bind_target, profiles, selected
+from .native_pointer_qualification_replay import (
+    Cell,
+    as_call,
+    bind_decoy,
+    bind_target,
+    hover_deadline,
+    profiles,
+    records,
+    selected,
+)
 
 
 def observed_call(tool, arguments, outcome):
@@ -74,3 +85,119 @@ def test_lifetime_and_decoy_effect_are_independent_of_the_positive_reply():
     clicked['events']['mouse'] = 1
     with pytest.raises(ValueError, match='decoy received'):
         bind_decoy(d0, clicked, before)
+
+
+def selector_cell(*, delay_provider=False):
+    frames, target, foreign = [], [], []
+    positives = ('flash', 'stealth-provider', 'provider', 'exact', 'ordinary-with-secondary',
+                 'scoped-compound', 'new-name', 'scoped-xpath')
+    refusals = ('stale-name', 'independent-child', 'ambiguous', 'foreign', 'covered')
+
+    def wire(ident, name, body, args=None):
+        frames.extend((
+            {'direction': 'sent', 'text': json.dumps({
+                'jsonrpc': '2.0', 'id': ident, 'method': 'tools/call',
+                'params': {'name': name, 'arguments': args or {}},
+            })},
+            {'direction': 'received', 'text': json.dumps({
+                'jsonrpc': '2.0', 'id': ident, 'result': {'structuredContent': body},
+            })},
+        ))
+
+    def entry(mark, suffix, next_request, observation):
+        return {
+            'label': f'{mark}/{suffix}', 'nextRequest': next_request, 'observation': observation,
+        }
+
+    wire(1, 'start_debug', {'success': True})
+    clicks = 0
+    cases = (*positives, *refusals)
+    for ident, mark in enumerate(cases, 2):
+        delivered = mark in positives
+        body = {'clicked': True, 'method': 'InvokePattern'} if delivered else {'error': 'refused'}
+        wire(ident, 'ui_click', body, {'automation_id': 'PointerTarget'})
+        before = {**pointer(1, 11, len(target) + 1), 'cursor': {'x': 20, 'y': 30},
+                  'buttonClicks': clicks, 'scrollOffset': 0, 'horizontalOffset': 0}
+        target.append(entry(mark, 'before', ident, before))
+        delayed = delay_provider and mark == 'provider'
+        target.append(entry(mark, 'after', ident + 1, {
+            **before, 'seq': before['seq'] + 1,
+            'buttonClicks': clicks + int(delivered and not delayed),
+        }))
+        clicks += int(delivered)
+        if delayed or not delivered:
+            target.append(entry(mark, 'pending' if delayed else 'settled', ident + 1, {
+                **before, 'seq': before['seq'] + 2, 'buttonClicks': clicks,
+            }))
+        foreign.append(entry(mark, 'before', ident, decoy(len(foreign) + 1)))
+        foreign.append(entry(mark, 'after', ident + 1, decoy(len(foreign) + 1)))
+    wire(2 + len(cases), 'stop_debug', {'success': True})
+    birth = (int(target[0]['observation']['processStartTicks']) - 621355968000000000) / 10_000_000
+    retired = {'exit_code': 0, 'forced': False, 'remaining_observed_processes': 0}
+    return Cell({}, frames, target, foreign, {
+        'peer': {**retired, 'pid': 3, 'inventory': [{'pid': 1, 'birth': birth}]},
+        'decoy': {**retired, 'pid': 2},
+    })
+
+
+def test_replay_accepts_selector_delivery_after_initial_after_sample():
+    rows = records(selector_cell(delay_provider=True), 'click')
+    row = next(row for row in rows if row['scenario'] == 'provider')
+    assert row['outcome'] == 'provider-activation'
+    assert row['target'][-1]['label'] == 'provider/pending'
+    request_id = row['call']['request']['id']
+    assert row['target'][-1]['nextRequest'] == row['decoy'][-1]['nextRequest'] == request_id + 1
+
+
+@pytest.mark.parametrize(
+    ('change', 'diagnostic'),
+    [('late-effect', 'unexpected button input'), ('next-request', 'settled'),
+     ('new-lifetime', 'substituted target'), ('decoy-next-request', 'missing or ambiguous')],
+)
+def test_replay_rejects_unproven_selector_refusal(change, diagnostic):
+    cell = selector_cell()
+    settled = next(row for row in cell.target if row['label'] == 'covered/settled')
+    if change == 'late-effect':
+        settled['observation']['buttonClicks'] += 1
+    elif change == 'next-request':
+        settled['nextRequest'] += 1
+    elif change == 'new-lifetime':
+        settled['observation']['processStartTicks'] = '639323009164218152'
+    else:
+        foreign = next(row for row in cell.decoy if row['label'] == 'covered/after')
+        foreign['nextRequest'] += 1
+    with pytest.raises(ValueError, match=diagnostic):
+        records(cell, 'click')
+
+
+@pytest.mark.parametrize(
+    ('phase', 'elapsed', 'required'), [('move_pointer', 3, 50), ('resolve_target', 33, 0)],
+)
+def test_hover_deadline_requires_original_budget_and_stationary_receiver(phase, elapsed, required):
+    before = {
+        **pointer(1, 11, 1), 'cursor': {'x': 20, 'y': 30}, 'buttonPoint': {'x': 40, 'y': 50},
+        'mouseOverTarget': False, 'foregroundHwnd': '11',
+        'focus': 'PointerHoverFocus', 'focusChanges': 1,
+    }
+    after = {**before, 'seq': 2}
+    reason = ('hover deadline cannot accommodate required pre-mutation work' if required else
+              'hover deadline exceeded')
+    body = {
+        'status': 'BLOCKED', 'reason': reason, 'pointerMutationState': 'not_started',
+        'phase': phase, 'timeoutMs': 25, 'requested': {'timeoutMs': 25}, 'elapsedMs': elapsed,
+        'requiredRemainingMs': required, 'remainingMs': max(0, 25 - elapsed),
+    }
+    args = {'automation_id': 'PointerTarget', 'root_id': 'DiscoveryMainWindow', 'timeout_ms': 25}
+    pair = {'request': {'params': {'name': 'ui_hover', 'arguments': args}},
+            'response': {'result': {'structuredContent': body}}}
+
+    assert hover_deadline(as_call(pair), before, after) == 'refused-without-effect'
+    with pytest.raises(ValueError, match='changed the actual pointer'):
+        hover_deadline(as_call(pair), before, {**after, 'cursor': before['buttonPoint']})
+    packet = {'seq': 1, 'kind': 'move', 'signature': SIGNATURE,
+              'screenX': 20, 'screenY': 30, 'left': False, 'right': False}
+    with pytest.raises(ValueError, match='receiver saw input'):
+        hover_deadline(as_call(pair), before, {**after, 'lastSequence': 1, 'packets': [packet]})
+    args['timeout_ms'] = 5000
+    with pytest.raises(ValueError, match='pre-mutation deadline refusal'):
+        hover_deadline(as_call(pair), before, after)
