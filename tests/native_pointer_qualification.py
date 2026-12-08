@@ -261,9 +261,12 @@ async def capture_stage(root, workspace, stamp, stage, paths, journey, pointer_c
         decoy_environment = {'NATIVE_DISCOVERY_POINTER': '1'}
         if stage == 'scroll':
             decoy_environment['NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS'] = '1'
-        await capture_side('reference' if stage == 'released-drag' else 'candidate', 'wpf', paths, workspace / stage,
-                           output, {}, journey=journey, tools=replay.TOOLS,
-                           decoy_environment=decoy_environment)
+        side = 'reference' if stage == 'released-drag' else 'candidate'
+        proof = {}
+        await capture_side(side, 'wpf', paths, workspace / stage, output, proof,
+                           journey=journey, tools=replay.TOOLS, decoy_environment=decoy_environment)
+        require(replay.drained({'peer': proof[side], 'decoy': proof[side + 'Decoy']}),
+                f'{stage}: earlier peer or receiver did not retire naturally')
     finally:
         if previous is None:
             os.environ.pop('PARITY_POINTER_CASE')
@@ -292,15 +295,10 @@ async def capture_base(scratch, root, workspace, package, fixture, debugger, ref
     for source in (fixture, fixture.with_suffix('.exe')):
         shutil.copyfile(source, root / source.name)
     paths = (fixture, host, Path(stamp['installedBridge']), debugger, runtime)
-    observed = []
     for stage, (pointer_case, journey) in STAGES.items():
         print(f'Capturing installed pointer stage {stage}', flush=True)
         selected = (fixture, reference, reference_bridge, debugger, runtime) if stage == 'released-drag' else paths
         await capture_stage(root, workspace, stamp, stage, selected, journey, pointer_case)
-        rows = read_stage(root, stamp, stage)
-        if stage != 'released-drag':
-            observed.extend(rows)
-    group_profiles(observed)
 
 
 def main():
