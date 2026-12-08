@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
+import os
 import shutil
 import time
+from ctypes import wintypes
 from pathlib import Path
 from uuid import uuid4
 
@@ -444,12 +447,68 @@ def verify_guard_history(prior: list[dict], retained: list[dict], later: list[di
                   "second pass did not traverse the case site and stop at the original checkpoint")
 
 
+class WindowsGuardLifetime:
+    def __init__(self, pid: int, birth_unix_ticks: int):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        def bind(name, result, *arguments):
+            method = getattr(kernel, name)
+            method.argtypes, method.restype = arguments, result
+            return method
+
+        open_process = bind("OpenProcess", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        times = bind("GetProcessTimes", wintypes.BOOL, wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4))
+        self._wait = bind("WaitForSingleObject", wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
+        self._close = bind("CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+        self._handle = open_process(0x00100000 | 0x1000, False, pid)
+        if not self._handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            created, *remaining = [wintypes.FILETIME() for _ in range(4)]
+            if not times(self._handle, ctypes.byref(created), *(ctypes.byref(t) for t in remaining)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            native_birth = (created.dwHighDateTime << 32) + created.dwLowDateTime - 116444736000000000
+            smoke.require(native_birth == birth_unix_ticks, "The exact guard fixture birth did not match Windows")
+            smoke.require(self.live(), "The exact guard fixture exited before the initial release")
+        except BaseException:
+            self.close()
+            raise
+
+    def live(self) -> bool:
+        result = self._wait(self._handle, 0)
+        if result == 258:
+            return True
+        if result == 0:
+            return False
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self) -> None:
+        if not self._close(self._handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
+class GuardJourney(instrumentation.Journey):
+    lifetime = None
+
+    async def generation(self):
+        await super().generation()
+        if os.name == "nt":
+            identity, journal = self.generations[-1]
+            rows = instrumentation.witness(journal.read_bytes(), self.nonce, identity)
+            self.lifetime = WindowsGuardLifetime(identity[0], rows[0]["birthUnixTicks"])
+
+    def live(self, identity) -> bool:
+        if self.lifetime is None:
+            return super().live(identity)
+        return identity == self.generations[-1][0] and self.lifetime.live()
+
+
 async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory: Path, evidence: Path,
                                     program: Path, source: Path, side: str, record: dict, *, stock=None) -> None:
     evidence.mkdir(exist_ok=True)
     record.update(calls={}, checkpoints={}, errors=[], differences=[], runIds={})
     wire = ProfileWire(peer, record["calls"])
-    fixture = instrumentation.Journey(wire, directory, program, source, family, side)
+    fixture = GuardJourney(wire, directory, program, source, family, side)
     checkpoint, case_line, caller_line = (instrumentation.marker(source, label)
                                           for label in ("CHECKPOINT", "GROUP_POINT", "TRACE"))
     record.update(source=str(source), nonce=fixture.nonce, stops=fixture.stops,
@@ -545,6 +604,8 @@ async def exercise_tracepoint_guard(peer: smoke.Peer, family: Family, directory:
         if state != "idle":
             await fixture.call("stop_debug", "guard-retire-completed-session")
     finally:
+        if fixture.lifetime is not None:
+            fixture.lifetime.close()
         if fixture.generations:
             _, journal = fixture.generations[-1]
             record["journal"] = journal.name

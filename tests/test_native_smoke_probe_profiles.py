@@ -1,8 +1,37 @@
 import json
+import os
+import subprocess
+import sys
 
 import pytest
 
 from . import native_smoke_probe_profiles as profiles
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows process handles")
+def test_guard_binds_the_exact_windows_birth_and_distinguishes_normal_exit():
+    with subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read(1)"],
+                          stdin=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as child:
+        try:
+            raw = subprocess.check_output(
+                ["pwsh", "-NoProfile", "-Command", f"(Get-Process -Id {child.pid}).StartTime.ToUniversalTime().Ticks"],
+                timeout=8, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            birth = int(raw.strip()) - 621355968000000000
+            with pytest.raises(ValueError, match="fixture birth did not match"):
+                profiles.WindowsGuardLifetime(child.pid, birth + 1)
+            original = profiles.WindowsGuardLifetime(child.pid, birth)
+            try:
+                assert original.live()
+                child.stdin.close()
+                assert child.wait(timeout=4) == 0
+                assert not original.live()
+            finally:
+                original.close()
+        finally:
+            if child.poll() is None:
+                child.stdin.close()
+                child.wait(timeout=4)
 
 
 def generated_reply(probe_kind, probe_name, plan_name, phase):
