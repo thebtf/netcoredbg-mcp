@@ -1515,20 +1515,48 @@ For long-lived orchestration, use the lifecycle family:
 consumer-mode release gate and the examples in [`docs/examples/`](docs/examples/)
 for WPF workflow, WPF DataGrid drag/drop, and diagnostic-plan shapes.
 
-The source-built opt-in `--legacy-compat` host supports one inline v2 case with
-one transition and up to 16 after-phase `file.json`, `output.since`,
-`output.field`, or `debug.evaluate` probes. It also supports an optional
-`ui.noop` action and no cleanup. Probes run in order; ordinary failures do not
-stop later probes, and `FAIL` takes precedence over `BLOCKED` and `IMPASSE`.
-An unknown evaluation outcome stops later probes and reports `IMPASSE`.
-Duplicate probe paths are rejected before execution. A
-`file.json` probe reads an explicitly named, absolute JSON file of up to 16 MiB.
-Windows requires a fixed drive and rejects device paths and reparse points; its
-path checks are point-in-time. On 64-bit Linux, the probe checks the open file's
-type before reading it. Selectors use the base `jsonpath-ng` dialect, not its
-filter extension. Zero matches yield `null`, one yields that value, and multiple
-matches yield a list in selection order. `diagnostic-latest.json` and file-based
-plan inputs are still refused. Process metrics are reported as unavailable.
+The source-built opt-in `--legacy-compat` host runs declared and generated v2
+cases in order. Each case supports multiple transitions and up to 16 probe
+entries in total. Omit the action or use `noop`, `ui.noop`, or `wait`. Submit an
+inline plan or use `plan_path` with `runtime_smoke_run_plan` for an in-project
+JSON or YAML file.
+
+Supported probes are `file.json`, `output.since`, `output.field`,
+`debug.evaluate`, `debug.tracepoint`, `process.metric`, and `oracle_pack` with
+`file.json`, `output.field`, or `output.since` sources. Each source counts
+toward the case's probe limit. File probes, tracepoints, process metrics, and
+oracle packs with only file sources support before and after phases. Output
+comparisons, including expected matches and oracle packs with output sources,
+can run in the after phase. If you omit the phase for a `debug.evaluate` probe,
+it evaluates before and after the action and compares `expected` only after.
+Set `"phase": "after"` to evaluate only after the action.
+`app_diagnostics.wait_json` reads an explicit file under the resolved project
+root in either phase. It can wait for a JSONPath condition and compare reported
+freshness expectations with the owned debug session. Directory polling and
+implicit launch sources are not supported.
+An ordinary probe failure does not skip the remaining probes in that transition.
+When outcomes differ, `FAIL` takes precedence over `BLOCKED` and `IMPASSE`. A failed transition or an exhausted budget stops subsequent transitions
+and retains the observations already made. An unknown evaluation outcome stops
+later probes and reports `IMPASSE`. Cleanup can remove tracepoints created by the
+case.
+`process.metric` and the case memory threshold use the same owned target. Linux reports
+resident memory (RSS); private bytes are unavailable. Linux can sample a passive attach or
+an ordinary installed launch through stock Samsung netcoredbg 3.2.0-1092 on x64 or arm64.
+Launch sampling requires Linux 5.8-era pidfd and procfs capabilities and a supported local
+managed launch recipe. The packaged helper needs no runtime compiler or download.
+Unverified adapters, unavailable kernel capabilities and unsupported recipes retain normal
+debugging without launch metrics. This includes privileged or non-ELF hosts. A custom host
+must start CoreCLR in the original process to qualify. Launches at the kernel argument-size
+limit can exceed that limit with the additional handoff argument. The public name stays the same;
+raw DAP and native observers can see the pre-CLR helper.
+
+`file.json` reads a named absolute JSON file of up to 16 MiB. Windows requires a
+fixed drive and rejects device paths and reparse points. Its path checks are
+point-in-time. On 64-bit Linux, the probe checks the open file's type before
+reading it. Selectors use the base `jsonpath-ng` dialect. Zero matches yield
+`null`, one yields that value, and multiple matches yield a list in selection
+order. Duplicate probe paths in the same transition and phase are rejected
+before execution. `diagnostic-latest.json` is still refused.
 
 An `output.since` probe uses an existing named output checkpoint. Patterns are
 regular expressions by default; set `regex=false` to match literal strings.

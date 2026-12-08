@@ -83,6 +83,22 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         return package is null ? null : TryCreatePinned(debuggerPath, package, cancellationToken);
     }
 
+    internal static bool IsPinnedLinuxAdapter(Stream executable, string directory)
+    {
+        var package = NativeSetup.CurrentAsset() switch
+        {
+            "linux-amd64" => LinuxPackage,
+            "linux-arm64" => LinuxArm64Package,
+            _ => null,
+        };
+        if (package is null || !Matches(executable, package[0])) return false;
+        using var shim = NativeDbgshimCache.OpenRegularFile(Path.Combine(directory, package[1].Name));
+        return Matches(shim, package[1]);
+
+        static bool Matches(Stream file, Component component) => file.Length == component.Size &&
+            Convert.ToHexString(SHA256.HashData(file)).Equals(component.Sha256, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static PassiveStockAdapterStage? TryCreatePinned(string debuggerPath, Component[] package, CancellationToken cancellationToken)
     {
         PassiveStockAdapterStage? stage = null;

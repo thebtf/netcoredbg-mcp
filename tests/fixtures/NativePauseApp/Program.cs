@@ -20,11 +20,6 @@ internal static class Program
     private static void Main()
     {
         Console.WriteLine("NATIVE_PAUSE_READY"); // NATIVE_PAUSE_BREAKPOINT
-        if (Environment.GetEnvironmentVariable("NCD037_ATTACH_ORACLE_DIR") is { Length: > 0 } directory)
-        {
-            ObserveAttachedLifetime(directory);
-            return;
-        }
         if (Environment.GetEnvironmentVariable("NCD_INSTALL_ENTRY_RECEIPT") is { } token)
         {
             try { RecordEntry(token); }
@@ -32,6 +27,12 @@ internal static class Program
             {
                 Console.Error.WriteLine("NCD_INSTALL_ENTRY_UNAVAILABLE");
             }
+        }
+        if (Environment.GetEnvironmentVariable("NCD037_ATTACH_ORACLE_DIR") is { Length: > 0 } directory)
+        {
+            WriteLifecycleFacts();
+            ObserveAttachedLifetime(directory);
+            return;
         }
         var marker = Environment.GetEnvironmentVariable("NCD_INSTALL_PROFILE");
         if (marker is "from-profile" or "from-tool")
@@ -54,8 +55,22 @@ internal static class Program
     {
         var birth = StartUnixMs();
         int next = 1;
+        byte[]? heldMemory = null;
+        var memoryRequest = Path.Combine(directory, "allocate-memory.request");
         while (!File.Exists(Path.Combine(directory, "finish")))
         {
+            if (heldMemory is null && File.Exists(memoryRequest))
+            {
+                heldMemory = new byte[32 * 1024 * 1024];
+                for (int page = 0; page < heldMemory.Length; page += Environment.SystemPageSize)
+                    heldMemory[page] = 1;
+                var receipt = Path.Combine(directory, "allocated-memory.json");
+                File.WriteAllText(receipt + ".tmp", JsonSerializer.Serialize(new
+                {
+                    pid = Environment.ProcessId, startedUnixMs = birth, allocatedBytes = heldMemory.Length,
+                }));
+                File.Move(receipt + ".tmp", receipt);
+            }
             if (File.Exists(Path.Combine(directory, $"sample-{next}.request")))
             {
                 var path = Path.Combine(directory, $"sample-{next}.json");
@@ -71,6 +86,7 @@ internal static class Program
             }
             Thread.Sleep(50);
         }
+        GC.KeepAlive(heldMemory);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]

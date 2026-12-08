@@ -260,6 +260,26 @@ def test_a_zombie_is_not_owned():
     assert family.identities() == {}
 
 
+def test_cleanup_keeps_the_exact_adapter_previously_seen_alive(tmp_path):
+    program = fixture(tmp_path)
+    image = str(tmp_path / 'netcoredbg')
+    tree = Tree()
+    family = tree.family()
+    adapter = Fake(11, 100, image=image)
+    tree.born(0, adapter)
+    family.sample(program)
+    assert family.current_adapters(image) == [(11, 100)]
+
+    adapter.image = ""
+    family.sample()
+    adapter.zombie = True
+    cleanup = asyncio.run(family.closed())
+    assert cleanup['complete'] is True
+    assert cleanup['remaining'] == []
+    assert [(row['pid'], row['birth'], row['image']) for row in cleanup['observed']] == [(11, 100, image)]
+    assert family.current_adapters(image) == [(11, 100)]
+
+
 @pytest.mark.parametrize(('code', 'expected'), [(errno.ENOENT, False), (errno.EPERM, None)])
 def test_missing_rosetta_sysctl_means_native_but_permission_failure_is_unknown(monkeypatch, code, expected):
     class Query:
