@@ -127,6 +127,7 @@ on:
             smoke-probe-guard,
             smoke-package-assembled,
             smoke-package-file-effects,
+            smoke-package-windows-attach-stage,
             smoke-fixture-restore,
             smoke-fixture-restore-v2,
             smoke-state-matrix,
@@ -1484,14 +1485,14 @@ jobs:
         run: exit 1
 
   smoke-assembled-diagnostic:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-044' || inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-package-assembled' || inputs.scope == 'smoke-package-file-effects' || (inputs.scope == 'qualification' && inputs.mode == 'qualification' && (inputs.install_platform == 'all' || !inputs.install_platform)))
+    name: ${{ inputs.scope == 'qualification' && 'NCD-044' || inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || inputs.scope == 'smoke-package-windows-attach-stage' && 'Installed passive-stage diagnostic' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-package-assembled' || inputs.scope == 'smoke-package-file-effects' || (inputs.scope == 'smoke-package-windows-attach-stage' && inputs.mode == 'diagnostic') || (inputs.scope == 'qualification' && inputs.mode == 'qualification' && (inputs.install_platform == 'all' || !inputs.install_platform)))
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-x64, linux-x64]
+        platform: ${{ fromJSON(inputs.scope == 'smoke-package-windows-attach-stage' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1560,7 +1561,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the pinned historical wheel observations' }
           "NCD044_FROZEN_REFERENCE_DIR=$archiveRoot" >> $env:GITHUB_ENV
       - name: Observe the installed smoke journeys from one package
+        if: inputs.scope != 'smoke-package-windows-attach-stage'
         run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'qualification' && '--qualification' || inputs.scope == 'smoke-package-file-effects' && '--file-effects' || '--assembled' }}
+      - name: Capture only the original native Windows passive stage failure
+        if: inputs.scope == 'smoke-package-windows-attach-stage'
+        env:
+          NCD044_WINDOWS_STAGE_TRACE: "1"
+        run: python -B -m tests.native_smoke_qualification_capture windows-x64 --windows-attach-stage
       - name: Upload the qualification package
         id: smoke-package
         if: inputs.scope == 'qualification'
@@ -1592,7 +1599,7 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
           if-no-files-found: warn
       - name: Retain the exact package installed by the observer
-        if: always() && inputs.scope == 'smoke-package-assembled'
+        if: always() && (inputs.scope == 'smoke-package-assembled' || inputs.scope == 'smoke-package-windows-attach-stage')
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}

@@ -699,7 +699,7 @@ def assembled_row_status(case: AssembledCase, name: str, observations: dict) -> 
 
 
 def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], *, assembled: bool = False,
-            qualification: bool = False, guard_diagnostic: bool = False) -> int:
+            qualification: bool = False, guard_diagnostic: bool = False, windows_attach_stage: bool = False) -> int:
     from . import native_smoke_qualification_receipt as receipt
 
     install.require(not root.exists(), "this hosted attempt already has an install directory")
@@ -760,7 +760,7 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                     comparison["status"] = "NOT_APPLICABLE"
                     continue
             else:
-                applicable_sides = case.sides if case else SIDES
+                applicable_sides = ("candidate",) if windows_attach_stage else case.sides if case else SIDES
             if case:
                 comparison.update(observer=case.observer, journey=case.journey)
                 if platform not in case.platforms:
@@ -892,6 +892,7 @@ def main() -> int:
     mode.add_argument("--probe-guard", action="store_true", help="observe only the exact stock tracepoint guard")
     mode.add_argument("--assembled", action="store_true", help="capture installed headless witnesses using one package and wheel")
     mode.add_argument("--file-effects", action="store_true", help="capture only the file-backed build and nested evaluation")
+    mode.add_argument("--windows-attach-stage", action="store_true", help="diagnose the attached-memory peer in the assembled Windows layout")
     mode.add_argument("--qualification", action="store_true", help="verify all required installed evidence")
     mode.add_argument("--receipt", action="store_true", help="emit the receipt after both hosted uploads")
     parser.add_argument("--observe", nargs=2, metavar=("SCENARIO", "SIDE"), help=argparse.SUPPRESS)
@@ -941,6 +942,10 @@ def main() -> int:
         return observe_worker(root, identity, scenario, side)
     if args.probe_guard:
         return capture(args.platform, stamp, root, (state.PROBE_GUARD,), guard_diagnostic=True)
+    if args.windows_attach_stage:
+        if args.platform != "windows-x64" or os.environ.get("NCD044_WINDOWS_STAGE_TRACE") != "1":
+            parser.error("the attach-stage diagnostic requires the selected Windows job")
+        return capture(args.platform, stamp, root, (memory.ATTACH_CASE_MEMORY,), assembled=True, windows_attach_stage=True)
     scenarios = selected_scenarios(operations=args.operations, assembled=args.assembled or formal,
                                    file_effects=args.file_effects, evidence_guidance=args.evidence_guidance)
     if formal:

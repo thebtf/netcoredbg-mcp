@@ -18,6 +18,12 @@ internal sealed class PassiveStockAdapterStage : IDisposable
 {
     private sealed record Component(string Name, int Size, string Sha256);
 
+    private enum AdmissionStep
+    {
+        ResolveExecutable, ResolveParent, PinAncestors, CheckParentAcl, CreateRoot, PinRoot, CheckRootAcl,
+        OpenSource, ReadSource, CreateCopy, VerifyCopy, Ready,
+    }
+
     // Exact members of NativeDebuggerInstaller's pinned Samsung 3.2.0-1092 archives.
     // dbgshim.h loads the adjacent shim. managed/interop.cpp sets APP_PATHS to the
     // executable directory for ManagedPart, and src/CMakeLists.txt ships its four Roslyn dependencies.
@@ -102,19 +108,43 @@ internal sealed class PassiveStockAdapterStage : IDisposable
     private static PassiveStockAdapterStage? TryCreatePinned(string debuggerPath, Component[] package, CancellationToken cancellationToken)
     {
         PassiveStockAdapterStage? stage = null;
+        var step = AdmissionStep.ResolveExecutable;
+        var member = -1;
+        var reportWindows = OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_PASSIVE_STAGE_TRACE") == "1";
+        void Report(Exception? error = null)
+        {
+            if (!reportWindows) return;
+            var win32 = (error as Win32Exception ?? error?.InnerException as Win32Exception)?.NativeErrorCode;
+            try
+            {
+                Console.Error.WriteLine($"passive-stage {step} member={member} error={error?.GetType().Name ?? "none"} hresult={error?.HResult:X8} win32={win32}");
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
+        }
+
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             var source = Path.IsPathFullyQualified(debuggerPath) ? debuggerPath : DapLaunchEnvironment.FindExecutable(debuggerPath);
-            if (source is null) return null;
+            if (source is null)
+            {
+                Report();
+                return null;
+            }
             var sourceDirectory = Path.GetDirectoryName(Path.GetFullPath(source))!;
+            step = AdmissionStep.ResolveParent;
             var parent = OperatingSystem.IsWindows()
                 ? Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
                 : "/tmp";
-            if (!Path.IsPathFullyQualified(parent)) return null;
+            if (!Path.IsPathFullyQualified(parent))
+            {
+                Report();
+                return null;
+            }
 
             stage = new PassiveStockAdapterStage(parent, package[0].Name);
-            if (OperatingSystem.IsWindows()) stage.CreateWindowsRoot(parent);
+            if (OperatingSystem.IsWindows()) stage.CreateWindowsRoot(parent, ref step);
             else stage.CreateLinuxRoot(parent);
 
             var buffer = new byte[81920];
@@ -123,16 +153,20 @@ internal sealed class PassiveStockAdapterStage : IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 var part = package[i];
                 var sourcePath = i == 0 ? source : Path.Combine(sourceDirectory, part.Name);
-                stage.CopyVerified(sourcePath, part, i == 0, buffer, cancellationToken);
+                member = i;
+                stage.CopyVerified(sourcePath, part, i == 0, buffer, cancellationToken, ref step);
             }
 
             if (OperatingSystem.IsLinux() && AccessLinux(stage.ExecutablePath, 1 /* X_OK */) != 0)
                 throw NativeError("The staged adapter cannot be executed");
             cancellationToken.ThrowIfCancellationRequested();
+            step = AdmissionStep.Ready;
+            Report();
             return stage;
         }
         catch (Exception error)
         {
+            Report(error);
             if (stage is not null)
             {
                 try { stage.Dispose(); }
@@ -147,13 +181,17 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         }
     }
 
-    private void CopyVerified(string source, Component part, bool executable, byte[] buffer, CancellationToken cancellationToken)
+    private void CopyVerified(string source, Component part, bool executable, byte[] buffer, CancellationToken cancellationToken,
+        ref AdmissionStep step)
     {
+        step = AdmissionStep.OpenSource;
         using var input = NativeDbgshimCache.OpenRegularFile(source);
+        step = AdmissionStep.ReadSource;
         if (input.Length != part.Size) throw new IOException("The stock adapter package member has the wrong size.");
         var destination = Path.Combine(RootPath, part.Name);
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
         if (OperatingSystem.IsLinux()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        step = AdmissionStep.CreateCopy;
         using (var output = new FileStream(destination, options))
         {
             _files.Add(destination);
@@ -170,6 +208,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
 
         if (OperatingSystem.IsLinux())
             File.SetUnixFileMode(destination, UnixFileMode.UserRead | (executable ? UnixFileMode.UserExecute : 0));
+        step = AdmissionStep.VerifyCopy;
         var read = NativeDbgshimCache.OpenRegularFile(destination);
         var keepOpen = false;
         try
@@ -187,12 +226,14 @@ internal sealed class PassiveStockAdapterStage : IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private void CreateWindowsRoot(string parent)
+    private void CreateWindowsRoot(string parent, ref AdmissionStep step)
     {
         var volume = Path.GetPathRoot(parent);
         if (volume is not { Length: 3 } || volume[1] != ':' || new DriveInfo(volume).DriveType != DriveType.Fixed)
             throw new IOException("The adapter stage requires a local fixed Windows drive.");
+        step = AdmissionStep.PinAncestors;
         _windowsParents = NativeShimStage.PinAncestors(parent);
+        step = AdmissionStep.CheckParentAcl;
         using var identity = WindowsIdentity.GetCurrent();
         var user = identity.User ?? throw new IOException("The adapter stage owner is unknown.");
         var parentSecurity = new DirectoryInfo(parent).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
@@ -211,6 +252,7 @@ internal sealed class PassiveStockAdapterStage : IDisposable
                 throw new IOException("The Windows adapter stage parent can be changed by another account.");
         }
 
+        step = AdmissionStep.CreateRoot;
         var security = new DirectorySecurity();
         security.SetOwner(user);
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -226,7 +268,9 @@ internal sealed class PassiveStockAdapterStage : IDisposable
         }
         finally { descriptor.Free(); }
 
+        step = AdmissionStep.PinRoot;
         _windowsRoot = OpenWindowsRoot();
+        step = AdmissionStep.CheckRootAcl;
         var actual = new DirectoryInfo(RootPath).GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
         var descriptorOnDisk = new RawSecurityDescriptor(actual.GetSecurityDescriptorBinaryForm(), 0);
         if (descriptorOnDisk.Owner is not { } owner || !user.Equals(owner) || !actual.AreAccessRulesProtected ||

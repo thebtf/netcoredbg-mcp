@@ -3441,6 +3441,9 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     env = child_environment(
         inputs.root, inputs.entry, inputs.debugger, Path(dotnet) if dotnet else None
     )
+    if (inputs.platform == "windows-x64" and inputs.peer == "native" and inputs.journey == ATTACH_CASE_MEMORY
+            and os.environ.get("NCD044_WINDOWS_STAGE_TRACE") == "1"):
+        env["NETCOREDBG_MCP_PASSIVE_STAGE_TRACE"] = "1"
     shim = None
     if inputs.shim_inputs is not None:
         stock, alternate = inputs.shim_inputs
