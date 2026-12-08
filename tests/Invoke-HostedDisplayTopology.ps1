@@ -17,6 +17,7 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
 }
 
 $evidencePath = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
+$cleanupStarted = $false
 $evidence = [ordered]@{
     status = 'NO_TOPOLOGY'
     reason = 'Diagnostic did not complete; see the last recorded stage.'
@@ -60,8 +61,15 @@ function Write-Stage([string] $Name, [string] $State, $Detail)
 {
     $entry = [ordered]@{ name = $Name; state = $State; utc = [DateTime]::UtcNow.ToString('o'); detail = $Detail }
     $evidence.stages.Add($entry)
-    Write-Host ('display-{0} {1}' -f $Mode, ($entry | ConvertTo-Json -Depth 5 -Compress))
-    Save-Evidence
+    try
+    {
+        Write-Host ('display-{0} {1}' -f $Mode, ($entry | ConvertTo-Json -Depth 5 -Compress))
+        Save-Evidence
+    } catch
+    {
+        if (!$cleanupStarted) { throw }
+        $evidence.cleanup.errors += "Receipt write failed ($Name / ${State}): $($_.Exception.Message)"
+    }
 }
 
 function Invoke-Stage([string] $Name, [scriptblock] $Action)
@@ -114,6 +122,52 @@ function Restore-GuestPublisher($Receipt, [scriptblock] $RemoveOwned, [scriptblo
     if (!$Receipt.baselineRestored)
     { throw 'The pinned publisher store baseline was not restored.'
     }
+}
+
+function Retire-OwnedDisplay($Device, $Pnp, $Cleanup, [scriptblock] $IsAbsent)
+{
+    try
+    { $Device.Dispose()
+    } catch
+    {
+        $Cleanup.setupSetCloseError = $_.Exception.GetBaseException().Message
+        $Cleanup.errors += "Closing the owned SetupAPI device list failed: $($Cleanup.setupSetCloseError)"
+    }
+    Write-Stage 'device.close-setup-set' $(if ($Cleanup.setupSetCloseError) { 'failed' } else { 'completed' })
+    $instanceId = $Pnp.instanceId
+    $Cleanup.deviceRemoveState = 'not-attempted'
+    if (!(& $IsAbsent $instanceId))
+    {
+        if ($Pnp.registerState -ne 'registered')
+        { throw 'Registration ownership is unknown; the exact root instance will not be removed.' }
+        $Cleanup.deviceRemoveState = 'unknown'
+        Write-Stage 'device.remove-exact-root' 'unknown' $instanceId
+        $Cleanup.removeDevice = Invoke-Pnp 'device.remove' @('/remove-device', $instanceId)
+        if ($Cleanup.removeDevice.state -eq 'unknown')
+        { throw 'The exact device removal outcome is unknown.' }
+        $Cleanup.deviceRemoveState = 'exited'
+    }
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do
+    {
+        $Cleanup.deviceAbsent = & $IsAbsent $instanceId
+        if (!$Cleanup.deviceAbsent)
+        { Start-Sleep -Milliseconds 500 }
+    } until ($Cleanup.deviceAbsent -or $deadline.Elapsed.TotalSeconds -ge 8)
+    if (!$Cleanup.deviceAbsent)
+    { throw 'The exact device instance remains registered, including phantom devices.' }
+    Write-Stage 'device.verify-absent' 'absent' $instanceId
+    return $true
+}
+
+function Restore-OwnedPublisher($Receipt, $Publisher, [scriptblock] $Observe)
+{
+    Write-Stage 'publisher.restore' 'start' ([ordered]@{} + $Receipt)
+    Restore-GuestPublisher $Receipt {
+        Write-Stage 'publisher.remove-owned' 'start' ([ordered]@{} + $Receipt)
+        $Publisher.Remove()
+    } $Observe
+    Write-Stage 'publisher.restore' 'completed' $Receipt
 }
 
 function Invoke-BoundedCommand([string] $Stage, [string] $Command, [string[]] $Arguments,
@@ -852,6 +906,7 @@ try
     }
 } finally
 {
+    $cleanupStarted = $true
     if ($evidence.pnp.registerState -eq 'registered')
     {
         try
@@ -898,48 +953,10 @@ try
     {
         try
         {
-            try
-            { $device.Dispose()
-            } catch
-            {
-                $evidence.cleanup.setupSetCloseError = $_.Exception.GetBaseException().Message
-                $evidence.cleanup.errors += "Closing the owned SetupAPI device list failed: $($evidence.cleanup.setupSetCloseError)"
+            $deviceRetired = Retire-OwnedDisplay $device $evidence.pnp $evidence.cleanup {
+                param($instanceId)
+                [HostedDisplayDevice]::IsAbsent($instanceId)
             }
-            try
-            { Write-Stage 'device.close-setup-set' $(if ($evidence.cleanup.setupSetCloseError) { 'failed' } else { 'completed' })
-            } catch
-            { $evidence.cleanup.errors += $_.Exception.Message
-            }
-            $instanceId = $evidence.pnp.instanceId
-            $cleanup = $evidence.cleanup
-            $cleanup.deviceRemoveState = 'not-attempted'
-            if (![HostedDisplayDevice]::IsAbsent($instanceId))
-            {
-                if ($evidence.pnp.registerState -ne 'registered')
-                {
-                    throw 'Registration ownership is unknown; the exact root instance will not be removed.'
-                }
-                $cleanup.deviceRemoveState = 'unknown'
-                Write-Stage 'device.remove-exact-root' 'unknown' $instanceId
-                $cleanup.removeDevice = Invoke-Pnp 'device.remove' @('/remove-device', $instanceId)
-                if ($cleanup.removeDevice.state -eq 'unknown')
-                { throw 'The exact device removal outcome is unknown.'
-                }
-                $cleanup.deviceRemoveState = 'exited'
-            }
-            $deadline = [Diagnostics.Stopwatch]::StartNew()
-            do
-            {
-                $cleanup.deviceAbsent = [HostedDisplayDevice]::IsAbsent($instanceId)
-                if (!$cleanup.deviceAbsent)
-                { Start-Sleep -Milliseconds 500
-                }
-            } until ($cleanup.deviceAbsent -or $deadline.Elapsed.TotalSeconds -ge 8)
-            if (!$cleanup.deviceAbsent)
-            { throw 'The exact device instance remains registered, including phantom devices.'
-            }
-            $deviceRetired = $true
-            Write-Stage 'device.verify-absent' 'absent' $instanceId
         } catch
         { $evidence.cleanup.errors += $_.Exception.Message
         }
@@ -1036,30 +1053,13 @@ try
     {
         try
         {
-            try
-            { Write-Stage 'publisher.restore' 'start' ([ordered]@{} + $evidence.publisher)
-            } finally
-            {
-                Restore-GuestPublisher $evidence.publisher {
-                    try
-                    { Write-Stage 'publisher.remove-owned' 'start' ([ordered]@{} + $evidence.publisher)
-                    } catch
-                    { $evidence.cleanup.errors += $_.Exception.Message
-                    }
-                    $publisherLease.owned.Remove()
-                } {
-                    [HostedGuestPublisher]::Contains($evidence.publisher.signerSha256)
-                }
+            Restore-OwnedPublisher $evidence.publisher $publisherLease.owned {
+                [HostedGuestPublisher]::Contains($evidence.publisher.signerSha256)
             }
-            Write-Stage 'publisher.restore' 'completed' $evidence.publisher
         } catch
         {
             $evidence.cleanup.errors += $_.Exception.Message
-            try
-            { Write-Stage 'publisher.restore' 'unknown' $evidence.publisher
-            } catch
-            { $evidence.cleanup.errors += $_.Exception.Message
-            }
+            Write-Stage 'publisher.restore' 'unknown' $evidence.publisher
         }
     }
     if ($catalogSigner)

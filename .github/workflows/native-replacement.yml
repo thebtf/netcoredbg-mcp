@@ -2679,7 +2679,7 @@ jobs:
       - name: Create the isolated runner scratch for this run
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-          WRONG_GUEST_SCOPE: ${{ inputs.mode == 'guest-publisher' && !(github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.read_profile == 'primary' && github.run_attempt == '1' && ((inputs.scope == 'owned-reads' && inputs.pointer_case == 'physical-click') || (inputs.scope == 'qualification' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64'))) }}
+          WRONG_GUEST_SCOPE: ${{ inputs.mode == 'guest-publisher' && !(github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.read_profile == 'primary' && github.run_attempt == '1' && ((inputs.scope == 'owned-reads' && inputs.pointer_case == 'physical-click' && (inputs.install_platform == 'windows-x64' || inputs.install_platform == 'all')) || (inputs.scope == 'qualification' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64'))) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
