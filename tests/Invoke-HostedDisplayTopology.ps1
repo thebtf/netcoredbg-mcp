@@ -40,6 +40,7 @@ $evidence = [ordered]@{
         removeState = 'not-attempted'; presentAfter = $null; baselineRestored = $null
     }
     before = @(); during = @(); after = @()
+    edid = [ordered]@{ sha256 = $null; hardwareId = 'NCDD031'; admission = 'NOT_ATTEMPTED' }
     cleanup = [ordered]@{ status = 'pending'; errors = @() }
 }
 
@@ -372,6 +373,43 @@ function Get-LayoutKey([object[]] $Inventory)
     ($Inventory | Sort-Object Name | Select-Object -Property $fields | ConvertTo-Json -Compress -AsArray)
 }
 
+function Set-HiDpiConfiguration([xml] $Configuration)
+{
+    $settings = $Configuration.vdd_settings
+    $mode = $settings.SelectSingleNode('resolutions/resolution[width=3840 and height=2160 and refresh_rate=60]')
+    $refresh = $settings.SelectSingleNode('global/g_refresh_rate[.=60]')
+    if (!$mode -or !$refresh -or $settings.SelectSingleNode('monitors/count').InnerText -ne '1') {
+        throw 'The pinned driver configuration did not expose one monitor and a 3840x2160 60 Hz mode.'
+    }
+    foreach ($node in @($mode, $refresh)) {
+        $parent = $node.ParentNode
+        $parent.RemoveAll()
+        $null = $parent.AppendChild($node)
+    }
+    foreach ($name in @('CustomEdid', 'PreventSpoof', 'CustomDisplayId', 'EdidCeaOverride')) {
+        $settings.SelectSingleNode("edid/$name").InnerText = if ($name -in 'CustomEdid', 'PreventSpoof') { 'true' } else { 'false' }
+    }
+    $settings.SelectSingleNode('auto_resolutions/preferred_mode/fallback_width').InnerText = '3840'
+    $settings.SelectSingleNode('auto_resolutions/preferred_mode/fallback_height').InnerText = '2160'
+}
+
+function Test-ObservedHiDpi($Baseline, [object[]] $Pair, [int] $InventoryCount)
+{
+    if ($InventoryCount -ne 2 -or $Pair.Count -ne 2 -or !$Pair[0].Hwnd -or !$Pair[1].Hwnd -or
+        $Pair[0].Hwnd -eq $Pair[1].Hwnd -or !$Baseline.Dpi -or !$Pair[0].Dpi -or !$Pair[1].Dpi) {
+        return 'OBSERVERS_UNCONFIRMED'
+    }
+    foreach ($name in @('Name', 'Primary', 'Left', 'Top', 'Right', 'Bottom', 'Dpi')) {
+        if ($Baseline.$name -cne $Pair[0].$name) { return 'PRIMARY_CHANGED' }
+    }
+    $interfaces = @($Pair[1].Interfaces | Where-Object { $_ })
+    if ($interfaces.Count -ne 1 -or !$interfaces[0].StartsWith('\\?\DISPLAY#NCDD031#', [StringComparison]::OrdinalIgnoreCase)) {
+        return 'DESCRIPTOR_UNCONFIRMED'
+    }
+    if ($Pair[0].Dpi -eq $Pair[1].Dpi) { return 'EQUAL_DPI' }
+    return 'ADMITTED'
+}
+
 $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $nonce = [Guid]::NewGuid().ToString('N')
 $scratch = Join-Path $env:RUNNER_TEMP "ncd-031-display-$nonce"
@@ -540,8 +578,13 @@ try
             $null = New-Item -Path $config -ItemType Directory
             $ownedPaths.configuration = $true
         }
-        Invoke-Stage 'device.copy-configuration' {
-            Copy-Item -LiteralPath ($files | Where-Object Name -eq 'vdd_settings.xml').FullName -Destination $config
+        Invoke-Stage 'device.write-high-dpi-descriptor' {
+            $configuration = [xml][IO.File]::ReadAllText(($files | Where-Object Name -eq 'vdd_settings.xml').FullName)
+            Set-HiDpiConfiguration $configuration
+            $configuration.Save((Join-Path $config 'vdd_settings.xml'))
+            $descriptor = Join-Path $config 'user_edid.bin'
+            [IO.File]::WriteAllBytes($descriptor, [HostedDisplayTopology]::CreateHiDpiDescriptor())
+            $evidence.edid.sha256 = (Get-FileHash -LiteralPath $descriptor -Algorithm SHA256).Hash
         }
         $pnp = $evidence.pnp
         $pnp.hardwareId = [HostedDisplayDevice]::HardwareId
@@ -578,25 +621,25 @@ try
         $pair = @(Find-ExtendedPair $evidence.during)
         if ($pair.Count -ne 2) {
             $evidence.extendWin32 = Invoke-Stage 'topology.extend' { [HostedDisplayTopology]::Extend() }
-            $deadline.Restart()
-            do {
-                $evidence.during = @(Observe-Layout)
-                $pair = @(Find-ExtendedPair $evidence.during)
-                if ($pair.Count -eq 2 -or $evidence.extendWin32 -ne 0) { break }
-                Start-Sleep -Milliseconds 500
-            } until ($deadline.Elapsed.TotalSeconds -ge 12)
+            if ($evidence.extendWin32 -ne 0) { throw 'Windows refused the extended guest topology.' }
         }
 
+        $deadline.Restart()
+        do {
+            $evidence.during = @(Observe-Layout)
+            $pair = @(Find-ExtendedPair $evidence.during)
+            $evidence.edid.admission = Test-ObservedHiDpi $evidence.before[0] $pair $evidence.during.Count
+            if ($evidence.edid.admission -eq 'ADMITTED') { break }
+            Start-Sleep -Milliseconds 500
+        } until ($deadline.Elapsed.TotalSeconds -ge 12)
+
         if ($pair.Count -ne 2) { throw 'No active extended monitor with a distinct physical offset; see during and extendWin32.' }
-        if ($null -eq $pair[0].Dpi -or $null -eq $pair[1].Dpi) {
+        if ($evidence.edid.admission -ne 'ADMITTED') {
             $probeStatus = 'PARTIAL_TOPOLOGY'
-            $evidence.reason = 'The extended physical offset was observed, but DPI was unavailable for at least one observer HWND.'
-        } elseif ($pair[0].Dpi -eq $pair[1].Dpi) {
-            $probeStatus = 'PARTIAL_TOPOLOGY'
-            $evidence.reason = 'The extended offset is real, but both observer HWNDs report the same DPI.'
+            $evidence.reason = "The observed topology did not qualify: $($evidence.edid.admission)."
         } else {
             $probeStatus = 'TOPOLOGY_ADMITTED'
-            $evidence.reason = 'A distinct extended physical offset and unequal per-monitor HWND DPI were observed.'
+            $evidence.reason = 'The new descriptor reached the offset monitor, its real HWND has different DPI, and the primary is unchanged.'
         }
     }
 } catch {

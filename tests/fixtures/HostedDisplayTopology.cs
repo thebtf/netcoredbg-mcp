@@ -17,6 +17,12 @@ public static class HostedDisplayTopology
     public static int Extend() => SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, Apply | TopologyExtend);
     public static int Restore() => SetDisplayConfig(0, IntPtr.Zero, 0, IntPtr.Zero, Apply | UseDatabaseCurrent);
 
+    public static byte[] CreateHiDpiDescriptor() => Convert.FromHexString(
+        "00FFFFFFFFFFFF00386431D03100434E01240104A21D107806EE91A3544C9926" +
+        "0F50540000000101010101010101010101010101010108E80030F2705A80B058" +
+        "8A0022A41000001E000000FC004E43443033312048694450490A000000FF004E" +
+        "43443033312D4450490A20200000001000000000000000000000000000000021");
+
     public static object[] Observe()
     {
         var previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); // Per-monitor aware v2.
@@ -56,8 +62,22 @@ public static class HostedDisplayTopology
             info.Name, Primary = (info.Flags & 1) != 0,
             bounds.Left, bounds.Top, bounds.Right, bounds.Bottom,
             Monitor = monitor.ToInt64(), Hwnd = hwnd, Dpi = dpi, ObserverError = observerError,
+            Interfaces = ActiveMonitorInterfaces(info.Name),
             ObserverCloseError = closeError,
         };
+    }
+
+    private static string[] ActiveMonitorInterfaces(string name)
+    {
+        var paths = new List<string>();
+        for (uint index = 0; ; index++)
+        {
+            var device = new DisplayDevice { Size = (uint)Marshal.SizeOf<DisplayDevice>() };
+            if (!EnumDisplayDevicesW(name, index, ref device, 1)) // EDD_GET_DEVICE_INTERFACE_NAME.
+                return paths.ToArray();
+            if ((device.Flags & 1) != 0 && !string.IsNullOrEmpty(device.DeviceId))
+                paths.Add(device.DeviceId);
+        }
     }
 
     private static (long? Hwnd, uint? Dpi, string Error, int? CloseError) ObserveWindow(IntPtr monitor, Rect bounds)
@@ -105,6 +125,17 @@ public static class HostedDisplayTopology
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DisplayDevice
+    {
+        public uint Size;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceId;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+    }
+
     private delegate bool MonitorEnum(IntPtr monitor, IntPtr dc, IntPtr rect, IntPtr data);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -115,6 +146,8 @@ public static class HostedDisplayTopology
     private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool EnumDisplayDevicesW(string adapter, uint index, ref DisplayDevice device, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern IntPtr CreateWindowExW(uint exStyle, string cls, string title, uint style, int x, int y,
         int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
