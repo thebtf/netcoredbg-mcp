@@ -3414,7 +3414,7 @@ jobs:
       - name: Capture the two-sided installed evidence
         id: capture
         env:
-          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+          PARITY_READ_PROFILE: ${{ env.PARITY_CARD == 'NCD-031' && 'primary' || 'both' }}
         if: env.PARITY_MODE == 'qualification'
         shell: pwsh
         run: |
@@ -3503,7 +3503,7 @@ jobs:
         env:
           PARITY_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
           PARITY_PACKAGE_ARCHIVE_DIGEST: ${{ steps.native-package.outputs.artifact-digest }}
-          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+          PARITY_READ_PROFILE: ${{ env.PARITY_CARD == 'NCD-031' && 'primary' || 'both' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true

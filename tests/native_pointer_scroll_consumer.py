@@ -250,15 +250,21 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                         sent = tick()
                         reply = await call(wire, tool, selector)
                         received = tick()
-                        async with asyncio.timeout(3):
-                            while (after := await sample(label + '/after'))[counter] == before[counter]:
-                                pass
-                        await asyncio.sleep(.3)
-                        after = await sample(label + '/settled')
+                        after = await sample(label + '/after')
+                        if not reply.error:
+                            async with asyncio.timeout(3):
+                                while after[counter] == before[counter]:
+                                    after = await sample(label + '/after')
+                            await asyncio.sleep(.3)
+                            after = await sample(label + '/settled')
                         sampled = tick()
-                    fact = foreground_order(events, sent=sent, received=received, activated=after['providerActivationTick'],
-                                            sampled=sampled, target=hwnd, previous=foreground, final=int(after['foregroundHwnd']))
-                    witness_log(directory, 'foreground-order', fact, next_request=wire.next_id)
+                    if not reply.error:
+                        fact = foreground_order(
+                            events, sent=sent, received=received,
+                            activated=after['providerActivationTick'], sampled=sampled,
+                            target=hwnd, previous=foreground, final=int(after['foregroundHwnd']),
+                        )
+                        witness_log(directory, 'foreground-order', fact, next_request=wire.next_id)
                 else:
                     reply = await call(wire, tool, selector)
                     after = await sample(label + '/after')

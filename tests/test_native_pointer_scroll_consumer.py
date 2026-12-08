@@ -37,7 +37,7 @@ def test_window_name_probe_requires_a_descendant_free_alias_of_the_original_root
 
 
 def test_stealth_click_waits_for_the_live_decoy_before_start_debug(tmp_path, monkeypatch):
-    class StartObserved(Exception):
+    class StartObservedError(Exception):
         pass
 
     samples = []
@@ -51,7 +51,7 @@ def test_stealth_click_waits_for_the_live_decoy_before_start_debug(tmp_path, mon
     async def call(_, tool, args):
         assert tool == 'start_debug' and args['stealth_mode'] is True
         assert samples == [1, 2]
-        raise StartObserved
+        raise StartObservedError
 
     desktop = SimpleNamespace(foreground=lambda: 77 if len(samples) == 1 else 88,
                               owner=lambda _: 43)
@@ -60,7 +60,7 @@ def test_stealth_click_waits_for_the_live_decoy_before_start_debug(tmp_path, mon
     monkeypatch.setattr(consumer, 'call', call)
     decoy = tmp_path / 'decoy'
     decoy.mkdir()
-    with pytest.raises(StartObserved):
+    with pytest.raises(StartObservedError):
         asyncio.run(consumer.owned_click_journey(SimpleNamespace(next_id=3), tmp_path / 'fixture.exe',
                                                 tmp_path, decoy, 'wpf', 'candidate'))
 

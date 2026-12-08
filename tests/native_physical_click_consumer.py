@@ -79,17 +79,18 @@ class Display(NamedTuple):
         return cls(row['Monitor'], row['Dpi'], (row['Left'], row['Top'], row['Right'], row['Bottom']))
 
     def contains(self, window):
-        l, t, r, b = self.bounds
+        left, top, right, bottom = self.bounds
         wl, wt, wr, wb = window
-        return l <= wl < wr <= r and t <= wt < wb <= b
+        return left <= wl < wr <= right and top <= wt < wb <= bottom
 
 
 def require_extended_pair(primary, secondary):
-    l, t, r, b = primary.bounds
+    left, top, right, bottom = primary.bounds
     sl, st, sr, sb = secondary.bounds
     require(primary.monitor > 0 and secondary.monitor > 0 and primary.monitor != secondary.monitor and
             primary.dpi > 0 and secondary.dpi > 0 and primary.dpi != secondary.dpi and
-            l < r and t < b and sl < sr and st < sb and (sr <= l or r <= sl or sb <= t or b <= st),
+            left < right and top < bottom and sl < sr and st < sb and
+            (sr <= left or right <= sl or sb <= top or bottom <= st),
             'the installed click needs a separately observed, non-overlapping mixed-DPI display')
 
 
