@@ -509,7 +509,7 @@ if __name__ == '__main__':
         from .native_owned_hover_consumer import TOOL as hover_tool, journey as owned_hover
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'owned hover requires the installed primary profile')
-        run('NCD-031', (hover_tool,), owned_hover, candidate_slice=HOVER_CASE)
+        run('NCD-031', (hover_tool,), partial(owned_hover, qualify=True), candidate_slice=HOVER_CASE)
     elif action == 'element-gestures':
         from .native_element_gesture_consumer import TOOLS, journey as element_gestures
 

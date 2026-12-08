@@ -55,8 +55,21 @@ def require_deadline_refusal(reply, before, after):
     require_no_input(before, after)
 
 
+async def wait_for_hover_origin(read, *, origin, hwnd, unsettled):
+    async with asyncio.timeout(3):
+        while True:
+            row = await read()
+            require(row['cursor'] == origin and row['foregroundHwnd'] == hwnd and row['focus'] == FOCUS,
+                    'the parked cursor or original hover focus changed')
+            if row['mouseOverTarget'] is False:
+                return row
+            require(row['mouseOverTarget'] is True, 'the receiver did not report its WPF hover state')
+            unsettled(row)
+
+
 def require_hover(before, after, point, *, client, dpi):
-    require(before['cursor'] is not None and before['cursor'] != point == after['cursor'] and after['mouseOverTarget'],
+    require(before['cursor'] is not None and before['cursor'] != point == after['cursor'] and
+            before['mouseOverTarget'] is False and after['mouseOverTarget'] is True,
             'the real pointer did not move onto the WPF target')
     require(before['foregroundHwnd'] == after['foregroundHwnd'] == before['hwnd'] and
             bool(before['focus']) and before['focus'] == after['focus'] and before['buttonClicks'] == after['buttonClicks'] and
@@ -90,7 +103,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
     sequence = 0
     calls = []
 
-    async def sample(mark):
+    async def read_sample():
         nonlocal sequence
         sequence += 1
         command(directory, sequence, 'pointer-sample')
@@ -105,7 +118,14 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
                 await asyncio.sleep(.05)
         require((row['pid'], row['processStartTicks'], row['hwnd']) ==
                 (bound['pid'], bound['started'], bound['windows']['main']['hwnd']), 'wrong owned hover lifetime or root')
+        return row
+
+    def record_sample(mark, row):
         witness_log(directory, mark, row, next_request=wire.next_id)
+
+    async def sample(mark):
+        row = await read_sample()
+        record_sample(mark, row)
         return row
 
     async def foreign(mark):
@@ -140,10 +160,14 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
         cover, cover_pid = int(decoy_identity['handle']), decoy_identity['pid']
         require(cover != own and cover_pid != pid and desktop.owner(cover) == cover_pid, 'decoy is not independent')
 
+        async def parked(mark):
+            row = await wait_for_hover_origin(read_sample, origin=origin, hwnd=str(own),
+                                              unsettled=lambda state: record_sample(mark + '/parking', state))
+            record_sample(mark + '/before', row)
+            return row
+
         async def hover(mark, selector, resolved):
-            before = await sample(mark + '/before')
-            require(before['cursor'] == origin and before['mouseOverTarget'] is False and before['focus'] == FOCUS,
-                    'the test did not start outside the hover target with focus on the witness')
+            before = await parked(mark)
             other = await foreign(mark + '/before')
             timeout = QUALIFICATION_TIMEOUT_MS if qualify else 5000
             reply = await call(wire, TOOL, {**selector, 'root_id': ROOT, 'timeout_ms': timeout})
@@ -184,7 +208,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
                                                   'controlType': 'Button'})
 
         async def refuse(mark, selector, reason):
-            start, foreign_before = await sample(mark + '/before'), await foreign(mark + '/before')
+            start, foreign_before = await parked(mark), await foreign(mark + '/before')
             refused = await call(wire, TOOL, selector)
             calls.append(refused)
             end = await sample(mark + '/after')

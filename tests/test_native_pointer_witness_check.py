@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from .native_element_gesture_consumer import TOOLS, require_catalog, require_element_delivery
@@ -83,13 +85,41 @@ def test_refusal_oracle_detects_even_a_lone_release_at_the_wrong_receiver():
         require_no_delivery(before, after)
 
 
-@pytest.mark.parametrize('changed', [None, 'focus', 'transient-focus', 'unsigned', 'wrong-pixel', 'button', 'no-movement'])
+@pytest.mark.parametrize('loss', [None, 'cursor', 'foregroundHwnd', 'focus'])
+def test_hover_parking_waits_for_wpf_to_observe_departure_but_not_for_lost_authority(loss):
+    from .native_owned_hover_consumer import FOCUS, wait_for_hover_origin
+
+    origin = {'x': 570, 'y': 341}
+    first = {'seq': 6, 'cursor': origin, 'foregroundHwnd': '98', 'focus': FOCUS, 'mouseOverTarget': True}
+    second = {**first, 'seq': 7, 'mouseOverTarget': False}
+    if loss is not None:
+        first[loss] = None
+    readings = iter((first, second))
+    unsettled = []
+
+    async def read():
+        return next(readings)
+
+    def parked():
+        return asyncio.run(wait_for_hover_origin(read, origin=origin, hwnd='98', unsettled=unsettled.append))
+
+    if loss is None:
+        assert parked() == second
+        assert unsettled == [first]
+    else:
+        with pytest.raises(ValueError, match='parked cursor or original hover focus changed'):
+            parked()
+        assert next(readings) == second
+
+
+@pytest.mark.parametrize('changed', [None, 'focus', 'transient-focus', 'unsigned', 'wrong-pixel', 'button',
+                                     'no-movement', 'stale-hover'])
 def test_hover_requires_observed_motion_without_focus_or_click(changed):
     from .native_owned_hover_consumer import require_hover
 
     before, after = physical_interval()
     point = {'x': -2080, 'y': 152}
-    before.update(cursor={'x': 0, 'y': 0}, focus='Input', focusChanges=2, foregroundHwnd='98')
+    before.update(cursor={'x': 0, 'y': 0}, focus='Input', focusChanges=2, foregroundHwnd='98', mouseOverTarget=False)
     move = {**after['packets'][0], 'kind': 'move', 'left': False}
     after.update(cursor=point, focus='Input', focusChanges=2, foregroundHwnd='98', mouseOverTarget=True,
                  lastSequence=1, packets=[move], buttonClicks=0)
@@ -105,6 +135,8 @@ def test_hover_requires_observed_motion_without_focus_or_click(changed):
         move.update(kind='left-down', left=True)
     elif changed == 'no-movement':
         before['cursor'] = point
+    elif changed == 'stale-hover':
+        before['mouseOverTarget'] = True
     if changed is None:
         require_hover(before, after, point, client=(15, 30), dpi=144)
     else:
