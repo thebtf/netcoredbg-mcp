@@ -1957,7 +1957,8 @@ async def stop_output_fixture(call, family, target, ticks, nonce):
     }
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None, *, diagnostic=False):
+async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None, *, diagnostic=False,
+                  discover_tools=False):
     family = Family()
     out.mkdir()
     directory_poll = journey == DIRECTORY_POLL
@@ -1995,6 +1996,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             )
             require(init.get("protocolVersion") == PROTOCOL, "Wrong output MCP dialect")
             await wire.send(method="notifications/initialized", params={})
+            if discover_tools:
+                await wire.catalog("tools/list", "tools", "name")
             family.sample()
             # NativeOutputApp exits on its own after 45 seconds without the first release.
             # Bound this journey from before launch so such an exit cannot pass as cleanup.
@@ -2110,15 +2113,12 @@ async def prepare_smoke_inputs(root, inputs, platform, native, sdk):
     return program, stock, digest
 
 
-async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
-    cells = capture_cells(platform, journey, diagnostic=diagnostic)
-    directory_poll = journey == DIRECTORY_POLL
-    root, inputs = prepare(platform, None if directory_poll else FIXTURE, qualification_zip=journey == custody.JOURNEY)
-    evidence = root / "evidence"
+async def observe_cells(root, evidence, inputs, prepared, journey, *, diagnostic=False, discover_tools=False):
+    platform = inputs["platform"]
     native, wheel, sdk = (Path(inputs[k]) for k in ("host", "reference", "buildSdk"))
-    program, stock, digest = await prepare_smoke_inputs(root, inputs, platform, native, sdk)
+    program, stock, digest = prepared
     failures = []
-    for side, mode in cells:
+    for side, mode in capture_cells(platform, journey, diagnostic=diagnostic):
         entry = native if side == "candidate" else wheel
         path = Path(side, mode) if mode else Path(side)
         cwd = root / path
@@ -2130,9 +2130,20 @@ async def capture(platform, journey="stock-output-boundary", *, diagnostic=False
         out = evidence / path
         out.parent.mkdir(exist_ok=True)
         try:
-            await observe(side, entry, adapter, env, cwd, out, program, journey, mode, diagnostic=diagnostic)
+            await observe(side, entry, adapter, env, cwd, out, program, journey, mode,
+                          diagnostic=diagnostic, discover_tools=discover_tools)
         except (ValueError, OSError) as exc:
             failures.append(f"{mode}: {exc}" if mode else str(exc))
+    return failures
+
+
+async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
+    cells = capture_cells(platform, journey, diagnostic=diagnostic)
+    root, inputs = prepare(platform, None if journey == DIRECTORY_POLL else FIXTURE,
+                           qualification_zip=journey == custody.JOURNEY)
+    evidence = root / "evidence"
+    prepared = await prepare_smoke_inputs(root, inputs, platform, Path(inputs["host"]), Path(inputs["buildSdk"]))
+    failures = await observe_cells(root, evidence, inputs, prepared, journey, diagnostic=diagnostic)
     card = "NCD-045" if journey in (cursors.JOURNEY, custody.JOURNEY) else "NCD-042" if journey == "stock-output-boundary" else "NCD-044"
     save(
         evidence / "summary.json",
