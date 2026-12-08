@@ -169,6 +169,37 @@ function Invoke-Pnp([string] $Stage, [string[]] $Arguments, [int] $TimeoutMs = 8
     return $result
 }
 
+function Invoke-SetupApiStage([string] $Inf, [string] $ExpectedSha256)
+{
+    $helper = Join-Path $PSScriptRoot 'Invoke-HostedSetupApiStaging.ps1'
+    $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $helper,
+        '-InfPath', $Inf, '-ExpectedSha256', $ExpectedSha256)
+    $child = Invoke-BoundedCommand 'driver.stage' (Join-Path $PSHOME 'pwsh.exe') $arguments 25000 8192
+    $child.backend = 'setupapi-noninteractive-setupcopyoeminfw'
+    $child.copyMarkerObserved = $false
+    $child.native = $null
+    $prefix = 'NCD031-STAGING '
+    foreach ($line in ($child.stdout -split '\r?\n')) {
+        if ($line -ceq 'NCD031-SETUPCOPYOEMINFW-START') { $child.copyMarkerObserved = $true }
+        if ($line.StartsWith($prefix, [StringComparison]::Ordinal) -and !$child.stdoutTruncated) {
+            $child.native = $line.Substring($prefix.Length) | ConvertFrom-Json -ErrorAction SilentlyContinue
+        }
+    }
+    $errorFileExists = 80
+    $child.nativeStatus = if ($child.state -ne 'exited' -or $child.exitCode -ne 0 -or
+        !$child.copyMarkerObserved -or $child.native.copied -isnot [bool]) { 'no-ack' }
+    elseif ($child.native.copied) { 'copied' }
+    elseif ($child.native.lastError -eq $errorFileExists) { 'rejected-preexisting' }
+    else { 'refused' }
+    $child.publishedInf = $null
+    if ($child.native.destinationInf) {
+        $name = [IO.Path]::GetFileName($child.native.destinationInf)
+        if ($name -match '\Aoem[0-9]+\.inf\z') { $child.publishedInf = $name }
+    }
+    $evidence.pnp.stage = $child
+    Write-Stage 'driver.stage.receipt' $child.nativeStatus $child
+}
+
 function Add-PnpSnapshot([string] $InstanceId, [string] $Phase)
 {
     $arguments = @('/enum-devices', '/instanceid', $InstanceId)
@@ -393,9 +424,30 @@ try
         $evidence.pnp.setupApi.reason = "Could not anchor SetupAPI.dev.log ($($_.Exception.GetBaseException().GetType().Name))."
     }
     $stagingAttempted = $true
-    $evidence.pnp.stage = Invoke-Pnp 'driver.stage' @('/add-driver', $inf) -TimeoutMs 25000
-    if ($evidence.pnp.stage.state -eq 'unknown') { throw 'The staging outcome is unknown; the command was not replayed.' }
-    if ($evidence.pnp.stage.exitCode -ne 0) { throw 'PnPUtil refused staging; see pnp.stage.' }
+    if ($Mode -eq 'preflight') {
+        Invoke-SetupApiStage $inf $infHash
+        $stage = $evidence.pnp.stage
+        switch ($stage.nativeStatus) {
+            'no-ack' {
+                $probeStatus = 'STAGING_NO_ACK'
+                throw 'No acknowledged SetupCopyOEMInfW result; the operation was not replayed. See pnp.stage.'
+            }
+            'rejected-preexisting' {
+                $probeStatus = 'STAGING_PREEXISTING'
+                throw 'SetupCopyOEMInfW returned ERROR_FILE_EXISTS; the existing INF is not owned by this probe.'
+            }
+            'refused' {
+                $probeStatus = 'STAGING_REFUSED'
+                throw "SetupCopyOEMInfW refused the package ($($stage.native.lastErrorHex)); see pnp.stage."
+            }
+        }
+        $probeStatus = 'STAGING_UNVERIFIED'
+    } else {
+        $evidence.pnp.stage = Invoke-Pnp 'driver.stage' @('/add-driver', $inf) -TimeoutMs 25000
+        $evidence.pnp.stage.backend = 'pnputil-add-driver'
+        if ($evidence.pnp.stage.state -eq 'unknown') { throw 'The staging outcome is unknown; the command was not replayed.' }
+        if ($evidence.pnp.stage.exitCode -ne 0) { throw 'PnPUtil refused staging; see pnp.stage.' }
+    }
     $packages = @(Find-VddPackage 'staged')
     if ($packages.Count -ne 1) { throw 'The staged driver could not be identified uniquely.' }
     $published = Join-Path $env:SystemRoot "INF\$($packages[0])"
@@ -403,13 +455,16 @@ try
     if ($stagedInfHash -ne $infHash) {
         throw 'The staged INF does not match the verified package.'
     }
+    if ($Mode -eq 'preflight' -and $evidence.pnp.stage.publishedInf -ne $packages[0]) {
+        throw 'The native staging acknowledgement does not name the INF found by independent inventory.'
+    }
     $evidence.pnp.publishedInf = $packages[0]
     $evidence.pnp.stagedInfSha256 = $stagedInfHash
     Save-Evidence
 
     if ($Mode -eq 'preflight') {
         $probeStatus = 'STAGING_READY'
-        $evidence.reason = 'The pinned package was admitted to the driver store. No device or display topology was exercised.'
+        $evidence.reason = 'SetupCopyOEMInfW staged the pinned package (verified by independent inventory and hash). No device or display topology was exercised.'
     } else {
         $device = [HostedDisplayDevice]::new()
         Invoke-Stage 'device.create' { $device.Create($nonce) }
@@ -527,7 +582,14 @@ try
             }
             $packages = @(Find-VddPackage 'before-cleanup')
             if ($packages.Count -gt 1) { throw 'Refusing deletion of ambiguous MttVDD packages.' }
-            if ($packages.Count -eq 1) {
+            if ($Mode -eq 'preflight' -and $stage.nativeStatus -eq 'rejected-preexisting') {
+                $evidence.cleanup.existingPackagePreserved = $true
+            } elseif ($Mode -eq 'preflight' -and $stage.nativeStatus -eq 'no-ack') {
+                throw 'No native acknowledgement established ownership or final absence; no package was deleted.'
+            } elseif ($packages.Count -eq 1) {
+                if ($Mode -eq 'preflight' -and ($stage.nativeStatus -ne 'copied' -or $stage.publishedInf -ne $packages[0])) {
+                    throw 'Refusing deletion of a package not identified by the native copy acknowledgement.'
+                }
                 $published = Join-Path $env:SystemRoot "INF\$($packages[0])"
                 Invoke-Stage 'driver.cleanup-inf-hash' {
                     if ((Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash -ne $infHash) {
@@ -542,7 +604,12 @@ try
             if ($stage.state -eq 'unknown') {
                 throw 'The staging command had an unknown outcome; this inventory cannot establish final absence.'
             }
-            $evidence.cleanup.packageAbsent = $true
+            if ($Mode -eq 'preflight' -and $stage.nativeStatus -eq 'copied') {
+                if (!$stage.publishedInf -or (Test-Path -LiteralPath (Join-Path $env:SystemRoot "INF\$($stage.publishedInf)"))) {
+                    throw 'The INF reported by SetupCopyOEMInfW was not proven absent.'
+                }
+            }
+            if ($stage.nativeStatus -ne 'rejected-preexisting') { $evidence.cleanup.packageAbsent = $true }
         } catch { $evidence.cleanup.errors += $_.Exception.Message }
     }
     if ($evidence.before.Count -gt 0) {
