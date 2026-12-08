@@ -3435,6 +3435,7 @@ jobs:
             $env:PROVIDER_SLICE = 'all'
             python -m tests.native_grid_qualification capture
           } elseif ($env:PARITY_CARD -eq 'NCD-031') {
+            & ./tests/Test-HostedDisplayJobBinding.ps1
             python -m tests.native_pointer_qualification capture
           } elseif ($env:PARITY_CARD -eq 'NCD-028') {
             python -m tests.native_window_discovery_runner @capture --reference-bridge (Join-Path $scratch 'reference-bridge/FlaUIBridge.exe') --wpf (Join-Path $scratch 'ProviderAttachFixture/ProviderAttachFixture.dll') --winforms (Join-Path $scratch 'SmokeTestApp/SmokeTestApp.dll') --avalonia (Join-Path $scratch 'AvaloniaSmokeApp/AvaloniaSmokeApp.dll')

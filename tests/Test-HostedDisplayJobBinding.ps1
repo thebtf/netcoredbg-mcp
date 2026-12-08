@@ -15,7 +15,7 @@ $boundaries = foreach ($script in @('Invoke-HostedDisplayTopology.ps1', 'Invoke-
 $hosted = [ordered]@{
     GITHUB_ACTIONS = 'true'; GITHUB_EVENT_NAME = 'workflow_dispatch'; GITHUB_REPOSITORY = 'thebtf/netcoredbg-mcp'
     NCD031_RUNNER_ENVIRONMENT = 'github-hosted'; GITHUB_JOB = 'parity'; PARITY_CARD = 'NCD-031'
-    PARITY_MODE = 'owned-reads'; PARITY_POINTER_CASE = 'physical-click'; PARITY_READ_PROFILE = 'primary'
+    PARITY_MODE = 'owned-reads'; PARITY_JOB_ID = ''; PARITY_POINTER_CASE = 'physical-click'; PARITY_READ_PROFILE = 'primary'
     NCD031_DISPLAY_MODE = 'guest-publisher'; GITHUB_RUN_ATTEMPT = '1'; RUNNER_OS = 'Windows'
     RUNNER_ARCH = 'X64'; ImageOS = 'win25'; RUNNER_TEMP = 'C:\NoStageInThisCheck'
 }
@@ -46,10 +46,27 @@ try
         }
         [Environment]::SetEnvironmentVariable($name, $hosted[$name])
     }
+
+    $env:PARITY_MODE = 'qualification'
+    $env:PARITY_JOB_ID = '147731915198'
+    foreach ($boundary in $boundaries)
+    {
+        if (& $boundary)
+        { throw 'The admitted qualification job was rejected by its controller or staging child.' }
+    }
+    foreach ($jobId in @('', '0', 'not-a-job-id'))
+    {
+        $env:PARITY_JOB_ID = $jobId
+        foreach ($boundary in $boundaries)
+        {
+            if (!(& $boundary))
+            { throw 'The controller or staging child admitted qualification without an exact numeric job ID.' }
+        }
+    }
 } finally
 {
     foreach ($name in $prior.Keys)
     { [Environment]::SetEnvironmentVariable($name, $prior[$name])
     }
 }
-Write-Output 'Controller and staging child agree on one admitted and four refused hosted inputs.'
+Write-Output 'Controller and staging child agree on two admitted and seven refused hosted inputs.'

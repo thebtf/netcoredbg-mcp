@@ -7,7 +7,7 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
     $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $env:NCD031_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $Mode -cne 'guest-publisher' -or $env:GITHUB_JOB -cne 'parity' -or
     $env:PARITY_CARD -cne 'NCD-031' -or $env:PARITY_MODE -cnotin @('owned-reads', 'qualification') -or
-    ($env:PARITY_MODE -ceq 'qualification' -and !$env:PARITY_JOB_ID) -or
+    ($env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_JOB_ID -cnotmatch '^[1-9][0-9]*$') -or
     $env:PARITY_POINTER_CASE -cne 'physical-click' -or $env:PARITY_READ_PROFILE -cne 'primary' -or
     $env:NCD031_DISPLAY_MODE -cne $Mode -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP -or
