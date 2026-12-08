@@ -245,13 +245,16 @@ internal sealed class FileDialogScene
             FileDialog dialog = _kind == "open"
                 ? new OpenFileDialog()
                 : new SaveFileDialog { CreateTestFile = false, OverwritePrompt = false };
-            dialog.Title = FileDialogContract.Title;
-            dialog.InitialDirectory = _directory;
-            dialog.DefaultDirectory = _directory;
+            var navigationRoot = _directory;
             if (_useLiteralInput)
+            {
                 _literalInput!.ValidatePath();
-            else
-                dialog.RootDirectory = _directory;
+                navigationRoot = Path.GetDirectoryName(LiteralPromptOpenFile.Path)!;
+            }
+            dialog.Title = FileDialogContract.Title;
+            dialog.InitialDirectory = navigationRoot;
+            dialog.DefaultDirectory = navigationRoot;
+            dialog.RootDirectory = navigationRoot;
             dialog.FileName = FileDialogContract.InitialFile;
             dialog.AddToRecent = false;
             dialog.AddExtension = false;
