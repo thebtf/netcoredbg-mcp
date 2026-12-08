@@ -4486,7 +4486,7 @@ internal static partial class Program
             var hasTracepoints = !v1 && LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
             var v1Points = LegacyRuntimeSmokeV1.UsesTrace(plan) ? AdmitLegacySmokeV1Tracepoints(owner) : null;
             var runV1Trace = v1Points is null ? null : CreateLegacySmokeTracepointScope(generation, sessionId, owner, v1Points).RunV1;
-            var (v1Stops, v1Restores) = LegacyRuntimeSmokeV1.DescribeDebuggerDrain(plan);
+            var (v1Stops, v1UsesTeardownDebugger) = LegacyRuntimeSmokeV1.DescribeDebuggerDrain(plan);
             var cleanup = v1 || LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan)
                 ? CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null) : default;
             LegacyRuntimeSmokeTracepointScope? tracepoints = null;
@@ -4498,7 +4498,7 @@ internal static partial class Program
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
                 FixtureProjectRoot = fixtureProjectRoot,
                 DiagnosticProjectRoot = projectRoot,
-                V1RestoresOnTeardown = v1Restores,
+                V1UsesTeardownDebugger = v1UsesTeardownDebugger,
                 PlanCleanup = cleanup.Scope is not null && (!v1 || v1Stops)
                     ? new(() => cleanup.Scope.Stop(), () => cleanup.Scope.ObserveRegistry(), () => cleanup.Scope.ClearTraceLog()) : null,
                 Tracepoints = hasTracepoints ? new((probe, guarded, before, token) => tracepoints!.Observe(probe, guarded, before, token),
@@ -5526,6 +5526,7 @@ internal static partial class Program
                     if (code == "DAP_EVALUATE_REFUSED") observed["reason"] = "Evaluation was refused before dispatch.";
                     else if (code == "DAP_EVALUATE_FAILED")
                     {
+                        if (legacyStep is not null) effect.MarkEvaluationResolved();
                         observed["status"] = "IMPASSE";
                         observed["reason"] = "Evaluation failed and may have executed. Do not retry automatically.";
                         observed["outcome_unknown"] = true;

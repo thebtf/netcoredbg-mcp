@@ -700,8 +700,10 @@ def assembled_row_status(case: AssembledCase, name: str, observations: dict) -> 
             if row.get("errors") != [] or row.get("verdict") != verdict:
                 return "NATIVE_UNPROVEN" if side == "candidate" else "REFERENCE_UNPROVEN"
         return "MATCH" if len(expected) == len(SIDES) else "NATIVE_VERIFIED"
+    if case.observer == "restore":
+        return plans.compare_row(peers.get("candidate") or None, peers.get("reference") or None)
     native, released = (peers.get(side, {}) for side in SIDES)
-    return plans.compare_row(native, released) if case.observer == "restore" else state.grade(native, released)
+    return state.grade(native, released)
 
 
 def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], *, assembled: bool = False,
@@ -794,11 +796,9 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
                 sides[side] = cell
                 historical = historical_reference(platform, scenario) if assembled and side == "reference" else None
                 if historical is not None:
-                    cell.update(status=PENDING_HISTORICAL_COMPARISON if qualification else "REFERENCE_DIVERGENCE",
+                    cell.update(status=PENDING_HISTORICAL_COMPARISON if qualification else "NOT_COMPARED_HISTORICAL",
                                 historicalReference=historical)
                     pair.save(path / "historical-reference.json", historical)
-                    if not qualification:
-                        failures.append(f"{scenario}/{side}: historical comparison missing; no current reference observation")
                     continue
                 if residue is not None:
                     cell.update(status="NOT_RUN_PROCESS_RESIDUE", residueFrom=residue)

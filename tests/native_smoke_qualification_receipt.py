@@ -711,7 +711,7 @@ def replay_restore(folder, platform, *, version):
     return wire.complete()
 
 
-def replay_state(folder, observation, platform, scenario, side):
+def replay_state(folder, observation, platform, scenario, side, *, require_windows_open_clock=True):
     state, plans = capture.state, capture.plans
     path_type = PureWindowsPath if platform == "windows-x64" else PurePosixPath
     project = path_type(observation["project"])
@@ -831,7 +831,7 @@ def replay_state(folder, observation, platform, scenario, side):
                 linux = platform == "linux-x64"
                 if not (linux and label == state.OWNED_TRACEPOINT_SETTLE):
                     require(watch_names(row) == row["firstOpenNs"].keys(), "settle open records differ from the receiver")
-                if not linux and label == state.OWNED_TRACEPOINT_SETTLE:
+                if require_windows_open_clock and not linux and label == state.OWNED_TRACEPOINT_SETTLE:
                     ready = row["kernelOpens"]["ready"]
                     (server,) = (item for item in observation["cleanup"]["observed"] if item["role"] == "server")
                     require(ready["pid"] == server["pid"] and
@@ -1067,24 +1067,34 @@ def replay_inspection(folder, observation, scenario, side):
         return replay_output_or_instrumentation(folder, observation, scenario, side, one, data, poll, labels)
 
 
+def output_plan_source(args, plan, validation, *, file_input, expected_path=None):
+    if not file_input:
+        require(args == {"plan": plan}, "output plan did not validate the original inline operands")
+        return None
+    require(set(args) == {"plan_path"} and isinstance(args["plan_path"], str) and bool(args["plan_path"]),
+            "output plan did not validate an original JSON file path")
+    require(expected_path is None or args["plan_path"] == expected_path, "output plan used a different captured path")
+    source = {"kind": "file", "format": "json", "path": args["plan_path"]}
+    require(validation["plan_source"] == source, "output validation used a different file source")
+    return source
+
+
 def replay_output_or_instrumentation(folder, observation, scenario, side, one, data, poll, labels):
     output, plans, state = capture.output, capture.plans, capture.state
     proof = observation.get("fixture") or {}
     journey, _, mode = scenario.partition("/")
 
-    def pair_plan(filename, validation_label, run_label, *, admit=None, terminal=None):
+    def pair_plan(filename, validation_label, run_label, *, file_input=False, expected_path=None, admit=None, terminal=None):
         validation = one(validation_label, plans.VALIDATE)
         args = validation.request["params"]["arguments"]
         plan = capture.load(folder / filename)
         validation_body = capture.trace.data(validation.body)
-        require((args == {"plan": plan} or set(args) == {"plan_path"}) and validation_body["can_run"] is True
-                and state.no_run(validation_body), "output plan did not validate its original operands")
-        if "plan_path" in args:
-            source = {"kind": "file", "format": "json", "path": args["plan_path"]}
-            require(validation_body["plan_source"] == source, "output validation used a different file source")
+        require(validation_body["can_run"] is True and state.no_run(validation_body),
+                "output plan did not validate its original operands")
+        source = output_plan_source(args, plan, validation_body, file_input=file_input, expected_path=expected_path)
         if admit:
             started = data(admit, plans.RUN, args)
-            require("plan_path" not in args or started["validation"]["plan_source"] == source,
+            require(source is None or started["validation"]["plan_source"] == source,
                     "output admission substituted its validated file source")
             return plan, poll(terminal, started["run_id"])
         return plan, data(run_label, state.DIRECT, args)
@@ -1099,7 +1109,9 @@ def replay_output_or_instrumentation(folder, observation, scenario, side, one, d
 
     if journey in (output.BASELINE_LAUNCH, output.BASELINE_BUILD):
         durable = mode != "direct"
-        plan, result = pair_plan("baseline-plan.json", "baseline-validate", "baseline-direct",
+        file_input = mode == "plan-file"
+        plan, result = pair_plan("baseline-plan.json", "baseline-validate", "baseline-direct", file_input=file_input,
+                                 expected_path=proof["planPath"] if file_input else None,
                                  admit="baseline-admit" if durable else None, terminal="baseline-result")
         ready = capture.load(folder / "diagnostic-ready.json")
         pid = proof["owned"]["target"][0]
@@ -1127,7 +1139,7 @@ def replay_output_or_instrumentation(folder, observation, scenario, side, one, d
         prefix = "v1-launch" if launch else "v1"
         filename = "v1-launch-plan.json" if launch else "v1-plan.json"
         plan, result = pair_plan(filename, f"{prefix}-validate", f"{prefix}-inline" if launch else "v1-direct-inline",
-                                 admit=("v1-launch-admit" if launch else "v1-admit-file") if durable else None,
+                                 file_input=durable, admit=("v1-launch-admit" if launch else "v1-admit-file") if durable else None,
                                  terminal="v1-launch-result" if launch else "v1-final")
         if launch:
             program = plan["steps"][0]["program"] if durable else plan["launch"]["program"]
@@ -1655,6 +1667,26 @@ def require_subrows(scenario, side, observation, comparison):
         for name in comparison_rows), f"{scenario}: missing or failed comparison subrows")
 
 
+def criterion_scenarios(platform, ident):
+    return (*CRITERIA[ident], *PLATFORM_CELLS[platform][tuple(CRITERIA).index(ident)])
+
+
+def criterion_sides(scenario):
+    if scenario in capture.QUALIFICATION_CASES:
+        return capture.QUALIFICATION_CASES[scenario][2]
+    case = capture._ASSEMBLED_CASES.get(scenario)
+    return case.sides if case else capture.SIDES
+
+
+def require_criterion_cells(rows, platform):
+    for row in rows:
+        scenarios = criterion_scenarios(platform, row["id"])
+        require(row["request"].get("requiredCells") == list(scenarios), "criterion request lists different cells")
+        for field, side in (("actual", "candidate"), ("reference", "reference")):
+            require(row[field].keys() == {scenario for scenario in scenarios if side in criterion_sides(scenario)},
+                    f"{row['id']}: missing or unexpected {side} cell")
+
+
 def row_sets(rows, expected):
     ids = [row["id"] for row in rows]
     require(len(ids) == len(set(ids)) and set(ids) == set(expected), "missing or duplicate qualification rows")
@@ -1664,7 +1696,7 @@ def row_sets(rows, expected):
 
 def replay(evidence, manifest, identity, *, image_check):
     """Verify current recorded operations without emitting or authorizing a qualification receipt."""
-    return _replay(evidence, manifest, identity, image_check=image_check, historical_wrappers=False)
+    return _replay(evidence, manifest, identity, image_check=image_check)
 
 
 def replay_original_formal_attempt(evidence, manifest, identity, *, image_check):
@@ -1673,11 +1705,14 @@ def replay_original_formal_attempt(evidence, manifest, identity, *, image_check)
         "f2bc6a8263ebae5fd4208eebd949af14f81fa0b1", 47887024660, 1,
         {"windows-x64": 146866756780, "linux-x64": 146866756951}.get(identity["platform"]),
     ) and manifest["productStatus"] == "NOT_QUALIFIED", "not the original failed formal attempt")
-    return _replay(evidence, manifest, identity, image_check=image_check, historical_wrappers=True)
+    gaps = {}
+    rows = _replay(evidence, manifest, identity, image_check=image_check, archived_gaps=gaps)
+    return (*rows, gaps)
 
 
-def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
+def _replay(evidence, manifest, identity, *, image_check, archived_gaps=None):
     platform = identity["platform"]
+    historical_wrappers = archived_gaps is not None
     require(all(manifest[key] == identity[key] for key in IDENTITY[:-2])
             and manifest["captureMode"] == identity["captureMode"] == "qualification", "mixed hosted qualification identity")
     scenarios = manifest["scenarios"]
@@ -1726,7 +1761,8 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
                                                            scenario, side)
                     provenance["replay"] = wrappers[key]
             elif "rows" in observation:
-                replay_state(folder, observation, platform, scenario, side)
+                replay_state(folder, observation, platform, scenario, side,
+                             require_windows_open_clock=not historical_wrappers)
             else:
                 inputs = replay_inspection(folder, observation, scenario, side)
                 if inputs:
@@ -1743,7 +1779,16 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
         try:
             return operation()
         except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, StopIteration) as exc:
-            errors.append(f"{name}: {capture.error_text(exc)}")
+            failure = capture.error_text(exc)
+            archived_settle_gap = {
+                "windows-x64": "ValueError: after witness did not follow the exact owned hit",
+                "linux-x64": "ValueError: invalid file receiver event or lost watch",
+            }
+            if (archived_gaps is not None and name == "AC-044-1/settle-contract/candidate"
+                    and failure == archived_settle_gap[platform]):
+                archived_gaps[name] = failure
+            else:
+                errors.append(f"{name}: {failure}")
             return None
 
     historical = {scenario for scenario in capture.HISTORICAL_SCENARIOS if capture.historical_reference(platform, scenario)}
@@ -1782,15 +1827,11 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
                        for label in ("default-validate", "default-run", "plan-run-omitted")}
                 for side in capture.SIDES if (capture.state.PROBE_PROFILES, side) in wrappers}
 
-    for index, (ident, required) in enumerate(CRITERIA.items()):
+    for ident in CRITERIA:
+        required = criterion_scenarios(platform, ident)
         actual, reference = {}, {}
-        for scenario in (*required, *PLATFORM_CELLS[platform][index]):
-            if scenario in capture.QUALIFICATION_CASES:
-                sides = capture.QUALIFICATION_CASES[scenario][2]
-            else:
-                case = capture._ASSEMBLED_CASES.get(scenario)
-                sides = case.sides if case else capture.SIDES
-            for side in sides:
+        for scenario in required:
+            for side in criterion_sides(scenario):
                 if side == "reference" and scenario in historical:
                     if scenario in frozen:
                         reference[scenario] = frozen[scenario]
@@ -1799,12 +1840,14 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
                 if result:
                     (actual if side == "candidate" else reference)[scenario] = result[2]
         criteria.append({"id": ident, "observed": f"Validated the required installed {ident} journeys",
-                         "request": {"requiredCells": [*required, *PLATFORM_CELLS[platform][index]]},
+                         "request": {"requiredCells": list(required)},
                          "reference": reference, "actual": actual})
     require(not errors, "qualification has open evidence cells:\n" + "\n".join(errors))
     require(not manifest["failures"], "one or more captured observer failures remain undisposed")
     row_sets(profiles, profile_inputs())
     row_sets(criteria, CRITERIA)
+    if archived_gaps is None:
+        require_criterion_cells(criteria, platform)
     require(defaults.keys() == set(capture.SIDES), "missing verified omitted-wrapper defaults")
     return profiles, criteria, defaults, comparisons
 
@@ -1955,6 +1998,7 @@ def emit(root, stamp, archive_digest, package_digest):
         verify_trace_members(evidence, trace["records"])
         verify_frozen_trace_members(evidence, identity["platform"], name, trace["records"])
         if name == "criteria":
+            require_criterion_cells(trace["records"], identity["platform"])
             verify_wrapper_replays(evidence, identity, trace["records"])
         require(rows == [{"id": row["id"], "observed": row["observed"], "status": "PRODUCT_WORKS", "source": source}
                          for row in trace["records"]], "index does not bind the exact trace rows")

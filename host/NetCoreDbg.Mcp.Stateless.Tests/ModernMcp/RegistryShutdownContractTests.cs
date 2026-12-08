@@ -5280,19 +5280,25 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData("runtime_smoke_validate_plan")]
-    [InlineData("run_runtime_smoke")]
-    public async Task LegacyRuntimeSmoke_InvalidStepArgumentsReturnValidationErrors(string tool)
+    [InlineData("runtime_smoke_validate_plan", "steps", "ui.invoke", "1")]
+    [InlineData("run_runtime_smoke", "steps", "ui.invoke", "1")]
+    [InlineData("runtime_smoke_validate_plan", "preflight", "debug_hygiene_preflight", "[]")]
+    [InlineData("run_runtime_smoke", "preflight", "debug_hygiene_preflight", "[]")]
+    public async Task LegacyRuntimeSmoke_InvalidStepArgumentsReturnValidationErrors(string tool, string phase, string operation, string arguments)
     {
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
         harness.EnableLegacyCompat();
-        var plan = JsonNode.Parse("""{"schema":"netcoredbg.runtime_smoke.v1","steps":[{"op":"ui.invoke","args":1}]}""")!;
+        var plan = new JsonObject
+        {
+            ["schema"] = "netcoredbg.runtime_smoke.v1",
+            [phase] = new JsonArray(new JsonObject { [phase == "steps" ? "op" : "name"] = operation, ["args"] = JsonNode.Parse(arguments) }),
+        };
         var response = Content(await harness.CallLegacyAsync(tool, new JsonObject { ["plan"] = plan }, "smoke-invalid-args"));
         if (tool == "runtime_smoke_validate_plan")
             Assert.Equal(tool, Assert.Single(response["next_actions"]!.AsArray())!.GetValue<string>());
         Assert.Equal("INVALID_SETUP", response["data"]?["status"]?.GetValue<string>());
         Assert.False(response["data"]?["can_run"]?.GetValue<bool>());
-        Assert.Contains(response["data"]?["validation_errors"]?.AsArray() ?? [], item => item?.GetValue<string>() == "steps[0].args must be an object");
+        Assert.Contains(response["data"]?["validation_errors"]?.AsArray() ?? [], item => item?.GetValue<string>() == $"{phase}[0].args must be an object");
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());
     }
 
@@ -6187,11 +6193,12 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task LegacyRuntimeSmoke_V2CaseRegistryRefusalRecoversOnlyWithoutOtherFailures(bool durable, bool mixedFailure)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public async Task LegacyRuntimeSmoke_V2CaseRegistryRefusalRecoversOnlyWithoutOtherFailures(bool durable, bool mixedFailure, bool largeCase)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         const string owner = "v2-case-registry-owner";
@@ -6203,6 +6210,7 @@ public sealed class RegistryShutdownContractTests
         await File.WriteAllTextAsync(witness, """{"run_id":"ready"}""");
         var plan = FileJsonSmokePlan(witness, "ready");
         var first = plan["cases"]![0]!.AsObject();
+        if (largeCase) first["id"] = new string('c', 75_000);
         first["transitions"]![0]!["action"] = new JsonObject { ["kind"] = "noop" };
         var steps = new JsonArray(new JsonObject { ["kind"] = "process.registry.assert_empty" });
         first["cleanup"] = steps;
@@ -6249,6 +6257,7 @@ public sealed class RegistryShutdownContractTests
         Assert.Equal("FAIL", (string?)result["data"]?["status"]);
         var wrapper = Assert.Single(Assert.IsType<JsonArray>(result["data"]?["cleanup"]?["failures"]));
         Assert.Equal("case.cleanup", (string?)wrapper?["kind"]);
+        if (largeCase) Assert.True((bool?)result["data"]?["cleanup_evidence_omitted"]);
         var failures = Assert.IsType<JsonArray>(wrapper?["failures"]);
         var assertion = Assert.Single(failures, failure => (string?)failure?["kind"] == "process.registry.assert_empty");
         Assert.True((int?)assertion?["result"]?["count"] > 0, result.ToJsonString());

@@ -1100,7 +1100,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                         long latency = (long)Math.Round(metricClock.Elapsed.TotalMilliseconds);
                         var fileBudget = new FileEvidenceBudget(before, after, includeDiff: !timedOut && settleOutcome is not { Completed: false });
                         int priorRefs = refs.Count;
-                        if (confidenceBlocked is not null)
+                        if (confidenceBlocked is not null && !unconfirmedEvaluation)
                         {
                             var refused = ProjectTransition(item, transition, actions, new JsonArray(), new JsonArray(), refs,
                                 latency, settleOutcome, null, unknownEffect, workerReason);
@@ -1297,6 +1297,15 @@ internal static class LegacyRuntimeSmokeFileRunner
             }
         }
         UpdateSummary();
+        if (BoundedBytes(result, evidenceBudget) is null)
+        {
+            result["cleanup"] = Compact(cleanup, textLimit: 64, listLimit: 1);
+            foreach (var caseRow in result["cases"]!.AsArray().OfType<JsonObject>())
+                if (caseRow["cleanup"] is JsonObject caseEvidence)
+                    caseRow["cleanup"] = Compact(caseEvidence, textLimit: 64, listLimit: 1);
+            result["cleanup_evidence_omitted"] = true;
+            UpdateSummary();
+        }
         return result;
 
         async Task ApplyCaseCleanupAsync(SmokeCase item, JsonObject? caseCleanup)
@@ -2322,7 +2331,7 @@ internal static class LegacyRuntimeSmokeFileRunner
     private static void MarkUnconfirmed(JsonObject cleanup)
     {
         cleanup["status"] = "FAIL";
-        cleanup["failures"] = new JsonArray("evaluation outcome is unconfirmed");
+        cleanup["failures"]!.AsArray().Add("evaluation outcome is unconfirmed");
     }
 
     // An uninterruptible kernel wait cannot be observed from managed code, so the child's exit

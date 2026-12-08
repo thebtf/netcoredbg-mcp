@@ -49,6 +49,7 @@ public sealed class LegacyRuntimeSmokeV1InputMonitorTests
         plan["assertions"] = new JsonArray(
             Step("after_action", caseId: "case-b"),
             Step("after_action", transitionIndex: 1),
+            Step("after_action", transitionId: "index:0"),
             Step("after_action", transitionIndex: null),
             Step("after_action"),
             Step("after_action"));
@@ -60,6 +61,7 @@ public sealed class LegacyRuntimeSmokeV1InputMonitorTests
             before => AssertObservation(before, "before_action", 1),
             wrongCase => AssertRefused(wrongCase, "input monitor missing active window"),
             wrongTransition => AssertRefused(wrongTransition, "input monitor missing active window"),
+            wrongIdentityKind => AssertRefused(wrongIdentityKind, "input monitor missing active window"),
             missingTransition => AssertRefused(missingTransition, "input monitor missing transition identity"),
             after => AssertObservation(after, "after_action", 2),
             repeated => AssertRefused(repeated, "input monitor missing active window"));
@@ -171,6 +173,29 @@ public sealed class LegacyRuntimeSmokeV1InputMonitorTests
     }
 
     [Fact]
+    public async Task HostShutdownCancelsTheDirectRunAndWaitsForObserverRelease()
+    {
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observer = new Observer { HoldAfter = true, ReleaseGate = released.Task };
+        var registry = Activator.CreateInstance(Runs, nonPublic: true)!;
+        var plan = Plan(Step("before_action"), Step("after_action"));
+        var run = (Task<JsonObject>)Runs.GetMethod("RunDirectAsync", Any)!
+            .Invoke(registry, [plan, null, "v1-input-monitor", CreateEffect(observer), CancellationToken.None])!;
+        var timeout = TimeSpan.FromSeconds(5);
+        await observer.AfterEntered.Task.WaitAsync(timeout);
+        var closing = (Task)Runs.GetMethod("CloseAsync", Any)!.Invoke(registry, [CancellationToken.None])!;
+        try
+        {
+            await observer.ReleaseEntered.Task.WaitAsync(timeout);
+            Assert.False(closing.IsCompleted);
+        }
+        finally { released.TrySetResult(); }
+        await closing.WaitAsync(timeout);
+        Assert.True((bool?)(await run.WaitAsync(timeout))["stopped"]);
+        Assert.Equal(1, observer.Releases);
+    }
+
+    [Fact]
     public async Task AnUnconfirmedObserverReleaseFailsCleanup()
     {
         var observer = new Observer { FailRelease = true };
@@ -257,6 +282,8 @@ public sealed class LegacyRuntimeSmokeV1InputMonitorTests
         internal bool DirtyAfter { get; init; }
         internal bool HoldAfter { get; init; }
         internal bool FailRelease { get; init; }
+        internal Task? ReleaseGate { get; init; }
+        internal TaskCompletionSource ReleaseEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource AfterEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Releases { get; private set; }
 
@@ -285,7 +312,8 @@ public sealed class LegacyRuntimeSmokeV1InputMonitorTests
         {
             Releases++;
             if (FailRelease) throw new TimeoutException("observer shutdown unconfirmed");
-            return ValueTask.CompletedTask;
+            ReleaseEntered.TrySetResult();
+            return ReleaseGate is { } gate ? new ValueTask(gate) : ValueTask.CompletedTask;
         }
     }
 }

@@ -387,8 +387,13 @@ def test_replay_original_formal_attempt(tmp_path, monkeypatch, platform, job, ar
 
     with pytest.raises(ValueError, match="runtime_smoke_evidence_bundle: missing original numeric call ID"):
         receipt.replay(evidence, manifest, identity, image_check=original_image)
-    profiles, criteria, defaults, comparisons = receipt.replay_original_formal_attempt(
+    profiles, criteria, defaults, comparisons, gaps = receipt.replay_original_formal_attempt(
         evidence, manifest, identity, image_check=original_image)
+    reason = ("after witness did not follow the exact owned hit" if platform == "windows-x64"
+              else "invalid file receiver event or lost watch")
+    assert gaps == {"AC-044-1/settle-contract/candidate": "ValueError: " + reason}
+    assert "settle-contract" not in criteria[0]["actual"]
+    assert "settle-contract" in criteria[0]["reference"]
     for name, rows in (("profiles", profiles), ("criteria", criteria)):
         receipt.verify_trace_members(evidence, rows)
         receipt.verify_frozen_trace_members(evidence, platform, name, rows)
@@ -440,6 +445,44 @@ def test_receipt_rejects_missing_and_duplicate_profiles_and_criteria():
         for substituted in (rows[1:], [*rows[:-1], rows[0]]):
             with pytest.raises(ValueError, match="missing or duplicate"):
                 receipt.row_sets(substituted, inventory)
+
+
+def test_criterion_rejects_a_removed_native_cell_and_an_extra_reference_cell():
+    platform, ident = "linux-x64", "AC-044-1"
+    scenarios = receipt.criterion_scenarios(platform, ident)
+    rows = [{"id": ident, "request": {"requiredCells": list(scenarios)}, **{
+        field: {scenario: {"original": scenario} for scenario in scenarios if side in receipt.criterion_sides(scenario)}
+        for field, side in (("actual", "candidate"), ("reference", "reference"))
+    }}]
+    receipt.require_criterion_cells(rows, platform)
+    original = rows[0]["actual"].pop("relative-probe")
+    with pytest.raises(ValueError, match="missing or unexpected candidate cell"):
+        receipt.require_criterion_cells(rows, platform)
+    rows[0]["actual"]["relative-probe"] = original
+    rows[0]["reference"][receipt.capture.LINUX_MEMORY] = {"original": receipt.capture.LINUX_MEMORY}
+    with pytest.raises(ValueError, match="missing or unexpected reference cell"):
+        receipt.require_criterion_cells(rows, platform)
+
+
+def test_file_output_plan_cannot_be_credited_for_inline_operands():
+    plan = {"schema": "netcoredbg.runtime_smoke.v2"}
+    source = {"kind": "file", "format": "json", "path": "D:/owned/baseline-plan.json"}
+    receipt.output_plan_source({"plan_path": source["path"]}, plan, {"plan_source": source}, file_input=True)
+    receipt.output_plan_source({"plan": plan}, plan, {}, file_input=False)
+    with pytest.raises(ValueError, match="different captured path"):
+        receipt.output_plan_source({"plan_path": source["path"]}, plan, {"plan_source": source},
+                                   file_input=True, expected_path="D:/owned/captured.json")
+    with pytest.raises(ValueError, match="original JSON file path"):
+        receipt.output_plan_source({"plan": plan}, plan, {}, file_input=True)
+    with pytest.raises(ValueError, match="different file source"):
+        receipt.output_plan_source({"plan_path": source["path"]}, plan,
+                                   {"plan_source": {**source, "path": "D:/owned/other.json"}}, file_input=True)
+
+
+def test_compose_restore_does_not_drop_later_evidence_when_a_row_is_absent():
+    runner = receipt.capture
+    case = runner._ASSEMBLED_CASES["fixture-restore"]
+    assert runner.assembled_row_status(case, "missing-restore-row", {"candidate": {}}) == "UNPROVEN"
 
 
 def test_explicit_default_control_cannot_stand_in_for_the_active_or_private_arm(tmp_path):

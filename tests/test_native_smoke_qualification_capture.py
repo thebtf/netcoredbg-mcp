@@ -226,7 +226,7 @@ def test_case_owned_cleanup_is_not_inferred_from_a_successful_reference():
     ("windows-x64", 1, False, False, "mixed"), ("linux-x64", 1, True, True, "foreign"),
     ("linux-x64", 1, True, True, "scenario-error"),
 ])
-def test_capture_retains_reference_divergence_and_stops_on_process_residue(
+def test_capture_keeps_historical_comparison_pending_and_stops_on_process_residue(
     tmp_path, monkeypatch, platform, active, assembled, qualification, fault,
 ):
     from tests import native_smoke_qualification_receipt as receipt
@@ -354,7 +354,7 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(
     if historical:
         reference = cells["reference"]
         path = evidence / reference["evidence"]
-        assert reference["status"] == "REFERENCE_DIVERGENCE"
+        assert reference["status"] == "NOT_COMPARED_HISTORICAL"
         assert capture.load(path / "historical-reference.json") == reference["historicalReference"]
         assert reference["historicalReference"]["artifactId"] == 16027952377
         assert "workerExit" not in reference and not (path / "frames.json").exists()
@@ -381,4 +381,4 @@ def test_capture_retains_reference_divergence_and_stops_on_process_residue(
         assert set(cells["candidate"]) == {"evidence", "workerExit", "error", "processFamily", "familyEmpty",
                                             "rows", "issues", "rowErrors", "differences"}
     assert invoked == expected
-    assert result == int(historical or active != 1)
+    assert result == int(active != 1)

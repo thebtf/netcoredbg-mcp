@@ -1688,6 +1688,7 @@ async def exercise_launch_diagnostic(call, family, peer, workspace, program, evi
                 while any((row := process_observation(family, pid))["live"] and row["birth"] == birth
                           for pid, birth in (target, adapter_id)):
                     await asyncio.sleep(.035)
+            peer_descendants(family, peer)
             return {"target": target, "adapter": adapter_id, "fixtureTicks": birth_ticks,
                     "live": actual, "result": result, "marker": publication["marker"]}
     finally:

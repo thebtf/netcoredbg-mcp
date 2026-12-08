@@ -88,7 +88,10 @@ internal static class LegacyRuntimeSmokeV1
 
     private enum InputWindow { Before, After }
 
-    private readonly record struct InputKey(string CaseId, string Transition);
+    private readonly record struct InputKey(string CaseId, string Transition, bool Indexed)
+    {
+        internal string ObserverId => Indexed ? "index:" + Transition : Transition;
+    }
 
     private sealed record InputCheck(string Phase, InputWindow Window, InputKey Key) : LegacySmokeV1Step(Phase, InputMonitor);
 
@@ -120,12 +123,12 @@ internal static class LegacyRuntimeSmokeV1
         (root[section] is JsonObject configured && OperationName(configured, operation) == operation ||
          Phases.Any(phase => root[phase.Collection] is JsonArray items && items.Any(item => item is JsonObject step && OperationName(step) == operation)));
 
-    internal static (bool Stops, bool Restores) DescribeDebuggerDrain(JsonNode? plan)
+    internal static (bool Stops, bool UsesTeardownDebugger) DescribeDebuggerDrain(JsonNode? plan)
     {
         if (plan is not JsonObject root || !IsPlan(root)) return default;
         bool valid = TryCleanup(root, out var teardown) is null;
         return (valid && teardown.Stop || UsesOperation(plan, "debug.stop", "debug.stop"),
-            valid && teardown.Restores is { Length: > 0 });
+            valid && (teardown.Hygiene || teardown.Restores is { Length: > 0 }));
     }
 
     internal static JsonObject Validate(JsonObject root)
@@ -201,6 +204,11 @@ internal static class LegacyRuntimeSmokeV1
             bool publicOp = raw.ContainsKey("op");
             var name = OperationName(raw, defaultName);
             bool implicitName = defaultName is not null && !publicOp && !raw.ContainsKey("name");
+            if (!implicitName && raw.ContainsKey("args") && raw["args"] is not JsonObject)
+            {
+                invalidArgument = true;
+                return $"{location}.args must be an object";
+            }
             var args = implicitName ? raw : raw["args"] as JsonObject;
             if (name == Launch)
             {
@@ -370,11 +378,12 @@ internal static class LegacyRuntimeSmokeV1
         if (Identity(args?["case_id"]) is not { } caseId || string.IsNullOrWhiteSpace(caseId) || !Truth(args?["case_id"]))
             return new InputRefusal(phase, window, "input monitor missing case identity");
 
-        string? transition = args?["transition_id"] is { } id ? Identity(id)
-            : Identity(args?["transition_index"]) is { } index ? "index:" + index : null;
+        bool indexed = args?["transition_id"] is null;
+        string? transition = Identity(args?[indexed ? "transition_index" : "transition_id"]);
         if (transition is null)
             return new InputRefusal(phase, window, "input monitor missing transition identity");
-        return new InputCheck(phase, window == BeforeAction ? InputWindow.Before : InputWindow.After, new(caseId, transition));
+        return new InputCheck(phase, window == BeforeAction ? InputWindow.Before : InputWindow.After,
+            new(caseId, transition, indexed));
 
         static string? Identity(JsonNode? value)
         {
@@ -640,7 +649,7 @@ internal static class LegacyRuntimeSmokeV1
                 }
             }
 
-            var observed = await input.Window(check.Key.CaseId, check.Key.Transition, after, token).ConfigureAwait(false);
+            var observed = await input.Window(check.Key.CaseId, check.Key.ObserverId, after, token).ConfigureAwait(false);
             string? observationStatus = Text(observed["status"]);
             if (observationStatus is not ("PASS" or "DIRTY" or "BLOCKED"))
                 return RefuseInput(window, "input monitor did not report a window verdict");
@@ -744,6 +753,14 @@ internal static class LegacyRuntimeSmokeV1
             cleanup["failures"]!.AsArray().Add(new JsonObject
             {
                 ["operation"] = "debug.evaluate", ["reason"] = "evaluation outcome is unconfirmed",
+            });
+        }
+        if (fixtures?.HasUnconfirmedWrite == true)
+        {
+            cleanup["status"] = "FAIL";
+            cleanup["failures"]!.AsArray().Add(new JsonObject
+            {
+                ["operation"] = Restore, ["reason"] = "Fixture write is unconfirmed; do not retry automatically.",
             });
         }
         if (effect is not null && fixtures is { HasUnconfirmedWrite: false } && observed.Restores is not null &&

@@ -51,8 +51,8 @@ internal sealed class LegacyRuntimeSmokeEffect
     internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
     internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
     internal LegacySmokeV1Scope? V1 { get; init; }
-    internal bool V1RestoresOnTeardown { get; init; }
-    internal bool RequiresDebuggerDrain => PlanCleanup is not null || V1RestoresOnTeardown;
+    internal bool V1UsesTeardownDebugger { get; init; }
+    internal bool RequiresDebuggerDrain => PlanCleanup is not null || V1UsesTeardownDebugger;
     internal JsonObject? PlanCleanupEvidence { get; set; }
     internal bool ConfirmedFixtureCleanupRefusal { get; set; }
     internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
@@ -150,8 +150,17 @@ internal sealed class LegacyRuntimeSmokeRuns
     private sealed class DirectRun(string? owner, LegacyRuntimeSmokeEffect? effect, CancellationToken requestToken)
         : Execution(owner, effect, requestToken)
     {
-        internal bool StopRequested;
+        internal bool StopRequested { get; private set; }
         internal JsonObject? Cleanup;
+
+        // The registry gate owns the transition and cancellation-source lease.
+        internal bool RequestStop()
+        {
+            if (StopRequested) return false;
+            StopRequested = true;
+            CancelUsers++;
+            return true;
+        }
     }
 
     public JsonObject Start(JsonObject plan, string? owner) => StartWithRunner(plan, owner, _runner);
@@ -356,7 +365,8 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (!active && workerRetained is null && !_directCleanupUnconfirmed && resetEvidence is not null &&
                 _cleanupUnconfirmed is Run recoverable && SameOwner(recoverable, owner) &&
                 recoverable.Effect?.EvaluationUnresolved != true && recoverable.Effect?.TracepointCleanupFailure is null &&
-                (recoverable.Effect?.ConfirmedFixtureCleanupRefusal == true || IsConfirmedRegistryRefusal(recoverable.Result?["cleanup"] as JsonObject)))
+                (recoverable.Effect?.ConfirmedFixtureCleanupRefusal == true || IsConfirmedRegistryRefusal(
+                    recoverable.Effect?.PlanCleanupEvidence ?? recoverable.Result?["cleanup"] as JsonObject)))
             {
                 resetEvidence();
                 _cleanupUnconfirmed = null;
@@ -457,12 +467,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         {
             run = _active is Run active && SameOwner(active, owner) ? active : null;
             direct = _direct is DirectRun pending && SameOwner(pending, owner) ? pending : null;
-            if (direct is { StopRequested: false })
-            {
-                direct.StopRequested = true;
-                direct.CancelUsers++;
-                cancel = true;
-            }
+            cancel = direct?.RequestStop() == true;
         }
         if (run is not null)
         {
@@ -523,13 +528,14 @@ internal sealed class LegacyRuntimeSmokeRuns
     public async Task CloseAsync(CancellationToken cancellationToken)
     {
         Run? run;
-        Task? direct;
-        bool cancel = false;
+        DirectRun? direct;
+        bool cancel = false, cancelDirect;
         lock (_gate)
         {
             _closed = true;
             run = _active;
-            direct = _direct?.Completion.Task;
+            direct = _direct;
+            cancelDirect = direct?.RequestStop() == true;
             if (run is not null && run.Status != "STOPPING")
             {
                 run.Status = "STOPPING";
@@ -540,7 +546,8 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         if (cancel) Cancel(run!);
         if (run is not null) await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false);
-        if (direct is not null) await direct.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false);
+        if (cancelDirect) Cancel(direct!);
+        if (direct is not null) await direct.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false);
     }
 
     private async Task ExecuteAsync(Run run, JsonObject plan, Func<JsonObject, CancellationToken, Task<JsonObject>> runner)
