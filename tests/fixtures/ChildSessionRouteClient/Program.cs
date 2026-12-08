@@ -106,11 +106,30 @@ internal static class Program
             if (client is null) throw new RouteFailure("CLIENT_INTERFACE_UNAVAILABLE");
             if (settings is null) throw new RouteFailure("EXTENDED_SETTINGS_UNAVAILABLE");
 
+            // The control is only writable once it is in the running state; AxHost reports that
+            // with InvalidActiveXStateException, so the first write is retried until it lands.
             object requested = true;
-            settings.SetProperty(ChildProperty, ref requested);
-            evidence["childPropertyReadback"] = settings.GetProperty(ChildProperty);
-            if (evidence["childPropertyReadback"] is not true)
-                throw new RouteFailure("CHILD_PROPERTY_NOT_ACCEPTED");
+            object? readback = null;
+            var activationDeadline = Environment.TickCount64 + 30000;
+            while (true)
+            {
+                try
+                {
+                    settings.SetProperty(ChildProperty, ref requested);
+                    readback = settings.GetProperty(ChildProperty);
+                    break;
+                }
+                catch (AxHost.InvalidActiveXStateException)
+                {
+                    if (Environment.TickCount64 > activationDeadline)
+                        throw new RouteFailure("CONTROL_NOT_ACTIVE");
+                    Application.DoEvents();
+                    Thread.Sleep(200);
+                }
+            }
+            evidence["childPropertyReadback"] = readback is null ? null : Convert.ToString(readback, System.Globalization.CultureInfo.InvariantCulture);
+            evidence["childPropertyReadbackType"] = readback?.GetType().Name;
+            if (!IsTrue(readback)) throw new RouteFailure("CHILD_PROPERTY_NOT_ACCEPTED");
 
             client.DesktopWidth = 800;
             client.DesktopHeight = 600;
@@ -165,6 +184,23 @@ internal static class Program
         }
 
         return code;
+    }
+
+    private static bool IsTrue(object? value)
+    {
+        try
+        {
+            return value switch
+            {
+                null => false,
+                bool flag => flag,
+                _ => Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture) != 0,
+            };
+        }
+        catch (Exception error) when (error is FormatException or InvalidCastException or OverflowException)
+        {
+            return false;
+        }
     }
 
     private static bool WaitUntil(Func<bool> condition, TimeSpan timeout)
