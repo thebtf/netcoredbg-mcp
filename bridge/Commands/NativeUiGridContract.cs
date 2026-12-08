@@ -319,7 +319,7 @@ internal static class NativeUiGridContract
         return Digest(semantics);
     }
 
-    internal static bool MatchesGestureResult(JsonObject witness, JsonObject result)
+    internal static bool TryAdmitGestureResult(JsonObject witness, JsonObject result)
     {
         if (Text(result, "status") != "PASS" || result["clicked"]?.GetValue<bool>() != true ||
             !JsonNode.DeepEquals(result["row_index"], witness["visibleOrdinal"]) ||
@@ -331,13 +331,11 @@ internal static class NativeUiGridContract
             !JsonNode.DeepEquals(click["x"], point["x"]) || !JsonNode.DeepEquals(click["y"], point["y"]) ||
             !JsonNode.DeepEquals(result["column"], witness["column"]?["requested"]) ||
             !JsonNode.DeepEquals(result["actual_column"], witness["column"]?["requested"] is null ? null : witness["column"]?["actual"])) return false;
-        // Every gesture submits pointer packets; none of them observes which row received the
-        // downs. A receiver that could confirm handling would have to validate the identity
-        // itself where it handles the gesture.
-        if (result["pointer_submitted"]?.GetValue<bool>() != true ||
-            result["application_delivery_confirmed"]?.GetValue<bool>() != false ||
-            Text(result, "target_evidence") != "pre_dispatch") return false;
-        return Text(witness, "gesture") switch
+        var gesture = Text(witness, "gesture");
+        var needsOriginalFlags = gesture == "double_click_row";
+        if (!MatchesFlag("pointer_submitted", true) || !MatchesFlag("application_delivery_confirmed", false) ||
+            (result.ContainsKey("target_evidence") && Text(result, "target_evidence") != "pre_dispatch")) return false;
+        var acknowledged = gesture switch
         {
             "click_row" => click["clicked"]?.GetValue<bool>() == true,
             "right_click_row" => Text(result, "click_kind") == "right" &&
@@ -346,6 +344,18 @@ internal static class NativeUiGridContract
                 result["double_clicked"]?.GetValue<bool>() == true && click["doubleClicked"]?.GetValue<bool>() == true,
             _ => false,
         };
+        if (!acknowledged) return false;
+
+        // A configured bridge can acknowledge the original gesture without the additive
+        // fields. Correlated packet submission still does not establish application delivery.
+        result["pointer_submitted"] ??= true;
+        result["application_delivery_confirmed"] ??= false;
+        result["target_evidence"] ??= "pre_dispatch";
+        return true;
+
+        bool MatchesFlag(string name, bool expected) => result.TryGetPropertyValue(name, out var node)
+            ? node is JsonValue value && value.TryGetValue<bool>(out var flag) && flag == expected
+            : !needsOriginalFlags;
     }
 
     internal static JsonObject Project(JsonObject data, string action)

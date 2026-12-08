@@ -143,8 +143,8 @@ internal sealed partial class NativeUiInvokeBridgeClient
             reply = await Read().ConfigureAwait(false);
             return reply["result"] is JsonObject result && (NativeUiActionContract.ReadStatus(reply) switch
             {
-                "succeeded" => NativeUiGridContract.MatchesGestureResult(row, result) &&
-                    JsonNode.DeepEquals(visibility, result["ensure_visible_result"]),
+                "succeeded" => JsonNode.DeepEquals(visibility, result["ensure_visible_result"]) &&
+                    NativeUiGridContract.TryAdmitGestureResult(row, result),
                 "blocked" => result["action_skipped"]?.GetValue<bool>() == true &&
                     JsonNode.DeepEquals(visibility, result["ensure_visible_result"]),
                 "unknown" => result["pointer_effect_unconfirmed"]?.GetValue<bool>() == true &&
