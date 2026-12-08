@@ -27,7 +27,8 @@ $evidence = [ordered]@{
     }
     archive = [ordered]@{ version = '26.12.3'; assetId = 825458097; sha256 = $null; signatures = @() }
     pnp = [ordered]@{
-        createHresult = $null; callbackHresult = $null; instanceId = $null
+        instanceId = $null; hardwareId = $null
+        registerState = 'not-attempted'; bindState = 'not-attempted'; needsReboot = $null; started = $false
         publishedInf = $null; stagedInfSha256 = $null
         snapshots = [Collections.Generic.List[object]]::new()
         setupApi = [ordered]@{ status = 'unavailable'; reason = 'Staging did not start.'; beforeByteOffset = $null; rows = @() }
@@ -249,6 +250,18 @@ function Add-PnpSnapshot([string] $InstanceId, [string] $Phase)
     return $result
 }
 
+function Test-ExactDriverStarted($Result, [string] $InstanceId, [string] $PublishedInf)
+{
+    if ($Result.exitCode -ne 0 -or $Result.stdoutTruncated) { return $false }
+    $instance = [regex]::Escape($InstanceId)
+    $inf = [regex]::Escape($PublishedInf)
+    $records = @($Result.stdout -split '(?im)(?=^Instance ID:)' | Where-Object {
+        $_ -match "(?im)^Instance ID:[ \t]*$instance[ \t]*\r?$"
+    })
+    $records.Count -eq 1 -and $records[0] -match "(?im)^Driver Name:[ \t]*$inf[ \t]*\r?$" -and
+        $records[0] -match '(?im)^Status:[ \t]*Started[ \t]*\r?$'
+}
+
 function Read-OwnedSetupApi([IO.FileStream] $Log, [string[]] $OwnedIdentifiers)
 {
     $receipt = $evidence.pnp.setupApi
@@ -367,6 +380,7 @@ $ownedPaths = @{ configuration = $false; scratch = $false }
 $stagingAttempted = $false
 $infHash = $null
 $device = $null
+$deviceRetired = $true
 $setupLog = $null
 $catalogSigner = $null
 $publisherLease = @{ owned = $null }
@@ -456,7 +470,13 @@ try
         if ($signer) { $catalogSigner = $signer }
     }
     $inf = ($files | Where-Object Name -eq 'MttVDD.inf').FullName
-    $infHash = Invoke-Stage 'driver.source-inf-hash' { (Get-FileHash -LiteralPath $inf -Algorithm SHA256).Hash }
+    $infHash = Invoke-Stage 'driver.source-inf-hash' {
+        $hash = (Get-FileHash -LiteralPath $inf -Algorithm SHA256).Hash
+        if ($hash -cne '2CB2BBF71A3174BC37E5E12BE245EB8B767B6B3AAC0AB2B36DA55CCC61F943B9') {
+            throw 'The pinned INF does not match the reviewed Display class and ROOT\MttVDD model.'
+        }
+        $hash
+    }
     try {
         $setupLog = Invoke-Stage 'setupapi.open-baseline' {
             [IO.File]::Open((Join-Path $env:SystemRoot 'INF\setupapi.dev.log'),
@@ -523,28 +543,36 @@ try
         Invoke-Stage 'device.copy-configuration' {
             Copy-Item -LiteralPath ($files | Where-Object Name -eq 'vdd_settings.xml').FullName -Destination $config
         }
-        $device = [HostedDisplayDevice]::new()
-        Invoke-Stage 'device.create' { $device.Create($nonce) }
-        if ($device.CreateResult -lt 0) { throw 'SwDeviceCreate failed; see pnp.createHresult.' }
-        $callback = Invoke-Stage 'device.wait-for-callback' { $device.WaitForCallback(15000) }
-        if (!$callback) { throw 'SwDeviceCreate did not report enumeration within 15 seconds.' }
-        if ($device.CallbackResult -lt 0 -or $device.InstanceId -notlike 'SWD\*') {
-            throw 'Software-device enumeration failed; see pnp.callbackHresult and pnp.instanceId.'
+        $pnp = $evidence.pnp
+        $pnp.hardwareId = [HostedDisplayDevice]::HardwareId
+        $pnp.instanceId = "$($pnp.hardwareId)\$nonce"
+        if (![HostedDisplayDevice]::IsAbsent($pnp.instanceId)) {
+            throw 'The exact root instance already exists and is not owned by this probe.'
         }
+        $device = [HostedDisplayDevice]::new()
+        $deviceRetired = $false
+        $pnp.registerState = 'unknown'
+        Write-Stage 'device.register-root' 'unknown' $pnp.instanceId
+        $device.Register($pnp.instanceId)
+        $pnp.registerState = 'registered'
+        Write-Stage 'device.register-root' 'registered' $pnp.instanceId
 
-        $selectedInf = [regex]::Escape($evidence.pnp.publishedInf)
-        $instance = [regex]::Escape($device.InstanceId)
+        $pnp.bindState = 'unknown'
+        Write-Stage 'device.bind-exact-inf' 'unknown' @{ instanceId = $pnp.instanceId; publishedInf = $pnp.publishedInf }
+        $pnp.needsReboot = $device.Bind($published)
+        $pnp.bindState = 'acknowledged'
+        Write-Stage 'device.bind-exact-inf' 'acknowledged' @{ needsReboot = $pnp.needsReboot }
+        if ($pnp.needsReboot) { throw 'Binding the exact device requires reboot; no reboot was attempted.' }
+
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         do {
-            $null = Add-PnpSnapshot $device.InstanceId 'poll'
-            $connected = Add-PnpSnapshot $device.InstanceId 'connected'
-            $started = $connected.exitCode -eq 0 -and
-                $connected.stdout -match "(?im)^Instance ID:[ \t]*$instance[ \t]*\r?$" -and
-                $connected.stdout -match "(?im)^Driver Name:[ \t]*$selectedInf[ \t]*\r?$" -and
-                $connected.stdout -match '(?im)^Status:[ \t]*Started[ \t]*\r?$'
-            if (!$started) { Start-Sleep -Milliseconds 500 }
-        } until ($started -or $deadline.Elapsed.TotalSeconds -ge 12 -or $evidence.pnp.snapshots.Count -ge 48)
-        if (!$started) { throw 'The owned device did not start with the staged INF; see pnp.snapshots.' }
+            $null = Add-PnpSnapshot $pnp.instanceId 'poll'
+            $connected = Add-PnpSnapshot $pnp.instanceId 'connected'
+            $pnp.started = Test-ExactDriverStarted $connected $pnp.instanceId $pnp.publishedInf
+            if (!$pnp.started) { Start-Sleep -Milliseconds 500 }
+        } until ($pnp.started -or $deadline.Elapsed.TotalSeconds -ge 12 -or $pnp.snapshots.Count -ge 48)
+        if (!$pnp.started) { throw 'The owned device did not start with the staged INF; see pnp.snapshots.' }
+        Write-Stage 'device.verify-bound' 'started' @{ instanceId = $pnp.instanceId; publishedInf = $pnp.publishedInf }
 
         $evidence.during = @(Observe-Layout)
         $pair = @(Find-ExtendedPair $evidence.during)
@@ -578,20 +606,15 @@ try
         catch { $evidence.duringError = $_.Exception.Message }
     }
 } finally {
-    if ($device) {
-        $evidence.pnp.createHresult = $device.CreateResult
-        $evidence.pnp.callbackHresult = $device.CallbackResult
-        $evidence.pnp.instanceId = $device.InstanceId
-        if ($device.InstanceId -like 'SWD\*') {
-            try { $null = Add-PnpSnapshot $device.InstanceId 'beforeCleanup' }
-            catch { $evidence.pnp.finalSnapshotError = $_.Exception.GetBaseException().GetType().Name }
-        }
+    if ($evidence.pnp.registerState -eq 'registered') {
+        try { $null = Add-PnpSnapshot $evidence.pnp.instanceId 'beforeCleanup' }
+        catch { $evidence.pnp.finalSnapshotError = $_.Exception.GetBaseException().GetType().Name }
     }
     if ($setupLog) {
         try {
             if ($null -ne $evidence.pnp.setupApi.beforeByteOffset) {
                 $owned = @($inf)
-                if ($evidence.pnp.instanceId -like 'SWD\*') { $owned += $evidence.pnp.instanceId }
+                if ($evidence.pnp.registerState -eq 'registered') { $owned += $evidence.pnp.instanceId }
                 if ($evidence.pnp.publishedInf) {
                     $owned += @($evidence.pnp.publishedInf, $published)
                 }
@@ -608,33 +631,34 @@ try
 
     if ($device) {
         try {
-            Invoke-Stage 'device.close' { $device.Dispose() }
-            $evidence.cleanup.handleClosed = $device.HandleClosed
-            $evidence.pnp.createHresult = $device.CreateResult
-            $evidence.pnp.callbackHresult = $device.CallbackResult
-            $evidence.pnp.instanceId = $device.InstanceId
-            if ($device.InstanceId -like 'SWD\*') {
-                $evidence.cleanup.removeDevice = Invoke-Pnp 'device.remove' @('/remove-device', $device.InstanceId)
-                if ($evidence.cleanup.removeDevice.state -eq 'unknown') { throw 'The owned device removal outcome is unknown.' }
-                $deadline = [Diagnostics.Stopwatch]::StartNew()
-                do {
-                    $remaining = Invoke-Pnp 'device.verify-absent' @('/enum-devices', '/instanceid', $device.InstanceId)
-                    $evidence.cleanup.deviceAfter = $remaining
-                    if ($remaining.state -eq 'unknown') { throw 'The owned device inventory outcome is unknown.' }
-                    $absent = $remaining.exitCode -eq 0 -and
-                        !$remaining.stdoutTruncated -and
-                        !$remaining.stdout.Contains($device.InstanceId, [StringComparison]::OrdinalIgnoreCase)
-                    if (!$absent) { Start-Sleep -Milliseconds 500 }
-                } until ($absent -or $deadline.Elapsed.TotalSeconds -ge 8)
-                if (!$absent) {
-                    throw 'Could not establish that the owned device was removed.'
+            Invoke-Stage 'device.close-setup-set' { $device.Dispose() }
+            $instanceId = $evidence.pnp.instanceId
+            $cleanup = $evidence.cleanup
+            $cleanup.deviceRemoveState = 'not-attempted'
+            if (![HostedDisplayDevice]::IsAbsent($instanceId)) {
+                if ($evidence.pnp.registerState -ne 'registered') {
+                    throw 'Registration ownership is unknown; the exact root instance will not be removed.'
                 }
-            } elseif ($device.CreateResult -ge 0) {
-                throw 'No callback instance ID was available to verify removal.'
+                $cleanup.deviceRemoveState = 'unknown'
+                Write-Stage 'device.remove-exact-root' 'unknown' $instanceId
+                $cleanup.removeDevice = Invoke-Pnp 'device.remove' @('/remove-device', $instanceId)
+                if ($cleanup.removeDevice.state -eq 'unknown') { throw 'The exact device removal outcome is unknown.' }
+                $cleanup.deviceRemoveState = 'exited'
             }
+            $deadline = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $cleanup.deviceAbsent = [HostedDisplayDevice]::IsAbsent($instanceId)
+                if (!$cleanup.deviceAbsent) { Start-Sleep -Milliseconds 500 }
+            } until ($cleanup.deviceAbsent -or $deadline.Elapsed.TotalSeconds -ge 8)
+            if (!$cleanup.deviceAbsent) { throw 'The exact device instance remains registered, including phantom devices.' }
+            Write-Stage 'device.verify-absent' 'absent' $instanceId
+            $deviceRetired = $true
         } catch { $evidence.cleanup.errors += $_.Exception.Message }
     }
-    if ($stagingAttempted) {
+    if (!$deviceRetired) {
+        $evidence.cleanup.errors += 'Exact device absence was not established; preserving the staged package, publisher and configuration for guest disposal.'
+    }
+    if ($stagingAttempted -and $deviceRetired) {
         try {
             $stage = $evidence.pnp.stage
             if (!$stage -or ($stage.state -eq 'unknown' -and !$stage.processExited)) {
@@ -677,7 +701,7 @@ try
         try {
             $baseline = Get-LayoutKey $evidence.before
             $evidence.after = @(Observe-Layout)
-            if ($device -and $device.HandleClosed -and (Get-LayoutKey $evidence.after) -ne $baseline) {
+            if ($device -and $deviceRetired -and (Get-LayoutKey $evidence.after) -ne $baseline) {
                 $evidence.cleanup.restoreWin32 = Invoke-Stage 'topology.restore' { [HostedDisplayTopology]::Restore() }
                 $deadline = [Diagnostics.Stopwatch]::StartNew()
                 do {
@@ -690,7 +714,7 @@ try
             if (!$evidence.cleanup.layoutRestored) { throw 'The final monitor inventory differs from the baseline.' }
         } catch { $evidence.cleanup.errors += $_.Exception.Message }
     }
-    if ($null -ne $evidence.publisher.presentBefore) {
+    if ($deviceRetired -and $null -ne $evidence.publisher.presentBefore) {
         try {
             try { Write-Stage 'publisher.restore' 'start' ([ordered]@{} + $evidence.publisher) }
             finally {
@@ -712,7 +736,7 @@ try
         try { $catalogSigner.Dispose() }
         catch { $evidence.cleanup.errors += $_.Exception.Message }
     }
-    foreach ($owned in @(@{ path = $config; remove = $ownedPaths.configuration }, @{ path = $scratch; remove = $ownedPaths.scratch })) {
+    foreach ($owned in @(@{ path = $config; remove = $ownedPaths.configuration -and $deviceRetired }, @{ path = $scratch; remove = $ownedPaths.scratch })) {
         if (!$owned.remove) { continue }
         try {
             $phase = if ($owned.path -eq $scratch) { 'scratch.remove' } else { 'device.remove-configuration' }

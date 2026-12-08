@@ -4,7 +4,9 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using System.Threading;
+using System.Text;
+
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 public static class HostedDisplayTopology
 {
@@ -198,72 +200,156 @@ public sealed class HostedGuestPublisher
 
 public sealed class HostedDisplayDevice : IDisposable
 {
-    private readonly ManualResetEventSlim ready = new ManualResetEventSlim();
-    private readonly Created callback;
-    private IntPtr handle;
+    private const uint DifRegisterDevice = 0x19;
+    private const uint SpdrpHardwareId = 1;
+    private const uint SpditCompatDriver = 2;
+    private const uint DiEnumSingleInf = 0x00010000;
+    private const uint DiQuietInstall = 0x00800000;
+    private const uint DiAllowExcludedDrivers = 0x00000800;
+    private const uint DiidNoFinishInstallUi = 2;
+    private const uint LocatePhantom = 1;
+    private const uint CrNoSuchDevnode = 0x0D;
+    private const int ErrorNoMoreItems = 259;
+    private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+    private static readonly Guid DisplayClass = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
+    public const string HardwareId = @"ROOT\MttVDD";
 
-    public HostedDisplayDevice() => callback = OnCreated;
+    private IntPtr devices = InvalidHandle;
+    private DeviceInfo device = new DeviceInfo { Size = (uint)Marshal.SizeOf<DeviceInfo>() };
 
-    public int? CreateResult { get; private set; }
-    public int? CallbackResult { get; private set; }
-    public string InstanceId { get; private set; } = "";
-    public bool HandleClosed { get; private set; }
-
-    public void Create(string instance)
+    public static bool IsAbsent(string instanceId)
     {
-        var hardwareIds = Marshal.StringToHGlobalUni("MttVDD\0");
+        uint result = CM_Locate_DevNodeW(out _, instanceId, LocatePhantom);
+        if (result == CrNoSuchDevnode) return true;
+        if (result == 0) return false;
+        throw new InvalidOperationException($"CM_Locate_DevNodeW returned CONFIGRET 0x{result:X8}.");
+    }
+
+    public void Register(string instanceId)
+    {
+        var displayClass = DisplayClass;
+        devices = SetupDiCreateDeviceInfoList(ref displayClass, IntPtr.Zero);
+        Require(devices != InvalidHandle, nameof(SetupDiCreateDeviceInfoList));
+        bool previous = SetupSetNonInteractiveMode(true);
         try
         {
-            var info = new CreateInfo
-            {
-                Size = (uint)Marshal.SizeOf<CreateInfo>(), Instance = instance, HardwareIds = hardwareIds,
-                Flags = 0x01 | 0x02 | 0x08, Description = "NCD-031 hosted topology probe",
-            };
-            CreateResult = SwDeviceCreate("NcdTopology", @"HTREE\ROOT\0", ref info, 0,
-                IntPtr.Zero, callback, IntPtr.Zero, out handle);
+            Require(SetupDiCreateDeviceInfoW(devices, instanceId, ref displayClass, null,
+                IntPtr.Zero, 0, ref device), nameof(SetupDiCreateDeviceInfoW));
+            var hardwareIds = Encoding.Unicode.GetBytes(HardwareId + "\0\0");
+            Require(SetupDiSetDeviceRegistryPropertyW(devices, ref device, SpdrpHardwareId,
+                hardwareIds, (uint)hardwareIds.Length), nameof(SetupDiSetDeviceRegistryPropertyW));
+            Require(SetupDiCallClassInstaller(DifRegisterDevice, devices, ref device), "DIF_REGISTERDEVICE");
         }
         finally
         {
-            Marshal.FreeHGlobal(hardwareIds);
+            SetupSetNonInteractiveMode(previous);
         }
     }
 
-    public bool WaitForCallback(int milliseconds) => ready.Wait(milliseconds);
+    public bool Bind(string publishedInfPath)
+    {
+        bool previous = SetupSetNonInteractiveMode(true);
+        try
+        {
+            var options = new DeviceInstallParams { Size = (uint)Marshal.SizeOf<DeviceInstallParams>() };
+            Require(SetupDiGetDeviceInstallParamsW(devices, ref device, ref options), nameof(SetupDiGetDeviceInstallParamsW));
+            options.Flags |= DiEnumSingleInf | DiQuietInstall;
+            options.FlagsEx |= DiAllowExcludedDrivers;
+            options.DriverPath = publishedInfPath;
+            Require(SetupDiSetDeviceInstallParamsW(devices, ref device, ref options), nameof(SetupDiSetDeviceInstallParamsW));
+            Require(SetupDiBuildDriverInfoList(devices, ref device, SpditCompatDriver), nameof(SetupDiBuildDriverInfoList));
+            var driver = new DriverInfo { Size = (uint)Marshal.SizeOf<DriverInfo>() };
+            Require(SetupDiEnumDriverInfoW(devices, ref device, SpditCompatDriver, 0, ref driver), nameof(SetupDiEnumDriverInfoW));
+            var extra = new DriverInfo { Size = driver.Size };
+            if (SetupDiEnumDriverInfoW(devices, ref device, SpditCompatDriver, 1, ref extra))
+                throw new InvalidOperationException("The owned INF exposed multiple compatible driver nodes.");
+            int error = Marshal.GetLastWin32Error();
+            if (error != ErrorNoMoreItems)
+                throw new Win32Exception(error, "SetupDiEnumDriverInfoW could not establish a unique driver node.");
+            Require(DiInstallDevice(IntPtr.Zero, devices, ref device, ref driver, DiidNoFinishInstallUi,
+                out bool needsReboot), nameof(DiInstallDevice));
+            return needsReboot;
+        }
+        finally
+        {
+            SetupSetNonInteractiveMode(previous);
+        }
+    }
 
     public void Dispose()
     {
-        if (handle != IntPtr.Zero)
+        if (devices != InvalidHandle)
         {
-            SwDeviceClose(handle);
-            handle = IntPtr.Zero;
-            HandleClosed = true;
+            var ownedSet = devices;
+            devices = InvalidHandle;
+            Require(SetupDiDestroyDeviceInfoList(ownedSet), nameof(SetupDiDestroyDeviceInfoList));
         }
-        ready.Dispose();
     }
 
-    private void OnCreated(IntPtr device, int result, IntPtr data, IntPtr instanceId)
+    private static void Require(bool succeeded, string operation)
     {
-        CallbackResult = result;
-        InstanceId = Marshal.PtrToStringUni(instanceId) ?? "";
-        ready.Set();
+        if (!succeeded)
+        {
+            int error = Marshal.GetLastWin32Error();
+            throw new Win32Exception(error, $"{operation} failed (0x{error:X8}).");
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceInfo
+    {
+        public uint Size;
+        public Guid ClassGuid;
+        public uint DevInst;
+        public IntPtr Reserved;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct CreateInfo
+    private struct DeviceInstallParams
     {
-        public uint Size;
-        [MarshalAs(UnmanagedType.LPWStr)] public string Instance;
-        public IntPtr HardwareIds, CompatibleIds, Container;
-        public uint Flags;
-        [MarshalAs(UnmanagedType.LPWStr)] public string Description;
-        public IntPtr Location, Security;
+        public uint Size, Flags, FlagsEx;
+        public IntPtr Parent, InstallMessageHandler, Context, FileQueue, ClassInstallReserved;
+        public uint Reserved;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string DriverPath;
     }
 
-    private delegate void Created(IntPtr device, int result, IntPtr data, IntPtr instanceId);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DriverInfo
+    {
+        public uint Size, Type;
+        public IntPtr Reserved;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Description;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Manufacturer;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Provider;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Date;
+        public ulong Version;
+    }
 
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern int SwDeviceCreate(string enumerator, string parent, ref CreateInfo info,
-        uint propertyCount, IntPtr properties, Created callback, IntPtr context, out IntPtr device);
-    [DllImport("cfgmgr32.dll")]
-    private static extern void SwDeviceClose(IntPtr device);
+    private static extern uint CM_Locate_DevNodeW(out uint devInst, string instanceId, uint flags);
+    [DllImport("setupapi.dll", ExactSpelling = true)]
+    private static extern bool SetupSetNonInteractiveMode(bool nonInteractive);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid classGuid, IntPtr parent);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiCreateDeviceInfoW(IntPtr set, string instanceId, ref Guid classGuid,
+        string description, IntPtr parent, uint flags, ref DeviceInfo device);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiCallClassInstaller(uint installFunction, IntPtr set, ref DeviceInfo device);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiSetDeviceRegistryPropertyW(IntPtr set, ref DeviceInfo device, uint property,
+        byte[] value, uint size);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiGetDeviceInstallParamsW(IntPtr set, ref DeviceInfo device, ref DeviceInstallParams options);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiSetDeviceInstallParamsW(IntPtr set, ref DeviceInfo device, ref DeviceInstallParams options);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiBuildDriverInfoList(IntPtr set, ref DeviceInfo device, uint type);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiEnumDriverInfoW(IntPtr set, ref DeviceInfo device, uint type, uint index, ref DriverInfo driver);
+    [DllImport("newdev.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool DiInstallDevice(IntPtr parent, IntPtr set, ref DeviceInfo device, ref DriverInfo driver,
+        uint flags, [MarshalAs(UnmanagedType.Bool)] out bool needsReboot);
+    [DllImport("setupapi.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
 }
