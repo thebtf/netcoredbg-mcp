@@ -127,6 +127,7 @@ on:
             smoke-probe-guard,
             smoke-package-assembled,
             smoke-package-file-effects,
+            smoke-file-open-clock,
             smoke-fixture-restore,
             smoke-fixture-restore-v2,
             smoke-state-matrix,
@@ -1482,6 +1483,40 @@ jobs:
         if: ${{ !cancelled() && steps.package-controls.outcome == 'failure' }}
         shell: bash
         run: exit 1
+
+  smoke-file-open-clock:
+    name: Owned file-open clock / Windows
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-open-clock' && inputs.mode == 'diagnostic'
+    runs-on: windows-2025
+    timeout-minutes: 8
+    env:
+      NCD044_FILE_OPEN_CLOCK: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Calibrate exact owned file-create events without running the product
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a disposable hosted worker.' }
+          $bin = Join-Path $env:RUNNER_TEMP "ncd044-clock-bin-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          dotnet publish tests/fixtures/HostedFileOpenClock/HostedFileOpenClock.csproj -c Release -o $bin
+          python -m tests.native_file_open_clock (Join-Path $bin 'HostedFileOpenClock.exe')
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-NCD-044-file-open-clock-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd044-open-clock-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
 
   smoke-assembled-diagnostic:
     name: ${{ inputs.scope == 'qualification' && 'NCD-044' || inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}
