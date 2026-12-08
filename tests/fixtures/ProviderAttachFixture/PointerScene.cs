@@ -33,6 +33,7 @@ internal sealed class PointerScene
     private GroupBox? _childParent;
     private int _independentChildClicks;
     private string? _providerForegroundHwnd;
+    private uint? _providerActivationTick;
     private int _menusOpened;
     private int _doubleClicks;
     private ContextMenu? _menu;
@@ -113,6 +114,8 @@ internal sealed class PointerScene
             {
                 _ = window.Activate();
                 _providerForegroundHwnd = DiscoveryContract.HandleText(GetForegroundWindow());
+                if (Environment.GetEnvironmentVariable("NCD031_FOREGROUND_ORDER") == "1")
+                    _providerActivationTick = unchecked((uint)Environment.TickCount64);
             };
         _hwnd = new WindowInteropHelper(window).Handle;
         var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
@@ -221,6 +224,7 @@ internal sealed class PointerScene
                 parent.InputHitTest(new Point(parent.ActualWidth / 2, parent.ActualHeight / 2)) is DependencyObject hit &&
                 (hit == child || child.IsAncestorOf(hit)),
             ["providerForegroundHwnd"] = _providerForegroundHwnd,
+            ["providerActivationTick"] = _providerActivationTick,
             ["nonInvokeName"] = _nonInvoke is null ? null : AutomationProperties.GetName(_nonInvoke),
             ["nonInvokePoint"] = _nonInvoke is { IsLoaded: true } receiver ? ControlPoint(receiver) : null,
             ["drag"] = _drag?.Snapshot(),

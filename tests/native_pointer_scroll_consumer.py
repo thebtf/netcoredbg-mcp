@@ -5,6 +5,7 @@ import json
 import os
 from functools import partial
 from math import isclose, isfinite
+from time import get_clock_info, monotonic_ns
 
 from .native_physical_click_consumer import DesktopWitness, SIGNATURE, require_no_delivery
 from .native_pointer_witness_check import command, delta
@@ -15,6 +16,7 @@ from .native_window_read_pair import run
 
 TOOL = 'ui_scroll'
 CONTROL = 'PointerScroll'
+FOREGROUND_ORDER = 'click-foreground-order'
 AXES = {
     'up': ('scrollOffset', 'scrollExtent', 'scrollViewport', -1),
     'down': ('scrollOffset', 'scrollExtent', 'scrollViewport', 1),
@@ -99,21 +101,48 @@ def require_window_name_observation(reply, main, pid):
             'the selected root Name was not observed as a distinct, descendant-free alias')
 
 
+def foreground_order(events, *, sent, received, activated, sampled, target, previous, final):
+    def offset(tick):
+        return (tick - sent) & 0xffffffff
+
+    require(all(type(tick) is int and 0 <= tick <= 0xffffffff for tick in (sent, received, activated, sampled)),
+            'foreground witness did not share the Windows tick clock')
+    end, reply, action = offset(sampled), offset(received), offset(activated)
+    require(0 <= reply <= end < 10_000 and 0 <= action <= end,
+            'activation or reply is outside the single request witness window')
+    transitions = [(hwnd, offset(tick)) for hwnd, tick in events if offset(tick) <= end]
+    arrivals = [index for index, (hwnd, _) in enumerate(transitions) if hwnd == target]
+    if any(hwnd not in (previous, target) for hwnd, _ in transitions):
+        outcome = 'foreign-foreground-change'
+    elif len(arrivals) > 1 and any(hwnd == previous for hwnd, _ in transitions[arrivals[0] + 1:arrivals[-1]]):
+        outcome = 'reactivated-after-restoration'
+    elif arrivals and transitions[arrivals[0]][1] > reply and action > reply:
+        outcome = 'first-activation-after-reply'
+    elif arrivals and final == previous:
+        outcome = 'observed-restoration'
+    else:
+        outcome = 'ordering-inconclusive'
+    return {'classification': outcome, 'sendTick': sent, 'replyTick': received, 'activationTick': activated,
+            'lastSampleTick': sampled, 'events': events, 'target': target, 'previous': previous, 'final': final}
+
+
 async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, remaining_only=False,
-                              window_name_only=False):
+                              window_name_only=False, foreground_order_only=False):
     require(framework == 'wpf' and side == 'candidate', 'wrong installed selector click cell')
     recorder = Recorder(framework, side, 'primary')
     decoy = DecoyOracle(decoy_dir)
     records, calls = [], []
     tool, receiver, scope = 'ui_click', 'PointerNonInvoke', 'PointerClickScope'
     with DesktopWitness() as desktop:
-        for stealth in ((False,) if remaining_only or window_name_only else (True, False)):
+        for stealth in ((True,) if foreground_order_only else (False,) if remaining_only or window_name_only else (True, False)):
             root = directory / 'flash' if stealth else directory
             root.mkdir(exist_ok=True)
             env = {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_SELECTOR_CLICK': '1',
                    'NATIVE_DISCOVERY_ORACLE_DIR': str(root)}
             if stealth:
                 env['NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND'] = '1'
+            if foreground_order_only:
+                env['NCD031_FOREGROUND_ORDER'] = '1'
             started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                                  'env': env, 'pre_build': False, 'stop_at_entry': False, 'stealth_mode': stealth})
             require(not started.error and started.body.get('success') is True, 'could not start the owned click fixture')
@@ -167,9 +196,34 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                     require(desktop.hit(point) == (cover, other['pid']), 'target point is not actually covered')
                 elif route != 'invoke':
                     require(desktop.hit(point) == (hwnd, pid), 'fixture point has the wrong recipient')
-                reply = await call(wire, tool, selector)
+                probe = foreground_order_only and label == 'stealth-provider'
+                fact = None
+                if probe:
+                    from .native_wpf_journey_consumer import foreground_observer
+
+                    require(get_clock_info('monotonic').implementation == 'GetTickCount64()',
+                            'qualification requires the configured Windows Python clock')
+
+                    def tick():
+                        return (monotonic_ns() // 1_000_000) & 0xffffffff
+
+                    with foreground_observer() as events:
+                        sent = tick()
+                        reply = await call(wire, tool, selector)
+                        received = tick()
+                        async with asyncio.timeout(3):
+                            while (after := await sample(label + '/after'))[counter] == before[counter]:
+                                pass
+                        await asyncio.sleep(.3)
+                        after = await sample(label + '/settled')
+                        sampled = tick()
+                    fact = foreground_order(events, sent=sent, received=received, activated=after['providerActivationTick'],
+                                            sampled=sampled, target=hwnd, previous=foreground, final=int(after['foregroundHwnd']))
+                    witness_log(directory, 'foreground-order', fact, next_request=wire.next_id)
+                else:
+                    reply = await call(wire, tool, selector)
+                    after = await sample(label + '/after')
                 calls.append(reply)
-                after = await sample(label + '/after')
                 if label == 'selected-window-name' and reply.error:
                     route = None
                 if route:
@@ -203,7 +257,10 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                     if stealth:
                         expected['mode'] = 'stealth'
                     require(reply.body == expected, 'InvokePattern returned an unexpected route')
-                    rows = require_click_effect(before, after, True, foreground_restored=stealth)
+                    rows = require_click_effect(before, after, True, foreground_restored=stealth and not probe)
+                    if fact is not None:
+                        require(int(after['providerForegroundHwnd']) == hwnd, 'the original provider never activated its own HWND')
+                        receiver_evidence['foregroundOrder'] = fact
                     require_stationary_pointer(other['pointer'], other_after['pointer'])
                 elif route:
                     rows = delta(before, after)
@@ -234,7 +291,8 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                                 (row['screenX'], row['screenY']) == (point['x'], point['y'])
                                 for row in rows if row['kind'] == 'move'), f'{label}: unexpected cursor input')
                     receiver_evidence.update(refusal=reply.error, rootName=selector['root_id'])
-                expected_front = foreground if stealth or route in (None, 'invoke') else hwnd
+                expected_front = int(after['foregroundHwnd']) if probe else (
+                    foreground if stealth or route in (None, 'invoke') else hwnd)
                 require(desktop.foreground() == int(after['foregroundHwnd']) == expected_front and not desktop.left_down(),
                         f'{label}: wrong final foreground or button state')
                 records.append({'case': label, 'route': route, 'point': point, 'dpi': after['dpi'],
@@ -389,7 +447,7 @@ if __name__ == '__main__':
     from .native_owned_drag_consumer import DRIFT_CASE
     from .native_owned_hover_consumer import CASE as HOVER_CASE
 
-    require(action in ('scroll', 'click', 'click-remaining', 'click-window-name', 'physical-click',
+    require(action in ('scroll', 'click', 'click-remaining', 'click-window-name', FOREGROUND_ORDER, 'physical-click',
                        MINIMIZED_CLICK, CORRECTIVE_CASE, 'element-gestures', 'owned-drag', DRIFT_CASE, HOVER_CASE), 'unknown pointer provider case')
     if action in (MINIMIZED_CLICK, CORRECTIVE_CASE):
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'minimized click requires the installed primary route')
@@ -416,10 +474,10 @@ if __name__ == '__main__':
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'element gestures require the installed primary profile')
         run('NCD-031', TOOLS, element_gestures, candidate_slice='element-gestures')
-    elif action in ('click', 'click-remaining', 'click-window-name'):
+    elif action in ('click', 'click-remaining', 'click-window-name', FOREGROUND_ORDER):
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'selector click requires the installed primary profile')
         run('NCD-031', ('ui_click',), partial(owned_click_journey, remaining_only=action == 'click-remaining',
-            window_name_only=action == 'click-window-name'), candidate_slice=action)
+            window_name_only=action == 'click-window-name', foreground_order_only=action == FOREGROUND_ORDER), candidate_slice=action)
     else:
         run('NCD-031', (TOOL,), partial(journey, profile='primary', action=action),
             fallback=partial(journey, profile='fallback', action=action))

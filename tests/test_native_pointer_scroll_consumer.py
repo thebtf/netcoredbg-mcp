@@ -11,7 +11,7 @@ from .native_window_discovery_consumer import ObservationError
 from .native_window_read_pair import candidate_reference_frameworks
 
 
-@pytest.mark.parametrize('case', ['click', 'click-remaining', 'click-window-name'])
+@pytest.mark.parametrize('case', ['click', 'click-remaining', 'click-window-name', consumer.FOREGROUND_ORDER])
 def test_selector_click_slice_is_native_primary_wpf_only(case):
     args = ('NCD-031', ('ui_click',), ('primary',), ('wpf',), case)
     assert candidate_reference_frameworks(*args, None) == ()
@@ -131,6 +131,25 @@ def test_stealth_provider_observer_requires_observed_activation_and_restoration(
                   {'foregroundHwnd': '77'}, {'foregroundHwnd': '99'}):
         with pytest.raises(ObservationError):
             require_click_effect(before, {**after, **wrong}, True, foreground_restored=True)
+
+
+@pytest.mark.parametrize(('events', 'activated', 'final', 'expected'), [
+    ([(77, 170)], 173, 77, 'first-activation-after-reply'),
+    ([(77, 110), (88, 131), (77, 172)], 173, 77, 'reactivated-after-restoration'),
+    ([(77, 110), (88, 131)], 110, 88, 'observed-restoration'),
+    ([(77, 150)], 150, 77, 'ordering-inconclusive'),
+    ([(77, 110), (32, 135), (77, 172)], 173, 77, 'foreign-foreground-change'),
+])
+def test_foreground_order_distinguishes_late_activation_from_restoration(events, activated, final, expected):
+    assert consumer.foreground_order(events, sent=100, received=150, activated=activated, sampled=450,
+                                     target=77, previous=88, final=final)['classification'] == expected
+
+
+def test_foreground_order_keeps_short_windows_across_tick_rollover():
+    args = dict(sent=0xfffffffa, received=0, activated=15, sampled=60, target=77, previous=88, final=77)
+    assert consumer.foreground_order([(77, 15)], **args)['classification'] == 'first-activation-after-reply'
+    with pytest.raises(ObservationError, match='outside'):
+        consumer.foreground_order([(77, 15)], **{**args, 'activated': 0xfffffff0})
 
 
 def test_provider_click_requires_one_activation_without_pointer_input():
