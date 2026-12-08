@@ -325,23 +325,27 @@ permissions:
 
 jobs:
   child-session-readiness:
-    name: Read-only child session readiness / windows-x64
+    name: Child session route / windows-x64
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'child-session-readiness' && inputs.mode == 'preflight'
     runs-on: windows-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Read child session status without connecting
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+      - name: Establish and retire one documented child session
         shell: pwsh
         run: ./tests/Invoke-HostedChildSessionReadiness.ps1
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ncd-032-child-session-readiness-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/child-session-readiness.json
+          path: ${{ runner.temp }}/child-session-readiness
           if-no-files-found: error
 
   console-qualification:
