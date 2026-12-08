@@ -185,13 +185,13 @@ internal sealed class LegacyRuntimeSmokeFacade
     {
         if (arguments.TryGetValue("agent_mode", out var mode) && mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return Invalid("agent_mode must be a boolean");
-        if (mode.ValueKind == JsonValueKind.True) return Blocked("Native agent_mode guidance is not yet supported.");
         if (!Number(arguments, "timeout_ms", 1000, 30000, out var timeout) ||
             !Number(arguments, "poll_interval_ms", 100, 30000, out var interval) ||
             !Number(arguments, "after_cursor", 0, int.MaxValue, out var cursor) ||
             !Number(arguments, "event_limit", 50, 128, out var limit))
             return Invalid("wait arguments must be non-negative integers within native limits");
-        return await _runs.WaitForResultAsync(runId, owner, timeout, interval, cursor, limit, cancellationToken).ConfigureAwait(false);
+        var bundle = await _runs.WaitForResultAsync(runId, owner, timeout, interval, cursor, limit, cancellationToken).ConfigureAwait(false);
+        return mode.ValueKind == JsonValueKind.True ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(bundle, wait: true) : bundle;
     }
 
     internal Task<JsonObject> StopAsync(string runId, string? owner, CancellationToken cancellationToken) => _runs.StopAsync(runId, owner, cancellationToken);

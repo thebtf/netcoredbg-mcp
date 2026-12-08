@@ -14,6 +14,7 @@ internal static class LegacyRuntimeSmokeAgentGuidance
     private const string Cleanup = "runtime_smoke_cleanup_contract";
     private const string MarkCursor = "runtime_smoke_mark_event_cursor";
     private const string GetDelta = "runtime_smoke_get_event_delta";
+    private const string Wait = "runtime_smoke_wait_for_result";
 
     internal static void ApplyAdmission(string tool, IReadOnlyDictionary<string, JsonElement> arguments, JsonObject data)
     {
@@ -59,7 +60,7 @@ internal static class LegacyRuntimeSmokeAgentGuidance
         });
     }
 
-    internal static JsonObject ApplyLifecycleObservation(JsonObject data)
+    internal static JsonObject ApplyLifecycleObservation(JsonObject data, bool wait = false)
     {
         var window = data["event_cursor"]!.AsObject();
         bool found = window["oldest_cursor"] is not null;
@@ -94,8 +95,18 @@ internal static class LegacyRuntimeSmokeAgentGuidance
             cursor["after_cursor"] = next;
             cursor["next_cursor"] = next;
         }
-        var arguments = new JsonObject { ["cursor"] = cursor.DeepClone(), ["agent_mode"] = true, ["event_limit"] = EventLimit };
-        data["agent_mode"] = Compact(GetDelta, arguments, cursor.Parent is null ? cursor : (JsonObject)cursor.DeepClone(), metrics);
+        if (wait && final && data["contaminated"]?.GetValue<bool>() == true && Text(data["cleanup_contract"]?["next_action"]) == Cleanup)
+        {
+            data["agent_mode"] = Compact(Cleanup, new JsonObject(), cursor.Parent is null ? cursor : (JsonObject)cursor.DeepClone(), metrics);
+            return data;
+        }
+        bool waiting = wait && !final && (window["sources"]?["app_diagnostics"]?["entry_count"]?.GetValue<int>() ?? 0) == 0;
+        var arguments = waiting ? new JsonObject
+        {
+            ["run_id"] = cursor["run_id"]!.GetValue<string>(), ["after_cursor"] = next,
+            ["agent_mode"] = true, ["event_limit"] = EventLimit, ["timeout_ms"] = 5000, ["poll_interval_ms"] = 500,
+        } : new JsonObject { ["cursor"] = cursor.DeepClone(), ["agent_mode"] = true, ["event_limit"] = EventLimit };
+        data["agent_mode"] = Compact(waiting ? Wait : GetDelta, arguments, cursor.Parent is null ? cursor : (JsonObject)cursor.DeepClone(), metrics);
         return data;
     }
 

@@ -109,6 +109,7 @@ internal sealed class LegacyRuntimeSmokeRuns
     private const int StopTimeoutMs = 5000;
     private readonly Func<JsonObject, CancellationToken, Task<JsonObject>> _runner;
     private readonly LinuxFileObservationOwnership _fileOwnership;
+    private readonly TimeProvider _clock = TimeProvider.System;
     private readonly object _gate = new();
     private readonly Dictionary<string, Run> _runs = new(StringComparer.Ordinal);
     private readonly Queue<string> _completed = new();
@@ -119,6 +120,8 @@ internal sealed class LegacyRuntimeSmokeRuns
     private bool _directCleanupUnconfirmed;
 
     internal LegacyRuntimeSmokeRuns() : this(LegacyRuntimeSmokeFileRunner.RunAsync, LinuxFileObservationOwnership.Shared) { }
+
+    internal LegacyRuntimeSmokeRuns(TimeProvider clock) : this() => _clock = clock;
 
     internal LegacyRuntimeSmokeRuns(Func<JsonObject, CancellationToken, Task<JsonObject>> runner, LinuxFileObservationOwnership fileOwnership)
     {
@@ -418,26 +421,27 @@ internal sealed class LegacyRuntimeSmokeRuns
         if (run is null)
             return MissingBundle(runId, afterCursor, eventLimit);
 
-        bool timedOut = false;
-        try
+        var started = _clock.GetTimestamp();
+        var timeout = TimeSpan.FromMilliseconds(timeoutMs);
+        var interval = TimeSpan.FromMilliseconds(Math.Max(1, pollIntervalMs));
+        while (true)
         {
-            await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(Math.Max(0, timeoutMs)), cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            timedOut = true;
-        }
-
-        lock (_gate)
-        {
-            JsonObject bundle = Bundle(run, afterCursor, eventLimit);
-            if (timedOut && run.Result is null)
+            cancellationToken.ThrowIfCancellationRequested();
+            JsonObject bundle;
+            lock (_gate)
+            {
+                bundle = Bundle(run, afterCursor, eventLimit);
+                if (run.Result is not null) return bundle;
+            }
+            var remaining = timeout - _clock.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero)
             {
                 bundle["status"] = "BLOCKED";
                 bundle["reason"] = "runtime smoke wait timed out";
-                bundle["next_step"] = "Poll again with runtime_smoke_wait_for_result or increase timeout_ms.";
+                bundle["next_step"] = "Poll again with runtime_smoke_evidence_bundle or increase timeout_ms.";
+                return bundle;
             }
-            return bundle;
+            await Task.Delay(remaining < interval ? remaining : interval, _clock, cancellationToken).ConfigureAwait(false);
         }
     }
 
