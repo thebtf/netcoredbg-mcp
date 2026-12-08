@@ -1011,6 +1011,13 @@ internal static class LegacyRuntimeSmokeFileRunner
                                     }
                                 }
                             }
+                            if (kind == "app_diagnostics" && effect?.DiagnosticProgress is { } complete)
+                            {
+                                var row = DiagnosticRow(probe, afterPhase, Text(observation["status"]));
+                                foreach (var key in new[] { "reason", "value", "evidence_ref" })
+                                    if (observation.ContainsKey(key)) row[key] = Compact(observation[key]);
+                                complete(row);
+                            }
                             return observation;
                         }
 
@@ -1029,13 +1036,6 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 else observation = await ObserveLeafAsync(probe, afterPhase).ConfigureAwait(false);
                                 observation["path"] = path;
                                 results.Add(observation);
-                                if (effect?.DiagnosticProgress is { } publish && Text(probe["kind"]) == "app_diagnostics")
-                                {
-                                    var row = DiagnosticRow(probe, afterPhase, Text(observation["status"]));
-                                    foreach (var key in new[] { "reason", "value", "evidence_ref" })
-                                        if (observation.ContainsKey(key)) row[key] = Compact(observation[key]);
-                                    publish(row);
-                                }
                                 unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
                                 if (unknownEffect) unknownReason = Text(observation["reason"]);
                                 cancellationToken.ThrowIfCancellationRequested();
