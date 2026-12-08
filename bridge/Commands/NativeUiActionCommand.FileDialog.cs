@@ -74,6 +74,7 @@ internal sealed partial class NativeUiActionCommand
             if (usesNativeEdit && !ShellFileNameEditHolds(target, pid))
                 return DialogTargetRefusal("file-dialog-native-filename-edit");
 
+            var fileName = NativeUiActionContract.FormatDialogFileName(path);
             attempted = true;
             if (usesNativeEdit)
             {
@@ -84,12 +85,12 @@ internal sealed partial class NativeUiActionCommand
                         flags, DialogEditTimeoutMs, out _) == IntPtr.Zero ||
                     !FileDialogControlsHold(before, target, windows, pid, _hwnd, _request.AcceptButton!) || !OwnerHolds(root) ||
                     !DialogHasNoCompetitors(_hwnd, target.Hwnd) || !ShellFileNameEditHolds(target, pid) ||
-                    FileDialogSendText(target.Field.Hwnd, DialogEmReplaceSel, UIntPtr.Zero, path,
+                    FileDialogSendText(target.Field.Hwnd, DialogEmReplaceSel, UIntPtr.Zero, fileName,
                         flags, DialogEditTimeoutMs, out _) == IntPtr.Zero)
                     return Unknown();
             }
             else
-                before.Value.SetValue(path);
+                before.Value.SetValue(fileName);
 
             if (!NativeUiInvokeCommand.IsProcessWindowCurrent(_process, _processIdentity, _hwnd))
                 return Unknown();
@@ -99,8 +100,8 @@ internal sealed partial class NativeUiActionCommand
                 ResolveFileDialog(windows, pid, _hwnd, _request.AcceptButton!, out var after) is not null ||
                 after is null || !IsEnabledDialogControl(after.Button) || !DialogHasNoCompetitors(_hwnd, target.Hwnd) ||
                 !FileDialogControlsHold(after, target, windows, pid, _hwnd, _request.AcceptButton!) || !OwnerHolds(currentOwner) ||
-                (usesNativeEdit && (!ShellFileNameEditHolds(target, pid) || !ShellFileNameTextMatches(target.Field.Hwnd, path))) ||
-                !after.Value.Value.TryGetValue(out var observed) || !RepresentsRequestedDialogPath(path, observed) ||
+                (usesNativeEdit && (!ShellFileNameEditHolds(target, pid) || !ShellFileNameTextMatches(target.Field.Hwnd, fileName))) ||
+                !after.Value.Value.TryGetValue(out var observed) || !RepresentsRequestedDialogPath(fileName, observed) ||
                 !DialogHasNoCompetitors(_hwnd, target.Hwnd) ||
                 !FileDialogControlsHold(after, target, windows, pid, _hwnd, _request.AcceptButton!) || !OwnerHolds(currentOwner) ||
                 (usesNativeEdit && !ShellFileNameEditHolds(target, pid)) ||

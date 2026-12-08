@@ -37,6 +37,9 @@ internal sealed class FileDialogScene
     private readonly DispatcherTimer _timer;
 
     private FileStream? _input;
+    private LiteralPromptOpenFile? _literalInput;
+    private bool _useLiteralInput;
+    private string? _literalInputSha256;
     private long _sequence;
     private long _generation;
     private long? _openSeq;
@@ -95,6 +98,8 @@ internal sealed class FileDialogScene
             _input.Flush();
             using var initial = new FileStream(Path.Combine(_directory, FileDialogContract.InitialFile),
                 FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+            if (!decoy && Environment.GetEnvironmentVariable(LiteralPromptOpenFile.NonceVariable) is { } nonce)
+                _literalInput = LiteralPromptOpenFile.Attach(nonce, scratch);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -207,7 +212,10 @@ internal sealed class FileDialogScene
         _closeSeq = null;
         _kind = command.Action == FileDialogContract.Save ? "save" : "open";
         _cancelPendingOpen = command.Action == FileDialogContract.VetoOpen;
-        _expectedPath = _kind == "open" ? _inputPath : _outputPath;
+        _useLiteralInput = _literalInput is not null && _alternateOwner is null &&
+            command.Action == FileDialogContract.Open;
+        _literalInputSha256 = null;
+        _expectedPath = _useLiteralInput ? LiteralPromptOpenFile.Path : _kind == "open" ? _inputPath : _outputPath;
         _dialogHandle = IntPtr.Zero;
         _dialogVisible = false;
         _dialogResult = null;
@@ -237,10 +245,16 @@ internal sealed class FileDialogScene
             FileDialog dialog = _kind == "open"
                 ? new OpenFileDialog()
                 : new SaveFileDialog { CreateTestFile = false, OverwritePrompt = false };
+            var navigationRoot = _directory;
+            if (_useLiteralInput)
+            {
+                _literalInput!.ValidatePath();
+                navigationRoot = Path.GetDirectoryName(LiteralPromptOpenFile.Path)!;
+            }
             dialog.Title = FileDialogContract.Title;
-            dialog.InitialDirectory = _directory;
-            dialog.DefaultDirectory = _directory;
-            dialog.RootDirectory = _directory;
+            dialog.InitialDirectory = navigationRoot;
+            dialog.DefaultDirectory = navigationRoot;
+            dialog.RootDirectory = navigationRoot;
             dialog.FileName = FileDialogContract.InitialFile;
             dialog.AddToRecent = false;
             dialog.AddExtension = false;
@@ -288,7 +302,11 @@ internal sealed class FileDialogScene
             if (!IsOrdinaryDirectory(_scratch) || !IsOrdinaryDirectory(_directory))
                 throw new IOException("The fixture scratch directory changed.");
 
-            if (_kind == "open")
+            if (_useLiteralInput)
+            {
+                (_markerRead, _literalInputSha256) = _literalInput!.Read(accepted);
+            }
+            else if (_kind == "open")
             {
                 _input!.Position = 0;
                 using var reader = new StreamReader(_input, Encoding.UTF8, leaveOpen: true);
@@ -436,6 +454,11 @@ internal sealed class FileDialogScene
             ["commandError"] = _commandError,
             ["error"] = _error,
         };
+        if (_useLiteralInput)
+        {
+            observation["literalFileIdentity"] = _literalInput!.Identity;
+            observation["literalReadSha256"] = _literalInputSha256;
+        }
         if (_alternateOwner is not null)
         {
             using var process = Process.GetCurrentProcess();

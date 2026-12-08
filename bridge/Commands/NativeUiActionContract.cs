@@ -469,12 +469,14 @@ internal static class NativeUiActionContract
         return null;
     }
 
+    internal static string FormatDialogFileName(string path) => path.Replace('/', '\\');
+
     private static bool IsDialogFilePath(string path)
     {
         var extended = path.StartsWith(@"\\?\", StringComparison.Ordinal);
         if (extended && path.Contains('/')) return false;
         const char separatorChar = '\\';
-        var normalized = extended ? path : path.Replace('/', separatorChar);
+        var normalized = FormatDialogFileName(path);
         ReadOnlySpan<char> name = normalized.AsSpan(extended ? 4 : 0);
         var unc = extended ? name.StartsWith(@"UNC\", StringComparison.OrdinalIgnoreCase) : name.StartsWith(@"\\");
         if (unc)
