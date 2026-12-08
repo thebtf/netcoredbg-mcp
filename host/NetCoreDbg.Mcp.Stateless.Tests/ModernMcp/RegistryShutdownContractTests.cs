@@ -7459,8 +7459,7 @@ public sealed class RegistryShutdownContractTests
     [Theory]
     [InlineData("sources")]
     [InlineData("sources-agent")]
-    [InlineData("mark-agent")]
-    public async Task LegacyRuntimeSmoke_UnsupportedCursorSourcesAndAgentModeAreRejected(string unsupported)
+    public async Task LegacyRuntimeSmoke_InvalidSourceCursorIsRejected(string unsupported)
     {
         if (!OperatingSystem.IsWindows()) return;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration());
@@ -7474,16 +7473,9 @@ public sealed class RegistryShutdownContractTests
             new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 }, "unsupported-events-wait").WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.True(waited["data"]?["final"]?.GetValue<bool>());
         var cursor = new JsonObject { ["run_id"] = runId, ["after_cursor"] = 0 };
-        if (unsupported is "sources" or "sources-agent")
-            cursor["sources"] = new JsonObject { ["debug_output"] = new JsonObject { ["after_sequence"] = 0 } };
-        var tool = unsupported switch
-        {
-            "mark-agent" => "runtime_smoke_mark_event_cursor",
-            _ => "runtime_smoke_get_event_delta",
-        };
-        var arguments = tool == "runtime_smoke_get_event_delta" ? new JsonObject { ["cursor"] = cursor } : new JsonObject { ["run_id"] = runId };
-        if (unsupported != "sources") arguments["agent_mode"] = true;
-        var response = Content(await harness.CallLegacyAsync(tool, arguments, "unsupported-events"));
+        cursor["sources"] = new JsonObject { ["debug_output"] = new JsonObject { ["after_sequence"] = 0 } };
+        var arguments = new JsonObject { ["cursor"] = cursor, ["agent_mode"] = unsupported == "sources-agent" };
+        var response = Content(await harness.CallLegacyAsync("runtime_smoke_get_event_delta", arguments, "unsupported-events"));
         Assert.Contains(response["data"]?["status"]?.GetValue<string>(), new[] { "BLOCKED", "INVALID_SETUP" });
         Assert.Null(response["data"]?["events"]);
         Assert.Empty(await harness.Fixture.ReadTranscriptAsync());

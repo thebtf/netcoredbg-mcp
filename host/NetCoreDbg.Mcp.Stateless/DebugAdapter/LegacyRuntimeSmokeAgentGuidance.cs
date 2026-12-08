@@ -60,6 +60,21 @@ internal static class LegacyRuntimeSmokeAgentGuidance
         });
     }
 
+    internal static JsonObject ApplyCursorMark(JsonObject data)
+    {
+        if (data["cursor"] is not JsonObject cursor) return ApplyLifecycleObservation(data);
+        var marked = (JsonObject)cursor.DeepClone();
+        var arguments = new JsonObject { ["cursor"] = cursor.DeepClone(), ["agent_mode"] = true, ["event_limit"] = EventLimit };
+        const string reason = "source evidence is absent";
+        data["agent_mode"] = Compact(GetDelta, arguments, marked, new JsonObject
+        {
+            ["time_to_verdict_ms"] = NoData(reason), ["retry_count"] = NoData(reason),
+            ["evidence_completeness"] = NoData(reason), ["wrong_target_prevention"] = NoData(reason),
+            ["focus_foreground_checks"] = NoData(reason),
+        });
+        return data;
+    }
+
     internal static JsonObject ApplyLifecycleObservation(JsonObject data, bool wait = false)
     {
         var window = data["event_cursor"]!.AsObject();

@@ -55,6 +55,10 @@ internal readonly record struct LegacySmokeOutputCursor(LegacySmokeDebuggerOrigi
     };
 }
 
+internal readonly record struct LegacySmokeTraceCursor(LegacySmokeDebuggerOrigin Origin, long AfterSequence, JsonElement Token);
+internal readonly record struct LegacySmokeTraceSource(LegacySmokeDebuggerOrigin Origin,
+    Func<LegacySmokeTraceCursor?, int, (JsonObject Cursor, JsonObject? Delta)> Read);
+
 internal readonly record struct LegacySmokeDiagnosticCursor(int AfterIndex, int EntryCount)
 {
     internal JsonObject Token() => new() { ["after_index"] = AfterIndex, ["entry_count"] = EntryCount };
@@ -374,7 +378,8 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    public JsonObject MarkEventCursor(string runId, string? owner, LegacySmokeOutputSource? output = null, bool includeDiagnostics = false)
+    public JsonObject MarkEventCursor(string runId, string? owner, LegacySmokeOutputSource? output = null, bool includeDiagnostics = false,
+        LegacySmokeTraceSource? trace = null)
     {
         lock (_gate)
         {
@@ -383,6 +388,13 @@ internal sealed class LegacyRuntimeSmokeRuns
             var cursor = Cursor(run, run.Events.Count);
             if (output is { } source && source.Origin == run.Effect?.CursorOrigin)
                 cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(source.Origin, source.Buffer.MarkDelta()).Token() };
+            if (trace is { } traceSource && traceSource.Origin == run.Effect?.CursorOrigin)
+            {
+                var sources = (JsonObject)(cursor["sources"] ??= new JsonObject());
+                var (mark, _) = traceSource.Read(null, 0);
+                mark["session"] = traceSource.Origin.Token();
+                sources["trace_source"] = mark;
+            }
             if (includeDiagnostics && DiagnosticMark(run, allowFinal: true) is { } diagnostic)
             {
                 var sources = (JsonObject)(cursor["sources"] ??= new JsonObject());
@@ -401,7 +413,8 @@ internal sealed class LegacyRuntimeSmokeRuns
     }
 
     public JsonObject GetEventDelta(string runId, string? owner, int afterCursor, int limit,
-        LegacySmokeOutputCursor? outputCursor = null, LegacySmokeOutputSource? outputSource = null, LegacySmokeDiagnosticCursor? diagnosticCursor = null)
+        LegacySmokeOutputCursor? outputCursor = null, LegacySmokeOutputSource? outputSource = null, LegacySmokeDiagnosticCursor? diagnosticCursor = null,
+        LegacySmokeTraceCursor? traceCursor = null, LegacySmokeTraceSource? traceSource = null)
     {
         lock (_gate)
         {
@@ -437,14 +450,7 @@ internal sealed class LegacyRuntimeSmokeRuns
                     {
                         ["sequence"] = entry.Sequence, ["category"] = entry.Category, ["variables_reference"] = entry.VariablesReference,
                     };
-                    int length = entry.Text.Length;
-                    if (length > 240) length = entry.Text.EnumerateRunes().Count();
-                    if (length <= 240) item["text"] = entry.Text;
-                    else
-                    {
-                        item["text_length"] = length;
-                        item["omitted_fields"] = new JsonArray("text");
-                    }
+                    LegacyRuntimeSmokeFileRunner.PutCompactText(item, "text", entry.Text);
                     entries.Add(item);
                 }
                 delta["source_deltas"] = new JsonObject
@@ -455,6 +461,27 @@ internal sealed class LegacyRuntimeSmokeRuns
                         ["limited"] = page.Available > limit, ["stale_cursor"] = page.Stale, ["dropped_count"] = page.Dropped,
                     }
                 };
+            }
+            if (traceCursor is { } trace)
+            {
+                var tokens = (JsonObject)(cursor["sources"] ??= new JsonObject());
+                var deltas = (JsonObject)(delta["source_deltas"] ??= new JsonObject());
+                if (traceSource is { } reader && reader.Origin == trace.Origin && trace.Origin == run.Effect?.CursorOrigin)
+                {
+                    var (next, page) = reader.Read(trace, limit);
+                    next["session"] = reader.Origin.Token();
+                    tokens["trace_source"] = next;
+                    deltas["trace_source"] = page;
+                }
+                else
+                {
+                    tokens["trace_source"] = JsonNode.Parse(trace.Token.GetRawText());
+                    deltas["trace_source"] = new JsonObject
+                    {
+                        ["entries"] = new JsonArray(), ["available"] = 0, ["limit"] = limit,
+                        ["limited"] = false, ["stale_cursor"] = true, ["dropped_count"] = 0, ["truncated"] = false,
+                    };
+                }
             }
             if (diagnosticCursor is { } diagnostic)
             {

@@ -2302,6 +2302,19 @@ internal static class LegacyRuntimeSmokeFileRunner
             : (null, double.Parse(text, CultureInfo.InvariantCulture));
     }
 
+    internal static void PutCompactText(JsonObject row, string key, string value)
+    {
+        int length = value.Length;
+        if (length > 240) length = value.EnumerateRunes().Count();
+        if (length <= 240) row[key] = value;
+        else
+        {
+            row[key + "_length"] = length;
+            var omitted = (JsonArray)(row["omitted_fields"] ??= new JsonArray());
+            omitted.Add(key);
+        }
+    }
+
     internal static JsonNode? Compact(JsonNode? value, int textLimit = 240, int listLimit = 8, bool omitTrees = false)
     {
         if (value is JsonObject obj)

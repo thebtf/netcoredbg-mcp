@@ -80,7 +80,7 @@ public sealed class DapOutputCursorTests
         var observe = facadeType.GetMethod("Observe", instance)!;
         JsonObject Request(string tool, object arguments, object source, string owner = "owner") =>
             (JsonObject)observe.Invoke(facade, [tool,
-                JsonSerializer.SerializeToElement(arguments).EnumerateObject().ToDictionary(p => p.Name, p => p.Value), owner, source])!;
+                JsonSerializer.SerializeToElement(arguments).EnumerateObject().ToDictionary(p => p.Name, p => p.Value), owner, source, null])!;
 
         var mark = Request("runtime_smoke_mark_event_cursor", new { run_id = runId, include_debug_output = true }, firstSource);
         var cursor = mark["cursor"];
