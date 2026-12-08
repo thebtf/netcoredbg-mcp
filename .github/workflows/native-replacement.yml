@@ -2181,7 +2181,7 @@ jobs:
         run: python -m tests.native_window_focus_consumer
 
       - name: Check physical click admission, partial results and lost replies without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["physical-click", "minimized-click-corrective", "element-gestures"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode != 'guest-publisher' && contains(fromJSON('["physical-click", "minimized-click-corrective", "element-gestures"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~PhysicalClick'

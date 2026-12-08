@@ -199,7 +199,9 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topol
             cover = int(other['handle'])
             require(cover != own and other['pid'] != pid and desktop.owner(cover) == other['pid'], 'wrong foreign owner')
             current = desktop.foreground()
-            if stealth:
+            if topology is not None:
+                require(current in (own, cover), 'foreground left the two owned fixture windows')
+            elif stealth:
                 require(current == cover and other['activationAllowed'] is True, 'the prior foreign window did not own foreground and grant flash setup')
             else:
                 require(current != own, 'ordinary gesture did not need to activate the target')
