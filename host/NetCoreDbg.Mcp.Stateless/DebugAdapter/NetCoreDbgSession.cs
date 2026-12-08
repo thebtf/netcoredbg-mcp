@@ -183,6 +183,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private TaskCompletionSource<bool>? _executionSettled;
     private long _legacyCallerTraceStopRevision = -1;
     private LegacyTraceStopEvidence? _legacyTraceStopEvidence;
+    private LegacyTraceExecution? _lateLegacyTraceExecution;
     private BreakpointUpdate? _activeBreakpointUpdate;
     private int _requestedBreakpointCount;
     private bool _breakpointUpdatesClosed;
@@ -2163,19 +2164,21 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal Task<DapContinueResult> ContinueForOptionalThreadAsync(int? threadId, CancellationToken cancellationToken,
         LegacyTraceExecution? legacyExecution = null, Action? onAcknowledged = null) =>
-        ContinueCoreAsync(threadId, cancellationToken, null, null, null, legacyExecution: legacyExecution, onAcknowledged: onAcknowledged);
+        ContinueCoreAsync(threadId, cancellationToken, null, null, null, legacyExecution: legacyExecution,
+            callerClassifiesTrace: legacyExecution is not null, onAcknowledged: onAcknowledged);
 
     internal Task<DapContinueResult> ContinueTracepointAsync(int threadId, string expectedContext,
         TaskCompletionSource<bool> admissionFinished, long breakpointRevision, CancellationToken cancellationToken,
-        LegacyTraceExecution? legacyExecution = null) =>
+        LegacyTraceExecution? legacyExecution, bool callerClassifiesTrace) =>
         ContinueCoreAsync(threadId, cancellationToken, expectedContext, admissionFinished, breakpointRevision,
-            legacyExecution: legacyExecution);
+            legacyExecution: legacyExecution, callerClassifiesTrace: callerClassifiesTrace);
 
     private sealed class QuickContinueVetoException : Exception { }
 
     private async Task<DapContinueResult> ContinueCoreAsync(int? threadId, CancellationToken cancellationToken,
         string? expectedContext, TaskCompletionSource<bool>? admissionFinished, long? breakpointRevision,
-        bool acknowledgementOnly = false, LegacyTraceExecution? legacyExecution = null, Action? onAcknowledged = null)
+        bool acknowledgementOnly = false, LegacyTraceExecution? legacyExecution = null,
+        bool callerClassifiesTrace = false, Action? onAcknowledged = null)
     {
         if (cancellationToken.IsCancellationRequested || !TryAdmitExecution())
         {
@@ -2206,7 +2209,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
 
                     selectedThreadId = resolved;
-                    active = new ContinueRecord(selectedThreadId, cancellationToken, onAcknowledged) { LegacyExecution = legacyExecution };
+                    active = new ContinueRecord(selectedThreadId, cancellationToken, onAcknowledged)
+                    { LegacyExecution = legacyExecution, CallerClassifiesTrace = callerClassifiesTrace };
                     if (acknowledgementOnly) { active.QuickPause = _quickPauseRecord; active.QuickContext = expectedContext; }
                     _activeContinue = active;
                     if (!acknowledgementOnly)
@@ -2348,6 +2352,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             _inspectionClosed = true;
             ClearCallStackEligibility();
             _inspectionContextId = null;
+        }
+        else if (acknowledged && result.Outcome == DapContinueOutcome.TimedOut)
+        {
+            // The acknowledgement settles the write, not the debugger execution.
+            _lateLegacyTraceExecution = active.LegacyExecution;
         }
 
         return result with { Acknowledged = acknowledged, RequiresDrain = requiresDrain };
@@ -3608,23 +3617,26 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
                 }
             }
-            stepOver?.MarkWriteStarted();
-            if (continueExecution?.QuickPause is { } quickPause)
+            if (stepOver is not null || continueExecution is not null)
             {
                 lock (_stateGate)
                 {
-                    if (!ReferenceEquals(_quickPauseRecord, quickPause) || _inspectionClosed || IsRetirementRequested
-                        || _state.Event != "stopped" || _state.CurrentThreadId != continueExecution.ThreadId
-                        || !HasStepOverAuthority(continueExecution.ThreadId)
-                        || !StringComparer.Ordinal.Equals(_inspectionContextId, continueExecution.QuickContext))
-                        throw new QuickContinueVetoException();
-                    _state = new DapSessionState(null, null, null);
-                    ClearCallStackEligibility();
-                    _inspectionContextId = null;
-                    continueExecution.MarkWriteStarted();
+                    if (continueExecution?.QuickPause is { } quickPause)
+                    {
+                        if (!ReferenceEquals(_quickPauseRecord, quickPause) || _inspectionClosed || IsRetirementRequested
+                            || _state.Event != "stopped" || _state.CurrentThreadId != continueExecution.ThreadId
+                            || !HasStepOverAuthority(continueExecution.ThreadId)
+                            || !StringComparer.Ordinal.Equals(_inspectionContextId, continueExecution.QuickContext))
+                            throw new QuickContinueVetoException();
+                        _state = new DapSessionState(null, null, null);
+                        ClearCallStackEligibility();
+                        _inspectionContextId = null;
+                    }
+                    _lateLegacyTraceExecution = null;
+                    stepOver?.MarkWriteStarted();
+                    continueExecution?.MarkWriteStarted();
                 }
             }
-            else continueExecution?.MarkWriteStarted();
             if (inspectionRequest is { Command: "setVariable" or "writeMemory" or "applyDeltas" } mutation)
             {
                 lock (_stateGate)
@@ -4957,8 +4969,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 if (reason == "step") _activityStepStops++;
                 _legacyTraceStopEvidence = null;
                 var traceExecution = _activeContinue is { Finalized: false, WriteStarted: true } continuing
-                    ? continuing.LegacyExecution : null;
-                if (_activeContinue is { Finalized: false, LegacyExecution: not null })
+                    ? continuing.LegacyExecution : _lateLegacyTraceExecution;
+                _lateLegacyTraceExecution = null;
+                if (_activeContinue is { Finalized: false, WriteStarted: true, CallerClassifiesTrace: true })
                     _legacyCallerTraceStopRevision = _activityStopped;
                 if (_activeContinue is { Finalized: false } continued)
                 {
@@ -5125,6 +5138,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _activePause?.ObserveTerminal(eventName, _state.ExitCode);
                 _activeStepOver?.ObserveTerminal(eventName, _state.ExitCode);
                 _activeContinue?.ObserveTerminal(eventName, _state.ExitCode);
+                _lateLegacyTraceExecution = null;
                 _legacyTermination?.TrySetResult(true);
                 _breakpointUpdatesClosed = true;
                 _activeBreakpointUpdate?.ObserveFailure(new InvalidDataException("The debug session terminated during breakpoint update."));
@@ -7220,6 +7234,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
         public int ThreadId { get; } = threadId;
         public LegacyTraceExecution? LegacyExecution { get; init; }
+        public bool CallerClassifiesTrace { get; init; }
         public PauseRecord? QuickPause { get; set; }
         public string? QuickContext { get; set; }
         public int RequestSequence => Volatile.Read(ref _requestSequence);

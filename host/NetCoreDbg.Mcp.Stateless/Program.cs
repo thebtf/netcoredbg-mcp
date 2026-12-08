@@ -3287,6 +3287,7 @@ internal static partial class Program
                             context = stopped.Context;
                             revision = _legacyTraceRevision;
                             stopEvidence = stopped.Evidence;
+                            if (!callerClassifies) execution = stopEvidence?.Execution;
                             _legacyTraceLastContext = context;
                             _legacyCompositeEvaluations++;
                             counted = true;
@@ -3439,7 +3440,8 @@ internal static partial class Program
                         {
                             var admitted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                             TraceProgress("trace-only-resume");
-                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision, operation, execution);
+                            continuation = session.ContinueTracepointAsync(threadId, context, admitted, observationRevision,
+                                operation, execution, callerClassifies);
                             await admitted.Task.ConfigureAwait(false);
                         }
                         finally { _legacyBreakpointGate.Release(); }
