@@ -176,6 +176,8 @@ internal sealed class LegacyRuntimeSmokeRuns
         internal readonly Queue<(JsonObject Entry, int Size)>? Diagnostics = diagnostics ? new() : null;
         internal int DiagnosticsCount;
         internal int DiagnosticsBytes;
+        internal bool StopTimedOut;
+        internal string? CleanupReason;
         internal string Status = "RUNNING";
         internal JsonObject? Result;
     }
@@ -523,11 +525,13 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (!active && workerRetained is null && !_directCleanupUnconfirmed && resetEvidence is not null &&
                 _cleanupUnconfirmed is Run recoverable && SameOwner(recoverable, owner) &&
                 recoverable.Effect?.EvaluationUnresolved != true && recoverable.Effect?.TracepointCleanupFailure is null &&
-                (recoverable.Effect?.ConfirmedFixtureCleanupRefusal == true || IsConfirmedRegistryRefusal(
-                    recoverable.Effect?.PlanCleanupEvidence ?? recoverable.Result?["cleanup"] as JsonObject)))
+                ((recoverable.StopTimedOut && Text(recoverable.Result?["cleanup"]?["status"]) == "PASS") ||
+                 recoverable.Effect?.ConfirmedFixtureCleanupRefusal == true || IsConfirmedRegistryRefusal(
+                     recoverable.Effect?.PlanCleanupEvidence ?? recoverable.Result?["cleanup"] as JsonObject)))
             {
                 resetEvidence();
                 _cleanupUnconfirmed = null;
+                recoverable.CleanupReason = null;
                 return new JsonObject
                 {
                     ["status"] = "PASS",
@@ -563,6 +567,12 @@ internal sealed class LegacyRuntimeSmokeRuns
             };
             if (_active is Run run && SameOwner(run, owner)) response["run_id"] = run.Id;
             else if (_cleanupUnconfirmed is Run failed && SameOwner(failed, owner)) response["run_id"] = failed.Id;
+            if (_cleanupUnconfirmed is { } pending && SameOwner(pending, owner) && pending.CleanupReason is { } pendingReason)
+            {
+                var contract = response["cleanup_contract"]!.AsObject();
+                contract["reason"] = pendingReason;
+                contract["next_action"] = "runtime_smoke_cleanup_contract";
+            }
             if (unconfirmed) response["next_step"] = "Inspect the failed runtime smoke result and close the native host after owned work drains; a new host does not prove previous cleanup.";
             return response;
         }
@@ -674,14 +684,28 @@ internal sealed class LegacyRuntimeSmokeRuns
             }
         }
         if (cancel) Cancel(run);
-        await WaitForStopAsync(run, cancellationToken).ConfigureAwait(false);
-        lock (_gate) return Payload(run);
+        bool observed = await WaitForStopAsync(run, cancellationToken).ConfigureAwait(false);
+        lock (_gate)
+        {
+            if (!observed && ReferenceEquals(_active, run) && run.Result is null && !run.StopTimedOut)
+            {
+                run.StopTimedOut = true;
+                run.CleanupReason = "runtime smoke stop timed out during cleanup";
+                _cleanupUnconfirmed = run;
+                AppendEvent(run, "stop_timeout", "runtime smoke stop is still cleaning up");
+            }
+            return Payload(run);
+        }
     }
 
-    private static async Task WaitForStopAsync(Execution run, CancellationToken cancellationToken)
+    private async Task<bool> WaitForStopAsync(Execution run, CancellationToken cancellationToken)
     {
-        try { await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false); }
-        catch (TimeoutException) { }
+        try
+        {
+            await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), _clock, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException) { return false; }
     }
 
     public async Task CloseAsync(CancellationToken cancellationToken)
@@ -792,7 +816,11 @@ internal sealed class LegacyRuntimeSmokeRuns
                 eventKind = "stopped";
             }
             string? cleanupStatus = Text((result["cleanup"] as JsonObject)?["status"]);
-            if (NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) _cleanupUnconfirmed = run;
+            if (NeedsPermanentCleanupHold(result["cleanup"] as JsonObject))
+            {
+                _cleanupUnconfirmed = run;
+                run.CleanupReason ??= Text(result["reason"]) ?? "runtime smoke cleanup is unconfirmed";
+            }
             run.Status = eventKind == "stopped" ? "STOPPED" : Text(result["status"]) ?? "FAIL";
             result["run_id"] = run.Id;
             result["lifecycle_status"] = run.Status;
@@ -874,7 +902,20 @@ internal sealed class LegacyRuntimeSmokeRuns
         });
     }
 
-    private static JsonObject Payload(Run run) => run.Result is null ? RunningPayload(run) : (JsonObject)run.Result.DeepClone();
+    private static JsonObject Payload(Run run)
+    {
+        var payload = run.Result is null ? RunningPayload(run) : (JsonObject)run.Result.DeepClone();
+        if (run.CleanupReason is { } reason)
+        {
+            payload["contaminated"] = true;
+            payload["cleanup_contract"] = new JsonObject
+            {
+                ["required"] = true, ["status"] = "REQUIRED", ["reason"] = reason,
+                ["run_id"] = run.Id, ["next_action"] = "runtime_smoke_cleanup_contract",
+            };
+        }
+        return payload;
+    }
 
     private static JsonObject RunningPayload(Run run) => new()
     {
@@ -969,7 +1010,7 @@ internal sealed class LegacyRuntimeSmokeRuns
         var window = EventCursor(afterCursor, run.Events.Count, eventLimit);
         if (DiagnosticMark(run, allowFinal: false) is { } diagnostics)
             window["sources"] = new JsonObject { ["app_diagnostics"] = diagnostics.Token() };
-        return new JsonObject
+        var bundle = new JsonObject
         {
             ["status"] = payload["status"]?.DeepClone(),
             ["reason"] = payload["reason"]?.DeepClone(),
@@ -984,6 +1025,13 @@ internal sealed class LegacyRuntimeSmokeRuns
             ["cleanup"] = (payload["compact"]?["cleanup"] ?? payload["cleanup"])?.DeepClone(),
             ["next_actions"] = final ? new JsonArray("runtime_smoke_get_result", "runtime_smoke_run_plan") : new JsonArray("runtime_smoke_wait_for_result", "runtime_smoke_get_result", "runtime_smoke_stop")
         };
+        if (payload["cleanup_contract"] is { } contract)
+        {
+            bundle["contaminated"] = true;
+            bundle["cleanup_contract"] = contract.DeepClone();
+            bundle["next_actions"] = new JsonArray("runtime_smoke_get_result", "runtime_smoke_cleanup_contract");
+        }
+        return bundle;
     }
 
     private static JsonObject BoundedResult(JsonObject payload)
