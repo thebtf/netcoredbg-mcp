@@ -2452,6 +2452,16 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
           overwrite: false
 
+      - name: Verify the changed Windows file dialog contract
+        if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --disable-build-servers
+          --filter 'FullyQualifiedName~FileDialog&(FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeSceneBridgeLifecycleTests)'
+          --results-directory (Join-Path $env:PARITY_SCRATCH 'dialog-contract')
+          --logger 'trx;LogFileName=file-dialog-contract.trx'
+
       - name: Capture only the installed WPF prompt Open example
         id: literal-open
         if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
@@ -2468,6 +2478,7 @@ jobs:
         with:
           name: diagnostic-literal-prompt-open-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/dialog-contract
             ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/read-diagnostic
             ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/ProviderAttachFixture/ProviderAttachFixture.dll
             ${{ env.PARITY_DEBUGGER }}

@@ -20,7 +20,7 @@ public sealed class NativeUiActionContractTests
     public void FileDialogOnlyAdmitsAnExplicitFileAndPreservesTheOpenDefault()
     {
         var parsePublic = Method("TryReadPublicSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType());
-        const string file = @"C:\fixture\file (1).txt";
+        const string file = "C:/fixture/file (1).txt";
         var (accepted, request) = CallOut(parsePublic, 1, Kind("FileDialog"), Arguments(("path", file)));
         Assert.True(accepted);
         var wire = Assert.IsType<JsonObject>(Method("BridgeSelector", RequestType).Invoke(null, request));
@@ -52,6 +52,18 @@ public sealed class NativeUiActionContractTests
     public void FileDialogDoesNotPassDeviceAndAmbiguousPathsToTheProvider(string path, bool valid)
     {
         Assert.Equal(valid, Accepts("FileDialog", Arguments(("path", path), ("accept_button", "Save"))));
+    }
+
+    [Theory]
+    [InlineData("C:/Data/../Data/notes (+)[1].txt", @"C:\Data\..\Data\notes (+)[1].txt")]
+    [InlineData("//server/share/CASE.txt", @"\\server\share\CASE.txt")]
+    [InlineData(@"\\?\C:\Data\CASE.txt", @"\\?\C:\Data\CASE.txt")]
+    public void FileDialogAdmitsShellSpellingWithoutChangingPathComponents(string path, string fileName)
+    {
+        var wire = Arguments(("path", path), ("accept_button", "Open"));
+        Assert.True(Accepts("FileDialog", wire));
+        Assert.Equal(fileName, Method("FormatDialogFileName", typeof(string)).Invoke(null, [path]));
+        Assert.Equal(path, (string?)wire["path"]);
     }
 
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
