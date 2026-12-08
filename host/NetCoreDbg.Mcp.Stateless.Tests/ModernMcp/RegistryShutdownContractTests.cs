@@ -3636,7 +3636,11 @@ public sealed class RegistryShutdownContractTests
                 "replaced-before-classification" or "owned-stop-before-ack" => "continue-breakpoint-hold-ack",
                 _ => "continue-trace-twice",
             },
-            StackTraceResponseMode: "legacy-breakpoint-frame", SetBreakpointsResponseMode: "stable-id"));
+            StackTraceResponseMode: "legacy-breakpoint-frame", SetBreakpointsResponseMode: "stable-id"),
+            outputScript: scenario == "abandoned" ? new JsonObject
+            {
+                ["breakpointCapabilities"] = new JsonObject { ["supportsConditionalBreakpoints"] = true },
+            } : null);
         harness.EnableLegacyCompat();
         const string owner = "trace-owner-a", other = "trace-owner-b";
         const string sourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE", timeoutVariable = "NETCOREDBG_SESSION_TIMEOUT";
@@ -3769,7 +3773,17 @@ public sealed class RegistryShutdownContractTests
             Assert.Equal(expectedHits, (int?)observed?["hit_count"]);
             Assert.Equal(expectedHits, Assert.IsType<JsonArray>(observed?["logs"]).Count);
             var removed = await Call("remove_tracepoint", new JsonObject { ["tracepoint_id"] = id });
+            Assert.True(removed["error"] is null, removed.ToJsonString());
             Assert.Equal(scenario == "abandoned" ? 2 : 1, (int?)removed["data"]?["hit_count"]);
+            if (scenario == "abandoned")
+            {
+                var restored = (await harness.Fixture.ReadTranscriptAsync()).Last(
+                    static entry => entry.Kind == "request" && entry.Command == "setBreakpoints");
+                using var wire = JsonDocument.Parse(Assert.IsType<string>(restored.RawPayload));
+                var breakpoint = wire.RootElement.GetProperty("arguments").GetProperty("breakpoints")
+                    .EnumerateArray().Single(static entry => entry.GetProperty("line").GetInt32() == 2);
+                Assert.Equal("traceConditionHeldThenTrue", breakpoint.GetProperty("condition").GetString());
+            }
         }
         finally
         {
