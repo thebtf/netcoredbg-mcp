@@ -104,6 +104,7 @@ def require_observation(out: Path, side: str, platform: str, source_sha: str, jo
             adapter in cleanup["observedProcesses"], "Attach did not use the observed installed peer and adapter")
     require_adapter_identity(attach, provenance, platform, journey, native, expected_adapter)
     if native:
+        require(attach["stageVerified"] is True, "Direct Windows stock attach does not prove passive stop")
         path_type = PurePosixPath if linux else PureWindowsPath
         require(not any(path_type(row["image"]).name.casefold().startswith("python")
                         for row in cleanup["observedProcesses"]), "Observed Python in the native peer process tree")

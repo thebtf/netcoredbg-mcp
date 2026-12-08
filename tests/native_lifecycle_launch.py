@@ -2744,6 +2744,10 @@ async def attach_sibling(
         result["managedTransition"] = managed_attachment_transition(
             result["before"], result["duringAttach"], result["afterPassiveStop"], incarnation,
             after_sequence=4 if retry_cleanup else 3)
+        if direct:
+            require(refusal_of(*stopped) == ATTACH_RETAINED_ERROR and state_event(stopped[1]) == "unknown",
+                    "Direct stock attach returned an unexpected passive-stop disposition")
+            raise ValueError("The configured Windows stock adapter was not staged; passive stop retained its owner.")
         result["stateAfterStop"] = await state_body(peer)
         result["adapterExitedBeforeTarget"] = live(adapters[0]["pid"], adapters[0]["birth"]) is None
         result["remainingAttachScratch"] = (sorted(entry.name for entry in temporary.iterdir()
