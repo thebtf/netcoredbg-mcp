@@ -229,7 +229,13 @@ internal sealed partial class NativeUiInvokeBridgeClient
         if (action == "file_dialog" && NativeUiActionContract.ReadStatus(reply) is "refused" or "blocked" or "failed")
         {
             var reason = stage is "prepare-read" or "commit-read" or
-                "file-dialog-prepare-owner" or "file-dialog-prepare-controls" or "file-dialog-commit-owner" or
+                "file-dialog-prepare-owner" or "file-dialog-prepare-controls" or "file-dialog-prepare-empty-fields" or
+                "file-dialog-competition-disabled" or "file-dialog-competition-owner-unreadable" or
+                "file-dialog-competition-class-unreadable" or "file-dialog-competition-owned-modal" or
+                "file-dialog-competition-child" or "file-dialog-competition-depth" or "file-dialog-competition-enumeration" or
+                "file-dialog-controls-shape" or "file-dialog-controls-owner" or "file-dialog-controls-combo" or
+                "file-dialog-controls-edit" or "file-dialog-controls-button" or "file-dialog-controls-submit-id" or
+                "file-dialog-controls-submit-label" or "file-dialog-commit-owner" or
                 "file-dialog-commit-controls" or "file-dialog-other-window" or "file-dialog-native-filename-edit" or
                 "file-dialog-read" or "file-dialog-no-owned-modal" or "file-dialog-no-filename-combo" or
                 "file-dialog-process" or "file-dialog-control-type" or "file-dialog-combo-id" or "file-dialog-tree-limit" or

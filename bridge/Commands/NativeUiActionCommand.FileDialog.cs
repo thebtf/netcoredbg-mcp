@@ -43,9 +43,11 @@ internal sealed partial class NativeUiActionCommand
 
         var failure = ResolveFileDialog(windows, pid, ownerHwnd, request.AcceptButton!, out var fields);
         if (failure is not null) return failure;
-        if (fields is null || !DialogHasNoCompetitors(ownerHwnd, fields.Target.Hwnd) ||
-            !FileDialogControlsHold(fields, fields.Target, windows, pid, ownerHwnd, request.AcceptButton!))
-            return DialogTargetRefusal("file-dialog-prepare-controls");
+        if (fields is null) return DialogTargetRefusal("file-dialog-prepare-empty-fields");
+        if (DialogCompetitionFailure(ownerHwnd, fields.Target.Hwnd) is { } competition)
+            return DialogTargetRefusal(competition);
+        if (FileDialogControlFailure(fields, fields.Target, windows, pid, ownerHwnd, request.AcceptButton!) is { } control)
+            return DialogTargetRefusal(control);
         target = fields.Target;
         return null;
     }
@@ -243,15 +245,26 @@ internal sealed partial class NativeUiActionCommand
 
     private static bool FileDialogControlsHold(DialogFields fields, DialogTarget expected,
         List<AutomationElement> windows, int pid, IntPtr ownerHwnd, string acceptName) =>
-        fields.Target.Hwnd == expected.Hwnd && fields.Target.UsesCombo == expected.UsesCombo &&
-        fields.Target.FileNameHostId == expected.FileNameHostId &&
-        fields.Target.NativeEditThread == expected.NativeEditThread &&
-        IsOwnedFileDialog(fields.Root, expected.Hwnd, pid, ownerHwnd) &&
-        DialogControlHolds(fields.Combo, expected.Combo, fields.Root, expected, windows, pid) &&
-        (expected.UsesCombo || DialogControlHolds(fields.Field, expected.Field, fields.Root, expected, windows, pid)) &&
-        DialogControlHolds(fields.Button, expected.Button, fields.Root, expected, windows, pid) &&
-        IsStandardDialogSubmit(fields.Button, expected.Button.Hwnd, expected.Hwnd) &&
-        DialogSubmitLabelMatches(fields.Button, acceptName);
+        FileDialogControlFailure(fields, expected, windows, pid, ownerHwnd, acceptName) is null;
+
+    private static string? FileDialogControlFailure(DialogFields fields, DialogTarget expected,
+        List<AutomationElement> windows, int pid, IntPtr ownerHwnd, string acceptName)
+    {
+        if (fields.Target.Hwnd != expected.Hwnd || fields.Target.UsesCombo != expected.UsesCombo ||
+            fields.Target.FileNameHostId != expected.FileNameHostId ||
+            fields.Target.NativeEditThread != expected.NativeEditThread)
+            return "file-dialog-controls-shape";
+        if (!IsOwnedFileDialog(fields.Root, expected.Hwnd, pid, ownerHwnd)) return "file-dialog-controls-owner";
+        if (!DialogControlHolds(fields.Combo, expected.Combo, fields.Root, expected, windows, pid))
+            return "file-dialog-controls-combo";
+        if (!expected.UsesCombo && !DialogControlHolds(fields.Field, expected.Field, fields.Root, expected, windows, pid))
+            return "file-dialog-controls-edit";
+        if (!DialogControlHolds(fields.Button, expected.Button, fields.Root, expected, windows, pid))
+            return "file-dialog-controls-button";
+        if (!IsStandardDialogSubmit(fields.Button, expected.Button.Hwnd, expected.Hwnd))
+            return "file-dialog-controls-submit-id";
+        return DialogSubmitLabelMatches(fields.Button, acceptName) ? null : "file-dialog-controls-submit-label";
+    }
 
     private static bool IsStandardDialogSubmit(AutomationElement element, IntPtr handle, IntPtr dialog) =>
         handle != IntPtr.Zero && FileDialogGetDialogItem(dialog, StandardAcceptId) == handle &&
@@ -356,19 +369,40 @@ internal sealed partial class NativeUiActionCommand
     // Native owner chains expose confirmations even when UIA does not. A modeless sibling
     // outside the picker subtree cannot receive its addressed edit or Invoke.
     private static bool DialogHasNoCompetitors(IntPtr owner, IntPtr dialog) =>
-        FileDialogIsWindowEnabled(dialog) && FileDialogEnumWindows((hwnd, _) =>
+        DialogCompetitionFailure(owner, dialog) is null;
+
+    private static string? DialogCompetitionFailure(IntPtr owner, IntPtr dialog)
+    {
+        if (!FileDialogIsWindowEnabled(dialog)) return "file-dialog-competition-disabled";
+        string? failure = null;
+        if (FileDialogEnumWindows((hwnd, _) =>
         {
             if (hwnd == owner || hwnd == dialog || !FileDialogIsWindowVisible(hwnd)) return true;
             var current = hwnd;
             for (var depth = 0; depth < 128; ++depth)
             {
                 current = FileDialogGetOwner(current, DialogOwnerRelationship);
-                if (current == IntPtr.Zero) return Marshal.GetLastPInvokeError() == 0;
-                if (current == dialog) return false;
-                if (current == owner) return IsNativeDialogClass(hwnd) == false;
+                if (current == IntPtr.Zero)
+                    return Marshal.GetLastPInvokeError() == 0 || Block("file-dialog-competition-owner-unreadable");
+                if (current == dialog) return Block("file-dialog-competition-child");
+                if (current == owner)
+                    return IsNativeDialogClass(hwnd) switch
+                    {
+                        false => true,
+                        true => Block("file-dialog-competition-owned-modal"),
+                        null => Block("file-dialog-competition-class-unreadable"),
+                    };
             }
+            return Block("file-dialog-competition-depth");
+        }, IntPtr.Zero)) return null;
+        return failure ?? "file-dialog-competition-enumeration";
+
+        bool Block(string stage)
+        {
+            failure = stage;
             return false;
-        }, IntPtr.Zero);
+        }
+    }
 
     private delegate bool FileDialogWindowCallback(IntPtr hwnd, IntPtr parameter);
 
