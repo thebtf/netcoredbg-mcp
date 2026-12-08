@@ -181,19 +181,27 @@ class HostedPublisherStub
 {
     static [bool] $RemoveCalled = $false
     static [bool] $Added = $false
+    static [int] $RemoveCalls = 0
+    static [int] $ContainsAfterRemove = 0
     static [bool] Contains([string] $sha)
-    { return [HostedPublisherStub]::Added
+    {
+        if ([HostedPublisherStub]::RemoveCalled)
+        { [HostedPublisherStub]::ContainsAfterRemove++
+        }
+        return [HostedPublisherStub]::Added
     }
     [void] Remove()
-    { [HostedPublisherStub]::RemoveCalled = $true; [HostedPublisherStub]::Added = $false
+    { [HostedPublisherStub]::RemoveCalled = $true; [HostedPublisherStub]::RemoveCalls++; [HostedPublisherStub]::Added = $false
     }
 }
 
-$cleanupFunctions = foreach ($name in @('Write-Stage', 'Invoke-BoundedCommand', 'Retire-OwnedDisplay',
-        'Restore-GuestPublisher', 'Restore-OwnedPublisher'))
+$cleanupFunctions = foreach ($name in @('Write-Stage', 'Invoke-BoundedCommand', 'Read-SetupApiStageReceipt',
+        'Invoke-SetupApiStage', 'Retire-OwnedDisplay', 'Restore-GuestPublisher', 'Restore-OwnedPublisher'))
 {
     $definition = $ast.EndBlock.Statements | Where-Object Name -eq $name
-    if (!$definition) { throw "Missing $name." }
+    if (!$definition)
+    { throw "Missing $name."
+    }
     $definition.Extent.Text
 }
 . ([scriptblock]::Create(($cleanupFunctions -join [Environment]::NewLine)))
@@ -201,8 +209,11 @@ $cleanupFunctions = foreach ($name in @('Write-Stage', 'Invoke-BoundedCommand', 
 function Save-Evidence
 {
     $lastStage = $evidence.stages[-1]
-    if ($lastStage.name -in $failedStages)
-    { throw "Simulated receipt write failure for $($lastStage.name) / $($lastStage.state)" }
+    $failedNames = @($failedStages | Where-Object { $_ -notlike '*=*' })
+    $failedReceipts = @($failedStages | Where-Object { $_ -like '*=*' })
+    if ($lastStage.name -in $failedNames -or "$($lastStage.name)=$($lastStage.state)" -in $failedReceipts)
+    { throw "Simulated receipt write failure for $($lastStage.name) / $($lastStage.state)"
+    }
 }
 
 $Mode = 'offline'
@@ -210,70 +221,168 @@ $cleanupStarted = $true
 $evidence = @{
     stages = [Collections.Generic.List[object]]::new()
     cleanup = @{ errors = @() }
+    pnp = @{}
 }
-$script:expectedInstanceId = 'ROOT\MttVDD\owned'
-$device = [HostedDeviceStub]::new($true)
-$script:removedDevice = $null
-$pnp = @{ instanceId = $script:expectedInstanceId; registerState = 'registered' }
-$failedStages = @('device.remove-exact-root')
-function Invoke-Pnp([string] $Stage, [string[]] $Arguments)
-{
-    if ($Stage -cne 'device.remove' -or $Arguments.Count -ne 2 -or $Arguments[0] -cne '/remove-device' -or $script:removedDevice)
-    { throw 'Unexpected or repeated device removal.' }
-    $script:removedDevice = $Arguments[1]
-    [ordered]@{ state = 'exited'; exitCode = 0 }
-}
-$absence = {
-    param($id)
-    if ($id -cne $script:expectedInstanceId) { throw 'Unexpected instance in the absence check.' }
-    $script:removedDevice -ceq $id
-}
-$retired = Retire-OwnedDisplay $device $pnp $evidence.cleanup $absence
-if (!$retired -or !$device.Disposed -or !$evidence.cleanup.setupSetCloseError -or !$evidence.cleanup.deviceAbsent -or
-    $script:removedDevice -cne $script:expectedInstanceId -or !($evidence.cleanup.errors -like '*device.remove-exact-root*'))
-{ throw 'SetupAPI close/receipt failure prevented or obscured retirement of the original owned instance.' }
-
-$script:removedDevice = $null
-$pnp.registerState = 'unknown'
+$ownedTemp = Join-Path $PSScriptRoot ".ncd-031-evidence-$([Guid]::NewGuid().ToString('N'))"
+$null = New-Item -ItemType Directory -Path $ownedTemp
 try
 {
-    Retire-OwnedDisplay $device $pnp @{ errors = @() } $absence
-    throw 'Removal should be refused without confirmed registration.'
-} catch
-{
-    if ($_.Exception.Message -notlike 'Registration ownership is unknown*') { throw }
-}
-if ($script:removedDevice) { throw 'Unknown registration removal mutated the instance.' }
+    $script:expectedInstanceId = 'ROOT\MttVDD\owned'
+    $device = [HostedDeviceStub]::new($true)
+    $script:removedDevice = $null
+    $script:deviceEvents = [Collections.Generic.List[string]]::new()
+    $pnp = @{ instanceId = $script:expectedInstanceId; registerState = 'registered' }
+    $failedStages = @('device.remove-exact-root')
+    function Invoke-Pnp([string] $Stage, [string[]] $Arguments)
+    {
+        if ($Stage -cne 'device.remove' -or $Arguments.Count -ne 2 -or $Arguments[0] -cne '/remove-device' -or $script:removedDevice)
+        { throw 'Unexpected or repeated device removal.'
+        }
+        $script:removedDevice = $Arguments[1]
+        $script:deviceEvents.Add('remove')
+        [ordered]@{ state = 'exited'; exitCode = 0 }
+    }
+    $absence = {
+        param($id)
+        if ($id -cne $script:expectedInstanceId)
+        { throw 'Unexpected instance in the absence check.'
+        }
+        $absent = $script:removedDevice -ceq $id
+        $script:deviceEvents.Add($(if ($absent) { 'absent' } else { 'present' }))
+        $absent
+    }
+    $retired = Retire-OwnedDisplay $device $pnp $evidence.cleanup $absence
+    if (!$retired -or !$device.Disposed -or !$evidence.cleanup.setupSetCloseError -or !$evidence.cleanup.deviceAbsent -or
+        $script:removedDevice -cne $script:expectedInstanceId -or !($evidence.cleanup.errors -like '*device.remove-exact-root*') -or
+        ($script:deviceEvents -join ',') -cne 'present,remove,absent')
+    { throw 'SetupAPI close/receipt failure prevented or obscured retirement of the original owned instance.'
+    }
 
-$failedStages = @('offline.command')
-$childPath = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-$childArgs = @('-NoProfile', '-NonInteractive', '-Command', 'exit 0')
-$command = Invoke-BoundedCommand 'offline.command' $childPath $childArgs 5000 512
-$commandErrors = @($evidence.cleanup.errors -like '*offline.command*')
-if ($command.state -cne 'exited' -or $command.exitCode -ne 0 -or !$command.processExited -or $commandErrors.Count -ne 2)
-{ throw 'Bounded cleanup did not run once and retain both receipt errors.' }
-$cleanupStarted = $false
-try
-{
-    Invoke-BoundedCommand 'offline.command' $childPath $childArgs 5000 512
-    throw 'Expected a pre-dispatch refusal outside cleanup.'
-} catch
-{
-    if ($_.Exception.Message -notlike 'Simulated receipt write failure* / start') { throw }
-}
-$cleanupStarted = $true
+    $script:removedDevice = $null
+    $pnp.registerState = 'unknown'
+    try
+    {
+        Retire-OwnedDisplay $device $pnp @{ errors = @() } $absence
+        throw 'Removal should be refused without confirmed registration.'
+    } catch
+    {
+        if ($_.Exception.Message -notlike 'Registration ownership is unknown*')
+        { throw
+        }
+    }
+    if ($script:removedDevice)
+    { throw 'Unknown registration removal mutated the instance.'
+    }
 
-[HostedPublisherStub]::Added = $true
-[HostedPublisherStub]::RemoveCalled = $false
-$publisher = @{
-    presentBefore = $false; presentAtStaging = $true; presentAfter = $null; baselineRestored = $null
-    addState = 'owned'; removeState = 'not-attempted'; signerSha256 = 'ABC'
+    $failedStages = @('offline.command')
+    $childPath = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $cleanupMarker = Join-Path $ownedTemp 'cleanup.marker'
+    $childArgs = @('-NoProfile', '-NonInteractive', '-Command',
+        "Add-Content -LiteralPath '$($cleanupMarker.Replace("'", "''"))' -Value 1 -Encoding utf8")
+    $command = Invoke-BoundedCommand 'offline.command' $childPath $childArgs 5000 512
+    $commandErrors = @($evidence.cleanup.errors -like '*offline.command*')
+    $cleanupRuns = if (Test-Path -LiteralPath $cleanupMarker)
+    { @(Get-Content -LiteralPath $cleanupMarker).Count
+    } else
+    { 0
+    }
+    if ($command.state -cne 'exited' -or $command.exitCode -ne 0 -or !$command.processExited -or
+        $commandErrors.Count -ne 2 -or $cleanupRuns -ne 1)
+    { throw 'Bounded cleanup did not run once and retain both receipt errors.'
+    }
+    $cleanupStarted = $false
+    $refusedMarker = Join-Path $ownedTemp 'refused.marker'
+    $refusedArgs = @('-NoProfile', '-NonInteractive', '-Command',
+        "Add-Content -LiteralPath '$($refusedMarker.Replace("'", "''"))' -Value 1 -Encoding utf8")
+    try
+    {
+        Invoke-BoundedCommand 'offline.command' $childPath $refusedArgs 5000 512
+        throw 'Expected a pre-dispatch refusal outside cleanup.'
+    } catch
+    {
+        if ($_.Exception.Message -notlike 'Simulated receipt write failure* / start')
+        { throw
+        }
+    }
+    $refusedRuns = if (Test-Path -LiteralPath $refusedMarker)
+    { @(Get-Content -LiteralPath $refusedMarker).Count
+    } else
+    { 0
+    }
+    if ($refusedRuns -ne 0)
+    { throw 'A refused start receipt still dispatched the child process.'
+    }
+    $cleanupStarted = $true
+
+    $stagedInf = Join-Path $ownedTemp 'oem12.inf'
+    [IO.File]::WriteAllText($stagedInf, 'owned staging fixture')
+    $stagingChild = Join-Path $ownedTemp 'staging-child.ps1'
+    [IO.File]::WriteAllText($stagingChild, @"
+param([string] `$InfPath, [string] `$ExpectedSha256)
+[Console]::Out.WriteLine('NCD031-SETUPCOPYOEMINFW-START')
+[Console]::Out.Flush()
+`$ack = [ordered]@{ previousNonInteractive = `$true; copied = `$true; destinationInf = `$InfPath }
+[Console]::Out.WriteLine('NCD031-STAGING ' + (`$ack | ConvertTo-Json -Compress))
+[Console]::Out.Flush()
+"@)
+    $stagingHelper = $stagingChild
+    $cleanupStarted = $false
+    $evidence.pnp.stage = $null
+    $failedStages = @('driver.stage=exited')
+    try
+    {
+        Invoke-SetupApiStage $stagedInf 'ABC'
+        throw 'Expected staging to fail when its terminal receipt cannot be recorded.'
+    } catch
+    {
+        if ($_.Exception.Message -notlike '*Simulated receipt write failure for driver.stage / exited*')
+        { throw
+        }
+    }
+    $retained = $evidence.pnp.stage
+    if (!$retained -or $retained.state -cne 'exited' -or $retained.exitCode -ne 0 -or !$retained.copyMarkerObserved -or
+        $retained.nativeStatus -cne 'copied' -or $retained.native.copied -ne $true -or
+        $retained.native.destinationInf -cne $stagedInf -or $retained.publishedInf -cne 'oem12.inf' -or
+        $retained.backend -cne 'setupapi-noninteractive-setupcopyoeminfw')
+    { throw 'A terminal receipt failure discarded the copied staging acknowledgement cleanup depends on.'
+    }
+    $failedStages = @('driver.stage=start')
+    $evidence.pnp.stage = $null
+    try
+    {
+        Invoke-SetupApiStage $stagedInf 'ABC'
+        throw 'Expected the staging start refusal to fail the stage.'
+    } catch
+    {
+        if ($_.Exception.Message -notlike 'Simulated receipt write failure for driver.stage / start' -or
+            $null -ne $evidence.pnp.stage)
+        { throw
+        }
+    }
+    $cleanupStarted = $true
+
+    [HostedPublisherStub]::Added = $true
+    [HostedPublisherStub]::RemoveCalled = $false
+    [HostedPublisherStub]::RemoveCalls = 0
+    [HostedPublisherStub]::ContainsAfterRemove = 0
+    $publisher = @{
+        presentBefore = $false; presentAtStaging = $true; presentAfter = $null; baselineRestored = $null
+        addState = 'owned'; removeState = 'not-attempted'; signerSha256 = 'ABC'
+    }
+    $failedStages = @('publisher.restore', 'publisher.remove-owned')
+    Restore-OwnedPublisher $publisher ([HostedPublisherStub]::new()) {
+        [HostedPublisherStub]::Contains($publisher.signerSha256)
+    }
+    if (![HostedPublisherStub]::RemoveCalled -or [HostedPublisherStub]::Added -or !$publisher.baselineRestored -or
+        $publisher.presentAfter -ne $false -or $publisher.removeState -ne 'removed' -or
+        [HostedPublisherStub]::RemoveCalls -ne 1 -or [HostedPublisherStub]::ContainsAfterRemove -ne 1 -or
+        !($evidence.cleanup.errors -like '*publisher.remove-owned*'))
+    { throw 'Publisher cleanup did not restore and re-observe the same store after failed receipts.'
+    }
+    Write-Output 'Owned cleanup controls passed for exact instance ownership, bounded dispatch, retained staging acknowledgement and publisher restoration.'
+} finally
+{
+    if (Test-Path -LiteralPath $ownedTemp)
+    { Remove-Item -LiteralPath $ownedTemp -Recurse -Force
+    }
 }
-$failedStages = @('publisher.restore', 'publisher.remove-owned')
-Restore-OwnedPublisher $publisher ([HostedPublisherStub]::new()) {
-    [HostedPublisherStub]::Contains($publisher.signerSha256)
-}
-if (![HostedPublisherStub]::RemoveCalled -or [HostedPublisherStub]::Added -or !$publisher.baselineRestored -or
-    $publisher.presentAfter -ne $false -or !($evidence.cleanup.errors -like '*publisher.remove-owned*'))
-{ throw 'Publisher cleanup did not restore and re-observe the same store after failed receipts.' }
-Write-Output 'Owned cleanup controls passed for exact instance ownership, bounded dispatch and publisher restoration.'

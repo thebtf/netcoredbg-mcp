@@ -171,7 +171,7 @@ function Restore-OwnedPublisher($Receipt, $Publisher, [scriptblock] $Observe)
 }
 
 function Invoke-BoundedCommand([string] $Stage, [string] $Command, [string[]] $Arguments,
-    [int] $TimeoutMs, [int] $OutputLimit, [switch] $Inventory)
+    [int] $TimeoutMs, [int] $OutputLimit, [switch] $Inventory, [ref] $ResultSink)
 {
     $start = [Diagnostics.ProcessStartInfo]::new($Command)
     $start.UseShellExecute = $false
@@ -257,6 +257,9 @@ function Invoke-BoundedCommand([string] $Stage, [string] $Command, [string[]] $A
                 $receipt.stderrTruncated = $true
             }
         }
+        if ($null -ne $ResultSink)
+        { $ResultSink.Value = $result
+        }
         try
         {
             Write-Stage $Stage $result.state $receipt
@@ -328,46 +331,59 @@ function Invoke-Pnp([string] $Stage, [string[]] $Arguments, [int] $TimeoutMs = 8
     return $result
 }
 
-function Invoke-SetupApiStage([string] $Inf, [string] $ExpectedSha256)
+function Read-SetupApiStageReceipt($Child)
 {
-    $helper = Join-Path $PSScriptRoot 'Invoke-HostedSetupApiStaging.ps1'
-    $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $helper,
-        '-InfPath', $Inf, '-ExpectedSha256', $ExpectedSha256)
-    $child = Invoke-BoundedCommand 'driver.stage' (Join-Path $PSHOME 'pwsh.exe') $arguments 25000 8192
-    $child.backend = 'setupapi-noninteractive-setupcopyoeminfw'
-    $child.copyMarkerObserved = $false
-    $child.native = $null
+    $Child.backend = 'setupapi-noninteractive-setupcopyoeminfw'
+    $Child.copyMarkerObserved = $false
+    $Child.native = $null
     $prefix = 'NCD031-STAGING '
-    foreach ($line in ($child.stdout -split '\r?\n'))
+    foreach ($line in ($Child.stdout -split '\r?\n'))
     {
         if ($line -ceq 'NCD031-SETUPCOPYOEMINFW-START')
-        { $child.copyMarkerObserved = $true
+        { $Child.copyMarkerObserved = $true
         }
-        if ($line.StartsWith($prefix, [StringComparison]::Ordinal) -and !$child.stdoutTruncated)
+        if ($line.StartsWith($prefix, [StringComparison]::Ordinal) -and !$Child.stdoutTruncated)
         {
-            $child.native = $line.Substring($prefix.Length) | ConvertFrom-Json -ErrorAction SilentlyContinue
+            $Child.native = $line.Substring($prefix.Length) | ConvertFrom-Json -ErrorAction SilentlyContinue
         }
     }
     $errorFileExists = 80
-    $child.nativeStatus = if ($child.state -ne 'exited' -or $child.exitCode -ne 0 -or
-        !$child.copyMarkerObserved -or $child.native.copied -isnot [bool])
+    $Child.nativeStatus = if ($Child.state -ne 'exited' -or $Child.exitCode -ne 0 -or
+        !$Child.copyMarkerObserved -or $Child.native.copied -isnot [bool])
     { 'no-ack'
-    } elseif ($child.native.copied)
+    } elseif ($Child.native.copied)
     { 'copied'
-    } elseif ($child.native.lastError -eq $errorFileExists)
+    } elseif ($Child.native.lastError -eq $errorFileExists)
     { 'rejected-preexisting'
     } else
     { 'refused'
     }
-    $child.publishedInf = $null
-    if ($child.native.destinationInf)
+    $Child.publishedInf = $null
+    if ($Child.native.destinationInf)
     {
-        $name = [IO.Path]::GetFileName($child.native.destinationInf)
+        $name = [IO.Path]::GetFileName($Child.native.destinationInf)
         if ($name -match '\Aoem[0-9]+\.inf\z')
-        { $child.publishedInf = $name
+        { $Child.publishedInf = $name
         }
     }
-    $evidence.pnp.stage = $child
+    return $Child
+}
+
+function Invoke-SetupApiStage([string] $Inf, [string] $ExpectedSha256)
+{
+    $arguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', $stagingHelper,
+        '-InfPath', $Inf, '-ExpectedSha256', $ExpectedSha256)
+    $child = $null
+    try
+    {
+        $null = Invoke-BoundedCommand 'driver.stage' (Join-Path $PSHOME 'pwsh.exe') $arguments 25000 8192 -ResultSink ([ref] $child)
+    } finally
+    {
+        # Cleanup needs the child's acknowledgement even when writing its terminal receipt fails.
+        if ($null -ne $child)
+        { $evidence.pnp.stage = Read-SetupApiStageReceipt $child
+        }
+    }
     Write-Stage 'driver.stage.receipt' $child.nativeStatus $child
 }
 
@@ -590,6 +606,7 @@ function Test-ObservedHiDpi($Baseline, [object[]] $Pair, [int] $InventoryCount)
 }
 
 $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+$stagingHelper = Join-Path $PSScriptRoot 'Invoke-HostedSetupApiStaging.ps1'
 $nonce = [Guid]::NewGuid().ToString('N')
 $scratch = Join-Path $env:RUNNER_TEMP "ncd-031-display-$nonce"
 $config = 'C:\VirtualDisplayDriver'
