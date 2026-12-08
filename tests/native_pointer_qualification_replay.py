@@ -216,7 +216,7 @@ def records(cell, stage):
             refused('ambiguous'), refused('covered'), deadline]
     if stage in ('drag', 'released-drag'):
         if stage == 'released-drag':
-            return [success('released-cache', drag_move)]
+            return [success('released-cache', partial(drag_move, reference=True))]
         rows = [success(mark, drag_move) for mark in ('absolute-default', 'cache-copy', 'absolute-to-cache', 'after-cancel')]
         row = success('cancel', drag_cancel)
         ident = row['call']['request']['id']
@@ -378,12 +378,12 @@ def hover_deadline(reply, before, after):
     return refusal(reply, before, after)
 
 
-def drag_move(reply, before, after):
+def drag_move(reply, before, after, *, reference=False):
     require(reply.name == drag.TOOL and not reply.error and reply.body.get('dragged') is True,
             'drag did not report completion')
     drag.require_drag(before, after, control=bool(reply.arguments.get('hold_modifiers')), route=reply.body['path_points'],
-                      local=lambda point: local(before, point))
-    return 'signed-drag-with-drop'
+                      local=lambda point: local(before, point), reference=reference)
+    return 'released-observed-drag-with-drop' if reference else 'signed-drag-with-drop'
 
 
 def drag_cancel(reply, before, after):

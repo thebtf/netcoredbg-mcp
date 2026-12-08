@@ -246,6 +246,36 @@ def test_drag_oracle_rejects_incomplete_actual_delivery(changed):
         require_drag(before, after, control=True, route=route, local=local_drag_point)
 
 
+@pytest.mark.parametrize('changed', ['valid', 'missing-endpoint', 'off-path', 'backwards', 'unsigned-up', 'no-drop'])
+def test_released_drag_observes_ordered_motion_without_claiming_signed_waypoints(changed):
+    before, after, route = drag_interval()
+    down, first, end, up = after['packets']
+    route.insert(2, {'x': 240, 'y': 20})
+    first['signature'] = 0
+    repeated = {**first, 'signature': 0x4E434442}
+    end['signature'] = 0
+    held = [first, repeated, end]
+    if changed == 'missing-endpoint':
+        held.pop()
+    elif changed == 'off-path':
+        held[0].update(screenX=231, clientX=31)
+    elif changed == 'backwards':
+        held = [end, first, end.copy()]
+    elif changed == 'unsigned-up':
+        up['signature'] = 0
+    elif changed == 'no-drop':
+        after['drag'] = {**after['drag'], 'drops': 0}
+    after['packets'] = [{**row, 'seq': index} for index, row in enumerate([down, *held, up], 1)]
+    after['lastSequence'] = len(after['packets'])
+    if changed == 'valid':
+        require_drag(before, after, control=True, route=route, local=local_drag_point, reference=True)
+        with pytest.raises(ValueError, match='wrong drag attribution'):
+            require_drag(before, after, control=True, route=route, local=local_drag_point)
+    else:
+        with pytest.raises(ValueError):
+            require_drag(before, after, control=True, route=route, local=local_drag_point, reference=True)
+
+
 def test_cancelled_drag_oracle_rejects_any_later_signed_motion():
     before, after, route = drag_interval(cancelled=True)
     require_drag(before, after, control=True, route=route, local=local_drag_point)
