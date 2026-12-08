@@ -529,7 +529,13 @@ async def observe_cell(identity: dict, scenario: str, side: str, work: Path, arc
         args = (side, entry, adapter, work / side, archive / side, case.journey)
         if side in case.trace_fixture_sides:
             install.require(program is not None, "missing owned trace fixture")
-            await state.observe(*args, program=program)
+            windows_clock = None
+            if (identity.get("captureMode") == "qualification" and identity["platform"] == "windows-x64"
+                    and side == "candidate" and scenario == state.SETTLE_JOURNEY):
+                windows_clock = Path(identity["windowsFileOpenClock"])
+                install.require(pair.sha256(windows_clock) == identity["windowsFileOpenClockSha256"],
+                                "the file-open observer differs from the one built for this job")
+            await state.observe(*args, program=program, windows_clock=windows_clock)
         else:
             await state.observe(*args)
     elif case and case.observer == "restore":
@@ -731,6 +737,15 @@ def capture(platform: str, stamp: dict, root: Path, scenarios: tuple[str, ...], 
         install.require(install.archive_member(stock_archive, stock_member) == stock_digest,
                         "stock adapter is not the published archive member")
         fixtures = prepare_fixtures(root, inputs, scenarios)
+        if qualification and platform == "windows-x64" and state.SETTLE_JOURNEY in scenarios:
+            name = "HostedFileOpenClock"
+            source = root / "fixtures" / name
+            shutil.copytree(install.TESTS / "fixtures" / name, source, ignore=shutil.ignore_patterns("bin", "obj"))
+            built = source / "published"
+            install.run(inputs["buildSdk"], "publish", source / f"{name}.csproj", "-c", "Release", "-o", built,
+                        "--disable-build-servers", cwd=source)
+            witness = built / f"{name}.exe"
+            fixtures.update(windowsFileOpenClock=str(witness), windowsFileOpenClockSha256=pair.sha256(witness))
         if bound_worker and platform == "windows-x64" and state.PROBE_GUARD in scenarios:
             name = "NativeStockGuardLauncher"
             location = root / "fixtures" / name

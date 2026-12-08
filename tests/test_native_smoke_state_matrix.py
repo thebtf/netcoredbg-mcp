@@ -39,16 +39,20 @@ def test_owned_settle_windows_samples_the_stopwatch_clock(tmp_path, monkeypatch)
     assert row["dispatchNs"] == row["lastNoOpenNs"]["after"] == row["fileObservations"]["sampleNs"] == 50_000_000
 
 
-@pytest.mark.parametrize(("last_closed_ns", "observed_after_ns", "linux_event", "ordered"), [
-    (700_000_000, 800_000_000, None, False),
-    (900_000_000, 1_200_000_000, None, False),
-    (1_000_000_000, 1_200_000_000, None, False),
-    (1_100_000_000, 1_200_000_000, None, True),
-    (1_100_000_000, 1_200_000_000, matrix.IN_ACCESS, False),
-    (900_000_000, 1_200_000_000, matrix.IN_OPEN, False),
-    (1_100_000_000, 1_200_000_000, matrix.IN_OPEN, True),
+@pytest.mark.parametrize(("last_closed_ns", "observed_after_ns", "linux_event", "kernel_after", "ordered"), [
+    (700_000_000, 800_000_000, None, None, False),
+    (900_000_000, 1_200_000_000, None, None, False),
+    (1_000_000_000, 1_200_000_000, None, None, False),
+    (1_100_000_000, 1_200_000_000, None, None, True),
+    (1_100_000_000, 1_200_000_000, matrix.IN_ACCESS, None, False),
+    (900_000_000, 1_200_000_000, matrix.IN_OPEN, None, False),
+    (1_100_000_000, 1_200_000_000, matrix.IN_OPEN, None, True),
+    (900_000_000, 1_200_000_000, None, 1_100_000_000, True),
+    (900_000_000, 1_200_000_000, None, 1_000_000_000, False),
+    (900_000_000, 1_200_000_000, None, 900_000_000, False),
 ])
-def test_owned_settle_requires_after_open_interval_after_recorded_hit(last_closed_ns, observed_after_ns, linux_event, ordered):
+def test_owned_settle_requires_after_open_interval_after_recorded_hit(last_closed_ns, observed_after_ns, linux_event,
+                                                                       kernel_after, ordered):
     mode, trace_id, run_id = matrix.OWNED_TRACEPOINT_SETTLE, "tp-original", "original-run"
     paths = {phase: Path(f"{phase}.json") for phase in ("before", "after")}
     plan = matrix.settle_contract_plan(mode, paths, trace_id)
@@ -81,6 +85,15 @@ def test_owned_settle_requires_after_open_interval_after_recorded_hit(last_close
                  "atNs": last_closed_ns if phase == "after" else 150_000_000, "bytes": ""},
                 {"atNs": row["firstOpenNs"][phase], "bytes": matrix.INOTIFY_EVENT.pack(1, linux_event, 0, 0).hex()},
             ]} for phase in paths
+        }
+    if kernel_after is not None:
+        row["kernelOpens"] = {
+            "ready": {"kind": "ready", "pid": 42, "birth": 100, "paths": [str(path) for path in paths.values()],
+                      "qpc": 99_000_000, "frequency": 1_000_000_000},
+            "result": {"kind": "completed", "pid": 42, "birth": 100, "frequency": 1_000_000_000, "stopped": True,
+                       "EventsLost": 0, "LogBuffersLost": 0, "RealTimeBuffersLost": 0, "sourceEventsLost": 0,
+                       "before": {"Pid": 42, "Tid": 43, "Qpc": 199_000_000},
+                       "after": {"Pid": 42, "Tid": 43, "Qpc": kernel_after}},
         }
     if not ordered:
         with pytest.raises(ValueError, match="after witness .*follow(?:ed)? the exact owned hit|invalid file receiver event"):

@@ -7,23 +7,33 @@ import json
 import os
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import cast
 
 NS_PER_SECOND = 1_000_000_000
 
 
-def creation_filetime():
+def creation_filetime(pid):
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    handle = kernel.GetCurrentProcess
-    handle.argtypes, handle.restype = (), ctypes.c_void_p
+    open_process = kernel.OpenProcess
+    open_process.argtypes, open_process.restype = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32), ctypes.c_void_p
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes, close_handle.restype = (ctypes.c_void_p,), ctypes.c_int
     read = kernel.GetProcessTimes
     read.argtypes = (ctypes.c_void_p, *(ctypes.POINTER(ctypes.c_uint64),) * 4)
     read.restype = ctypes.c_int
-    times = [ctypes.c_uint64() for _ in range(4)]
-    if not read(handle(), *(ctypes.byref(value) for value in times)):
+    handle = open_process(0x1000, False, pid)
+    if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
-    return times[0].value
+    try:
+        times = [ctypes.c_uint64() for _ in range(4)]
+        if not read(handle, *(ctypes.byref(value) for value in times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return times[0].value
+    finally:
+        if not close_handle(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
 def calibrate_record(row, pid, birth, intervals):
@@ -46,9 +56,52 @@ def calibrate_record(row, pid, birth, intervals):
     return result
 
 
+@asynccontextmanager
+async def watch_created_files(executable, pid, birth, paths, output):
+    with output.open('xb') as stderr:
+        peer = await asyncio.create_subprocess_exec(executable, str(pid), str(birth), *map(str, paths.values()),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
+            env={**os.environ, 'NCD044_FILE_OPEN_CLOCK': '1'})
+        request = cast(asyncio.StreamWriter, peer.stdin)
+        evidence = cast(asyncio.StreamReader, peer.stdout)
+        stopped = False
+
+        async def send_stop():
+            nonlocal stopped
+            stopped = True
+            request.write(b'stop\n')
+            await request.drain()
+            request.close()
+
+        async def finish():
+            async with asyncio.timeout(12):
+                await send_stop()
+                result = json.loads(await evidence.readline())
+                if await evidence.read() or await peer.wait():
+                    raise ValueError('The original observer did not exit cleanly.')
+                return result
+
+        try:
+            async with asyncio.timeout(10):
+                ready = json.loads(await evidence.readline())
+                if (ready['kind'], ready['pid'], ready['birth'], ready['paths']) != (
+                        'ready', pid, birth, list(map(str, paths.values()))):
+                    raise ValueError('The observer is not ready for the original peer and paths.')
+            yield ready, finish
+        finally:
+            if not stopped and peer.returncode is None:
+                try:
+                    await send_stop()
+                except (BrokenPipeError, ConnectionResetError):
+                    request.close()
+            if peer.returncode is None:
+                async with asyncio.timeout(95):
+                    await peer.wait()
+
+
 async def calibrate(executable, root):
     pid = os.getpid()
-    birth = creation_filetime()
+    birth = creation_filetime(pid)
     paths = {phase: root / f'{phase}.json' for phase in ('before', 'after')}
     for phase, path in paths.items():
         path.write_text(json.dumps({'owned': phase}), encoding='utf-8')

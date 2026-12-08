@@ -66,7 +66,7 @@ internal static partial class OpenClock
             };
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
             var worker = Task.Run(listener.Process);
-            Emit(new { kind = "ready", pid, birth, frequency = Stopwatch.Frequency, qpc = Stopwatch.GetTimestamp() });
+            Emit(new { kind = "ready", pid, birth, paths, frequency = Stopwatch.Frequency, qpc = Stopwatch.GetTimestamp() });
             var command = Console.In.ReadLineAsync(deadline.Token).AsTask();
             if (await Task.WhenAny(worker, command) != command || await command != "stop")
                 throw new InvalidOperationException("The real-time ETW observer ended before its owned sample completed.");

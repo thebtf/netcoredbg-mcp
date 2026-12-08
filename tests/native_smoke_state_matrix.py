@@ -13,12 +13,13 @@ import struct
 import subprocess
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
 import psutil
 
+from . import native_file_open_clock as open_clock
 from . import native_installed_pair as pair
 from . import native_instrumentation_runner as instrumentation
 from . import native_smoke_named_input_monitor as named_monitor
@@ -1599,8 +1600,20 @@ def verify_settle_contract(side: str, mode: str, plan: dict, row: dict, *, linux
                       and first_open["before"] <= row["pendingNs"] <= row["releaseNs"]
                       <= row["continueNs"] <= site_ns <= hit_ns <= first_open["after"],
                       "after witness did not follow the exact owned hit")
-        smoke.require(published_upper_ns < last_closed <= first_open["after"],
-                      "after witness interval does not prove that it followed the exact owned hit")
+        if not linux and (clock := row.get("kernelOpens")) is not None:
+            declared_paths = [marker["path"] for marker in declared["probes"]]
+            ready, result = clock["ready"], clock["result"]
+            smoke.require(ready["kind"] == "ready" and ready["paths"] == declared_paths and
+                          ready["frequency"] == result["frequency"] and
+                          ready["qpc"] * 1_000_000_000 // ready["frequency"] <= dispatch,
+                          "the Windows receiver was not armed for these exact files before the plan")
+            intervals = {phase: (dispatch, first_open[phase]) for phase in ("before", "after")}
+            observed = open_clock.calibrate_record(result, ready["pid"], ready["birth"], intervals)
+            smoke.require(published_upper_ns < observed["after"],
+                          "after witness event did not follow the exact owned hit")
+        else:
+            smoke.require(published_upper_ns < last_closed <= first_open["after"],
+                          "after witness interval does not prove that it followed the exact owned hit")
         return "NATIVE_OWNED_TRACEPOINT_HIT"
     smoke.require(finished - first_open["before"] >= (TRACEPOINT_SETTLE_MS - 100) * NS_PER_MS,
                   "the receiver did not observe the bounded wait after the before-file open")
@@ -1608,7 +1621,8 @@ def verify_settle_contract(side: str, mode: str, plan: dict, row: dict, *, linux
 
 
 async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, evidence: Path, row: dict,
-                                   mode: str, fixture: instrumentation.Journey | None = None) -> None:
+                                   mode: str, fixture: instrumentation.Journey | None = None,
+                                   *, clock: tuple[Path, int, int] | None = None) -> None:
     evidence.mkdir()
     paths = {phase: project / f"{mode}-{phase}.json" for phase in ("before", "after")}
     witnesses = row["witnesses"] = {}
@@ -1630,7 +1644,11 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
     now_ns = time.perf_counter_ns if owned and not linux else time.monotonic_ns
     witness = (watch_owned_settle_opens(paths, observations) if linux and owned
                else watch_relative_payloads(paths, observations, clock_ns=now_ns))
-    with witness as poll:
+    async with AsyncExitStack() as setup:
+        poll = setup.enter_context(witness)
+        captured = await setup.enter_async_context(open_clock.watch_created_files(
+            *clock, paths, evidence / "kernel-opens.stderr")) if clock is not None else None
+
         def sample() -> list[str]:
             checked = now_ns()
             opened = poll()
@@ -1704,6 +1722,9 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
             sample()
             row["finishedNs"] = now_ns()
             row["externalMs"] = (row["finishedNs"] - row["dispatchNs"]) / NS_PER_MS
+            if captured is not None:
+                ready, finish = captured
+                row["kernelOpens"] = {"ready": ready, "result": await finish()}
         finally:
             watcher.cancel()
             for outcome in await asyncio.gather(watcher, return_exceptions=True):
@@ -1743,7 +1764,8 @@ def settle_process_family(owned: smoke.Owned, server_pid: int, *, wheel_launcher
 
 
 async def exercise_owned_tracepoint_settle(peer: smoke.Peer, project: Path, evidence: Path,
-                                          row: dict, program: Path, owned: smoke.Owned, server_pid: int) -> None:
+                                          row: dict, program: Path, owned: smoke.Owned, server_pid: int,
+                                          *, windows_clock: Path | None = None) -> None:
     source = project / instrumentation.FIXTURE / "Program.cs"
     fixture = instrumentation.Journey(SettleTraceWire(peer), project, program, source,
                                       settle_process_family(owned, server_pid), "candidate")
@@ -1773,7 +1795,15 @@ async def exercise_owned_tracepoint_settle(peer: smoke.Peer, project: Path, evid
         cursor = trace["cursor"] = (await fixture.call("mark_trace_cursor", tracepoint_id=trace_id))["cursor"]
         smoke.require(cursor["tracepoint_id"] == trace_id and cursor["buffer_size"] == 0,
                       "the cursor was not empty and bound to the armed ID")
-        await exercise_settle_contract(peer, "candidate", project, evidence, row, OWNED_TRACEPOINT_SETTLE, fixture)
+        clock = None
+        if windows_clock is not None:
+            birth = open_clock.creation_filetime(server_pid)
+            (server,) = (item for item in owned.observe() if item["role"] == "server" and item["pid"] == server_pid)
+            smoke.require(abs((birth - 116444736000000000) / 10_000_000 - server["create_time"]) < .001,
+                          "the clock observer did not resolve the owned server lifetime")
+            clock = windows_clock, server_pid, birth
+        await exercise_settle_contract(peer, "candidate", project, evidence, row, OWNED_TRACEPOINT_SETTLE,
+                                       fixture, clock=clock)
         removed = trace["removal"] = await fixture.call("remove_tracepoint", tracepoint_id=trace_id)
         smoke.require(removed["removed"] == trace_id and type(removed["hit_count"]) is int
                       and removed["hit_count"] == 1,
@@ -2217,7 +2247,7 @@ async def exercise_plan_source_retention(peer: smoke.Peer, project: Path, eviden
 
 async def observe(side: str, executable: Path, adapter: Path, project_root: Path, evidence: Path,
                   journey: str = "matrix", program: Path | None = None,
-                  *, guard_stock: tuple[str, Path | None] | None = None) -> dict:
+                  *, guard_stock: tuple[str, Path | None] | None = None, windows_clock: Path | None = None) -> dict:
     project = project_root / "project"
     project.mkdir(parents=True, exist_ok=program is not None)
     evidence.mkdir()
@@ -2325,7 +2355,8 @@ async def observe(side: str, executable: Path, adapter: Path, project_root: Path
                                 else:
                                     smoke.require(program is not None, "missing gated fixture build")
                                     await exercise_owned_tracepoint_settle(peer, project, evidence / mode, row,
-                                                                          program, owned, process.pid)
+                                                                          program, owned, process.pid,
+                                                                          windows_clock=windows_clock)
                                     smoke.require(row["runId"] != record["rows"].get(TRACEPOINT_SETTLE, {}).get("runId"),
                                                   "the owned condition reused the unarmed run identity")
                             except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError,

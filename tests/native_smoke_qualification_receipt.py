@@ -831,6 +831,12 @@ def replay_state(folder, observation, platform, scenario, side):
                 linux = platform == "linux-x64"
                 if not (linux and label == state.OWNED_TRACEPOINT_SETTLE):
                     require(watch_names(row) == row["firstOpenNs"].keys(), "settle open records differ from the receiver")
+                if not linux and label == state.OWNED_TRACEPOINT_SETTLE:
+                    ready = row["kernelOpens"]["ready"]
+                    (server,) = (item for item in observation["cleanup"]["observed"] if item["role"] == "server")
+                    require(ready["pid"] == server["pid"] and
+                            abs((ready["birth"] - 116444736000000000) / 10_000_000 - server["create_time"]) < .001,
+                            "the file-open observer did not bind the original installed server")
                 checked = {**row, "admission": admitted, "durableResult": result, "runId": run_id, "witnesses": witnesses}
                 require(state.verify_settle_contract(side, label, plan, checked, linux=linux) == state.SETTLE_EXPECTED[label][side],
                         "wrong original settle outcome")
