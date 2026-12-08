@@ -13,7 +13,6 @@ import math
 import os
 import shutil
 import subprocess
-from contextlib import contextmanager
 from ctypes import wintypes
 from pathlib import Path
 
@@ -21,7 +20,7 @@ import psutil
 from PIL import Image
 
 from tests.installed_reference_consumer import PROTOCOL, Wire, require
-from tests.native_physical_click_consumer import DesktopWitness, require_delivery, require_no_delivery
+from tests.native_physical_click_consumer import DesktopWitness, foreground_observer, require_delivery, require_no_delivery
 from tests.native_target_binding_consumer import (
     ACTION,
     bundle_processes,
@@ -912,38 +911,6 @@ async def raster_annotations_journey(wire, app, original, cover, target, artifac
     after_stop = envelope(await tool_call(wire, "ui_take_annotated_screenshot"), refused=True)
     require("generation" not in after_stop and not any(artifacts.rglob("*")), "retired capture returned an annotation")
     return fresh["sha256"]
-
-
-@contextmanager
-def foreground_observer():
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    callback = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
-                                  wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
-    changes = []
-
-    @callback
-    def observed(_hook, _event, hwnd, _obj, _child, _thread, stamp):
-        changes.append((hwnd, stamp))
-
-    hook = user32.SetWinEventHook
-    hook.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, callback,
-                     wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
-    hook.restype = wintypes.HANDLE
-    hook_handle = hook(3, 3, None, observed, 0, 0, 0)  # EVENT_SYSTEM_FOREGROUND, out of context
-    require(bool(hook_handle), "could not observe foreground transitions")
-    user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT,
-                                  wintypes.UINT, wintypes.UINT]
-    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
-    user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
-    try:
-        yield changes
-    finally:
-        try:
-            message = wintypes.MSG()
-            while user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
-                user32.DispatchMessageW(ctypes.byref(message))
-        finally:
-            require(bool(user32.UnhookWinEvent(hook_handle)), "could not remove foreground observer")
 
 
 def compositor_response(result, row, evidence):

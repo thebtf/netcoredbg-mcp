@@ -7,7 +7,7 @@ from functools import partial
 from math import isclose, isfinite
 from time import get_clock_info, monotonic_ns
 
-from .native_physical_click_consumer import DesktopWitness, SIGNATURE, require_no_delivery
+from .native_physical_click_consumer import DesktopWitness, SIGNATURE, foreground_observer, require_no_delivery
 from .native_pointer_witness_check import command, delta
 from .native_window_discovery_consumer import (
     DecoyOracle, Oracle, Recorder, call, require, require_fresh_pair, wait_for_phase, witness_log,
@@ -199,8 +199,6 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 probe = foreground_order_only and label == 'stealth-provider'
                 fact = None
                 if probe:
-                    from .native_wpf_journey_consumer import foreground_observer
-
                     require(get_clock_info('monotonic').implementation == 'GetTickCount64()',
                             'qualification requires the configured Windows Python clock')
 
