@@ -1406,17 +1406,19 @@ def relative_probe_errors(frames: list[dict], project: Path, markers: dict, read
 
 
 @contextmanager
-def watch_relative_payloads(paths: dict[str, Path], observations: dict):
+def watch_relative_payloads(paths: dict[str, Path], observations: dict, *, clock_ns=None):
     with ExitStack() as stack:
         if os.name == "nt":
             from .native_windows_file_open_watch import FileOpenWatch
+
+            now_ns = clock_ns or time.monotonic_ns
 
             watches = {name: stack.enter_context(FileOpenWatch(path)) for name, path in paths.items()}
 
             def poll() -> list[str]:
                 for name, watch in watches.items():
                     if watch.broken():
-                        observations.setdefault(name, time.monotonic_ns())
+                        observations.setdefault(name, now_ns())
                 return sorted(observations)
         else:
             fds = {name: stack.enter_context(watch_file(path, observations.setdefault(name, {})))
@@ -1623,12 +1625,16 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
     last_closed = row["lastNoOpenNs"] = {}
     observations = row["fileObservations"] = {}
     linux = os.name != "nt"
-    watch = watch_owned_settle_opens if linux and mode == OWNED_TRACEPOINT_SETTLE else watch_relative_payloads
-    with watch(paths, observations) as poll:
+    owned = mode == OWNED_TRACEPOINT_SETTLE
+    # Stopwatch uses QPC; CPython 3.12 monotonic uses GetTickCount64 on Windows.
+    now_ns = time.perf_counter_ns if owned and not linux else time.monotonic_ns
+    witness = (watch_owned_settle_opens(paths, observations) if linux and owned
+               else watch_relative_payloads(paths, observations, clock_ns=now_ns))
+    with witness as poll:
         def sample() -> list[str]:
-            checked = time.monotonic_ns()
+            checked = now_ns()
             opened = poll()
-            observed = time.monotonic_ns()
+            observed = now_ns()
             for phase in paths:
                 if phase in opened:
                     first_open.setdefault(phase, observed)
@@ -1645,7 +1651,7 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
         try:
             row["validateRequestId"], row["validation"], _ = await smoke.call(peer, smoke.VALIDATE, args)
             row["validationReads"] = sample()
-            row["dispatchNs"] = time.monotonic_ns()
+            row["dispatchNs"] = now_ns()
             async with asyncio.timeout(plan["budgets"]["max_elapsed_seconds"] + 2):
                 row["runRequestId"], row["admission"], _ = await smoke.call(peer, smoke.RUN, args)
                 run_id = smoke.run_id_of(row["admission"])
@@ -1657,7 +1663,7 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
                     row["pendingRequestId"], row["pending"], _ = await smoke.call(
                         peer, smoke.RESULT, {"run_id": run_id}
                     )
-                    row["pendingNs"] = time.monotonic_ns()
+                    row["pendingNs"] = now_ns()
                     trace = row["trace"]
                     trace["beforeRelease"] = await fixture.call("get_trace_delta", cursor=trace["cursor"])
                     smoke.require(active_result(row["pending"], run_id) and sample() == ["before"]
@@ -1665,7 +1671,7 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
                                   and trace["beforeRelease"]["stale"] is False
                                   and fixture.rows() == trace["ready"],
                                   "run or fixture advanced before the owned hit was released")
-                    row["releaseNs"] = time.monotonic_ns()
+                    row["releaseNs"] = now_ns()
                     fixture.release("first")
                     function_line = trace["functionLine"]
                     await fixture.stop_at("first", "before-function", fixture.source,
@@ -1683,7 +1689,7 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
                                                                function_name=trace["preHitBreakpoint"]["function"])
                     smoke.require(trace["preHitRemoval"]["removed"] is True,
                                   "the pre-hit function breakpoint was not retired before trace classification")
-                    row["continueNs"] = time.monotonic_ns()
+                    row["continueNs"] = now_ns()
                     rows = await fixture.continue_to("first", "before-checkpoint", fixture.source,
                                                      trace["checkpoint"], "RunPass")
                     trace["delta"] = await fixture.call("get_trace_delta", cursor=trace["cursor"])
@@ -1696,7 +1702,7 @@ async def exercise_settle_contract(peer: smoke.Peer, side: str, project: Path, e
                     trace["stop"] = fixture.stops[-1]
                 await smoke.durable(peer, run_id, row)
             sample()
-            row["finishedNs"] = time.monotonic_ns()
+            row["finishedNs"] = now_ns()
             row["externalMs"] = (row["finishedNs"] - row["dispatchNs"]) / NS_PER_MS
         finally:
             watcher.cancel()

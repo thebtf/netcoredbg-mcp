@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import time
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,32 @@ from typing import cast
 import pytest
 
 from tests import native_smoke_state_matrix as matrix
+
+
+def test_owned_settle_windows_samples_the_stopwatch_clock(tmp_path, monkeypatch):
+    counters = SimpleNamespace(monotonic_ns=lambda: 10_000_000, perf_counter_ns=lambda: 50_000_000)
+    monkeypatch.setattr(matrix, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(matrix, "time", counters)
+
+    @contextmanager
+    def watch(_paths, observations, *, clock_ns=None):
+        def poll():
+            observations["sampleNs"] = (clock_ns or counters.monotonic_ns)()
+            return []
+        yield poll
+
+    async def refused(_peer, _tool, _args):
+        return 1, {}, {}
+
+    monkeypatch.setattr(matrix, "watch_relative_payloads", watch)
+    monkeypatch.setattr(matrix.smoke, "call", refused)
+    row = {"trace": {"armed": {"id": "owned-trace"}}}
+    peer = cast(matrix.smoke.Peer, object())
+    fixture = cast(matrix.instrumentation.Journey, object())
+    with pytest.raises(ValueError, match="refused before run creation"):
+        asyncio.run(matrix.exercise_settle_contract(peer, "candidate", tmp_path, tmp_path / "evidence", row,
+                                                   matrix.OWNED_TRACEPOINT_SETTLE, fixture))
+    assert row["dispatchNs"] == row["lastNoOpenNs"]["after"] == row["fileObservations"]["sampleNs"] == 50_000_000
 
 
 @pytest.mark.parametrize(("last_closed_ns", "observed_after_ns", "linux_event", "ordered"), [
