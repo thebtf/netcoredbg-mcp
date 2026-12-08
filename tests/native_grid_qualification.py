@@ -46,7 +46,7 @@ ORIGINALS = {
 
 # Each entry identifies the original request IDs for one independently observable operation.
 READ_GROUPS = {
-    "action-catalog": (5,), "visible_rows": (6, 7), "snapshot": (8, 9, 10), "selected_rows": (11, 12, 13, 17, 24),
+    "action-catalog": (5,), "visible_rows": (6, 7), "snapshot": (8, 9, 10), "selected_rows": (11, 12, 13, 17),
     "get_state": (14, 15), "default-selector": (16,), "assert_range": (18, 19, 20), "combined-selector": (21,),
     "virtualized-read": (22,), "viewport": (23,),
 }
@@ -186,7 +186,7 @@ def install_cell(root, stamp, stage, side):
     if stage == "dialog":
         owner_change = base / f"{prefix}-file-dialog-owner-change-witnesses.jsonl"
         files["ownerChange"] = owner_change
-        receiver += journal(owner_change) + decoy
+        receiver += [row for row in journal(owner_change) if row["label"] != "main"] + decoy
     if stage in ("leading", "reveal"):
         trace = load(base / f"{prefix}-grid-gestures.json")
         remaining = stage == "reveal"
@@ -346,7 +346,16 @@ def records(root, stamp):
     candidate_aliases = reads.replay_aliases(load(root / "raw/reads/wpf-candidate-wire.json"), 5)
     check_equal({key: facts for key, (facts, _) in candidate_aliases.items()},
                 prior["reads"][2]["aliases"], "Grid read and alias projections")
-    grid = {name: paired(name, actual["reads"], prior["reads"], ids) for name, ids in READ_GROUPS.items()}
+    native_reads, released_reads = actual["reads"], prior["reads"]
+    grid = {name: paired(name, native_reads, released_reads, ids)
+            for name, ids in READ_GROUPS.items() if name != "selected_rows"}
+
+    def final_selection(cell):
+        sample, = (row for row in cell[1] if row["label"] == "after-grid-reads")
+        return (*READ_GROUPS["selected_rows"], sample["nextRequest"])
+
+    grid["selected_rows"] = paired("selected_rows", native_reads, released_reads,
+                                   final_selection(native_reads), final_selection(released_reads))
     for stage, cases in (("range", {"select_range": (5, 6)}), ("rows", {"select_row": (5, 7, 8), "ensure_visible": (6,)}),
                          ("leading", {"click_row": (5,), "right_click_row": (6,)}), ("reveal", {"double_click_row": (5,)})):
         for name, ids in cases.items():
