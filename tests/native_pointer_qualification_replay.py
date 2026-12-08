@@ -3,6 +3,7 @@
 import json
 import math
 from dataclasses import dataclass
+from functools import partial
 from pathlib import PureWindowsPath
 from zipfile import ZipFile
 
@@ -23,6 +24,16 @@ from .native_window_read_pair import drained
 CARD = 'NCD-031'
 TOOLS = ('ui_click', 'ui_click_at', 'ui_double_click', 'ui_right_click', 'ui_drag', 'ui_hover', 'ui_scroll')
 CASES = ('AC-031-1', 'AC-031-2')
+CLICK_ROUTES = {
+    'flash': 'flash-focus',
+    'stealth-provider': 'InvokePattern',
+    'provider': 'InvokePattern',
+    'exact': 'MouseClick',
+    'ordinary-with-secondary': 'element_search',
+    'scoped-compound': 'element_search',
+    'new-name': 'element_search',
+    'scoped-xpath': 'element_search',
+}
 HEADER = ('card', 'sourceSha', 'platform', 'packageSha256')
 ORIGINALS = {
     'click': ('15830015678', 'bacaa4f3bcab0e530faf1f057740e8c924e2bb9338c13bd6095d4529dce4c8bf',
@@ -151,9 +162,8 @@ def records(cell, stage):
                     f'{mark}: refusal lacks its final settled receiver witness')
             return row
 
-        result = [selector(mark, selector_click) for mark in (
-            'flash', 'stealth-provider', 'provider', 'exact', 'ordinary-with-secondary', 'scoped-compound',
-            'new-name', 'scoped-xpath')]
+        result = [selector(mark, partial(selector_click, route=route, stealth=mark == 'stealth-provider'))
+                  for mark, route in CLICK_ROUTES.items()]
         return result + [selector(mark, refusal, require_settled=True) for mark in (
             'stale-name', 'independent-child', 'ambiguous', 'foreign', 'covered')]
     if stage in ('physical', 'offset'):
@@ -210,9 +220,8 @@ def records(cell, stage):
         rows = [success(mark, drag_move) for mark in ('absolute-default', 'cache-copy', 'absolute-to-cache', 'after-cancel')]
         row = success('cancel', drag_cancel)
         ident = row['call']['request']['id']
-        notifications = [json.loads(frame['text']) for frame in cell.frames if frame['direction'] == 'sent']
-        require(sum(msg.get('method') == 'notifications/cancelled' and msg.get('params', {}).get('requestId') == ident
-                    for msg in notifications) == 1, 'missing or duplicated original drag cancellation')
+        require(row['call']['request']['params']['name'] == drag.TOOL, 'cancelled call is not the original drag request')
+        require_cancellation(cell.frames, ident)
         prefix = selected(cell.target, ('cancel/watching',), ident + 1, last=True)
         desk = selected(cell.target, ('cancel/desktop',), ident + 1)
         before, after = [sample['observation'] for sample in row['target']]
@@ -247,10 +256,30 @@ def retired_click(cell):
             'target': [start, end], 'decoy': foreign}
 
 
+def require_cancellation(frames, ident):
+    order = []
+    for frame in frames:
+        message = json.loads(frame['text'])
+        if frame['direction'] == 'sent':
+            if message.get('method') == 'tools/call' and message.get('id') == ident:
+                order.append('request')
+            elif (message.get('method') == 'notifications/cancelled' and
+                  message.get('params', {}).get('requestId') == ident):
+                order.append('cancellation')
+        elif frame['direction'] == 'received' and message.get('id') == ident:
+            order.append('reply')
+    require(order == ['request', 'cancellation', 'reply'],
+            'the original drag cancellation is not exactly one matching notice between its request and reply')
+
+
 def refusal(reply, before, after):
     if reply.name == 'ui_hover':
         require(not reply.error and reply.body.get('status') == 'BLOCKED' and
                 reply.body.get('pointerMutationState') == 'not_started' and reply.body.get('reason'), 'hover did not refuse')
+        require(before.get('cursor') is not None and before['cursor'] == after.get('cursor') != before['buttonPoint'] and
+                before['foregroundHwnd'] == after.get('foregroundHwnd') == before['hwnd'] and
+                before.get('mouseOverTarget') is after.get('mouseOverTarget') is False,
+                'a refused hover moved the original cursor or foreground')
         hover.require_no_input(before, after)
     else:
         require(reply.error and 'unknown' not in reply.error.lower() and 'retry' not in reply.error.lower(),
@@ -267,13 +296,20 @@ def stale_cache_refusal(reply, before, after):
     return 'refused-without-effect'
 
 
-def selector_click(reply, before, after):
+def selector_click(reply, before, after, *, route, stealth):
     require(reply.name == 'ui_click' and not reply.error and reply.body.get('clicked') is True, 'selector click failed')
-    if reply.body['method'] == 'InvokePattern':
-        scroll.require_click_effect(before, after, True, foreground_restored=reply.body.get('mode') == 'stealth')
+    require(reply.body.get('method') == route, f'scenario did not use its expected {route} click route')
+    if route == 'InvokePattern':
+        require(reply.body.get('mode') == ('stealth' if stealth else None), 'wrong provider click mode')
+        scroll.require_click_effect(before, after, True, foreground_restored=stealth)
         return 'provider-activation'
-    if reply.body['method'] == 'flash-focus':
+    if route == 'flash-focus':
         scroll.require_flash_focus_mode(reply.body)
+        require(reply.arguments == {'automation_id': 'PointerNonInvoke'} and
+                reply.body.get('automationId') == 'PointerNonInvoke',
+                'flash scenario did not activate the PointerNonInvoke receiver')
+        require(before['foregroundHwnd'] == after['foregroundHwnd'] != before['hwnd'],
+                'flash did not restore the original foreground window')
     target = (reply.arguments.get('automation_id') == 'PointerTarget' or 'xpath' in reply.arguments)
     field = 'buttonClicks' if target else 'nonInvokeClicks'
     require(after[field] == before[field] + 1, 'original selector receiver did not activate once')
@@ -282,6 +318,9 @@ def selector_click(reply, before, after):
     packets = physical.button_packets(before, after)
     require(len(packets) == 2, 'selector click did not deliver one physical press and release')
     point = drag.position(packets[0])
+    if route != 'element_search':
+        require({axis: reply.body.get(axis) for axis in ('x', 'y')} == point,
+                'reported physical click point differs from the signed packets')
     if target:
         bounds = before['buttonBounds']
         require(bounds == after['buttonBounds'] and bounds['left'] < point['x'] < bounds['right'] and

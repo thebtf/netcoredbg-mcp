@@ -15,6 +15,8 @@ from .native_pointer_qualification_replay import (
     hover_deadline,
     profiles,
     records,
+    refusal,
+    require_cancellation,
     selected,
     stale_cache_refusal,
 )
@@ -157,10 +159,8 @@ def test_lifetime_and_decoy_effect_are_independent_of_the_positive_reply():
         bind_decoy(d0, clicked, before)
 
 
-def selector_cell(*, delay_provider=False):
+def selector_cell(*, delay_provider=False, flash_as_provider=False):
     frames, target, foreign = [], [], []
-    positives = ('flash', 'stealth-provider', 'provider', 'exact', 'ordinary-with-secondary',
-                 'scoped-compound', 'new-name', 'scoped-xpath')
     refusals = ('stale-name', 'independent-child', 'ambiguous', 'foreign', 'covered')
 
     def wire(ident, name, body, args=None):
@@ -179,26 +179,86 @@ def selector_cell(*, delay_provider=False):
             'label': f'{mark}/{suffix}', 'nextRequest': next_request, 'observation': observation,
         }
 
+    def signed(points, cursor):
+        rows = [{'seq': 1, 'kind': 'move', 'mapped': True, 'clientX': cursor['x'], 'clientY': cursor['y'],
+                 'screenX': cursor['x'], 'screenY': cursor['y'], 'dpi': 96, 'left': False, 'right': False,
+                 'signature': 0, 'control': False}]
+        if points is None:
+            return rows
+        for kind, left in (('left-down', True), ('left-up', False)):
+            rows.append({'seq': len(rows) + 1, 'kind': kind, 'mapped': True,
+                         'clientX': points['x'], 'clientY': points['y'],
+                         'screenX': points['x'], 'screenY': points['y'], 'dpi': 96,
+                         'left': left, 'right': False, 'signature': SIGNATURE, 'control': False})
+        return rows
+
+    fields = {'buttonClicks': 0, 'nonInvokeClicks': 0, 'independentChildClicks': 0, 'menuOpens': 0,
+              'menuOpen': False, 'doubleClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0,
+              'clientOrigin': {'x': 0, 'y': 0}, 'dpi': 96, 'buttonPoint': {'x': 40, 'y': 50},
+              'nonInvokePoint': {'x': 60, 'y': 70},
+              'buttonBounds': {'left': 10, 'top': 10, 'right': 90, 'bottom': 90}, 'foregroundHwnd': '11'}
+
+    def receiver(seq, packets, **changes):
+        return {**pointer(1, 11, seq), 'lastSequence': len(packets), 'packets': packets,
+                'cursor': {'x': 20, 'y': 30}, **fields, **changes}
+
     wire(1, 'start_debug', {'success': True})
-    clicks = 0
-    cases = (*positives, *refusals)
+    plan = {
+        'flash': ('flash-focus', {'automation_id': 'PointerNonInvoke'}, 'nonInvokeClicks', 'nonInvokePoint'),
+        'stealth-provider': ('InvokePattern', {'automation_id': 'PointerTarget'}, 'buttonClicks', None),
+        'provider': ('InvokePattern', {'automation_id': 'PointerTarget'}, 'buttonClicks', None),
+        'exact': ('MouseClick', {'automation_id': 'PointerNonInvoke'}, 'nonInvokeClicks', 'nonInvokePoint'),
+        'ordinary-with-secondary': ('element_search', {'automation_id': 'PointerTarget', 'name': 'Pointer target'},
+                                    'buttonClicks', 'buttonPoint'),
+        'scoped-compound': ('element_search', {'automation_id': 'PointerNonInvoke', 'name': 'Pointer receiver',
+                                               'control_type': 'Edit', 'root_id': 'PointerClickScope'},
+                            'nonInvokeClicks', 'nonInvokePoint'),
+        'new-name': ('element_search', {'automation_id': 'PointerNonInvoke', 'name': 'Renamed pointer receiver',
+                                        'control_type': 'Edit', 'root_id': 'PointerClickScope'},
+                     'nonInvokeClicks', 'nonInvokePoint'),
+        'scoped-xpath': ('element_search', {'root_id': 'PointerClickScope',
+                                            'xpath': "//*[@AutomationId='PointerTarget' and @Name='Pointer target']"},
+                         'buttonClicks', 'buttonPoint'),
+    }
+    counters = {'buttonClicks': 0, 'nonInvokeClicks': 0}
+    if flash_as_provider:
+        plan['flash'] = ('InvokePattern', {'automation_id': 'PointerNonInvoke'}, 'nonInvokeClicks', 'nonInvokePoint')
+    cases = (*plan, *refusals)
     for ident, mark in enumerate(cases, 2):
-        delivered = mark in positives
-        body = {'clicked': True, 'method': 'InvokePattern'} if delivered else {'error': 'refused'}
-        wire(ident, 'ui_click', body, {'automation_id': 'PointerTarget'})
-        before = {**pointer(1, 11, len(target) + 1), 'cursor': {'x': 20, 'y': 30},
-                  'buttonClicks': clicks, 'scrollOffset': 0, 'horizontalOffset': 0}
-        target.append(entry(mark, 'before', ident, before))
+        route, args, field, key = plan.get(mark, (None, {'automation_id': 'PointerNonInvoke'}, None, None))
+        body = {'clicked': True, 'method': route} if route else {'error': 'refused'}
+        if route == 'flash-focus':
+            body = {'clicked': True, 'method': route, 'automationId': 'PointerNonInvoke',
+                    'mode': 'flash-focus', 'flash_ms': 299, **fields[key]}
+        elif route == 'MouseClick':
+            body |= fields[key]
+        elif route == 'InvokePattern':
+            body = {'clicked': True, 'method': route,
+                    'automationId': 'PointerNonInvoke' if mark == 'flash' else 'PointerTarget',
+                    **({'mode': 'stealth'} if mark in ('stealth-provider', 'flash') else {})}
+        wire(ident, 'ui_click', body, args)
+        after_packets, applied = signed(None, {'x': 20, 'y': 30}), dict(counters)
+        if key and route != 'InvokePattern':
+            after_packets = signed(fields[key], fields[key])
+        if field:
+            applied['buttonClicks' if route == 'InvokePattern' else field] += 1
+        stealth = mark in ('flash', 'stealth-provider')
         delayed = delay_provider and mark == 'provider'
-        target.append(entry(mark, 'after', ident + 1, {
-            **before, 'seq': before['seq'] + 1,
-            'buttonClicks': clicks + int(delivered and not delayed),
-        }))
-        clicks += int(delivered)
-        if delayed or not delivered:
-            target.append(entry(mark, 'pending' if delayed else 'settled', ident + 1, {
-                **before, 'seq': before['seq'] + 2, 'buttonClicks': clicks,
-            }))
+        reached = counters if delayed else applied
+        before = receiver(len(target) + 1, signed(None, {'x': 20, 'y': 30}), **counters,
+                          foregroundHwnd='12' if stealth else '11')
+        target.append(entry(mark, 'before', ident, before))
+        target.append(entry(mark, 'after', ident + 1, receiver(
+            before['seq'] + 1, after_packets, **reached,
+            foregroundHwnd='12' if stealth else '11',
+            **({'providerForegroundHwnd': '11'} if stealth else {}))))
+        if delayed:
+            target.append(entry(mark, 'pending', ident + 1, receiver(
+                before['seq'] + 2, after_packets, **applied, foregroundHwnd='11')))
+        elif not route:
+            target.append(entry(mark, 'settled', ident + 1, receiver(
+                before['seq'] + 2, after_packets, **counters, foregroundHwnd='11')))
+        counters = applied
         foreign.append(entry(mark, 'before', ident, decoy(len(foreign) + 1)))
         foreign.append(entry(mark, 'after', ident + 1, decoy(len(foreign) + 1)))
     wire(2 + len(cases), 'stop_debug', {'success': True})
@@ -238,6 +298,95 @@ def test_replay_rejects_unproven_selector_refusal(change, diagnostic):
         foreign['nextRequest'] += 1
     with pytest.raises(ValueError, match=diagnostic):
         records(cell, 'click')
+
+
+def test_flash_scenario_rejects_a_provider_reply_as_its_own_route():
+    with pytest.raises(ValueError, match='expected flash-focus click route'):
+        records(selector_cell(flash_as_provider=True), 'click')
+
+
+def test_flash_scenario_requires_real_signed_press_and_release():
+    cell = selector_cell()
+    row = next(row for row in cell.target if row['label'] == 'flash/after')
+    row['observation']['packets'] = row['observation']['packets'][:1]
+    row['observation']['lastSequence'] = 1
+    with pytest.raises(ValueError, match='press and release'):
+        records(cell, 'click')
+
+
+@pytest.mark.parametrize(('scenario', 'change', 'diagnostic'), [
+    ('flash', {'x': 61}, 'differs from the signed packets'),
+    ('stealth-provider', {'mode': None}, 'wrong provider click mode'),
+])
+def test_selector_replay_rejects_a_wrong_reported_point_or_stealth_mode(scenario, change, diagnostic):
+    cell = selector_cell()
+    ident = next(row['nextRequest'] for row in cell.target if row['label'] == scenario + '/before')
+    for frame in cell.frames:
+        msg = json.loads(frame['text'])
+        if frame['direction'] == 'received' and msg.get('id') == ident:
+            msg['result']['structuredContent'].update(change)
+            frame['text'] = json.dumps(msg)
+            break
+    with pytest.raises(ValueError, match=diagnostic):
+        records(Cell(cell.origin, cell.frames, cell.target, cell.decoy, cell.processes), 'click')
+
+
+@pytest.mark.parametrize(
+    ('change', 'diagnostic'),
+    [('after-reply', 'not exactly one matching notice'),
+     ('before-request', 'not exactly one matching notice'),
+     ('duplicate', 'not exactly one matching notice'),
+     ('wrong-request', 'not exactly one matching notice')],
+)
+def test_drag_cancel_requires_one_cancellation_between_request_and_reply(change, diagnostic):
+    def frame(direction, message):
+        return {'direction': direction, 'text': json.dumps({'jsonrpc': '2.0', **message})}
+
+    request = frame('sent', {'id': 9, 'method': 'tools/call', 'params': {'name': 'ui_drag'}})
+    notice = frame('sent', {'method': 'notifications/cancelled', 'params': {'requestId': 9}})
+    reply = frame('received', {'id': 9, 'error': {'code': 0, 'message': 'unknown'}})
+    frames = [request, notice, reply]
+    if change == 'after-reply':
+        frames = [request, reply, notice]
+    elif change == 'before-request':
+        frames = [notice, request, reply]
+    elif change == 'duplicate':
+        frames = [request, notice, notice, reply]
+    else:
+        frames = [request, frame('sent', {'method': 'notifications/cancelled', 'params': {'requestId': 8}}), reply]
+    with pytest.raises(ValueError, match=diagnostic):
+        require_cancellation(frames, 9)
+    assert require_cancellation([request, notice, reply], 9) is None
+
+
+@pytest.mark.parametrize(
+    ('change', 'diagnostic'),
+    [('moved', 'original cursor or foreground'),
+     ('foreground', 'original cursor or foreground'),
+     ('hovering', 'original cursor or foreground'),
+     ('null-cursor', 'original cursor or foreground')],
+)
+def test_every_refused_hover_keeps_the_original_cursor_and_foreground(change, diagnostic):
+    before = {**pointer(1, 11, 1), 'cursor': {'x': 20, 'y': 30}, 'buttonPoint': {'x': 40, 'y': 50},
+              'mouseOverTarget': False, 'foregroundHwnd': '11', 'dpi': 96,
+              'focus': 'PointerHoverFocus', 'focusChanges': 1}
+    after = {**before, 'seq': 2}
+    pair = {'request': {'params': {'name': 'ui_hover',
+                                   'arguments': {'automation_id': 'PointerNonInvoke', 'root_id': 'Root', 'timeout_ms': 25}}},
+            'response': {'result': {'structuredContent': {
+                'status': 'BLOCKED', 'reason': 'target is covered', 'pointerMutationState': 'not_started'}}}}
+    reply = as_call(pair)
+    assert refusal(reply, before, after) == 'refused-without-effect'
+    if change == 'moved':
+        after['cursor'] = {'x': 40, 'y': 50}
+    elif change == 'foreground':
+        after['foregroundHwnd'] = '12'
+    elif change == 'hovering':
+        after['mouseOverTarget'] = True
+    else:
+        after['cursor'] = None
+    with pytest.raises(ValueError, match=diagnostic):
+        refusal(reply, before, after)
 
 
 def test_stale_cache_refresh_requires_a_certain_refusal_and_no_delivery():
