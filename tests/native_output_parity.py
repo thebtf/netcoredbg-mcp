@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import psutil
 
+from . import native_smoke_cursor_observations as cursors
 from .installed_reference_consumer import CLIENT, PROTOCOL
 from .native_inspection_runner import InspectionWire, data, top_fixture_frame
 from .native_install_journey import Family, private_env
@@ -38,7 +39,7 @@ V1_SCOPE = "smoke-v1-scope"
 V2_PREFLIGHT = "smoke-v2-preflight"
 DIRECTORY_POLL = "app-diagnostics-poll"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
-PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, LAUNCH_DIAGNOSTICS, *PAIRED_MODES)
+PRE_EOF_JOURNEYS = (cursors.JOURNEY, "smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, LAUNCH_DIAGNOSTICS, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -1749,8 +1750,10 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
         empty = data(await call("output_assert_since", "v1-empty-before-launch", checkpoint="before"))
         require(empty["status"] == "PASS" and empty["searched_range"]["line_count"] == 0 and not identity.exists(),
                 "The idle checkpoint did not start with an empty range")
-    if journey == "app-diagnostics":
+    if journey in ("app-diagnostics", cursors.JOURNEY):
         launch_env["NCD044_DIAGNOSTIC_FILE"] = str(project / f"{nonce}.diagnostic.json")
+    if journey == cursors.JOURNEY:
+        launch_env["NCD045_CURSOR_CONTROL"] = "1"
     launched_at = monotonic()
     family.begin()
     started = data(
@@ -1781,6 +1784,12 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
         before_out == [BEFORE, "NCD042 before barrier"] and before_err == ["NCD042 before stderr"],
         "Unexpected early output or category",
     )
+
+    if journey == cursors.JOURNEY:
+        proof = await cursors.exercise_live_sources(call, program, workspace, evidence, nonce, pid,
+                                                   (before_out, before_err), wait_outputs)
+        cleanup = await stop_output_fixture(call, family, target, ticks, nonce)
+        return {**cleanup, "cursors": proof}
 
     if journey == "smoke-owned-cleanup":
         return await exercise_owned_cleanup(
@@ -2112,9 +2121,10 @@ async def capture(platform, journey="stock-output-boundary", *, diagnostic=False
             await observe(side, entry, adapter, env, cwd, out, program, journey, mode, diagnostic=diagnostic)
         except (ValueError, OSError) as exc:
             failures.append(f"{mode}: {exc}" if mode else str(exc))
+    card = "NCD-045" if journey == cursors.JOURNEY else "NCD-042" if journey == "stock-output-boundary" else "NCD-044"
     save(
         evidence / "summary.json",
-        {"card": "NCD-042" if journey == "stock-output-boundary" else "NCD-044",
+        {"card": card,
          "diagnostic": journey, **({"cells": cells} if diagnostic or journey == BASELINE_BUILD else {}), "failures": failures},
     )
     require(not failures, "; ".join(failures))

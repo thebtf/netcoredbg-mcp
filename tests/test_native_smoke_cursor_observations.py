@@ -34,7 +34,8 @@ def live_interval():
         if index == 0:
             continuation["sources"]["trace_source"]["after_ordinal"] += 1
             continuation["sources"]["app_diagnostics"].update(after_index=1, entry_count=1)
-        output = ([{"text": stdout[index] + "\n", "category": "stdout", "sequence": 11 + index}]
+        output = ([{"text": stdout[index] + "\n", "category": "stdout", "sequence": 11 + index,
+                    "variables_reference": 0}]
                   if index < 2 else [])
         reply = {"status": "PASS", "final": False, "run_id": run_id, "events": deepcopy(tail[index:index + 1]),
                  "event_cursor": {"after_cursor": cursor["after_cursor"], "limit": 1,
@@ -58,6 +59,7 @@ def test_held_interval_accepts_actual_tail_output_trace_and_diagnostic(live_inte
     (("events", 0, "cursor"), 6, "Lifecycle page"),
     (("source_deltas", "debug_output", "entries", 0, "sequence"), 12, "Output page"),
     (("source_deltas", "debug_output", "entries", 0, "text"), "replaced\n", "ordinary output"),
+    (("source_deltas", "debug_output", "entries", 0, "variables_reference"), None, "Output page"),
     (("source_deltas", "trace_source", "entries", 0, "tracepoint_id"), "tp-decoy", "ordinary trace"),
     (("source_deltas", "app_diagnostics", "entries", 0, "value", "app", "process_id"), 382, "fixture JSON"),
 ])
