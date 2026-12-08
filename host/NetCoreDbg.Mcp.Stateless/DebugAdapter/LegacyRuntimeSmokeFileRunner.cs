@@ -953,6 +953,13 @@ internal static class LegacyRuntimeSmokeFileRunner
                         bool FileObservationRetained() => fileObservation?.CleanupFailure is not null ||
                             LinuxFileObservationOwnership.Shared.UnresolvedReason is not null;
 
+                        JsonObject DiagnosticRow(JsonObject probe, bool afterPhase, string? status) => new()
+                        {
+                            ["case_id"] = caseResult["id"]?.DeepClone(), ["transition_index"] = returned.Count,
+                            ["phase"] = afterPhase ? "after" : "before", ["probe"] = Text(probe["name"]) ?? "app_diagnostics",
+                            ["status"] = status,
+                        };
+
                         async Task<JsonObject> ObserveLeafAsync(JsonObject probe, bool afterPhase, string? pack = null, string? source = null)
                         {
                             CheckDeadline();
@@ -974,7 +981,21 @@ internal static class LegacyRuntimeSmokeFileRunner
                             {
                                 var request = kind == "app_diagnostics" && declaredDiagnostics is not null && effect?.DiagnosticLaunch is null
                                     ? LegacySmokeAppDiagnostics.BindDeclaredLaunch(probe, declaredDiagnostics) : probe;
-                                observation = await probeObserver(request, executionToken).ConfigureAwait(false);
+                                if (kind == "app_diagnostics" && effect is { DiagnosticProgress: { } publish })
+                                {
+                                    effect.DiagnosticAcquisitionProgress = (field, metadata) =>
+                                    {
+                                        var row = DiagnosticRow(probe, afterPhase, "RUNNING");
+                                        row["reason"] = Text(metadata["reason"]) ?? $"waiting for app_diagnostics.{field}";
+                                        row["progress"] = new JsonObject { ["field"] = field, ["metadata"] = metadata };
+                                        string appName = Text(probe["app"]?["name"]) ?? "app";
+                                        row["evidence_ref"] = $"diagnostic:app_diagnostics:{appName}";
+                                        publish(row);
+                                    };
+                                    try { observation = await probeObserver(request, executionToken).ConfigureAwait(false); }
+                                    finally { effect.DiagnosticAcquisitionProgress = null; }
+                                }
+                                else observation = await probeObserver(request, executionToken).ConfigureAwait(false);
                             }
                             if (kind == "output.field") ApplyOutputFieldExpectation(probe, observation, afterPhase);
                             if (kind == "debug.evaluate" && observation["outcome_unknown"]?.GetValue<bool>() != true)
@@ -1010,12 +1031,7 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 results.Add(observation);
                                 if (effect?.DiagnosticProgress is { } publish && Text(probe["kind"]) == "app_diagnostics")
                                 {
-                                    var row = new JsonObject
-                                    {
-                                        ["case_id"] = caseResult["id"]?.DeepClone(), ["transition_index"] = returned.Count,
-                                        ["phase"] = afterPhase ? "after" : "before", ["probe"] = Text(probe["name"]) ?? "app_diagnostics",
-                                        ["status"] = observation["status"]?.DeepClone(),
-                                    };
+                                    var row = DiagnosticRow(probe, afterPhase, Text(observation["status"]));
                                     foreach (var key in new[] { "reason", "value", "evidence_ref" })
                                         if (observation.ContainsKey(key)) row[key] = Compact(observation[key]);
                                     publish(row);

@@ -22,7 +22,7 @@ def require_live_marks(run_id, implicit, explicit):
     return implicit["cursor"]
 
 
-def require_cursor_pages(run_id, initial, exchanges, *, tail, outputs, trace, diagnostic):
+def require_cursor_pages(run_id, initial, exchanges, *, tail, outputs, trace, diagnostic, held_path):
     """Compare a stable held interval before EOF; each exchange is (sent arguments, received data)."""
     events = []
     entries = {source: [] for source in SOURCES}
@@ -80,12 +80,16 @@ def require_cursor_pages(run_id, initial, exchanges, *, tail, outputs, trace, di
     require(trace and [tuple(e[key] for key in TRACE_FIELDS) for e in entries["trace_source"]]
             == [tuple(e[key] for key in TRACE_FIELDS) for e in trace],
             "Paged trace differs from the ordinary trace read")
-    require(len(entries["app_diagnostics"]) == 1, "The original diagnostic was dropped or repeated")
-    entry, = entries["app_diagnostics"]
-    require(entry["phase"] == "after" and entry["status"] == "PASS"
+    require(len(entries["app_diagnostics"]) == 2, "The published report and held progress were not each read once")
+    entry, waiting = entries["app_diagnostics"]
+    require(entry["case_id"] == "published" and entry["phase"] == "after" and entry["status"] == "PASS"
             and entry["value"]["app"]["process_id"] == diagnostic["app"]["process_id"]
             and entry["value"]["observations"] == diagnostic["observations"],
             "Paged diagnostic differs from the original fixture JSON")
+    require(waiting["case_id"] == "held" and waiting["status"] == "RUNNING" and waiting["phase"] == "after"
+            and waiting["progress"]["field"] == "wait_json" and waiting["progress"]["metadata"]["path"] == held_path
+            and waiting["progress"]["metadata"]["observed"] is False and "value" not in waiting,
+            "The pending diagnostic progress substituted another case or claimed a completed observation")
     return cursor
 
 
@@ -126,6 +130,15 @@ async def exercise_live_sources(call, program, workspace, evidence, nonce, pid, 
     run_id = started.get("run_id")
     require(isinstance(run_id, str) and bool(run_id) and started["final"] is False,
             "The installed product did not admit the requested durable run")
+    async with asyncio.timeout(6):
+        while True:
+            baseline = await read("runtime_smoke_evidence_bundle", "await-initial-diagnostic-progress", run_id=run_id)
+            require(baseline["final"] is False and baseline["run_id"] == run_id, "The first report was not held")
+            position = baseline["event_cursor"].get("sources", {}).get("app_diagnostics", {})
+            if position.get("entry_count"):
+                require(position["entry_count"] == 1, "Repeated waiting polls were published as new diagnostics")
+                break
+            await asyncio.sleep(.04)
     implicit = await read("runtime_smoke_mark_event_cursor", "implicit-source-defaults", run_id=run_id, agent_mode=True)
     explicit = await read("runtime_smoke_mark_event_cursor", "explicit-trace-exclusion", run_id=run_id,
                           agent_mode=True, include_trace_source=False)
@@ -156,7 +169,7 @@ async def exercise_live_sources(call, program, workspace, evidence, nonce, pid, 
             ready = await read("runtime_smoke_get_event_delta", "await-live-diagnostic", cursor=initial_cursor, event_limit=0)
             require(ready["run_id"] == run_id and ready["final"] is False and not release.exists(),
                     "The run completed instead of publishing a diagnostic while held")
-            if ready["source_deltas"]["app_diagnostics"]["available"]:
+            if ready["source_deltas"]["app_diagnostics"]["available"] >= 2:
                 break
             await asyncio.sleep(.04)
 
@@ -173,7 +186,7 @@ async def exercise_live_sources(call, program, workspace, evidence, nonce, pid, 
     require(tail["run_id"] == run_id and tail["final"] is False and bool(tail["events"]),
             "Independent lifecycle tail lost the admitted run")
     require_cursor_pages(run_id, initial_cursor, exchanges, tail=tail["events"], outputs=outputs,
-                         trace=trace, diagnostic=published)
+                         trace=trace, diagnostic=published, held_path=str(release))
 
     copyfile(path, release)
     waited = await read("runtime_smoke_wait_for_result", "wait-after-release", run_id=run_id, timeout_ms=5000)

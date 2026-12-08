@@ -72,10 +72,17 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
             {
                 ["cursor"] = cursor.DeepClone(), ["event_limit"] = 1,
             });
+            while (true)
+            {
+                var waiting = await Call("runtime_smoke_evidence_bundle", new JsonObject { ["run_id"] = runId });
+                Assert.False((bool?)waiting["final"]);
+                if ((int?)waiting["event_cursor"]?["sources"]?["app_diagnostics"]?["entry_count"] == 1) break;
+                await Task.Delay(25, deadline.Token);
+            }
             var marked = await Mark();
             Assert.False((bool?)marked["final"]);
             var original = Assert.IsType<JsonObject>(marked["cursor"]);
-            Assert.Equal(0, (int?)original["sources"]?["app_diagnostics"]?["after_index"]);
+            Assert.Equal(1, (int?)original["sources"]?["app_diagnostics"]?["after_index"]);
             await Publish("first.json", "original report");
 
             JsonObject delta;
@@ -91,7 +98,21 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
             Assert.Equal("report", (string?)entry?["case_id"]);
             Assert.Equal("original report", (string?)entry?["value"]?["observations"]?[0]?["value"]?["marker"]);
             var continuation = Assert.IsType<JsonObject>(delta["cursor"]);
-            Assert.Equal(1, (int?)continuation["sources"]?["app_diagnostics"]?["after_index"]);
+            Assert.Equal(2, (int?)continuation["sources"]?["app_diagnostics"]?["after_index"]);
+            JsonObject heldProgress;
+            while (true)
+            {
+                heldProgress = await Delta(continuation);
+                Assert.False((bool?)heldProgress["final"]);
+                if (Assert.IsType<JsonArray>(heldProgress["source_deltas"]?["app_diagnostics"]?["entries"]).Count != 0) break;
+                await Task.Delay(25, deadline.Token);
+            }
+            var waitingRecord = Assert.Single(Assert.IsType<JsonArray>(heldProgress["source_deltas"]?["app_diagnostics"]?["entries"]));
+            Assert.Equal("RUNNING", (string?)waitingRecord?["status"]);
+            Assert.Equal("held", (string?)waitingRecord?["case_id"]);
+            Assert.False((bool?)waitingRecord?["progress"]?["metadata"]?["observed"]);
+            Assert.Null(waitingRecord?["value"]);
+            continuation = Assert.IsType<JsonObject>(heldProgress["cursor"]);
             var quiet = await Delta(continuation);
             Assert.False((bool?)quiet["final"]);
             Assert.Empty(Assert.IsType<JsonArray>(quiet["source_deltas"]?["app_diagnostics"]?["entries"]));
@@ -103,7 +124,7 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
             var next = Assert.Single(Assert.IsType<JsonArray>(last["source_deltas"]?["app_diagnostics"]?["entries"]));
             Assert.Equal("held", (string?)next?["case_id"]);
             Assert.Equal("second report", (string?)next?["value"]?["observations"]?[0]?["value"]?["marker"]);
-            Assert.Equal(2, (int?)last["cursor"]?["sources"]?["app_diagnostics"]?["after_index"]);
+            Assert.Equal(4, (int?)last["cursor"]?["sources"]?["app_diagnostics"]?["after_index"]);
         }
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }

@@ -11,7 +11,7 @@ def live_interval():
     initial = {"run_id": run_id, "after_cursor": 4, "sources": {
         "debug_output": {"after_sequence": 10, "trimmed_before": 0},
         "trace_source": {"after_ordinal": 13},
-        "app_diagnostics": {"after_index": 0, "entry_count": 0},
+        "app_diagnostics": {"after_index": 1, "entry_count": 1},
     }}
     tail = [{"run_id": run_id, "cursor": sequence, "kind": kind, "status": "RUNNING"}
             for sequence, kind in ((5, "transition_completed"), (6, "transition_started"))]
@@ -19,7 +19,11 @@ def live_interval():
     trace = [{"timestamp": 39.5, "file": "Program.cs", "line": 23, "expression": "result", "value": "42",
               "thread_id": 1, "tracepoint_id": "tp-2"}]
     diagnostic = {"app": {"process_id": 381}, "observations": [{"value": {"marker": "original"}}]}
-    diagnostic_entry = {"phase": "after", "status": "PASS", "value": deepcopy(diagnostic)}
+    diagnostic_entry = {"case_id": "published", "phase": "after", "status": "PASS", "value": deepcopy(diagnostic)}
+    held_path = "terminal.json"
+    progress = {"case_id": "held", "phase": "after", "status": "RUNNING", "progress": {
+        "field": "wait_json", "metadata": {"path": held_path, "observed": False},
+    }}
     exchanges = []
     cursor = initial
     for index in range(3):
@@ -33,7 +37,8 @@ def live_interval():
             continuation["sources"]["debug_output"]["after_sequence"] += 1
         if index == 0:
             continuation["sources"]["trace_source"]["after_ordinal"] += 1
-            continuation["sources"]["app_diagnostics"].update(after_index=1, entry_count=1)
+        if index < 2:
+            continuation["sources"]["app_diagnostics"].update(after_index=2 + index, entry_count=3)
         output = ([{"text": stdout[index] + "\n", "category": "stdout", "sequence": 11 + index,
                     "variables_reference": 0}]
                   if index < 2 else [])
@@ -42,10 +47,10 @@ def live_interval():
                                   "stale_cursor": False, "dropped_count": 0}, "cursor": continuation,
                  "source_deltas": {"debug_output": page(output, 2 - index),
                                    "trace_source": page(deepcopy(trace) if not index else [], int(not index)),
-                                   "app_diagnostics": page([diagnostic_entry] if not index else [], int(not index))}}
+                                   "app_diagnostics": page([diagnostic_entry, progress][index:index + 1], 2 - index)}}
         exchanges.append(({"cursor": deepcopy(cursor), "event_limit": 1}, reply))
         cursor = continuation
-    expected = {"tail": tail, "outputs": {"stdout": stdout}, "trace": trace, "diagnostic": diagnostic}
+    expected = {"tail": tail, "outputs": {"stdout": stdout}, "trace": trace, "diagnostic": diagnostic, "held_path": held_path}
     return run_id, initial, exchanges, expected
 
 
@@ -70,6 +75,14 @@ def test_rejects_substituted_or_skipped_evidence(live_interval, path, replacemen
         target = target[key]
     target[path[-1]] = replacement
     with pytest.raises(ValueError, match=reason):
+        require_cursor_pages(run_id, initial, exchanges, **expected)
+
+
+def test_pending_case_cannot_pass_with_another_files_progress(live_interval):
+    run_id, initial, exchanges, expected = live_interval
+    progress = exchanges[1][1]["source_deltas"]["app_diagnostics"]["entries"][0]["progress"]
+    progress["metadata"]["path"] = "decoy.json"
+    with pytest.raises(ValueError, match="pending diagnostic progress"):
         require_cursor_pages(run_id, initial, exchanges, **expected)
 
 

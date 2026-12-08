@@ -5248,7 +5248,7 @@ internal static partial class Program
             {
                 "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
                     (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken),
-                    token, effect?.DiagnosticLaunch),
+                    token, effect?.DiagnosticLaunch, effect?.DiagnosticAcquisitionProgress),
                 "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe["expression"]!.GetValue<string>(),
                     probe["name"]?.GetValue<string>(), generation, sessionId, owner, effect, token),
                 _ => ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token),
