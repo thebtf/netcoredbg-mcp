@@ -126,6 +126,12 @@ def foreground_order(events, *, sent, received, activated, sampled, target, prev
             'lastSampleTick': sampled, 'events': events, 'target': target, 'previous': previous, 'final': final}
 
 
+def require_flash_focus_mode(body):
+    duration = body.get('flash_ms')
+    require(body.get('mode') == 'flash-focus' and type(duration) is int and duration >= 0,
+            'flash click did not report flash-focus mode and elapsed time')
+
+
 def bridge_foreground_order(stderr, observation, pid):
     marker = "NATIVE_SELECTOR_INVOKE "
     rows = [json.loads(line.split(marker, 1)[1]) for line in stderr.splitlines() if marker in line]
@@ -296,8 +302,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                         require(reply.body.get('clicked') is True and reply.body.get('automationId') == receiver and
                                 reply.body.get('method') == route, 'exact physical click returned the wrong route')
                         if stealth:
-                            require(reply.body.get('mode') == 'stealth' and type(reply.body.get('flash_ms')) is int,
-                                    'flash click did not report stealth and elapsed time')
+                            require_flash_focus_mode(reply.body)
                         point = {key: reply.body.get(key) for key in ('x', 'y')}
                         require(all(type(value) is int for value in point.values()), 'no signed physical point in exact click reply')
                     packets = [row for row in rows if row['kind'] != 'move']

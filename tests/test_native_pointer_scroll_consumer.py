@@ -117,6 +117,18 @@ def test_scroll_cannot_credit_a_click_or_movement_on_the_wrong_axis():
             require_effect(before, {**after, **wrong}, 'down', 2)
 
 
+@pytest.mark.parametrize('body', [
+    {'mode': 'stealth', 'flash_ms': 15},
+    {'mode': 'flash-focus'},
+    {'mode': 'flash-focus', 'flash_ms': -1},
+    {'mode': 'flash-focus', 'flash_ms': True},
+])
+def test_flash_focus_requires_its_released_mode_and_timing(body):
+    consumer.require_flash_focus_mode({'mode': 'flash-focus', 'flash_ms': 15})
+    with pytest.raises(ObservationError, match='flash-focus mode and elapsed time'):
+        consumer.require_flash_focus_mode(body)
+
+
 def test_stealth_provider_observer_requires_observed_activation_and_restoration():
     before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
               'dropped': 0, 'packets': [], 'buttonClicks': 0, 'providerForegroundHwnd': None,

@@ -2932,7 +2932,13 @@ async def test_ui_bring_to_front_disables_session_stealth_mode(foreground_case) 
 
 
 @pytest.mark.asyncio
-async def test_ui_click_stealth_response_includes_mode() -> None:
+@pytest.mark.parametrize(('bridge_reply', 'mode'), [
+    ({'clicked': True, 'method': 'InvokePattern'}, 'stealth'),
+    ({'clicked': True, 'method': 'flash-focus', 'flash_ms': 12}, 'flash-focus'),
+])
+async def test_ui_click_stealth_response_includes_mode(
+    bridge_reply: dict[str, object], mode: str,
+) -> None:
     from netcoredbg_mcp.session.manager import DebugState
     from netcoredbg_mcp.tools.ui import register_ui_tools
     from netcoredbg_mcp.ui.flaui_client import FlaUIBackend
@@ -2940,7 +2946,7 @@ async def test_ui_click_stealth_response_includes_mode() -> None:
     backend = FlaUIBackend.__new__(FlaUIBackend)
     backend._process_id = 42
     backend._client = MagicMock()
-    backend._client.call = AsyncMock(return_value={"clicked": True, "method": "InvokePattern"})
+    backend._client.call = AsyncMock(return_value=bridge_reply)
     backend._element_cache = {}
     session = SimpleNamespace(
         process_registry=None,
@@ -2959,8 +2965,7 @@ async def test_ui_click_stealth_response_includes_mode() -> None:
         response = await registry.tools["ui_click"](SimpleNamespace(), automation_id="btnInvoke")
 
     backend.client.call.assert_awaited_once_with("click", {"automationId": "btnInvoke"})
-    assert response["data"]["mode"] == "stealth"
-    assert response["data"]["method"] == "InvokePattern"
+    assert response["data"] == {**bridge_reply, "mode": mode}
 
 
 @pytest.mark.asyncio

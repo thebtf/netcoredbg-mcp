@@ -698,6 +698,19 @@ public sealed class LegacyWindowStateContractTests
         Assert.Null(outcome["data"]);
     }
 
+    [Theory]
+    [InlineData(false, "MouseClick", null)]
+    [InlineData(true, "flash-focus", "flash-focus")]
+    public void OwnedSelectorClick_ReportsTheReleasedPhysicalMode(bool stealth, string method, string? mode)
+    {
+        var project = Client.Assembly.GetType("FlaUIBridge.Commands.NativeSelectorClickWire", true)!
+            .GetMethod("PhysicalResult", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var result = (JsonObject)project.Invoke(null, ["OwnedEdit", stealth, -30, 20, 15])!;
+        var expected = new JsonObject { ["clicked"] = true, ["automationId"] = "OwnedEdit", ["method"] = method, ["x"] = -30, ["y"] = 20 };
+        if (mode is not null) { expected["mode"] = mode; expected["flash_ms"] = 15; }
+        Assert.True(JsonNode.DeepEquals(expected, result), result.ToJsonString());
+    }
+
     [WindowsPipeTheory]
     [InlineData("complete", 31, true)]
     [InlineData("unknown", 31, true)]

@@ -263,6 +263,8 @@ def selector_click(reply, before, after):
     if reply.body['method'] == 'InvokePattern':
         scroll.require_click_effect(before, after, True, foreground_restored=reply.body.get('mode') == 'stealth')
         return 'provider-activation'
+    if reply.body['method'] == 'flash-focus':
+        scroll.require_flash_focus_mode(reply.body)
     target = (reply.arguments.get('automation_id') == 'PointerTarget' or 'xpath' in reply.arguments)
     field = 'buttonClicks' if target else 'nonInvokeClicks'
     require(after[field] == before[field] + 1, 'original selector receiver did not activate once')

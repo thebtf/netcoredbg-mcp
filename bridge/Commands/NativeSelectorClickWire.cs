@@ -77,7 +77,7 @@ internal static class NativeSelectorClickWire
     {
         if (id is null) return new JsonObject { ["clicked"] = true, ["method"] = "element_search" };
         var data = new JsonObject { ["clicked"] = true, ["automationId"] = id, ["method"] = stealth ? "flash-focus" : "MouseClick", ["x"] = x, ["y"] = y };
-        if (stealth) { data["mode"] = "stealth"; data["flash_ms"] = flashMs; }
+        if (stealth) { data["mode"] = "flash-focus"; data["flash_ms"] = flashMs; }
         return data;
     }
 }
