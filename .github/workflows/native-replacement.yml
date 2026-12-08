@@ -326,7 +326,7 @@ permissions:
 jobs:
   child-session-readiness:
     name: Child session route / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'child-session-readiness' && inputs.mode == 'preflight'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'child-session-readiness'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
