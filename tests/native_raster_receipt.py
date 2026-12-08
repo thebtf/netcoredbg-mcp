@@ -62,6 +62,40 @@ def _origin(report):
     return int(report["hwnd"]), report["pid"], report["processStartTicks"]
 
 
+def live_secondary(raw):
+    require(raw, "NCD-036 BLOCKED: no independently attested NCD031_LIVE_TOPOLOGY")
+    pair = json.loads(raw)
+    require(isinstance(pair, list) and len(pair) == 2, "expected the attested primary and secondary pair")
+    for row in pair:
+        require(isinstance(row, dict) and isinstance(row.get("Name"), str) and bool(row["Name"])
+                and all(type(row.get(key)) is int for key in ("Left", "Top", "Right", "Bottom", "Dpi"))
+                and "ObserverError" in row and row["ObserverError"] is None
+                and "ObserverCloseError" in row and row["ObserverCloseError"] is None,
+                "invalid display attestation")
+    primary, secondary = pair
+    require(primary.get("Primary") is True and secondary.get("Primary") is False and primary["Name"] != secondary["Name"]
+            and tuple(primary[k] for k in ("Left", "Top", "Right", "Bottom", "Dpi")) == (0, 0, 1024, 768, 96),
+            "expected the unchanged 1024x768 primary at 96 DPI")
+    left, top, right, bottom, dpi = (secondary[key] for key in ("Left", "Top", "Right", "Bottom", "Dpi"))
+    require((right - left, bottom - top, dpi) == (3840, 2160, 288)
+            and (left >= 1024 or right <= 0 or top >= 768 or bottom <= 0),
+            "expected the distinct offset 3840x2160 secondary at 288 DPI")
+    return {"bounds": dict(left=left, top=top, right=right, bottom=bottom), "dpi": dpi}
+
+
+def contains(bounds, rectangle):
+    return (bounds["left"] <= rectangle["left"] < rectangle["right"] <= bounds["right"]
+            and bounds["top"] <= rectangle["top"] < rectangle["bottom"] <= bounds["bottom"])
+
+
+def placed_receiver(original, report, geometry, display, *, marked=False):
+    bounds, _, dpi = geometry
+    pointer = report["pointer"]
+    return (_origin(original) == _origin(report) == _origin(pointer)
+            and dpi == pointer["dpi"] == display["dpi"] and contains(display["bounds"], bounds)
+            and (not marked or contains(bounds, report["annotationGeometry"]["button"])))
+
+
 class RasterReplay:
     def __init__(self, read_member, *, reference=False, archived_media=None):
         self.read = read_member
@@ -249,6 +283,20 @@ class RasterReplay:
                                                "sha256": _digest(json.dumps(reply, sort_keys=True).encode())},
                 "witness": row.get("stage", row.get("file")), **checked}
 
+    def core_display(self):
+        initial = self.rows["initial"]
+        display = initial["secondaryDisplay"]
+        self.require_placed(initial, initial["window"], initial["cover"], initial["coverGeometry"])
+        return display
+
+    def require_placed(self, initial, target, cover, cover_geometry):
+        display = initial["secondaryDisplay"]
+        require(display["dpi"] == 288 and initial["covered"] is True
+                and placed_receiver(initial["originalWindow"], target, initial["geometry"], display, marked=True)
+                and placed_receiver(initial["originalCover"], cover, cover_geometry, display)
+                and _origin(target)[0] != _origin(cover)[0] and target["pid"] != cover["pid"],
+                "core raster no longer shows both original receivers on the attested secondary")
+
     def click(self, stage, annotation_stage, *, non_unit_dpi=False):
         row, request, reply = self.call(stage, CLICK)
         annotation, annotation_request, annotation_reply = self.call(annotation_stage, ANNOTATION)
@@ -263,6 +311,12 @@ class RasterReplay:
         require(_origin(before) == _origin(after) == _origin(annotation["window"]), "annotated receiver lifetime changed")
         foreign_before, foreign_after = row["foreignBefore"], row["foreignAfter"]
         require(_origin(foreign_before) == _origin(foreign_after) != _origin(before), "decoy witness was substituted")
+        placement = {}
+        if "secondaryDisplay" in self.initial:
+            self.require_placed(self.initial, before, foreign_before, row["coverGeometry"])
+            self.require_placed(self.initial, after, foreign_after, row["coverGeometry"])
+            placement = {"secondaryDisplay": self.initial["secondaryDisplay"], "targetBounds": annotation["geometry"][0],
+                         "coverBounds": row["coverGeometry"][0], "clientOrigin": row["clientOrigin"]}
         require_no_delivery(foreign_before["pointer"], foreign_after["pointer"])
         require(foreign_before["invokeCount"] == foreign_after["invokeCount"] and
                 after["invokeCount"] == before["invokeCount"] + 1 and
@@ -290,7 +344,7 @@ class RasterReplay:
         else:
             packets = require_delivery(before_pointer, after_pointer, point, client=client, dpi=dpi)
             require(packets == row["signedPair"], "retained signed-pair summary differs from pointer witness")
-        return self._record(row, request, reply, annotationRequestId=annotation_request["id"], dpi=dpi, packets=packets)
+        return self._record(row, request, reply, annotationRequestId=annotation_request["id"], dpi=dpi, packets=packets, **placement)
 
     def refusal(self, stage, tool, *, inventory=False):
         row, request, reply = self.call(stage, tool)
@@ -438,6 +492,7 @@ def _receipt_inputs(output, package, source, run, attempt, job):
 def _replay_journeys(output, header, stamp, bridge_hash):
     label_map = json.loads((output / "journeys.json").read_bytes())
     peers = {}
+    display = None
     for side in ("candidate", "reference"):
         observed = {}
         plans = label_map[side]
@@ -462,6 +517,10 @@ def _replay_journeys(output, header, stamp, bridge_hash):
                     require(summary["bridge_sha256"] == bridge_hash, f"{prefix}: stock bridge is not from the exact package")
             else:
                 require(summary["wheelSha256"] == DIGEST, f"{prefix}: reference is not the pinned wheel")
+            if "click-explicit-generation" in stages:
+                if display is None:
+                    display = live_secondary((output / "active-topology.json").read_text(encoding="utf-8"))
+                require(replay.core_display() == display, f"{prefix}: placement differs from the active attestation")
             cleanup = replay.cleanup(expect_retained=any(stage not in ("unknown-affinity", "protected-affinity") for stage in stages))
             for stage in stages:
                 require(stage not in observed, f"duplicate {side} case: {stage}")

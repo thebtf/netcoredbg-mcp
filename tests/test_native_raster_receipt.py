@@ -99,6 +99,57 @@ class HostedRasterAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex((AssertionError, ValueError), "default-width sentinel"):
             geometry_admission(({**bounds, "right": 1168}, {}, 120), {"pointer": {"dpi": 120}})
 
+    def test_core_placement_requires_the_attested_secondary_and_original_receivers(self):
+        from .native_raster_receipt import live_secondary, placed_receiver
+
+        primary = dict(Name="primary", Primary=True, Left=0, Top=0, Right=1024, Bottom=768,
+                       Dpi=96, ObserverError=None, ObserverCloseError=None)
+        secondary = dict(Name="owned", Primary=False, Left=1024, Top=0, Right=4864, Bottom=2160,
+                         Dpi=288, ObserverError=None, ObserverCloseError=None)
+        self.assertEqual(live_secondary(json.dumps([primary, secondary])), {
+            "bounds": {"left": 1024, "top": 0, "right": 4864, "bottom": 2160}, "dpi": 288,
+        })
+        for invalid in (None, "not-json", json.dumps([primary]), json.dumps([primary, dict(secondary, Dpi=96)]),
+                        json.dumps([primary, dict(secondary, Left=0, Right=3840)]),
+                        json.dumps([primary, dict(secondary, ObserverError="could not sample HWND")])):
+            with self.subTest(topology=invalid), self.assertRaises((AssertionError, ValueError)):
+                live_secondary(invalid)
+
+        # A signed origin is data, not a normalization to primary-screen coordinates.
+        display = live_secondary(json.dumps([primary, dict(secondary, Left=-3840, Right=0)]))
+        origin = dict(hwnd="24", pid=300, processStartTicks="400")
+        original = {**origin, "pointer": {**origin, "dpi": 96}}
+        button = dict(left=-2850, top=1000, right=-2200, bottom=1100)
+        moved = {**origin, "pointer": {**origin, "dpi": 288}, "annotationGeometry": {"button": button}}
+        bounds = dict(left=-3680, top=160, right=-1760, bottom=1420)
+        geometry = (bounds, {}, 288)
+        self.assertTrue(placed_receiver(original, moved, geometry, display, marked=True))
+        for invalid in (
+            dict(moved, hwnd="99"), dict(moved, processStartTicks="401"), dict(moved, pointer=original["pointer"]),
+            dict(moved, annotationGeometry={"button": dict(button, left=1200, right=1800)}),
+        ):
+            with self.subTest(receiver=invalid):
+                self.assertFalse(placed_receiver(original, invalid, geometry, display, marked=True))
+        self.assertFalse(placed_receiver(original, moved, (dict(bounds, left=-4000), {}, 288), display, marked=True))
+        self.assertFalse(placed_receiver(original, moved, (bounds, {}, 96), display, marked=True))
+
+        foreign = dict(hwnd="25", pid=301, processStartTicks="401")
+        cover = {**foreign, "pointer": {**foreign, "dpi": 288}}
+        cover_geometry = (dict(bounds, left=-2850, right=-930), {}, 288)
+        initial = {"stage": "initial", "covered": True, "window": moved, "geometry": geometry, "cover": cover,
+                   "secondaryDisplay": display, "originalWindow": original, "originalCover": foreign,
+                   "coverGeometry": cover_geometry}
+
+        def replay_initial(row):
+            members = {"captures.json": json.dumps([row]).encode(), "frames.json": b"[]"}
+            return RasterReplay(members.__getitem__).core_display()
+
+        self.assertEqual(replay_initial(initial), display)
+        for invalid in (dict(initial, cover=moved, originalCover=original),
+                        dict(initial, coverGeometry=(dict(cover_geometry[0], right=2), {}, 288))):
+            with self.subTest(cover=invalid["coverGeometry"]), self.assertRaises((AssertionError, ValueError)):
+                replay_initial(invalid)
+
     def test_unknown_affinity_requires_original_policy_attempt_without_capture(self):
         from .native_raster_receipt import _check_stage
 

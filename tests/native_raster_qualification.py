@@ -17,12 +17,26 @@ from .installed_reference_consumer import CLIENT, PROTOCOL, Wire, require
 from .native_physical_click_consumer import DesktopWitness, require_delivery, require_no_delivery
 from .native_raster_receipt import (
     ANNOTATION, CARD, CASES, CLICK, PAIRED_NEGATIVES, PLATFORM, SCREEN, RasterReplay, _check_stage,
+    live_secondary, placed_receiver,
 )
 from .native_target_binding_consumer import ACTION, bundle_processes, observation, require_runner, unbound_witness
 from .native_wpf_journey_consumer import envelope, foreground_observer, next_report, tool_call, window_geometry
 from . import native_wpf_journey_consumer as stock_observer
 
 PREVIEW_WIDTH = 217
+
+
+async def sample_placed(desktop, directory, original, display, *, marked=False):
+    hwnd = int(original["hwnd"])
+    sequence = original["sequence"]
+    async with asyncio.timeout(10):
+        while True:
+            report = await observation(directory, sequence)
+            sequence = report["sequence"]
+            geometry, _ = window_geometry(hwnd, 0)
+            if placed_receiver(original, report, geometry, display, marked=marked):
+                require(desktop.owner(hwnd) == original["pid"], "placed fixture lost its original HWND")
+                return report, geometry
 
 
 def geometry_admission(geometry, receiver):
@@ -73,7 +87,7 @@ class Observation:
         require(not row["filesAfter"], "stop_debug left owned files")
 
 
-async def scenario(wire, process, fixture, adapter, root, output, artifacts, rows, reference, trace):
+async def scenario(wire, process, fixture, adapter, root, output, artifacts, rows, reference, trace, display):
     record = Observation(wire, output, artifacts, rows)
     await wire.request("initialize", {"protocolVersion": PROTOCOL, "clientInfo": CLIENT, "capabilities": {}})
     await wire.send(method="notifications/initialized", params={})
@@ -82,9 +96,13 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
     app = root / "target"
     app.mkdir()
     settings = {"NATIVE_WPF_JOURNEY_ANNOTATIONS": "1", "NATIVE_WPF_JOURNEY_ANNOTATION_CLICK": "1"}
+    require((display is None) == (trace is not None), "expected the attested display only for the core scenario")
+    if display is not None:
+        settings["NATIVE_DISCOVERY_MIXED_DPI"] = "1"
     started = envelope(await tool_call(wire, "start_debug", program=str(fixture), cwd=str(fixture.parent),
         pre_build=False, stop_at_entry=False, stealth_mode=False, env={**settings,
-        "PROVIDER_ATTACH_ORACLE_DIR": str(app), "NATIVE_WPF_JOURNEY_ROLE": "target", "NATIVE_WPF_JOURNEY_WIDE": "1"}))
+        "PROVIDER_ATTACH_ORACLE_DIR": str(app), "NATIVE_WPF_JOURNEY_ROLE": "target",
+        "NATIVE_WPF_JOURNEY_WIDE": "0" if display is not None else "1"}))
     require(started["data"]["success"] is True, "installed peer did not launch the fixture")
     first = await observation(app)
     target = psutil.Process(first["pid"])
@@ -97,11 +115,26 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
         cover_hwnd = int(cover["hwnd"])
         require(hwnd != cover_hwnd and target.pid != cover["pid"], "cover is not independent")
         with DesktopWitness() as desktop:
-            box = window_geometry(hwnd, cover_hwnd)[0][0]
+            original, original_cover = first, cover
+            placement = {}
+            if display is not None:
+                left, top = (display["bounds"][axis] + 160 for axis in ("left", "top"))
+                desktop.place(hwnd, target.pid, left, top, 0)
+                first, observed_geometry = await sample_placed(desktop, app, original, display, marked=True)
+                box = observed_geometry[0]
+            else:
+                box = window_geometry(hwnd, cover_hwnd)[0][0]
             desktop.place(cover_hwnd, cover["pid"], (box["left"] + box["right"]) // 2 - 5, box["top"], -1)
+            if display is not None:
+                cover, cover_geometry = await sample_placed(desktop, cover_root, original_cover, display)
+                placement = {"originalWindow": original, "originalCover": original_cover,
+                             "secondaryDisplay": display, "coverGeometry": cover_geometry}
             geometry, covered = window_geometry(hwnd, cover_hwnd)
             actual = {"window": first, "geometry": geometry, "covered": covered}
-            rows.append({"stage": "initial", **actual, "cover": cover})
+            rows.append({"stage": "initial", **actual, "cover": cover, **placement})
+            if display is not None:
+                require(placed_receiver(original, first, geometry, display, marked=True),
+                        "original marked fixture moved off the attested secondary")
             require(covered, "NCD-036 BLOCKED: the owned witness did not cover the target center")
             if trace is not None:
                 observed = inventory(artifacts)
@@ -186,15 +219,27 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
                 retained, foreground = inventory(artifacts), desktop.foreground()
                 client, dpi = desktop.local(hwnd, point)
                 origin = [point["x"] - client[0], point["y"] - client[1]]
+                current_geometry = window_geometry(hwnd, cover_hwnd)[0]
+                cover_geometry = window_geometry(cover_hwnd, hwnd)[0]
+                require(current_geometry == geometry and dpi == geometry[2]
+                        and placed_receiver(original, before, current_geometry, display, marked=True)
+                        and placed_receiver(original_cover, foreign, cover_geometry, display),
+                        "annotation click did not retain both measured receivers on the attested secondary")
                 if not refused:
+                    require(before["annotationGeometry"]["button"] == rect, "published receiver rectangle moved")
                     require(desktop.hit(point) == (hwnd, target.pid) and not desktop.left_down(),
                             "annotated point is not exclusively owned by the fixture")
                 row, reply = await record.call(stage, CLICK, arguments, annotationStage=annotation,
                     before=before, foreignBefore=foreign, foregroundBefore=foreground, filesBefore=retained,
-                    clientOrigin=origin)
+                    clientOrigin=origin, coverGeometry=cover_geometry)
                 current, other = await asyncio.gather(observation(app, before["sequence"]), observation(cover_root, foreign["sequence"]))
                 current, other = await asyncio.gather(observation(app, current["sequence"]), observation(cover_root, other["sequence"]))
                 row.update(after=current, foreignAfter=other, foregroundAfter=desktop.foreground(), filesAfter=inventory(artifacts))
+                require(window_geometry(hwnd, cover_hwnd)[0] == geometry
+                        and window_geometry(cover_hwnd, hwnd)[0] == cover_geometry
+                        and placed_receiver(original, current, geometry, display, marked=True)
+                        and placed_receiver(original_cover, other, cover_geometry, display),
+                        "annotation click changed the witnessed window placement or lifetime")
                 envelope(reply, refused=refused)
                 require(retained == row["filesAfter"], "click changed retained files")
                 require_no_delivery(foreign["pointer"], other["pointer"])
@@ -242,7 +287,7 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
             await record.stop(target)
 
 
-async def observe(entry, bridge, adapter, fixture, root, output, identity, *, reference=False, controlled=False):
+async def observe(entry, bridge, adapter, fixture, root, output, identity, *, reference=False, controlled=False, display=None):
     root.mkdir()
     output.mkdir(parents=True)
     artifacts = root / "artifacts"
@@ -270,7 +315,8 @@ async def observe(entry, bridge, adapter, fixture, root, output, identity, *, re
         children = set()
         try:
             async with asyncio.timeout(150):
-                await scenario(Wire(host, frames=frames), process, fixture, adapter, root, output, artifacts, rows, reference, trace)
+                await scenario(Wire(host, frames=frames), process, fixture, adapter, root, output, artifacts, rows,
+                               reference, trace, display)
         finally:
             try:
                 children.update(process.children(recursive=True))
@@ -306,12 +352,14 @@ def publish(checkout, project, target, config="Debug", *properties):
                  checkout, pair.BUILD_TIMEOUT)
 
 
-def capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity):
+def capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity, display):
     plans = {"candidate": {}, "reference": {}}
 
     def confirm(side, journey, stages):
         directory = output / side / journey
         replay = RasterReplay(lambda name: (directory / name).read_bytes(), reference=side == "reference")
+        if journey == "core":
+            require(replay.core_display() == display, "core did not use the attested secondary")
         replay.cleanup(expect_retained=journey not in ("affinity", "protected"))
         for stage in stages:
             _check_stage(replay, stage)
@@ -319,9 +367,10 @@ def capture_journeys(checkout, work, output, native, reference, bridge, frozen_b
 
     both = CASES["AC-036-1"] + PAIRED_NEGATIVES
     asyncio.run(observe(reference, frozen_bridge, adapter, fixture, work / "reference-core",
-                        output / "reference/core", identity, reference=True))
+                        output / "reference/core", identity, reference=True, display=display))
     confirm("reference", "core", both)
-    asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core", identity))
+    asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
+                        identity, display=display))
     confirm("candidate", "core", (*both, "opt-in-printwindow", "failed-cohort-publication", "no-marks",
                                    "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark", "stale-root"))
 
@@ -357,6 +406,8 @@ def capture(root, job):
     require_runner(source)
     pair.admission(CARD, PLATFORM, checkout, source, run_id=run, attempt=attempt, owned_children=0)
     require(job > 0 and root.resolve() == pair.owned_scratch("036-raster", PLATFORM, run, attempt), "wrong hosted job or scratch")
+    active_topology = os.environ.get("NCD031_LIVE_TOPOLOGY", "")
+    display = live_secondary(active_topology)
     root.mkdir()
     work = root / "work"
     work.mkdir()
@@ -385,7 +436,8 @@ def capture(root, job):
                         bridgeSha256=pair.sha256(bridge), wheelSha256=pair.sha256(wheel))
         require(identity["wheelSha256"] == DIGEST, "wrong frozen wheel")
         pair.save(output / "identity.json", identity)
-        capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity)
+        (output / "active-topology.json").write_text(active_topology, encoding="utf-8")
+        capture_journeys(checkout, work, output, native, reference, bridge, frozen_bridge, adapter, fixture, identity, display)
     finally:
         shutil.rmtree(work)
 
