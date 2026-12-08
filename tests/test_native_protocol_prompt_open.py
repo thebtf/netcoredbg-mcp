@@ -156,8 +156,8 @@ def test_known_refusal_samples_the_untouched_picker_without_retry(staged_open, e
         asyncio.run(literal_open.open_from_prompt(wire, SimpleNamespace(command=sample),
                                                   state(fixture, required=("main",)), "a0" * 16))
     assert str(raised.value) == error
-    notes = getattr(raised.value, "__notes__", [])
-    assert notes == (["Untouched picker was not proven: the refused call changed or accepted a live dialog"] if edit_changed else [])
+    details = literal_open.open_failure_artifact(raised.value).get("details", {})
+    assert details == ({"untouchedPicker": "ValueError: the refused call changed or accepted a live dialog"} if edit_changed else {})
     assert samples == [(6, "open-file-dialog", "prompt-open:picker"),
                        (7, "sample-file-dialog", "prompt-open:before"),
                        (8, "sample-file-dialog", "prompt-open:after")]
@@ -166,6 +166,18 @@ def test_known_refusal_samples_the_untouched_picker_without_retry(staged_open, e
 
 def replay_staged(frames, before, after, fixture):
     return replay(frames, before, after, state(fixture, required=("main",)))
+
+
+@pytest.mark.parametrize("moved", ["start-reply", "stop-pair"])
+def test_replay_rejects_misordered_owned_lifetime(staged_open, moved):
+    frames = staged_open[0]
+    if moved == "start-reply":
+        reply = frames.pop(1)
+        frames.insert(9, reply)
+    else:
+        frames[10:] = frames[12:] + frames[10:12]
+    with pytest.raises(ValueError, match="Open lifecycle frame order"):
+        replay_staged(*staged_open)
 
 
 def test_binds_original_wire_and_fixture_read_separately(staged_open):
@@ -277,6 +289,7 @@ def test_open_retires_only_its_own_input_and_parent():
 
 @pytest.fixture
 def local_capture(monkeypatch, tmp_path):
+    monkeypatch.setattr(literal_open, "require_literal_runner", lambda _sha: None)
     for name, value in {**ROUTE, "RUNNER_OS": "Windows", "GITHUB_SHA": "a" * 40,
                         "RUNNER_TEMP": str(tmp_path), "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "2"}.items():
         monkeypatch.setenv(name, value)
@@ -319,7 +332,9 @@ def test_preexisting_parent_is_untouched_without_launch(local_capture, monkeypat
 
 @pytest.mark.parametrize("parent_removed", [True, False])
 @pytest.mark.parametrize("failure_type", [ValueError, literal_open.LiteralOpenRefusal, literal_open.LiteralOpenUnconfirmed])
-def test_failed_open_retains_post_retirement_readback(local_capture, monkeypatch, parent_removed, failure_type):
+@pytest.mark.parametrize("cleanup_write_fails", [False, True])
+def test_failed_open_retains_post_retirement_readback(local_capture, monkeypatch, parent_removed, failure_type,
+                                                      cleanup_write_fails):
     target, output, args = local_capture
     refusal = failure_type("No Open receiver acceptance")
     events = []
@@ -384,12 +399,26 @@ def test_failed_open_retains_post_retirement_readback(local_capture, monkeypatch
     monkeypatch.setattr(literal_open, "wait_for_phase", ready)
     monkeypatch.setattr(literal_open, "open_from_prompt", refused)
     monkeypatch.setattr(literal_open.psutil, "Process", lambda pid: receiver if pid == 21 else pytest.fail("wrong receiver"))
+    receipt = output / "literal-open-cleanup.json"
+    if cleanup_write_fails:
+        def fail_write(path, _receipt):
+            assert path == receipt
+            raise OSError("cleanup receipt is unwritable")
+
+        monkeypatch.setattr(literal_open, "save", fail_write)
     with pytest.raises(ValueError) as raised:
         asyncio.run(literal_open.capture_open(*args))
     assert raised.value is refusal
-    cleanup = json.loads((output / "literal-open-cleanup.json").read_text(encoding="utf-8"))
     assert events[-3:] == ["peer retired", "original-file", "original-parent"]
     assert parent_readbacks == 1
+    failure = literal_open.open_failure_artifact(raised.value)
+    assert failure["error"] == f"{failure_type.__name__}: No Open receiver acceptance"
+    if cleanup_write_fails:
+        assert failure["details"] == {"cleanupReceiptWrite": "OSError: cleanup receipt is unwritable"}
+        assert not receipt.exists()
+        return
+    assert "details" not in failure
+    cleanup = json.loads(receipt.read_text(encoding="utf-8"))
     assert cleanup["fileAfter"] is None and cleanup["closeOrder"] == ["file", "parent"]
     if parent_removed:
         require_cleanup(cleanup, {"fileIdentity": file_identity})
@@ -483,6 +512,7 @@ def test_process_retirement_keeps_the_journey_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(runner.psutil, "Process", lambda pid: Owner())
     monkeypatch.setattr(runner.psutil, "wait_procs", lambda processes, timeout: (processes, []))
+    monkeypatch.setattr(runner, "_confirm_windows_wait", lambda remaining, _inventory: (remaining, []))
 
     async def capture():
         async with runner.managed(["peer.exe"], tmp_path, {}, None, proof):

@@ -162,7 +162,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     literal_grid = card == "NCD-043" and scope == candidate_slice == "literal-prompt-grid"
     literal_open = card == "NCD-043" and scope == candidate_slice == "literal-prompt-open"
     if literal_open:
-        from .native_protocol_prompt_open import require_literal_runner
+        from .native_protocol_prompt_open import open_failure_artifact, require_literal_runner
 
         require_literal_runner(sha)
     if literal_grid:
@@ -328,7 +328,8 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         try:
             asyncio.run(journey(sha, paths, root / "primary-wpf-candidate", output, {}))
         except Exception as exc:
-            save(output / f"{scope}-wpf-candidate-failure.json", {"error": f"{type(exc).__name__}: {exc}"})
+            failure = open_failure_artifact(exc) if literal_open else {"error": f"{type(exc).__name__}: {exc}"}
+            save(output / f"{scope}-wpf-candidate-failure.json", failure)
             raise
         return
 

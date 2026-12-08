@@ -125,6 +125,17 @@ class LiteralOpenUnconfirmed(ValueError):
     """The original Open request returned, but the receiver did not prove acceptance."""
 
 
+def record_open_failure_detail(failure: BaseException, key: str, error: Exception) -> None:
+    vars(failure).setdefault("literal_open_details", {})[key] = f"{type(error).__name__}: {error}"
+
+
+def open_failure_artifact(error: Exception) -> dict:
+    result = {"error": f"{type(error).__name__}: {error}"}
+    if details := getattr(error, "literal_open_details", None):
+        result["details"] = details
+    return result
+
+
 async def open_from_prompt(wire, own, owner: FixtureState, nonce):
     from .native_file_dialog_consumer import require_refused, unchanged_dialog
 
@@ -157,7 +168,7 @@ async def open_from_prompt(wire, own, owner: FixtureState, nonce):
                     and all(after.get(key) is None for key in ("returnedPath", "markerWritten", "literalReadSha256")),
                     "the untouched picker sample did not bracket the original Open refusal")
         except Exception as witness_error:
-            refusal.add_note(f"Untouched picker was not proven: {witness_error}")
+            record_open_failure_detail(refusal, "untouchedPicker", witness_error)
         raise refusal
     try:
         after = await own.command(wire, "sample-file-dialog", "closed", "prompt-open:after", retain_receiver_error=True)
@@ -191,9 +202,10 @@ def replay(frames, before, after, owner: FixtureState):
     require([pair["request"]["params"] for pair in active] ==
             [{"name": name, "arguments": arguments} for name, arguments in controls],
             "missing original debugger receiver binding")
-    positions = [messages.index((direction, pair[key])) for pair in [*active, opens[0]]
+    ordered_pairs = [pairs[lifetime["start_debug"]], *active, opens[0], pairs[lifetime["stop_debug"]]]
+    positions = [messages.index((direction, pair[key])) for pair in ordered_pairs
                  for direction, key in (("sent", "request"), ("received", "response"))]
-    require(positions == sorted(positions), "the Open owner was not observed before dispatch")
+    require(positions == sorted(positions), "invalid Open lifecycle frame order")
     debug, tree, select = [Call(name, arguments, pair["request"], pair["response"])
                            for (name, arguments), pair in zip(controls, active, strict=True)]
     require(debug.error is None and debug.body.get("debuggeePid") == owner["pid"],
@@ -323,7 +335,7 @@ async def capture_open(source_sha, paths, workspace, output, proof):
                 primary_failure = capture_failure or open_failure
                 if primary_failure is None:
                     raise
-                primary_failure.add_note(f"Could not retain literal Open cleanup readback: {error}")
+                record_open_failure_detail(primary_failure, "cleanupReceiptWrite", error)
     if open_failure is not None:
         raise open_failure
     stamp = load(output / "identity.json")
