@@ -2146,12 +2146,13 @@ def managed_attachment_transition(before: dict, attached: dict, after_stop: dict
     return "still-attached" if states[2] else "observed-detached"
 
 
-def attached_adapter_matches(image: Path, original: Path, staged: bool) -> bool:
-    if not staged:
-        return same_path(image, original)
+def attached_adapter_matches(image: Path, original: Path, staged: bool, *, allow_direct: bool = False) -> bool:
+    direct = same_path(image, original)
+    if direct or not staged:
+        return direct and (not staged or allow_direct)
     return (image.name.casefold() == original.name.casefold() and
-            image.parent.name.startswith(".native-passive-stage-") and not same_path(image, original) and
-            image.is_file() and sha256(image) == sha256(original))
+            image.parent.name.startswith(".native-passive-stage-") and image.is_file() and
+            sha256(image) == sha256(original))
 
 
 def require_installed_passive_stop(attach: dict, stopped: tuple[bool, dict]) -> None:
@@ -2696,14 +2697,20 @@ async def attach_sibling(
         require(data_of(attached[1]) == {"success": True, "processId": target.pid},
                 "Attach did not identify the independently owned target")
         owned.sample()
+        native = inputs.peer == "native"
+        allow_direct = native and inputs.platform == "windows-x64" and inputs.journey == ATTACH_CASE_MEMORY
         adapters = [row for row in owned.known.values() if live(row["pid"], row["birth"]) is not None and
-                    attached_adapter_matches(Path(row["image"]), inputs.debugger, inputs.peer == "native")]
+                    attached_adapter_matches(Path(row["image"]), inputs.debugger, native, allow_direct=allow_direct)]
         require(len(adapters) == 1 and incarnation not in owned.known,
                 "The peer does not own exactly one verified stock adapter separate from the fixture")
         result["adapter"] = adapters[0]
-        stage = Path(adapters[0]["image"]).parent if inputs.peer == "native" else None
+        image = Path(adapters[0]["image"])
+        direct = allow_direct and same_path(image, inputs.debugger)
+        stage = image.parent if native and not direct else None
         result["stageVerified"] = stage is not None
-        if inputs.peer == "native":
+        if direct:
+            result["adapterImageSha256"] = sha256(image)
+        if native:
             terminate = await peer.call("terminate_debug", {})
             result["terminateRefusal"] = terminate[1]
             require(refusal_of(*terminate) == "Cannot terminate an externally owned process. Use stop_debug for passive detach.",
@@ -2744,6 +2751,7 @@ async def attach_sibling(
                                             if linux else [])
         if stage is not None:
             require(not stage.exists(), "Verified stock adapter stage survived passive stop")
+        if native:
             require("CLR detach is unconfirmed" in stopped[1].get("message", ""),
                     "Adapter retirement claimed generic CLR detach confirmation")
         require_installed_passive_stop(result, stopped)
@@ -3308,7 +3316,8 @@ async def journey(
         return {"peer": inputs.peer, "platform": inputs.platform, "journey": inputs.journey,
                 "protocol": initialized.get("protocolVersion"), "attach": stages["attach"], "stops": [],
                 "provenance": {"entrySha256": sha256(inputs.entry), "programSha256": sha256(program),
-                               "debuggerSha256": sha256(inputs.debugger), "peerPid": owned.anchor[0], "sha": inputs.sha}}
+                               "debugger": str(inputs.debugger), "debuggerSha256": sha256(inputs.debugger),
+                               "peerPid": owned.anchor[0], "sha": inputs.sha}}
     if inputs.journey == "restart":
         required = ("start_debug", "restart_debug", "get_build_diagnostics", "get_debug_state", "get_output_tail", "stop_debug")
     elif inputs.journey == "full":

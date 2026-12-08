@@ -1702,7 +1702,8 @@ def _replay(evidence, manifest, identity, *, image_check, historical_wrappers):
                 linux_memory(folder, observation, identity, image_check)
             elif scenario in (capture.memory.ATTACH_CASE_MEMORY, capture.memory.ATTACH_METRIC):
                 provenance["replay"] = capture.memory.require_observation(
-                    folder, side, platform, identity["sourceSha"], scenario, qualification=True)
+                    folder, side, platform, identity["sourceSha"], scenario, qualification=True,
+                    expected_adapter=(identity["stockAdapter"], identity["stockArchiveMemberSha256"]))
                 if scenario == capture.memory.ATTACH_CASE_MEMORY:
                     provenance["comparatorInputs"] = attach_baseline(folder, observation, platform)
             elif scenario == "plan-file-grammar":

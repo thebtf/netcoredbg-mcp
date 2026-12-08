@@ -59,8 +59,29 @@ def _replay(frames: list[dict], expected: list[tuple[str, dict | None, dict]]) -
     return result
 
 
+def require_adapter_identity(attach: dict, provenance: dict, platform: str, journey: str, native: bool,
+                             expected_adapter: tuple[str, str] | None) -> None:
+    staged = attach.get("stageVerified")
+    path_type = PureWindowsPath if platform == "windows-x64" else PurePosixPath
+    image = path_type(attach["adapter"]["image"])
+    if native and staged is True:
+        require(image.is_absolute() and image.parent.name.startswith(".native-passive-stage-"),
+                "Attach adapter is not the observed staged stock image")
+        return
+    if not native and staged is False:
+        return
+    require(native and staged is False and platform == "windows-x64" and journey == ATTACH_CASE_MEMORY,
+            "Attach adapter is not the observed staged stock image")
+    configured, digest = lifecycle.need(expected_adapter, "Missing the original configured stock debugger identity")
+    expected = path_type(configured)
+    require(expected.is_absolute() and image == expected == path_type(provenance.get("debugger", "")) and
+            len(digest) == 64 and all(char in "0123456789abcdef" for char in digest) and
+            attach.get("adapterImageSha256") == provenance.get("debuggerSha256") == digest,
+            "Direct Windows attach did not use the original configured stock debugger")
+
+
 def require_observation(out: Path, side: str, platform: str, source_sha: str, journey: str, *,
-                        qualification: bool = False) -> dict:
+                        qualification: bool = False, expected_adapter: tuple[str, str] | None = None) -> dict:
     peer = _peer(side, platform, journey, qualification=qualification)
     native = peer == "native"
     linux = platform == "linux-x64"
@@ -80,8 +101,8 @@ def require_observation(out: Path, side: str, platform: str, source_sha: str, jo
     target, adapter, anchor = attach["target"], attach["adapter"], cleanup["peerIdentity"]
     provenance = observed["provenance"]
     require(provenance["sha"] == source_sha and provenance["peerPid"] == anchor["pid"] and
-            adapter in cleanup["observedProcesses"] and attach["stageVerified"] is native,
-            "Attach did not use the observed installed peer and adapter")
+            adapter in cleanup["observedProcesses"], "Attach did not use the observed installed peer and adapter")
+    require_adapter_identity(attach, provenance, platform, journey, native, expected_adapter)
     if native:
         path_type = PurePosixPath if linux else PureWindowsPath
         require(not any(path_type(row["image"]).name.casefold().startswith("python")
@@ -212,6 +233,7 @@ async def observe(side: str, entry: Path, adapter: Path, directory: Path, out: P
         "Observed bytes differ from the supplied installed peer, stock adapter or prebuilt fixture")
     anchor = _read(out / "cleanup.json")["peerIdentity"]
     require(Path(anchor["image"]) == entry, "Observed peer image differs from the installed entry")
-    verdict = require_observation(out, side, platform, source_sha, journey, qualification=qualification)
+    verdict = require_observation(out, side, platform, source_sha, journey, qualification=qualification,
+                                  expected_adapter=(str(adapter), provenance["debuggerSha256"]))
     lifecycle.write_evidence(out, VERDICT_FILE, verdict)
     return verdict

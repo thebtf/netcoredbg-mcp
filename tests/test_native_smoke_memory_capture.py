@@ -118,6 +118,36 @@ def test_original_native_threshold_requires_matching_explicit_disposition(tmp_pa
             assert validate(tmp_path, side, observed)["verdict"] == "NATIVE_THRESHOLD_ENFORCED"
 
 
+def test_direct_stock_adapter_only_accepts_the_exact_configured_image(tmp_path):
+    original = tmp_path / "stock" / "netcoredbg.exe"
+    lookalike = tmp_path / "other" / original.name
+    staged = tmp_path / (".native-passive-stage-" + "a" * 32) / original.name
+    for image in (original, lookalike, staged):
+        image.parent.mkdir()
+        image.write_bytes(b"configured stock fixture")
+    matches = capture.lifecycle.attached_adapter_matches
+    assert matches(original, original, staged=True, allow_direct=True)
+    assert not matches(original, original, staged=True)
+    assert not matches(lookalike, original, staged=True, allow_direct=True)
+    assert matches(staged, original, staged=True)
+    staged.write_bytes(b"different stock fixture")
+    assert not matches(staged, original, staged=True, allow_direct=True)
+
+
+def test_direct_windows_replay_requires_the_original_configured_path_and_digest():
+    digest = hashlib.sha256(b"configured stock fixture").hexdigest()
+    configured = r"D:\ci\stock\netcoredbg.exe"
+    attach = {"stageVerified": False, "adapter": {"image": configured}, "adapterImageSha256": digest}
+    provenance = {"debugger": configured, "debuggerSha256": digest}
+    replay = capture.require_adapter_identity
+    replay(attach, provenance, "windows-x64", capture.ATTACH_CASE_MEMORY, True, (configured, digest))
+    for unbound in (None, (r"D:\ci\other\netcoredbg.exe", digest), (configured, "0" * 64)):
+        with pytest.raises(ValueError, match="configured stock debugger"):
+            replay(attach, provenance, "windows-x64", capture.ATTACH_CASE_MEMORY, True, unbound)
+    with pytest.raises(ValueError, match="staged stock image"):
+        replay(attach, provenance, "linux-x64", capture.ATTACH_CASE_MEMORY, True, (configured, digest))
+
+
 @pytest.mark.parametrize("side,platform,journey", [
     ("foreign", "linux-x64", capture.ATTACH_METRIC),
     ("candidate", "windows-x64", capture.ATTACH_METRIC),
