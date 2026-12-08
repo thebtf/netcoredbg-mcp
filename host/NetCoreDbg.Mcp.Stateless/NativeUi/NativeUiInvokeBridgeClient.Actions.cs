@@ -25,10 +25,12 @@ internal sealed partial class NativeUiInvokeBridgeClient
         Func<bool> authorizeDispatch,
         CancellationToken cancellationToken)
     {
+        var fileDialog = NativeUiActionContract.ReadText(request, "action") == "file_dialog";
         if (Interlocked.Exchange(ref _started, 1) != 0 ||
             !NativeUiActionContract.IsPrepare(request) ||
             !IsRequestWithinBounds(request))
         {
+            if (fileDialog) TraceFileDialogRefusal("transport-request");
             return Refused(NativeUiActionContract.RefusedInvalidArguments);
         }
 
@@ -43,7 +45,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
             await WriteRequestAsync(authorizationNonce, correlationId, request, cancellationToken).ConfigureAwait(false);
             var prepared = await ReadActionResponseAsync(authorizationNonce, correlationId, cancellationToken, maximumBytes)
                 .ConfigureAwait(false);
-            TraceProviderRefusal(request, prepared);
+            TraceProviderRefusal(request, prepared, "prepare");
             var status = NativeUiActionContract.ReadStatus(prepared);
             if (status is "refused" or "blocked" || (status == "failed" && NativeUiActionContract.ReadMessage(prepared) is { Length: > 0 }))
                 return prepared;
@@ -56,7 +58,10 @@ internal sealed partial class NativeUiInvokeBridgeClient
             // against a different one.
             cancellationToken.ThrowIfCancellationRequested();
             if (!authorizeDispatch())
+            {
+                if (fileDialog) TraceFileDialogRefusal("transport-commit-authorization");
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
+            }
             cancellationToken.ThrowIfCancellationRequested();
             dispatchStarted = true;
             await WriteRequestAsync(
@@ -72,7 +77,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
 
             var response = await ReadActionResponseAsync(authorizationNonce, correlationId, cancellationToken, maximumBytes)
                 .ConfigureAwait(false);
-            TraceProviderRefusal(request, response);
+            TraceProviderRefusal(request, response, "commit");
             return NativeUiActionContract.ReadStatus(response) switch
             {
                 "succeeded" when response["result"] is JsonObject => response,
@@ -83,6 +88,7 @@ internal sealed partial class NativeUiInvokeBridgeClient
         }
         catch (Exception error)
         {
+            if (fileDialog && !dispatchStarted) TraceFileDialogRefusal("transport-prepare");
             if (grid && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
                 Console.Error.WriteLine($"native-ui-grid: {(dispatchStarted ? "commit" : "prepare")} {error.GetType().Name}");
             // A partial commit write, cancellation, lost reply or provider exception can hide
@@ -208,11 +214,29 @@ internal sealed partial class NativeUiInvokeBridgeClient
         return response;
     }
 
-    private static void TraceProviderRefusal(JsonObject request, JsonObject reply)
+    internal static void TraceFileDialogRefusal(string status)
+    {
+        if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1") return;
+        try { Console.Error.WriteLine($"native-ui-file-dialog: {status}"); }
+        catch (IOException) { }
+    }
+
+    private static void TraceProviderRefusal(JsonObject request, JsonObject reply, string phase)
     {
         if (Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") != "1") return;
         var action = NativeUiActionContract.ReadText(request, "action");
         var stage = NativeUiActionContract.ReadText(reply, "stage");
+        if (action == "file_dialog" && NativeUiActionContract.ReadStatus(reply) is "refused" or "blocked" or "failed")
+        {
+            var reason = stage is "prepare-read" or "commit-read" or
+                "file-dialog-prepare-owner" or "file-dialog-prepare-controls" or "file-dialog-commit-owner" or
+                "file-dialog-commit-controls" or "file-dialog-other-window" or "file-dialog-native-filename-edit" or
+                "file-dialog-read" or "file-dialog-no-owned-modal" or "file-dialog-no-filename-combo" or
+                "file-dialog-process" or "file-dialog-control-type" or "file-dialog-combo-id" or "file-dialog-tree-limit" or
+                "file-dialog-no-writable-filename" or "file-dialog-no-requested-button" or "file-dialog-selected-window"
+                ? stage : "unstaged";
+            TraceFileDialogRefusal($"helper-{phase} {reason}");
+        }
         if (action != "select_items" || NativeUiActionContract.ReadCode(reply) != NativeUiActionContract.RefusedSelectionUnreadable)
             return;
         if (stage is "resolve" or "prepare-read" or "commit-read" or "row-read" or "aggregate-read" or

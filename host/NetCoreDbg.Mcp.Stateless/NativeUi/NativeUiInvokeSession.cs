@@ -193,6 +193,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
         bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default)
     {
+        var fileDialog = action && NativeUiActionContract.ReadText(request, "action") == "file_dialog";
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
         var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") is "prepare_window_state" or NativeSelectorClickWire.Prepare;
@@ -255,6 +256,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             operation.Token.ThrowIfCancellationRequested();
             if (!authorizeDispatch())
             {
+                if (fileDialog) NativeUiInvokeBridgeClient.TraceFileDialogRefusal("pre-helper-launch-authorization");
                 result = Refused("TARGET_CHANGED");
             }
             else
@@ -321,6 +323,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
+            if (fileDialog) NativeUiInvokeBridgeClient.TraceFileDialogRefusal("pre-transport-cancelled");
             result = observation
                 ? Refused(cancellationToken.IsCancellationRequested || IsRetired() ? "CANCELLED" : "TIMEOUT")
                 : action
@@ -330,6 +333,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         catch (Exception)
         {
             // The invoke transport contains all possibly-dispatched failures; this catch sent no commit.
+            if (fileDialog) NativeUiInvokeBridgeClient.TraceFileDialogRefusal("pre-transport-unavailable");
             result = Refused("UNAVAILABLE");
         }
 

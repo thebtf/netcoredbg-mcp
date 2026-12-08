@@ -84,10 +84,16 @@ internal sealed partial class NativeSceneSessionBinding
             if (root.Handle != hwnd || !root.RuntimeId.AsSpan().SequenceEqual(ids))
                 return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
         }
-        if (root is null) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
+        JsonObject RefuseRoot(string stage, string code)
+        {
+            if (kind == UiActionKind.FileDialog) NativeUiInvokeBridgeClient.TraceFileDialogRefusal(stage);
+            return NativeUiActionTransport.Refused(code);
+        }
+
+        if (root is null) return RefuseRoot("pre-helper-owner-missing", "UI_ACTION_TARGET_UNAVAILABLE");
         bool Current() => PatternOwnerCurrent(root, target, sameSession);
-        if (!Current()) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
-        if (root.RuntimeId is not { } runtimeId) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
+        if (!Current()) return RefuseRoot("pre-helper-owner-authorization", "UI_ACTION_TARGET_CHANGED");
+        if (root.RuntimeId is not { } runtimeId) return RefuseRoot("pre-helper-owner-runtime-id", "UI_ACTION_TARGET_UNAVAILABLE");
         if (NativeUiActionContract.IsGridAction(kind) && selectedWindow is not null)
         {
             if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selectedWindow, out var selectedHwnd, out var selectedId))
@@ -105,7 +111,7 @@ internal sealed partial class NativeSceneSessionBinding
             if (kind != UiActionKind.FileDialog || selectedWindow is null ||
                 !NativeUiFallbackDiscovery.TryReadWindowIdentity(selectedWindow, out var selectedHwnd, out _) ||
                 selectedHwnd == root.Handle)
-                return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
+                return RefuseRoot("pre-helper-selected-window", "UI_ACTION_TARGET_CHANGED");
             selectedDialog = selectedWindow;
         }
         return await _uiInvoke.ActAsync(bridgePath, target, root.Handle, runtimeId, kind, selector, Current, token,
