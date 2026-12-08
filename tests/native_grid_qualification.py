@@ -184,7 +184,9 @@ def install_cell(root, stamp, stage, side):
     else:
         receiver, decoy = journal(files["receiver"]), journal(files["decoy"])
     if stage == "dialog":
-        receiver += decoy
+        owner_change = base / f"{prefix}-file-dialog-owner-change-witnesses.jsonl"
+        files["ownerChange"] = owner_change
+        receiver += journal(owner_change) + decoy
     if stage in ("leading", "reveal"):
         trace = load(base / f"{prefix}-grid-gestures.json")
         remaining = stage == "reveal"
@@ -276,9 +278,24 @@ def index_record(key, observed, proofs):
             "reference": {item["step"]: item["reference"] for item in proofs}}
 
 
+DIALOG_REFUSALS = ("owner-change", "open:selected-wrong-mode", "auxiliary", "save:selected-sibling",
+                   "invalid-path", "wrong-button", "stale-selection")
+
+
 def dialog_ids(cell):
-    return {label: next(row["nextRequest"] - 1 for row in cell[1] if row["label"] == label)
-            for label in ("open:after", "save:after", "veto:after", "invalid-path:after", "foreign:owned-after")}
+    labels = {"open:after", "save:after", "veto:after", "foreign:owned-after",
+              *(label + ":after" for label in DIALOG_REFUSALS)}
+    ids = {row["label"]: row["nextRequest"] - 1 for row in cell[1] if row["label"] in labels}
+    require(ids.keys() == labels and len(set(ids.values())) == len(labels), "missing or reused dialog request brackets")
+    return ids
+
+
+def require_dialog_refusal(samples, label, ident, answer):
+    require(answer.name == dialog.TOOL and answer.request["id"] == ident, "wrong public dialog refusal request")
+    dialog.require_refused(answer)
+    before, after = dialog.samples(samples, label + ":before", label + ":after", ident)
+    foreign_before, foreign_after = dialog.samples(samples, label + ":decoy-before", label + ":decoy-after", ident)
+    dialog.unchanged_refusal_receivers(before, after, foreign_before, foreign_after)
 
 
 def dialog_proof(native, baseline, closed):
@@ -302,12 +319,12 @@ def dialog_proof(native, baseline, closed):
             dialog.require_veto_effect(path, before, after, d_before, d_after)
         else:
             dialog.require_accepted(kind, path, before, after)
-    malformed_id = ids["invalid-path:after"]
-    malformed = as_call(native[0][malformed_id])
-    dialog.require_refused(malformed)
-    require(malformed.name == dialog.TOOL and malformed.error == dialog.PATH_REFUSAL
-            and PureWindowsPath(malformed.arguments["path"]).name == "*.txt", "missing malformed disposable path refusal")
-    dialog.unchanged_dialog(*dialog.samples(samples, "refusals:before", "invalid-path:after", malformed_id))
+    for label in DIALOG_REFUSALS:
+        ident = ids[label + ":after"]
+        require_dialog_refusal(samples, label, ident, as_call(native[0][ident]))
+    malformed = as_call(native[0][ids["invalid-path:after"]])
+    require(malformed.error == dialog.PATH_REFUSAL and PureWindowsPath(malformed.arguments["path"]).name == "*.txt",
+            "missing malformed disposable path refusal")
     closed_id = ids["foreign:owned-after"]
     other = as_call(native[0][closed_id])
     dialog.require_refused(other)
@@ -354,10 +371,11 @@ def records(root, stamp):
     report = {
         CASES[0]: index_record(CASES[0], "The installed native package realized and found row 120, exercised all released Grid operations and aliases, and the original Open and Save receivers committed their exact requested paths.",
             [realization, *grid_proofs, *positive[:2]]),
-        CASES[1]: index_record(CASES[1], "The original native receivers refused stale Grid/realization bindings, malformed and closed/foreign dialog requests, and the veto produced no file effect.", [property_refusal, positive[2]]),
+        CASES[1]: index_record(CASES[1], "The original native receivers refused stale Grid/realization bindings and File Dialog requests without changing the live decoys. The veto produced no file effect.", [property_refusal, positive[2]]),
     }
     ids = dialog_ids(actual["dialog"])
-    refusals = [actual["dialog"][0][ids[label]] for label in ("veto:after", "invalid-path:after", "foreign:owned-after")]
+    refusals = [actual["dialog"][0][ids[label]] for label in
+                ("veto:after", *(case + ":after" for case in DIALOG_REFUSALS), "foreign:owned-after")]
     report[CASES[1]]["request"]["dialog-refusals"] = [pair["request"] for pair in refusals]
     report[CASES[1]]["actual"].update({
         "stale-receiver": {"trace": "raw/stale/stale-range-evidence.json", **actual["stale"][2]},

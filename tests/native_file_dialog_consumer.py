@@ -95,7 +95,8 @@ def require_accepted(kind, path, initial, final):
 
 def require_acknowledged(kind, path, reply):
     require(reply.get("completed") is True and reply.get("path") == path
-            and reply.get("input_status") == "acknowledged" and reply.get("application_outcome") == "unconfirmed",
+            and reply.get("input_status") == "acknowledged" and reply.get("application_outcome") == "unconfirmed"
+            and reply.get("readback_confirmed") is True and reply.get("submit_invocation_returned") is True,
             "the MCP reply did not acknowledge only filename readback and Invoke")
     require_candidate_methods(kind, reply)
     require(reply.get("buttonMethod") == "invoke(id=1)", "the candidate did not use the standard submit control")
@@ -109,7 +110,9 @@ def require_unknown(answer):
 
 
 def require_refused(answer):
-    require(answer.error and "completed" not in answer.body and "path" not in answer.body
+    error = (answer.error or "").lower()
+    require(error and "do not automatically retry" not in error and "outcome is unknown" not in error
+            and "completed" not in answer.body and "path" not in answer.body
             and answer.body.get("input_status") == "not_dispatched" and answer.body.get("application_outcome") == "not_attempted",
             "the original target was not refused before dispatch")
 
@@ -173,13 +176,29 @@ async def switch(wire, title):
     return answer
 
 
-async def unchanged_on_refusal(wire, own, args, label):
-    before = await own.command(wire, "sample-file-dialog", "open", label + ":before")
-    answer = await call(wire, TOOL, args)
-    require_refused(answer)
-    after = await own.command(wire, "sample-file-dialog", "open", label + ":after")
+def unchanged_refusal_receivers(before, after, foreign_before, foreign_after):
+    require(before["role"] == "main" and foreign_before["role"] == "decoy"
+            and before["title"] == foreign_before["title"] == TITLE
+            and all(before[field] != foreign_before[field] for field in ("pid", "ownerHandle", "dialogHandle"))
+            and all(sample["phase"] == "open" and sample["dialogVisible"] is True
+                    for sample in (before, after, foreign_before, foreign_after)),
+            "refusal lacks independent live owned and foreign pickers")
     unchanged_dialog(before, after)
-    return answer
+    unchanged_dialog(foreign_before, foreign_after)
+
+
+async def unchanged_on_refusal(wire, own, decoy, args, label, *, before=None):
+    if before is None:
+        before = await own.command(wire, "sample-file-dialog", "open", label + ":before")
+    foreign_before = await decoy.command(wire, "sample-file-dialog", "open", label + ":decoy-before")
+    answer = await call(wire, TOOL, args)
+    after = await own.command(wire, "sample-file-dialog", ("open", "closed"), label + ":after",
+                              retain_receiver_error=True)
+    foreign_after = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), label + ":decoy-after",
+                                       retain_receiver_error=True)
+    require_refused(answer)
+    unchanged_refusal_receivers(before, after, foreign_before, foreign_after)
+    return answer, after
 
 
 async def stale_prepared_dialog(wire, own, decoy, paths, output):
@@ -222,7 +241,7 @@ async def stale_prepared_dialog(wire, own, decoy, paths, output):
         save(output / "wpf-candidate-file-dialog-pipe.json", ledger)
 
 
-async def refuse_after_original_owner_closes(wire, fixture, directory, recorder):
+async def refuse_after_original_owner_closes(wire, fixture, directory, decoy, recorder):
     directory.mkdir()
     launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
         "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(directory)},
@@ -246,12 +265,9 @@ async def refuse_after_original_owner_closes(wire, fixture, directory, recorder)
                 and row["processMainHandle"] == alternate["ownerHandle"] for row in (closed, before))
             and all(alternate[field] == before[field] for field in DIALOG_IDENTITY)
             and before["fileOkCount"] == 0, "the exact B picker was not live after original owner A died")
-    answer = await call(wire, TOOL, {"path": before["expectedPath"]})
-    after = await own.command(wire, "sample-file-dialog", ("open", "closed"), "owner-change:after",
-                              retain_receiver_error=True)
-    require_refused(answer)
+    answer, after = await unchanged_on_refusal(wire, own, decoy, {"path": before["expectedPath"]}, "owner-change",
+                                               before=before)
     require(answer.error == TARGET_REFUSAL, "the first dialog call did not report the lost original target")
-    unchanged_dialog(before, after)
     require(after["originalOwnerDestroyed"] is True and after["processMainHandle"] == alternate["ownerHandle"],
             "alternate owner did not remain the OS main window")
     cleaned = await own.command(wire, "close-file-dialog", "closed", "owner-change:cleanup")
@@ -267,38 +283,38 @@ async def refuse_after_original_owner_closes(wire, fixture, directory, recorder)
 async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output):
     require(side == "candidate" and framework == "wpf", "this diagnostic runs only the installed native WPF receiver")
     recorder = Recorder(framework, side)
-    owner_change = oracle_dir / "owner-change"
-    try:
-        await refuse_after_original_owner_closes(wire, fixture, owner_change, recorder)
-    finally:
-        witnesses = owner_change / "witnesses.jsonl"
-        if witnesses.is_file():
-            shutil.copyfile(witnesses, output / "wpf-candidate-file-dialog-owner-change-witnesses.jsonl")
-    environment = {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}
-    launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
-        "env": environment, "pre_build": False, "stop_at_entry": False})
-    require(not launched.error and launched.body.get("success") is True, "the primary fixture did not start")
-    bound = await wait_for_phase(Oracle(oracle_dir), "main", required=("main",))
-    debug = await call(wire, "get_debug_state")
-    require(not debug.error and debug.body.get("debuggeePid") == bound["pid"], "the MCP session names a different receiver")
-    tree = await call(wire, "ui_get_window_tree", {"max_depth": 0})
-    require(not tree.error, "the initial owner was not observed")
-    own = DialogOracle(oracle_dir, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
-    own.birth = bound["started"]
     foreign = await decoy_observation(decoy_dir)
-    require(foreign["pid"] != own.pid and foreign["handle"] != own.owner, "the same-title decoy is not a separate owner")
     decoy = DialogOracle(decoy_dir, "decoy", foreign["pid"], foreign["handle"])
     decoy.birth = foreign["processStartTicks"]
     await decoy.command(wire, "open-file-dialog", "open", "decoy:live")
     decoy_owner = DecoyOracle(decoy_dir)
     try:
+        owner_change = oracle_dir / "owner-change"
+        try:
+            await refuse_after_original_owner_closes(wire, fixture, owner_change, decoy, recorder)
+        finally:
+            witnesses = owner_change / "witnesses.jsonl"
+            if witnesses.is_file():
+                shutil.copyfile(witnesses, output / "wpf-candidate-file-dialog-owner-change-witnesses.jsonl")
+        environment = {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)}
+        launched = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
+            "env": environment, "pre_build": False, "stop_at_entry": False})
+        require(not launched.error and launched.body.get("success") is True, "the primary fixture did not start")
+        bound = await wait_for_phase(Oracle(oracle_dir), "main", required=("main",))
+        debug = await call(wire, "get_debug_state")
+        require(not debug.error and debug.body.get("debuggeePid") == bound["pid"], "the MCP session names a different receiver")
+        tree = await call(wire, "ui_get_window_tree", {"max_depth": 0})
+        require(not tree.error, "the initial owner was not observed")
+        own = DialogOracle(oracle_dir, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
+        own.birth = bound["started"]
+        require(decoy.pid != own.pid and decoy.owner != own.owner, "the same-title decoy is not a separate owner")
         for case, kind, command in (
             ("open", "open", "open-file-dialog"), ("save", "save", "save-file-dialog"),
             ("veto", "open", "veto-open-file-dialog"),
         ):
             if case == "save":
                 await switch(wire, TITLES["main"])
-                await refuse_auxiliary(wire, own)
+                await refuse_auxiliary(wire, own, decoy)
                 sibling = await own.command(wire, "open-file-dialog-modeless-sibling", "closed", "save:modeless-sibling")
                 sibling_handle = sibling.get("modelessSiblingHandle")
                 require(isinstance(sibling_handle, str) and sibling_handle.isdecimal() and sibling_handle != own.owner,
@@ -312,11 +328,11 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
             witness_log(decoy_dir, case + ":owner-before", owner_before[1], next_request=wire.next_id)
             if case == "open":
                 await switch(wire, TITLE)
-                await unchanged_on_refusal(wire, own, {**args, "accept_button": "Save"}, "open:selected-wrong-mode")
+                await unchanged_on_refusal(wire, own, decoy, {**args, "accept_button": "Save"}, "open:selected-wrong-mode")
             if case == "save":
                 require(opened.get("modelessSiblingHandle") == sibling_handle, "modeless sibling was absent during Save")
                 await switch(wire, TITLES["popup"])
-                await unchanged_on_refusal(wire, own, args, "save:selected-sibling")
+                await unchanged_on_refusal(wire, own, decoy, args, "save:selected-sibling")
                 await switch(wire, TITLES["main"])
             answer = await call(wire, TOOL, args)
             closed = await own.command(wire, "sample-file-dialog", "closed", case + ":after",
@@ -349,7 +365,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     return recorder
 
 
-async def refuse_auxiliary(wire, own):
+async def refuse_auxiliary(wire, own, decoy):
     opened = await own.command(wire, "save-file-dialog", "open", "auxiliary:save-picker")
     await switch(wire, TITLE)
     found = await call(wire, "ui_find_element", {"xpath": "//Button[@Name='New folder']"})
@@ -359,40 +375,35 @@ async def refuse_auxiliary(wire, own):
     await switch(wire, TITLES["main"])
     directory = Path(opened["expectedPath"]).parent
     contents = set(directory.iterdir())
-    await unchanged_on_refusal(wire, own, {"path": opened["expectedPath"], "accept_button": "New folder"}, "auxiliary")
+    await unchanged_on_refusal(wire, own, decoy, {"path": opened["expectedPath"], "accept_button": "New folder"}, "auxiliary")
     require(set(directory.iterdir()) == contents, "refusal created an entry in the Save directory")
     closed = await own.command(wire, "close-file-dialog", "closed", "auxiliary:cleanup")
     require(closed["dialogDestroyed"] is True and closed["fileOkCount"] == 0, "auxiliary case submitted the Save dialog")
 
 
 async def refusal_controls(wire, own, decoy, recorder):
-    await own.command(wire, "open-file-dialog", "open", "refusals:opened")
-    before = await own.command(wire, "sample-file-dialog", "open", "refusals:before")
+    opened = await own.command(wire, "open-file-dialog", "open", "refusals:opened")
     for name, args in (
         ("invalid-path", {"path": str(own.directory / "*.txt")}),
-        ("wrong-button", {"path": before["expectedPath"], "accept_button": "Save"}),
+        ("wrong-button", {"path": opened["expectedPath"], "accept_button": "Save"}),
     ):
-        refused = await call(wire, TOOL, args)
-        after = await own.command(wire, "sample-file-dialog", "open", name + ":after")
-        require_refused(refused)
-        unchanged_dialog(before, after)
+        refused, after = await unchanged_on_refusal(wire, own, decoy, args, name)
         if name == "invalid-path":
             require(refused.error == PATH_REFUSAL, "the malformed path did not receive the path-specific refusal")
         recorder.record(f"{TOOL}/{name}", "The original picker stayed live and unchanged after refusal",
                         {"reason": refused.error, "fileOkCount": after["fileOkCount"]}, [refused])
-        before = after
     await switch(wire, TITLE)
     closed = await own.command(wire, "close-file-dialog", "closed", "closed:before")
     require(closed["dialogDestroyed"] and closed["fileOkCount"] == 0, "refused original dialog did not close unchanged")
     replacement = await own.command(wire, "open-file-dialog", "open", "stale-selection:replacement")
-    require(replacement["dialogHandle"] != before["dialogHandle"] and replacement["generation"] != before["generation"],
+    require(replacement["dialogHandle"] != opened["dialogHandle"] and replacement["generation"] != opened["generation"],
             "replacement did not have a new identity")
-    await unchanged_on_refusal(wire, own, {"path": before["expectedPath"]}, "stale-selection")
+    await unchanged_on_refusal(wire, own, decoy, {"path": opened["expectedPath"]}, "stale-selection")
     await own.command(wire, "close-file-dialog", "closed", "stale-selection:cleanup")
     await switch(wire, TITLES["main"])
     retired = await own.command(wire, "sample-file-dialog", "closed", "foreign:owned-before")
     foreign = await decoy.command(wire, "sample-file-dialog", "open", "foreign:before")
-    refused = await call(wire, TOOL, {"path": before["expectedPath"]})
+    refused = await call(wire, TOOL, {"path": opened["expectedPath"]})
     after = await decoy.command(wire, "sample-file-dialog", "open", "foreign:after")
     terminal = await own.command(wire, "sample-file-dialog", "closed", "foreign:owned-after")
     require_refused(refused)
@@ -433,8 +444,10 @@ def original_side(archive, side):
 
 
 def samples(witnesses, first, last, request_id, *, both_before=False):
-    before, after = witnesses[first], witnesses[last]
-    require(before["nextRequest"] == request_id and after["nextRequest"] == request_id + (not both_before),
+    before, after = witnesses.get(first), witnesses.get(last)
+    require(before is not None and after is not None and before["nextRequest"] == request_id
+            and after["nextRequest"] == request_id + (not both_before)
+            and before["observation"]["seq"] < after["observation"]["seq"],
             "original fixture samples did not bracket the matching MCP call")
     return before["observation"], after["observation"]
 
@@ -470,7 +483,8 @@ def replay_original(artifact_id, path):
             ):
                 require(calls[index].error == error and "completed" not in calls[index].body, "historical refusal changed")
                 unchanged_dialog(*samples(own, before, after, index))
-            return "two native marker effects; two retained frozen wrong-path failures; three native refusals"
+            return ("two native marker effects; two retained frozen wrong-path failures; three historical native refusals; "
+                    "no independent decoy brackets retained for the malformed-path or wrong-button refusal")
         require(set(calls) == {6}, "the original attempt replayed the action")
         if artifact_id == "15974176997":
             reference, frozen = original_side(archive, "reference")
@@ -497,12 +511,15 @@ def replay_original(artifact_id, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--originals", required=True, type=Path, help="directory containing each original as ARTIFACT_ID.zip")
+    parser.add_argument("--originals", type=Path, help="directory containing each original as ARTIFACT_ID.zip")
     parser.add_argument("--replay-only", action="store_true")
     options = parser.parse_args()
-    evidence = {key: replay_original(key, options.originals / (key + ".zip")) for key in ORIGINALS}
-    print(json.dumps(evidence, indent=2))
-    if not options.replay_only:
+    if options.replay_only != (options.originals is not None):
+        parser.error("--originals and --replay-only must be used together")
+    if options.replay_only:
+        evidence = {key: replay_original(key, options.originals / (key + ".zip")) for key in ORIGINALS}
+        print(json.dumps(evidence, indent=2))
+    else:
         run("NCD-034", (TOOL,), journey, profiles=("primary",), reference_frameworks=(),
             scope="file-dialog-bindings", decoy_environment=PROFILE)
 

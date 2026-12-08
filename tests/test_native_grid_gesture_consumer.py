@@ -7,8 +7,8 @@ import pytest
 
 from .native_grid_gesture_consumer import (
     CLIPPED_CASES, GRID, SIGNATURE, cancel_arguments, check_clipped_call, observed_case, original_gesture, pipe_messages,
-    replay_cancel_reveal, require_clipped_start, require_menu_closed, require_no_effect, require_no_extra_input, require_reveal_start,
-    verified_delivery,
+    replay_cancel_reveal, replay_paired_refusals, require_clipped_start, require_menu_closed, require_no_effect,
+    require_no_extra_input, require_reply, require_reveal_start, verified_delivery,
 )
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Call
 
@@ -292,8 +292,62 @@ def test_left_click_requires_an_actual_selectable_cell_with_row_details():
         verified_delivery(*args, signed=True)
 
 
+@pytest.mark.parametrize("defect", [None, "pointer_submitted", "application_delivery_confirmed", "target_evidence"])
+def test_current_grid_click_distinguishes_submission_and_target_from_delivery(defect):
+    action = "click_row"
+    result = {"status": "PASS", "requested_action": action, "canonical_action": action, "clicked": True,
+              "x": POINT[0], "y": POINT[1], "click_result": {"clicked": True, "x": POINT[0], "y": POINT[1]},
+              "resolved_row": {"row_index": 2, "identity": "Virtual row 2"}, "row_index": 2, "row": {"index": 2},
+              "pointer_submitted": True, "application_delivery_confirmed": False, "target_evidence": "pre_dispatch"}
+    reply = Call("ui_grid", {"action": action}, {}, {"result": {"structuredContent": result}})
+    observed = {"point": list(POINT), "column": None, "row": 2}
+    if defect:
+        del result[defect]
+        with pytest.raises(ValueError, match="pre-dispatch target evidence"):
+            require_reply(reply, observed, native=True)
+    else:
+        require_reply(reply, observed, native=True)
+
+
 def frame(direction, **message):
     return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})}
+
+
+@pytest.mark.parametrize("defect", [None, "reused-bad-column", "wrong-arguments", "wrong-owned-id", "wrong-decoy-id"])
+def test_paired_refusals_bind_exact_requests_to_both_receivers(defect):
+    action = "right_click_row"
+    selector = {"automation_id": GRID, "columns": ["Name", "Note"], "identity": {"column": "Name"}, "action": action}
+    cases = {
+        "bad-column": {**selector, "row_index": 1, "column": "Missing named cell"},
+        "wrong-root": {**selector, "row_index": 1, "column": "Note", "root_id": MARKER_ID},
+        "no-opt-in": {**selector, "row_index": 120, "column": "Name", "ensure_visible": False},
+    }
+    if defect == "wrong-arguments":
+        cases["no-opt-in"]["ensure_visible"] = True
+    wire, receiver, decoy, controls = [], [], [], {}
+    for ident, (label, args) in enumerate(cases.items(), 7):
+        controls[label] = {"requestId": 7 if label == "no-opt-in" and defect == "reused-bad-column" else ident}
+        payload = (dict(error="No Grid under this root") if label == "wrong-root" else
+                   dict(status="BLOCKED", requested_action=action, canonical_action=action, action_skipped=True,
+                        viewport_effect_unconfirmed=False))
+        wire.extend((frame("sent", id=ident, method="tools/call", params={"name": "ui_grid", "arguments": args}),
+                     frame("received", id=ident, result={"structuredContent": payload})))
+        for offset, suffix in enumerate(("before", "after")):
+            seq = 2 * ident + offset
+            owned = sample(seq)
+            foreign = {**sample(seq), "sampledSeq": seq, "pid": 302, "handle": "37"}
+            foreign["pointer"].update(pid=302, hwnd="37")
+            is_last = label == "no-opt-in" and suffix == "before"
+            receiver.append({"label": f"{label}/{suffix}", "observation": owned,
+                             "nextRequest": ident + offset - (is_last and defect == "wrong-owned-id")})
+            decoy.append({"label": f"{label}/decoy-{suffix}", "observation": foreign,
+                          "nextRequest": ident + offset - (is_last and defect == "wrong-decoy-id")})
+    trace = {"nonce": NONCE, "controls": controls}
+    if defect:
+        with pytest.raises(ValueError):
+            replay_paired_refusals(wire, receiver, decoy, trace)
+    else:
+        replay_paired_refusals(wire, receiver, decoy, trace)
 
 
 @pytest.mark.parametrize("defect", [None, "retry", "extra-reply", "cancel-before-send", "already-answered"])
@@ -319,7 +373,8 @@ def test_cancelled_request_is_one_original_send_with_optional_late_reply(defect)
 
 @pytest.mark.parametrize("defect", [None, "later-notification", "early-notification", "wrong-request", "replayed-request",
                                     "substituted-notification", "substituted-sample", "missing-sample", "misordered-samples",
-                                    "no-motion", "input", "selection"])
+                                    "no-motion", "input", "signed-move", "unsigned-move", "unsigned-button",
+                                    "settled-unsigned-move", "selection"])
 def test_cancel_replay_requires_original_ordered_motion_and_no_input_even_on_the_same_tick(defect):
     request = frame("sent", id=6, method="tools/call", params={"name": "ui_grid", "arguments": cancel_arguments()})
     reason = "fixture observed Grid motion; do not dispatch the pointer phase"
@@ -336,8 +391,13 @@ def test_cancel_replay_requires_original_ordered_motion_and_no_input_even_on_the
         raw["virtualGrid"]["gestures"]["offset"] = 117
     if defect == "no-motion":
         moved["virtualGrid"]["gestures"]["offset"] = 117
-    if defect == "input":
-        moved["pointer"].update(lastSequence=1, packets=packets("left-down"))
+    if defect in ("input", "signed-move", "unsigned-move", "unsigned-button", "settled-unsigned-move"):
+        packet = packets("left-down" if defect in ("input", "unsigned-button") else "move")
+        if defect.startswith("unsigned-") or defect == "settled-unsigned-move":
+            packet[0]["signature"] = 0
+        if defect != "settled-unsigned-move":
+            moved["pointer"].update(lastSequence=1, packets=packet)
+        settled["pointer"].update(lastSequence=1, packets=packet)
     if defect == "selection":
         moved["virtualGrid"]["selectionChanges"] += 1
     labels = ["before", "waiting", "waiting", "settled"]
@@ -353,7 +413,7 @@ def test_cancel_replay_requires_original_ordered_motion_and_no_input_even_on_the
         receiver[1:3] = reversed(receiver[1:3])
     trace = {"nonce": NONCE, "cancelRequestId": 6, "cancelObservedNs": 30, "cancelSentNs": sent_ns,
              "receiverSamples": stamps}
-    if defect in (None, "later-notification"):
+    if defect in (None, "later-notification", "unsigned-move", "settled-unsigned-move"):
         replay_cancel_reveal(wire, receiver, trace)
     else:
         with pytest.raises(ValueError):

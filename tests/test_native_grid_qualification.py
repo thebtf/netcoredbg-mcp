@@ -1,13 +1,46 @@
 import pytest
 
-from .native_grid_qualification import index_record, install_cell, paired
+from .native_grid_qualification import index_record, install_cell, paired, require_dialog_refusal
 from .native_replacement_verify import save
+from .native_window_discovery_consumer import Call
 
 
 def original_request(ident, arguments):
     return {ident: {"request": {"jsonrpc": "2.0", "id": ident, "method": "tools/call",
                                 "params": {"name": "ui_grid", "arguments": dict(arguments)}},
                     "response": {"jsonrpc": "2.0", "id": ident, "result": {}}}}
+
+
+@pytest.mark.parametrize("defect", [None, "missing", "different-request", "owned-as-decoy", "edited", "submitted"])
+def test_dialog_refusal_requires_its_own_unchanged_foreign_picker(defect):
+    path = r"C:\scratch\dialog-open-input.txt"
+    label, ident = "stale-selection", 28
+    own = dict(pid=1, processStartTicks="100", ownerHandle="10", dialogHandle="11", generation=1, openSeq=1,
+               title="Discovery File Dialog", role="main", phase="open", dialogVisible=True, expectedPath=path,
+               editStateHash="a" * 64, fileOkCount=0, acceptedPath=None, dialogResult=None)
+    decoy = {**own, "role": "decoy", "pid": 2, "ownerHandle": "20", "dialogHandle": "21"}
+    witnesses = {label + suffix: {"observation": {**row, "seq": seq}, "nextRequest": request}
+                 for suffix, row, seq, request in ((":before", own, 3, ident), (":after", own, 4, ident + 1),
+                     (":decoy-before", decoy, 8, ident), (":decoy-after", decoy, 9, ident + 1))}
+    if defect == "missing":
+        del witnesses[label + ":decoy-before"]
+    elif defect == "different-request":
+        witnesses[label + ":decoy-before"]["nextRequest"] = ident - 1
+    elif defect == "owned-as-decoy":
+        for suffix in (":decoy-before", ":decoy-after"):
+            witnesses[label + suffix]["observation"].update(pid=own["pid"])
+    elif defect in ("edited", "submitted"):
+        after = witnesses[label + ":decoy-after"]["observation"]
+        after.update({"editStateHash": "b" * 64} if defect == "edited" else {"fileOkCount": 1})
+    call = Call("ui_file_dialog", {"path": path}, {"id": ident}, {"result": {"structuredContent": {
+        "error": "The original target changed before dispatch.",
+        "data": {"input_status": "not_dispatched", "application_outcome": "not_attempted"},
+    }}})
+    if defect:
+        with pytest.raises(ValueError):
+            require_dialog_refusal(witnesses, label, ident, call)
+    else:
+        require_dialog_refusal(witnesses, label, ident, call)
 
 
 def test_column_profile_cannot_be_covered_by_a_row_only_action():

@@ -10,13 +10,17 @@ BEFORE = {"pid": 42, "processStartTicks": "100", "ownerHandle": "31", "dialogHan
 AFTER = {**BEFORE, "phase": "closed", "seq": 8, "dialogDestroyed": True, "dialogResult": True,
          "outcome": "accepted", "fileOkCount": 1, "acceptedPath": PATH, "returnedPath": PATH, "markerWritten": "ncd-034-save-output"}
 ACK = {"input_status": "acknowledged", "application_outcome": "unconfirmed", "completed": True, "path": PATH,
-       "buttonMethod": "invoke(id=1)", "editMethod": "replace_selection(edit id=1001 within id=FileNameControlHost)"}
+       "readback_confirmed": True, "submit_invocation_returned": True, "buttonMethod": "invoke(id=1)",
+       "editMethod": "replace_selection(edit id=1001 within id=FileNameControlHost)"}
 UNKNOWN = {"input_status": "unknown", "application_outcome": "unconfirmed"}
 
 
-def action(body):
+WARNING = "Result not confirmed; do not automatically retry."
+
+
+def action(body, error=WARNING):
     return Call("ui_file_dialog", {"path": PATH, "accept_button": "Save"}, {}, {
-        "result": {"structuredContent": {"data": body, "error": "Result not confirmed; do not automatically retry."}},
+        "result": {"structuredContent": {"data": body, "error": error}},
     })
 
 
@@ -41,9 +45,21 @@ def test_lost_reply_cannot_claim_completion_or_nondelivery(claim):
 
 
 def test_pre_dispatch_refusal_and_unknown_effect_remain_distinct():
-    require_refused(action({"input_status": "not_dispatched", "application_outcome": "not_attempted"}))
+    refused = {"input_status": "not_dispatched", "application_outcome": "not_attempted"}
+    require_refused(action(refused, "No owned file dialog was found."))
+    with pytest.raises(ValueError, match="before dispatch"):
+        require_refused(action(refused))
     with pytest.raises(ValueError, match="before dispatch"):
         require_refused(action(UNKNOWN))
+
+
+@pytest.mark.parametrize("field", ["readback_confirmed", "submit_invocation_returned"])
+def test_current_acknowledgment_requires_both_input_receipts(field):
+    require_acknowledged("save", PATH, ACK)
+    missing = {key: value for key, value in ACK.items() if key != field}
+    for invalid in (missing, {**ACK, field: False}, {**ACK, field: 1}):
+        with pytest.raises(ValueError, match="acknowledge only"):
+            require_acknowledged("save", PATH, invalid)
 
 
 def test_acknowledgment_cannot_claim_application_acceptance():

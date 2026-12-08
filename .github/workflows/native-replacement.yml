@@ -2329,25 +2329,46 @@ jobs:
           if-no-files-found: warn
           overwrite: false
 
-      - name: Replay original dialog evidence and verify the installed native action
+      - name: Verify installed native Open and Save
+        id: dialog-live
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings'
         env:
-          GH_TOKEN: ${{ github.token }}
           DOTNET_GENERATE_ASPNET_CERTIFICATE: "false"
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'An isolated interactive desktop is required.' }
+          uvx --from pytest==9.0.2 --with pytest-asyncio==1.3.0 --with psutil==7.2.2 pytest -q -o addopts= -p no:cacheprovider tests/test_native_file_dialog_consumer.py
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~FileDialog'
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
+          python -m tests.native_file_dialog_consumer
+
+      - name: Fetch and replay pinned dialog evidence
+        id: dialog-replay
+        if: ${{ !cancelled() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $originals = Join-Path $env:PARITY_SCRATCH 'dialog-originals'
           New-Item -ItemType Directory -Path $originals | Out-Null
           foreach ($artifact in '15952909784','15984085118','15984195933','15974176997') {
             gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > (Join-Path $originals "$artifact.zip")
           }
-          uvx --from pytest==9.0.2 --with pytest-asyncio==1.3.0 --with psutil==7.2.2 pytest -q -o addopts= -p no:cacheprovider tests/test_native_file_dialog_consumer.py
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~FileDialog'
-          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
-          python -m tests.native_file_dialog_consumer --originals $originals
+          python -m tests.native_file_dialog_consumer --originals $originals --replay-only
+
+      - name: Record independent dialog results
+        if: always() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings'
+        env:
+          LIVE_OUTCOME: ${{ steps.dialog-live.outcome }}
+          REPLAY_OUTCOME: ${{ steps.dialog-replay.outcome }}
+        shell: pwsh
+        run: |
+          "Installed Open and Save: $env:LIVE_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+          "Pinned archive replay: $env:REPLAY_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Verify offscreen and mixed selection in the installed native viewport
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && !contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice)

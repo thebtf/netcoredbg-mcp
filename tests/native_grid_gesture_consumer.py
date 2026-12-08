@@ -10,7 +10,7 @@ from contextlib import AsyncExitStack
 from functools import partial
 from pathlib import Path
 from time import monotonic_ns
-from zipfile import ZipFile
+from zipfile import Path as ZipPath, ZipFile
 
 from .native_grid_reads_consumer import action_body
 from .native_grid_stale_consumer import RangeOracle, SCOPE, bridge_pipe, incarnation, runtime_id
@@ -32,6 +32,14 @@ REVEAL = {"ensure_visible": True, "max_scrolls": 40, "scroll_settle_ms": 100}
 CLIPPED = {**SELECTOR, **REVEAL, "action": "double_click_row", "row_index": 4, "column": "Name", "max_scrolls": 0}
 CLIPPED_CASES = {"clip-no-opt-in": {**CLIPPED, "ensure_visible": False}, "clip-covered": CLIPPED, "clip-aligned": CLIPPED}
 CLIP_COMMAND = "clip-virtual-grid-gesture-viewport"
+PAIRED_REFUSALS = {
+    label: {**SELECTOR, "action": "right_click_row", **args}
+    for label, args in (
+        ("bad-column", {"row_index": 1, "column": "Missing named cell"}),
+        ("wrong-root", {"row_index": 1, "column": "Note", "root_id": MARKER_ID}),
+        ("no-opt-in", {"row_index": 120, "column": "Name", "ensure_visible": False}),
+    )
+}
 GESTURES = (
     ("click_row", 2, None, {"row_key": "Virtual row 2"}),
     ("double_click_row", 120, "Name", {"row_index": 120, **REVEAL}),
@@ -238,7 +246,7 @@ def verified_delivery(action, index, column, before, after, nonce, *, signed, in
     return {"row": index, "column": column, "point": list(point), "signed": signature}
 
 
-def require_reply(reply, observed, *, native):
+def require_reply(reply, observed, *, native, historical=False):
     action = reply.arguments["action"]
     result = action_body(reply, action, action)
     require(result.get("clicked") is True and [result.get("x"), result.get("y")] == observed["point"],
@@ -253,6 +261,10 @@ def require_reply(reply, observed, *, native):
         require(result.get("click_kind") == prefix and result.get(prefix + "_clicked") is True,
                 "public gesture result did not preserve its own action flag")
     if native:
+        if not historical:
+            require(result.get("pointer_submitted") is True and result.get("application_delivery_confirmed") is False
+                    and result.get("target_evidence") == "pre_dispatch",
+                    "public result confused pre-dispatch target evidence or input submission with application delivery")
         resolved = result.get("resolved_row", {})
         require(resolved.get("row_index") == observed["row"] and resolved.get("identity") == f"Virtual row {observed['row']}" and
                 result.get("row_index") == result.get("row", {}).get("index"), "public result named a different logical row")
@@ -261,12 +273,12 @@ def require_reply(reply, observed, *, native):
         require(reveal.get("status") == "PASS" and reveal.get("already_visible") is not True and
                 reveal.get("scroll_item_used") is True,
                 "public double click did not report the opt-in row alignment")
-        if native:
+        if native and historical:
             require(result.get("pointer_submitted") is True and result.get("application_delivery_confirmed") is False,
-                    "public result confused input submission with application delivery")
+                    "historical double-click receipt lost its original submission and delivery flags")
 
 
-def observed_case(reply, row_index, column, before, after, nonce, *, native):
+def observed_case(reply, row_index, column, before, after, nonce, *, native, historical=False):
     try:
         delivery = verified_delivery(reply.arguments["action"], row_index, column, before, after, nonce, signed=native)
     except (ValueError, KeyError, TypeError) as error:
@@ -280,7 +292,7 @@ def observed_case(reply, row_index, column, before, after, nonce, *, native):
         reported_success, result_error = False, str(error)
     if delivery:
         try:
-            require_reply(reply, delivery, native=native)
+            require_reply(reply, delivery, native=native, historical=historical)
         except ValueError as error:
             result_error = str(error)
     return {"requestId": reply.request["id"], "delivery": delivery, "receiverIssue": delivery_error,
@@ -526,7 +538,7 @@ def original_gesture(wire, request_id, *, cancelled=False):
     return Call(TOOL, sent[0]["params"]["arguments"], sent[0], replies[0])
 
 
-def check_clipped_call(label, reply, before, after, nonce):
+def check_clipped_call(label, reply, before, after, nonce, *, historical=False):
     require(reply.arguments == CLIPPED_CASES[label], "the original clipped-cell request changed")
     require_clipped_start(before, CLIPPED["row_index"], CLIPPED["column"])
     action = CLIPPED["action"]
@@ -538,7 +550,7 @@ def check_clipped_call(label, reply, before, after, nonce):
         return
     delivery = verified_delivery(action, CLIPPED["row_index"], CLIPPED["column"], before, after, nonce,
                                  signed=True, initially_clipped=True)
-    require_reply(reply, delivery, native=True)
+    require_reply(reply, delivery, native=True, historical=historical)
     require(reply.body["ensure_visible_result"]["attempts"] == [], "an already-bound row was searched again")
 
 
@@ -676,14 +688,11 @@ async def exercise(wire, fixture, oracle_dir, decoy_dir, framework, side, paths,
         if remaining:
             await clipped_controls(wire, bound, trace, sample, foreign, nonce)
             return recorder
-        for label, args in (("bad-column", {"row_index": 1, "column": "Missing named cell"}),
-                            ("wrong-root", {"row_index": 1, "column": "Note", "root_id": MARKER_ID}),
-                            ("no-opt-in", {"row_index": 120, "column": "Name", "ensure_visible": False})):
+        for label, args in PAIRED_REFUSALS.items():
             before = await sample(label + "/before")
             foreign_before = await foreign(label + "/decoy-before")
-            deny = {**SELECTOR, "action": "right_click_row", **args}
             try:
-                reply = await call(wire, TOOL, deny)
+                reply = await call(wire, TOOL, args)
             finally:
                 after = await sample(label + "/after")
                 await foreign(label + "/decoy-after", foreign_before)
@@ -697,12 +706,14 @@ def journal(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def bracket(receiver, action, request_id):
-    before, after = (next(row for row in receiver if row["label"] == action + suffix)
-                     for suffix in ("/before", "/after"))
-    require(sum(row["label"] in (action + "/before", action + "/after") for row in receiver) == 2 and
-            before["nextRequest"] == request_id and after["nextRequest"] == request_id + 1 and
-            receiver.index(before) < receiver.index(after), "fixture observations did not bracket this request")
+def bracket(receiver, action, request_id, *, decoy=False):
+    prefix = action + ("/decoy-" if decoy else "/")
+    labels = (prefix + "before", prefix + "after")
+    matches = [row for row in receiver if row["label"] in labels]
+    require(len(matches) == 2 and tuple(row["label"] for row in matches) == labels and
+            matches[0]["nextRequest"] == request_id and matches[1]["nextRequest"] == request_id + 1,
+            "fixture observations did not bracket this request")
+    before, after = matches
     return before["observation"], after["observation"]
 
 
@@ -721,7 +732,7 @@ def replay_decoy(receiver, decoy, nonce):
                 "replay detected a foreign Grid or pointer effect")
 
 
-def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
+def replay_public(wire, receiver, trace, *, decoy=(), remaining=False, historical=False):
     nonce = trace["nonce"]
     native = trace["side"] == "candidate"
     allowed = []
@@ -736,7 +747,7 @@ def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
         before, after = bracket(receiver, action, i)
         if remaining:
             require_reveal_start(before)
-        assert_observed = observed_case(actual, number, column, before, after, nonce, native=native)
+        assert_observed = observed_case(actual, number, column, before, after, nonce, native=native, historical=historical)
         require(assert_observed == trace["public"][action], "replayed gesture differs from its original MCP and WPF observations")
         if native:
             require(assert_observed["delivery"] is not None and assert_observed["reportedSuccess"] and
@@ -755,7 +766,7 @@ def replay_public(wire, receiver, trace, *, decoy=(), remaining=False):
             receipt = trace["initialClip"][label]
             request_id = receipt["requestId"]
             before, after = bracket(receiver, label, request_id)
-            check_clipped_call(label, original_gesture(wire, request_id), before, after, nonce)
+            check_clipped_call(label, original_gesture(wire, request_id), before, after, nonce, historical=historical)
             if label == "clip-covered":
                 other, = (entry["observation"] for entry in decoy if entry["label"] == label + "/decoy-before")
                 covered = [int(other["handle"]), other["pid"]]
@@ -811,7 +822,6 @@ def replay_cancel_reveal(wire, receiver, trace):
     before, *waiting, settled = (entry["observation"] for entry in samples)
     initial = grid(before)
     require(initial["anchor"]["containerId"] is None, "the rewind target was not initially absent")
-    pointer = finger(before, nonce)
     for index, sample in enumerate(waiting):
         current = grid(sample)
         anchor = current["anchor"]
@@ -820,9 +830,9 @@ def replay_cancel_reveal(wire, receiver, trace):
                 anchor["rowIndex"] == initial["anchor"]["rowIndex"], "no original observed rewind")
         require_selection_same(before, sample)
         require(current["gestures"]["menuOpen"] == initial["gestures"]["menuOpen"] and
-                not delta(pointer, finger(sample, nonce)), "cancelled rewind already dispatched physical input")
+                not pointer_effects(before, sample, nonce), "cancelled rewind already dispatched physical input")
     require_no_grid_effect(waiting[-1], settled, nonce)
-    require(not delta(pointer, finger(settled, nonce)), "cancelled rewind dispatched physical input after cancellation")
+    require(not pointer_effects(before, settled, nonce), "cancelled rewind dispatched physical input after cancellation")
 
 
 def pipe_messages(trace):
@@ -895,14 +905,31 @@ def replay_controls(wire, receiver, trace, *, decoy=(), remaining=False):
         require_refusal(cover[3][2]["response"], "covered")
         require_no_effect(samples["covered/before"], samples["covered/after"], nonce)
     else:
-        for label in ("bad-column", "wrong-root", "no-opt-in"):
-            ident = trace["controls"][label]["requestId"]
-            reply = original_gesture(wire, ident)
-            require_public_refusal(label, reply)
-            require_no_effect(samples[label + "/before"], samples[label + "/after"], nonce)
+        replay_paired_refusals(wire, receiver, decoy, trace)
+
+
+def replay_paired_refusals(wire, receiver, decoy, trace):
+    nonce = trace["nonce"]
+    for label, args in PAIRED_REFUSALS.items():
+        ident = trace["controls"][label]["requestId"]
+        reply = original_gesture(wire, ident)
+        require(reply.arguments == args, f"{label}: wrong original public refusal request")
+        require_public_refusal(label, reply)
+        before, after = bracket(receiver, label, ident)
+        require_no_effect(before, after, nonce)
+        foreign_before, foreign_after = bracket(decoy, label, ident, decoy=True)
+        require_fresh_pair((foreign_before["seq"], foreign_before), (foreign_after["seq"], foreign_after),
+                           state(before, required=("main",)))
+        require(grid(foreign_before) == grid(foreign_after) and
+                not pointer_effects(foreign_before, foreign_after, nonce, decoy=True),
+                f"{label}: the independently sampled foreign receiver changed")
 
 
 def replay_archive(output):
+    _replay_archive(output)
+
+
+def _replay_archive(output, *, historical=False):
     stamp = load(output / "identity.json")
     references = stamp["requestedReferenceFrameworks"]
     require(stamp["scope"] == "grid-row-gestures" and stamp["card"] == "NCD-034" and stamp["productStatus"] == "NOT_QUALIFIED" and
@@ -918,10 +945,21 @@ def replay_archive(output):
         wire = load(output / f"{label}-wire.json")
         receiver = journal(output / f"{label}-fixture-witnesses.jsonl")
         decoy = journal(output / f"{label}-decoy-witnesses.jsonl")
-        replay_public(wire, receiver, trace, decoy=decoy, remaining=remaining)
+        replay_public(wire, receiver, trace, decoy=decoy, remaining=remaining, historical=historical)
         if side == "candidate":
             replay_controls(wire, receiver, trace, decoy=decoy, remaining=remaining)
         replay_decoy(receiver, decoy, trace["nonce"])
+
+
+def replay_original_remaining(path):
+    with path.open("rb") as source:
+        require(hashlib.file_digest(source, "sha256").hexdigest() ==
+                "4bd705f5623e6fb2c4b83742e97cf197bba954401a07fac55991b918bd9e74e2",
+                "wrong original hosted remaining Grid archive")
+        source.seek(0)
+        with ZipFile(source) as archive:
+            require(archive.testzip() is None, "damaged original hosted remaining Grid archive")
+            _replay_archive(ZipPath(archive), historical=True)
 
 
 def replay_original_right(path):
@@ -948,7 +986,7 @@ def replay_original_right(path):
                 require(reply.arguments == {**SELECTOR, "action": action, "row_index": 1, "column": "Note"},
                         "wrong retained right-click request")
                 delivery = verified_delivery(action, 1, "Note", before, after, nonce, signed=True)
-                require_reply(reply, delivery, native=side == "candidate")
+                require_reply(reply, delivery, native=side == "candidate", historical=True)
                 command = trace["receiverSamples"][-1]
                 close = receiver[-1]
                 require(close["label"] == command["label"] == action + "/menu-closed" and
@@ -1000,7 +1038,7 @@ def replay_original_reveal(path):
                                            "outcome": "viewport-effect-unconfirmed"}
                     else:
                         delivery = verified_delivery(action, index, column, before, after, nonce, signed=True)
-                        require_reply(reply, delivery, native=side == "candidate")
+                        require_reply(reply, delivery, native=side == "candidate", historical=True)
                         allowed.extend(pointer_effects(before, after, nonce))
                         results[action] = {**delivery, "requestId": request_id}
                 require_no_extra_input(receiver, nonce, allowed)
@@ -1015,11 +1053,14 @@ if __name__ == "__main__":
     replay.add_argument("--replay", type=Path, help="verify extracted diagnostics without opening any window")
     replay.add_argument("--replay-original-right", type=Path, help="verify the right-click effect in the unchanged hosted RED ZIP")
     replay.add_argument("--replay-original-reveal", type=Path, help="verify retained left clicks, frozen double click and the partial native reveal")
+    replay.add_argument("--replay-original-remaining", type=Path, help="verify the unchanged hosted reveal and controls ZIP")
     args = parser.parse_args()
     if args.replay_original_right:
         print(json.dumps(replay_original_right(args.replay_original_right)))
     elif args.replay_original_reveal:
         print(json.dumps(replay_original_reveal(args.replay_original_reveal)))
+    elif args.replay_original_remaining:
+        replay_original_remaining(args.replay_original_remaining)
     elif args.replay:
         replay_archive(args.replay)
     else:
