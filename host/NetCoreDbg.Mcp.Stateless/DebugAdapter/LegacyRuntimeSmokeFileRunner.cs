@@ -1008,6 +1008,18 @@ internal static class LegacyRuntimeSmokeFileRunner
                                 else observation = await ObserveLeafAsync(probe, afterPhase).ConfigureAwait(false);
                                 observation["path"] = path;
                                 results.Add(observation);
+                                if (effect?.DiagnosticProgress is { } publish && Text(probe["kind"]) == "app_diagnostics")
+                                {
+                                    var row = new JsonObject
+                                    {
+                                        ["case_id"] = caseResult["id"]?.DeepClone(), ["transition_index"] = returned.Count,
+                                        ["phase"] = afterPhase ? "after" : "before", ["probe"] = Text(probe["name"]) ?? "app_diagnostics",
+                                        ["status"] = observation["status"]?.DeepClone(),
+                                    };
+                                    foreach (var key in new[] { "reason", "value", "evidence_ref" })
+                                        if (observation.ContainsKey(key)) row[key] = Compact(observation[key]);
+                                    publish(row);
+                                }
                                 unknownEffect = observation["outcome_unknown"]?.GetValue<bool>() == true;
                                 if (unknownEffect) unknownReason = Text(observation["reason"]);
                                 cancellationToken.ThrowIfCancellationRequested();

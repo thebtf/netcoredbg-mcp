@@ -58,6 +58,7 @@ run-name: >-
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors' && 'Live smoke cursors / NCD-045' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-wait-contract' && 'Held wait contract / NCD-045' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-output-cursor' && 'Output cursor / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-diagnostic-cursor' && 'Diagnostic cursor / NCD-045' ||
       inputs.card == 'NCD-042' && inputs.scope == 'preflight' && 'Output contracts without a desktop / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'output-stock' && 'Installed stock output / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'qualification' && 'Native replacement / NCD-042' ||
@@ -200,6 +201,7 @@ on:
             smoke-live-cursors,
             smoke-wait-contract,
             smoke-output-cursor,
+            smoke-diagnostic-cursor,
             smoke-probe-guard,
             smoke-package-assembled,
             smoke-package-file-effects,
@@ -793,8 +795,8 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_OutputCatalog_PreservesReleasedParameterDefaults|FullyQualifiedName~LegacyCompat_OutputEvidence_|FullyQualifiedName~LegacyCompat_OutputReadsAreShared_OnlyOwnerCanConsumeWholeBuffer|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~GetOutputTail_Catalog_PublishesClosedArgumentsWithUnboundedIntegerLinesAndDefault50'
 
   smoke-wait-contract:
-    name: ${{ inputs.scope == 'smoke-output-cursor' && 'Owned output cursor / Linux' || 'Held smoke wait / Linux' }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && (inputs.scope == 'smoke-wait-contract' || inputs.scope == 'smoke-output-cursor') && inputs.mode == 'diagnostic'
+    name: ${{ inputs.scope == 'smoke-output-cursor' && 'Owned output cursor / Linux' || inputs.scope == 'smoke-diagnostic-cursor' && 'Live diagnostic cursor / Linux' || 'Held smoke wait / Linux' }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && (inputs.scope == 'smoke-wait-contract' || inputs.scope == 'smoke-output-cursor' || inputs.scope == 'smoke-diagnostic-cursor') && inputs.mode == 'diagnostic'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -821,10 +823,17 @@ jobs:
           -p:EnableWindowsTargeting=true --disable-build-servers
           --filter 'FullyQualifiedName~DapOutputCursorTests'
           --results-directory "${{ runner.temp }}/wait-contract" --logger 'trx;LogFileName=output-cursor.trx'
+      - name: Run only the live diagnostic cursor contract
+        if: inputs.scope == 'smoke-diagnostic-cursor'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~DiagnosticCursorReadsOriginalPublicationWhileTheNextCaseIsHeld'
+          --results-directory "${{ runner.temp }}/wait-contract" --logger 'trx;LogFileName=diagnostic-cursor.trx'
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: diagnostic-NCD-045-${{ inputs.scope == 'smoke-output-cursor' && 'output-cursor' || 'held-wait' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-045-${{ inputs.scope == 'smoke-output-cursor' && 'output-cursor' || inputs.scope == 'smoke-diagnostic-cursor' && 'diagnostic-cursor' || 'held-wait' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/wait-contract
           if-no-files-found: warn
 

@@ -146,14 +146,26 @@ internal sealed class LegacyRuntimeSmokeFacade
             if (!arguments.TryGetValue("cursor", out var cursor) || cursor.ValueKind != JsonValueKind.Object)
                 return Invalid("cursor token must be an object");
             LegacySmokeOutputCursor? outputCursor = null;
+            LegacySmokeDiagnosticCursor? diagnosticCursor = null;
             if (cursor.TryGetProperty("sources", out var sources) && sources.ValueKind != JsonValueKind.Null)
             {
                 if (sources.ValueKind != JsonValueKind.Object) return Invalid("cursor token sources must be an object");
                 foreach (var property in sources.EnumerateObject())
                 {
-                    if (property.Name != "debug_output") return Blocked("Native event cursors do not yet support this source.");
-                    if (!TryReadOutputCursor(property.Value, out var sourceCursor)) return Invalid("cursor token debug_output cursor is invalid");
-                    outputCursor = sourceCursor;
+                    if (property.Name == "debug_output")
+                    {
+                        if (!TryReadOutputCursor(property.Value, out var sourceCursor)) return Invalid("cursor token debug_output cursor is invalid");
+                        outputCursor = sourceCursor;
+                    }
+                    else if (property.Name == "app_diagnostics")
+                    {
+                        if (property.Value.ValueKind != JsonValueKind.Object ||
+                            !TryReadSourcePosition(property.Value, "after_index", out var index) || index > int.MaxValue ||
+                            !TryReadSourcePosition(property.Value, "entry_count", out var count) || count > int.MaxValue)
+                            return Invalid("cursor token app_diagnostics cursor is invalid");
+                        diagnosticCursor = new((int)index, (int)count);
+                    }
+                    else return Blocked("Native event cursors do not yet support this source.");
                 }
             }
             if (!cursor.TryGetProperty("run_id", out var runIdValue) || runIdValue.ValueKind != JsonValueKind.String ||
@@ -164,7 +176,7 @@ internal sealed class LegacyRuntimeSmokeFacade
                 (position.ValueKind != JsonValueKind.Number || !position.TryGetInt32(out after) || after < 0))
                 return Invalid("cursor token after_cursor must be a non-negative integer");
             if (!Number(arguments, "event_limit", 50, 128, out var limit)) return Invalid("event_limit must be between 0 and 128");
-            var delta = _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit, outputCursor, output);
+            var delta = _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit, outputCursor, output, diagnosticCursor);
             return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(delta) : delta;
         }
 
@@ -174,16 +186,17 @@ internal sealed class LegacyRuntimeSmokeFacade
         var runId = rawRunId.GetString()!;
         if (name == "runtime_smoke_mark_event_cursor")
         {
-            bool includeOutput = false;
+            bool includeOutput = false, includeDiagnostics = false;
             foreach (var key in new[] { "include_debug_output", "include_trace_source", "include_app_diagnostics" })
             {
                 if (!arguments.TryGetValue(key, out var option) || option.ValueKind == JsonValueKind.Null) continue;
                 if (option.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return Invalid($"{key} must be a boolean or null");
                 if (option.ValueKind != JsonValueKind.True) continue;
-                if (key != "include_debug_output") return Blocked("Native event cursors do not yet support this source.");
-                includeOutput = true;
+                if (key == "include_debug_output") includeOutput = true;
+                else if (key == "include_app_diagnostics") includeDiagnostics = true;
+                else return Blocked("Native event cursors do not yet support this source.");
             }
-            return _runs.MarkEventCursor(runId, owner, includeOutput ? output : null);
+            return _runs.MarkEventCursor(runId, owner, includeOutput ? output : null, includeDiagnostics);
         }
         if (!Number(arguments, "after_cursor", 0, int.MaxValue, out var afterCursor)) return Invalid("after_cursor must be non-negative");
         var limitKey = name == "runtime_smoke_tail_events" ? "limit" : "event_limit";
@@ -196,21 +209,21 @@ internal sealed class LegacyRuntimeSmokeFacade
     private static bool TryReadOutputCursor(JsonElement value, out LegacySmokeOutputCursor cursor)
     {
         cursor = default;
-        if (value.ValueKind != JsonValueKind.Object || !Number(value, "after_sequence", out var after) ||
-            !Number(value, "trimmed_before", out var trimmed) || !value.TryGetProperty("session", out var session) ||
-            session.ValueKind != JsonValueKind.Object || !Number(session, "generation", out var generation) ||
+        if (value.ValueKind != JsonValueKind.Object || !TryReadSourcePosition(value, "after_sequence", out var after) ||
+            !TryReadSourcePosition(value, "trimmed_before", out var trimmed) || !value.TryGetProperty("session", out var session) ||
+            session.ValueKind != JsonValueKind.Object || !TryReadSourcePosition(session, "generation", out var generation) ||
             !session.TryGetProperty("session_id", out var id) || id.ValueKind != JsonValueKind.String ||
             id.GetString() is not { Length: > 0 and <= 128 } sessionId)
             return false;
         cursor = new(new(generation, sessionId), new(after, trimmed));
         return true;
+    }
 
-        static bool Number(JsonElement obj, string name, out long number)
-        {
-            number = 0;
-            return obj.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number &&
-                item.TryGetInt64(out number) && number >= 0;
-        }
+    private static bool TryReadSourcePosition(JsonElement obj, string name, out long number)
+    {
+        number = 0;
+        return obj.TryGetProperty(name, out var item) && item.ValueKind == JsonValueKind.Number &&
+            item.TryGetInt64(out number) && number >= 0;
     }
 
     internal async Task<JsonObject> WaitAsync(string runId, string? owner, IReadOnlyDictionary<string, JsonElement> arguments, CancellationToken cancellationToken)

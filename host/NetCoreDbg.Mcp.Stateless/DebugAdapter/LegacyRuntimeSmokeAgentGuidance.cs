@@ -142,12 +142,17 @@ internal static class LegacyRuntimeSmokeAgentGuidance
 
     private static JsonObject NoData(string reason) => new() { ["status"] = Missing, ["reason"] = reason };
 
-    private static JsonObject LifecycleCursor(JsonObject data, string runId, int next) => new()
+    private static JsonObject LifecycleCursor(JsonObject data, string runId, int next)
     {
-        ["run_id"] = runId, ["after_cursor"] = next, ["next_cursor"] = next,
-        ["oldest_cursor"] = data["oldest_cursor"]?.DeepClone(), ["dropped_count"] = data["dropped_count"]?.GetValue<int>() ?? 0,
-        ["stale_cursor"] = data["stale_cursor"]?.GetValue<bool>() ?? false,
-    };
+        var cursor = new JsonObject
+        {
+            ["run_id"] = runId, ["after_cursor"] = next, ["next_cursor"] = next,
+            ["oldest_cursor"] = data["oldest_cursor"]?.DeepClone(), ["dropped_count"] = data["dropped_count"]?.GetValue<int>() ?? 0,
+            ["stale_cursor"] = data["stale_cursor"]?.GetValue<bool>() ?? false,
+        };
+        if (data["sources"] is JsonObject sources) cursor["sources"] = sources.DeepClone();
+        return cursor;
+    }
 
     private static string? Text(JsonNode? node) => node is JsonValue { } value && value.TryGetValue<string>(out var text) ? text : null;
 }
