@@ -108,25 +108,22 @@ internal static class NativeOwnedSelectorClick
                 {
                     if (prior is not null) restored = prior.RestoreFrom(hwnd, pid, Holds, observeInvoke: true);
                 }
+                var outcome = restored ? Complete(NativeSelectorClickWire.InvokeResult(exact!, stealth)) : Unknown();
                 if (trace && prior is not null)
                 {
                     var checkedForeground = NativeOwnedPointer.SampleForeground();
-                    try
+                    outcome[NativeSelectorClickWire.ForegroundTrace] = JsonSerializer.SerializeToNode(new
                     {
-                        Program.Log("NATIVE_SELECTOR_INVOKE " + JsonSerializer.Serialize(new
-                        {
-                            targetHwnd = hwnd.ToInt64(),
-                            targetPid = pid,
-                            pinnedHwnd = prior.Hwnd.ToInt64(),
-                            dispatch = new { tick = dispatch.Tick, hwnd = dispatch.Hwnd },
-                            returned = new { tick = returned.Tick, hwnd = returned.Hwnd },
-                            restored = new { tick = checkedForeground.Tick, hwnd = checkedForeground.Hwnd },
-                            restorationConfirmed = restored,
-                        }));
-                    }
-                    catch (IOException) { }
+                        targetHwnd = hwnd.ToInt64(),
+                        targetPid = pid,
+                        pinnedHwnd = prior.Hwnd.ToInt64(),
+                        dispatch = new { tick = dispatch.Tick, hwnd = dispatch.Hwnd },
+                        returned = new { tick = returned.Tick, hwnd = returned.Hwnd },
+                        restored = new { tick = checkedForeground.Tick, hwnd = checkedForeground.Hwnd },
+                        restorationConfirmed = restored,
+                    });
                 }
-                return restored ? Complete(NativeSelectorClickWire.InvokeResult(exact!, stealth)) : Unknown();
+                return outcome;
             }
 
             bool RevalidatePoint() => Recheck() is { } live &&

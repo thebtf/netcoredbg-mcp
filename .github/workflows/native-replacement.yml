@@ -497,15 +497,20 @@ jobs:
         run: >-
           dotnet test tests/dotnet/NetCoreDbg.Mcp.Bridge.Tests/NetCoreDbg.Mcp.Bridge.Tests.csproj
           --filter 'FullyQualifiedName~NetCoreDbg.Mcp.Bridge.Tests.WpfRowHitPolicyTests.'
+      - name: Check authenticated selector replies without a desktop
+        if: inputs.pointer_case == 'click-foreground-order'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~OwnedSelectorClick'
       - uses: actions/setup-python@v6
-        if: inputs.pointer_case != 'wpf-row-hit-policy'
+        if: inputs.pointer_case != 'wpf-row-hit-policy' && inputs.pointer_case != 'click-foreground-order'
         with:
           python-version: "3.12"
       - name: Install the owned-process observer
         if: inputs.pointer_case == 'decoy-exit'
         run: python -m pip install psutil==7.2.2
       - name: Run the selected pointer fixture check
-        if: inputs.pointer_case != 'wpf-row-hit-policy'
+        if: inputs.pointer_case != 'wpf-row-hit-policy' && inputs.pointer_case != 'click-foreground-order'
         env:
           POINTER_CASE: ${{ inputs.pointer_case }}
         shell: pwsh

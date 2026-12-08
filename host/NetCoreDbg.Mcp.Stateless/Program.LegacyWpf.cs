@@ -1347,6 +1347,12 @@ internal static partial class Program
                         var stealth = slot.LegacyStealthEffective;
                         var click = await binding.ClickSelectorAsync(selector, scope.WindowExplicitlySelected ? scope.Window : null,
                             scope.InitialStateWindow, stealth, Current, stealth ? Handoff : null, cancellation.Token).ConfigureAwait(false);
+                        if (click[NativeSelectorClickWire.ForegroundTrace] is JsonObject trace &&
+                            Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1")
+                        {
+                            try { Console.Error.WriteLine("NATIVE_SELECTOR_INVOKE " + trace.ToJsonString()); }
+                            catch (IOException) { }
+                        }
                         var message = (string?)click["message"];
                         return (string?)click["status"] switch
                         {

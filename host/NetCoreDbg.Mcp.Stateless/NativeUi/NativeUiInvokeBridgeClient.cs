@@ -99,6 +99,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         var windowPreparationApproved = false;
         var commitStarted = false;
         var clickRestoreApproved = false;
+        JsonNode? selectorForeground = null;
         const string RestoreMayHaveRun = "The original window may already have been restored or activated. ";
         JsonObject Failed(string message)
         {
@@ -171,6 +172,10 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
             var reply = keys ? await ReadKeyCompletionAsync(nonce, id, token).ConfigureAwait(false)
                 : await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
+            if (selectorClick && (bool?)request["stealth"] == true && (string?)ready["ownedClick"]?["route"] == "invoke" &&
+                reply.Remove(NativeSelectorClickWire.ForegroundTrace, out var trace) &&
+                NativeSelectorClickWire.MatchesForegroundTrace(trace, request, window, (string?)reply["status"]))
+                selectorForeground = trace;
             if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
             if (clickRestoreApproved && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 (string?)reply["message"] is NativePhysicalClick.PriorForegroundUnconfirmed or NativePhysicalClick.TargetForegroundUnconfirmed) return reply;
@@ -214,6 +219,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                             ["correlationId"] = id
                         };
                 }
+                if (selectorForeground is not null) reply[NativeSelectorClickWire.ForegroundTrace] = selectorForeground;
                 return reply;
             }
         }
@@ -221,10 +227,15 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         finally { ClosePipe(); }
         if (textKeys && commitStarted) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain };
         if (keys && commitStarted) return NativeKeySequence.Unknown();
-        if (selectorClick && commitStarted) return new JsonObject
+        if (selectorClick && commitStarted)
         {
-            ["status"] = "unknown", ["message"] = "The click outcome could not be confirmed; do not automatically retry."
-        };
+            var unknown = new JsonObject
+            {
+                ["status"] = "unknown", ["message"] = "The click outcome could not be confirmed; do not automatically retry."
+            };
+            if (selectorForeground is not null) unknown[NativeSelectorClickWire.ForegroundTrace] = selectorForeground;
+            return unknown;
+        }
         if (physical && commitStarted && tool == NativePhysicalClick.HoverTool)
             return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.HoverUncertain };
         if (physical && commitStarted) return tool == NativePhysicalClick.DragTool

@@ -699,6 +699,43 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [WindowsPipeTheory]
+    [InlineData("complete", 31, true)]
+    [InlineData("unknown", 31, true)]
+    [InlineData("complete", 32, false)]
+    public async Task OwnedSelectorClick_RetainsOnlyTheCommittedWindowTrace(string status, int targetHwnd, bool retainTrace)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pipe = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [pipe, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var selector = new JsonObject { ["automation_id"] = "OwnedButton" };
+        var request = new JsonObject { ["tool"] = "ui_click", ["operation"] = "prepare_owned_selector_click", ["processId"] = helper.Id,
+            ["selectedWindow"] = Window(7), ["selector"] = selector.DeepClone(), ["stealth"] = true };
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) => Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["selector-trace-nonce", request, authorize, helper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var prepare = await ReadFrameAsync(server, deadline.Token);
+        await SendFrameAsync(server, prepare, new JsonObject { ["status"] = "ready", ["window"] = Window(7),
+            ["ownedClick"] = new JsonObject { ["selector"] = selector, ["scopeRuntimeId"] = new JsonArray(7),
+                ["elementRuntimeId"] = new JsonArray(20), ["route"] = "invoke", ["point"] = null } }, deadline.Token);
+        var commit = await ReadFrameAsync(server, deadline.Token);
+        var trace = JsonSerializer.SerializeToNode(new { targetHwnd, targetPid = helper.Id, pinnedHwnd = 19,
+            dispatch = new { tick = 100, hwnd = 19 }, returned = new { tick = 101, hwnd = 31 },
+            restored = new { tick = 115, hwnd = status == "complete" ? 19 : 31 }, restorationConfirmed = status == "complete" });
+        var report = new JsonObject { ["status"] = status, ["selectorForeground"] = trace!.DeepClone() };
+        if (status == "complete") report["data"] = JsonNode.Parse("""{"clicked":true,"automationId":"OwnedButton","method":"InvokePattern","mode":"stealth"}""");
+        await SendFrameAsync(server, commit, report, deadline.Token);
+        var result = await exchange.WaitAsync(deadline.Token);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.True(JsonNode.DeepEquals(retainTrace ? trace : null, result["selectorForeground"]));
+        if (status == "unknown") Assert.Contains("do not automatically retry", (string?)result["message"]);
+        else Assert.Equal("InvokePattern", (string?)result["data"]?["method"]);
+    }
+
+    [WindowsPipeTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task AuthenticatedObservationReturnsTheWindowFromItsOwnRoute(bool snapshot)
