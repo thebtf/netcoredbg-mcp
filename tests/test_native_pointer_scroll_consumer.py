@@ -11,7 +11,7 @@ from .native_window_discovery_consumer import ObservationError
 from .native_window_read_pair import candidate_reference_frameworks
 
 
-@pytest.mark.parametrize('case', ['click', 'click-remaining', 'click-window-name', consumer.FOREGROUND_ORDER])
+@pytest.mark.parametrize('case', ['click', 'click-remaining', 'click-window-name', consumer.FOREGROUND_ORDER, consumer.FOREGROUND_CONTROL])
 def test_selector_click_slice_is_native_primary_wpf_only(case):
     args = ('NCD-031', ('ui_click',), ('primary',), ('wpf',), case)
     assert candidate_reference_frameworks(*args, None) == ()
@@ -168,6 +168,11 @@ def test_stealth_provider_observer_requires_observed_activation_and_restoration(
     after = {**before, 'seq': 2, 'buttonClicks': 1, 'providerForegroundHwnd': '77',
              'packets': [stationary], 'lastSequence': 1}
     require_click_effect(before, after, True, foreground_restored=True)
+    control_after = {**after, 'providerForegroundHwnd': None}
+    require_click_effect(before, control_after, True, foreground_preserved=True)
+    for wrong_control in ({'foregroundHwnd': '77'}, {'foregroundHwnd': '99'}, {'providerForegroundHwnd': '77'}, {'buttonClicks': 0}):
+        with pytest.raises(ObservationError):
+            require_click_effect(before, {**control_after, **wrong_control}, True, foreground_preserved=True)
     for wrong in ({'providerForegroundHwnd': None}, {'providerForegroundHwnd': '99'},
                   {'foregroundHwnd': '77'}, {'foregroundHwnd': '99'}):
         with pytest.raises(ObservationError):

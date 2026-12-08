@@ -109,7 +109,8 @@ internal sealed class PointerScene
     internal void Bind(Window window, Button? observedButton = null)
     {
         if (observedButton is not null) observedButton.Click += (_, _) => ++_clicks;
-        if (_nonInvoke is not null && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1")
+        if (_nonInvoke is not null && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1" &&
+            Environment.GetEnvironmentVariable("NCD031_DISABLE_PROVIDER_SELF_ACTIVATION") != "1")
             _button.Click += (_, _) =>
             {
                 _ = window.Activate();

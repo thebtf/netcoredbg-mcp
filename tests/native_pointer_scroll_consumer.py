@@ -19,6 +19,7 @@ from .native_window_read_pair import run
 TOOL = 'ui_scroll'
 CONTROL = 'PointerScroll'
 FOREGROUND_ORDER = 'click-foreground-order'
+FOREGROUND_CONTROL = 'click-foreground-control'
 AXES = {
     'up': ('scrollOffset', 'scrollExtent', 'scrollViewport', -1),
     'down': ('scrollOffset', 'scrollExtent', 'scrollViewport', 1),
@@ -60,12 +61,15 @@ def require_stationary_pointer(before, after):
     return rows
 
 
-def require_click_effect(before, after, applied, *, foreground_restored=False):
+def require_click_effect(before, after, applied, *, foreground_restored=False, foreground_preserved=False):
     require(after['buttonClicks'] == before['buttonClicks'] + int(applied), 'unexpected button activation count')
     rows = require_stationary_pointer(before, after)
     if foreground_restored:
         require(before['foregroundHwnd'] != before['hwnd'] and after['providerForegroundHwnd'] == after['hwnd'] and
                 after['foregroundHwnd'] == before['foregroundHwnd'], 'provider did not change and restore foreground')
+    if foreground_preserved:
+        require(before['foregroundHwnd'] != before['hwnd'] and after['providerForegroundHwnd'] is None and
+                after['foregroundHwnd'] == before['foregroundHwnd'], 'control provider did not preserve the original foreground')
     require(match_offsets(after, {k: before[k] for k in ('scrollOffset', 'horizontalOffset')}), 'click changed the viewport')
     return rows
 
@@ -163,15 +167,16 @@ def bridge_foreground_order(stderr, observation, pid):
 
 
 async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, remaining_only=False,
-                              window_name_only=False, foreground_order_only=False):
+                              window_name_only=False, foreground_order_only=False, foreground_control_only=False):
     require(framework == 'wpf' and side == 'candidate', 'wrong installed selector click cell')
     recorder = Recorder(framework, side, 'primary')
     decoy = DecoyOracle(decoy_dir)
     records, calls = [], []
     tool, receiver, scope = 'ui_click', 'PointerNonInvoke', 'PointerClickScope'
+    foreground_probe = foreground_order_only or foreground_control_only
     with DesktopWitness() as desktop:
-        for stealth in ((True,) if foreground_order_only else (False,) if remaining_only or window_name_only else (True, False)):
-            root = directory / 'flash' if stealth and not foreground_order_only else directory
+        for stealth in ((True,) if foreground_probe else (False,) if remaining_only or window_name_only else (True, False)):
+            root = directory / 'flash' if stealth and not foreground_probe else directory
             root.mkdir(exist_ok=True)
             env = {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_SELECTOR_CLICK': '1',
                    'NATIVE_DISCOVERY_ORACLE_DIR': str(root)}
@@ -179,6 +184,8 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 env['NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND'] = '1'
             if foreground_order_only:
                 env['NCD031_FOREGROUND_ORDER'] = '1'
+            if foreground_control_only:
+                env['NCD031_DISABLE_PROVIDER_SELF_ACTIVATION'] = '1'
             baseline = await ready_flash_decoy(decoy, desktop) if stealth else None
             if baseline is not None:
                 witness_log(decoy_dir, 'flash/before-launch', baseline, next_request=wire.next_id)
@@ -304,7 +311,8 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                     if stealth:
                         expected['mode'] = 'stealth'
                     require(reply.body == expected, 'InvokePattern returned an unexpected route')
-                    rows = require_click_effect(before, after, True, foreground_restored=stealth and not probe)
+                    rows = require_click_effect(before, after, True, foreground_restored=stealth and not foreground_probe,
+                                                foreground_preserved=foreground_control_only)
                     if fact is not None:
                         require(int(after['providerForegroundHwnd']) == hwnd, 'the original provider never activated its own HWND')
                         receiver_evidence['foregroundOrder'] = fact
@@ -494,7 +502,7 @@ if __name__ == '__main__':
     from .native_owned_drag_consumer import DRIFT_CASE
     from .native_owned_hover_consumer import CASE as HOVER_CASE
 
-    require(action in ('scroll', 'click', 'click-remaining', 'click-window-name', FOREGROUND_ORDER, 'physical-click',
+    require(action in ('scroll', 'click', 'click-remaining', 'click-window-name', FOREGROUND_ORDER, FOREGROUND_CONTROL, 'physical-click',
                        MINIMIZED_CLICK, CORRECTIVE_CASE, 'element-gestures', 'owned-drag', DRIFT_CASE, HOVER_CASE), 'unknown pointer provider case')
     if action in (MINIMIZED_CLICK, CORRECTIVE_CASE):
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'minimized click requires the installed primary route')
@@ -521,10 +529,11 @@ if __name__ == '__main__':
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'element gestures require the installed primary profile')
         run('NCD-031', TOOLS, element_gestures, candidate_slice='element-gestures')
-    elif action in ('click', 'click-remaining', 'click-window-name', FOREGROUND_ORDER):
+    elif action in ('click', 'click-remaining', 'click-window-name', FOREGROUND_ORDER, FOREGROUND_CONTROL):
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'selector click requires the installed primary profile')
         run('NCD-031', ('ui_click',), partial(owned_click_journey, remaining_only=action == 'click-remaining',
-            window_name_only=action == 'click-window-name', foreground_order_only=action == FOREGROUND_ORDER), candidate_slice=action)
+            window_name_only=action == 'click-window-name', foreground_order_only=action == FOREGROUND_ORDER,
+            foreground_control_only=action == FOREGROUND_CONTROL), candidate_slice=action)
     else:
         run('NCD-031', (TOOL,), partial(journey, profile='primary', action=action),
             fallback=partial(journey, profile='fallback', action=action))
