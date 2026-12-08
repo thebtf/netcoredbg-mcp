@@ -70,21 +70,23 @@ internal static class LegacyRuntimeSmokeValidation
         return n is JsonValue v && v.GetValueKind() == JsonValueKind.Number && double.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
     }
     private static bool Strings(JsonNode? n) => n is JsonArray a && a.All(x => Str(x) is not null);
-    private static bool Truth(JsonNode? n) => n switch { null => false, JsonObject o => o.Count != 0, JsonArray a => a.Count != 0, _ when Str(n) is string s => s.Length != 0, _ when Bool(n) => n!.GetValue<bool>(), _ when Number(n, out var d) => d != 0, _ => true };
+    internal static bool Truth(JsonNode? n) => n switch { null => false, JsonObject o => o.Count != 0, JsonArray a => a.Count != 0, _ when Str(n) is string s => s.Length != 0, _ when Bool(n) => n!.GetValue<bool>(), _ when Number(n, out var d) => d != 0, _ => true };
     private static bool Eq(JsonNode? node, string value) => Str(node) == value;
     private static string Alias(string name) => name switch { "debug.hygiene_preflight" => "debug_hygiene_preflight", "debug.freshness.verify" => "verify_debug_freshness", "debug.output_checkpoint" => "output_checkpoint", "debug.output_assert_since" => "output_assert_since", "instrumentation.group_clear" => "instrumentation_group_clear", "ui.key_sequence" => "ui_key_sequence", _ => name };
 
-    internal static JsonObject Validate(JsonNode? plan) => ValidateCore(plan, native: false);
-    internal static JsonObject ValidateNative(JsonNode? plan) => ValidateCore(plan, native: true);
+    internal static JsonObject Validate(JsonNode? plan) => ValidateCore(plan, native: false, out _);
+    internal static JsonObject ValidateNative(JsonNode? plan) => ValidateNative(plan, out _);
+    internal static JsonObject ValidateNative(JsonNode? plan, out List<JsonObject> generated) => ValidateCore(plan, native: true, out generated);
 
-    private static JsonObject ValidateCore(JsonNode? plan, bool native)
+    private static JsonObject ValidateCore(JsonNode? plan, bool native, out List<JsonObject> generated)
     {
+        generated = [];
         var errors = new List<string>();
         if (plan is JsonObject obj) ValidatePlan(obj, errors, native); else errors.Add("plan must be an object");
         var result = Help(plan as JsonObject);
         if (plan is JsonObject v2 && Eq(v2["schema"], V2))
         {
-            var contract = LegacyRuntimeSmokeV2.Validate(v2);
+            var contract = LegacyRuntimeSmokeV2.Validate(v2, out generated);
             foreach (var item in contract) if (item.Key != "validation_errors") result[item.Key] = item.Value?.DeepClone();
             if (contract["validation_errors"] is JsonArray extra) foreach (var error in extra) if (Str(error) is string text) errors.Add(text);
         }
@@ -262,24 +264,67 @@ internal static class LegacyRuntimeSmokeValidation
         if (op == "fixture.restore") Restore(prefix, args, errors);
     }
 
-    internal static JsonObject AppDiagnosticsLaunchContract(string? name)
+    private const string DefaultDiagnosticDirectory = ".agent/runtime-smoke/app-diagnostics";
+    private const string DefaultDiagnosticFile = "app-diagnostics.json";
+
+    internal static JsonObject NormalizeAppDiagnosticsLaunch(JsonObject launch)
     {
-        const string baseDir = ".agent/runtime-smoke/app-diagnostics";
-        var directory = baseDir;
-        if (!string.IsNullOrEmpty(name))
+        var evidence = launch["evidence"] as JsonObject;
+        var rawDirectory = evidence?["directory"];
+        var rawPath = evidence?["path"];
+        string? directory = Truth(rawDirectory) ? NormalizeDiagnosticPath(LegacyRuntimeSmokeV2.PyString(rawDirectory)) : null;
+        string? file = null;
+        if (Truth(rawPath))
         {
-            var part = name.Replace('\\', '/').Split('/')[^1];
-            var builder = new StringBuilder(part.Length);
-            foreach (var rune in part.EnumerateRunes())
-            {
-                var category = Rune.GetUnicodeCategory(rune);
-                if (Rune.IsLetterOrDigit(rune) || category is UnicodeCategory.LetterNumber or UnicodeCategory.OtherNumber || rune.Value is '-' or '_' or '.') builder.Append(rune.ToString());
-                else builder.Append('-');
-            }
-            var safe = builder.ToString().Trim('.', '-');
-            directory += "/" + (safe.Length == 0 ? "app-diagnostics" : safe);
+            var path = NormalizeDiagnosticPath(LegacyRuntimeSmokeV2.PyString(rawPath));
+            var separator = path.LastIndexOf('/');
+            if (directory is null && separator >= 0) directory = path[..separator];
+            file = SafeDiagnosticSegment(path[(separator + 1)..], DefaultDiagnosticFile);
         }
-        return new JsonObject { ["kind"] = "app_diagnostics", ["schema"] = Diagnostic, ["env_var_names"] = EnvNames(), ["evidence"] = new JsonObject { ["directory"] = directory, ["path"] = directory + "/app-diagnostics.json" }, ["redacted_env_values"] = true };
+        return AppDiagnosticsLaunchContract(null, directory, file);
+    }
+
+    private static string NormalizeDiagnosticPath(string value)
+    {
+        string path = value.Replace('\\', '/');
+        int driveEnd = path.IndexOf(":/", StringComparison.Ordinal);
+        if ((driveEnd == 1 || driveEnd == 2 && char.IsSurrogatePair(path, 0)) && char.IsLetter(path, 0))
+            path = path[(driveEnd + 2)..];
+        var parts = new List<string>();
+        foreach (string part in path.Split('/'))
+        {
+            if (part.Length == 0 || part is "." or "..") continue;
+            var safe = SafeDiagnosticCharacters(part).Trim('-');
+            if (safe.Length != 0 && safe is not ("." or "..")) parts.Add(safe);
+        }
+        if (parts.Count == 0) return DefaultDiagnosticDirectory;
+        return (path.StartsWith('/') ? "/" : "") + string.Join('/', parts);
+    }
+
+    private static string SafeDiagnosticSegment(string part, string fallback)
+    {
+        var safe = SafeDiagnosticCharacters(part).Trim('.', '-');
+        return safe.Length == 0 ? fallback : safe;
+    }
+
+    private static string SafeDiagnosticCharacters(string part)
+    {
+        var builder = new StringBuilder(part.Length);
+        foreach (var rune in part.EnumerateRunes())
+        {
+            var category = Rune.GetUnicodeCategory(rune);
+            if (Rune.IsLetterOrDigit(rune) || category is UnicodeCategory.LetterNumber or UnicodeCategory.OtherNumber || rune.Value is '-' or '_' or '.') builder.Append(rune.ToString());
+            else builder.Append('-');
+        }
+        return builder.ToString();
+    }
+
+    internal static JsonObject AppDiagnosticsLaunchContract(string? name, string? evidenceDirectory = null, string? fileName = null)
+    {
+        string directory = string.IsNullOrEmpty(evidenceDirectory) ? DefaultDiagnosticDirectory : evidenceDirectory.Replace('\\', '/');
+        if (!string.IsNullOrEmpty(name))
+            directory += "/" + SafeDiagnosticSegment(name.Replace('\\', '/').Split('/')[^1], "app-diagnostics");
+        return new JsonObject { ["kind"] = "app_diagnostics", ["schema"] = Diagnostic, ["env_var_names"] = EnvNames(), ["evidence"] = new JsonObject { ["directory"] = directory, ["path"] = directory + "/" + (string.IsNullOrEmpty(fileName) ? DefaultDiagnosticFile : fileName) }, ["redacted_env_values"] = true };
     }
     private static JsonObject EnvNames() => new() { ["directory"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_DIR", ["path"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_PATH", ["schema"] = "NETCOREDBG_MCP_APP_DIAGNOSTICS_SCHEMA" };
     private static JsonObject Limits() => new() { ["max_text_length"] = 240, ["max_list_items"] = 8, ["max_json_bytes"] = 32768 };
@@ -364,7 +409,7 @@ internal static class LegacyRuntimeSmokeValidation
         {
             if (limits[key] is null) errors.Add($"{kind}.limits.{key} is required"); else if (!Int(limits[key], out var n)) errors.Add($"{kind}.limits.{key} must be an integer"); else if (n < 0) errors.Add($"{kind}.limits.{key} must be >= 0"); else if (n > maximum) errors.Add($"{kind}.limits.{key} must be <= {maximum}");
         }
-        Unsafe(payload, kind, errors);
+        ValidateDiagnosticEvidence(payload, kind, errors);
         switch (kind) { case "oracle_pack": Oracle(payload, errors); break; case "app_diagnostics": App(payload, errors); break; case "semantic_probe": ProbeName("semantic_probe.kind", payload["kind"], errors); if (Eq(payload["status"], "BLOCKED")) { if (payload["on_blocked"] is JsonObject blocked) Blocked("semantic_probe.on_blocked", blocked, errors); else errors.Add("semantic_probe.on_blocked must be an object for BLOCKED"); } break; case "tracepoint_guardrail": Guardrail(payload, errors); break; }
         if (kind == "tracepoint_guardrail" && payload.ContainsKey("mode") && !new[] { "allow", "block", "unsafe" }.Contains(Str(payload["mode"]))) errors.Add("tracepoint_guardrail.mode must be one of: allow, block, unsafe");
     }
@@ -372,10 +417,12 @@ internal static class LegacyRuntimeSmokeValidation
     private static void Status(string prefix, JsonNode? status, List<string> errors) { if (status is not null && !Statuses.Contains(Str(status))) errors.Add($"{prefix}.status must be one of: {string.Join(", ", Statuses)}"); }
     private static void ProbeName(string path, JsonNode? value, List<string> errors) { if (value is not null && !Probes.Contains(Str(value))) errors.Add($"{path} must be one of: {string.Join(", ", Probes)}"); }
     private static void Blocked(string prefix, JsonObject obj, List<string> errors) { foreach (var key in new[] { "reason", "requested", "accepted", "next_step" }) if (obj[key] is null || Eq(obj[key], "")) errors.Add($"{prefix}.{key} is required for BLOCKED"); }
-    private static void Unsafe(JsonNode? node, string path, List<string> errors)
+    internal static bool OmitsDiagnosticField(string key) => Omitted.Contains(key);
+
+    internal static void ValidateDiagnosticEvidence(JsonNode? node, string path, List<string> errors)
     {
-        if (node is JsonObject obj) foreach (var item in obj) { var p = path + "." + item.Key; if (Omitted.Contains(item.Key)) errors.Add($"{p} must be omitted or summarized"); Unsafe(item.Value, p, errors); }
-        else if (node is JsonArray list) for (var i = 0; i < list.Count; i++) Unsafe(list[i], $"{path}[{i}]", errors);
+        if (node is JsonObject obj) foreach (var item in obj) { var p = path + "." + item.Key; if (OmitsDiagnosticField(item.Key)) errors.Add($"{p} must be omitted or summarized"); ValidateDiagnosticEvidence(item.Value, p, errors); }
+        else if (node is JsonArray list) for (var i = 0; i < list.Count; i++) ValidateDiagnosticEvidence(list[i], $"{path}[{i}]", errors);
     }
     private static void Oracle(JsonObject payload, List<string> errors)
     {

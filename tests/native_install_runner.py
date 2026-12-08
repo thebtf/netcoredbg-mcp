@@ -12,6 +12,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+from . import native_installed_pair as pair
 from .installed_python_reference import DIGEST, RELEASE, TESTS, fetch_wheel, install_reference, release_dependencies
 from .native_replacement_bootstrap import release_settings
 
@@ -96,7 +97,7 @@ def admit(label):
     return Path(env['RUNNER_TEMP']).resolve(strict=True) / f"install-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
 
 
-def prepare(label, fixture: str | None = 'NativePauseApp'):
+def prepare(label, fixture: str | None = 'NativePauseApp', *, qualification_zip: bool = False):
     root = admit(label)
     root.mkdir()
     evidence = root / 'evidence'
@@ -106,27 +107,33 @@ def prepare(label, fixture: str | None = 'NativePauseApp'):
     (evidence / 'released-readme.md').write_bytes(readme)
     windows = label == 'windows-x64'
     _, _, rid, clr = PLATFORMS[label]
-    published = root / 'publish'
     sdk = shutil.which('dotnet')
     require(sdk is not None, 'a .NET SDK is required on the build worker')
-    if windows:
-        run(sdk, 'msbuild', 'tools/native-bundle/NativeBundle.proj', '-restore', '-target:Publish', '-p:Configuration=Release',
-            f'-p:NativeBundleOutput={published}', '-nr:false', '-p:UseSharedCompilation=false')
-    else:
-        run(sdk, 'publish', 'host/NetCoreDbg.Mcp.Stateless/NetCoreDbg.Mcp.Stateless.csproj', '-c', 'Release',
-            '-r', rid, '--self-contained', 'true', '--disable-build-servers', '-p:NativeBundleRuntime=true', '-o', published)
-    archive = Path(shutil.make_archive(str(root / 'candidate'), 'zip' if windows else 'gztar', published))
     installed = root / 'installed'
-    installed.mkdir()
-    if windows:
-        with zipfile.ZipFile(archive) as source:
-            source.extractall(installed)
-        require((installed / 'bridge/FlaUIBridge.exe').is_file(), 'Windows installation has no bundled bridge')
-    else:
-        with tarfile.open(archive, 'r:gz') as source:
-            source.extractall(installed, filter='data')
     executable = 'NetCoreDbg.Mcp.Stateless' + ('.exe' if windows else '')
-    host = installed / executable
+    if qualification_zip:
+        archive = pair.build(label, REPO, root)
+        host = pair.unpack(archive, installed, executable, require_linux_helpers=label.startswith('linux-'))
+        published = root / 'bundle'
+    else:
+        published = root / 'publish'
+        if windows:
+            run(sdk, 'msbuild', 'tools/native-bundle/NativeBundle.proj', '-restore', '-target:Publish', '-p:Configuration=Release',
+                f'-p:NativeBundleOutput={published}', '-nr:false', '-p:UseSharedCompilation=false')
+        else:
+            run(sdk, 'publish', 'host/NetCoreDbg.Mcp.Stateless/NetCoreDbg.Mcp.Stateless.csproj', '-c', 'Release',
+                '-r', rid, '--self-contained', 'true', '--disable-build-servers', '-p:NativeBundleRuntime=true', '-o', published)
+        archive = Path(shutil.make_archive(str(root / 'candidate'), 'zip' if windows else 'gztar', published))
+        installed.mkdir()
+        if windows:
+            with zipfile.ZipFile(archive) as source:
+                source.extractall(installed)
+        else:
+            with tarfile.open(archive, 'r:gz') as source:
+                source.extractall(installed, filter='data')
+        host = installed / executable
+    if windows:
+        require((installed / 'bridge/FlaUIBridge.exe').is_file(), 'Windows installation has no bundled bridge')
     require(os.access(host, os.X_OK) and (installed / clr).is_file(), 'self-contained apphost/runtime is incomplete')
     require(sha256(host) == sha256(published / executable), 'received apphost differs from the published one')
     # The installed server DLL is what the probe loads. Bind its bytes to the received
@@ -157,6 +164,8 @@ def prepare(label, fixture: str | None = 'NativePauseApp'):
         project = project_dir / f'{fixture}.csproj'
         run(sdk, 'build', project, '-c', 'Debug', '--disable-build-servers', cwd=project_dir)
         receipt['project'] = str(project)
+    if qualification_zip:
+        receipt['packageMembers'] = pair.qualification_package_members(archive, installed, label)
     (evidence / 'inputs.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
     return root, receipt
 

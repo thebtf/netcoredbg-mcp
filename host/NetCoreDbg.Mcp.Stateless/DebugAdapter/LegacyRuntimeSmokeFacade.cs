@@ -10,7 +10,7 @@ internal sealed class LegacyRuntimeSmokeFacade
     internal LegacyRuntimeSmokeFacade() : this(new LegacyRuntimeSmokeRuns()) { }
     internal LegacyRuntimeSmokeFacade(LegacyRuntimeSmokeRuns runs) => _runs = runs;
 
-    internal sealed record Prepared(JsonObject? Plan, JsonObject Data);
+    internal sealed record Prepared(JsonObject? Plan, JsonObject Data, string? ProjectRoot = null);
 
     internal static bool IsTool(string name) => name is "runtime_smoke_validate_plan" or "runtime_smoke_validate_probe" or "runtime_smoke_run_probe"
         or "runtime_smoke_run_plan" or "runtime_smoke_get_result" or "runtime_smoke_wait_for_result" or "runtime_smoke_stop"
@@ -52,8 +52,6 @@ internal sealed class LegacyRuntimeSmokeFacade
     {
         if (arguments.TryGetValue("agent_mode", out var agentMode) && agentMode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return new(null, Invalid("agent_mode must be a boolean"));
-        if (agentMode.ValueKind == JsonValueKind.True)
-            return new(null, Blocked("Native agent_mode guidance is not yet supported."));
 
         if (name is "runtime_smoke_validate_probe" or "runtime_smoke_run_probe")
         {
@@ -78,7 +76,10 @@ internal sealed class LegacyRuntimeSmokeFacade
             {
                 var probe = JsonNode.Parse(rawProbe.GetRawText())!.AsObject();
                 var (plan, validation) = LegacyRuntimeSmokeProbe.Prepare(probe, options);
-                return new(name == "runtime_smoke_run_probe" && CanRun(validation) ? plan : null, validation);
+                if (name != "runtime_smoke_run_probe" || !CanRun(validation)) return new(null, validation);
+                var root = LegacyRuntimeSmokeFileRunner.RequiresProjectRoot(plan)
+                    ? await resolveRoot(token).ConfigureAwait(false) : null;
+                return new(plan, validation, root);
             }
             catch (ArgumentException exception)
             {
@@ -94,11 +95,17 @@ internal sealed class LegacyRuntimeSmokeFacade
         if (hasPlan == hasPath)
             return new(null, PlanInputError("provide exactly one runtime smoke plan input: plan or plan_path", null));
         if (!hasPath)
-            return PreparePlan(JsonNode.Parse(rawPlan.GetRawText())!.AsObject(), null);
+        {
+            var prepared = PreparePlan(JsonNode.Parse(rawPlan.GetRawText())!.AsObject(), null);
+            return name != "runtime_smoke_validate_plan" &&
+                LegacyRuntimeSmokeFileRunner.RequiresProjectRoot(prepared.Plan)
+                ? prepared with { ProjectRoot = await resolveRoot(token).ConfigureAwait(false) } : prepared;
+        }
 
         var project = await resolveRoot(token).ConfigureAwait(false);
         var file = await LegacyRuntimeSmokePlanFile.ReadAsync(project, rawPath.GetString()!, token).ConfigureAwait(false);
-        return file.Plan is { } loadedPlan ? PreparePlan(loadedPlan, file.Source) : new(null, PlanInputError(file.Error!, file.Source));
+        return file.Plan is { } loadedPlan ? PreparePlan(loadedPlan, file.Source) with { ProjectRoot = project }
+            : new(null, PlanInputError(file.Error!, file.Source));
     }
 
     internal JsonObject Start(string name, Prepared prepared, string? owner, Func<JsonObject, CancellationToken, Task<JsonObject>>? runner = null, LegacyRuntimeSmokeEffect? effect = null)
@@ -116,16 +123,22 @@ internal sealed class LegacyRuntimeSmokeFacade
     }
 
     internal Task<JsonObject> RunDirectAsync(JsonNode? plan, Func<JsonObject, CancellationToken, Task<JsonObject>>? observer,
-        LegacyRuntimeSmokeEffect? effect, CancellationToken cancellationToken) => _runs.RunDirectAsync(plan, observer, effect, cancellationToken);
+        string? owner, LegacyRuntimeSmokeEffect? effect, CancellationToken cancellationToken) =>
+        _runs.RunDirectAsync(plan, observer, owner, effect, cancellationToken);
+
+    internal bool HasOwnedDebuggerCleanup(string? owner) => _runs.HasOwnedDebuggerCleanup(owner);
 
     internal JsonObject GetResult(string runId, string? owner) => _runs.GetResult(runId, owner);
 
+    internal JsonObject CleanupContract(string? owner, Action? resetEvidence) => _runs.CleanupContract(owner, resetEvidence);
+
     internal JsonObject Observe(string name, IReadOnlyDictionary<string, JsonElement> arguments, string? owner)
     {
-        if (name == "runtime_smoke_cleanup_contract") return _runs.CleanupContract(owner);
         if (arguments.TryGetValue("agent_mode", out var mode) && mode.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             return Invalid("agent_mode must be a boolean");
-        if (mode.ValueKind == JsonValueKind.True) return Blocked("Native agent_mode guidance is not yet supported.");
+        bool agentMode = mode.ValueKind == JsonValueKind.True;
+        if (agentMode && name == "runtime_smoke_mark_event_cursor")
+            return Blocked("Native agent_mode guidance is not yet supported.");
 
         if (name == "runtime_smoke_get_event_delta")
         {
@@ -142,7 +155,8 @@ internal sealed class LegacyRuntimeSmokeFacade
                 (position.ValueKind != JsonValueKind.Number || !position.TryGetInt32(out after) || after < 0))
                 return Invalid("cursor token after_cursor must be a non-negative integer");
             if (!Number(arguments, "event_limit", 50, 128, out var limit)) return Invalid("event_limit must be between 0 and 128");
-            return _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit);
+            var delta = _runs.GetEventDelta(runIdValue.GetString()!, owner, after, limit);
+            return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(delta) : delta;
         }
 
         if (!arguments.TryGetValue("run_id", out var rawRunId) || rawRunId.ValueKind != JsonValueKind.String ||
@@ -162,9 +176,9 @@ internal sealed class LegacyRuntimeSmokeFacade
         if (!Number(arguments, "after_cursor", 0, int.MaxValue, out var afterCursor)) return Invalid("after_cursor must be non-negative");
         var limitKey = name == "runtime_smoke_tail_events" ? "limit" : "event_limit";
         if (!Number(arguments, limitKey, 50, 128, out var eventLimit)) return Invalid($"{limitKey} must be between 0 and 128");
-        return name == "runtime_smoke_tail_events"
-            ? _runs.TailEvents(runId, owner, afterCursor, eventLimit)
-            : _runs.EvidenceBundle(runId, owner, afterCursor, eventLimit);
+        if (name == "runtime_smoke_tail_events") return _runs.TailEvents(runId, owner, afterCursor, eventLimit);
+        var bundle = _runs.EvidenceBundle(runId, owner, afterCursor, eventLimit);
+        return agentMode ? LegacyRuntimeSmokeAgentGuidance.ApplyLifecycleObservation(bundle) : bundle;
     }
 
     internal async Task<JsonObject> WaitAsync(string runId, string? owner, IReadOnlyDictionary<string, JsonElement> arguments, CancellationToken cancellationToken)
@@ -181,7 +195,8 @@ internal sealed class LegacyRuntimeSmokeFacade
     }
 
     internal Task<JsonObject> StopAsync(string runId, string? owner, CancellationToken cancellationToken) => _runs.StopAsync(runId, owner, cancellationToken);
-    internal Task<JsonObject?> StopActiveAsync(string? owner, CancellationToken cancellationToken) => _runs.StopActiveAsync(owner, cancellationToken);
+    internal Task<(JsonObject? Result, bool RequiresDebuggerDrain)> StopActiveAsync(string? owner, CancellationToken cancellationToken) =>
+        _runs.StopActiveAsync(owner, cancellationToken);
     internal Task CloseAsync(CancellationToken cancellationToken) => _runs.CloseAsync(cancellationToken);
 
     private static bool Number(IReadOnlyDictionary<string, JsonElement> arguments, string name, int fallback, int maximum, out int value)

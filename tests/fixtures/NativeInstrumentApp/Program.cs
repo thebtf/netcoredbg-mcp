@@ -108,6 +108,7 @@ internal static class Program
                 pid = _pid,
                 birthUnixTicks = _birthUnixTicks,
                 ordinal = ++_ordinal,
+                monotonicNs = (long)(Stopwatch.GetTimestamp() * (1_000_000_000d / Stopwatch.Frequency)),
                 phase,
                 site,
                 iteration,

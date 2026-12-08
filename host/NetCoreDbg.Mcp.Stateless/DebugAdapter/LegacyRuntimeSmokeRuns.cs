@@ -4,8 +4,76 @@ using System.Text.Json.Nodes;
 
 namespace NetCoreDbg.Mcp.Stateless.DebugAdapter;
 
+internal sealed record LegacyRuntimeSmokeTracepointScope(
+    Func<JsonObject, bool, bool, CancellationToken, Task<JsonObject>> Observe,
+    Func<string, LegacyRuntimeSmokeTraceHit> ReadHit,
+    Func<IReadOnlyList<JsonObject>, Task<LegacyRuntimeSmokeTracepointCleanup>> Remove,
+    Func<string, Task<LegacyRuntimeSmokeTracepointCleanup>> RemoveExact,
+    Func<Task<LegacyRuntimeSmokeTracepointCleanup>> Cleanup);
+
+internal enum LegacyRuntimeSmokeTraceHit
+{
+    None,
+    Pending,
+    Recorded,
+    RateLimited,
+    ExpressionFailed,
+}
+
+internal readonly record struct LegacyRuntimeSmokeTraceHitFailure(string Classification, string Reason)
+{
+    internal static LegacyRuntimeSmokeTraceHitFailure? Describe(LegacyRuntimeSmokeTraceHit hit) => hit switch
+    {
+        LegacyRuntimeSmokeTraceHit.ExpressionFailed => new("TRACEPOINT_EXPRESSION_ERROR", "tracepoint expression evaluation failed"),
+        LegacyRuntimeSmokeTraceHit.RateLimited => new("TRACEPOINT_RATE_LIMITED", "tracepoint rate limit prevented reliable route evidence"),
+        _ => null,
+    };
+}
+
+internal readonly record struct LegacyRuntimeSmokeTracepointCleanup(int Removed, string? Failure);
+
+internal sealed record LegacyRuntimeSmokeCleanupScope(
+    Func<Task<string?>> Stop,
+    Func<Task<(int? Count, string? Error)>> ObserveRegistry,
+    Func<Task<string?>> ClearTraceLog)
+{
+    internal Func<LegacySmokeV1Teardown, LegacyFixtureRestoreExecution?, Task<LegacySmokeV1CleanupObservation>>? FinishV1 { get; init; }
+}
+
 internal sealed class LegacyRuntimeSmokeEffect
 {
+    internal Func<JsonObject, LegacyRuntimeSmokeEffect, CancellationToken, Task<(JsonObject? Data, string? Error)>>? BaselineLaunch { get; init; }
+    internal Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? BaselineHygiene { get; init; }
+    internal bool BaselineCleanupUnconfirmed { get; set; }
+    internal string? FixtureProjectRoot { get; init; }
+    internal string? DiagnosticProjectRoot { get; init; }
+    internal LegacySmokeAppDiagnostics.LaunchSource? DiagnosticLaunch { get; set; }
+    internal LegacyRuntimeSmokeTracepointScope? Tracepoints { get; init; }
+    internal LegacyRuntimeSmokeCleanupScope? PlanCleanup { get; init; }
+    internal LegacySmokeV1Scope? V1 { get; init; }
+    internal bool V1UsesTeardownDebugger { get; init; }
+    internal bool RequiresDebuggerDrain => PlanCleanup is not null || V1UsesTeardownDebugger;
+    internal JsonObject? PlanCleanupEvidence { get; set; }
+    internal bool ConfirmedFixtureCleanupRefusal { get; set; }
+    internal Func<int?, CancellationToken, ValueTask<(int Pid, ulong Birth, ulong WorkingSetBytes, ulong? PrivateBytes)?>>? ProcessMetric { get; init; }
+
+    /// <summary>
+    /// A supplied passive observer window plus its release. Both null means the host opens the
+    /// platform observer for the admitted run; a supplied pair is used by tests and by any host
+    /// that already owns an equivalent observer.
+    /// </summary>
+    internal Func<string, string, bool, CancellationToken, Task<JsonObject>>? InputWindow { get; init; }
+    internal Func<ValueTask>? InputRelease { get; init; }
+
+    internal int TracepointsRemoved { get; private set; }
+    internal string? TracepointCleanupFailure { get; private set; }
+
+    internal void RecordTracepointCleanup(LegacyRuntimeSmokeTracepointCleanup cleanup)
+    {
+        TracepointsRemoved += cleanup.Removed;
+        TracepointCleanupFailure ??= cleanup.Failure;
+    }
+
     private int _evaluationDispatched;
     private int _evaluationResolved;
 
@@ -40,38 +108,58 @@ internal sealed class LegacyRuntimeSmokeRuns
     private const int MaxResultBytes = 256 * 1024;
     private const int StopTimeoutMs = 5000;
     private readonly Func<JsonObject, CancellationToken, Task<JsonObject>> _runner;
+    private readonly LinuxFileObservationOwnership _fileOwnership;
     private readonly object _gate = new();
     private readonly Dictionary<string, Run> _runs = new(StringComparer.Ordinal);
     private readonly Queue<string> _completed = new();
     private Run? _active;
     private bool _closed;
     private Run? _cleanupUnconfirmed;
-    private TaskCompletionSource? _directCompletion;
+    private DirectRun? _direct;
     private bool _directCleanupUnconfirmed;
 
-    internal LegacyRuntimeSmokeRuns() : this(LegacyRuntimeSmokeFileRunner.RunAsync) { }
-    internal LegacyRuntimeSmokeRuns(Func<JsonObject, CancellationToken, Task<JsonObject>> runner) => _runner = runner;
+    internal LegacyRuntimeSmokeRuns() : this(LegacyRuntimeSmokeFileRunner.RunAsync, LinuxFileObservationOwnership.Shared) { }
 
-    private sealed class Run
+    internal LegacyRuntimeSmokeRuns(Func<JsonObject, CancellationToken, Task<JsonObject>> runner, LinuxFileObservationOwnership fileOwnership)
+    {
+        _runner = runner;
+        _fileOwnership = fileOwnership;
+    }
+
+    private abstract class Execution(string? owner, LegacyRuntimeSmokeEffect? effect, CancellationToken requestToken = default)
+    {
+        internal readonly long Started = Stopwatch.GetTimestamp();
+        internal readonly string? Owner = owner;
+        internal readonly LegacyRuntimeSmokeEffect? Effect = effect;
+        internal readonly CancellationTokenSource Cancellation = requestToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(requestToken)
+            : new();
+        internal readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int CancelUsers;
+    }
+
+    private sealed class Run(string? owner, string planName, LegacyRuntimeSmokeEffect? effect) : Execution(owner, effect)
     {
         internal readonly string Id = Guid.NewGuid().ToString("N");
-        internal readonly long Started = Stopwatch.GetTimestamp();
-        internal readonly string? Owner;
-        internal readonly string PlanName;
-        internal readonly LegacyRuntimeSmokeEffect? Effect;
-        internal readonly CancellationTokenSource Cancellation = new();
-        internal readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly string PlanName = planName;
         internal readonly List<JsonObject> Events = new();
         internal string Status = "RUNNING";
         internal JsonObject? Result;
-        internal int CancelUsers;
-        internal bool CancellationDisposed;
+    }
 
-        internal Run(string? owner, string planName, LegacyRuntimeSmokeEffect? effect)
+    private sealed class DirectRun(string? owner, LegacyRuntimeSmokeEffect? effect, CancellationToken requestToken)
+        : Execution(owner, effect, requestToken)
+    {
+        internal bool StopRequested { get; private set; }
+        internal JsonObject? Cleanup;
+
+        // The registry gate owns the transition and cancellation-source lease.
+        internal bool RequestStop()
         {
-            Owner = owner;
-            PlanName = planName;
-            Effect = effect;
+            if (StopRequested) return false;
+            StopRequested = true;
+            CancelUsers++;
+            return true;
         }
     }
 
@@ -84,16 +172,16 @@ internal sealed class LegacyRuntimeSmokeRuns
             if (_closed)
                 return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke registry is closed", ["run_created"] = false, ["final"] = false };
             if (_cleanupUnconfirmed is not null || _directCleanupUnconfirmed)
-                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed", ["run_created"] = false, ["final"] = false };
-            if (LinuxFileObservationOwnership.Shared.UnresolvedReason is string retained)
+                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed", ["run_created"] = false, ["contaminated"] = true };
+            if (_fileOwnership.UnresolvedReason is string retained)
                 return new JsonObject
                 {
                     ["status"] = "BLOCKED",
                     ["reason"] = "runtime smoke cleanup is unconfirmed: " + retained,
                     ["run_created"] = false,
-                    ["final"] = false
+                    ["contaminated"] = true
                 };
-            if (_active is not null || _directCompletion is not null)
+            if (_active is not null || _direct is not null)
             {
                 var blocked = new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke run already active", ["run_created"] = false, ["final"] = false };
                 if (_active is not null && SameOwner(_active, owner))
@@ -116,22 +204,32 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    internal async Task<JsonObject> RunDirectAsync(JsonNode? plan, Func<JsonObject, CancellationToken, Task<JsonObject>>? observer,
-        LegacyRuntimeSmokeEffect? effect, CancellationToken cancellationToken)
+    internal Task<JsonObject> RunDirectAsync(JsonNode? plan, Func<JsonObject, CancellationToken, Task<JsonObject>>? observer,
+        string? owner, LegacyRuntimeSmokeEffect? effect, CancellationToken requestToken)
     {
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        DirectRun run;
         lock (_gate)
         {
-            if (_closed) return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke registry is closed" };
+            if (_closed) return Blocked("runtime smoke registry is closed");
             if (_cleanupUnconfirmed is not null || _directCleanupUnconfirmed)
-                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed" };
-            if (LinuxFileObservationOwnership.Shared.UnresolvedReason is string retained)
-                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke cleanup is unconfirmed: " + retained };
-            if (_active is not null || _directCompletion is not null)
-                return new JsonObject { ["status"] = "BLOCKED", ["reason"] = "runtime smoke run already active" };
-            _directCompletion = completion;
+                return Blocked("runtime smoke cleanup is unconfirmed");
+            if (_fileOwnership.UnresolvedReason is string retained)
+                return Blocked("runtime smoke cleanup is unconfirmed: " + retained);
+            if (_active is not null || _direct is not null)
+                return Blocked("runtime smoke run already active");
+            _direct = run = new DirectRun(owner, effect, requestToken);
         }
+        return Task.Run(() => ExecuteDirectAsync(run, plan, observer, requestToken));
 
+        static Task<JsonObject> Blocked(string reason) =>
+            Task.FromResult(new JsonObject { ["status"] = "BLOCKED", ["reason"] = reason });
+    }
+
+    private async Task<JsonObject> ExecuteDirectAsync(DirectRun run, JsonNode? plan,
+        Func<JsonObject, CancellationToken, Task<JsonObject>>? observer, CancellationToken requestToken)
+    {
+        var effect = run.Effect;
+        var cancellationToken = run.Cancellation.Token;
         JsonObject? result = null;
         try
         {
@@ -143,58 +241,31 @@ internal sealed class LegacyRuntimeSmokeRuns
                     error["type"]!.GetValue<string>(), error["message"]!.GetValue<string>());
             return result;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested && !requestToken.IsCancellationRequested)
+        {
+            result = StoppedResult(run);
+            return result;
+        }
         finally
         {
             lock (_gate)
             {
+                if (run.StopRequested && effect?.V1 is not null && result is not null && (bool?)result["stopped"] != true)
+                    LegacyRuntimeSmokeV1.MarkStopped(result);
                 // Only an evaluation present in code with no observed outcome is genuinely unknown.
                 // A PASS confirmed before the cancellation arrived is not an unknown effect.
-                if ((result is null && effect?.EvaluationUnresolved == true) ||
-                    (result is not null && NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) ||
+                var cleanup = result?["cleanup"] as JsonObject ?? effect?.PlanCleanupEvidence;
+                if (effect?.TracepointCleanupFailure is not null ||
+                    (result is null && effect?.EvaluationUnresolved == true) ||
+                    ((result is not null || cleanup is not null) && NeedsPermanentCleanupHold(cleanup) &&
+                     effect?.ConfirmedFixtureCleanupRefusal != true && !IsConfirmedRegistryRefusal(cleanup)) ||
                     (cancellationToken.IsCancellationRequested && effect?.EvaluationUnresolved == true))
                     _directCleanupUnconfirmed = true;
-                _directCompletion = null;
-                completion.TrySetResult();
+                run.Cleanup = cleanup;
+                _direct = null;
+                Complete(run);
             }
         }
-    }
-
-    internal static JsonObject SelectionFailure(LegacyJsonPathException error, JsonObject admission, long elapsed, JsonObject cleanup)
-    {
-        const string reason = "runtime smoke runner raised exception";
-        cleanup["failed_case_cleanups"] = new JsonArray();
-        var detail = new JsonObject { ["type"] = error.ErrorType, ["message"] = error.Message };
-        var result = new JsonObject
-        {
-            ["status"] = "FAIL",
-            ["reason"] = reason,
-            ["elapsed_ms"] = elapsed,
-            ["action_count"] = 0,
-            ["completed_steps"] = new JsonArray(),
-            ["failed_assertions"] = new JsonArray(),
-            ["evidence_refs"] = new JsonArray(),
-            ["cases"] = new JsonArray(),
-            ["generated_case_count"] = 0,
-            ["metrics_thresholds"] = null,
-            ["baseline"] = null,
-            ["cleanup"] = cleanup,
-            ["exception"] = detail,
-            ["compact"] = new JsonObject
-            {
-                ["status"] = "FAIL",
-                ["reason"] = reason,
-                ["elapsed_ms"] = elapsed,
-                ["action_count"] = 0,
-                ["generated_case_count"] = 0,
-                ["case_count"] = 0,
-                ["cleanup"] = cleanup.DeepClone(),
-                ["evidence_refs"] = new JsonArray(),
-                ["exception"] = LegacyRuntimeSmokeFileRunner.Compact(detail),
-            },
-        };
-        foreach (var field in new[] { "accepted_schema_values", "accepted_top_level_keys_v2", "accepted_action_kinds", "accepted_probe_kinds" })
-            result[field] = admission[field]?.DeepClone();
-        return result;
     }
 
     public JsonObject GetResult(string runId, string? owner)
@@ -273,12 +344,46 @@ internal sealed class LegacyRuntimeSmokeRuns
                cleanup?["failures"] is not JsonArray { Count: 1 } failures || Text(failures[0]) != worker;
     }
 
-    public JsonObject CleanupContract(string? owner)
+    private static bool IsConfirmedRegistryRefusal(JsonObject? cleanup) =>
+        cleanup?["debug_stop"] is null && cleanup?["pending_file_worker"] is null &&
+        cleanup?["failures"] is JsonArray { Count: > 0 } failures && failures.All(static failure =>
+            failure is JsonObject row && Text(row["kind"]) == "case.cleanup"
+                ? row["failures"] is JsonArray { Count: > 0 } caseFailures && caseFailures.All(IsObservedRegistryAssertionFailure)
+                : IsObservedRegistryAssertionFailure(failure));
+
+    private static bool IsObservedRegistryAssertionFailure(JsonNode? failure) =>
+        failure is JsonObject row && Text(row["kind"]) == "process.registry.assert_empty" &&
+        row["result"] is JsonObject result && Text(result["status"]) == "FAIL" &&
+        result["count"] is JsonValue count && count.TryGetValue<int>(out int live) && live > 0;
+
+    internal JsonObject CleanupContract(string? owner, Action? resetEvidence)
     {
         lock (_gate)
         {
-            bool active = _active is not null || _directCompletion is not null;
-            string? workerRetained = LinuxFileObservationOwnership.Shared.UnresolvedReason;
+            bool active = _active is not null || _direct is not null;
+            string? workerRetained = _fileOwnership.UnresolvedReason;
+            if (!active && workerRetained is null && !_directCleanupUnconfirmed && resetEvidence is not null &&
+                _cleanupUnconfirmed is Run recoverable && SameOwner(recoverable, owner) &&
+                recoverable.Effect?.EvaluationUnresolved != true && recoverable.Effect?.TracepointCleanupFailure is null &&
+                (recoverable.Effect?.ConfirmedFixtureCleanupRefusal == true || IsConfirmedRegistryRefusal(
+                    recoverable.Effect?.PlanCleanupEvidence ?? recoverable.Result?["cleanup"] as JsonObject)))
+            {
+                resetEvidence();
+                _cleanupUnconfirmed = null;
+                return new JsonObject
+                {
+                    ["status"] = "PASS",
+                    ["reason"] = "runtime smoke cleanup contract satisfied",
+                    ["contaminated"] = false,
+                    ["cleanup_contract"] = new JsonObject
+                    {
+                        ["status"] = "PASS",
+                        ["required_before"] = true,
+                        ["attempted"] = new JsonArray("runtime_smoke_reset"),
+                        ["failures"] = new JsonArray()
+                    }
+                };
+            }
             bool unconfirmed = _cleanupUnconfirmed is not null || _directCleanupUnconfirmed || workerRetained is not null;
             string status = active ? "BLOCKED" : unconfirmed ? "FAIL" : "PASS";
             string reason = active ? "runtime smoke run is still active" :
@@ -343,12 +448,57 @@ internal sealed class LegacyRuntimeSmokeRuns
         return run is null ? Task.FromResult(NotFound(runId)) : StopRunAsync(run, cancellationToken);
     }
 
-    public async Task<JsonObject?> StopActiveAsync(string? owner, CancellationToken cancellationToken)
+    internal bool HasOwnedDebuggerCleanup(string? owner)
+    {
+        lock (_gate)
+        {
+            Execution? run = (Execution?)_active ?? _direct;
+            return run is { Effect: { } effect } && SameOwner(run, owner) &&
+                (effect.PlanCleanup is not null || effect.V1 is not null || effect.Tracepoints is not null);
+        }
+    }
+
+    internal async Task<(JsonObject? Result, bool RequiresDebuggerDrain)> StopActiveAsync(string? owner, CancellationToken cancellationToken)
     {
         Run? run;
-        lock (_gate) run = _active is Run active && SameOwner(active, owner) ? active : null;
-        return run is null ? null : await StopRunAsync(run, cancellationToken).ConfigureAwait(false);
+        DirectRun? direct;
+        bool cancel = false;
+        lock (_gate)
+        {
+            run = _active is Run active && SameOwner(active, owner) ? active : null;
+            direct = _direct is DirectRun pending && SameOwner(pending, owner) ? pending : null;
+            cancel = direct?.RequestStop() == true;
+        }
+        if (run is not null)
+        {
+            var payload = await StopRunAsync(run, cancellationToken).ConfigureAwait(false);
+            return DrainReceipt(run, (bool?)payload["final"] == true, payload["cleanup"]);
+        }
+        if (direct is null) return (null, false);
+        if (cancel) Cancel(direct);
+        await WaitForStopAsync(direct, cancellationToken).ConfigureAwait(false);
+        lock (_gate)
+            return DrainReceipt(direct, direct.Completion.Task.IsCompleted, direct.Cleanup);
+
+        static (JsonObject Result, bool RequiresDebuggerDrain) DrainReceipt(Execution execution, bool final, JsonNode? cleanup) =>
+            (new JsonObject
+            {
+                ["final"] = final,
+                ["graceful_stop_unconfirmed"] = final && GracefulStopUnconfirmed(execution.Effect?.PlanCleanupEvidence ?? cleanup),
+            }, execution.Effect?.RequiresDebuggerDrain == true);
     }
+
+    private static bool GracefulStopUnconfirmed(JsonNode? cleanup) =>
+        FailedGracefulStop(cleanup?["debug_stop"]) ||
+        cleanup?["failures"] is JsonArray failures && failures.OfType<JsonObject>().Any(static failure =>
+            FailedStopStep(failure) || Text(failure["kind"]) == "case.cleanup" &&
+            failure["failures"] is JsonArray caseFailures && caseFailures.OfType<JsonObject>().Any(FailedStopStep));
+
+    private static bool FailedStopStep(JsonObject failure) =>
+        Text(failure["kind"]) == "debug.stop" && FailedGracefulStop(failure["result"]);
+
+    private static bool FailedGracefulStop(JsonNode? stop) => stop is JsonObject details &&
+        Text(details["mode"]) == "graceful" && Text(details["status"]) == "FAIL";
 
     private async Task<JsonObject> StopRunAsync(Run run, CancellationToken cancellationToken)
     {
@@ -365,27 +515,27 @@ internal sealed class LegacyRuntimeSmokeRuns
             }
         }
         if (cancel) Cancel(run);
-        try
-        {
-            await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            // The run remains active until the file operation actually drains.
-        }
+        await WaitForStopAsync(run, cancellationToken).ConfigureAwait(false);
         lock (_gate) return Payload(run);
+    }
+
+    private static async Task WaitForStopAsync(Execution run, CancellationToken cancellationToken)
+    {
+        try { await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false); }
+        catch (TimeoutException) { }
     }
 
     public async Task CloseAsync(CancellationToken cancellationToken)
     {
         Run? run;
-        Task? direct;
-        bool cancel = false;
+        DirectRun? direct;
+        bool cancel = false, cancelDirect;
         lock (_gate)
         {
             _closed = true;
             run = _active;
-            direct = _directCompletion?.Task;
+            direct = _direct;
+            cancelDirect = direct?.RequestStop() == true;
             if (run is not null && run.Status != "STOPPING")
             {
                 run.Status = "STOPPING";
@@ -396,7 +546,8 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
         if (cancel) Cancel(run!);
         if (run is not null) await run.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false);
-        if (direct is not null) await direct.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false);
+        if (cancelDirect) Cancel(direct!);
+        if (direct is not null) await direct.Completion.Task.WaitAsync(TimeSpan.FromMilliseconds(StopTimeoutMs), cancellationToken).ConfigureAwait(false);
     }
 
     private async Task ExecuteAsync(Run run, JsonObject plan, Func<JsonObject, CancellationToken, Task<JsonObject>> runner)
@@ -406,59 +557,81 @@ internal sealed class LegacyRuntimeSmokeRuns
         try
         {
             result = await runner(plan, run.Cancellation.Token).ConfigureAwait(false);
-            eventKind = result["exception"] is JsonObject ? "failed" : "completed";
+            eventKind = run.Effect?.V1 is not null && (bool?)result["stopped"] == true ? "stopped"
+                : result["exception"] is JsonObject ? "failed" : "completed";
         }
         catch (OperationCanceledException) when (run.Cancellation.IsCancellationRequested)
         {
-            // A stop after the evaluation's outcome arrived leaves nothing unknown, so it is an
-            // ordinary stop rather than a hold that blocks the next run.
-            var unknownEffect = run.Effect?.EvaluationUnresolved == true;
-            var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
-            var cleanup = new JsonObject
-            {
-                ["status"] = unknownEffect ? "FAIL" : "PASS",
-                ["attempted"] = new JsonArray(),
-                ["failures"] = unknownEffect ? new JsonArray("evaluation outcome is unconfirmed") : new JsonArray(),
-                ["failed_case_cleanups"] = new JsonArray(),
-                ["tracepoints_removed"] = 0,
-                ["isolated_profiles_torn_down"] = 0,
-                ["debug_stop"] = null,
-                ["process_registry_after"] = null,
-            };
-            var elapsed = (long)Stopwatch.GetElapsedTime(run.Started).TotalMilliseconds;
-            result = new JsonObject
+            result = StoppedResult(run);
+            eventKind = "stopped";
+        }
+        catch (Exception)
+        {
+            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationUnresolved == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = run.Effect?.PlanCleanupEvidence?.DeepClone(), ["evidence_refs"] = new JsonArray() };
+            eventKind = "failed";
+        }
+
+        Publish(run, result, eventKind);
+    }
+
+    private JsonObject StoppedResult(Execution run)
+    {
+        var unknownEffect = run.Effect?.EvaluationUnresolved == true;
+        var retainedWorker = _fileOwnership.UnresolvedReason;
+        var failures = new JsonArray();
+        if (unknownEffect) failures.Add("evaluation outcome is unconfirmed");
+        if (retainedWorker is not null) failures.Add(retainedWorker);
+        if (run.Effect?.TracepointCleanupFailure is { } tracepointFailure) failures.Add(tracepointFailure);
+        var reason = unknownEffect ? "runtime smoke stopped; evaluation may have executed. Do not retry automatically." : "runtime smoke run stopped";
+        var cleanup = new JsonObject
+        {
+            ["status"] = failures.Count == 0 ? "PASS" : "FAIL",
+            ["attempted"] = new JsonArray(),
+            ["failures"] = failures,
+            ["failed_case_cleanups"] = new JsonArray(),
+            ["tracepoints_removed"] = run.Effect?.TracepointsRemoved ?? 0,
+            ["isolated_profiles_torn_down"] = 0,
+            ["debug_stop"] = null,
+            ["process_registry_after"] = null,
+        };
+        if (retainedWorker is not null) cleanup["pending_file_worker"] = retainedWorker;
+        if (run.Effect?.PlanCleanupEvidence is { } planCleanup)
+            LegacyRuntimeSmokeFileRunner.MergePlanCleanup(cleanup, planCleanup);
+        var elapsed = (long)Stopwatch.GetElapsedTime(run.Started).TotalMilliseconds;
+        return new JsonObject
+        {
+            ["status"] = "IMPASSE",
+            ["reason"] = reason,
+            ["elapsed_ms"] = elapsed,
+            ["action_count"] = 0,
+            ["completed_steps"] = new JsonArray(),
+            ["failed_assertions"] = new JsonArray(),
+            ["cleanup"] = cleanup,
+            ["evidence_refs"] = new JsonArray(),
+            ["cases"] = new JsonArray(),
+            ["stopped"] = true,
+            ["compact"] = new JsonObject
             {
                 ["status"] = "IMPASSE",
                 ["reason"] = reason,
                 ["elapsed_ms"] = elapsed,
                 ["action_count"] = 0,
-                ["completed_steps"] = new JsonArray(),
-                ["failed_assertions"] = new JsonArray(),
-                ["cleanup"] = cleanup,
-                ["evidence_refs"] = new JsonArray(),
-                ["cases"] = new JsonArray(),
-                ["stopped"] = true,
-                ["compact"] = new JsonObject
-                {
-                    ["status"] = "IMPASSE",
-                    ["reason"] = reason,
-                    ["elapsed_ms"] = elapsed,
-                    ["action_count"] = 0,
-                    ["case_count"] = 0,
-                    ["cleanup"] = cleanup.DeepClone(),
-                    ["evidence_refs"] = new JsonArray()
-                },
-            };
-            eventKind = "stopped";
-        }
-        catch (Exception)
-        {
-            result = new JsonObject { ["status"] = "FAIL", ["reason"] = run.Effect?.EvaluationUnresolved == true ? "runtime smoke failed; evaluation may have executed. Do not retry automatically." : "runtime smoke execution failed", ["cleanup"] = null, ["evidence_refs"] = new JsonArray() };
-            eventKind = "failed";
-        }
+                ["case_count"] = 0,
+                ["cleanup"] = cleanup.DeepClone(),
+                ["evidence_refs"] = new JsonArray()
+            },
+        };
+    }
 
+    private void Publish(Run run, JsonObject result, string eventKind)
+    {
         lock (_gate)
         {
+            if (run.Effect?.V1 is not null && run.Status == "STOPPING" && eventKind == "completed")
+            {
+                LegacyRuntimeSmokeV1.MarkStopped(result);
+                eventKind = "stopped";
+            }
             string? cleanupStatus = Text((result["cleanup"] as JsonObject)?["status"]);
             if (NeedsPermanentCleanupHold(result["cleanup"] as JsonObject)) _cleanupUnconfirmed = run;
             run.Status = eventKind == "stopped" ? "STOPPED" : Text(result["status"]) ?? "FAIL";
@@ -468,7 +641,17 @@ internal sealed class LegacyRuntimeSmokeRuns
             result["oldest_cursor"] = 1;
             result["dropped_count"] = 0;
             result["final"] = true;
-            if (Encoding.UTF8.GetByteCount(result.ToJsonString()) > MaxResultBytes)
+            int resultBytes = Encoding.UTF8.GetByteCount(result.ToJsonString());
+            if (resultBytes > LegacyRuntimeSmokeFileRunner.MaxEvidenceBytes
+                && result["exception"] is JsonObject error && Text(error["message"]) is string message)
+            {
+                error.Remove("message");
+                error["message_length"] = message.EnumerateRunes().Count();
+                error["omitted_fields"] = new JsonArray("message");
+                if (result["compact"] is JsonObject compact) compact["exception"] = error.DeepClone();
+                resultBytes = Encoding.UTF8.GetByteCount(result.ToJsonString());
+            }
+            if (resultBytes > MaxResultBytes)
             {
                 run.Status = "FAIL";
                 result = new JsonObject
@@ -491,37 +674,32 @@ internal sealed class LegacyRuntimeSmokeRuns
             _active = null;
             _completed.Enqueue(run.Id);
             while (_completed.Count > MaxCompletedRuns) _runs.Remove(_completed.Dequeue());
-            DisposeCancellationIfSafe(run);
-            run.Completion.TrySetResult();
+            Complete(run);
         }
     }
 
-    private void Cancel(Run run)
+    private static void Complete(Execution run)
+    {
+        if (run.CancelUsers == 0) run.Cancellation.Dispose();
+        run.Completion.SetResult();
+    }
+
+    private void Cancel(Execution run)
     {
         try { run.Cancellation.Cancel(); }
         finally
         {
             lock (_gate)
             {
-                run.CancelUsers--;
-                DisposeCancellationIfSafe(run);
+                if (--run.CancelUsers == 0 && run.Completion.Task.IsCompleted) run.Cancellation.Dispose();
             }
-        }
-    }
-
-    private static void DisposeCancellationIfSafe(Run run)
-    {
-        if (run.Result is not null && run.CancelUsers == 0 && !run.CancellationDisposed)
-        {
-            run.CancellationDisposed = true;
-            run.Cancellation.Dispose();
         }
     }
 
     private Run? Find(string runId, string? owner) =>
         _runs.TryGetValue(runId, out Run? run) && SameOwner(run, owner) ? run : null;
 
-    private static bool SameOwner(Run run, string? owner) => string.Equals(run.Owner, owner, StringComparison.Ordinal);
+    private static bool SameOwner(Execution run, string? owner) => string.Equals(run.Owner, owner, StringComparison.Ordinal);
     private static string? Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out string? text) && !string.IsNullOrEmpty(text) ? text : null;
 
     private static void AppendEvent(Run run, string kind, string? reason)

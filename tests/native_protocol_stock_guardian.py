@@ -33,7 +33,7 @@ def require_handoff(handoff, adapter):
     args = guardian["argv"]
     require(args[1:-2] == ["--unix-process-group-proxy", str(adapter)], "Unexpected guardian proxy arguments")
     require(args[-1].isdecimal() and int(args[-1]) > 2, "Invalid guardian stdout descriptor argument")
-    require(Path(stock["image"]) == adapter, "Unexpected stock adapter executable image")
+    require(type(adapter)(stock["image"]) == adapter, "Unexpected stock adapter executable image")
     require(stock["argv"] == [str(adapter), "--interpreter=vscode"], "Unexpected stock adapter arguments")
     stdout = stock["fds"].get("1", "")
     require(stdout.startswith("pipe:[") and stdout.endswith("]") and stdout[6:-1].isdecimal(),

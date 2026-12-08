@@ -129,6 +129,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private double? _legacyLastStopAt;
     private double? _legacyLastResumeAt;
     private long _activityContinued, _activityStopped, _activityStepStops, _activityOutput;
+    private long _threadExitRevision;
     private long _activityModuleNew, _activityModuleChanged, _activityModuleRemoved;
     private long _legacyBreakpointRevision;
     private volatile bool _legacyTraceEvaluatorReady;
@@ -181,6 +182,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private ExecutionAdmission _executionAdmission;
     private TaskCompletionSource<bool>? _executionSettled;
     private long _legacyCallerTraceStopRevision = -1;
+    private LegacyTraceStopEvidence? _legacyTraceStopEvidence;
+    private LegacyTraceExecution? _lateLegacyTraceExecution;
+    private LegacyTraceExecution? _launchLegacyTraceExecution;
     private BreakpointUpdate? _activeBreakpointUpdate;
     private int _requestedBreakpointCount;
     private bool _breakpointUpdatesClosed;
@@ -305,7 +309,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             var bytes = 256 + 6 * Encoding.UTF8.GetByteCount(entry.Value.Name ?? string.Empty);
             if (index == result.Length || budget + bytes > 192 * 1024) { complete = false; break; }
             budget += bytes;
-            result[index++] = new(entry.Key, "debuggee", entry.Value.Name, entry.Value.ObservedAt, ObservePidAlive(entry.Key));
+            bool? alive = _linuxLaunchCustody is { } custody ? custody.ObserveAlive(entry.Key) : ObservePidAlive(entry.Key);
+            result[index++] = new(entry.Key, "debuggee", entry.Value.Name, entry.Value.ObservedAt, alive);
         }
         if (index != result.Length) Array.Resize(ref result, index);
         return result;
@@ -423,14 +428,16 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
     }
 
-    internal (DapSessionState State, string Context, string? Description, string? Text)? CaptureLegacyTraceStop(
+    internal (DapSessionState State, string Context, LegacyTraceStopEvidence? Evidence)? CaptureLegacyTraceStop(
         DapExecutionStop? requested)
     {
         lock (_stateGate)
         {
             var callerOwnsStop = _legacyCallerTraceStopRevision == _activityStopped;
             if (requested is { } stop ? !callerOwnsStop || !IsExecutionStopCurrent(stop) : callerOwnsStop) return null;
-            return CaptureStoppedContext();
+            if (CaptureStoppedContext() is not { } captured) return null;
+            return (captured.State, captured.Context,
+                _legacyTraceStopEvidence is { } evidence && evidence.Context == captured.Context ? evidence : null);
         }
     }
 
@@ -686,7 +693,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         CancellationToken cancellationToken, Action<string>? resourceEventObserver = null, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
         Action<object>? jobObservationForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
         Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null,
-        NativeShimStage? shimStage = null, Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null)
+        NativeShimStage? shimStage = null, Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null,
+        LegacyTraceExecution? launchExecution = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(debuggerPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(programPath);
@@ -738,7 +746,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 ? debuggerPath : DapLaunchEnvironment.FindExecutable(debuggerPath);
             session._encHookPresent = OperatingSystem.IsWindows() && resolvedDebugger is not null
                 && File.Exists(Path.Combine(Path.GetDirectoryName(resolvedDebugger)!, "ncdbhook.dll"));
-            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken, functionBreakpoints, progressObserver).ConfigureAwait(false);
+            await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken,
+                functionBreakpoints, progressObserver, resolvedDebugger, removals?.Contains("PATH") == true,
+                launchExecution).ConfigureAwait(false);
             return session;
         }
         catch (Exception startupFailure)
@@ -776,7 +786,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             catch (Exception cleanupFailure)
             {
                 throw new DapStartupCleanupException(startupFailure, cleanupFailure,
-                    cleanupFailure is WindowsJobCleanupUnconfirmedException ? session : null);
+                    cleanupFailure is WindowsJobCleanupUnconfirmedException or LinuxLaunchCleanupUnconfirmedException ? session : null);
+            }
+            finally
+            {
+                session?._linuxLaunchTrace?.Record(startupFailure);
             }
 
             throw;
@@ -1129,9 +1143,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         return threads;
     }
 
-    private static int? ReadThreads(JsonElement threads, DapThread[]? normalized)
+    private static int? ReadThreads(JsonElement threads, DapThread[]? normalized, int? requestedThread = null)
     {
-        int? firstThread = null;
+        int? selectedThread = null;
         var index = 0;
         foreach (var thread in threads.EnumerateArray())
         {
@@ -1142,9 +1156,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 throw new InvalidDataException("DAP thread name exceeds the supported maximum.");
             }
 
-            if (index == 0)
+            if (requestedThread is null ? index == 0 : id == requestedThread)
             {
-                firstThread = id;
+                selectedThread = id;
             }
             if (normalized is not null)
             {
@@ -1153,7 +1167,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             index++;
         }
 
-        return firstThread;
+        return selectedThread;
     }
 
     internal Task<DapCallStackResult> GetCallStackAsync(
@@ -1665,45 +1679,86 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     internal const string QuickEvaluationFailedAfterResume = "Evaluation failed; the pause was resumed.";
 
-    internal async Task<(DapEvaluateResult? Value, string? Error, bool Drain)> QuickEvaluateAsync(
-        string expression, int? frameId, CancellationToken cancellationToken)
+    internal async Task<(DapEvaluateResult? Value, string? Error, bool Drain, bool Uncertain)> QuickEvaluateAsync(
+        string expression, int? frameId, CancellationToken cancellationToken, Action? onEvaluationWriteStarted = null)
+    {
+        var observation = await QuickEvaluateCoreAsync(expression, frameId, null, null, cancellationToken, onEvaluationWriteStarted)
+            .ConfigureAwait(false);
+        return (observation.Value, observation.Error, observation.Drain, observation.Uncertain);
+    }
+
+    internal Task<DapQuickEvaluationResult> QuickEvaluateForSmokeAsync(string expression, int? threadId, string? frameName,
+        CancellationToken cancellationToken, Action onEvaluationWriteStarted) =>
+        QuickEvaluateCoreAsync(expression, null, threadId, frameName, cancellationToken, onEvaluationWriteStarted);
+
+    private async Task<DapQuickEvaluationResult> QuickEvaluateCoreAsync(string expression, int? frameId, int? threadId, string? frameName,
+        CancellationToken cancellationToken, Action? onEvaluationWriteStarted)
     {
         var observed = new TaskCompletionSource<(int ThreadId, string Context)?>(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_stateGate)
         {
             if (_quickPauseStop is not null || _inspectionClosed || IsRetirementRequested || LegacyStateUnderLock().Event != "continued")
-                return (null, "Program is not running or another quick evaluation is active.", false);
+                return new(null, "Program is not running or another quick evaluation is active.");
             _quickPauseStop = observed;
         }
         try
         {
-            var pause = await PauseCoreAsync(null, cancellationToken, requireRunning: true).ConfigureAwait(false);
+            var pause = await PauseCoreAsync(threadId, cancellationToken, requireRunning: true).ConfigureAwait(false);
+            if (threadId is { } requested && pause.Outcome == DapPauseOutcome.NoThreads)
+                return new(null, $"Thread {requested} was not observed by the adapter.", PauseSettled: true);
             if (pause.Outcome != DapPauseOutcome.Acknowledged)
-                return (null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain);
+                return new(null, "Pause was not confirmed; do not retry automatically.", pause.RequiresDrain,
+                    pause.Outcome is DapPauseOutcome.TimedOut or DapPauseOutcome.ProtocolError);
             (int ThreadId, string Context)? stopped;
             try { stopped = await observed.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false); }
-            catch (TimeoutException) { return (null, "No pause stop was observed; do not retry automatically.", false); }
+            catch (TimeoutException) { return new(null, "No pause stop was observed; do not retry automatically.", Uncertain: true); }
             if (stopped is not { } target || target.ThreadId != pause.ThreadId || !IsStoppedContextCurrent(target.ThreadId, target.Context))
-                return (null, "The stop was not owned by this pause or has changed.", false);
+                return new(null, "The stop was not owned by this pause or has changed.");
             var selectedFrame = frameId;
+            string? selectionError = null;
             if (selectedFrame is null)
             {
-                var stack = await GetCallStackAsync(target.ThreadId, 0, 1, true, cancellationToken).ConfigureAwait(false);
-                if (stack.IsRefused || stack.Frames.Count == 0 || stack.InspectionContextId != target.Context)
-                    return (null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
-                selectedFrame = stack.Frames[0].Id;
+                var stack = await GetCallStackAsync(target.ThreadId, 0, frameName is null ? 1 : DapCallStackResult.NamedEvaluationFrameLimit,
+                    true, cancellationToken).ConfigureAwait(false);
+                if (stack.IsRefused || stack.InspectionContextId != target.Context)
+                    return new(null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
+                if (frameName is not null)
+                    (selectedFrame, selectionError) = stack.ResolveNamedEvaluationFrame(frameName, target.ThreadId);
+                else if (stack.Frames.Count == 0)
+                    return new(null, "Stopped context changed or no frame is available.", RequiresInspectionDrain());
+                else
+                    selectedFrame = stack.Frames[0].Id;
             }
-            var value = await EvaluateExpressionAsync(target.Context, selectedFrame.Value, expression, cancellationToken).ConfigureAwait(false);
-            if (value.Outcome is not (DapEvaluateOutcome.Success or DapEvaluateOutcome.Failed)
-                || !IsStoppedContextCurrent(target.ThreadId, target.Context))
-                return (null, "Evaluation outcome is unknown; do not retry automatically.", RequiresInspectionDrain());
+            if (threadId is not null)
+            {
+                lock (_stateGate)
+                {
+                    if (_quickPauseRecord is null || !IsStoppedContextCurrent(target.ThreadId, target.Context))
+                        return new(null, "The stop was not owned by this pause or has changed.");
+                }
+            }
+
+            DapEvaluateResult? value = null;
+            if (selectedFrame is { } frame)
+            {
+                value = await EvaluateExpressionCoreAsync(target.Context, frame, expression, null, null,
+                    cancellationToken, onEvaluationWriteStarted).ConfigureAwait(false);
+                if (threadId is not null && value.Outcome == DapEvaluateOutcome.Refused)
+                    return new(null, "The stopped context changed before evaluation dispatch.", RequiresInspectionDrain());
+                if (value.Outcome is not (DapEvaluateOutcome.Success or DapEvaluateOutcome.Failed)
+                    || !IsStoppedContextCurrent(target.ThreadId, target.Context))
+                    return new(null, "Evaluation outcome is unknown; do not retry automatically.", RequiresInspectionDrain(), true);
+            }
+            else if (!IsStoppedContextCurrent(target.ThreadId, target.Context))
+                return new(null, "The stop was not owned by this pause or has changed.");
+
             cancellationToken.ThrowIfCancellationRequested();
             var continued = await ContinueCoreAsync(target.ThreadId, cancellationToken, target.Context, null, null, acknowledgementOnly: true).ConfigureAwait(false);
             if (!continued.Acknowledged || continued.Outcome != DapContinueOutcome.TimedOut)
-                return (null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain);
-            return value.Outcome == DapEvaluateOutcome.Failed
-                ? (null, QuickEvaluationFailedAfterResume, continued.RequiresDrain)
-                : (value, null, continued.RequiresDrain);
+                return new(null, "Resume was not confirmed or execution stopped again; do not retry automatically.", continued.RequiresDrain, true);
+            if (value is null || value.Outcome == DapEvaluateOutcome.Failed)
+                return new(null, selectionError ?? QuickEvaluationFailedAfterResume, continued.RequiresDrain, PauseSettled: true);
+            return new(value, null, continued.RequiresDrain, PauseSettled: true, ThreadId: target.ThreadId, FrameId: selectedFrame);
         }
         finally
         {
@@ -1729,6 +1784,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private async Task<DapPauseResult> PauseCoreAsync(int? threadId, CancellationToken cancellationToken, bool requireRunning)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        var requestedThread = requireRunning ? threadId : null;
         PauseRecord active;
         lock (_stateGate)
         {
@@ -1754,6 +1810,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
             active = new PauseRecord(_requestTimeout, _stepOverTimeProvider, cancellationToken);
             active.RequireRunning = requireRunning;
+            if (requestedThread is not null) active.ThreadObservationRevision = (_activityContinued, _threadExitRevision);
             if (requireRunning) _quickPauseRecord = active;
             _activePause = active;
         }
@@ -1773,7 +1830,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                             ? new DapPauseResult(DapPauseOutcome.ProtocolError) : active.Outcome ?? DapPauseResult.Refused);
                     }
 
-                    selectedThread ??= _state.CurrentThreadId;
+                    selectedThread = requestedThread is null ? selectedThread ?? _state.CurrentThreadId : null;
                     active.ThreadId = selectedThread;
                 }
 
@@ -1802,7 +1859,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     return CompletePause(active, DapPauseResult.Refused);
                 }
 
-                var discoveredThread = ReadThreads(RequireThreads(response.Body), normalized: null);
+                var discoveredThread = ReadThreads(RequireThreads(response.Body), normalized: null, requestedThread);
                 RemovePending(request);
                 await _callStackAdmissionGate.WaitAsync(active.DeadlineToken).ConfigureAwait(false);
                 try
@@ -1815,7 +1872,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                                 ? new DapPauseResult(DapPauseOutcome.ProtocolError) : active.Outcome ?? DapPauseResult.Refused);
                         }
 
-                        selectedThread = _state.CurrentThreadId ?? discoveredThread;
+                        selectedThread = requestedThread is null ? _state.CurrentThreadId ?? discoveredThread : discoveredThread;
                         if (!selectedThread.HasValue)
                         {
                             return CompletePause(active, new DapPauseResult(DapPauseOutcome.NoThreads));
@@ -1892,7 +1949,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         ReferenceEquals(_activePause, active) && active.Outcome is null && active.ProtocolFailure is null
         && !_inspectionClosed && !IsRetirementRequested && _executionAdmission != ExecutionAdmission.Closing
         && _state.Event is not "exited" and not "terminated"
-        && (!active.RequireRunning || LegacyStateUnderLock().Event == "continued");
+        && (!active.RequireRunning || LegacyStateUnderLock().Event == "continued")
+        && (active.ThreadObservationRevision is not { } revision
+            || revision == (_activityContinued, _threadExitRevision) && ReferenceEquals(_quickPauseRecord, active)
+            && _quickPauseStop?.Task.IsCompleted == false);
 
     private static bool PauseWriteRequiresDrain(PauseRecord active) =>
         active.ProtocolFailure is not null || active.Outcome?.Outcome == DapPauseOutcome.Terminal
@@ -2106,20 +2166,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         ContinueForOptionalThreadAsync(threadId, cancellationToken);
 
     internal Task<DapContinueResult> ContinueForOptionalThreadAsync(int? threadId, CancellationToken cancellationToken,
-        bool classifyLegacyTrace = false, Action? onAcknowledged = null) =>
-        ContinueCoreAsync(threadId, cancellationToken, null, null, null, classifyLegacyTrace: classifyLegacyTrace, onAcknowledged: onAcknowledged);
+        LegacyTraceExecution? legacyExecution = null, Action? onAcknowledged = null) =>
+        ContinueCoreAsync(threadId, cancellationToken, null, null, null, legacyExecution: legacyExecution,
+            callerClassifiesTrace: legacyExecution is not null, onAcknowledged: onAcknowledged);
 
     internal Task<DapContinueResult> ContinueTracepointAsync(int threadId, string expectedContext,
         TaskCompletionSource<bool> admissionFinished, long breakpointRevision, CancellationToken cancellationToken,
-        bool classifyLegacyTrace = false) =>
+        LegacyTraceExecution? legacyExecution, bool callerClassifiesTrace) =>
         ContinueCoreAsync(threadId, cancellationToken, expectedContext, admissionFinished, breakpointRevision,
-            classifyLegacyTrace: classifyLegacyTrace);
+            legacyExecution: legacyExecution, callerClassifiesTrace: callerClassifiesTrace);
 
     private sealed class QuickContinueVetoException : Exception { }
 
     private async Task<DapContinueResult> ContinueCoreAsync(int? threadId, CancellationToken cancellationToken,
         string? expectedContext, TaskCompletionSource<bool>? admissionFinished, long? breakpointRevision,
-        bool acknowledgementOnly = false, bool classifyLegacyTrace = false, Action? onAcknowledged = null)
+        bool acknowledgementOnly = false, LegacyTraceExecution? legacyExecution = null,
+        bool callerClassifiesTrace = false, Action? onAcknowledged = null)
     {
         if (cancellationToken.IsCancellationRequested || !TryAdmitExecution())
         {
@@ -2150,7 +2212,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
 
                     selectedThreadId = resolved;
-                    active = new ContinueRecord(selectedThreadId, cancellationToken, onAcknowledged) { ClassifyLegacyTrace = classifyLegacyTrace };
+                    active = new ContinueRecord(selectedThreadId, cancellationToken, onAcknowledged)
+                    { LegacyExecution = legacyExecution, CallerClassifiesTrace = callerClassifiesTrace };
                     if (acknowledgementOnly) { active.QuickPause = _quickPauseRecord; active.QuickContext = expectedContext; }
                     _activeContinue = active;
                     if (!acknowledgementOnly)
@@ -2293,6 +2356,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             ClearCallStackEligibility();
             _inspectionContextId = null;
         }
+        else if (acknowledged && result.Outcome == DapContinueOutcome.TimedOut)
+        {
+            // The acknowledgement settles the write, not the debugger execution.
+            _lateLegacyTraceExecution = active.LegacyExecution;
+        }
 
         return result with { Acknowledged = acknowledged, RequiresDrain = requiresDrain };
     }
@@ -2346,7 +2414,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         IReadOnlyList<DapSourceBreakpoint> breakpoints,
         DapLaunchOptions? launchOptions,
         CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
-        Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null)
+        Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null,
+        string? resolvedDebuggerPath = null, bool inheritedPathRemoved = false, LegacyTraceExecution? launchExecution = null)
     {
         if (progressObserver is not null)
             await progressObserver(LegacyLaunchStage.AdapterInitializing, cancellationToken).ConfigureAwait(false);
@@ -2397,11 +2466,46 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         if (progressObserver is not null)
             await progressObserver(LegacyLaunchStage.ProgramLaunching, cancellationToken).ConfigureAwait(false);
         _startupPhase = NativeStartupDiagnostic.PhaseLaunchRequest;
+        if (OperatingSystem.IsLinux())
+        {
+            var trace = _linuxLaunchTrace = new NativeStartupDiagnostic.LinuxLaunchTrace();
+            if (_supportsConfigurationDone && resolvedDebuggerPath is not null &&
+                _processTreeOwnership is UnixProcessGroupOwnership)
+            {
+                try
+                {
+                    _linuxLaunchCustody = LinuxLaunchCustody.TryCreate(_process.Id, resolvedDebuggerPath, launchArguments,
+                        inheritedPathRemoved, trace);
+                    if (_linuxLaunchCustody is { } custody)
+                    {
+                        if (custody.Arm(launchArguments, _requestTimeout, cancellationToken) is { } wrapped)
+                            launchArguments = wrapped;
+                        else
+                        {
+                            trace.Decline();
+                            custody.Dispose();
+                            _linuxLaunchCustody = null;
+                        }
+                    }
+                    else trace.Decline();
+                }
+                catch (Exception error)
+                {
+                    trace.Fault(error);
+                    throw;
+                }
+            }
+            else trace.Decline();
+        }
         var launch = await BeginRequestAsync(
             "launch",
             launchArguments,
             _requestTimeout,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            onWriteStarted: launchExecution is null ? null : () =>
+            {
+                lock (_stateGate) _launchLegacyTraceExecution = launchExecution;
+            }).ConfigureAwait(false);
         try
         {
             if (_supportsConfigurationDone)
@@ -2431,8 +2535,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             {
                 throw NativeStartupDiagnostic.LaunchRefusal(response.StockErrorCode);
             }
+            if (_linuxLaunchCustody is { } custody)
+                await custody.ConfirmAsync(_requestTimeout, cancellationToken).ConfigureAwait(false);
             _startupPhase = NativeStartupDiagnostic.PhaseStarted;
             _providerLaunchAccepted = true;
+        }
+        catch
+        {
+            lock (_stateGate) _launchLegacyTraceExecution = null;
+            throw;
         }
         finally
         {
@@ -2701,6 +2812,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             _legacyRemovedBreakpoints.Clear();
             return result;
         }
+    }
+
+    internal bool HasVerifiedLegacyBreakpoint(string file, int line, long incarnation, int? id, int? dapLine)
+    {
+        if (!Monitor.TryEnter(_stateGate)) return false;
+        try
+        {
+            if (_deferredLegacyBreakpointEvents.Count != 0 || _legacyBreakpointEventsIncomplete
+                || !_legacyBreakpointObservations.TryGetValue(file, out var observations)) return false;
+            foreach (var observation in observations)
+                if (observation.Line == line && observation.Incarnation == incarnation && observation.Id == id
+                    && observation.DapLine == dapLine && observation.Verified && !observation.Removed)
+                    return true;
+            return false;
+        }
+        finally { Monitor.Exit(_stateGate); }
     }
 
     internal long GetLegacyHitCount(string file, int line)
@@ -3141,29 +3268,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         catch (OperationCanceledException exception) when (cancellationToken.IsCancellationRequested)
         {
             bool requiresDrain;
+            DapBreakpointUpdateResult? confirmedResult;
             lock (_stateGate)
             {
-                var outcomeKnown = update is
-                {
-                    CommittedWrite: true,
-                    Result: not null,
-                    Failure: null,
-                    RequiresDrain: false,
-                };
-                requiresDrain = update is not null
-                    && (update.RequiresDrain || (update.WriteStarted && !outcomeKnown));
-                if (update is not null)
-                {
-                    update.Finalized = true;
-                }
-
-                if (requiresDrain)
-                {
-                    FenceBreakpointUpdates();
-                }
+                confirmedResult = update is { CommittedWrite: true, Failure: null, RequiresDrain: false } ? update.Result : null;
+                requiresDrain = update is not null && (update.RequiresDrain || (update.WriteStarted && confirmedResult is null));
+                if (update is not null) update.Finalized = true;
+                if (requiresDrain) FenceBreakpointUpdates();
             }
-
-            throw new DapBreakpointCanceledException(requiresDrain, exception, cancellationToken);
+            throw new DapBreakpointCanceledException(requiresDrain, exception, cancellationToken, confirmedResult);
         }
         catch
         {
@@ -3516,23 +3629,27 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     }
                 }
             }
-            stepOver?.MarkWriteStarted();
-            if (continueExecution?.QuickPause is { } quickPause)
+            if (stepOver is not null || continueExecution is not null)
             {
                 lock (_stateGate)
                 {
-                    if (!ReferenceEquals(_quickPauseRecord, quickPause) || _inspectionClosed || IsRetirementRequested
-                        || _state.Event != "stopped" || _state.CurrentThreadId != continueExecution.ThreadId
-                        || !HasStepOverAuthority(continueExecution.ThreadId)
-                        || !StringComparer.Ordinal.Equals(_inspectionContextId, continueExecution.QuickContext))
-                        throw new QuickContinueVetoException();
-                    _state = new DapSessionState(null, null, null);
-                    ClearCallStackEligibility();
-                    _inspectionContextId = null;
-                    continueExecution.MarkWriteStarted();
+                    if (continueExecution?.QuickPause is { } quickPause)
+                    {
+                        if (!ReferenceEquals(_quickPauseRecord, quickPause) || _inspectionClosed || IsRetirementRequested
+                            || _state.Event != "stopped" || _state.CurrentThreadId != continueExecution.ThreadId
+                            || !HasStepOverAuthority(continueExecution.ThreadId)
+                            || !StringComparer.Ordinal.Equals(_inspectionContextId, continueExecution.QuickContext))
+                            throw new QuickContinueVetoException();
+                        _state = new DapSessionState(null, null, null);
+                        ClearCallStackEligibility();
+                        _inspectionContextId = null;
+                    }
+                    _lateLegacyTraceExecution = null;
+                    _launchLegacyTraceExecution = null;
+                    stepOver?.MarkWriteStarted();
+                    continueExecution?.MarkWriteStarted();
                 }
             }
-            else continueExecution?.MarkWriteStarted();
             if (inspectionRequest is { Command: "setVariable" or "writeMemory" or "applyDeltas" } mutation)
             {
                 lock (_stateGate)
@@ -4045,14 +4162,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     _providerAttachTargetChanged = true;
                 }
                 CaptureNativeSceneTargetIdentity(body);
+                var processId = TryGetInt32(body, "systemProcessId");
+                var processName = TryGetString(body, "name");
+                if (_linuxLaunchCustody is { } linuxLaunch)
+                {
+                    processName = linuxLaunch.ObserveProcess(processId, processName, TryGetString(body, "startMethod"),
+                        body.ValueKind == JsonValueKind.Object && body.TryGetProperty("isLocalProcess", out var isLocal) &&
+                        isLocal.ValueKind == JsonValueKind.True);
+                    if (processName is null) break;
+                }
                 if (_resourceEventObserver is not null)
                 {
                     lock (_stateGate)
                     {
                         _legacyProcessEventSeen = true;
-                        _legacyProcessId = TryGetInt32(body, "systemProcessId");
-                        var name = TryGetString(body, "name");
-                        _legacyProcessName = name is not null && Encoding.UTF8.GetByteCount(name) <= 4096 ? name : null;
+                        _legacyProcessId = processId;
+                        _legacyProcessName = processName is not null && Encoding.UTF8.GetByteCount(processName) <= 4096 ? processName : null;
                         if (_legacyProcessId is { } observedPid)
                         {
                             _legacyProcessObservations ??= [];
@@ -4247,10 +4372,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 InvalidateInspectionContext();
                 break;
             case "thread" when string.Equals(TryGetString(body, "reason"), "exited", StringComparison.Ordinal):
+                lock (_stateGate) _threadExitRevision++;
                 InvalidateInspectionContext();
                 break;
             case "exited":
             case "terminated":
+                _linuxLaunchCustody?.ObserveTerminal();
                 HandleTerminalEvent(message, eventName, body);
                 break;
         }
@@ -4853,7 +4980,12 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _legacyLaunchRunning = false;
                 _activityStopped++;
                 if (reason == "step") _activityStepStops++;
-                if (_activeContinue is { Finalized: false, ClassifyLegacyTrace: true })
+                _legacyTraceStopEvidence = null;
+                var traceExecution = _activeContinue is { Finalized: false, WriteStarted: true } continuing
+                    ? continuing.LegacyExecution : _lateLegacyTraceExecution ?? _launchLegacyTraceExecution;
+                _lateLegacyTraceExecution = null;
+                _launchLegacyTraceExecution = null;
+                if (_activeContinue is { Finalized: false, WriteStarted: true, CallerClassifiesTrace: true })
                     _legacyCallerTraceStopRevision = _activityStopped;
                 if (_activeContinue is { Finalized: false } continued)
                 {
@@ -4896,7 +5028,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 {
                     if (_legacyFunctionObservations.Length != 0 || _activeBreakpointUpdate?.FunctionBreakpoints is { Length: > 0 }) _legacyHitCountsIncomplete = true;
                     else if (threadId is { } hitThread && HasStepOverAuthority(hitThread))
-                        ScheduleLegacyBreakpointHit(hitThread, GetOrCreateInspectionContext(), _legacyBreakpointObservations.Values.SelectMany(static value => value).ToArray());
+                    {
+                        var context = GetOrCreateInspectionContext();
+                        var observed = _legacyBreakpointObservations.Values.SelectMany(static value => value).ToArray();
+                        if (traceExecution is { } execution && LegacyBreakpointEventsComplete
+                            && _activeBreakpointUpdate is not { WriteStarted: true, Result: null })
+                            _legacyTraceStopEvidence = new(context, execution, observed);
+                        ScheduleLegacyBreakpointHit(hitThread, context, observed);
+                    }
                     else _legacyHitCountsIncomplete = true;
                 }
                 if (_quickPauseStop is { } quick)
@@ -5013,6 +5152,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _activePause?.ObserveTerminal(eventName, _state.ExitCode);
                 _activeStepOver?.ObserveTerminal(eventName, _state.ExitCode);
                 _activeContinue?.ObserveTerminal(eventName, _state.ExitCode);
+                _lateLegacyTraceExecution = null;
+                _launchLegacyTraceExecution = null;
                 _legacyTermination?.TrySetResult(true);
                 _breakpointUpdatesClosed = true;
                 _activeBreakpointUpdate?.ObserveFailure(new InvalidDataException("The debug session terminated during breakpoint update."));
@@ -5175,10 +5316,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private Task EnsureCleanupAsync()
     {
         CloseProviderGrants();
+        _linuxLaunchCustody?.BeginClosing();
         lock (_cleanupGate)
         {
             if (_cleanupTask is { IsFaulted: true } previous && previous.Exception?.InnerException is
-                    WindowsJobCleanupUnconfirmedException or AttachResourceCleanupUnconfirmedException)
+                    WindowsJobCleanupUnconfirmedException or AttachResourceCleanupUnconfirmedException or LinuxLaunchCleanupUnconfirmedException)
             {
                 _cleanupTask = null;
                 if (_cleanupRootTask is { IsFaulted: true } or { IsCanceled: true }) _cleanupRootTask = null;
@@ -5203,12 +5345,22 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         {
             try
             {
-                await (_cleanupRootTask ??= CleanupRootAsync()).ConfigureAwait(false);
+                if (_linuxLaunchCustody is { } custody)
+                {
+                    try { await (_cleanupRootTask ??= CleanupRootAsync()).ConfigureAwait(false); }
+                    finally { await custody.DrainAsync(_stopTimeout).ConfigureAwait(false); }
+                }
+                else await (_cleanupRootTask ??= CleanupRootAsync()).ConfigureAwait(false);
             }
             catch (Exception exception) when (_processTreeOwnership is WindowsProcessTreeOwnership)
             {
                 retainOwnership = true;
                 throw new WindowsJobCleanupUnconfirmedException(exception);
+            }
+            catch (Exception exception) when (_linuxLaunchCustody is not null)
+            {
+                retainOwnership = true;
+                throw new LinuxLaunchCleanupUnconfirmedException(exception);
             }
             catch (Exception exception) when (_linuxAttachTarget is not null)
             {
@@ -5307,6 +5459,13 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         await (_cleanupPreparationTask ??= PrepareCleanupAsync()).ConfigureAwait(false);
         var unixOwnership = _processTreeOwnership as UnixProcessGroupOwnership;
         var guardianSignaled = unixOwnership is not null;
+        if (_linuxLaunchCustody is not null)
+        {
+            // Release the existing guardian without falling back to numeric process-tree termination.
+            if (_forceCleanup.IsCancellationRequested) unixOwnership!.Terminate();
+            else unixOwnership!.SignalGracefulShutdown();
+            return;
+        }
 
         if (_forceCleanup.IsCancellationRequested)
         {
@@ -5384,6 +5543,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                                 _attachReplyLifetime?.Dispose();
                                 _attachTarget?.Dispose();
                                 _linuxAttachTarget?.Dispose();
+                                _linuxLaunchCustody?.Dispose();
                             }
                         }
                     }
@@ -6936,6 +7096,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         public PendingRequest? Request { get; set; }
         public int? ThreadId { get; set; }
         public bool RequireRunning { get; set; }
+        public (long Continued, long ThreadExit)? ThreadObservationRevision { get; set; }
         public bool Finalized { get; set; }
         public bool AcknowledgementObserved { get; private set; }
         public DapPauseResult? Outcome { get; private set; }
@@ -7087,7 +7248,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         private DapContinueResult? _stoppedCandidate;
 
         public int ThreadId { get; } = threadId;
-        public bool ClassifyLegacyTrace { get; init; }
+        public LegacyTraceExecution? LegacyExecution { get; init; }
+        public bool CallerClassifiesTrace { get; init; }
         public PauseRecord? QuickPause { get; set; }
         public string? QuickContext { get; set; }
         public int RequestSequence => Volatile.Read(ref _requestSequence);
@@ -7352,10 +7514,12 @@ internal sealed record DapBreakpointUpdateResult(
     internal static DapBreakpointUpdateResult Unavailable { get; } = new(DapBreakpointUpdateOutcome.Unavailable);
 }
 
-internal sealed class DapBreakpointCanceledException(bool requiresDrain, Exception innerException, CancellationToken cancellationToken)
+internal sealed class DapBreakpointCanceledException(bool requiresDrain, Exception innerException, CancellationToken cancellationToken,
+    DapBreakpointUpdateResult? confirmedResult = null)
     : OperationCanceledException("Breakpoint update was cancelled.", innerException, cancellationToken)
 {
     internal bool RequiresDrain { get; } = requiresDrain;
+    internal DapBreakpointUpdateResult? ConfirmedResult { get; } = confirmedResult;
 }
 
 internal enum DapStepKind
@@ -7375,6 +7539,9 @@ internal enum DapStepOverOutcome
 }
 
 internal readonly record struct DapExecutionStop(int ThreadId, long Revision);
+
+internal readonly record struct LegacyTraceExecution(long Generation, string? Owner);
+internal sealed record LegacyTraceStopEvidence(string Context, LegacyTraceExecution Execution, LegacyBreakpointObservation[] Breakpoints);
 
 internal sealed record DapStepOverResult(
     DapStepOverOutcome Outcome,
@@ -7481,6 +7648,25 @@ internal sealed record DapStackFrame(
 internal sealed record DapCallStackResult(
     bool IsRefused, IReadOnlyList<DapStackFrame> Frames, uint? TotalFrames, string? InspectionContextId = null)
 {
+    internal const uint NamedEvaluationFrameLimit = 32;
+
+    internal (int? FrameId, string? Error) ResolveNamedEvaluationFrame(string frameName, int threadId)
+    {
+        int frameId = 0;
+        int matches = 0;
+        for (int index = 0; index < Frames.Count && index < NamedEvaluationFrameLimit; index++)
+        {
+            var frame = Frames[index];
+            if (StringComparer.Ordinal.Equals(frame.Name, frameName))
+            {
+                frameId = frame.Id;
+                matches++;
+            }
+        }
+        return matches == 1 ? (frameId, null) : (null,
+            $"Expected one frame named '{frameName}' on thread {threadId}; found {matches} in the first {NamedEvaluationFrameLimit} frames.");
+    }
+
     internal static DapCallStackResult Refused { get; } = new(true, Array.Empty<DapStackFrame>(), null);
 
     internal static DapCallStackResult Succeeded(
@@ -7557,6 +7743,9 @@ internal sealed record DapEvaluateResult(
     internal static DapEvaluateResult Failed { get; } = new(DapEvaluateOutcome.Failed);
     internal static DapEvaluateResult OutcomeUnknown { get; } = new(DapEvaluateOutcome.OutcomeUnknown);
 }
+
+internal readonly record struct DapQuickEvaluationResult(DapEvaluateResult? Value, string? Error, bool Drain = false,
+    bool Uncertain = false, bool PauseSettled = false, int? ThreadId = null, int? FrameId = null);
 
 internal enum DapSetVariableOutcome { Success, Unsupported, Refused, Failed, OutcomeUnknown }
 

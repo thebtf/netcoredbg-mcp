@@ -2250,10 +2250,12 @@ internal sealed class ControlledDapAdapter
         await WritePauseStoppedEventAsync(sequence, cancellationToken);
     }
 
-    private async Task CompleteHeldContinueAcknowledgementAsync(int sequence, CancellationToken cancellationToken)
+    private async Task CompleteHeldContinueAcknowledgementAsync(int sequence, CancellationToken cancellationToken, int? stoppedThread = null)
     {
         await WaitForControlReleaseAsync(PauseControlPath("continue-response"), cancellationToken);
         await RecordAsync(new { kind = "continue-response-releasing", sequence }, cancellationToken);
+        if (stoppedThread is { } thread)
+            await WriteStoppedEventAsync(thread, allThreadsStopped: true, cancellationToken, reason: "breakpoint");
         await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
         await RecordAsync(new { kind = "continue-acknowledged", sequence }, cancellationToken);
     }
@@ -2294,6 +2296,7 @@ internal sealed class ControlledDapAdapter
         switch (_options.NextResponseMode)
         {
             case "continue-trace-then-user-stop":
+            case "continue-trace-twice":
                 await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
                 await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken, reason: "breakpoint");
                 return false;
@@ -2301,6 +2304,14 @@ internal sealed class ControlledDapAdapter
                 await WriteResponseAsync(sequence, "continue", new { allThreadsContinued = true }, cancellationToken);
                 await RecordAsync(new { kind = "continue-acknowledged", sequence }, cancellationToken);
                 return false;
+            case "continue-hold-breakpoint":
+                await RecordAsync(new { kind = "trace-stop-gated", sequence }, cancellationToken);
+                _heldPauseControls.Add(CompleteHeldContinueAcknowledgementAsync(sequence, _lifecycleEventsCancellation.Token, threadId));
+                return false;
+            case "continue-breakpoint-hold-ack":
+                await WriteStoppedEventAsync(threadId, allThreadsStopped: true, cancellationToken,
+                    recordKind: "trace-stopped-before-ack", reason: "breakpoint");
+                goto case "continue-hold-ack";
             case "continue-hold-ack":
                 await RecordAsync(new { kind = "continue-response-gated", sequence }, cancellationToken);
                 _heldPauseControls.Add(CompleteHeldContinueAcknowledgementAsync(sequence, _lifecycleEventsCancellation.Token));
@@ -2910,6 +2921,7 @@ internal sealed class ControlledDapAdapter
             case "fixture:empty-result":
                 body = new { result = string.Empty, type = "string", variablesReference = 0 };
                 break;
+            case "traceExpressionFailure":
             case "fixture:negative":
                 await WriteResponseAsync(sequence, "evaluate", new { message = privatePayload, result = privatePayload }, cancellationToken, success: false);
                 await RecordAsync(new { kind = "evaluate-response-written", sequence }, cancellationToken);
@@ -2941,6 +2953,17 @@ internal sealed class ControlledDapAdapter
             case "fixture:timeout":
                 await RecordAsync(new { kind = "evaluate-response-timeout", sequence }, cancellationToken);
                 return;
+            case "traceConditionHeldThenTrue":
+                if (_continueRequests > 1)
+                {
+                    body = new { result = "true", type = "bool", variablesReference = 0 };
+                    break;
+                }
+                await RecordAsync(new { kind = "evaluate-response-gated", sequence }, cancellationToken);
+                _heldInspectionResponse = CompleteHeldInspectionResponseAsync(sequence, "evaluate",
+                    new { result = "false", type = "bool", variablesReference = 0 }, _lifecycleEventsCancellation.Token);
+                return;
+            case "traceExpressionHeld":
             case "fixture:hold":
             case "fixture:hold-then-invalidated":
             case "fixture:hold-then-continued-restop":
