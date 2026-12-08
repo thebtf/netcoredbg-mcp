@@ -6,6 +6,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'child-session-readiness' && 'Child session readiness / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
@@ -156,6 +157,7 @@ on:
             owned-text-keys,
             owned-text-long-batch,
             text-keys-timing,
+            child-session-readiness,
             fallback-text-shortcut,
             provider-fields,
             provider-reads,
@@ -322,6 +324,26 @@ permissions:
   contents: read
 
 jobs:
+  child-session-readiness:
+    name: Read-only child session readiness / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'child-session-readiness' && inputs.mode == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read child session status without connecting
+        shell: pwsh
+        run: ./tests/Invoke-HostedChildSessionReadiness.ps1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ncd-032-child-session-readiness-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/child-session-readiness.json
+          if-no-files-found: error
+
   console-qualification:
     name: NCD-043 console ${{ inputs.scope == 'console-qualification' && 'qualification' || 'Linux EOF witness' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && (inputs.scope == 'console-qualification' || inputs.scope == 'console-qualification-continue')
