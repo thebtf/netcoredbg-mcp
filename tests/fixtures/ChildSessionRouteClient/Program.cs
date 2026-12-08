@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Windows.Forms;
 
@@ -8,7 +10,7 @@ using System.Windows.Forms;
 // no machine setting: it refuses to run unless the host already enabled child sessions,
 // requires that no child session exists, connects through the stock Remote Desktop ActiveX
 // control with the credential-free ConnectToChildSession property, writes the connected
-// marker, and holds that connection until the host writes the stop file. It sends no input
+// marker, and holds that connection until the host signals stop or closes stdin. It sends no input
 // and supplies no credentials.
 internal static class Program
 {
@@ -33,7 +35,7 @@ internal static class Program
         string? output = null;
         try
         {
-            if (args.Length != 4)
+            if (args.Length != 6 || !Console.IsInputRedirected || !Equals(evidence["attempt"], "1"))
             {
                 evidence["status"] = "ARGUMENTS_INVALID";
                 return 2;
@@ -48,16 +50,31 @@ internal static class Program
                 return 2;
             }
 
+            if (!Guid.TryParseExact(args[5], "N", out var markerId))
+                throw new RouteFailure("MARKER_ID_INVALID");
             evidence["parentSession"] = parentSession;
+            evidence["connectedMarker"] = connectedMarker;
+            evidence["markerId"] = markerId.ToString("N");
             evidence["stopFile"] = stopFile;
 
-            if (File.Exists(stopFile)) throw new RouteFailure("STOP_FILE_PRESENT");
+            var input = Task.Run(() => Console.Read());
+            bool StopRequested() => File.Exists(stopFile) || input.IsCompleted;
+            if (StopRequested()) throw new RouteFailure("STOP_REQUESTED_BEFORE_ACTIVATION");
             if (File.Exists(connectedMarker)) throw new RouteFailure("MARKER_PRESENT");
+
+            using (var identity = WindowsIdentity.GetCurrent())
+            {
+                var sid = identity.User?.Value;
+                if (sid is null || sid != args[4]) throw new RouteFailure("PARENT_IDENTITY_MISMATCH");
+                evidence["parentSid"] = sid;
+                evidence["parentUserName"] = Environment.UserName;
+            }
 
             using (var process = Process.GetCurrentProcess())
             {
                 evidence["clientSession"] = process.SessionId;
                 evidence["clientPid"] = process.Id;
+                evidence["clientStartTicks"] = process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
                 if (process.SessionId != parentSession) throw new RouteFailure("SESSION_MISMATCH");
             }
 
@@ -69,12 +86,7 @@ internal static class Program
             evidence["featureEnabled"] = enabled;
             if (!enabled) throw new RouteFailure("FEATURE_DISABLED");
 
-            if (Wts.WTSGetChildSessionId(out var existing) && existing != uint.MaxValue)
-            {
-                evidence["existingChild"] = existing;
-                throw new RouteFailure("EXISTING_CHILD_PRESENT");
-            }
-            evidence["existingChildError"] = Marshal.GetLastPInvokeError();
+            RequireChildAbsent(evidence);
 
             using var form = new Form
             {
@@ -95,6 +107,7 @@ internal static class Program
             IMsTscAxClient? client = null;
             while (activation.Elapsed < TimeSpan.FromSeconds(30) && client is null)
             {
+                if (StopRequested()) throw new RouteFailure("STOP_REQUESTED_DURING_ACTIVATION");
                 Application.DoEvents();
                 if (host.Client is { } instance)
                 {
@@ -109,10 +122,11 @@ internal static class Program
             // The control is only writable once it is in the running state; AxHost reports that
             // with InvalidActiveXStateException, so the first write is retried until it lands.
             object requested = true;
-            object? readback = null;
+            object? readback;
             var activationDeadline = Environment.TickCount64 + 30000;
             while (true)
             {
+                if (StopRequested()) throw new RouteFailure("STOP_REQUESTED_DURING_ACTIVATION");
                 try
                 {
                     settings.SetProperty(ChildProperty, ref requested);
@@ -137,24 +151,49 @@ internal static class Program
             try { evidence["controlVersion"] = client.Version; }
             catch (COMException) { }
 
+            evidence["status"] = "CONNECTION_ADMISSION";
+            RequireChildAbsent(evidence);
+            if (StopRequested()) throw new RouteFailure("STOP_REQUESTED_BEFORE_CONNECT");
+
             var connection = Stopwatch.StartNew();
-            client.Connect();
-            var connected = WaitUntil(() => client.Connected != 0, TimeSpan.FromSeconds(150));
-            evidence["connectMilliseconds"] = connection.ElapsedMilliseconds;
-            evidence["connected"] = connected;
-            if (!connected) throw new RouteFailure("CONNECT_NOT_OBSERVED");
+            evidence["status"] = "CONNECT_SUBMITTED";
+            try
+            {
+                client.Connect();
+                var ready = WaitUntil(() => StopRequested() || client.Connected == 1, TimeSpan.FromSeconds(150));
+                evidence["connectMilliseconds"] = connection.ElapsedMilliseconds;
+                if (StopRequested()) throw new RouteFailure("STOP_REQUESTED_BEFORE_CONNECTED");
+                if (!ready) throw new RouteFailure("CONNECT_NOT_OBSERVED");
 
-            evidence["status"] = "CONNECTED";
-            File.WriteAllText(connectedMarker, JsonSerializer.Serialize(evidence));
+                evidence["connected"] = true;
+                evidence["status"] = "CONNECTED";
+                var pendingMarker = connectedMarker + ".pending";
+                using (var stream = new FileStream(pendingMarker, FileMode.CreateNew, FileAccess.Write))
+                    JsonSerializer.Serialize(stream, evidence);
+                File.Move(pendingMarker, connectedMarker);
 
-            var signalled = WaitUntil(() => File.Exists(stopFile), TimeSpan.FromSeconds(300));
-            evidence["stopSignalObserved"] = signalled;
-            evidence["disconnectIssued"] = false;
-            try { client.Disconnect(); evidence["disconnectIssued"] = true; }
-            catch (COMException) { }
-            evidence["disconnected"] = WaitUntil(() => client.Connected == 0, TimeSpan.FromSeconds(30));
-            if (!signalled) throw new RouteFailure("STOP_SIGNAL_TIMEOUT");
+                if (!WaitUntil(StopRequested, TimeSpan.FromSeconds(300)))
+                    throw new RouteFailure("STOP_SIGNAL_TIMEOUT");
+                evidence["stopSignalObserved"] = File.Exists(stopFile);
+                evidence["stdinEofObserved"] = input.IsCompletedSuccessfully && input.Result == -1;
+            }
+            finally
+            {
+                evidence["disconnectIssued"] = false;
+                try
+                {
+                    if (client.Connected != 0)
+                    {
+                        client.Disconnect();
+                        evidence["disconnectIssued"] = true;
+                    }
+                    evidence["disconnected"] = WaitUntil(() => client.Connected == 0, TimeSpan.FromSeconds(15));
+                }
+                catch (COMException error) { evidence["disconnectError"] = error.HResult; }
+            }
 
+            if (!Equals(evidence.GetValueOrDefault("disconnected"), true))
+                throw new RouteFailure("CLIENT_DISCONNECT_UNCONFIRMED");
             evidence["status"] = "CONNECTED_AND_RELEASED";
             code = 0;
         }
@@ -184,6 +223,19 @@ internal static class Program
         }
 
         return code;
+    }
+
+    private static void RequireChildAbsent(Dictionary<string, object?> evidence)
+    {
+        var found = Wts.WTSGetChildSessionId(out var existing);
+        var error = found ? 0 : Marshal.GetLastPInvokeError();
+        evidence["existingChildError"] = error;
+        if (found && existing != uint.MaxValue)
+        {
+            evidence["existingChild"] = existing;
+            throw new RouteFailure("EXISTING_CHILD_PRESENT");
+        }
+        if (!found && error != 1168) throw new RouteFailure("CHILD_ABSENCE_UNCONFIRMED");
     }
 
     private static bool IsTrue(object? value)

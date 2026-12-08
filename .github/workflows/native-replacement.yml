@@ -326,7 +326,7 @@ permissions:
 jobs:
   child-session-readiness:
     name: Child session route / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'child-session-readiness'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.card == 'NCD-032' && inputs.scope == 'child-session-readiness'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -338,7 +338,7 @@ jobs:
         with:
           dotnet-version: |
             8.0.x
-      - name: Establish and retire one documented child session
+      - name: Observe one child session and its natural disappearance
         shell: pwsh
         run: ./tests/Invoke-HostedChildSessionReadiness.ps1
       - uses: actions/upload-artifact@v7
