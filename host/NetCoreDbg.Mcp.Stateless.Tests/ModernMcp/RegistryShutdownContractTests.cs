@@ -2320,9 +2320,9 @@ public sealed class RegistryShutdownContractTests
                 Assert.Equal("runtime_smoke_wait_for_result", (string?)timed["agent_mode"]?["primary_next_action"]);
                 Assert.Equal(runId, (string?)timed["agent_mode"]?["next_request"]?["arguments"]?["run_id"]);
             }
-            var foreign = Assert.IsType<JsonObject>((await Call("runtime_smoke_wait_for_result", WaitArgs(0), "wait-foreign", "other-owner"))["data"]);
-            Assert.Equal("runtime smoke run not found", (string?)foreign["reason"]);
-            Assert.Null(foreign["result"]);
+            var foreign = await Call("runtime_smoke_wait_for_result", WaitArgs(0), "wait-foreign", "other-owner");
+            Assert.Equal("Debug session is owned by another agent.", (string?)foreign["error"]);
+            Assert.Null(foreign["data"]);
             Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
             harness.Fixture.ReleaseThreadsResponse();
 
