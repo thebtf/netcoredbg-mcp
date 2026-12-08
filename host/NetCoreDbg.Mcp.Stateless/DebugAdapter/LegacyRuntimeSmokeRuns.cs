@@ -40,8 +40,23 @@ internal sealed record LegacyRuntimeSmokeCleanupScope(
     internal Func<LegacySmokeV1Teardown, LegacyFixtureRestoreExecution?, Task<LegacySmokeV1CleanupObservation>>? FinishV1 { get; init; }
 }
 
+internal readonly record struct LegacySmokeDebuggerOrigin(long Generation, string SessionId)
+{
+    internal JsonObject Token() => new() { ["generation"] = Generation, ["session_id"] = SessionId };
+}
+internal readonly record struct LegacySmokeOutputSource(LegacySmokeDebuggerOrigin Origin, DapOutputBuffer Buffer);
+internal readonly record struct LegacySmokeOutputCursor(LegacySmokeDebuggerOrigin Origin, DapOutputBuffer.DeltaPosition Position)
+{
+    internal JsonObject Token() => new()
+    {
+        ["after_sequence"] = Position.AfterSequence, ["trimmed_before"] = Position.DiscardedThrough,
+        ["session"] = Origin.Token(),
+    };
+}
+
 internal sealed class LegacyRuntimeSmokeEffect
 {
+    internal LegacySmokeDebuggerOrigin? CursorOrigin { get; set; }
     internal Func<JsonObject, LegacyRuntimeSmokeEffect, CancellationToken, Task<(JsonObject? Data, string? Error)>>? BaselineLaunch { get; init; }
     internal Func<LegacySmokeHygiene, CancellationToken, Task<JsonObject>>? BaselineHygiene { get; init; }
     internal bool BaselineCleanupUnconfirmed { get; set; }
@@ -295,25 +310,29 @@ internal sealed class LegacyRuntimeSmokeRuns
         }
     }
 
-    public JsonObject MarkEventCursor(string runId, string? owner)
+    public JsonObject MarkEventCursor(string runId, string? owner, LegacySmokeOutputSource? output = null)
     {
         lock (_gate)
         {
             Run? run = Find(runId, owner);
             if (run is null) return MissingDelta(runId, 0, 0);
+            var cursor = Cursor(run, run.Events.Count);
+            if (output is { } source && source.Origin == run.Effect?.CursorOrigin)
+                cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(source.Origin, source.Buffer.MarkDelta()).Token() };
             return new JsonObject
             {
                 ["status"] = "PASS",
                 ["reason"] = "runtime smoke event cursor marked",
                 ["run_id"] = run.Id,
-                ["cursor"] = Cursor(run, run.Events.Count),
+                ["cursor"] = cursor,
                 ["final"] = run.Result is not null,
                 ["next_actions"] = new JsonArray("runtime_smoke_get_event_delta", "runtime_smoke_evidence_bundle", "runtime_smoke_tail_events")
             };
         }
     }
 
-    public JsonObject GetEventDelta(string runId, string? owner, int afterCursor, int limit)
+    public JsonObject GetEventDelta(string runId, string? owner, int afterCursor, int limit,
+        LegacySmokeOutputCursor? outputCursor = null, LegacySmokeOutputSource? outputSource = null)
     {
         lock (_gate)
         {
@@ -324,17 +343,51 @@ internal sealed class LegacyRuntimeSmokeRuns
             JsonObject tail = Tail(run, afterCursor, limit);
             var events = (JsonArray)tail["events"]!;
             int continuation = events.Count > 0 ? events[events.Count - 1]!["cursor"]!.GetValue<int>() : run.Events.Count;
-            return new JsonObject
+            var cursor = Cursor(run, continuation);
+            var delta = new JsonObject
             {
                 ["status"] = "PASS",
                 ["reason"] = "runtime smoke event delta read",
                 ["run_id"] = run.Id,
                 ["events"] = events.DeepClone(),
                 ["event_cursor"] = EventCursor(afterCursor, run.Events.Count, limit),
-                ["cursor"] = Cursor(run, continuation),
+                ["cursor"] = cursor,
                 ["final"] = run.Result is not null,
                 ["next_actions"] = new JsonArray("runtime_smoke_get_event_delta", "runtime_smoke_mark_event_cursor", "runtime_smoke_evidence_bundle", "runtime_smoke_tail_events")
             };
+            if (outputCursor is { } start)
+            {
+                var page = outputSource is { } source && source.Origin == start.Origin && start.Origin == run.Effect?.CursorOrigin
+                    ? source.Buffer.ReadDelta(start.Position, limit)
+                    : new DapOutputBuffer.Delta(start.Position, [], 0, true, 0);
+                cursor["sources"] = new JsonObject { ["debug_output"] = new LegacySmokeOutputCursor(start.Origin, page.Next).Token() };
+                var entries = new JsonArray();
+                foreach (var entry in page.Entries)
+                {
+                    var item = new JsonObject
+                    {
+                        ["sequence"] = entry.Sequence, ["category"] = entry.Category, ["variables_reference"] = entry.VariablesReference,
+                    };
+                    int length = entry.Text.Length;
+                    if (length > 240) length = entry.Text.EnumerateRunes().Count();
+                    if (length <= 240) item["text"] = entry.Text;
+                    else
+                    {
+                        item["text_length"] = length;
+                        item["omitted_fields"] = new JsonArray("text");
+                    }
+                    entries.Add(item);
+                }
+                delta["source_deltas"] = new JsonObject
+                {
+                    ["debug_output"] = new JsonObject
+                    {
+                        ["entries"] = entries, ["available"] = page.Available, ["limit"] = limit,
+                        ["limited"] = page.Available > limit, ["stale_cursor"] = page.Stale, ["dropped_count"] = page.Dropped,
+                    }
+                };
+            }
+            return delta;
         }
     }
 

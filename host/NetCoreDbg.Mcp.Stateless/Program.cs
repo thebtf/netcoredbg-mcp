@@ -2033,7 +2033,8 @@ internal static partial class Program
                     else if (name == "runtime_smoke_cleanup_contract")
                         data = _legacySmoke.CleanupContract(muxId, _legacyGroups.Count == 0 && _legacyBreakpointSessionId is null ? _legacyOutputEvidence.Clear : null);
                     else if (name is "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events" or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta")
-                        data = _legacySmoke.Observe(name, arguments, muxId);
+                        data = _legacySmoke.Observe(name, arguments, muxId,
+                            name is "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta" ? CaptureLegacySmokeOutputSource() : null);
                     else
                     {
                         if (!arguments.TryGetValue("run_id", out var runIdValue) || runIdValue.ValueKind != JsonValueKind.String ||
@@ -4471,6 +4472,13 @@ internal static partial class Program
                 LegacyLaunchSummary.StartMessage(appType) ?? LegacyStateMessage(launchState));
         }
 
+        private LegacySmokeOutputSource? CaptureLegacySmokeOutputSource()
+        {
+            if (_legacySessionId is not { } id || _legacyStarting || _legacyStopping || _legacyAttachClosing) return null;
+            lock (_lifetimeGate)
+                return _outputs.TryGetValue(id, out var lifetime) ? new(new(_legacySessionGeneration, id), lifetime.Buffer) : null;
+        }
+
         private (LegacyRuntimeSmokeEffect? Effect, Func<JsonObject, CancellationToken, Task<JsonObject>>? Observer) CreateLegacySmokeBindings(
             JsonNode? plan, long generation, string? sessionId, string? owner, string? projectRoot, RequestId requestId)
         {
@@ -4493,6 +4501,7 @@ internal static partial class Program
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
             {
+                CursorOrigin = sessionId is null ? null : new(generation, sessionId),
                 V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup.Scope.FinishV1!(teardown, fixtures)) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
@@ -4605,7 +4614,8 @@ internal static partial class Program
                         CallToolResult started;
                         try
                         {
-                            started = await StartLegacyUnderGateAsync(null, arguments, owner, restarting: false, token, projectRoot, Publish)
+                            started = await StartLegacyUnderGateAsync(null, arguments, owner, restarting: false, token, projectRoot,
+                                    (publishedGeneration, publishedSessionId) => Publish(runEffect, publishedGeneration, publishedSessionId))
                                 .ConfigureAwait(false);
                         }
                         finally
@@ -4637,10 +4647,11 @@ internal static partial class Program
                 sessionId = null;
             }
 
-            void Publish(long publishedGeneration, string publishedSessionId)
+            void Publish(LegacyRuntimeSmokeEffect runEffect, long publishedGeneration, string publishedSessionId)
             {
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
+                runEffect.CursorOrigin = new(publishedGeneration, publishedSessionId);
                 if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null);
                 if (v1)
                 {
@@ -4664,6 +4675,7 @@ internal static partial class Program
             if (hygiene is null && fixtureProjectRoot is null && !tracepoints && !processMetrics && !planCleanup && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
             return new LegacyRuntimeSmokeEffect
             {
+                CursorOrigin = sessionId is null ? null : new(generation, sessionId),
                 BaselineHygiene = hygiene,
                 FixtureProjectRoot = fixtureProjectRoot,
                 PlanCleanup = planCleanup ? CreateLegacySmokeCleanupScope(generation, sessionId, owner).Scope : null,
@@ -11390,8 +11402,8 @@ internal static partial class Program
                 Tool("runtime_smoke_start", "Start a supported inline runtime-smoke plan as a durable run.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_evidence_bundle", "Read bounded lifecycle evidence for an owned native runtime-smoke run; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":128}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_mark_event_cursor", "Mark an owned native lifecycle cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_get_event_delta", "Read lifecycle events after an owned cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_mark_event_cursor", "Mark an owned lifecycle cursor with optional debugger output. Trace, diagnostics, and agent-mode marks are not yet supported.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_get_event_delta", "Read bounded lifecycle events and retained debugger output after an owned cursor. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_cleanup_contract", "Check native runtime-smoke cleanup; unconfirmed cleanup remains blocked.", """{"type":"object","properties":{},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("attach_debug", "Attach to an existing local process (Windows or qualified Linux x64 stock CLR transport). Stop never terminates an attached target; CLR detach may remain unconfirmed.", """{"type":"object","properties":{"process_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["process_id"],"additionalProperties":false}"""),
                 Tool("restart_debug", "Restart with the saved launch configuration; rebuild defaults to true and requires build_project.", """{"type":"object","properties":{"rebuild":{"type":"boolean","default":true}},"additionalProperties":false}"""),

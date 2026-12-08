@@ -7460,7 +7460,6 @@ public sealed class RegistryShutdownContractTests
     [InlineData("sources")]
     [InlineData("sources-agent")]
     [InlineData("mark-agent")]
-    [InlineData("wait-agent")]
     public async Task LegacyRuntimeSmoke_UnsupportedCursorSourcesAndAgentModeAreRejected(string unsupported)
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -7480,7 +7479,6 @@ public sealed class RegistryShutdownContractTests
         var tool = unsupported switch
         {
             "mark-agent" => "runtime_smoke_mark_event_cursor",
-            "wait-agent" => "runtime_smoke_wait_for_result",
             _ => "runtime_smoke_get_event_delta",
         };
         var arguments = tool == "runtime_smoke_get_event_delta" ? new JsonObject { ["cursor"] = cursor } : new JsonObject { ["run_id"] = runId };

@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Xunit;
 
 namespace NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
@@ -47,6 +49,59 @@ public sealed class DapOutputCursorTests
         Assert.Empty(Output.Entries(drained));
     }
 
+    [Fact]
+    public async Task DurableCursorReturnsOriginalEntriesButNeverReadsAReplacementOrForeignRun()
+    {
+        const string prefix = "NetCoreDbg.Mcp.Stateless.DebugAdapter.";
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var original = new Output();
+        original.Append("existing", "stdout", 0);
+        var replacement = new Output();
+        replacement.Append("replacement start", "stdout", 0);
+        replacement.Append("must not leak", "stderr", 27);
+        Type originType = Output.ProductAssembly.GetType(prefix + "LegacySmokeDebuggerOrigin", throwOnError: true)!;
+        Type bindingType = Output.ProductAssembly.GetType(prefix + "LegacySmokeOutputSource", throwOnError: true)!;
+        object Origin(long serial, string name) => Activator.CreateInstance(originType, [serial, name])!;
+        object Source(object origin, Output buffer) => Activator.CreateInstance(bindingType, [origin, buffer.Buffer])!;
+        var firstOrigin = Origin(6, "original");
+        var firstSource = Source(firstOrigin, original);
+        var newSource = Source(Origin(7, "replacement"), replacement);
+        var facadeType = Output.ProductAssembly.GetType(prefix + "LegacyRuntimeSmokeFacade", throwOnError: true)!;
+        var effectType = Output.ProductAssembly.GetType(prefix + "LegacyRuntimeSmokeEffect", throwOnError: true)!;
+        var facade = Activator.CreateInstance(facadeType, nonPublic: true)!;
+        var effect = Activator.CreateInstance(effectType, nonPublic: true)!;
+        effectType.GetProperty("CursorOrigin", instance)!.SetValue(effect, firstOrigin);
+        var runs = facadeType.GetField("_runs", instance)!.GetValue(facade)!;
+        Func<JsonObject, CancellationToken, Task<JsonObject>> runner = (_, _) =>
+            Task.FromResult(new JsonObject { ["status"] = "PASS", ["cleanup"] = new JsonObject { ["status"] = "PASS" } });
+        var started = (JsonObject)runs.GetType().GetMethod("StartWithRunner", instance)!
+            .Invoke(runs, [new JsonObject(), "owner", runner, effect])!;
+        string runId = started["run_id"]!.GetValue<string>();
+        var observe = facadeType.GetMethod("Observe", instance)!;
+        JsonObject Request(string tool, object arguments, object source, string owner = "owner") =>
+            (JsonObject)observe.Invoke(facade, [tool,
+                JsonSerializer.SerializeToElement(arguments).EnumerateObject().ToDictionary(p => p.Name, p => p.Value), owner, source])!;
+
+        var mark = Request("runtime_smoke_mark_event_cursor", new { run_id = runId, include_debug_output = true }, firstSource);
+        var cursor = mark["cursor"];
+        Assert.Equal(1L, (long?)cursor?["sources"]?["debug_output"]?["after_sequence"]);
+        original.Append("actual delta", "stdout", 45);
+        var read = new { cursor, event_limit = 1 };
+        var actual = Request("runtime_smoke_get_event_delta", read, firstSource)["source_deltas"]?["debug_output"];
+        var entry = Assert.Single(Assert.IsType<JsonArray>(actual?["entries"]));
+        Assert.Equal("actual delta", (string?)entry?["text"]);
+        Assert.Equal(45, (int?)entry?["variables_reference"]);
+        var refused = Request("runtime_smoke_get_event_delta", read, firstSource, "foreign");
+        Assert.Equal("runtime smoke run not found", (string?)refused["reason"]);
+        Assert.Null(refused["source_deltas"]);
+        var stale = Request("runtime_smoke_get_event_delta", read, newSource)["source_deltas"]?["debug_output"];
+        Assert.True((bool?)stale?["stale_cursor"]);
+        Assert.Empty(Assert.IsType<JsonArray>(stale?["entries"]));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        _ = await (Task<JsonObject>)runs.GetType().GetMethod("WaitForResultAsync", instance)!
+            .Invoke(runs, [runId, "owner", 5000, 100, 0, 1, deadline.Token])!;
+    }
+
     private sealed class Output
     {
         private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
@@ -54,6 +109,9 @@ public sealed class DapOutputCursorTests
             RepositoryLayout.Root, Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"))
             .GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.DapOutputBuffer", throwOnError: true)!;
         private readonly object _buffer = Activator.CreateInstance(BufferType, nonPublic: true)!;
+
+        internal static Assembly ProductAssembly => BufferType.Assembly;
+        internal object Buffer => _buffer;
 
         internal void Append(string text, string category, int variablesReference) => Call("Append", text, category, variablesReference);
         internal object Mark() => Call("MarkDelta");
