@@ -2269,6 +2269,82 @@ public sealed class RegistryShutdownContractTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRuntimeSmoke_ZeroWaitKeepsHeldRunAndReturnsOriginalFinalBundle(bool agentMode)
+    {
+        var script = new JsonObject
+        {
+            ["disconnect"] = new JsonObject { ["entries"] = new JsonArray(), ["waitForRelease"] = true },
+        };
+        await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(LifecycleMode: "all-stop"), outputScript: script);
+        harness.EnableLegacyCompat();
+        const string owner = "durable-wait-owner";
+        using var deadline = new CancellationTokenSource(ObservationTimeout);
+        async Task<JsonObject> Call(string tool, JsonObject args, string id, string caller = owner) =>
+            Content(await harness.CallLegacyWithMetaAsync(tool, args, id, caller, deadline.Token));
+        var launch = await Call("start_debug", new JsonObject
+        {
+            ["program"] = harness.ProgramPath, ["pre_build"] = false, ["stop_at_entry"] = true,
+        }, "wait-launch");
+        Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+        await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
+        var plan = JsonNode.Parse("""
+            {"schema":"netcoredbg.runtime_smoke.v1",
+             "actions":[{"op":"debug.output_checkpoint","name":"before-stop"}],
+             "assertions":[{"name":"output_assert_since","args":{"checkpoint":"before-stop","forbidden":["unexpected-output"],"regex":false}}],
+             "teardown":{"stop_debug":true}}
+            """)!.AsObject();
+        try
+        {
+            var started = await Call("runtime_smoke_start", new JsonObject { ["plan"] = plan }, "wait-start");
+            string runId = Assert.IsType<string>((string?)started["data"]?["run_id"]);
+            await harness.Fixture.WaitForTranscriptKindAsync("output-disconnect-gated", deadline.Token);
+            JsonObject WaitArgs(int milliseconds) => new()
+            {
+                ["run_id"] = runId, ["timeout_ms"] = milliseconds, ["poll_interval_ms"] = 100,
+                ["after_cursor"] = 1, ["event_limit"] = 1, ["agent_mode"] = agentMode,
+            };
+            var timed = Assert.IsType<JsonObject>((await Call("runtime_smoke_wait_for_result", WaitArgs(0), "wait-held"))["data"]);
+            Assert.Equal(runId, (string?)timed["run_id"]);
+            Assert.Equal("BLOCKED", (string?)timed["status"]);
+            Assert.False((bool?)timed["final"]);
+            Assert.Null(timed["result"]);
+            Assert.Equal("Poll again with runtime_smoke_evidence_bundle or increase timeout_ms.", (string?)timed["next_step"]);
+            Assert.Equal(1, (int?)timed["event_cursor"]?["after_cursor"]);
+            Assert.Equal(1, (int?)timed["event_cursor"]?["limit"]);
+            Assert.Empty(Assert.IsType<JsonArray>(timed["events"]));
+            if (agentMode)
+            {
+                Assert.Equal("runtime_smoke_wait_for_result", (string?)timed["agent_mode"]?["primary_next_action"]);
+                Assert.Equal(runId, (string?)timed["agent_mode"]?["next_request"]?["arguments"]?["run_id"]);
+            }
+            var foreign = Assert.IsType<JsonObject>((await Call("runtime_smoke_wait_for_result", WaitArgs(0), "wait-foreign", "other-owner"))["data"]);
+            Assert.Equal("runtime smoke run not found", (string?)foreign["reason"]);
+            Assert.Null(foreign["result"]);
+            Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+            harness.Fixture.ReleaseThreadsResponse();
+
+            var final = Assert.IsType<JsonObject>((await Call("runtime_smoke_wait_for_result", WaitArgs(5000), "wait-final"))["data"]);
+            Assert.True((bool?)final["final"]);
+            Assert.Equal(runId, (string?)final["run_id"]);
+            Assert.Equal("PASS", (string?)final["result"]?["status"]);
+            Assert.Equal("PASS", (string?)final["result"]?["cleanup"]?["status"]);
+            var complete = Assert.Single(Assert.IsType<JsonArray>(final["events"]));
+            Assert.Equal(runId, (string?)complete?["run_id"]);
+            Assert.Equal(2, (int?)complete?["cursor"]);
+            Assert.Equal("completed", (string?)complete?["kind"]);
+            if (agentMode)
+                Assert.Equal("runtime_smoke_get_event_delta", (string?)final["agent_mode"]?["primary_next_action"]);
+            Assert.Single(await harness.Fixture.ReadTranscriptAsync(), static entry => entry.Kind == "request" && entry.Command == "disconnect");
+        }
+        finally
+        {
+            harness.Fixture.ReleaseThreadsResponse();
+        }
+    }
+
     [Fact]
     public async Task LegacyRuntimeSmoke_OutputProbePhasesPreserveBeforeObservationAndAssertAfter()
     {
