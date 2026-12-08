@@ -294,15 +294,16 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
-    [InlineData(true, 101, 101, true, false)]
-    [InlineData(true, 202, 202, true, true)]
-    [InlineData(true, 303, 303, false, false)]
-    [InlineData(true, 101, 202, false, false)]
-    [InlineData(true, 202, 101, false, false)]
-    [InlineData(true, 202, 303, false, false)]
-    [InlineData(false, 101, 101, false, false)]
+    [InlineData(true, 101, 101, true, true, false)]
+    [InlineData(true, 202, 202, true, true, true)]
+    [InlineData(true, 202, 202, false, false, false)]
+    [InlineData(true, 303, 303, true, false, false)]
+    [InlineData(true, 101, 202, true, false, false)]
+    [InlineData(true, 202, 101, true, false, false)]
+    [InlineData(true, 202, 303, true, false, false)]
+    [InlineData(false, 101, 101, true, false, false)]
     public void PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation(
-        bool validRecipient, int afterValidation, int afterSnapshot, bool admitted, bool activates)
+        bool validRecipient, int afterValidation, int afterSnapshot, bool restoredCurrent, bool admitted, bool activates)
     {
         var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
         var prepare = type.GetMethod("PrepareForeground", BindingFlags.Static | BindingFlags.NonPublic)!
@@ -323,7 +324,7 @@ public sealed class LegacyWindowStateContractTests
         }, () =>
         {
             foreground = afterSnapshot;
-            return foreground == target || foreground == previous;
+            return restoredCurrent && (foreground == target || foreground == previous);
         });
 
         Assert.Equal(admitted, result);

@@ -46,7 +46,11 @@ internal static class NativeUiActionContract
     internal const string DescriptionFileDialog =
         "Enter a full path in the original owned Windows file dialog and invoke its accept button once. " +
         "Use accept_button=Save for a Save dialog (default: Open). " +
-        "completed and path acknowledge input only. application_outcome does not report whether the application accepted the path. " +
+        "path echoes the requested spelling. readback_confirmed means the filename field matched the request before invocation. " +
+        "completed and submit_invocation_returned mean the provider's accept invocation returned. " +
+        "Neither stage confirms which path was submitted or whether the application accepted it; application_outcome remains unconfirmed. " +
+        "The complete UTF-8 JSON helper request, including escaping, any selected dialog identity and the transport envelope, " +
+        "must fit the 8,192-byte frame; oversized requests are refused before dispatch. " +
         "Do not automatically retry an unconfirmed action. Inspect the original application first.";
     internal const string ToolRealize = "ui_realize_virtualized_item";
     internal const string SchemaRealize =
@@ -252,6 +256,12 @@ internal static class NativeUiActionContract
     /// never one of these.
     /// </summary>
     internal const string RefusedInvalidArguments = "INVALID_TOOL_ARGUMENTS";
+    /// <summary>
+    /// A complete request that is well formed but cannot fit the helper frame. It is a
+    /// pre-dispatch refusal of a size, not a syntax error: the same arguments would be
+    /// valid if the serialized request were shorter.
+    /// </summary>
+    internal const string RefusedRequestTooLarge = "UI_ACTION_REQUEST_TOO_LARGE";
     internal const string RefusedPatternUnsupported = "UI_ACTION_PATTERN_UNSUPPORTED";
     internal const string RefusedAmbiguous = "UI_ACTION_AMBIGUOUS";
     internal const string RefusedTargetChanged = "UI_ACTION_TARGET_CHANGED";

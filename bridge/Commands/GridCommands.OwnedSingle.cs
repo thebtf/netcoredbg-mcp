@@ -46,7 +46,7 @@ public static partial class GridCommands
         OwnedSingle state, Func<bool> gridCurrent, JsonObject request)
     {
         JsonObject? visibility = null;
-        (int[] Id, JsonObject Row)? visibleRow = null;
+        OwnedRowBinding? visibleRow = null;
         var effectPossible = false;
         try
         {
@@ -97,7 +97,7 @@ public static partial class GridCommands
                     return WithVisibility(SingleRefusal(lookup, request), skipped: true);
                 if (visibleRow is not { } shown ||
                     !shown.Id.AsSpan().SequenceEqual(match!.ObservedId) ||
-                    !SameOwnedVisibilityRow(shown.Row, match.Row) ||
+                    !SameOwnedVisibilityRow(shown.Match.Row, match.Row) ||
                     !JsonNode.DeepEquals(visibility!["resolved_row"], resolved))
                     return Changed();
                 if (BindOwnedSingle(grid, scope, request, match, out range) is { } refusal)

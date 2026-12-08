@@ -6,25 +6,20 @@ namespace NetCoreDbg.Mcp.Stateless.NativeScene;
 
 internal sealed partial class NativeSceneSessionBinding
 {
-    private sealed record PatternRoot(NativeSceneTargetIdentity Target, long Handle, int[]? RuntimeId);
+    private sealed record PatternRoot(NativeSceneTargetIdentity Target, long Handle, int[] RuntimeId);
     private PatternRoot? _primaryPatternRoot;
     private PatternRoot? _originalFileDialogOwner;
 
-    private PatternRoot RememberFileDialogOwner(NativeSceneTargetIdentity target, long hwnd)
+    private static void PublishFileDialogOwner(ref PatternRoot? owner, NativeSceneTargetIdentity target, long hwnd, JsonObject result)
     {
-        // Reserve the OS anchor before UIA can fail or return a different primary window.
-        if (Volatile.Read(ref _originalFileDialogOwner) is { } original) return original;
-        var observed = new PatternRoot(target, hwnd, null);
-        return Interlocked.CompareExchange(ref _originalFileDialogOwner, observed, null) ?? observed;
-    }
-
-    private void CorroborateFileDialogOwner(PatternRoot owner, NativeSceneTargetIdentity target, long hwnd, JsonObject result)
-    {
-        if (owner.RuntimeId is null && owner.Handle == hwnd && owner.Target.Equals(target) &&
-            NativeUiDiscoveryContract.Text(result, "kind") is "ui_window_tree" or "window_state_primary" &&
-            result["window"] is JsonObject window &&
-            NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out var actual, out var runtimeId) && actual == hwnd)
-            Interlocked.CompareExchange(ref _originalFileDialogOwner, owner with { RuntimeId = runtimeId }, owner);
+        // Publish the full corroborated tuple once. A numeric HWND alone is not a pin and
+        // must not survive the observation that sampled it.
+        if (Volatile.Read(ref owner) is not null ||
+            NativeUiDiscoveryContract.Text(result, "kind") is not ("ui_window_tree" or "window_state_primary") ||
+            result["window"] is not JsonObject window ||
+            !NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out var actual, out var runtimeId) || actual != hwnd)
+            return;
+        Interlocked.CompareExchange(ref owner, new PatternRoot(target, hwnd, runtimeId), null);
     }
 
     internal Task<JsonObject> ActAsync(UiActionKind kind, UiActionRequest selector, Func<bool> isSessionCurrent,
@@ -69,7 +64,7 @@ internal sealed partial class NativeSceneSessionBinding
         UiActionKind kind, UiActionRequest selector, JsonObject? selectedWindow, Func<bool> sameSession, CancellationToken token)
     {
         var root = kind == UiActionKind.FileDialog
-            ? await GetFileDialogOwnerAsync(target, sameSession, token).ConfigureAwait(false)
+            ? await GetFileDialogOwnerAsync(sameSession, token).ConfigureAwait(false)
             : Volatile.Read(ref _primaryPatternRoot);
         if (root is null && kind != UiActionKind.FileDialog)
         {
@@ -87,7 +82,7 @@ internal sealed partial class NativeSceneSessionBinding
         if (root is null) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
         bool Current() => PatternOwnerCurrent(root, target, sameSession);
         if (!Current()) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_CHANGED");
-        if (root.RuntimeId is not { } runtimeId) return NativeUiActionTransport.Refused("UI_ACTION_TARGET_UNAVAILABLE");
+        var runtimeId = root.RuntimeId;
         if (NativeUiActionContract.IsGridAction(kind) && selectedWindow is not null)
         {
             if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(selectedWindow, out var selectedHwnd, out var selectedId))
@@ -112,14 +107,11 @@ internal sealed partial class NativeSceneSessionBinding
             selectedDialog: selectedDialog).ConfigureAwait(false);
     }
 
-    private async Task<PatternRoot?> GetFileDialogOwnerAsync(NativeSceneTargetIdentity target, Func<bool> sameSession, CancellationToken token)
+    private async Task<PatternRoot?> GetFileDialogOwnerAsync(Func<bool> sameSession, CancellationToken token)
     {
-        var root = Volatile.Read(ref _originalFileDialogOwner);
-        if (root is not null && (root.RuntimeId is not null || !PatternOwnerCurrent(root, target, sameSession))) return root;
-
-        bool ObserveOriginal() => sameSession() &&
-            (root is null || TryGetBoundWindowHandle(out var main) && main == root.Handle);
-        await ObserveWindowTreeAsync(0, 1, ObserveOriginal, token).ConfigureAwait(false);
+        // A confirmed owner is never replaced, even if it has closed.
+        if (Volatile.Read(ref _originalFileDialogOwner) is { } published) return published;
+        await ObserveWindowTreeAsync(0, 1, sameSession, token).ConfigureAwait(false);
         return Volatile.Read(ref _originalFileDialogOwner);
     }
 

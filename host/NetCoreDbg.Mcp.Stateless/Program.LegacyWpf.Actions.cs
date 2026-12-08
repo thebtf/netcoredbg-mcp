@@ -201,16 +201,35 @@ internal static partial class Program
             if (!current) detail += " The original session is no longer current.";
             if (cleanup) detail += " Owned helper cleanup is unconfirmed; new helpers remain blocked.";
             var responseState = current ? state : "unknown";
-            var response = (current && status == "succeeded" || NativeUiActionContract.IsGridGesture(kind)) && result["result"] is JsonObject data
-                ? LegacyUncertainError(detail, responseState, data)
-                : kind == UiActionKind.FileDialog
-                    ? LegacyUncertainError(detail, responseState, status is "refused" or "blocked" ? FileDialogNotDispatched()
-                        : new { input_status = "unknown", application_outcome = "unconfirmed" })
-                    : LegacyUncertainError(detail, responseState);
+            var response = current && status == "succeeded" && result["result"] is JsonObject currentData
+                ? LegacyUncertainError(detail, responseState, currentData)
+                : NativeUiActionContract.IsGridGesture(kind) && result["result"] is JsonObject gridData
+                    ? LegacyUncertainError(detail, responseState, current ? gridData : NativeUiGridContract.EffectReceipt(gridData))
+                    : kind == UiActionKind.FileDialog
+                        ? LegacyUncertainError(detail, responseState, FileDialogReceipt(result, status))
+                        : LegacyUncertainError(detail, responseState);
             return status is "unknown" or "succeeded" ? RememberUiAction(response, detail) : response;
         }
 
         private static object FileDialogNotDispatched() => new { input_status = "not_dispatched", application_outcome = "not_attempted" };
+
+        private static object FileDialogReceipt(JsonObject result, string? status)
+        {
+            if (status is "refused" or "blocked") return FileDialogNotDispatched();
+            if (status != "succeeded" || result["result"] is not JsonObject data)
+                return new { input_status = "unknown", application_outcome = "unconfirmed" };
+
+            // Keep the correlated acknowledgment but withhold the path and full receipt.
+            var receipt = new JsonObject { ["input_status"] = "acknowledged", ["application_outcome"] = "unconfirmed" };
+            CopyStage("readback_confirmed");
+            CopyStage("submit_invocation_returned");
+            return receipt;
+
+            void CopyStage(string stage)
+            {
+                if (data[stage] is JsonValue flag && flag.TryGetValue<bool>(out var value)) receipt[stage] = value;
+            }
+        }
 
         private static string RefusalText(JsonObject result) =>
             NativeUiActionRefusals.Describe(NativeUiActionContract.ReadCode(result));
@@ -290,6 +309,8 @@ internal static class NativeUiActionRefusals
         "UI_ACTION_CLEANUP_UNCONFIRMED" =>
             "Owned helper cleanup was not confirmed; new UI helpers remain blocked until cleanup is resolved.",
         "INVALID_TOOL_ARGUMENTS" => "The action request is invalid.",
+        "UI_ACTION_REQUEST_TOO_LARGE" =>
+            "The complete action request exceeds the 8192-byte route limit; it was refused before dispatch.",
         _ => "The action could not be dispatched.",
     };
 }

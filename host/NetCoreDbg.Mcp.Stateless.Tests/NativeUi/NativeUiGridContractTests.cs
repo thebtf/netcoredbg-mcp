@@ -274,9 +274,10 @@ public sealed class NativeUiGridContractTests
     }
 
     [Theory]
+    [InlineData("click_row", null, "clicked", "clicked")]
     [InlineData("right_click_row", "right", "right_clicked", "rightClicked")]
     [InlineData("double_click_row", "double", "double_clicked", "doubleClicked")]
-    public void GridGestureReturnsBothReleasedClickFlags(string action, string kind, string topFlag, string resultFlag)
+    public void GridGestureReturnsReleasedClickFlagsWithoutClaimingDelivery(string action, string? kind, string topFlag, string resultFlag)
     {
         var bridge = NativeUiActionContractTests.Bridge;
         var grid = bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
@@ -298,8 +299,30 @@ public sealed class NativeUiGridContractTests
         Assert.Equal(kind, (string?)payload["click_kind"]);
         Assert.True((bool?)payload[topFlag]);
         Assert.True(JsonNode.DeepEquals(expectedClick, payload["click_result"]));
-        Assert.Equal(action == "double_click_row" ? true : (bool?)null, (bool?)payload["pointer_submitted"]);
-        Assert.Equal(action == "double_click_row" ? false : (bool?)null, (bool?)payload["application_delivery_confirmed"]);
+        Assert.True((bool?)payload["pointer_submitted"]);
+        Assert.False((bool?)payload["application_delivery_confirmed"]);
+        Assert.Equal("pre_dispatch", (string?)payload["target_evidence"]);
+    }
+
+    [Fact]
+    public void GridRevealAcceptsAnOrdinalChangeOnlyForTheSameBoundRow()
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", true)!;
+        var matchType = grid.GetNestedType("RowMatch", BindingFlags.NonPublic)!;
+        var bindingType = grid.GetNestedType("OwnedRowBinding", BindingFlags.NonPublic)!;
+        var match = grid.GetMethod("MatchesRevealedGestureRow", Static)!;
+        var row = JsonNode.Parse("""{"index":2,"row_index":20,"automation_id":"order-a","cells":{"Name":"Order A"}}""")!.AsObject();
+        var original = Bind(row, [1, 20], 20);
+        var fresh = row.DeepClone().AsObject();
+        fresh["index"] = 5;
+        Assert.True((bool)match.Invoke(null, [original, Bind(fresh, [1, 20], 20)])!);
+        Assert.False((bool)match.Invoke(null, [original, Bind(fresh, [1, 21], 20)])!);
+        Assert.False((bool)match.Invoke(null, [original, Bind(fresh, [1, 20], 21)])!);
+        fresh["cells"]!["Name"] = "Another order";
+        Assert.False((bool)match.Invoke(null, [original, Bind(fresh, [1, 20], 20)])!);
+
+        object Bind(JsonObject evidence, int[] id, int logicalIndex) => Activator.CreateInstance(bindingType,
+            [Activator.CreateInstance(matchType, [null, evidence, id]), id, logicalIndex])!;
     }
 
     [Theory]

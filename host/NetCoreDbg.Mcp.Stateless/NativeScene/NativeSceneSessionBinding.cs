@@ -343,14 +343,14 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current);
         bool Current() => SameTarget() && TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
         if (!SameTarget()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
-        var original = string.IsNullOrEmpty(bridgePath) ? null : RememberFileDialogOwner(target, hwnd);
         var result = await observe(bridgePath, target, hwnd, Current).ConfigureAwait(false);
         if (NativeUiDiscoveryContract.Text(result, "kind") == "tool_error")
             return result;
         if (cancellationToken.IsCancellationRequested)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_CANCELLED");
         if (!Current()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
-        if (original is not null) CorroborateFileDialogOwner(original, target, hwnd, result);
+        if (!string.IsNullOrEmpty(bridgePath) && !cancellationToken.IsCancellationRequested)
+            PublishFileDialogOwner(ref _originalFileDialogOwner, target, hwnd, result);
         return result;
     }
 

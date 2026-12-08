@@ -136,8 +136,13 @@ internal sealed partial class NativeUiActionCommand
             {
                 if (!TryLiveGrid(out var stillScope) ||
                     GridCommands.ResolveGestureRow(_gridGesture!.Grid, stillScope!, args, out var row) is not null || row is null) return false;
-                return GridCommands.InspectGestureTarget(_gridGesture.Grid, NewScope(), row, args, _hwnd, _process.Id,
-                    expected: target).Target is not null;
+                if (GridCommands.InspectGestureTarget(_gridGesture.Grid, NewScope(), row, args, _hwnd, _process.Id,
+                        expected: target).Target is null) return false;
+                // Ancestry, cell, bounds and hit reads above are UIA work; the anchor can close
+                // or be replaced while they run. Recheck the original pair, with its sticky
+                // failure, after the last provider read and before the native admission checks.
+                _process.Refresh();
+                return _gridGesture.Windows.Matches(_process.HasExited ? IntPtr.Zero : _process.MainWindowHandle);
             }
         }
         catch (Exception error) when (error is not OutOfMemoryException)
@@ -168,6 +173,10 @@ internal sealed partial class NativeUiActionCommand
             prepared.Visibility = visibility;
             if (observed is not { } confirmed || !GridCommands.MatchesRevealedGestureRow(row, confirmed))
                 return GestureSkipped("the visible row could not be confirmed without scrolling");
+            // The visibility read is authoritative: a row's realized ordinal can move without
+            // the requested row or cell changing, so the permit and its witness use the
+            // binding that read confirmed rather than the pre-inspection one.
+            row = confirmed;
         }
         if (!TryLiveGrid(out var scope)) return GestureSkipped("the original grid scope changed");
         var inspected = GridCommands.InspectGestureTarget(grid, scope!, row, args, _hwnd, _process.Id,

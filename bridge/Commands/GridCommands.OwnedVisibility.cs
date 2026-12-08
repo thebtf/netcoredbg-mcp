@@ -23,7 +23,7 @@ public static partial class GridCommands
         Func<bool> gridCurrent, JsonObject request) => EnsureOwnedVisible(grid, newScope, gridCurrent, request, null, out _, out _);
 
     private static JsonObject? EnsureOwnedVisible(AutomationElement grid, Func<GridReadScope> newScope,
-        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out (int[] Id, JsonObject Row)? visibleRow,
+        Func<bool> gridCurrent, JsonObject request, OwnedRowBinding? prepared, out bool dispatched, out OwnedRowBinding? visibleRow,
         bool allowMovement = true, Func<bool>? connected = null, bool alignRevealedRow = false,
         Func<OwnedRowBinding, bool>? confirmInitialClip = null)
     {
@@ -81,7 +81,9 @@ public static partial class GridCommands
                 var resolved = CompactOwnedVisibilityRow(current.Row, identity);
                 var after = CompactOwnedVisibility(view, identity, current);
                 RequireCurrent();
-                visibleRow = (binding.Id, current.Row);
+                // The refreshed candidate, not the pre-read one: its realized ordinal may differ
+                // while the requested row, runtime ID and data stay the same.
+                visibleRow = new OwnedRowBinding(current, binding.Id, binding.LogicalIndex);
                 return AttachOwnedVisibilityDelta(new JsonObject
                 {
                     ["status"] = "PASS",
@@ -169,7 +171,7 @@ public static partial class GridCommands
             }
 
             RequireCurrent();
-            visibleRow = (targetBinding.Id, target.Row);
+            visibleRow = new OwnedRowBinding(target, targetBinding.Id, targetBinding.LogicalIndex);
             var result = EnsureVisibleSuccess(target, alreadyVisible: false, usedScrollItem, scan.Attempts);
             result["resolved_row"] = CompactOwnedVisibilityRow(target.Row, identity);
             return AttachOwnedVisibilityDelta(result, before, afterViewport);

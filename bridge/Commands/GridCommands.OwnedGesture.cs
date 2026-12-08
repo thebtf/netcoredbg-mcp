@@ -32,7 +32,7 @@ public static partial class GridCommands
 
     internal static JsonObject? RevealGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
         Func<bool> connected, JsonObject request, OwnedRowBinding? original, GestureClip? clip, nint hwnd, int pid,
-        out bool dispatched, out (int[] Id, JsonObject Row)? visible) =>
+        out bool dispatched, out OwnedRowBinding? visible) =>
         EnsureOwnedVisible(grid, newScope, current, request, original, out dispatched, out visible, connected: connected,
             alignRevealedRow: NativeUiGridContract.Text(request, "action") == "double_click_row",
             confirmInitialClip: clip is null ? null : row =>
@@ -42,11 +42,12 @@ public static partial class GridCommands
                     live.QuarterLane.Matches(clip.QuarterLane));
 
     internal static JsonObject? ConfirmVisibleGestureRow(AutomationElement grid, Func<GridReadScope> newScope, Func<bool> current,
-        JsonObject request, OwnedRowBinding original, out (int[] Id, JsonObject Row)? visible) =>
-        EnsureOwnedVisible(grid, newScope, current, request, original, out _, out visible, allowMovement: false);
+        JsonObject request, OwnedRowBinding original, out OwnedRowBinding? visibleRow) =>
+        EnsureOwnedVisible(grid, newScope, current, request, original, out _, out visibleRow, allowMovement: false);
 
-    internal static bool MatchesRevealedGestureRow(OwnedRowBinding row, (int[] Id, JsonObject Row) revealed) =>
-        row.Id.AsSpan().SequenceEqual(revealed.Id) && SameOwnedVisibilityRow(row.Match.Row, revealed.Row);
+    internal static bool MatchesRevealedGestureRow(OwnedRowBinding row, OwnedRowBinding revealed) =>
+        row.Id.AsSpan().SequenceEqual(revealed.Id) && row.LogicalIndex == revealed.LogicalIndex &&
+        SameOwnedVisibilityRow(row.Match.Row, revealed.Match.Row);
 
     internal static (GestureTarget? Target, GestureClip? Clip) InspectGestureTarget(AutomationElement grid,
         GridReadScope scope, OwnedRowBinding row, JsonObject request, nint hwnd, int pid, bool inspectClip = false,
@@ -256,6 +257,14 @@ public static partial class GridCommands
             ["x"] = target.Screen.X, ["y"] = target.Screen.Y,
         };
         var result = new JsonObject { ["x"] = target.Screen.X, ["y"] = target.Screen.Y };
+        // A full SendInput count establishes that the packets were submitted. It cannot
+        // establish which row handled either down: a scroll or layout change after the last
+        // provider read can put another row under the same point without changing the HWND,
+        // the cursor or the foreground. The row and column fields below are that last
+        // confirmed pre-dispatch observation, not a receiver's receipt.
+        payload["pointer_submitted"] = true;
+        payload["application_delivery_confirmed"] = false;
+        payload["target_evidence"] = "pre_dispatch";
         switch (action)
         {
             case "right_click_row":
@@ -266,8 +275,6 @@ public static partial class GridCommands
             case "double_click_row":
                 payload["click_kind"] = "double";
                 payload["double_clicked"] = true;
-                payload["pointer_submitted"] = true;
-                payload["application_delivery_confirmed"] = false;
                 result["doubleClicked"] = true;
                 break;
             default: result["clicked"] = true; break;

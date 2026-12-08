@@ -331,14 +331,19 @@ internal static class NativeUiGridContract
             !JsonNode.DeepEquals(click["x"], point["x"]) || !JsonNode.DeepEquals(click["y"], point["y"]) ||
             !JsonNode.DeepEquals(result["column"], witness["column"]?["requested"]) ||
             !JsonNode.DeepEquals(result["actual_column"], witness["column"]?["requested"] is null ? null : witness["column"]?["actual"])) return false;
+        // Every gesture submits pointer packets; none of them observes which row received the
+        // downs. A receiver that could confirm handling would have to validate the identity
+        // itself where it handles the gesture.
+        if (result["pointer_submitted"]?.GetValue<bool>() != true ||
+            result["application_delivery_confirmed"]?.GetValue<bool>() != false ||
+            Text(result, "target_evidence") != "pre_dispatch") return false;
         return Text(witness, "gesture") switch
         {
             "click_row" => click["clicked"]?.GetValue<bool>() == true,
             "right_click_row" => Text(result, "click_kind") == "right" &&
                 result["right_clicked"]?.GetValue<bool>() == true && click["rightClicked"]?.GetValue<bool>() == true,
             "double_click_row" => Text(result, "click_kind") == "double" &&
-                result["double_clicked"]?.GetValue<bool>() == true && click["doubleClicked"]?.GetValue<bool>() == true &&
-                result["pointer_submitted"]?.GetValue<bool>() == true && result["application_delivery_confirmed"]?.GetValue<bool>() == false,
+                result["double_clicked"]?.GetValue<bool>() == true && click["doubleClicked"]?.GetValue<bool>() == true,
             _ => false,
         };
     }
@@ -347,6 +352,40 @@ internal static class NativeUiGridContract
     {
         StripUnboundedEvidence(data);
         return WithActions(data, action);
+    }
+
+    private static readonly string[] GestureEffectFields =
+    [
+        "status", "action_skipped", "viewport_effect_unconfirmed", "pointer_effect_unconfirmed",
+        "pointer_submitted", "application_delivery_confirmed", "click_kind", "release_accepted",
+        "clicked", "right_clicked", "double_clicked", "x", "y",
+        "foreground_activation_requested", "foreground_changed", "cursor_moved", "cursor_effect_unconfirmed",
+    ];
+
+    internal static JsonObject EffectReceipt(JsonObject data)
+    {
+        // Retain effects from the original request without copying target or viewport records.
+        var receipt = new JsonObject();
+        foreach (var key in GestureEffectFields)
+            if (data[key] is JsonValue value) receipt[key] = value.DeepClone();
+        if (data["pointer_submitted"] is JsonValue submitted && submitted.TryGetValue<bool>(out var sent) && sent &&
+            data["click_result"] is JsonObject click)
+        {
+            var clickReceipt = new JsonObject();
+            CopyScalar("x"); CopyScalar("y");
+            CopyScalar("clicked"); CopyScalar("rightClicked"); CopyScalar("doubleClicked");
+            receipt["click_result"] = clickReceipt;
+
+            void CopyScalar(string key)
+            {
+                if (click[key] is JsonValue value) clickReceipt[key] = value.DeepClone();
+            }
+        }
+        if (data["ensure_visible_result"] is JsonObject visibility &&
+            visibility["viewport_delta"] is JsonObject delta && delta["comparison"] is JsonObject comparison &&
+            comparison["viewport_moved"] is JsonValue observed && observed.TryGetValue<bool>(out var moved))
+            receipt["viewport_moved"] = moved;
+        return receipt;
     }
 
     private static void StripUnboundedEvidence(JsonNode? node)

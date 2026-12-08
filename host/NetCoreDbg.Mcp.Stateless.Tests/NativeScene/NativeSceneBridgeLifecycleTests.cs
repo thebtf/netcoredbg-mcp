@@ -295,6 +295,83 @@ public sealed class NativeSceneBridgeLifecycleTests
         Assert.Equal(2, observer.RequestsObserved);
     }
 
+    [Fact]
+    public async Task ActionPipe_StaleFileDialogKeepsCorrelatedInvocationWithoutPath()
+    {
+        using var deadline = new CancellationTokenSource(TestTimeout);
+        await using var observer = new LocalNamedPipeObserver();
+        await using var client = NativeUiInvokeBridgeClientDriver.Create(observer.PipeName);
+        var request = new JsonObject
+        {
+            ["operation"] = "prepare_action", ["action"] = "file_dialog",
+            ["selector"] = new JsonObject { ["path"] = @"C:\evidence\owned.txt", ["accept_button"] = "Save" },
+        };
+        var pending = client.SendActionAsync(AuthorizationNonce, request, deadline.Token);
+        var prepare = await observer.ReadRequestAsync(deadline.Token);
+        var id = new JsonArray(3, 17);
+        await observer.WriteResponseAsync(ResponseFor(prepare, new JsonObject { ["status"] = "ready", ["elementRuntimeId"] = id }), deadline.Token);
+        var commit = await observer.ReadRequestAsync(deadline.Token);
+        Assert.Equal("action", Text(commit.Request["operation"]));
+        Assert.True(JsonNode.DeepEquals(id, commit.Request["elementRuntimeId"]));
+        await observer.WriteResponseAsync(ResponseFor(commit, JsonNode.Parse("""
+            {"status":"succeeded","result":{"completed":true,"path":"C:/evidence/owned.txt",
+             "editMethod":"set_value(id=1148)","buttonMethod":"invoke(id=1)","input_status":"acknowledged",
+             "application_outcome":"unconfirmed","readback_confirmed":true,"submit_invocation_returned":true}}
+            """)!.AsObject()), deadline.Token);
+
+        var response = PublicActionCompletion(await pending, current: false, action: "FileDialog").StructuredContent!.Value;
+        Assert.Equal("unknown", response.GetProperty("state").GetString());
+        Assert.Contains("Do not automatically retry", response.GetProperty("error").GetString());
+        var data = response.GetProperty("data");
+        Assert.Equal("acknowledged", data.GetProperty("input_status").GetString());
+        Assert.Equal("unconfirmed", data.GetProperty("application_outcome").GetString());
+        Assert.True(data.GetProperty("readback_confirmed").GetBoolean());
+        Assert.True(data.GetProperty("submit_invocation_returned").GetBoolean());
+        Assert.Equal(new[] { "application_outcome", "input_status", "readback_confirmed", "submit_invocation_returned" },
+            data.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal));
+        await observer.AssertClientDisconnectedAsync(deadline.Token);
+        Assert.Equal(2, observer.RequestsObserved);
+    }
+
+    [Fact]
+    public void ActionCompletion_StaleFileDialogRefusalDoesNotClaimInvocation()
+    {
+        var refused = new JsonObject { ["status"] = "refused", ["code"] = "UI_ACTION_TARGET_CHANGED" };
+        var response = PublicActionCompletion(refused, current: false, action: "FileDialog").StructuredContent!.Value;
+        var data = response.GetProperty("data");
+        Assert.Equal("not_dispatched", data.GetProperty("input_status").GetString());
+        Assert.Equal("not_attempted", data.GetProperty("application_outcome").GetString());
+        Assert.Equal(new[] { "application_outcome", "input_status" },
+            data.EnumerateObject().Select(property => property.Name).OrderBy(name => name, StringComparer.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("succeeded", """{"status":"PASS","pointer_submitted":true,"application_delivery_confirmed":false,"click_result":{"x":1,"y":2,"rightClicked":true,"row":{"name":"private"}}}""")]
+    [InlineData("blocked", """{"status":"BLOCKED","action_skipped":true,"cursor_moved":true,"viewport_effect_unconfirmed":false}""")]
+    [InlineData("unknown", """{"status":"FAIL","action_skipped":false,"pointer_effect_unconfirmed":true,"release_accepted":true}""")]
+    public void ActionCompletion_StaleGridKeepsOnlyEffectReceipts(string status, string receipt)
+    {
+        var data = JsonNode.Parse(receipt)!.AsObject();
+        data["row_index"] = 4;
+        data["row"] = new JsonObject { ["name"] = "private" };
+        data["resolved_row"] = data["row"]!.DeepClone();
+        data["column"] = "private";
+        data["actual_column"] = "private";
+        data["ensure_visible_result"] = JsonNode.Parse("""
+            {"resolved_row":{"name":"private"},"viewport_delta":{
+              "before":{"rows":[{"name":"private"}]},"comparison":{"viewport_moved":true}}}
+            """);
+        var reply = new JsonObject { ["status"] = status, ["result"] = data };
+
+        var response = PublicActionCompletion(reply, current: false, action: "GridRightClick").StructuredContent!.Value;
+        Assert.Equal("unknown", response.GetProperty("state").GetString());
+        Assert.Contains("original session is no longer current", response.GetProperty("error").GetString());
+        var expected = JsonNode.Parse(receipt)!.AsObject();
+        if (expected["click_result"] is JsonObject click) click.Remove("row");
+        expected["viewport_moved"] = true;
+        Assert.True(JsonNode.DeepEquals(expected, JsonNode.Parse(response.GetProperty("data").GetRawText())));
+    }
+
     [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]

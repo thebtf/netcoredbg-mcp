@@ -32,8 +32,13 @@ internal sealed partial class NativeUiInvokeSession
         }
         if (selectedDialog is not null)
             request["expectedTarget"]!["selectedDialog"] = selectedDialog.DeepClone();
+        // The bound covers the whole serialized request: the fixed nonce and correlation
+        // fields, the path's JSON escaping, and the selected dialog identity. A file-dialog
+        // request that exceeds it is well formed, so the refusal names its size.
         if (!NativeUiInvokeBridgeClient.IsRequestWithinBounds(request))
-            return Task.FromResult(NativeUiActionTransport.Refused(NativeUiActionContract.RefusedInvalidArguments));
+            return Task.FromResult(NativeUiActionTransport.Refused(kind == UiActionKind.FileDialog
+                ? NativeUiActionContract.RefusedRequestTooLarge
+                : NativeUiActionContract.RefusedInvalidArguments));
         return RunAsync(bridgePath, target, hwnd, request, observation: false, authorizeDispatch, cancellationToken,
             action: true, callerOwnsDeadline: selector.GridRequest is { } grid && NativeUiGridContract.RowActionBudget(grid).HasValue);
     }

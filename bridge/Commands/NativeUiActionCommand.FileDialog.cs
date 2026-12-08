@@ -115,6 +115,9 @@ internal sealed partial class NativeUiActionCommand
                 ["path"] = path,
                 ["input_status"] = "acknowledged",
                 ["application_outcome"] = "unconfirmed",
+                // The earlier readback is not bound to the value consumed by Invoke.
+                ["readback_confirmed"] = true,
+                ["submit_invocation_returned"] = true,
                 ["editMethod"] = usesNativeEdit ? $"replace_selection(edit id={ShellFileNameEditId} within id={ShellFileNameHostId})" :
                     target.UsesCombo ? $"set_value(id={target.FileNameHostId})" :
                     $"set_value(edit within id={target.FileNameHostId})",
