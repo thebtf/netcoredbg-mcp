@@ -369,7 +369,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
             if stealth:
                 await click('flash', {'automation_id': receiver}, route='flash-focus')
                 await click('stealth-provider', {'automation_id': 'PointerTarget'}, route='invoke', counter='buttonClicks')
-                if not foreground_order_only:
+                if not foreground_probe:
                     stopped = await call(wire, 'stop_debug', {})
                     require(not stopped.error, 'could not retire flash click fixture')
                 continue
