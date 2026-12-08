@@ -194,10 +194,11 @@ def records(cell, stage):
             rows.append({'scenario': f'minimized-{mode}', 'outcome': proof['facts']['outcome'], 'origin': cell.origin, **raw})
         return rows
     if stage == 'element':
-        return [success(mark, element_click) for mark in ('ordinary/ui_double_click', 'ordinary/ui_right_click', 'compound-right')] + [
-            refused(mark) for mark in ('stealth/ui_right_click', 'stealth/ui_double_click', 'coordinate-arguments',
-                                       'duplicate-id', 'foreign-only-selector', 'unsupported-xpath', 'contradictory-selector',
-                                       'covered', 'stale-cache')]
+        delivered = [success(mark, element_click) for mark in ('ordinary/ui_double_click', 'ordinary/ui_right_click', 'compound-right')]
+        rejected = [refused(mark) for mark in ('stealth/ui_right_click', 'stealth/ui_double_click', 'coordinate-arguments',
+                                               'duplicate-id', 'foreign-only-selector', 'unsupported-xpath',
+                                               'contradictory-selector', 'covered')]
+        return delivered + rejected + [cell.checked('stale-cache', stale_cache_refusal)]
     if stage == 'hover':
         deadline = cell.checked(hover.DEADLINE_CASE, hover_deadline)
         hover.require_no_input(*(row['observation']['pointer'] for row in deadline['decoy']))
@@ -254,6 +255,14 @@ def refusal(reply, before, after):
     else:
         require(reply.error and 'unknown' not in reply.error.lower() and 'retry' not in reply.error.lower(),
                 'reply does not establish a pre-dispatch refusal')
+    no_input(before, after)
+    return 'refused-without-effect'
+
+
+def stale_cache_refusal(reply, before, after):
+    require(reply.name == 'ui_right_click' and reply.arguments == element.TARGET and
+            reply.error == 'The cached control changed. Refresh the window tree before retrying.',
+            'expected the pre-dispatch stale-cache refusal')
     no_input(before, after)
     return 'refused-without-effect'
 

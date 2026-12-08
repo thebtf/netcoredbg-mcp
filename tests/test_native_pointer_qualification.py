@@ -14,6 +14,7 @@ from .native_pointer_qualification_replay import (
     profiles,
     records,
     selected,
+    stale_cache_refusal,
 )
 
 
@@ -213,6 +214,22 @@ def test_replay_rejects_unproven_selector_refusal(change, diagnostic):
         foreign['nextRequest'] += 1
     with pytest.raises(ValueError, match=diagnostic):
         records(cell, 'click')
+
+
+def test_stale_cache_refresh_requires_a_certain_refusal_and_no_delivery():
+    args = {'automation_id': 'PointerTarget'}
+    request = {'params': {'name': 'ui_right_click', 'arguments': args}}
+    accepted = 'The cached control changed. Refresh the window tree before retrying.'
+    before, after = pointer(1, 11, 1), pointer(1, 11, 2)
+
+    def reply(message):
+        return as_call({'request': request, 'response': {'result': {'structuredContent': {'error': message}}}})
+
+    assert stale_cache_refusal(reply(accepted), before, after) == 'refused-without-effect'
+    with pytest.raises(ValueError, match='stale-cache refusal'):
+        stale_cache_refusal(reply('The click outcome could not be confirmed; do not automatically retry.'), before, after)
+    with pytest.raises(ValueError, match='unexpected button input'):
+        stale_cache_refusal(reply(accepted), before, {**after, 'buttonClicks': 1})
 
 
 @pytest.mark.parametrize(
