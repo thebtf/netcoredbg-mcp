@@ -66,6 +66,9 @@ internal static class NativeOwnedPointer
 
     internal static bool Connected(Microsoft.Win32.SafeHandles.SafePipeHandle pipe) => PeekNamedPipe(pipe, 0, 0, 0, 0, 0);
 
+    internal static (uint Tick, long Hwnd) SampleForeground() =>
+        (unchecked((uint)Environment.TickCount64), GetForegroundWindow().ToInt64());
+
     internal static bool IsOwnedRoot(nint hwnd, int pid) => hwnd != 0 && GetAncestor(hwnd, 2) == hwnd &&
         GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
     internal static bool IsWithin(nint child, nint root) => GetAncestor(child, 2) == root;
@@ -225,6 +228,8 @@ internal static class NativeOwnedPointer
             pin.Dispose();
             return null;
         }
+
+        internal nint Hwnd => window;
 
         internal bool IsCurrentForeground() => Current() && GetForegroundWindow() == window;
 

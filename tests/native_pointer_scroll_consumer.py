@@ -126,6 +126,34 @@ def foreground_order(events, *, sent, received, activated, sampled, target, prev
             'lastSampleTick': sampled, 'events': events, 'target': target, 'previous': previous, 'final': final}
 
 
+def bridge_foreground_order(stderr, observation, pid):
+    marker = "NATIVE_SELECTOR_INVOKE "
+    rows = [json.loads(line.split(marker, 1)[1]) for line in stderr.splitlines() if marker in line]
+    require(len(rows) == 1, "expected one bridge record for the admitted provider action")
+    row, = rows
+    require(row["targetPid"] == pid and row["targetHwnd"] == observation["target"]
+            and type(row["pinnedHwnd"]) is int and row["pinnedHwnd"] > 0
+            and type(row["restorationConfirmed"]) is bool, "bridge record does not identify the observed receiver")
+    phases = [row[name] for name in ("dispatch", "returned", "restored")]
+    require(all(type(phase["tick"]) is int and 0 <= phase["tick"] <= 0xffffffff
+                and type(phase["hwnd"]) is int and phase["hwnd"] >= 0 for phase in phases),
+            "bridge record did not use the Windows tick clock and HWNDs")
+    sent = observation["sendTick"]
+    dispatch, returned, restored = ((phase["tick"] - sent) & 0xffffffff for phase in phases)
+    reply = (observation["replyTick"] - sent) & 0xffffffff
+    require(dispatch <= returned <= restored <= reply,
+            "bridge record is outside the original MCP request")
+    previous = observation["previous"]
+    outcome = observation["classification"]
+    if row["pinnedHwnd"] != previous:
+        outcome = "different-foreground-pinned"
+    elif row["restorationConfirmed"] and row["restored"]["hwnd"] != previous:
+        outcome = "foreground-moved-during-bridge-reply"
+    elif row["restored"]["hwnd"] == previous and observation["final"] != previous:
+        outcome = "foreground-moved-after-bridge-check"
+    return {"classification": outcome, "caller": observation, "bridge": row}
+
+
 async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, side, *, remaining_only=False,
                               window_name_only=False, foreground_order_only=False):
     require(framework == 'wpf' and side == 'candidate', 'wrong installed selector click cell')
@@ -135,7 +163,7 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
     tool, receiver, scope = 'ui_click', 'PointerNonInvoke', 'PointerClickScope'
     with DesktopWitness() as desktop:
         for stealth in ((True,) if foreground_order_only else (False,) if remaining_only or window_name_only else (True, False)):
-            root = directory / 'flash' if stealth else directory
+            root = directory / 'flash' if stealth and not foreground_order_only else directory
             root.mkdir(exist_ok=True)
             env = {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_SELECTOR_CLICK': '1',
                    'NATIVE_DISCOVERY_ORACLE_DIR': str(root)}
@@ -311,11 +339,11 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 continue
 
             if stealth:
-                if not foreground_order_only:
-                    await click('flash', {'automation_id': receiver}, route='flash-focus')
+                await click('flash', {'automation_id': receiver}, route='flash-focus')
                 await click('stealth-provider', {'automation_id': 'PointerTarget'}, route='invoke', counter='buttonClicks')
-                stopped = await call(wire, 'stop_debug', {})
-                require(not stopped.error, 'could not retire flash click fixture')
+                if not foreground_order_only:
+                    stopped = await call(wire, 'stop_debug', {})
+                    require(not stopped.error, 'could not retire flash click fixture')
                 continue
 
             if not remaining_only:

@@ -411,6 +411,14 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
                                          witnesses, target["pid"], cell)
             save(output / f"{label}-focus-execution.json", receipts)
+        if side == "candidate" and os.environ.get("PARITY_POINTER_CASE") == "click-foreground-order":
+            from .native_pointer_scroll_consumer import bridge_foreground_order
+
+            cases = observations.rows["tool:ui_click"]["facts"]["cases"]
+            fact = next(row["foregroundOrder"] for row in cases if row["case"] == "stealth-provider")
+            stderr = (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace")
+            execution = bridge_foreground_order(stderr, fact, target["pid"])
+            save(output / f"{label}-selector-foreground-execution.json", execution)
         if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial"):
             from .native_foreground_consumer import native_receipt
             receipt = native_receipt(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"), observations.rows['tool:ui_bring_to_front']['facts'])

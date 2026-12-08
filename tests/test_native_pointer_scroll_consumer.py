@@ -152,6 +152,26 @@ def test_foreground_order_keeps_short_windows_across_tick_rollover():
         consumer.foreground_order([(77, 15)], **{**args, 'activated': 0xfffffff0})
 
 
+@pytest.mark.parametrize(('pinned', 'restored', 'final', 'classification'), [
+    (77, 77, 77, 'different-foreground-pinned'),
+    (88, 77, 77, 'foreground-moved-during-bridge-reply'),
+    (88, 88, 77, 'foreground-moved-after-bridge-check'),
+    (88, 88, 88, 'observed-restoration'),
+])
+def test_bridge_sample_distinguishes_wrong_pin_from_late_foreground_change(pinned, restored, final, classification):
+    fact = consumer.foreground_order([(77, 120), (88, 130)], sent=100, received=160,
+                                     activated=120, sampled=400, target=77, previous=88, final=final)
+    row = {'targetPid': 42, 'targetHwnd': 77, 'pinnedHwnd': pinned, 'dispatch': {'tick': 110, 'hwnd': pinned},
+           'returned': {'tick': 122, 'hwnd': 77}, 'restored': {'tick': 133, 'hwnd': restored},
+           'restorationConfirmed': True}
+    stderr = '[FlaUIBridge] NATIVE_SELECTOR_INVOKE ' + json.dumps(row)
+    assert consumer.bridge_foreground_order(stderr, fact, 42)['classification'] == classification
+    with pytest.raises(ObservationError, match='observed receiver'):
+        consumer.bridge_foreground_order(stderr, fact, 43)
+    with pytest.raises(ObservationError, match='original MCP request'):
+        consumer.bridge_foreground_order(stderr, {**fact, 'replyTick': 125}, 42)
+
+
 def test_provider_click_requires_one_activation_without_pointer_input():
     before = {'pid': 42, 'processStartTicks': '1500', 'hwnd': '77', 'seq': 1, 'lastSequence': 0,
               'dropped': 0, 'packets': [], 'buttonClicks': 0, 'scrollOffset': 0, 'horizontalOffset': 0,
