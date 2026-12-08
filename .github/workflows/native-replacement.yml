@@ -1790,7 +1790,7 @@ jobs:
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
-         (inputs.card == 'NCD-034' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
+         (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
          (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
          (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
          (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||

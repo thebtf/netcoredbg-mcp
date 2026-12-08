@@ -1,6 +1,6 @@
 import pytest
 
-from .native_grid_qualification import index_record, install_cell, paired, require_dialog_refusal
+from .native_grid_qualification import index_record, install_cell, paired, replay_range, require_dialog_refusal
 from .native_replacement_verify import save
 from .native_window_discovery_consumer import Call
 
@@ -41,6 +41,41 @@ def test_dialog_refusal_requires_its_own_unchanged_foreign_picker(defect):
             require_dialog_refusal(witnesses, label, ident, call)
     else:
         require_dialog_refusal(witnesses, label, ident, call)
+
+
+@pytest.mark.parametrize("defect", [None, "blocked", "wrong-index", "wrong-name", "receiver-did-not-select",
+                                    "different-grid", "refusal-moved-selection"])
+def test_range_replay_requires_the_original_reply_and_actual_receiver(defect):
+    action = {"action": "select_range", "start_index": 1, "end_index": 2}
+    calls = original_request(5, action) | original_request(6, {**action, "start_index": 120, "end_index": 121})
+    names = ["Virtual row 1", "Virtual row 2"]
+    kind = {"requested_action": "select_range", "canonical_action": "select_range"}
+    accepted = {**kind, "status": "PASS", "confirmed_selection": True, "observed_selected_indices": [1, 2],
+                "selected_rows": [{"cells": {"Name": name}} for name in names]}
+    if defect == "blocked":
+        accepted["status"] = "BLOCKED"
+    if defect == "wrong-index":
+        accepted["observed_selected_indices"] = [1, 3]
+    if defect == "wrong-name":
+        accepted["selected_rows"][1]["cells"]["Name"] = "Different row"
+    calls[5]["response"]["result"]["structuredContent"] = accepted
+    calls[6]["response"]["result"]["structuredContent"] = {**kind, "status": "AMBIGUOUS", "selection_mutated": False}
+
+    def row(index):
+        return {"rowIndex": index, "name": f"Virtual row {index}", "containerId": None, "containerMatchesItem": False}
+
+    original = {"automationId": "DiscoveryVirtualGrid", "rowCount": 160, "gridInstance": 1,
+                "anchor": row(0), "target": row(120), "selectedRowNames": []}
+    selected = {**original, "selectedRowNames": [] if defect == "receiver-did-not-select" else names,
+                "gridInstance": 2 if defect == "different-grid" else 1}
+    settled = {**selected, "selectedRowNames": names[:1]} if defect == "refusal-moved-selection" else selected
+    receiver = [{"label": f"range:{label}", "nextRequest": number, "observation": {"virtualGrid": grid}}
+                for number, label, grid in ((5, "before", original), (6, "after", selected), (7, "out-of-viewport", settled))]
+    if defect is None:
+        replay_range(calls, receiver)
+    else:
+        with pytest.raises(ValueError):
+            replay_range(calls, receiver)
 
 
 def test_column_profile_cannot_be_covered_by_a_row_only_action():

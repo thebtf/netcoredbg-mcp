@@ -154,8 +154,48 @@ def replay_stale(trace):
         baseline = realize.grid_sample(decoys["before"]["observation"])
         require(all(realize.grid_sample(decoys[label]["observation"]) == baseline for label in (after, settled)),
                 "the foreign Grid changed during a stale action")
-    require(trace["ordinaryMcpSelected"] is True and trace["laterRowReplacement"]["status"] == "passed",
-            "missing later-row refusal or fresh public selection")
+    old_prepare, prepared = exchange("later-row-old", "prepare")
+    new_prepare, current = exchange("later-row-current", "prepare")
+    old_id, new_id = stale.prepared_id(prepared), stale.prepared_id(current)
+    request, reply = exchange("later-row-old", "commit")
+    later = trace["laterRowReplacement"]["owned"]
+    original = stale.ready_grid(later["beforePrepare"]["observation"])
+    frozen = stale.ready_grid(later["afterPrepare"]["observation"])
+    replacement = later["replaced"]["observation"]
+    replaced = stale.ready_grid(replacement, replaced_later=True)
+    change = replacement["virtualGridLaterRowReplacement"]
+    before, after, settled = (stale.ready_grid(later[label]["observation"], replaced_later=True)
+                              for label in ("beforeCommit", "afterCommit", "settled"))
+    require(original == frozen and before == replaced == after == settled and
+            change["seq"] == replacement["seq"] and change["before"] == frozen and change["after"] == replaced and
+            all(change.get(key) is True for key in ("firstItemUnchanged", "laterItemRemoved", "replacementAtSameIndex")),
+            "the later row replacement did not leave the receiver unchanged across the old commit")
+    require(old_prepare == new_prepare and old_prepare.get("action") == "grid_select_range" and
+            old_prepare.get("selector") == stale.RANGE and request == {"operation": "action", "elementRuntimeId": old_id},
+            "the later-row commit did not use its original range permit")
+    stale.verify_later_row_identity(frozen, before, old_id, new_id)
+    stale.verify_no_mutation(reply, before, after)
+    require(trace["ordinaryMcpSelected"] is True, "missing fresh public selection")
+
+
+def replay_range(calls, receiver):
+    def sample(label, next_request):
+        original, = (row for row in receiver if row["label"] == f"range:{label}")
+        require(original["nextRequest"] == next_request, "range observation does not bracket the original call")
+        return realize.grid_sample(original["observation"])
+
+    before, after, settled = (sample(label, request) for label, request in
+                              (("before", 5), ("after", 6), ("out-of-viewport", 7)))
+    result = reads.action_body(as_call(calls[5]), "select_range", "select_range")
+    names = ["Virtual row 1", "Virtual row 2"]
+    require(before["gridInstance"] == after["gridInstance"] and before["selectedRowNames"] == [] and
+            after["selectedRowNames"] == names and result.get("confirmed_selection") is True and
+            result.get("observed_selected_indices") == [1, 2] and
+            [row["cells"].get("Name") for row in result["selected_rows"]] == names,
+            "the original reply and receiver did not confirm the exact selected range")
+    denial = reads.action_body(as_call(calls[6]), "select_range", "select_range", "AMBIGUOUS")
+    require(denial.get("selection_mutated") is False and settled == after,
+            "out-of-viewport range caused a receiver effect")
 
 
 def install_cell(root, stamp, stage, side):
@@ -201,8 +241,10 @@ def install_cell(root, stamp, stage, side):
             frames = [frame for frame in frames if json.loads(frame["text"]).get("id") != cancelled]
     if stage == "reads":
         reads.replay_aliases(frames, 5)
-    return (original_tool_pairs(frames), receiver,
-            {"files": {kind: file.relative_to(root).as_posix() for kind, file in files.items()}})
+    calls = original_tool_pairs(frames)
+    if stage == "range" and side == "candidate":
+        replay_range(calls, receiver)
+    return calls, receiver, {"files": {kind: file.relative_to(root).as_posix() for kind, file in files.items()}}
 
 
 def require_control_options(reply, baseline):

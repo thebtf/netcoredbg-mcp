@@ -329,7 +329,8 @@ def frame(direction, **message):
     return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message})}
 
 
-@pytest.mark.parametrize("defect", [None, "reused-bad-column", "wrong-arguments", "wrong-owned-id", "wrong-decoy-id"])
+@pytest.mark.parametrize("defect", [None, "reused-bad-column", "wrong-arguments", "wrong-owned-id", "wrong-decoy-id",
+                                    "visible-without-opt-in"])
 def test_paired_refusals_bind_exact_requests_to_both_receivers(defect):
     action = "right_click_row"
     selector = {"automation_id": GRID, "columns": ["Name", "Note"], "identity": {"column": "Name"}, "action": action}
@@ -350,7 +351,7 @@ def test_paired_refusals_bind_exact_requests_to_both_receivers(defect):
                      frame("received", id=ident, result={"structuredContent": payload})))
         for offset, suffix in enumerate(("before", "after")):
             seq = 2 * ident + offset
-            owned = sample(seq)
+            owned = sample(seq, realized=label == "no-opt-in" and defect == "visible-without-opt-in")
             foreign = {**sample(seq), "sampledSeq": seq, "pid": 302, "handle": "37"}
             foreign["pointer"].update(pid=302, hwnd="37")
             is_last = label == "no-opt-in" and suffix == "before"
@@ -387,7 +388,7 @@ def test_cancelled_request_is_one_original_send_with_optional_late_reply(defect)
         assert original_gesture(wire, 9, cancelled=True) == {"action": "double_click_row"}
 
 
-@pytest.mark.parametrize("defect", [None, "later-notification", "early-notification", "wrong-request", "replayed-request",
+@pytest.mark.parametrize("defect", [None, "send-same-tick", "waiting-before-send", "later-notification", "early-notification", "wrong-request", "replayed-request",
                                     "substituted-notification", "substituted-sample", "missing-sample", "misordered-samples",
                                     "no-motion", "input", "signed-move", "unsigned-move", "unsigned-button",
                                     "settled-unsigned-move", "selection"])
@@ -399,6 +400,8 @@ def test_cancel_replay_requires_original_ordered_motion_and_no_input_even_on_the
         "reason": "substitute" if defect == "substituted-notification" else reason,
     })
     sent_ns = {"early-notification": 29, "later-notification": 31}.get(defect, 30)
+    if defect in ("send-same-tick", "waiting-before-send"):
+        request["monotonicNs"] = 20 if defect == "send-same-tick" else 21
     wire = [request, {**notification, "monotonicNs": sent_ns}]
     if defect == "replayed-request":
         wire.append(request)
@@ -429,7 +432,7 @@ def test_cancel_replay_requires_original_ordered_motion_and_no_input_even_on_the
         receiver[1:3] = reversed(receiver[1:3])
     trace = {"nonce": NONCE, "cancelRequestId": 6, "cancelObservedNs": 30, "cancelSentNs": sent_ns,
              "receiverSamples": stamps}
-    if defect in (None, "later-notification", "unsigned-move", "settled-unsigned-move"):
+    if defect in (None, "send-same-tick", "later-notification", "unsigned-move", "settled-unsigned-move"):
         replay_cancel_reveal(wire, receiver, trace)
     else:
         with pytest.raises(ValueError):
