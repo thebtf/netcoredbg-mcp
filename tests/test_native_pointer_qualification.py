@@ -3,8 +3,8 @@ from copy import deepcopy
 
 import pytest
 
-from .native_physical_click_consumer import SIGNATURE
-from .native_pointer_qualification import group_profiles
+from .native_physical_click_consumer import SIGNATURE, Display
+from .native_pointer_qualification import check_offset_placement, group_profiles
 from .native_pointer_qualification_replay import (
     Cell,
     as_call,
@@ -68,6 +68,51 @@ def pointer(pid, hwnd, seq):
 def decoy(seq):
     return {'pid': 2, 'processStartTicks': '639323009164218151', 'handle': '12', 'sampledSeq': seq,
             'pointer': pointer(2, 12, seq), 'events': {'mouse': 0, 'key': 0, 'invoke': 0}}
+
+
+@pytest.mark.parametrize(('secondary_bounds', 'change', 'error'), [
+    ((-3840, 0, 0, 2160), None, None),
+    ((0, 768, 3840, 2928), None, None),
+    ((-3840, 0, 0, 2160), 'straddles', 'entirely within'),
+    ((-3840, 0, 0, 2160), 'different-monitor', 'entirely within'),
+    ((-3840, 0, 0, 2160), 'moved-within-monitor', 'window moved'),
+    ((-3840, 0, 0, 2160), 'wrong-receiver', 'bracketed receiver'),
+    ((-3840, 0, 0, 2160), 'different-call', 'another call'),
+])
+def test_offset_replay_binds_genuine_signed_geometry(secondary_bounds, change, error):
+    primary, secondary = Display(90, 96, (0, 0, 1024, 768)), Display(91, 288, secondary_bounds)
+    l, t, r, b = secondary_bounds
+    target = {**pointer(1, 11, 1), 'dpi': 288}
+    other = {**decoy(3), 'pointer': {**pointer(2, 12, 1), 'dpi': 96}}
+
+    def sample(ident, monitor, dpi, bounds):
+        geometry = {'monitor': monitor, 'dpi': dpi, 'bounds': bounds}
+        return {'window': ident, 'before': geometry, 'after': dict(geometry)}
+
+    windows = {
+        'target': sample([1, target['processStartTicks'], 11], 91, 288, (l + 160, t + 160, r - 160, b - 160)),
+        'decoy': sample([2, other['processStartTicks'], 12], 90, 96, (20, 20, 320, 270)),
+    }
+    offset = {
+        'call': {'request': {'id': 7, 'params': {'arguments': {'x': l + 190, 'y': t + 180}}}},
+        'target': [{'observation': target}], 'decoy': [{'observation': other}],
+        'placement': {'observation': windows, 'nextRequest': 8},
+    }
+    if change == 'straddles':
+        windows['target']['before']['bounds'] = (l + 160, t + 160, r + 20, b - 160)
+    elif change == 'different-monitor':
+        windows['target']['after']['monitor'] = 90
+    elif change == 'moved-within-monitor':
+        windows['target']['after']['bounds'] = (l + 161, t + 160, r - 160, b - 160)
+    elif change == 'wrong-receiver':
+        windows['decoy']['window'][-1] = 13
+    elif change == 'different-call':
+        offset['placement']['nextRequest'] = 9
+    if error is None:
+        check_offset_placement(offset, primary, secondary)
+    else:
+        with pytest.raises(ValueError, match=error):
+            check_offset_placement(offset, primary, secondary)
 
 
 def test_lifetime_and_decoy_effect_are_independent_of_the_positive_reply():

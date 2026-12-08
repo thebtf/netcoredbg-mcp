@@ -84,6 +84,15 @@ class Display(NamedTuple):
         return l <= wl < wr <= r and t <= wt < wb <= b
 
 
+def require_extended_pair(primary, secondary):
+    l, t, r, b = primary.bounds
+    sl, st, sr, sb = secondary.bounds
+    require(primary.monitor > 0 and secondary.monitor > 0 and primary.monitor != secondary.monitor and
+            primary.dpi > 0 and secondary.dpi > 0 and primary.dpi != secondary.dpi and
+            l < r and t < b and sl < sr and st < sb and (sr <= l or r <= sl or sb <= t or b <= st),
+            'the installed click needs a separately observed, non-overlapping mixed-DPI display')
+
+
 def require_display(window, display):
     require(window.monitor == display.monitor and window.dpi == display.dpi and display.contains(window.bounds),
             f'expected a live window entirely within {display}, observed {window}')
@@ -155,6 +164,25 @@ class DesktopWitness:
                 'could not place the fixture without activation')
 
 
+def decoy_identity(row):
+    return row['pid'], row['processStartTicks'], int(row['handle'])
+
+
+async def ready_flash_decoy(decoy, desktop):
+    async with asyncio.timeout(8):
+        while True:
+            _, row = await decoy.bracket()
+            if row.get('handle') and isinstance(row.get('pointer'), dict):
+                pid, birth, hwnd = decoy_identity(row)
+                pointer = row['pointer']
+                if (pid, birth, hwnd) == (pointer['pid'], pointer['processStartTicks'], int(pointer['hwnd'])) and (
+                    row['activationAllowed'] is True and int(pointer['foregroundHwnd']) == hwnd and
+                    desktop.owner(hwnd) == pid and desktop.foreground() == hwnd
+                ):
+                    return row
+            await asyncio.sleep(.05)
+
+
 async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topology=None):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong physical click fixture cell')
     recorder = Recorder(framework, side, 'primary')
@@ -178,15 +206,16 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topol
 
     if topology is not None:
         primary, secondary = topology
-        require(primary.monitor != secondary.monitor and primary.dpi != secondary.dpi and
-                secondary.bounds[0] >= primary.bounds[2] and secondary.bounds[0] >= 1024,
-                'the installed click needs a distinct DPI and a full primary-width monitor offset')
+        require_extended_pair(primary, secondary)
 
     with DesktopWitness() as desktop:
         for stealth in ((False,) if topology is not None else (True, False)):
             label = 'flash' if stealth else 'ordinary'
             root = directory / 'flash' if stealth else directory
             root.mkdir(exist_ok=True)
+            baseline = await ready_flash_decoy(decoy, desktop) if stealth else None
+            if baseline is not None:
+                witness_log(decoy_dir, 'flash/before-launch', baseline, next_request=wire.next_id)
             started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                                  'env': {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_ORACLE_DIR': str(root),
                                          'NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND': '1',
@@ -236,8 +265,10 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topol
             current = desktop.foreground()
             if topology is not None:
                 require(current in (own, cover), 'foreground left the two owned fixture windows')
-            elif stealth:
-                require(current == cover and other['activationAllowed'] is True, 'the prior foreign window did not own foreground and grant flash setup')
+            elif baseline is not None:
+                require(current == cover and other['activationAllowed'] is True and
+                        decoy_identity(other) == decoy_identity(baseline),
+                        'the original pre-launch foreground did not grant flash setup')
             else:
                 require(current != own, 'ordinary gesture did not need to activate the target')
             client, dpi = desktop.local(own, point)
@@ -262,7 +293,15 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topol
             positives.append({'mode': label, 'pid': pid, 'birth': before['processStartTicks'], 'hwnd': own,
                               'foregroundBefore': current, 'foregroundAfter': expected, 'point': point, 'dpi': dpi, 'packets': packets})
             if topology is not None:
-                require(desktop.display_sample(own) == target_display and desktop.display_sample(cover) == decoy_display,
+                target_after, decoy_after = desktop.display_sample(own), desktop.display_sample(cover)
+                placements = {
+                    'target': {'window': [pid, before['processStartTicks'], own],
+                               'before': target_display._asdict(), 'after': target_after._asdict()},
+                    'decoy': {'window': list(decoy_identity(other)),
+                              'before': decoy_display._asdict(), 'after': decoy_after._asdict()},
+                }
+                witness_log(directory, 'ordinary/offset-windows', placements, next_request=wire.next_id)
+                require(target_after == target_display and decoy_after == decoy_display,
                         'target or decoy left the independently observed display after delivery')
                 positives[-1]['displays'] = {'target': target_display._asdict(), 'decoy': decoy_display._asdict()}
                 recorder.record('tool:' + TOOL, 'one signed physical click reached the original secondary-display receiver',

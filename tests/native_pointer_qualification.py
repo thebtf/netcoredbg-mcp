@@ -113,16 +113,34 @@ def topology(root, stamp, offset):
     initial, during, final = (layout(info[key]) for key in ('before', 'during', 'after'))
     require(initial == final and during == layout(info['afterClick']) and len(during) == len(initial) + 1 and
             all(during.get(name) == display for name, display in initial.items()), 'live or restored display geometry differs')
-    monitors = list(during.values())
-    require(sum(primary is True for primary, *_ in monitors) == 1, 'missing unique primary display')
-    primary = next(display for display in monitors if display[0])
-    secondary = next(during[name] for name in during.keys() - initial.keys())
-    req = offset['call']['request']['params']['arguments']
-    target, other = offset['target'][0]['observation'], offset['decoy'][0]['observation']['pointer']
-    _, dpi, (left, top, right, bottom) = secondary
-    require(left <= req['x'] < right and top <= req['y'] < bottom and left >= primary[2][2] and
-            target['dpi'] == dpi != other['dpi'] == primary[1], 'the exact click was not on the admitted secondary display')
+    observations = {row['Name']: row for row in info['during']}
+    primaries = [name for name, (primary, *_) in during.items() if primary is True]
+    require(len(primaries) == 1 and primaries[0] in initial, 'missing original primary display')
+    secondary = next(iter(during.keys() - initial.keys()))
+    check_offset_placement(offset, *(replay.physical.Display.from_witness(observations[name])
+                                     for name in (primaries[0], secondary)))
     return {'path': 'raw/display-topology.json', 'sha256': sha256(path)}
+
+
+def check_offset_placement(offset, primary, secondary):
+    replay.physical.require_extended_pair(primary, secondary)
+    request = offset['call']['request']
+    point = request['params']['arguments']
+    target, other = offset['target'][0]['observation'], offset['decoy'][0]['observation']['pointer']
+    placement = offset['placement']
+    require(placement['nextRequest'] == request['id'] + 1, 'offset windows belong to another call')
+    for name, observed, display in (('target', target, secondary), ('decoy', other, primary)):
+        window = placement['observation'][name]
+        require(tuple(window['window']) == replay.lifetime(observed) and observed['dpi'] == display.dpi,
+                f'{name} placement is not the bracketed receiver')
+        moments = [replay.physical.Display(row['monitor'], row['dpi'], tuple(row['bounds']))
+                   for row in (window['before'], window['after'])]
+        for moment in moments:
+            replay.physical.require_display(moment, display)
+        require(moments[0] == moments[1], f'{name} window moved during the offset click')
+        if name == 'target':
+            x, y = point['x'], point['y']
+            require(moments[0].contains((x, y, x + 1, y + 1)), 'click was outside the witnessed secondary receiver')
 
 
 def checked_evidence(root, stamp, *, write):

@@ -7,7 +7,9 @@ from functools import partial
 from math import isclose, isfinite
 from time import get_clock_info, monotonic_ns
 
-from .native_physical_click_consumer import DesktopWitness, SIGNATURE, foreground_observer, require_no_delivery
+from .native_physical_click_consumer import (
+    SIGNATURE, DesktopWitness, decoy_identity, foreground_observer, ready_flash_decoy, require_no_delivery,
+)
 from .native_pointer_witness_check import command, delta
 from .native_window_discovery_consumer import (
     DecoyOracle, Oracle, Recorder, call, require, require_fresh_pair, wait_for_phase, witness_log,
@@ -177,6 +179,9 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 env['NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND'] = '1'
             if foreground_order_only:
                 env['NCD031_FOREGROUND_ORDER'] = '1'
+            baseline = await ready_flash_decoy(decoy, desktop) if stealth else None
+            if baseline is not None:
+                witness_log(decoy_dir, 'flash/before-launch', baseline, next_request=wire.next_id)
             started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                                  'env': env, 'pre_build': False, 'stop_at_entry': False, 'stealth_mode': stealth})
             require(not started.error and started.body.get('success') is True, 'could not start the owned click fixture')
@@ -224,8 +229,10 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 require(not desktop.left_down(), 'left button held before click')
                 if label == 'independent-child':
                     require(before['independentChildInterceptsParent'] is True, 'parent center did not hit the non-focusable child')
-                if stealth:
-                    require(foreground == cover and other['activationAllowed'] is True, 'foreign foreground could not grant flash setup')
+                if baseline is not None:
+                    require(foreground == cover and other['activationAllowed'] is True and
+                            decoy_identity(other) == decoy_identity(baseline),
+                            'the original pre-launch foreground did not grant flash setup')
                 if covered:
                     require(desktop.hit(point) == (cover, other['pid']), 'target point is not actually covered')
                 elif route != 'invoke':

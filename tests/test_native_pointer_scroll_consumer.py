@@ -36,6 +36,35 @@ def test_window_name_probe_requires_a_descendant_free_alias_of_the_original_root
             consumer.require_window_name_observation(reply, main, 42)
 
 
+def test_stealth_click_waits_for_the_live_decoy_before_start_debug(tmp_path, monkeypatch):
+    class StartObserved(Exception):
+        pass
+
+    samples = []
+    row = {'pid': 43, 'processStartTicks': '1600', 'handle': '88', 'activationAllowed': True,
+           'pointer': {'pid': 43, 'processStartTicks': '1600', 'hwnd': '88', 'foregroundHwnd': '88'}}
+
+    async def bracket(_):
+        samples.append(len(samples) + 1)
+        return samples[-1], row
+
+    async def call(_, tool, args):
+        assert tool == 'start_debug' and args['stealth_mode'] is True
+        assert samples == [1, 2]
+        raise StartObserved
+
+    desktop = SimpleNamespace(foreground=lambda: 77 if len(samples) == 1 else 88,
+                              owner=lambda _: 43)
+    monkeypatch.setattr(consumer, 'DesktopWitness', lambda: nullcontext(desktop))
+    monkeypatch.setattr(consumer.DecoyOracle, 'bracket', bracket)
+    monkeypatch.setattr(consumer, 'call', call)
+    decoy = tmp_path / 'decoy'
+    decoy.mkdir()
+    with pytest.raises(StartObserved):
+        asyncio.run(consumer.owned_click_journey(SimpleNamespace(next_id=3), tmp_path / 'fixture.exe',
+                                                tmp_path, decoy, 'wpf', 'candidate'))
+
+
 def test_remaining_click_starts_at_the_failed_compound_selector(tmp_path, monkeypatch):
     class FirstClick(Exception):
         pass

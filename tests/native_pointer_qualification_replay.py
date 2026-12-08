@@ -162,8 +162,8 @@ def records(cell, stage):
                           d0='ordinary/before', d1='ordinary/after')
             before = row['target'][0]['observation']
             other = row['decoy'][0]['observation']['pointer']
-            require(before['dpi'] != other['dpi'] and row['call']['request']['params']['arguments']['x'] >= 1024,
-                    'offset click lacks real unequal receiver DPI or extended coordinates')
+            require(before['dpi'] != other['dpi'], 'offset click lacks real unequal receiver DPI')
+            row['placement'] = selected(cell.target, ('ordinary/offset-windows',), row['call']['request']['id'] + 1)
             return [row]
         rows = [success(mark, coordinate_click) for mark in ('flash', 'ordinary')]
         for mark in ('covered', 'outside-virtual-desktop', 'stale-point'):
