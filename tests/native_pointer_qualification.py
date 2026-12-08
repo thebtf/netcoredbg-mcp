@@ -28,10 +28,8 @@ STAGES = {
     'scroll': ('scroll', partial(replay.scroll.journey, profile='primary', qualify=True)),
     'released-drag': ('owned-drag', replay.drag.journey),
 }
-# The selector click is captured after the restored mixed-DPI offset so its repeated
-# flash refusal cannot cost the base stages or the offset observation that precede it.
-DEFERRED = 'click'
-BASE_STAGES = tuple(stage for stage in STAGES if stage != DEFERRED)
+POST_RESTORE_CLICK = 'click'
+BASE_STAGES = tuple(stage for stage in STAGES if stage != POST_RESTORE_CLICK)
 
 
 def release_observations(root, archives=None):
@@ -342,8 +340,8 @@ def main():
         require(runtime.is_file(), 'installed fixture runtime was not staged')
         paths = (fixture, Path(stamp['installedHost']), Path(stamp['installedBridge']), debugger, runtime)
         if args.action == 'capture-click':
-            pointer_case, journey = STAGES[DEFERRED]
-            asyncio.run(capture_stage(root, workspace, stamp, DEFERRED, paths, journey, pointer_case))
+            pointer_case, journey = STAGES[POST_RESTORE_CLICK]
+            asyncio.run(capture_stage(root, workspace, stamp, POST_RESTORE_CLICK, paths, journey, pointer_case))
         else:
             displays = tuple(map(replay.physical.Display.from_witness, json.loads(os.environ['NCD031_LIVE_TOPOLOGY'])))
             asyncio.run(capture_stage(root, workspace, stamp, 'offset', paths,
