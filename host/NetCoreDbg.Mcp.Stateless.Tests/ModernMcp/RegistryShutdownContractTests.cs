@@ -3620,15 +3620,18 @@ public sealed class RegistryShutdownContractTests
     [InlineData("owner-before-classification")]
     [InlineData("replaced-before-classification")]
     [InlineData("owned-stop-before-ack")]
+    [InlineData("owned-stop-after-timeout")]
     public async Task LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody(string scenario)
     {
+        var lateStop = scenario == "owned-stop-after-timeout";
         var heldStop = scenario is "owner-before-classification" or "replaced-before-classification" or "owned-stop-before-ack";
-        var shouldRecord = scenario is "abandoned" or "owned-stop-before-ack";
+        var shouldRecord = lateStop || scenario is "abandoned" or "owned-stop-before-ack";
         var foreignContinue = scenario is "owner-handoff" or "owner-before-classification";
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
             LifecycleMode: "all-stop", StopReason: "entry",
             NextResponseMode: scenario switch
             {
+                "owned-stop-after-timeout" => "continue-ack-held-stop",
                 "owner-before-classification" => "continue-hold-breakpoint",
                 "replaced-before-classification" or "owned-stop-before-ack" => "continue-breakpoint-hold-ack",
                 _ => "continue-trace-twice",
@@ -3642,7 +3645,7 @@ public sealed class RegistryShutdownContractTests
         var previousTimeout = Environment.GetEnvironmentVariable(timeoutVariable);
         Environment.SetEnvironmentVariable(sourceVariable, source);
         Environment.SetEnvironmentVariable(timeoutVariable, "5");
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(lateStop ? 45 : 20));
         async Task<JsonObject> Call(string tool, JsonObject args, string caller = owner) =>
             Content(await harness.CallLegacyWithMetaAsync(tool, args, $"trace-custody-{Guid.NewGuid():N}", caller, deadline.Token));
         JsonObject Location(int line) => new() { ["file"] = source, ["line"] = line };
@@ -3675,14 +3678,30 @@ public sealed class RegistryShutdownContractTests
                 conditional["condition"] = "traceConditionHeldThenTrue";
                 Assert.False((bool?)(await Call("add_breakpoint", conditional))["data"]?["verified"]);
             }
-            else if (foreignContinue || scenario == "owned-stop-before-ack")
+            else if (lateStop || foreignContinue || scenario == "owned-stop-before-ack")
                 Assert.Null((await Call("add_breakpoint", Location(2)))["error"]);
             var launch = await Call("start_debug", new JsonObject { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true });
             Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
             await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
             var session = harness.LegacySessionId;
             var cursor = Assert.IsType<JsonObject>((await Call("mark_trace_cursor", new JsonObject()))["data"]?["cursor"]);
-            if (heldStop)
+            if (lateStop)
+            {
+                continuing = Call("continue_execution", new JsonObject());
+                await harness.Fixture.WaitForTranscriptKindAsync("continue-acknowledged", deadline.Token);
+                var timedOut = await continuing;
+                Assert.Null(timedOut["error"]);
+                Assert.True((bool?)timedOut["data"]?["timed_out"], timedOut.ToJsonString());
+                Assert.Equal("running", (string?)timedOut["data"]?["state"]);
+                harness.Fixture.ReleaseNextResponse();
+                await harness.Fixture.WaitForTranscriptKindAsync("continue-later-stop", deadline.Token);
+                while (((await Call("get_trace_delta", new JsonObject { ["cursor"] = cursor.DeepClone() }))["data"]?["entries"] as JsonArray)?.Count == 0)
+                    await Task.Delay(10, deadline.Token);
+                var transcript = await harness.Fixture.ReadTranscriptAsync();
+                Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "continue");
+                Assert.Single(transcript, static entry => entry.Kind == "request" && entry.Command == "evaluate");
+            }
+            else if (heldStop)
             {
                 if (foreignContinue) await harness.ExpireLegacyOwnerForTestAsync();
                 continuing = Call("continue_execution", new JsonObject(), foreignContinue ? other : owner);
@@ -3752,6 +3771,7 @@ public sealed class RegistryShutdownContractTests
         finally
         {
             if (heldStop) harness.Fixture.ReleaseContinueResponse();
+            if (lateStop) harness.Fixture.ReleaseNextResponse();
             harness.Fixture.ReleaseStackTraceResponse();
             if (continuing is not null) await Record.ExceptionAsync(async () => await continuing.WaitAsync(deadline.Token));
             await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "trace-custody-stop", harness.LegacyOwnerForTest() ?? owner);
