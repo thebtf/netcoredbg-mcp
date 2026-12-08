@@ -23,7 +23,8 @@ def test_observe_rejects_combined_console_and_smoke_before_creating_output(tmp_p
     assert not out.exists()
 
 
-def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection():
+@pytest.mark.parametrize("owner", [None, "owner-A"])
+def test_legacy_wire_separates_tool_selection_arguments_and_mux_owner(owner):
     class SnapshotWire(InspectionWire):
         def __init__(self):
             super().__init__(None)
@@ -38,8 +39,11 @@ def test_legacy_wire_keeps_a_public_name_argument_separate_from_tool_selection()
             return {"id": 1, "result": {"content": [{"type": "text", "text": '{"data":{"name":"before"}}'}]}}
 
     wire = SnapshotWire()
-    result = asyncio.run(wire.tool("before-snapshot", "create_snapshot", name="before"))
-    assert (wire.params, result) == ({"name": "create_snapshot", "arguments": {"name": "before"}}, {"data": {"name": "before"}})
+    result = asyncio.run(wire.tool("before-snapshot", "create_snapshot", name="before", mux_owner=owner))
+    expected = {"name": "create_snapshot", "arguments": {"name": "before"}}
+    if owner is not None:
+        expected["_meta"] = {"muxSessionId": owner}
+    assert (wire.params, result) == (expected, {"data": {"name": "before"}})
 
 
 @pytest.mark.parametrize(("field", "other"), [("nonce", "other-trial"), ("birthUnixTicks", 17_000_000_000_000_000), ("pid", 7002)])

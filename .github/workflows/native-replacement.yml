@@ -56,6 +56,7 @@ run-name: >-
       inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'qualification' && 'Native replacement / NCD-041' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors' && 'Live smoke cursors / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-cursor-ownership' && 'Cursor ownership / NCD-045' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-wait-contract' && 'Held wait contract / NCD-045' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-output-cursor' && 'Output cursor / NCD-045' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-diagnostic-cursor' && 'Diagnostic cursor / NCD-045' ||
@@ -200,6 +201,7 @@ on:
             smoke-package-operations,
             smoke-evidence-guidance,
             smoke-live-cursors,
+            smoke-cursor-ownership,
             smoke-wait-contract,
             smoke-output-cursor,
             smoke-diagnostic-cursor,
@@ -847,8 +849,8 @@ jobs:
           if-no-files-found: warn
 
   output-stock:
-    name: ${{ inputs.scope == 'smoke-live-cursors' && 'Installed live cursors' || inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight' || inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene' || inputs.scope == 'smoke-v1-launch' && 'Installed legacy smoke launch' || inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-launch-diagnostics' && 'Installed launch diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' && 'Diagnostic directory poll' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors' && inputs.mode == 'diagnostic') || (inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || (inputs.scope == 'smoke-output-phases' && inputs.mode != 'preflight') || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || ((inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-launch-diagnostics') && inputs.mode != 'preflight'))))
+    name: ${{ inputs.scope == 'smoke-cursor-ownership' && 'Installed cursor ownership' || inputs.scope == 'smoke-live-cursors' && 'Installed live cursors' || inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight' || inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene' || inputs.scope == 'smoke-v1-launch' && 'Installed legacy smoke launch' || inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-launch-diagnostics' && 'Installed launch diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' && 'Diagnostic directory poll' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && (inputs.scope == 'smoke-live-cursors' || inputs.scope == 'smoke-cursor-ownership') && inputs.mode == 'diagnostic') || (inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || (inputs.scope == 'smoke-output-phases' && inputs.mode != 'preflight') || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || ((inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-launch-diagnostics') && inputs.mode != 'preflight'))))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 14
     strategy:
@@ -874,6 +876,17 @@ jobs:
       - name: Observe live cursor paging on both installed peers without GUI
         if: inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors'
         run: python -B -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-live-cursors
+      - name: Observe the original owner, retired run, and replacement cleanup
+        if: inputs.card == 'NCD-045' && inputs.scope == 'smoke-cursor-ownership'
+        run: python -B -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-cursor-ownership
+      - name: Retain the package used by the installed owner control
+        if: always() && inputs.card == 'NCD-045' && inputs.scope == 'smoke-cursor-ownership'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-045-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          compression-level: 0
+          if-no-files-found: error
       - name: Observe stock output and checkpoint boundaries
         if: inputs.card == 'NCD-042'
         run: python -m tests.native_output_parity ${{ matrix.platform }}

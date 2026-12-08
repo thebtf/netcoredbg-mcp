@@ -20,6 +20,7 @@ from uuid import uuid4
 import psutil
 
 from . import native_smoke_cursor_observations as cursors
+from . import native_smoke_cursor_ownership as custody
 from .installed_reference_consumer import CLIENT, PROTOCOL
 from .native_inspection_runner import InspectionWire, data, top_fixture_frame
 from .native_install_journey import Family, private_env
@@ -39,7 +40,7 @@ V1_SCOPE = "smoke-v1-scope"
 V2_PREFLIGHT = "smoke-v2-preflight"
 DIRECTORY_POLL = "app-diagnostics-poll"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
-PRE_EOF_JOURNEYS = (cursors.JOURNEY, "smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, LAUNCH_DIAGNOSTICS, *PAIRED_MODES)
+PRE_EOF_JOURNEYS = (cursors.JOURNEY, custody.JOURNEY, "smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, LAUNCH_DIAGNOSTICS, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -1702,8 +1703,10 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
                    mode=None, diagnostic=False, neighbor_program=None):
     ids = count(1)
 
-    async def call(name, label=None, /, **args):
-        return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
+    owner = custody.OWNER if journey == custody.JOURNEY else None
+
+    async def call(name, label=None, /, *, mux_owner=owner, **args):
+        return await wire.tool(f"{next(ids)}:{label or name}", name, mux_owner=mux_owner, **args)
 
     if journey == DIRECTORY_POLL:
         return await exercise_directory_poll(call, workspace / "project", evidence)
@@ -1784,6 +1787,9 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
         before_out == [BEFORE, "NCD042 before barrier"] and before_err == ["NCD042 before stderr"],
         "Unexpected early output or category",
     )
+
+    if journey == custody.JOURNEY:
+        return await custody.exercise(call, family, program, workspace, evidence, target, ticks, nonce, wait_outputs, stop_output_fixture)
 
     if journey == cursors.JOURNEY:
         proof = await cursors.exercise_live_sources(call, program, workspace, evidence, nonce, pid,
@@ -2050,6 +2056,9 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
         and bool(family.current_adapters(str(adapter))) != directory_poll,
         f"{side}: output peers did not drain",
     )
+    if journey == custody.JOURNEY and fixture is not None:
+        await custody.require_retired_host_refusal(command, cwd, {**environment, "NETCOREDBG_PATH": str(adapter)},
+                                                  out, fixture["ownedCursor"])
     if side == "candidate":
         images = [Path(row["image"]) for row in cleanup["observed"] if row["image"]]
         require(
@@ -2060,6 +2069,9 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
 
 
 def capture_cells(platform, journey, *, diagnostic):
+    if journey == custody.JOURNEY:
+        require(not diagnostic, "Owner isolation uses the single native installed path")
+        return [("candidate", None)]
     if diagnostic:
         if platform == "windows-x64" and journey == BASELINE_LAUNCH:
             return [("candidate", "direct")]
@@ -2101,7 +2113,7 @@ async def prepare_smoke_inputs(root, inputs, platform, native, sdk):
 async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
     cells = capture_cells(platform, journey, diagnostic=diagnostic)
     directory_poll = journey == DIRECTORY_POLL
-    root, inputs = prepare(platform, None if directory_poll else FIXTURE)
+    root, inputs = prepare(platform, None if directory_poll else FIXTURE, qualification_zip=journey == custody.JOURNEY)
     evidence = root / "evidence"
     native, wheel, sdk = (Path(inputs[k]) for k in ("host", "reference", "buildSdk"))
     program, stock, digest = await prepare_smoke_inputs(root, inputs, platform, native, sdk)
@@ -2121,7 +2133,7 @@ async def capture(platform, journey="stock-output-boundary", *, diagnostic=False
             await observe(side, entry, adapter, env, cwd, out, program, journey, mode, diagnostic=diagnostic)
         except (ValueError, OSError) as exc:
             failures.append(f"{mode}: {exc}" if mode else str(exc))
-    card = "NCD-045" if journey == cursors.JOURNEY else "NCD-042" if journey == "stock-output-boundary" else "NCD-044"
+    card = "NCD-045" if journey in (cursors.JOURNEY, custody.JOURNEY) else "NCD-042" if journey == "stock-output-boundary" else "NCD-044"
     save(
         evidence / "summary.json",
         {"card": card,
