@@ -116,6 +116,53 @@ def staged_open():
     return frames, {"nextRequest": 7, "observation": opened}, {"nextRequest": 8, "observation": closed}, fixture
 
 
+@pytest.mark.parametrize("edit_changed", [False, True])
+def test_known_refusal_samples_the_untouched_picker_without_retry(staged_open, edit_changed):
+    frames, before, _, fixture = staged_open
+    error = "The session, process, main window, or the element resolved for this action changed before dispatch."
+    messages = [json.loads(frame["text"]) for frame in frames]
+    messages[11]["result"]["structuredContent"].update(
+        error=error, data={"input_status": "not_dispatched", "application_outcome": "not_attempted"})
+    requests = iter(zip(messages[2:12:2], messages[3:12:2], strict=True))
+    samples = []
+    original = {**before["observation"], "editStateHash": "a" * 64, "dialogDestroyed": False}
+
+    class Wire:
+        next_id = 3
+
+        async def call(self, method, params):
+            request, reply = next(requests)
+            assert (request["id"], request["method"], request["params"]) == (self.next_id, method, params)
+            self.next_id += 1
+            return {"request": request, "response": reply}
+
+        async def begin(self, method, params):
+            self.reply = (await self.call(method, params))["response"]
+            return self.reply["id"]
+
+        async def response(self, request_id):
+            assert request_id == self.reply["id"]
+            return self.reply
+
+    async def sample(wire, action, phase, label, **kwargs):
+        samples.append((wire.next_id, action, label))
+        assert "open" in phase
+        edit_hash = "b" * 64 if edit_changed and label == "prompt-open:after" else original["editStateHash"]
+        return {**original, "seq": len(samples), "editStateHash": edit_hash}
+
+    wire = Wire()
+    with pytest.raises(ValueError) as raised:
+        asyncio.run(literal_open.open_from_prompt(wire, SimpleNamespace(command=sample),
+                                                  state(fixture, required=("main",)), "a0" * 16))
+    assert str(raised.value) == error
+    notes = getattr(raised.value, "__notes__", [])
+    assert notes == (["Untouched picker was not proven: the refused call changed or accepted a live dialog"] if edit_changed else [])
+    assert samples == [(6, "open-file-dialog", "prompt-open:picker"),
+                       (7, "sample-file-dialog", "prompt-open:before"),
+                       (8, "sample-file-dialog", "prompt-open:after")]
+    assert next(requests, None) is None
+
+
 def replay_staged(frames, before, after, fixture):
     return replay(frames, before, after, state(fixture, required=("main",)))
 
@@ -240,9 +287,11 @@ def test_preexisting_parent_is_untouched_without_launch(local_capture, monkeypat
 
 
 @pytest.mark.parametrize("parent_removed", [True, False])
-def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatch, parent_removed):
+@pytest.mark.parametrize("known_refusal", [False, True])
+def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatch, parent_removed, known_refusal):
     target, output, args = local_capture
-    refusal = ValueError("Open submission unconfirmed")
+    refusal = (literal_open.LiteralOpenRefusal("The original action was refused before dispatch") if known_refusal
+               else ValueError("Open submission unconfirmed"))
     events = []
     file_identity = "12345678:0123456789abcdef"
 
@@ -270,9 +319,16 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
     async def refused(*args):
         raise refusal
 
-    async def capture(_side, _framework, paths, workspace, output, _proof, *, journey, **_kwargs):
+    receiver = SimpleNamespace(is_running=lambda: False)
+
+    async def capture(_side, _framework, paths, workspace, output, _proof, *, journey, after_stop, **_kwargs):
+        wire = SimpleNamespace(next_id=1, frames=[], process=SimpleNamespace(
+            returncode=None, stdin=SimpleNamespace(is_closing=lambda: False)))
         try:
-            await journey(SimpleNamespace(next_id=1), paths[0], workspace / "fixture", None, "wpf", "candidate")
+            owned = await journey(wire, paths[0], workspace / "fixture", None, "wpf", "candidate")
+            assert owned is receiver
+            wire.frames.append({"direction": "received", "text": "stop_debug response"})
+            await after_stop(wire, owned)
         finally:
             (output / "wpf-candidate-wire.json").write_text("[]", encoding="utf-8")
             events.append("peer retired")
@@ -297,6 +353,7 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
     monkeypatch.setattr(literal_open, "call", launched)
     monkeypatch.setattr(literal_open, "wait_for_phase", ready)
     monkeypatch.setattr(literal_open, "open_from_prompt", refused)
+    monkeypatch.setattr(literal_open.psutil, "Process", lambda pid: receiver if pid == 21 else pytest.fail("wrong receiver"))
     with pytest.raises(ValueError) as raised:
         asyncio.run(literal_open.capture_open(*args))
     assert raised.value is refusal
@@ -312,6 +369,7 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
         with pytest.raises(ValueError, match="retire only its own"):
             require_cleanup(cleanup, {"fileIdentity": file_identity})
     assert cleanup["pid"] == 21
+    assert cleanup["stopResponseFrameCount"] == (1 if known_refusal else None)
     assert (output / "wpf-candidate-wire.json").is_file()
     assert not (output / "literal-open-replay.json").exists()
 

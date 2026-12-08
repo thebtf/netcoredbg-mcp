@@ -117,7 +117,13 @@ def require_selected_open(answer):
             "the installed peer did not select the owned Open picker")
 
 
+class LiteralOpenRefusal(ValueError):
+    """The original MCP reply confirms that no Open input was dispatched."""
+
+
 async def open_from_prompt(wire, own, owner: FixtureState, nonce):
+    from .native_file_dialog_consumer import require_refused, unchanged_dialog
+
     step = prompt_step(await wire.call("prompts/get", PROMPT))
     debug = await call(wire, "get_debug_state")
     require(debug.error is None and debug.body.get("debuggeePid") == owner["pid"],
@@ -133,6 +139,22 @@ async def open_from_prompt(wire, own, owner: FixtureState, nonce):
             and all(before[key] == opened[key] for key in ("dialogHandle", "generation", "openSeq", "literalFileIdentity")),
             "the original Open picker changed before dispatch")
     answer = await call(wire, **step["params"])
+    if (error := answer.error) and (answer.body.get("input_status"), answer.body.get("application_outcome")) == (
+            "not_dispatched", "not_attempted"):
+        require_refused(answer)
+        refusal = LiteralOpenRefusal(error)
+        try:
+            after = await own.command(wire, "sample-file-dialog", ("open", "closed"), "prompt-open:after")
+            require_owned_open(after, owner, LITERAL_PATH)
+            unchanged_dialog(before, after)
+            require(next_before == answer.request["id"] and wire.next_id == next_before + 1
+                    and after["seq"] == before["seq"] + 1 and after.get("dialogDestroyed") is False
+                    and after["literalFileIdentity"] == before["literalFileIdentity"]
+                    and all(after.get(key) is None for key in ("returnedPath", "markerWritten", "literalReadSha256")),
+                    "the untouched picker sample did not bracket the original Open refusal")
+        except Exception as witness_error:
+            refusal.add_note(f"Untouched picker was not proven: {witness_error}")
+        raise refusal
     after = await own.command(wire, "sample-file-dialog", "closed", "prompt-open:after", retain_receiver_error=True)
     return {**step, **replay_effect(answer, {"observation": before, "nextRequest": next_before},
                                    {"observation": after, "nextRequest": wire.next_id}, owner, nonce=nonce)}
@@ -247,7 +269,10 @@ async def capture_open(source_sha, paths, workspace, output, proof):
     label = "wpf-candidate"
     cleanup: dict[str, object] = {"pid": None, "stopResponseFrameCount": None, "parentBefore": parent_before}
 
+    refusal = None
+
     async def journey(wire, program, directory, _decoy, _framework, _side):
+        nonlocal refusal
         require(program == fixture and directory == oracle and sha256(program) == program_hash,
                 "literal Open receiver bytes changed before launch")
         started = await call(wire, "start_debug", launch)
@@ -256,7 +281,10 @@ async def capture_open(source_sha, paths, workspace, output, proof):
         cleanup["pid"] = bound["pid"]
         own = DialogOracle(directory, "main", bound["pid"], bound["windows"]["main"]["hwnd"])
         own.birth = bound["started"]
-        await open_from_prompt(wire, own, bound, nonce)
+        try:
+            await open_from_prompt(wire, own, bound, nonce)
+        except LiteralOpenRefusal as error:
+            refusal = error
         return psutil.Process(bound["pid"])
 
     async def after_stop(wire, target):
@@ -273,6 +301,9 @@ async def capture_open(source_sha, paths, workspace, output, proof):
         await capture_side("candidate", "wpf", paths, workspace, output, proof, journey=journey,
                            tools=TOOLS, after_stop=after_stop)
     except BaseException as error:
+        if refusal is not None and isinstance(error, Exception):
+            capture_failure = refusal
+            raise refusal from error
         capture_failure = error
         raise
     finally:
@@ -282,9 +313,12 @@ async def capture_open(source_sha, paths, workspace, output, proof):
             try:
                 save(output / "literal-open-cleanup.json", cleanup)
             except OSError as error:
-                if capture_failure is None:
+                primary_failure = capture_failure or refusal
+                if primary_failure is None:
                     raise
-                capture_failure.add_note(f"Could not retain literal Open cleanup readback: {error}")
+                primary_failure.add_note(f"Could not retain literal Open cleanup readback: {error}")
+    if refusal is not None:
+        raise refusal
     stamp = load(output / "identity.json")
     processes = load(output / f"{label}-processes.json")
     frames = load(output / f"{label}-wire.json")
