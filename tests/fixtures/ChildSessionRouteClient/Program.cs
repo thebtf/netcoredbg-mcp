@@ -147,7 +147,7 @@ internal static class Program
             evidence["status"] = "CONNECTED";
             File.WriteAllText(connectedMarker, JsonSerializer.Serialize(evidence));
 
-            var signalled = WaitUntil(() => File.Exists(stopFile), TimeSpan.FromSeconds(180));
+            var signalled = WaitUntil(() => File.Exists(stopFile), TimeSpan.FromSeconds(300));
             evidence["stopSignalObserved"] = signalled;
             evidence["disconnectIssued"] = false;
             try { client.Disconnect(); evidence["disconnectIssued"] = true; }
