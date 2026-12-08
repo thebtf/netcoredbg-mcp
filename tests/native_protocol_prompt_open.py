@@ -12,6 +12,7 @@ from pathlib import Path, PureWindowsPath
 import psutil
 from zipfile import ZipFile
 
+from .native_literal_open_lease import LiteralOpenLease
 from .native_protocol_prompt_exception import console_text
 from .native_protocol_prompt_grid import PROMPT, TITLE
 from .native_provider_evidence import original_tool_pairs, require_single_lifetime
@@ -27,6 +28,8 @@ LITERAL_PATH = "C:/data/test.txt"
 OPEN_MARKER = "ncd-034-open-input"
 CELL = "literal-prompt-open"
 NONCE = "NATIVE_DISCOVERY_LITERAL_PROMPT_OPEN_NONCE"
+LEASE_IDENTITY = "NATIVE_DISCOVERY_LITERAL_PROMPT_OPEN_FILE_IDENTITY"
+FILE_IDENTITY = re.compile(r"[0-9a-f]{8}:[0-9a-f]{16}")
 TOOLS = ("start_debug", "get_debug_state", "ui_get_window_tree", "ui_switch_window", TOOL, "stop_debug")
 ROUTE = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch",
          "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_JOB": "parity",
@@ -96,12 +99,11 @@ def replay_effect(answer, before, after, owner: FixtureState, *, nonce=None):
     if nonce is not None:
         identity = opened.get("literalFileIdentity")
         digest = hashlib.sha256(marker.encode("utf-8")).hexdigest()
-        require(re.fullmatch(r"[0-9a-f]{8}:[0-9a-f]{16}", identity or "") is not None
+        require(isinstance(identity, str) and FILE_IDENTITY.fullmatch(identity) is not None
                 and closed.get("literalFileIdentity") == identity
-                and opened.get("literalParentCreated") is True and closed.get("literalParentCreated") is True
                 and opened.get("literalReadSha256") is None and closed.get("literalReadSha256") == digest,
                 "the original file identity or receiver byte digest did not match")
-        result.update(fileIdentity=identity, markerSha256=digest, parentCreated=opened["literalParentCreated"])
+        result.update(fileIdentity=identity, markerSha256=digest)
     return result
 
 
@@ -213,9 +215,12 @@ def path_status(path):
 
 
 def require_cleanup(cleanup, facts):
-    require(facts["parentCreated"] is True and not cleanup.get("readbackError")
+    parent, file = cleanup.get("parentIdentity"), cleanup.get("fileIdentity")
+    require(all(isinstance(value, str) and FILE_IDENTITY.fullmatch(value) for value in (parent, file))
+            and parent != file and parent[:8] == file[:8] and file == facts.get("fileIdentity")
+            and cleanup.get("closeOrder") == ["file", "parent"] and not cleanup.get("readbackError")
             and all(key in cleanup and cleanup[key] is None for key in ("parentBefore", "parentAfter", "fileAfter")),
-            "literal Open did not retire only its own file and parent")
+            "literal Open did not retire only its own file and parent in order")
 
 
 async def capture_open(source_sha, paths, workspace, output, proof):
@@ -231,21 +236,20 @@ async def capture_open(source_sha, paths, workspace, output, proof):
             "literal Open capture paths must belong to the exact hosted run")
     require(bridge.is_file(), "literal Open requires the installed primary provider")
     target_path = Path(LITERAL_PATH)
-    require(path_status(target_path.parent) is None, "literal Open refuses a preexisting parent")
+    parent_before = path_status(target_path.parent)
+    require(parent_before is None, "literal Open refuses a preexisting parent")
+    lease = LiteralOpenLease(target_path)
     nonce = secrets.token_hex(16)
     program_hash = sha256(fixture)
     oracle = workspace / "fixture"
     launch = {"program": str(fixture), "cwd": str(fixture.parent), "pre_build": False, "stop_at_entry": False,
               "env": {**PROFILE, **ROUTE, **runner_env, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}
     label = "wpf-candidate"
-    launch_attempted = False
-    cleanup: dict[str, object] = {"pid": None, "stopResponseFrameCount": None, "parentBefore": None}
+    cleanup: dict[str, object] = {"pid": None, "stopResponseFrameCount": None, "parentBefore": parent_before}
 
     async def journey(wire, program, directory, _decoy, _framework, _side):
-        nonlocal launch_attempted
         require(program == fixture and directory == oracle and sha256(program) == program_hash,
                 "literal Open receiver bytes changed before launch")
-        launch_attempted = True
         started = await call(wire, "start_debug", launch)
         require(not started.error and started.body.get("success") is True, "the original WPF receiver did not start")
         bound = await wait_for_phase(Oracle(directory), "main", required=("main",), next_request=wire.next_id)
@@ -264,22 +268,17 @@ async def capture_open(source_sha, paths, workspace, output, proof):
 
     capture_failure = None
     try:
+        lease.provision(f"ncd-043-literal-open:{nonce}".encode("utf-8"), cleanup)
+        launch["env"][LEASE_IDENTITY] = cleanup["fileIdentity"]
         await capture_side("candidate", "wpf", paths, workspace, output, proof, journey=journey,
                            tools=TOOLS, after_stop=after_stop)
     except BaseException as error:
         capture_failure = error
         raise
     finally:
-        if launch_attempted:
-            # capture_side has finished process teardown and retained the wire, even on refusal.
-            try:
-                parent_after = cleanup["parentAfter"] = path_status(target_path.parent)
-                if parent_after is None:
-                    cleanup["fileAfter"] = None
-                else:
-                    cleanup["readbackError"] = "parent still exists; descendant not inspected"
-            except OSError as error:
-                cleanup["readbackError"] = f"{type(error).__name__}: {error}"
+        if lease.parent is not None:
+            # Keep custody past capture_side's bounded process retirement, including MCP EOF.
+            lease.retire(path_status, cleanup)
             try:
                 save(output / "literal-open-cleanup.json", cleanup)
             except OSError as error:
@@ -340,6 +339,8 @@ def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_h
     require(cleanup["pid"] == pid and stop_frame["direction"] == "received"
             and json.loads(stop_frame["text"]) == stop["response"], "marker cleanup did not follow the original stop")
     require_cleanup(cleanup, facts)
+    require(launch["env"].get(LEASE_IDENTITY) == facts["fileIdentity"],
+            "the receiver did not read the exact file provisioned before launch")
     return {**facts, "stopRequestId": stop["request"]["id"], "receiverPid": pid, "fixtureSha256": program_hash}
 
 

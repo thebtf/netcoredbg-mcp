@@ -6,39 +6,26 @@ using Microsoft.Win32.SafeHandles;
 
 namespace ProviderAttachFixture;
 
-internal sealed class LiteralPromptOpenFile : IDisposable
+internal sealed class LiteralPromptOpenFile
 {
     internal const string Path = @"C:\data\test.txt";
-    internal const string DirectoryPath = @"C:\data";
     internal const string NonceVariable = "NATIVE_DISCOVERY_LITERAL_PROMPT_OPEN_NONCE";
-    private const uint DirectoryHandleFlags = 0x02000000 | 0x00200000;
+    private const string IdentityVariable = "NATIVE_DISCOVERY_LITERAL_PROMPT_OPEN_FILE_IDENTITY";
     private const uint ReadAttributes = 0x80;
-    private const uint Synchronize = 0x00100000;
-    private const uint Delete = 0x00010000;
-    private const uint FileTraverse = 0x20;
-    private const uint SynchronousNonAlert = 0x20;
-    private const uint DirectoryFile = 1;
-    private const uint NonDirectoryFile = 0x40;
-    private const uint DeleteOnClose = 0x1000;
+    private const uint OpenExisting = 3;
     private const uint OpenReparsePoint = 0x00200000;
-    private const uint FileCreate = 2;
+    private const FileShare ReaderShare = FileShare.Read | FileShare.Write | FileShare.Delete;
 
-    private readonly SafeFileHandle _directory;
-    private readonly FileStream _file;
     private readonly byte[] _expected;
-    internal bool ParentCreated => true;
     internal string Identity { get; }
 
-    private LiteralPromptOpenFile(SafeFileHandle directory, FileStream file, byte[] expected)
+    private LiteralPromptOpenFile(string identity, byte[] expected)
     {
-        _directory = directory;
-        _file = file;
+        Identity = identity;
         _expected = expected;
-        Identity = ReadIdentity(file.SafeFileHandle, directory: false);
-        ValidatePath(Path);
     }
 
-    internal static LiteralPromptOpenFile Create(string nonce, string scratch)
+    internal static LiteralPromptOpenFile Attach(string nonce, string scratch)
     {
         if (!Environment.Is64BitProcess || !Environment.UserInteractive ||
             !HasEnvironment("GITHUB_ACTIONS", "true") || !HasEnvironment("GITHUB_EVENT_NAME", "workflow_dispatch") ||
@@ -55,52 +42,17 @@ internal sealed class LiteralPromptOpenFile : IDisposable
                 StringComparison.OrdinalIgnoreCase))
             throw new IOException("The literal Open fixture requires the isolated NCD-043 primary Windows job.");
 
-        using var root = CreateFileW(@"C:\", ReadAttributes | FileTraverse, FileShare.Read | FileShare.Write,
-            IntPtr.Zero, 3, DirectoryHandleFlags, IntPtr.Zero);
-        _ = ReadIdentity(root, directory: true);
-        var status = OpenRelative(root, "data", ReadAttributes | FileTraverse | Synchronize | Delete,
-            FileCreate, DirectoryFile | DeleteOnClose, out var directory);
-
-        FileStream? file = null;
-        try
-        {
-            if (status != 0)
-                throw new IOException($"Cannot exclusively create the literal Open parent: 0x{status:x8}.");
-            var parentIdentity = ReadIdentity(directory, directory: true);
-            using var byPath = CreateFileW(DirectoryPath, ReadAttributes, FileShare.Read | FileShare.Write | FileShare.Delete,
-                IntPtr.Zero, 3, DirectoryHandleFlags, IntPtr.Zero);
-            if (ReadIdentity(byPath, directory: true) != parentIdentity)
-                throw new IOException("The literal Open parent changed.");
-
-            // The handle owns deletion of the exact newly created file, never of a name reopened for cleanup.
-            var fileStatus = OpenRelative(directory, "test.txt", 0xc0000000u | Synchronize | Delete, FileCreate,
-                NonDirectoryFile | DeleteOnClose, out var input);
-            if (fileStatus != 0)
-            {
-                input.Dispose();
-                throw new IOException($"Cannot exclusively create the literal input: 0x{fileStatus:x8}.");
-            }
-            try { file = new FileStream(input, FileAccess.ReadWrite); }
-            catch { input.Dispose(); throw; }
-            var expected = Encoding.UTF8.GetBytes($"ncd-043-literal-open:{nonce}");
-            file.Write(expected);
-            file.Flush();
-            return new LiteralPromptOpenFile(directory, file, expected);
-        }
-        catch
-        {
-            file?.Dispose();
-            directory.Dispose();
-            throw;
-        }
+        var identity = ProbeIdentity();
+        if (!HasEnvironment(IdentityVariable, identity))
+            throw new IOException("The literal Open input did not match the runner's lease.");
+        return new LiteralPromptOpenFile(identity, Encoding.UTF8.GetBytes($"ncd-043-literal-open:{nonce}"));
     }
 
     internal (string Marker, string Sha256) Read(string acceptedPath)
     {
-        using var returnedFile = new FileStream(acceptedPath, FileMode.Open, FileAccess.Read,
-            FileShare.Read | FileShare.Write | FileShare.Delete);
-        if (ReadIdentity(returnedFile.SafeFileHandle, directory: false) != Identity)
-            throw new IOException("Open did not return the held input file.");
+        using var returnedFile = new FileStream(acceptedPath, FileMode.Open, FileAccess.Read, ReaderShare);
+        if (ReadIdentity(returnedFile.SafeFileHandle) != Identity)
+            throw new IOException("Open did not return the leased input file.");
         var bytes = new byte[_expected.Length];
         returnedFile.ReadExactly(bytes);
         if (!bytes.AsSpan().SequenceEqual(_expected) || returnedFile.ReadByte() != -1)
@@ -108,68 +60,29 @@ internal sealed class LiteralPromptOpenFile : IDisposable
         return (Encoding.UTF8.GetString(bytes), Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
     }
 
-    internal void ValidatePath(string path)
+    internal void ValidatePath()
     {
-        using var probe = CreateFileW(path, ReadAttributes, FileShare.Read | FileShare.Write | FileShare.Delete,
-            IntPtr.Zero, 3, DirectoryHandleFlags, IntPtr.Zero);
-        if (ReadIdentity(probe, directory: false) != Identity)
-            throw new IOException("The held literal Open input no longer owns its name.");
+        if (ProbeIdentity() != Identity)
+            throw new IOException("The leased literal Open input no longer owns its name.");
     }
 
-    public void Dispose()
+    private static string ProbeIdentity()
     {
-        _file.Dispose();
-        _directory.Dispose();
+        using var probe = CreateFileW(Path, ReadAttributes, ReaderShare, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+        return ReadIdentity(probe);
     }
 
     private static bool HasEnvironment(string name, string value) => Environment.GetEnvironmentVariable(name) == value;
 
-    private static string ReadIdentity(SafeFileHandle handle, bool directory)
+    private static string ReadIdentity(SafeFileHandle handle)
     {
         if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info) ||
-            (info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Attributes.HasFlag(FileAttributes.Directory) != directory ||
-            (info.IndexHigh == 0 && info.IndexLow == 0) || (!directory && info.Links != 1))
-            throw new IOException("The literal Open path is not an ordinary pinned filesystem object.");
+            (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 ||
+            (info.IndexHigh == 0 && info.IndexLow == 0) || info.Links != 1)
+            throw new IOException("The literal Open path is not an ordinary pinned file.");
         return $"{info.Volume:x8}:{info.IndexHigh:x8}{info.IndexLow:x8}";
     }
 
-    private static int OpenRelative(SafeFileHandle parent, string component, uint access, uint disposition,
-        uint options, out SafeFileHandle result)
-    {
-        var name = Marshal.StringToHGlobalUni(component);
-        var unicode = Marshal.AllocHGlobal(Marshal.SizeOf<UnicodeString>());
-        try
-        {
-            var size = checked((ushort)(component.Length * 2));
-            Marshal.StructureToPtr(new UnicodeString { Length = size, MaximumLength = (ushort)(size + 2), Buffer = name },
-                unicode, false);
-            var attributes = new ObjectAttributes
-            {
-                Length = Marshal.SizeOf<ObjectAttributes>(), Root = parent.DangerousGetHandle(), Name = unicode, Attributes = 0x40,
-            };
-            return NtCreateFile(out result, access, ref attributes, out _, IntPtr.Zero, 0, FileShare.Read, disposition,
-                OpenReparsePoint | SynchronousNonAlert | options, IntPtr.Zero, 0);
-        }
-        finally
-        {
-            GC.KeepAlive(parent);
-            Marshal.FreeHGlobal(unicode);
-            Marshal.FreeHGlobal(name);
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct UnicodeString { internal ushort Length, MaximumLength; internal IntPtr Buffer; }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ObjectAttributes
-    {
-        internal int Length;
-        internal IntPtr Root, Name;
-        internal uint Attributes;
-        internal IntPtr SecurityDescriptor, SecurityQualityOfService;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IoStatusBlock { internal IntPtr Status; internal UIntPtr Information; }
     [StructLayout(LayoutKind.Sequential)]
     private struct FileInformation
     {
@@ -178,10 +91,6 @@ internal sealed class LiteralPromptOpenFile : IDisposable
         internal uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
     }
 
-    [DllImport("ntdll.dll")]
-    private static extern int NtCreateFile(out SafeFileHandle file, uint access, ref ObjectAttributes attributes,
-        out IoStatusBlock status, IntPtr size, uint fileAttributes, FileShare share, uint disposition, uint options,
-        IntPtr extendedAttributes, uint extendedAttributesLength);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
         IntPtr security, uint disposition, uint flags, IntPtr template);

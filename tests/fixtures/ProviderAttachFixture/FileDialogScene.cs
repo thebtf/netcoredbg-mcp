@@ -99,7 +99,7 @@ internal sealed class FileDialogScene
             using var initial = new FileStream(Path.Combine(_directory, FileDialogContract.InitialFile),
                 FileMode.CreateNew, FileAccess.Write, FileShare.Read);
             if (!decoy && Environment.GetEnvironmentVariable(LiteralPromptOpenFile.NonceVariable) is { } nonce)
-                _literalInput = LiteralPromptOpenFile.Create(nonce, scratch);
+                _literalInput = LiteralPromptOpenFile.Attach(nonce, scratch);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -122,7 +122,6 @@ internal sealed class FileDialogScene
     private void Stop()
     {
         _timer.Stop();
-        _literalInput?.Dispose();
         _input?.Dispose();
         _alternateOwner?.Close();
         _afterStop?.Invoke();
@@ -250,7 +249,7 @@ internal sealed class FileDialogScene
             dialog.InitialDirectory = _directory;
             dialog.DefaultDirectory = _directory;
             if (_useLiteralInput)
-                _literalInput!.ValidatePath(LiteralPromptOpenFile.Path);
+                _literalInput!.ValidatePath();
             else
                 dialog.RootDirectory = _directory;
             dialog.FileName = FileDialogContract.InitialFile;
@@ -455,7 +454,6 @@ internal sealed class FileDialogScene
         if (_useLiteralInput)
         {
             observation["literalFileIdentity"] = _literalInput!.Identity;
-            observation["literalParentCreated"] = _literalInput.ParentCreated;
             observation["literalReadSha256"] = _literalInputSha256;
         }
         if (_alternateOwner is not null)

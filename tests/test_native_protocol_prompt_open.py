@@ -9,7 +9,7 @@ from zipfile import ZipFile
 import pytest
 
 from . import native_protocol_prompt_open as literal_open
-from .native_protocol_prompt_open import CELL, NONCE, ROUTE, TOOLS, replay, replay_archives, require_cleanup, require_literal_runner
+from .native_protocol_prompt_open import CELL, LEASE_IDENTITY, NONCE, ROUTE, TOOLS, replay, replay_archives, require_cleanup, require_literal_runner
 from . import native_window_discovery_runner as runner
 from .native_window_read_pair import candidate_reference_frameworks
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Oracle, state, wait_for_phase
@@ -109,7 +109,7 @@ def staged_open():
     opened = {"schemaVersion": 1, "pid": 21, "processStartTicks": birth, "ownerHandle": "1001", "dialogHandle": "1002",
               "generation": 1, "openSeq": 1, "seq": 2, "phase": "open", "title": "Discovery File Dialog", "role": "main",
               "kind": "open", "dialogVisible": True, "expectedPath": path, "fileOkCount": 0, "dialogResult": None,
-              "literalFileIdentity": "12345678:0123456789abcdef", "literalParentCreated": True}
+              "literalFileIdentity": "12345678:0123456789abcdef"}
     closed = {**opened, "seq": 3, "phase": "closed", "dialogVisible": False, "dialogDestroyed": True, "dialogResult": True,
               "outcome": "accepted", "fileOkCount": 1, "acceptedPath": path, "returnedPath": path, "markerRead": effect,
               "literalReadSha256": hashlib.sha256(effect.encode()).hexdigest()}
@@ -156,7 +156,6 @@ def test_rejects_changed_public_render_or_action(staged_open, frame, change, rea
     (2, "markerRead", "ncd-034-open-input", "read the independent marker"),
     (2, "fileOkCount", 2, "exactly one acceptance"),
     (2, "literalFileIdentity", "12345678:0123456789abcdee", "file identity or receiver byte digest"),
-    (2, "literalParentCreated", False, "file identity or receiver byte digest"),
     (2, "literalReadSha256", "0" * 64, "file identity or receiver byte digest"),
 ])
 def test_rejects_absent_or_misdirected_receiver_effect(staged_open, sample, field, change, reason):
@@ -187,14 +186,15 @@ def test_literal_open_cannot_select_a_reference_or_fallback_peer():
 
 def test_open_retires_only_its_own_input_and_parent():
     previous = {"volume": 1, "fileId": 52, "attributes": 16}
-    created = {"parentBefore": None, "parentAfter": None, "fileAfter": None}
-    require_cleanup(created, {"parentCreated": True})
-    for proof, created_here in ((created, False),
-                                ({**created, "parentBefore": previous, "parentAfter": previous}, False),
-                                ({**created, "fileAfter": {"fileId": 67}}, True),
-                                ({**created, "parentAfter": previous}, True)):
+    file = "12345678:0123456789abcdef"
+    created = {"parentIdentity": "12345678:0123456789abcdee", "fileIdentity": file,
+               "parentBefore": None, "parentAfter": None, "fileAfter": None, "closeOrder": ["file", "parent"]}
+    require_cleanup(created, {"fileIdentity": file})
+    for changes in ({"fileIdentity": "12345678:0123456789abcdec"}, {"parentIdentity": None},
+                    {"parentBefore": previous}, {"fileAfter": {"fileId": 67}}, {"parentAfter": previous},
+                    {"closeOrder": ["parent", "file"]}, {"readbackError": "foreign parent"}):
         with pytest.raises(ValueError, match="retire only its own"):
-            require_cleanup(proof, {"parentCreated": created_here})
+            require_cleanup({**created, **changes}, {"fileIdentity": file})
 
 
 @pytest.fixture
@@ -243,11 +243,25 @@ def test_preexisting_parent_is_untouched_without_launch(local_capture, monkeypat
 def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatch, parent_removed):
     target, output, args = local_capture
     refusal = ValueError("Open submission unconfirmed")
+    events = []
+    file_identity = "12345678:0123456789abcdef"
 
-    async def launched(_wire, tool, _args):
+    class Lease(literal_open.LiteralOpenLease):
+        def __init__(self, path):
+            self.path, self.parent, self.file = path, None, None
+
+        def provision(self, marker, receipt):
+            self.parent, self.file = "original-parent", "original-file"
+            receipt.update(parentIdentity="12345678:0123456789abcdee", fileIdentity=file_identity)
+            events.append(("provision", marker))
+
+        def _close_handle(self, handle):
+            events.append(handle)
+
+    async def launched(_wire, tool, launch):
         assert tool == "start_debug"
-        target.parent.mkdir()
-        target.write_bytes(b"owned marker")
+        assert events == [("provision", f"ncd-043-literal-open:{launch['env'][NONCE]}".encode())]
+        assert launch["env"][LEASE_IDENTITY] == file_identity
         return SimpleNamespace(error=None, body={"success": True})
 
     async def ready(*args, **kwargs):
@@ -260,16 +274,22 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
         try:
             await journey(SimpleNamespace(next_id=1), paths[0], workspace / "fixture", None, "wpf", "candidate")
         finally:
-            target.unlink()
-            if parent_removed:
-                target.parent.rmdir()
             (output / "wpf-candidate-wire.json").write_text("[]", encoding="utf-8")
+            events.append("peer retired")
 
-    def inspect_parent(path):
-        assert path == target.parent, "teardown must not descend after observing the parent"
-        return {"attributes": 16} if path.exists() else None
+    def inspect(path):
+        if not events:
+            assert path == target.parent
+            return None
+        if path == target:
+            assert events[-2:] == ["peer retired", "original-file"]
+            return None
+        assert path == target.parent and events[-2:] == ["original-file", "original-parent"]
+        return None if parent_removed else {"attributes": 0x410, "fileId": 72}
 
-    monkeypatch.setattr(literal_open, "path_status", inspect_parent)
+    monkeypatch.setattr(literal_open, "path_status", inspect)
+    monkeypatch.setattr(literal_open, "LiteralOpenLease", Lease)
+    monkeypatch.setattr("tests.native_literal_open_lease.time", SimpleNamespace(monotonic=iter((0, 4)).__next__))
     monkeypatch.setattr(literal_open, "capture_side", capture)
     monkeypatch.setattr(literal_open, "call", launched)
     monkeypatch.setattr(literal_open, "wait_for_phase", ready)
@@ -278,16 +298,52 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
         asyncio.run(literal_open.capture_open(*args))
     assert raised.value is refusal
     cleanup = json.loads((output / "literal-open-cleanup.json").read_text(encoding="utf-8"))
+    assert events[-3:] == ["peer retired", "original-file", "original-parent"]
+    assert cleanup["fileAfter"] is None and cleanup["closeOrder"] == ["file", "parent"]
     if parent_removed:
-        assert cleanup["fileAfter"] is None
-        assert "readbackError" not in cleanup
+        require_cleanup(cleanup, {"fileIdentity": file_identity})
     else:
-        assert "fileAfter" not in cleanup
-        assert cleanup["readbackError"]
-    assert (cleanup["parentAfter"] is None) is parent_removed
+        assert cleanup["parentAfter"]["fileId"] == 72
+        assert "parent still exists" in cleanup["readbackError"]
+        with pytest.raises(ValueError, match="retire only its own"):
+            require_cleanup(cleanup, {"fileIdentity": file_identity})
     assert cleanup["pid"] == 21
     assert (output / "wpf-candidate-wire.json").is_file()
     assert not (output / "literal-open-replay.json").exists()
+
+
+def test_partial_lease_retires_original_parent_without_launch(local_capture, monkeypatch):
+    target, output, args = local_capture
+    closed = []
+
+    class PartialLease(literal_open.LiteralOpenLease):
+        def __init__(self, path):
+            self.path, self.parent, self.file = path, None, None
+
+        def provision(self, marker, receipt):
+            self.parent = "original-parent"
+            receipt["parentIdentity"] = "12345678:0123456789abcdee"
+            raise OSError("exclusive child creation failed")
+
+        def _close_handle(self, handle):
+            closed.append(handle)
+
+    def inspect(path):
+        assert path == target.parent
+        return None
+
+    async def unexpected_launch(*args, **kwargs):
+        pytest.fail("started the peer without a fully provisioned lease")
+
+    monkeypatch.setattr(literal_open, "path_status", inspect)
+    monkeypatch.setattr(literal_open, "LiteralOpenLease", PartialLease)
+    monkeypatch.setattr(literal_open, "capture_side", unexpected_launch)
+    with pytest.raises(OSError, match="exclusive child creation failed"):
+        asyncio.run(literal_open.capture_open(*args))
+    assert closed == ["original-parent"]
+    cleanup = json.loads((output / "literal-open-cleanup.json").read_bytes())
+    assert cleanup["closeOrder"] == ["parent"] and cleanup["parentAfter"] is None
+    assert "fileAfter" not in cleanup and cleanup["pid"] is None
 
 
 def test_process_retirement_keeps_the_journey_failure(monkeypatch, tmp_path):
@@ -362,11 +418,14 @@ def test_archived_open_binds_package_attempt_and_original_receiver(staged_open, 
     launch.update(program=str(root / fixture_path), cwd=str((root / fixture_path).parent), pre_build=False, stop_at_entry=False)
     launch["env"].update(ROUTE, NATIVE_DISCOVERY_FILE_DIALOGS="1", RUNNER_TEMP=str(root.parent), GITHUB_RUN_ID="41",
                          GITHUB_RUN_ATTEMPT="2", NATIVE_DISCOVERY_ORACLE_DIR=str(root / "installed-read/primary-wpf-candidate/fixture"))
+    launch["env"][LEASE_IDENTITY] = before["observation"]["literalFileIdentity"]
     frames[0]["text"] = json.dumps(initial)
     witnesses = [{"label": "main", "observation": receiver},
                  {"label": "prompt-open:picker", "observation": {**before["observation"], "seq": 1}},
                  {**before, "label": "prompt-open:before"}, {**after, "label": "prompt-open:after"}]
-    cleanup = {"pid": 21, "stopResponseFrameCount": len(frames), "parentBefore": None, "parentAfter": None, "fileAfter": None}
+    cleanup = {"pid": 21, "stopResponseFrameCount": len(frames), "parentBefore": None, "parentAfter": None, "fileAfter": None,
+               "closeOrder": ["file", "parent"], "fileIdentity": launch["env"][LEASE_IDENTITY],
+               "parentIdentity": "12345678:0123456789abcdee"}
     exit_ = {"exit_code": 0, "forced": False, "remaining_observed_processes": 0}
     processes = {"decoy": {**exit_, "pid": 22}, "peer": {**exit_, "pid": 11,
         "images": list(map(str, (native_host, bridge, runtime, debugger))), "inventory": [
@@ -415,6 +474,13 @@ def test_archived_open_binds_package_attempt_and_original_receiver(staged_open, 
         verify(diagnostic_sha256="0" * 64)
     with pytest.raises(ValueError, match="different sources or attempts"):
         verify(attempt=1)
+    launch["env"][LEASE_IDENTITY] = "12345678:0123456789abcdec"
+    frames[0]["text"] = json.dumps(initial)
+    write_diagnostic()
+    with pytest.raises(ValueError, match="exact file provisioned before launch"):
+        verify()
+    launch["env"][LEASE_IDENTITY] = cleanup["fileIdentity"]
+    frames[0]["text"] = json.dumps(initial)
     processes["peer"]["inventory"][-1]["parent"] = 11
     write_diagnostic()
     with pytest.raises(ValueError, match="stock adapter"):
