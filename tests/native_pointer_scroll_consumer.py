@@ -266,6 +266,8 @@ async def owned_click_journey(wire, fixture, directory, decoy_dir, framework, si
                 if label == 'selected-window-name' and reply.error:
                     route = None
                 if route:
+                    if reply.error:
+                        await foreign(label + '/after')
                     require(not reply.error, f'{label}: {reply.error}')
                     async with asyncio.timeout(3):
                         while after[counter] == before[counter]:

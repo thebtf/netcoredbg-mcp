@@ -158,7 +158,8 @@ internal static class NativeOwnedPointer
                 GetWindowRect(Window, out var bounds) && bounds == WindowBounds && Uncovered(Window, Point) &&
                 OwnedHit(Window, Pid, Point) == Receiver && GetAsyncKeyState(1) >= 0;
             bool InFront() => GetForegroundWindow() == Window && IsOwnedRoot(Window, Pid);
-            if (!stillResolves() || !NativeReceiverCurrent()) return Failed();
+            if (!stillResolves()) return Failed("The click selector or point changed before foreground preparation.");
+            if (!NativeReceiverCurrent()) return Failed("The original physical receiver could not be verified before foreground preparation.");
             var foreground = GetForegroundWindow();
             using var prior = stealth ? ForegroundPin.TryCapture(foreground) : null;
             if (stealth && prior is null) return Failed("The previous foreground window could not be pinned; no click was dispatched.");
@@ -174,7 +175,7 @@ internal static class NativeOwnedPointer
             return (string?)result["status"] switch
             {
                 "complete" => new JsonObject { ["status"] = "unknown" },
-                "failed" => Failed("The physical click was not dispatched and the prior foreground could not be confirmed."),
+                "failed" => Failed($"{(string?)result["message"]} The prior foreground could not be confirmed."),
                 _ => result,
             };
 
@@ -182,15 +183,22 @@ internal static class NativeOwnedPointer
             {
                 if (foreground != Window)
                 {
-                    if (!stealth && !mayActivate) return Failed();
+                    if (!stealth && !mayActivate) return Failed("The original physical receiver is not in the foreground.");
                     restoreNeeded = Activate(Window, foreground, attach: !stealth, () => NativeReceiverCurrent() &&
                         GetForegroundWindow() == foreground && prior?.IsCurrentForeground() != false);
-                    if (!restoreNeeded) return Failed();
+                    if (!restoreNeeded) return Failed("The physical click lost foreground or receiver authority before requesting activation.");
                     var settle = Stopwatch.StartNew();
                     while (GetForegroundWindow() == foreground && NativeReceiverCurrent() && settle.ElapsedMilliseconds < 750)
                         Thread.Sleep(10);
                 }
-                if (!InFront() || !stillResolves() || !NativeReceiverCurrent() || !SetPhysicalCursorPos(Point.X, Point.Y)) return Failed();
+                var active = GetForegroundWindow();
+                if (active != Window) return Failed(active == 0
+                    ? "Windows reported no foreground window before physical click movement."
+                    : active == foreground ? "The previous window was still foreground at the physical click check."
+                    : "An unexpected window was foreground at the physical click check.");
+                if (!IsOwnedRoot(Window, Pid) || !stillResolves() || !NativeReceiverCurrent())
+                    return Failed("The selector or original physical receiver changed after foreground preparation.");
+                if (!SetPhysicalCursorPos(Point.X, Point.Y)) return Failed("Windows did not move the cursor to the original click point.");
                 var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
                 var size = Marshal.SizeOf<MouseInput>();
                 var dispatched = DispatchBatch(2, () => stillResolves() && NativeReceiverCurrent() && InFront() &&
