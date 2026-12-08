@@ -498,7 +498,9 @@ async def cancel_reveal(wire, sample, foreign, trace, nonce):
     before = await sample("cancel-reveal/before")
     foreign_before = await foreign("cancel-reveal/decoy-before")
     require(grid(before)["anchor"]["containerId"] is None, "the rewind target was not initially absent")
+    sent_index = len(wire.frames)
     request_id = await wire.begin("tools/call", {"name": TOOL, "arguments": cancel_arguments()})
+    wire.frames[sent_index]["monotonicNs"] = monotonic_ns()
     trace["cancelRequestId"] = request_id
     try:
         async with asyncio.timeout(12):
@@ -815,6 +817,11 @@ def replay_cancel_reveal(wire, receiver, trace):
                 stamp["seq"] == sample["observation"]["seq"] == seq + index and
                 stamp["nextRequest"] == sample["nextRequest"] == next_request,
                 "cancellation fixture observation did not match the original sample")
+    dispatch, = (item for item in wire if item["direction"] == "sent" and json.loads(item["text"]).get("id") == request_id)
+    if "monotonicNs" in dispatch:
+        dispatch_ns = dispatch["monotonicNs"]
+        require(type(dispatch_ns) is int and stamps[0]["monotonicNs"] <= dispatch_ns <= stamps[1]["monotonicNs"],
+                "the first waiting observation preceded the original request")
     # The driver reads the final waiting sample before abandoning the request, even within one clock tick.
     require(all(left["monotonicNs"] <= right["monotonicNs"] for left, right in zip(stamps, stamps[1:])) and
             stamps[-2]["monotonicNs"] <= trace["cancelObservedNs"] <= frame["monotonicNs"] <= stamps[-1]["monotonicNs"],
@@ -917,6 +924,8 @@ def replay_paired_refusals(wire, receiver, decoy, trace):
         require(reply.arguments == args, f"{label}: wrong original public refusal request")
         require_public_refusal(label, reply)
         before, after = bracket(receiver, label, ident)
+        if label == "no-opt-in":
+            require(grid(before)["target"]["visibleInViewport"] is False, "no-opt-in target was already visible")
         require_no_effect(before, after, nonce)
         foreign_before, foreign_after = bracket(decoy, label, ident, decoy=True)
         require_fresh_pair((foreign_before["seq"], foreign_before), (foreign_after["seq"], foreign_after),
