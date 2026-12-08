@@ -302,6 +302,39 @@ public sealed class NativeUiGridContractTests
         Assert.True((bool?)payload["pointer_submitted"]);
         Assert.False((bool?)payload["application_delivery_confirmed"]);
         Assert.Equal("pre_dispatch", (string?)payload["target_evidence"]);
+
+        var contract = bridge.GetType("FlaUIBridge.Commands.NativeUiGridContract", throwOnError: true)!;
+        var admit = contract.GetMethod("TryAdmitGestureResult", Static)!.CreateDelegate<Func<JsonObject, JsonObject, bool>>();
+        var digest = contract.GetMethod("GestureIdentityDigest", Static)!.CreateDelegate<Func<JsonObject, string>>();
+        var witness = new JsonObject
+        {
+            ["gesture"] = action,
+            ["visibleOrdinal"] = 2,
+            ["logicalIndex"] = 20,
+            ["rowIdentityDigest"] = digest(row),
+            ["point"] = new JsonObject { ["x"] = -45, ["y"] = 75 },
+        };
+        var configuredReply = payload.DeepClone().AsObject();
+        configuredReply.Remove("target_evidence");
+        if (kind != "double")
+        {
+            configuredReply.Remove("pointer_submitted");
+            configuredReply.Remove("application_delivery_confirmed");
+        }
+        Assert.True(admit(witness, configuredReply));
+        Assert.True(JsonNode.DeepEquals(payload, configuredReply));
+        var contradictory = payload.DeepClone().AsObject();
+        contradictory["application_delivery_confirmed"] = true;
+        Assert.False(admit(witness, contradictory));
+        contradictory = payload.DeepClone().AsObject();
+        contradictory["target_evidence"] = "post_dispatch";
+        Assert.False(admit(witness, contradictory));
+        if (kind == "double")
+        {
+            contradictory = configuredReply.DeepClone().AsObject();
+            contradictory.Remove("pointer_submitted");
+            Assert.False(admit(witness, contradictory));
+        }
     }
 
     [Fact]
