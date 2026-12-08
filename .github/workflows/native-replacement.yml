@@ -1259,10 +1259,23 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
-      - name: Verify the Grid contract and edge-case projection
-        run: >-
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeUiGridContractTests|FullyQualifiedName~LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns|FullyQualifiedName~LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement'
+      - name: Verify the changed Grid and File Dialog contracts
+        shell: pwsh
+        run: |
+          $tests = @(
+            'NativeUiGridContractTests',
+            'LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns',
+            'LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement',
+            'ActionPipe_StaleFileDialogKeepsCorrelatedInvocationWithoutPath',
+            'ActionCompletion_StaleFileDialogRefusalDoesNotClaimInvocation',
+            'ActionCompletion_StaleGridKeepsOnlyEffectReceipts',
+            'FileDialogRefusesAnOversizedSerializedFrameBeforeAuthorizingDispatch',
+            'FileDialogOwnerPublishesOnlyTheFirstCorroboratedTuple',
+            'GridGestureReturnsReleasedClickFlagsWithoutClaimingDelivery',
+            'GridRevealAcceptsAnOrdinalChangeOnlyForTheSameBoundRow',
+            'PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation'
+          ) | ForEach-Object { "FullyQualifiedName~$_" }
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter ($tests -join '|')
 
   invalid-window-scope:
     if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
