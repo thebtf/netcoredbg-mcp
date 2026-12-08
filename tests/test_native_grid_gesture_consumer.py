@@ -1,12 +1,13 @@
 """Exercise the evidence checker with deliberate corruptions, without desktop input."""
 
+import asyncio
 import json
 from copy import deepcopy
 
 import pytest
 
 from .native_grid_gesture_consumer import (
-    CLIPPED_CASES, GRID, SIGNATURE, cancel_arguments, check_clipped_call, observed_case, original_gesture, pipe_messages,
+    CLIPPED_CASES, GRID, SIGNATURE, GestureOracle, cancel_arguments, check_clipped_call, observed_case, original_gesture, pipe_messages,
     replay_cancel_reveal, replay_paired_refusals, require_clipped_start, require_menu_closed, require_no_effect,
     require_no_extra_input, require_reply, require_reveal_start, verified_delivery,
 )
@@ -262,6 +263,21 @@ def test_menu_close_uses_sampled_state_even_before_wpf_raises_closed(defect):
         require_menu_closed(before, after, NONCE)
         closed["events"] = [event("menu-close", None)]
         require_menu_closed(before, after, NONCE)
+
+
+def test_menu_close_samples_the_same_owned_receiver(tmp_path):
+    opened, closed = sample(1), sample(2)
+    _, target = at_cell(opened, 1, "Note")
+    opened["virtualGrid"]["gestures"].update(menuOpen=True, menuTarget=target)
+    at_cell(closed, 1, "Note")
+    closed["virtualGrid"]["gestures"].update(menuTarget=None)
+    closed["rejections"] = []
+    (tmp_path / "observation.json").write_text(json.dumps(closed), encoding="utf-8")
+    oracle = GestureOracle(tmp_path)
+    oracle.sequence = opened["seq"]
+    bound = {"pid": opened["pid"], "started": opened["processStartTicks"], "windows": {"main": {"hwnd": "36"}}}
+    observed = asyncio.run(oracle.sample(bound, {}, "right_click_row/menu-closed", "close-virtual-grid-menu"))
+    require_menu_closed(opened, observed, NONCE)
 
 
 def test_receiver_replay_rejects_signed_input_outside_the_intended_brackets():

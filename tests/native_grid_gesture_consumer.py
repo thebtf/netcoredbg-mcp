@@ -318,7 +318,8 @@ def compare_gestures(reference, candidate, tools):
 
 
 class GestureOracle(RangeOracle):
-    commands = (*RangeOracle.commands, "replace-virtual-grid-cell", "reset-virtual-grid-gesture-viewport", CLIP_COMMAND)
+    commands = (*RangeOracle.commands, "close-virtual-grid-menu", "replace-virtual-grid-cell",
+                "reset-virtual-grid-gesture-viewport", CLIP_COMMAND)
 
 
 def require_refusal(response, action):
