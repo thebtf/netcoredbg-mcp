@@ -69,15 +69,26 @@ def fixture_runtime(installed_dotnet, directory, *, major=8):
 
 
 def installed_entry(host, env, fixture, expected_bridge, output):
-    setup = subprocess.run(
-        [host, "--legacy-compat", "--setup"],
-        cwd=fixture.parent,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    retain_exit = os.environ.get("PARITY_MODE") == "grid-row-gestures"
+    exit_path = output.with_name(output.stem + "-exit.json")
+    try:
+        setup = subprocess.run(
+            [host, "--legacy-compat", "--setup"],
+            cwd=fixture.parent,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if retain_exit:
+            save(exit_path, {"exitCode": None, "timeout": True,
+                "stdoutHex": (exc.stdout or b"").hex(), "stderrHex": (exc.stderr or b"").hex()})
+        raise
+    if retain_exit:
+        save(exit_path, {"exitCode": setup.returncode, "timeout": False,
+            "stdoutHex": setup.stdout.hex(), "stderrHex": setup.stderr.hex()})
     require(
         setup.returncode == 0,
         f"native setup failed: {setup.stderr.decode(errors='replace')[-800:]}",
@@ -205,13 +216,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
             await asyncio.sleep(0.08)
 
     monitor = asyncio.create_task(watch())
-    forced = False
-    try:
-        yield proc, seen
-    except BaseException as failure:
-        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
-        raise
-    finally:
+
+    async def retire():
+        forced = False
         try:
             observe()
             if not is_peer and proc.returncode is None:
@@ -260,6 +267,21 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                     pid=owner.pid,
                 )
 
+    failed = False
+    try:
+        yield proc, seen
+    except BaseException as failure:
+        failed = True
+        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+        raise
+    finally:
+        try:
+            await retire()
+        except Exception as failure:
+            proof["retirementFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+            if not failed:
+                raise
+
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
@@ -282,7 +304,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
-        if os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions") or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
+        if os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions", "literal-prompt-open") or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]

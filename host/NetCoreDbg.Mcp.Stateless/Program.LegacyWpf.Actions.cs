@@ -32,7 +32,7 @@ internal static partial class Program
         private static bool IsLegacyActionTool(string name) => name is
             NativeUiActionContract.ToolToggle or NativeUiActionContract.ToolExpand or
             NativeUiActionContract.ToolCollapse or NativeUiActionContract.ToolSetValue or
-            NativeUiActionContract.ToolSelectItems or NativeUiActionContract.ToolRealize;
+            NativeUiActionContract.ToolSelectItems or NativeUiActionContract.ToolRealize or NativeUiActionContract.ToolFileDialog;
 
         /// <summary>
         /// The released argument admission of one action. <c>ui_toggle</c> publishes five
@@ -53,7 +53,7 @@ internal static partial class Program
             // enforces the key set, and this is the released "automation_id is required".
             // ui_select_items names its container the same way, which TryReadSelector also
             // enforces, so neither needs the extra id check here.
-            return kind is UiActionKind.Toggle or UiActionKind.SetValue or UiActionKind.SelectItems or UiActionKind.Realize ||
+            return kind is UiActionKind.Toggle or UiActionKind.SetValue or UiActionKind.SelectItems or UiActionKind.Realize or UiActionKind.FileDialog ||
                 args.TryGetValue("automation_id", out var id) && id.ValueKind == JsonValueKind.String &&
                 !string.IsNullOrWhiteSpace(id.GetString());
         }
@@ -65,6 +65,7 @@ internal static partial class Program
             NativeUiActionContract.ToolSetValue => "set_value",
             NativeUiActionContract.ToolSelectItems => "select_items",
             NativeUiActionContract.ToolRealize => "realize_virtualized_item",
+            NativeUiActionContract.ToolFileDialog => "file_dialog",
             _ => "collapse",
         };
 
@@ -84,6 +85,13 @@ internal static partial class Program
             if (!NativeUiActionContract.TryReadPublicSelector(kind,
                     JsonSerializer.SerializeToNode(args)!.AsObject(), out var request))
                 return LegacyError("The action selector is invalid.", state);
+
+            if (kind == UiActionKind.FileDialog)
+            {
+                if (NativeUiActionContract.FileDialogInputError(request) is { } error)
+                    return LegacyError(error, state, FileDialogNotDispatched());
+                return bridgeRoute ? null : LegacyError("The packaged provider is required for an owned file dialog.", state, FileDialogNotDispatched());
+            }
 
             if (kind == UiActionKind.Realize)
             {
@@ -156,7 +164,9 @@ internal static partial class Program
                 case "failed":
                     return LegacyError(RaisedText(result, bridgeRoute), state);
                 default:
-                    return LegacyError(RefusalText(result), state);
+                    return kind == UiActionKind.FileDialog
+                        ? LegacyError(RefusalText(result), state, FileDialogNotDispatched())
+                        : LegacyError(RefusalText(result), state);
             }
         }
 
@@ -179,8 +189,11 @@ internal static partial class Program
             if (current && !cleanup && status != "unknown") return null;
             var detail = status switch
             {
+                "unknown" when NativeUiActionContract.IsGridGesture(kind) => UnknownGridGestureText(result["result"] as JsonObject),
                 "unknown" => UnknownActionText(kind),
                 "succeeded" => AcknowledgedUiAction,
+                "blocked" when NativeUiActionContract.IsGridGesture(kind) && result["result"] is JsonObject gridReceipt =>
+                    BlockedGridGestureText(gridReceipt),
                 "blocked" or "refused" => "This request was refused without applying the action.",
                 "failed" => "The provider reported a failure on the original request. Do not automatically retry.",
                 _ => UnknownActionText(kind),
@@ -188,14 +201,57 @@ internal static partial class Program
             if (!current) detail += " The original session is no longer current.";
             if (cleanup) detail += " Owned helper cleanup is unconfirmed; new helpers remain blocked.";
             var responseState = current ? state : "unknown";
-            var response = current && status == "succeeded" && result["result"] is JsonObject data
-                ? LegacyUncertainError(detail, responseState, data)
-                : LegacyUncertainError(detail, responseState);
+            var response = current && status == "succeeded" && result["result"] is JsonObject currentData
+                ? LegacyUncertainError(detail, responseState, currentData)
+                : NativeUiActionContract.IsGridGesture(kind) && result["result"] is JsonObject gridData
+                    ? LegacyUncertainError(detail, responseState, current ? gridData : NativeUiGridContract.EffectReceipt(gridData))
+                    : kind == UiActionKind.FileDialog
+                        ? LegacyUncertainError(detail, responseState, FileDialogReceipt(result, status))
+                        : LegacyUncertainError(detail, responseState);
             return status is "unknown" or "succeeded" ? RememberUiAction(response, detail) : response;
+        }
+
+        private static object FileDialogNotDispatched() => new { input_status = "not_dispatched", application_outcome = "not_attempted" };
+
+        private static object FileDialogReceipt(JsonObject result, string? status)
+        {
+            if (status is "refused" or "blocked") return FileDialogNotDispatched();
+            if (status != "succeeded" || result["result"] is not JsonObject data)
+                return new { input_status = "unknown", application_outcome = "unconfirmed" };
+
+            // Keep the correlated acknowledgment but withhold the path and full receipt.
+            var receipt = new JsonObject { ["input_status"] = "acknowledged", ["application_outcome"] = "unconfirmed" };
+            CopyStage("readback_confirmed");
+            CopyStage("submit_invocation_returned");
+            return receipt;
+
+            void CopyStage(string stage)
+            {
+                if (data[stage] is JsonValue flag && flag.TryGetValue<bool>(out var value)) receipt[stage] = value;
+            }
         }
 
         private static string RefusalText(JsonObject result) =>
             NativeUiActionRefusals.Describe(NativeUiActionContract.ReadCode(result));
+
+        private static string BlockedGridGestureText(JsonObject receipt)
+        {
+            if (receipt["cursor_moved"]?.GetValue<bool>() == true || receipt["cursor_effect_unconfirmed"]?.GetValue<bool>() == true ||
+                receipt["foreground_activation_requested"]?.GetValue<bool>() == true)
+                return "No row gesture buttons were dispatched. See the foreground, cursor, or viewport receipt before retrying.";
+            return receipt["ensure_visible_result"] is JsonObject
+                ? "The row gesture was skipped. See the viewport receipt before retrying."
+                : "This request was refused without applying the action.";
+        }
+
+        private static string UnknownGridGestureText(JsonObject? receipt)
+        {
+            if (receipt?["viewport_effect_unconfirmed"]?.GetValue<bool>() == true)
+                return "The grid viewport may have moved. The row gesture was skipped. Do not automatically retry.";
+            if (receipt?["action_skipped"]?.GetValue<bool>() == true)
+                return "The grid reveal was confirmed, but the row gesture was skipped. See the viewport receipt before retrying.";
+            return "The grid row pointer gesture may have been delivered. Do not automatically retry. Inspect the original grid.";
+        }
 
         private static string UnknownActionText(UiActionKind kind) => kind switch
         {
@@ -214,6 +270,9 @@ internal static partial class Program
             UiActionKind.GridRange or UiActionKind.GridSingle =>
                 "The grid selection may have changed. Its exact result was not confirmed; do not automatically retry. " +
                 "Inspect the original grid.",
+            UiActionKind.FileDialog =>
+                "The filename write or accept invocation may have run. The result was not confirmed; do not automatically retry. " +
+                "Inspect the original dialog and application state.",
             UiActionKind.Realize =>
                 "VirtualizedItemPattern.Realize may have run. Its result was not confirmed; do not automatically retry. " +
                 "Inspect the application and debugger state.",
@@ -250,6 +309,8 @@ internal static class NativeUiActionRefusals
         "UI_ACTION_CLEANUP_UNCONFIRMED" =>
             "Owned helper cleanup was not confirmed; new UI helpers remain blocked until cleanup is resolved.",
         "INVALID_TOOL_ARGUMENTS" => "The action request is invalid.",
+        "UI_ACTION_REQUEST_TOO_LARGE" =>
+            "The complete action request exceeds the 8192-byte route limit; it was refused before dispatch.",
         _ => "The action could not be dispatched.",
     };
 }

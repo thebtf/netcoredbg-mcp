@@ -18,9 +18,9 @@ internal static partial class NativePhysicalClick
     internal const string AnnotatedTool = "ui_click_annotated";
     internal const string AnnotatedSchema = """{"properties":{"element_id":{"title":"Element Id","type":"integer"},"generation":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null,"title":"Generation"}},"required":["element_id"],"title":"ui_click_annotatedArguments","type":"object"}""";
     internal const string Uncertain = "The physical click outcome is unknown; do not automatically retry.";
-    internal const string Refused = "The physical click was not dispatched.";
+    internal const string Refused = OwnedPointerInput.Refused;
     internal const string RightTool = "ui_right_click", DoubleTool = "ui_double_click";
-    private const uint LeftDown = 0x0002, LeftUp = 0x0004, RightDown = 0x0008, RightUp = 0x0010;
+    private const uint LeftDown = 0x0002, LeftUp = 0x0004;
 
     internal enum Gesture { Right, Double }
     internal abstract record Intent;
@@ -66,20 +66,7 @@ internal static partial class NativePhysicalClick
     [StructLayout(LayoutKind.Sequential)]
     internal readonly record struct PhysicalClick(int X, int Y);
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MouseInput
-    {
-        internal uint Type;
-        internal MousePacket Packet;
-    }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MousePacket
-    {
-        internal int Dx, Dy;
-        internal uint Data, Flags, Time;
-        internal UIntPtr ExtraInfo;
-    }
 
     [StructLayout(LayoutKind.Sequential)]
     internal readonly record struct WindowRect(int Left, int Top, int Right, int Bottom)
@@ -123,12 +110,8 @@ internal static partial class NativePhysicalClick
 
     [DllImport("user32.dll")] private static extern nint SetThreadDpiAwarenessContext(nint context);
     [DllImport("user32.dll")] private static extern nint MonitorFromPoint(PhysicalClick point, uint flags);
-
-
-
-
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint hwnd);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint hwnd, out WindowRect rect);
-
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
@@ -136,8 +119,6 @@ internal static partial class NativePhysicalClick
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")] private static extern bool SetPhysicalCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern bool GetPhysicalCursorPos(out PhysicalClick point);
-    [DllImport("user32.dll")] private static extern uint SendInput(uint count, [In] MouseInput[] inputs, int size);
-
 
     internal static bool TryReadArguments(Dictionary<string, JsonElement> args, out PhysicalClick point)
     {
@@ -227,9 +208,6 @@ internal static partial class NativePhysicalClick
         var (x, y) = gesture.Cache?.Bounds.CacheCenter ?? default;
         return JsonNode.DeepEquals(Completed(gesture, new PhysicalClick(x, y)), data);
     }
-
-    internal static JsonObject Dispatch(uint count, Func<bool> admit, Func<uint> batch, Func<bool> release, Func<JsonObject> complete) =>
-        NativeOwnedPointer.DispatchBatch(count, admit, batch, release, complete);
 
     private static JsonObject Failed(string reason) => new() { ["status"] = "failed", ["message"] = reason };
 
@@ -334,16 +312,13 @@ internal static partial class NativePhysicalClick
                 _ => pinned!.Point,
             };
             var stealth = intent is CoordinateLeft { Stealth: true } or AnnotatedLeft { Stealth: true };
-            nint Hit() => OwnedHit(hwnd, pid, point);
-            if (MonitorFromPoint(point, 0) == 0 || !holds() || !GetWindowRect(hwnd, out var bounds))
+            var screen = new OwnedPointerInput.Point(point.X, point.Y);
+            if (!holds() || OwnedPointerInput.Pin(hwnd, pid, screen) is not { } receiver)
                 return Fail("The physical point does not identify a visible receiver in the original window.");
-            bool PointUncovered() => Uncovered(hwnd, point);
-            var receiver = Hit();
-            if (receiver == 0 || !bounds.Contains(point) || !PointUncovered())
-                return Fail("The physical point does not identify a visible receiver in the original window.");
+            var bounds = receiver.Bounds;
             if (annotation is not null)
             {
-                if (annotation.Mark.WindowBounds != bounds)
+                if (annotation.Mark.WindowBounds != new WindowRect(bounds.Left, bounds.Top, bounds.Right, bounds.Bottom))
                     return Fail("The annotated mark or its receiver changed; no click was dispatched.");
                 pinned = pinAnnotation(annotation);
                 if (pinned is null) return 0;
@@ -356,61 +331,40 @@ internal static partial class NativePhysicalClick
             var key = PreparedKey(tool);
             var permit = annotation?.Wire ?? (gesture is null ? Permit(point, stealth) : new JsonObject
             {
-                ["tool"] = tool, ["x"] = point.X, ["y"] = point.Y, ["receiver"] = (long)receiver,
+                ["tool"] = tool, ["x"] = point.X, ["y"] = point.Y, ["receiver"] = receiver.Hwnd.ToInt64(),
                 ["elementRuntimeId"] = JsonSerializer.SerializeToNode(pinned!.RuntimeId),
             });
             send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), [key] = permit.DeepClone() });
             if (readCommit() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
                 !JsonNode.DeepEquals(commit["window"], window) || !JsonNode.DeepEquals(commit[key], permit)) return 1;
 
-            bool ButtonsFree() => GetAsyncKeyState(1) >= 0 && (gesture is null || GetAsyncKeyState(2) >= 0);
-            bool BeforeInput() => connected() && holds() && pinned?.StillReceives() != false &&
-                GetWindowRect(hwnd, out var live) && live == bounds && PointUncovered() && Hit() == receiver && ButtonsFree() &&
-                (restoredForeground is null || MonitorFromPoint(point, 0) != 0 && restoredForeground());
-            if (!BeforeInput()) return Fail(Refused);
-            var foreground = GetForegroundWindow();
-            bool flash = stealth && (foreground != hwnd || restoredForeground is not null);
+            var restoredStealth = stealth ? restoredForeground : null;
+            var foreground = restoredStealth is null ? GetForegroundWindow() : 0;
+            bool flash = restoredStealth is not null || stealth && foreground != hwnd;
             using var prior = flash && restoredForeground is null ? NativeForeground.PinnedForeground.TryCapture() : null;
             if (flash && restoredForeground is null && (prior is null || !prior.IsCurrentForeground(foreground)))
                 return Fail("The previous foreground window could not be pinned; no click was dispatched.");
+            bool StillReceives() => holds() && pinned?.StillReceives() != false && restoredForeground?.Invoke() != false;
+            bool ActivationSourceCurrent(nint source) => restoredStealth is not null
+                ? restoredStealth() && GetForegroundWindow() == source
+                : restoredForeground is not null
+                    ? source == foreground && restoredForeground()
+                    : prior?.IsCurrentForeground(source) != false;
             var requested = false;
-            JsonObject Apply()
-            {
-                if (foreground != hwnd)
-                {
-                    if (!prepareActivation() || !BeforeInput() || GetForegroundWindow() != foreground ||
-                        prior is not null && !prior.IsCurrentForeground(foreground)) return Failed(Refused);
-                    requested = NativeForeground.Activate(hwnd, foreground, attach: !stealth, () =>
-                        GetForegroundWindow() == foreground && GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid && connected() &&
-                        restoredForeground?.Invoke() != false);
-                    if (!requested) return Failed(Refused);
-                    var settle = Stopwatch.StartNew();
-                    while (GetForegroundWindow() != hwnd && BeforeInput() && settle.ElapsedMilliseconds < 750)
-                        Thread.Sleep(10);
-                }
-                bool InFront() => GetForegroundWindow() == hwnd && GetWindowThreadProcessId(hwnd, out var owned) != 0 && owned == (uint)pid;
-                if (!BeforeInput() || !InFront() || !SetPhysicalCursorPos(point.X, point.Y)) return Failed(Refused);
-                var down = gesture?.Kind == Gesture.Right ? RightDown : LeftDown;
-                var up = gesture?.Kind == Gesture.Right ? RightUp : LeftUp;
-                MouseInput[] input = gesture?.Kind == Gesture.Double
-                    ? [Packet(down), Packet(up), Packet(down), Packet(up)] : [Packet(down), Packet(up)];
-                var count = (uint)input.Length;
-                var size = Marshal.SizeOf<MouseInput>();
-                return Dispatch(count, () =>
-                {
-                    if (!BeforeInput()) return false;
-                    var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
-                    // Foreground alone does not rule out mouse capture or a system menu.
-                    return GetGUIThreadInfo(0, ref gui) && gui.Capture == 0 && (gui.Flags & 0x1e) == 0 &&
-                        GetPhysicalCursorPos(out var current) && current == point && Hit() == receiver && InFront() &&
-                        ButtonsFree() && connected();
-                }, () => SendInput(count, input, size), () => SendInput(1, [Packet(up)], size) == 1,
-                    () => gesture is null ? Completed(point) : Completed(gesture, point));
-            }
             JsonObject result;
             try
             {
-                result = Apply();
+                result = OwnedPointerInput.Apply(gesture?.Kind switch
+                {
+                    Gesture.Right => OwnedPointerInput.Gesture.Right,
+                    Gesture.Double => OwnedPointerInput.Gesture.Double,
+                    _ => OwnedPointerInput.Gesture.Left,
+                }, hwnd, pid, screen, receiver,
+                    StillReceives, prepareActivation, connected,
+                    () => gesture is null ? Completed(point) : Completed(gesture, point),
+                    pinnedForeground: stealth && restoredStealth is null ? foreground : null, priorCurrent: ActivationSourceCurrent,
+                    activationRequested: () => requested = true, requireBothButtons: gesture is not null,
+                    restoredStealthCurrent: restoredStealth);
                 // Let the queued batch settle before voluntarily changing foreground. This is not a delivery receipt.
                 if (flash && (string?)result["status"] is "complete" or "unknown") Thread.Sleep(30);
             }
@@ -425,11 +379,10 @@ internal static partial class NativePhysicalClick
         finally { _ = SetThreadDpiAwarenessContext(oldDpi); }
     }
 
-    private static nint OwnedHit(nint hwnd, int pid, PhysicalClick point) => NativeOwnedPointer.OwnedHit(hwnd, pid, new(point.X, point.Y));
+    private static nint OwnedHit(nint hwnd, int pid, PhysicalClick point) => OwnedPointerInput.OwnedHit(hwnd, pid, new(point.X, point.Y));
 
-    private static bool Uncovered(nint hwnd, PhysicalClick point) => NativeOwnedPointer.Uncovered(hwnd, new(point.X, point.Y));
+    private static bool Uncovered(nint hwnd, PhysicalClick point) => OwnedPointerInput.Uncovered(hwnd, new(point.X, point.Y));
 
-    private static MouseInput Packet(uint flags) => new() { Packet = new() { Flags = flags, ExtraInfo = InputSignature.RunnerInputSignature } };
 
 
 }

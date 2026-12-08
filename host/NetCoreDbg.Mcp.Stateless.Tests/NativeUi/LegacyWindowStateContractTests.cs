@@ -268,6 +268,73 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
+    [InlineData(101, 101, true, false)]
+    [InlineData(101, 202, false, false)]
+    [InlineData(202, 202, true, true)]
+    [InlineData(202, 303, false, false)]
+    [InlineData(null, 202, true, true)]
+    public void PhysicalClick_ActivatesOnlyFromTheStealthRestorationSource(int? pinned, int observed, bool admitted, bool activates)
+    {
+        var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
+        var prepare = type.GetMethod("PrepareForeground", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<nint, nint?, Func<bool>, Func<nint>, Func<nint, bool>, Func<bool>?, bool>>();
+        List<nint> activations = [];
+
+        var result = prepare(101, pinned is int hwnd ? (nint)hwnd : null, () => true, () => observed, previous =>
+        {
+            activations.Add(previous);
+            return true;
+        }, null);
+
+        Assert.Equal(admitted, result);
+        if (activates)
+            Assert.Equal((nint)observed, Assert.Single(activations));
+        else
+            Assert.Empty(activations);
+    }
+
+    [Theory]
+    [InlineData(true, 101, 101, true, true, false)]
+    [InlineData(true, 202, 202, true, true, true)]
+    [InlineData(true, 202, 202, false, false, false)]
+    [InlineData(true, 303, 303, true, false, false)]
+    [InlineData(true, 101, 202, true, false, false)]
+    [InlineData(true, 202, 101, true, false, false)]
+    [InlineData(true, 202, 303, true, false, false)]
+    [InlineData(false, 101, 101, true, false, false)]
+    public void PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation(
+        bool validRecipient, int afterValidation, int afterSnapshot, bool restoredCurrent, bool admitted, bool activates)
+    {
+        var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
+        var prepare = type.GetMethod("PrepareForeground", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<nint, nint?, Func<bool>, Func<nint>, Func<nint, bool>, Func<bool>?, bool>>();
+        const nint target = 101;
+        const nint previous = 202;
+        nint foreground = previous;
+        List<nint> activations = [];
+
+        var result = prepare(target, null, () =>
+        {
+            foreground = afterValidation;
+            return validRecipient && (foreground == target || foreground == previous);
+        }, () => foreground, source =>
+        {
+            activations.Add(source);
+            return true;
+        }, () =>
+        {
+            foreground = afterSnapshot;
+            return restoredCurrent && (foreground == target || foreground == previous);
+        });
+
+        Assert.Equal(admitted, result);
+        if (activates)
+            Assert.Equal(previous, Assert.Single(activations));
+        else
+            Assert.Empty(activations);
+    }
+
+    [Theory]
     [InlineData(2U, false, 2U, true, "failed", 0, 0)]
     [InlineData(2U, true, 0U, true, "failed", 1, 0)]
     [InlineData(2U, true, 2U, true, "complete", 1, 0)]
@@ -282,7 +349,7 @@ public sealed class LegacyWindowStateContractTests
     [InlineData(4U, true, 4U, true, "complete", 1, 0)]
     public void PhysicalClick_OnlyAcceptedDownOwnsASingleRelease(uint size, bool admit, uint accepted, bool released, string outcome, int batches, int releases)
     {
-        var type = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativePhysicalClick", true)!;
+        var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
         var expected = JsonNode.Parse(size == 2 ? """{"clicked":true,"position":{"x":-2048,"y":56}}""" :
             """{"double_clicked":true,"method":"element_search"}""")!.AsObject();
         Func<JsonObject> complete = () => expected;

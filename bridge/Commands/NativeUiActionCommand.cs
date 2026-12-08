@@ -18,7 +18,7 @@ namespace FlaUIBridge.Commands;
 /// re-verified against the runtime identity captured by prepare immediately before the
 /// provider call.
 ///
-/// Provider writes do not click or send input. Once a write has been attempted, an
+/// Pattern writes do not send input. A Grid gesture needs its own row permit. Once a write has been attempted, an
 /// unconfirmed outcome is reported as unknown and is never retried.
 ///
 /// Selection follows the released bridge: <c>ui_toggle</c> runs the released priority
@@ -39,13 +39,14 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     private readonly UIA3Automation _automation;
     private readonly int[] _rootRuntimeId;
     private readonly int[] _elementRuntimeId;
+    private readonly DialogTarget? _fileDialog;
     private readonly GridMutation? _gridMutation;
     private int _commitStarted;
 
     private NativeUiActionCommand(
         Process process, string processIdentity, IntPtr hwnd, UiActionKind kind, UiActionRequest request,
         UIA3Automation automation, int[] rootRuntimeId, int[] elementRuntimeId,
-        GridMutation? gridMutation = null)
+        GridMutation? gridMutation = null, DialogTarget? fileDialog = null)
     {
         _process = process;
         _processIdentity = processIdentity;
@@ -56,6 +57,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
         _rootRuntimeId = rootRuntimeId;
         _elementRuntimeId = elementRuntimeId;
         _gridMutation = gridMutation;
+        _fileDialog = fileDialog;
     }
 
     internal static JsonObject Prepare(
@@ -67,7 +69,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                 "processIdentity" or "hwnd" or "selector" or "expectedTarget")) ||
             ReadString(request, "operation") != NativeUiActionContract.OperationPrepare ||
             !NativeUiActionContract.TryParseKind(ReadString(request, "action"), out var kind) ||
-            kind == UiActionKind.Invoke || !IsExpectation(expected) ||
+            kind == UiActionKind.Invoke || !IsExpectation(expected, kind) ||
             request["processId"] is not JsonValue pidValue || !pidValue.TryGetValue<int>(out var pid) || pid != boundProcessId ||
             ReadString(request, "processIdentity") is not { Length: > 0 } identity ||
             request["hwnd"] is not JsonValue hwndValue || !hwndValue.TryGetValue<long>(out var hwnd) || hwnd == 0 ||
@@ -100,6 +102,40 @@ internal sealed partial class NativeUiActionCommand : IDisposable
 
             var rootId = NativeUiInvokeCommand.ReadRuntimeId(main);
             if (!RuntimeIdMatches(expected["rootRuntimeId"], rootId)) return Refused(NativeUiActionContract.RefusedTargetChanged);
+
+            if (NativeUiActionContract.IsGridGesture(kind))
+            {
+                var grid = ResolveGridForMutation(main, handle, rootId, pid, windows, action.GridRequest!,
+                    out var current, out var gridScope, out var searchRoot, out var denial);
+                if (grid is null) return denial!;
+                if (!current!()) return Refused(NativeUiActionContract.RefusedTargetChanged);
+                var gridId = NativeUiInvokeCommand.ReadRuntimeId(grid);
+                var pending = new NativeUiActionCommand(process, identity, handle, kind, action, automation, rootId,
+                    gridId, new GridMutation(gridId, searchRoot!, null, null));
+                var reply = pending.PrepareGridGesture(expected, grid, gridScope!);
+                if (NativeUiActionContract.ReadStatus(reply) is "ready" or NativeUiGridContract.RevealReady)
+                {
+                    command = pending;
+                    process = null;
+                }
+                return reply;
+            }
+
+            if (kind == UiActionKind.FileDialog)
+            {
+                if (PrepareFileDialog(main, windows, pid, handle, action, out var dialog) is { } denied)
+                    return denied;
+                if (expected["selectedDialog"] is JsonObject selected &&
+                    (!NativeUiLegacyDiscoveryCommand.TryReadWindowIdentity(selected, out var selectedHwnd, out var selectedId, out _) ||
+                     dialog!.Hwnd.ToInt64() != selectedHwnd || !dialog.RuntimeId.AsSpan().SequenceEqual(selectedId)))
+                    return DialogTargetRefusal("file-dialog-selected-window");
+                if (!NativeUiInvokeCommand.IsProcessWindowCurrent(process, identity, handle))
+                    return Refused(NativeUiActionContract.RefusedTargetChanged);
+                command = new NativeUiActionCommand(process, identity, handle, kind, action, automation,
+                    rootId, dialog!.RuntimeId, fileDialog: dialog);
+                process = null;
+                return Ready(dialog.RuntimeId);
+            }
 
             if (NativeUiActionContract.IsGridAction(kind))
             {
@@ -174,6 +210,7 @@ internal sealed partial class NativeUiActionCommand : IDisposable
                 !NativeUiInvokeCommand.ReadRuntimeId(main).SequenceEqual(_rootRuntimeId))
                 return Refused(NativeUiActionContract.RefusedTargetChanged);
 
+            if (_fileDialog is { } dialog) return AcceptFileDialog(dialog, main, windows);
             if (_gridMutation is { } mutation) return ApplyGridMutation(mutation, main, windows);
 
             var resolution = Resolve(_kind, main, _request, _process.Id, _hwnd, windows, _automation);
@@ -903,10 +940,14 @@ internal sealed partial class NativeUiActionCommand : IDisposable
     /// holds, including the previously observed top-level root runtime identity. The element
     /// itself is independently resolved in prepare and compared again before dispatch.
     /// </summary>
-    private static bool IsExpectation(JsonNode? node) => node is JsonObject expected && expected.Count == 3 && IsRuntimeId(expected["rootRuntimeId"]) &&
-        expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId") &&
-        !string.IsNullOrWhiteSpace(ReadString(expected, "processIdentity")) &&
-        IsPositiveInteger(ReadString(expected, "hwnd"));
+    private static bool IsExpectation(JsonObject expected, UiActionKind kind) =>
+        IsRuntimeId(expected["rootRuntimeId"]) && !string.IsNullOrWhiteSpace(ReadString(expected, "processIdentity")) &&
+        IsPositiveInteger(ReadString(expected, "hwnd")) &&
+        (!NativeUiActionContract.IsGridGesture(kind) ||
+            IsPositiveInteger(ReadString(expected, "anchorHwnd")) && IsRuntimeId(expected["anchorRuntimeId"])) &&
+        expected.All(property => property.Key is "processIdentity" or "hwnd" or "rootRuntimeId" ||
+            (NativeUiActionContract.IsGridGesture(kind) && (property.Key is "anchorHwnd" or "anchorRuntimeId")) ||
+            (kind == UiActionKind.FileDialog && property is { Key: "selectedDialog", Value: JsonObject }));
 
     private static bool IsPositiveInteger(string? text) =>
         long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value > 0;

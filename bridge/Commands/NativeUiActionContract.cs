@@ -13,9 +13,13 @@ internal enum UiActionKind
     SelectItems,
     Invoke,
     Realize,
+    FileDialog,
     GridRange,
     GridVisibility,
     GridSingle,
+    GridClick,
+    GridRightClick,
+    GridDoubleClick,
 }
 
 /// <summary>
@@ -36,6 +40,18 @@ internal static class NativeUiActionContract
     internal const string ToolCollapse = "ui_collapse";
     internal const string ToolSetValue = "ui_set_value";
     internal const string ToolSelectItems = "ui_select_items";
+    internal const string ToolFileDialog = "ui_file_dialog";
+    internal const string SchemaFileDialog =
+        """{"properties":{"accept_button":{"default":"Open","title":"Accept Button","type":"string"},"path":{"title":"Path","type":"string"}},"required":["path"],"title":"ui_file_dialogArguments","type":"object"}""";
+    internal const string DescriptionFileDialog =
+        "Enter a full path in the original owned Windows file dialog and invoke its accept button once. " +
+        "Use accept_button=Save for a Save dialog (default: Open). " +
+        "path echoes the requested spelling. readback_confirmed means the filename field matched the request before invocation. " +
+        "completed and submit_invocation_returned mean the provider's accept invocation returned. " +
+        "Neither stage confirms which path was submitted or whether the application accepted it; application_outcome remains unconfirmed. " +
+        "The complete UTF-8 JSON helper request, including escaping, any selected dialog identity and the transport envelope, " +
+        "must fit the 8,192-byte frame; oversized requests are refused before dispatch. " +
+        "Do not automatically retry an unconfirmed action. Inspect the original application first.";
     internal const string ToolRealize = "ui_realize_virtualized_item";
     internal const string SchemaRealize =
         """{"properties":{"container_automation_id":{"title":"Container Automation Id","type":"string"},"prop_name":{"title":"Prop Name","type":"string"},"value":{"title":"Value","type":"string"}},"required":["container_automation_id","prop_name","value"],"title":"ui_realize_virtualized_itemArguments","type":"object"}""";
@@ -240,6 +256,12 @@ internal static class NativeUiActionContract
     /// never one of these.
     /// </summary>
     internal const string RefusedInvalidArguments = "INVALID_TOOL_ARGUMENTS";
+    /// <summary>
+    /// A complete request that is well formed but cannot fit the helper frame. It is a
+    /// pre-dispatch refusal of a size, not a syntax error: the same arguments would be
+    /// valid if the serialized request were shorter.
+    /// </summary>
+    internal const string RefusedRequestTooLarge = "UI_ACTION_REQUEST_TOO_LARGE";
     internal const string RefusedPatternUnsupported = "UI_ACTION_PATTERN_UNSUPPORTED";
     internal const string RefusedAmbiguous = "UI_ACTION_AMBIGUOUS";
     internal const string RefusedTargetChanged = "UI_ACTION_TARGET_CHANGED";
@@ -262,7 +284,8 @@ internal static class NativeUiActionContract
         UiActionKind.SetValue => ToolSetValue,
         UiActionKind.SelectItems => ToolSelectItems,
         UiActionKind.Realize => ToolRealize,
-        UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle => NativeUiGridContract.ToolGrid,
+        UiActionKind.FileDialog => ToolFileDialog,
+        _ when IsGridAction(kind) => NativeUiGridContract.ToolGrid,
         _ => ToolCollapse,
     };
 
@@ -274,9 +297,13 @@ internal static class NativeUiActionContract
         UiActionKind.SetValue => "set_value",
         UiActionKind.SelectItems => "select_items",
         UiActionKind.Realize => "realize_virtualized_item",
+        UiActionKind.FileDialog => "file_dialog",
         UiActionKind.GridRange => "grid_select_range",
         UiActionKind.GridVisibility => "grid_ensure_visible",
         UiActionKind.GridSingle => "grid_select_row",
+        UiActionKind.GridClick => "grid_click_row",
+        UiActionKind.GridRightClick => "grid_right_click_row",
+        UiActionKind.GridDoubleClick => "grid_double_click_row",
         _ => "collapse",
     };
 
@@ -291,9 +318,13 @@ internal static class NativeUiActionContract
             case "set_value": kind = UiActionKind.SetValue; return true;
             case "select_items": kind = UiActionKind.SelectItems; return true;
             case "realize_virtualized_item": kind = UiActionKind.Realize; return true;
+            case "file_dialog": kind = UiActionKind.FileDialog; return true;
             case "grid_select_range": kind = UiActionKind.GridRange; return true;
             case "grid_ensure_visible": kind = UiActionKind.GridVisibility; return true;
             case "grid_select_row": kind = UiActionKind.GridSingle; return true;
+            case "grid_click_row": kind = UiActionKind.GridClick; return true;
+            case "grid_right_click_row": kind = UiActionKind.GridRightClick; return true;
+            case "grid_double_click_row": kind = UiActionKind.GridDoubleClick; return true;
             default: kind = default; return false;
         }
     }
@@ -310,6 +341,7 @@ internal static class NativeUiActionContract
         UiActionKind.SetValue => SetValueArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.SelectItems => SelectItemsArguments.Contains(argument, StringComparer.Ordinal),
         UiActionKind.Realize => argument is "container_automation_id" or "prop_name" or "value",
+        UiActionKind.FileDialog => argument is "path" or "accept_button",
         _ => AutomationIdArguments.Contains(argument, StringComparer.Ordinal),
     };
 
@@ -320,7 +352,13 @@ internal static class NativeUiActionContract
     /// mode for <c>ui_select_items</c>, and a non-empty string for the automation-id-only
     /// actions.
     /// </summary>
-    internal static bool IsGridAction(UiActionKind kind) => kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
+    internal static bool IsGridGesture(UiActionKind kind) => kind is UiActionKind.GridClick or UiActionKind.GridRightClick or UiActionKind.GridDoubleClick;
+
+    internal static bool IsGridGestureRequest(JsonObject request) =>
+        TryParseKind(ReadText(request, "action"), out var kind) && IsGridGesture(kind);
+
+    internal static bool IsGridAction(UiActionKind kind) =>
+        IsGridGesture(kind) || kind is UiActionKind.GridRange or UiActionKind.GridVisibility or UiActionKind.GridSingle;
 
     internal static bool IsGridActionRequest(JsonObject request) =>
         TryParseKind(ReadText(request, "action"), out var kind) && IsGridAction(kind);
@@ -337,6 +375,7 @@ internal static class NativeUiActionContract
             return true;
         }
         if (!TryReadPublicSelector(kind, selector, out request)) return false;
+        if (kind == UiActionKind.FileDialog) return selector.Count == 2 && FileDialogInputError(request) is null;
         if (kind != UiActionKind.SelectItems) return true;
         if (CanonicalSelectionMode(request.Mode) is not { } canonical) return false;
         request = request with { Mode = canonical };
@@ -355,6 +394,16 @@ internal static class NativeUiActionContract
 
         if (kind == UiActionKind.Realize)
             return TryReadRealization(selector, "prop_name", out request);
+
+        if (kind == UiActionKind.FileDialog)
+        {
+            if (!TryReadCriterion(selector, "path", out var path) || path is null ||
+                !TryReadCriterion(selector, "accept_button", out var button) ||
+                button is null && selector.ContainsKey("accept_button")) return false;
+            request = new UiActionRequest(kind, null, null, null, null, null,
+                DialogPath: path, AcceptButton: button ?? "Open");
+            return true;
+        }
 
         if (kind == UiActionKind.SetValue)
         {
@@ -410,6 +459,63 @@ internal static class NativeUiActionContract
         request = new UiActionRequest(UiActionKind.Realize, container, null, null, null, null,
             ItemProperty: property, ItemValue: value);
         return true;
+    }
+
+    internal static string? FileDialogInputError(UiActionRequest request)
+    {
+        if (string.IsNullOrWhiteSpace(request.AcceptButton)) return "accept_button is required";
+        if (request.DialogPath is not { } path || !IsDialogFilePath(path))
+            return "path must be a full Windows file path, not a device or directory";
+        return null;
+    }
+
+    internal static string FormatDialogFileName(string path) => path.Replace('/', '\\');
+
+    private static bool IsDialogFilePath(string path)
+    {
+        var extended = path.StartsWith(@"\\?\", StringComparison.Ordinal);
+        if (extended && path.Contains('/')) return false;
+        const char separatorChar = '\\';
+        var normalized = FormatDialogFileName(path);
+        ReadOnlySpan<char> name = normalized.AsSpan(extended ? 4 : 0);
+        var unc = extended ? name.StartsWith(@"UNC\", StringComparison.OrdinalIgnoreCase) : name.StartsWith(@"\\");
+        if (unc)
+            name = name[(extended ? 4 : 2)..];
+        else if (name.Length >= 4 && name[0] is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') &&
+                 name[1] == ':' && name[2] == separatorChar)
+            name = name[3..];
+        else
+            return false;
+
+        var components = 0;
+        while (true)
+        {
+            var separator = name.IndexOf(separatorChar);
+            var part = separator < 0 ? name : name[..separator];
+            if (part.IsEmpty) return false;
+            var navigation = part.SequenceEqual(".") || part.SequenceEqual("..");
+            if (navigation && (extended || separator < 0 || unc && components < 2) ||
+                !navigation && !extended && part[^1] is (' ' or '.')) return false;
+            foreach (var c in part)
+                if (c < ' ' || "\"<>|:*?".Contains(c)) return false;
+            if ((!unc || components >= 2) && IsDosDeviceName(part)) return false;
+            ++components;
+            if (separator < 0) break;
+            name = name[(separator + 1)..];
+        }
+        return components >= (unc ? 3 : 1);
+    }
+
+    private static bool IsDosDeviceName(ReadOnlySpan<char> name)
+    {
+        var extension = name.IndexOf('.');
+        var stem = (extension < 0 ? name : name[..extension]).TrimEnd(' ');
+        if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) || stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) || stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) || stem.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return stem.Length == 4 && (stem[..3].Equals("COM", StringComparison.OrdinalIgnoreCase) ||
+            stem[..3].Equals("LPT", StringComparison.OrdinalIgnoreCase)) && stem[3] is (>= '1' and <= '9') or '¹' or '²' or '³';
     }
 
     internal static string? RealizationInputError(UiActionRequest request) =>
@@ -772,6 +878,8 @@ internal static class NativeUiActionContract
     /// <summary>Both native helpers decode this private selector with TryReadSelector.</summary>
     internal static JsonObject BridgeSelector(UiActionRequest request)
     {
+        if (request.Kind == UiActionKind.FileDialog)
+            return new JsonObject { ["path"] = request.DialogPath, ["accept_button"] = request.AcceptButton };
         if (request.Kind == UiActionKind.Realize)
             return new JsonObject
             {
@@ -828,6 +936,8 @@ internal readonly record struct UiActionRequest(
     string? Mode = null,
     string? ItemProperty = null,
     string? ItemValue = null,
+    string? DialogPath = null,
+    string? AcceptButton = null,
     JsonObject? GridRequest = null);
 
 /// <summary>The element identity a refusal or a blocked selector can report.</summary>

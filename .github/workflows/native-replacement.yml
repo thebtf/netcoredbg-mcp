@@ -1,35 +1,101 @@
 name: Native replacement
 
 run-name: >-
-  ${{ (inputs.card == 'NCD-008' && inputs.mode == 'qualification' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope) ||
-      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'qualification' ||
-      inputs.scope == 'qualification' && (
-        contains(fromJSON('["NCD-038","NCD-039","NCD-040","NCD-041","NCD-042"]'), inputs.card) ||
-        inputs.card == 'NCD-044' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') ||
-        inputs.card == 'NCD-046' && (!inputs.install_platform || inputs.install_platform == 'all') ||
-        (!inputs.snapshot_case || inputs.snapshot_case == 'normal') &&
-        !contains(fromJSON('["grid-visibility-review","grid-range-review","grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && (
-          inputs.card == 'NCD-027' && inputs.mode != 'preflight' ||
-          inputs.card == 'NCD-030' && (!inputs.provider_slice || inputs.provider_slice == 'all') ||
-          contains(fromJSON('["NCD-028","NCD-029","NCD-033","NCD-035"]'), inputs.card)
-        )
-      ) ||
-      github.event_name == 'push' && (github.ref_name == 'task/NCD-027' ||
-        github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[qualify-windows]') &&
-        !contains(github.event.head_commit.message, '[diagnose-winforms]')))
-      && format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027')) ||
-      format('Native diagnostic / {0} / {1}{2}{3}{4}{5}',
-        inputs.card || (github.ref_name == 'task/NCD-008' && 'NCD-008' || 'NCD-028'),
-        inputs.card == 'NCD-037' && (inputs.lifecycle_journey || 'full') ||
-          inputs.scope || (contains(github.event.head_commit.message, '[diagnose-winforms]') && github.ref_name == 'task/NCD-028' && 'winforms-modal' || 'preflight'),
-        inputs.mode && inputs.mode != 'auto' && format(' / mode={0}', inputs.mode) || '',
-        inputs.card == 'NCD-037' && inputs.lifecycle_platform && inputs.lifecycle_platform != 'all' && format(' / {0}', inputs.lifecycle_platform) ||
-          inputs.install_platform && inputs.install_platform != 'all' && format(' / {0}', inputs.install_platform) || '',
-        inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' || inputs.pointer_case == 'wpf-row-hit-policy') && format(' / {0}', inputs.pointer_case || 'scroll') ||
-          inputs.scope == 'owned-window-states' && format(' / {0}', inputs.state_case || 'transitions') ||
-          inputs.provider_slice && inputs.provider_slice != 'all' && format(' / {0}', inputs.provider_slice) ||
-          inputs.snapshot_case && inputs.snapshot_case != 'normal' && format(' / {0}', inputs.snapshot_case) || '',
-        inputs.read_profile && inputs.read_profile != 'both' && format(' / {0}', inputs.read_profile) || '') }}
+  ${{ inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
+      inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && 'Installed WPF prompt Open diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && 'Installed WPF prompt grid diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian' && 'Installed Linux stock guardian / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
+      inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'text-keys-timing' && 'Keyboard timing without a desktop / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-text-long-batch' && 'Installed long keyboard batch / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'fallback-text-shortcut' && 'Installed fallback shortcut commands / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-text-keys' && 'Installed owned text keys / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'theme-effects' && 'Installed theme and recovery / NCD-032' ||
+      inputs.card == 'NCD-032' && 'Theme recovery without a desktop / NCD-032' ||
+      inputs.card == 'NCD-030' && inputs.scope == 'preflight' && 'Headless provider contracts / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'expanded-root' && 'WinForms expanded root inspection / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-reply-loss' && 'Installed WPF invoke reply timeout / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'invoke-cancel' && 'Installed WPF invoke cancellation / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'required-fields' && 'Installed provider argument validation / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'avalonia-selection' && 'Installed Avalonia selection preconditions / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'selection-removal' && 'Installed WinForms 10 selection removal / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'sibling-window' && 'Installed owned sibling invocation / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'action-repair' && 'Installed WinForms list write guard / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'first-named' && 'Installed first-action named provider / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'wpf-assembled' && 'Installed paired WPF provider lifecycle / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'avalonia-assembled' && 'Installed paired Avalonia provider lifecycle / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.provider_slice == 'provider-boundaries' && 'Installed WPF provider boundaries / NCD-030' ||
+      inputs.card == 'NCD-030' && inputs.scope == 'owned-reads' && (inputs.provider_slice || 'all') == 'all' && 'Assembled provider matrix / NCD-030' ||
+      inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight' && 'Hosted console metadata without clipboard / NCD-033' ||
+      inputs.card == 'NCD-033' && inputs.scope == 'provider-reads' && 'Installed provider reads / NCD-033' ||
+      inputs.card == 'NCD-033' && inputs.scope == 'provider-fields' && 'Installed provider fields / NCD-033' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-cancellation' && 'Native inspection controlled cancellation / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-movement' && 'Native inspection movement and capabilities / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-source' && 'Native inspection bounded source / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-windows-path' && 'Native inspection Windows source casing / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'inspection-adapter' && 'Native inspection installed controlled adapter / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'preflight' && 'Native inspection catalog without target / NCD-038' ||
+      inputs.card == 'NCD-038' && inputs.scope == 'qualification' && 'Native replacement / NCD-038' ||
+      inputs.card == 'NCD-038' && 'Native console inspection / NCD-038' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'preflight' && 'Instrumentation contracts without a desktop / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stop-diagnostic' && 'Native Windows trace stop diagnostic / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-stock' && 'Installed stock instrumentation / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-ownership' && 'Controlled instrumentation ownership / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'instrumentation-programmable' && 'Installed function and conditional breakpoints / NCD-039' ||
+      inputs.card == 'NCD-039' && inputs.scope == 'qualification' && 'Native replacement / NCD-039' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'preflight' && 'Installed source roots without a target / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-live-edit' && 'Installed live edit / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-diagnostics' && 'Installed build diagnostics / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-boundary' && 'Installed source access boundary / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
+      inputs.card == 'NCD-041' && inputs.scope == 'qualification' && 'Native replacement / NCD-041' ||
+      inputs.card == 'NCD-042' && inputs.scope == 'preflight' && 'Output contracts without a desktop / NCD-042' ||
+      inputs.card == 'NCD-042' && inputs.scope == 'output-stock' && 'Installed stock output / NCD-042' ||
+      inputs.card == 'NCD-042' && inputs.scope == 'qualification' && 'Native replacement / NCD-042' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'smoke-plan-files' && (inputs.mode == 'preflight' && 'Smoke plan guidance / NCD-044' || 'Installed smoke plan files / NCD-044') ||
+      inputs.card == 'NCD-040' && inputs.scope == 'preflight' && 'Native state contract preflight / NCD-040' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'values-controls' && 'Native value safety contracts / NCD-040' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'values-stock' && 'Native installed stock values / NCD-040' ||
+      inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
+      inputs.scope == 'intel-shim-diagnostic' && 'Intel shim comparison / NCD-046' ||
+      inputs.card == 'NCD-046' && inputs.install_platform && inputs.install_platform != 'all' && format('Install diagnostic / {0}', inputs.install_platform) ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-detach' && 'Linux stock passive CLR detach / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'linux-clr-transport' && 'Linux stock CLR transport / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'restart' && 'Installed owned restart / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'cleanup' && 'Installed owned cleanup / NCD-037' ||
+      inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'compound' && 'Single-install lifecycle evidence / NCD-037' ||
+      inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'qualification' && 'Native replacement / NCD-037' || inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
+      inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'preflight' && 'Grid contracts without a desktop / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-row-gestures' && 'Installed physical Grid gestures / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-row-actions' && 'Installed owned row selection and visibility / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-write-fences' && 'Installed Grid write fences / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-detached-review' && 'Installed detached selection / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && 'Installed offscreen Grid viewport / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && inputs.provider_slice == 'grid-visibility-review' && 'Installed retained row and viewport evidence / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && inputs.provider_slice == 'grid-range-review' && 'Installed stale range receiver samples / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && 'Authenticated stale grid refusals / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-selection' && 'Installed owned grid selection / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-reads' && 'Installed read-only grid actions / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'owned-reads' && 'Installed virtualized item / NCD-034' ||
+      inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
+      inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
+      inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
+      (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008')) && inputs.mode != 'qualification' && 'Expression preflight / NCD-008' ||
+      (inputs.scope == 'winforms-modal' || (!inputs.scope && github.ref_name == 'task/NCD-028' && contains(github.event.head_commit.message, '[diagnose-winforms]'))) && 'Window diagnostic / NCD-028' ||
+      (inputs.scope == 'preflight' || (!inputs.scope && github.ref_name == 'task/NCD-028' && !contains(github.event.head_commit.message, '[qualify-windows]'))) && 'Window preflight / NCD-028' ||
+      format('Native replacement / {0}', inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027')) }}
 
 on:
   push:
@@ -75,11 +141,14 @@ on:
             console-qualification-continue,
             console-stock-guardian,
             literal-prompt-grid,
+            literal-prompt-open,
             winforms-modal,
             owned-reads,
             grid-reads,
             grid-selection,
             grid-row-actions,
+            grid-row-gestures,
+            file-dialog-bindings,
             grid-offscreen-viewport,
             grid-stale,
             monitor-lifetime,
@@ -979,7 +1048,7 @@ jobs:
 
   console-inspection:
     name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038' && inputs.scope != 'literal-prompt-grid'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1206,7 +1275,7 @@ jobs:
 
   verify-stock-metadata:
     name: Verify publisher metadata
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && inputs.scope != 'literal-prompt-grid'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1369,13 +1438,26 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
-      - name: Verify the Grid contract and edge-case projection
-        run: >-
-          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeUiGridContractTests|FullyQualifiedName~LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns|FullyQualifiedName~LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement'
+      - name: Verify the changed Grid and File Dialog contracts
+        shell: pwsh
+        run: |
+          $tests = @(
+            'NativeUiGridContractTests',
+            'LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns',
+            'LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement',
+            'ActionPipe_StaleFileDialogKeepsCorrelatedInvocationWithoutPath',
+            'ActionCompletion_StaleFileDialogRefusalDoesNotClaimInvocation',
+            'ActionCompletion_StaleGridKeepsOnlyEffectReceipts',
+            'FileDialogRefusesAnOversizedSerializedFrameBeforeAuthorizingDispatch',
+            'FileDialogOwnerPublishesOnlyTheFirstCorroboratedTuple',
+            'GridGestureReturnsReleasedClickFlagsWithoutClaimingDelivery',
+            'GridRevealAcceptsAnOrdinalChangeOnlyForTheSameBoundRow',
+            'PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation'
+          ) | ForEach-Object { "FullyQualifiedName~$_" }
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter ($tests -join '|')
 
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && !contains(fromJSON('["preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary' || inputs.pointer_case == 'decoy-exit')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
@@ -2042,7 +2124,7 @@ jobs:
   # green build run can never be mistaken for an installed proof of NCD-008.
   expressions:
     name: ${{ (inputs.card == 'NCD-008' && inputs.mode == 'qualification') && format('NCD-008 / {0}', matrix.platform) || format('Expression preflight / {0}', matrix.platform) }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
     strategy:
       fail-fast: false
       matrix:
@@ -2333,7 +2415,7 @@ jobs:
 
   bootstrap-preflight:
     name: Bootstrap preflight / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid"]'), inputs.scope)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -2420,12 +2502,13 @@ jobs:
       (!contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) || (inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
       ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && inputs.pointer_case != 'decoy-exit') ||
-       (inputs.scope != 'literal-prompt-grid' &&
+       (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && inputs.pointer_case != 'decoy-exit') ||
+       (!contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) &&
         ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
-         (inputs.card == 'NCD-034' && contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), inputs.scope)) ||
+         (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
          (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
          (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
          (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
@@ -2641,7 +2724,7 @@ jobs:
         env:
           POINTER_CASE: ${{ inputs.card == 'NCD-031' && inputs.pointer_case || '' }}
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || env.PARITY_MODE == 'literal-prompt-grid'
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030","NCD-034"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2656,7 +2739,7 @@ jobs:
             dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
             return
           }
-          if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-offscreen-viewport','grid-stale','literal-prompt-grid') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
+          if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-row-gestures','grid-offscreen-viewport','grid-stale','literal-prompt-grid','literal-prompt-open') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -2959,6 +3042,65 @@ jobs:
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
           python -m tests.native_grid_row_actions_consumer --primary-replacement
 
+      - name: Witness native Grid reveal and remaining bounded refusals
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-gestures'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridViewportStopsAtTheFirstStaleScopeOrDisconnectedEffect|FullyQualifiedName~DoubleClickWithoutAColumnStillRequiresAnExactCellInterior|FullyQualifiedName~GridGestureReturnsReleasedClickFlagsWithoutClaimingDelivery'
+          python -m tests.native_grid_gesture_consumer --remaining
+
+      - name: Retain original Grid gesture observations and wires
+        if: always() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-gestures'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-034-grid-row-gestures-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/grid-row-gestures-raw
+          if-no-files-found: warn
+          overwrite: false
+
+      - name: Verify installed native Open and Save
+        id: dialog-live
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings'
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: "false"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::UserInteractive) { throw 'An isolated interactive desktop is required.' }
+          uvx --from pytest==9.0.2 --with pytest-asyncio==1.3.0 --with psutil==7.2.2 pytest -q -o addopts= -p no:cacheprovider tests/test_native_file_dialog_consumer.py
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~FileDialog'
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
+          python -m tests.native_file_dialog_consumer
+
+      - name: Fetch and replay pinned dialog evidence
+        id: dialog-replay
+        if: ${{ !cancelled() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $originals = Join-Path $env:PARITY_SCRATCH 'dialog-originals'
+          New-Item -ItemType Directory -Path $originals | Out-Null
+          foreach ($artifact in '15952909784','15984085118','15984195933','15974176997') {
+            gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > (Join-Path $originals "$artifact.zip")
+          }
+          python -m tests.native_file_dialog_consumer --originals $originals --replay-only
+
+      - name: Record independent dialog results
+        if: always() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings'
+        env:
+          LIVE_OUTCOME: ${{ steps.dialog-live.outcome }}
+          REPLAY_OUTCOME: ${{ steps.dialog-replay.outcome }}
+        shell: pwsh
+        run: |
+          "Installed Open and Save: $env:LIVE_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+          "Pinned archive replay: $env:REPLAY_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+
       - name: Verify offscreen and mixed selection in the installed native viewport
         if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && !contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice)
         run: python -m tests.native_grid_offscreen_viewport_consumer
@@ -2986,7 +3128,7 @@ jobs:
         run: python -m tests.native_grid_stale_consumer --range-only
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","grid-reads","grid-selection","grid-row-actions","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
+        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","grid-reads","grid-selection","grid-row-actions","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -3025,6 +3167,54 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
           overwrite: false
 
+      - name: Verify the changed Windows file dialog contract
+        if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --disable-build-servers
+          --filter 'FullyQualifiedName~FileDialog&(FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeSceneBridgeLifecycleTests)'
+          --results-directory (Join-Path $env:PARITY_SCRATCH 'dialog-contract')
+          --logger 'trx;LogFileName=file-dialog-contract.trx'
+
+      - name: Capture only the installed WPF prompt Open example
+        id: literal-open
+        if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        env:
+          PARITY_INSTALL_PLATFORM: ${{ inputs.install_platform }}
+          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case }}
+        run: python -m tests.native_protocol_prompt_open
+
+      - name: Retain the original Open diagnostic and fixture bytes
+        id: upload-literal-open
+        if: always() && env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-literal-prompt-open-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/dialog-contract
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/read-diagnostic
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/ProviderAttachFixture/ProviderAttachFixture.dll
+            ${{ env.PARITY_DEBUGGER }}
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          overwrite: false
+
+      - name: Fetch the retained released Grid and dialog counterparts
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'qualification'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $originals = Join-Path $env:PARITY_SCRATCH 'grid-originals'
+          New-Item -ItemType Directory -Path $originals | Out-Null
+          foreach ($id in (python -m tests.native_grid_qualification originals)) {
+            if ($id -cnotmatch '^[0-9]+$') { throw 'Invalid retained Grid artifact ID.' }
+            gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > (Join-Path $originals "$id.zip")
+          }
+
       - name: Capture the two-sided installed evidence
         id: capture
         if: env.PARITY_MODE == 'qualification'
@@ -3043,6 +3233,9 @@ jobs:
             python -m tests.native_provider_reads_consumer
           } elseif ($env:PARITY_CARD -eq 'NCD-035') {
             python -m tests.native_snapshot_consumer
+          } elseif ($env:PARITY_CARD -eq 'NCD-034') {
+            $env:PROVIDER_SLICE = 'all'
+            python -m tests.native_grid_qualification capture
           } elseif ($env:PARITY_CARD -eq 'NCD-028') {
             python -m tests.native_window_discovery_runner @capture --reference-bridge (Join-Path $scratch 'reference-bridge/FlaUIBridge.exe') --wpf (Join-Path $scratch 'ProviderAttachFixture/ProviderAttachFixture.dll') --winforms (Join-Path $scratch 'SmokeTestApp/SmokeTestApp.dll') --avalonia (Join-Path $scratch 'AvaloniaSmokeApp/AvaloniaSmokeApp.dll')
           } elseif ($env:PARITY_CARD -eq 'NCD-029') {
@@ -3053,7 +3246,8 @@ jobs:
           }
 
       - name: Retain the exact native ZIP used in the installed observation
-        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["minimized-click","minimized-click-corrective","fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && env.PARITY_PACKAGE != '') || (env.PARITY_MODE == 'literal-prompt-grid' && steps.literal-grid.outcome != 'skipped')) }}
+        id: native-package
+        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["minimized-click","minimized-click-corrective","fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && env.PARITY_PACKAGE != '') || (env.PARITY_MODE == 'literal-prompt-grid' && steps.literal-grid.outcome != 'skipped') || (env.PARITY_MODE == 'literal-prompt-open' && steps.literal-open.outcome != 'skipped')) }}
         uses: actions/upload-artifact@v7
         with:
           name: package-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -3076,6 +3270,7 @@ jobs:
         shell: pwsh
         env:
           PARITY_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          PARITY_PACKAGE_ARCHIVE_DIGEST: ${{ steps.native-package.outputs.artifact-digest }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -3085,6 +3280,11 @@ jobs:
           }
           if ($env:PARITY_CARD -eq 'NCD-030') {
             python -m tests.native_provider_qualification_matrix receipt
+            exit $LASTEXITCODE
+          }
+          if ($env:PARITY_CARD -eq 'NCD-034') {
+            $env:PROVIDER_SLICE = 'all'
+            python -m tests.native_grid_qualification receipt
             exit $LASTEXITCODE
           }
           if ($env:PARITY_CARD -eq 'NCD-035') {
@@ -3200,7 +3400,7 @@ jobs:
 
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && inputs.scope != 'literal-prompt-grid' && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -3240,7 +3440,7 @@ jobs:
 
   lifecycle:
     name: ${{ inputs.lifecycle_journey == 'qualification' && 'NCD-037' || inputs.lifecycle_journey == 'compound' && 'NCD-037 compound' || 'NCD-037 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && inputs.scope != 'literal-prompt-grid' && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: ${{ (inputs.lifecycle_journey == 'compound' || inputs.lifecycle_journey == 'qualification') && 180 || 60 }}
     env:

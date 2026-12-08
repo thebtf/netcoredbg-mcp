@@ -118,20 +118,88 @@ public sealed class NativeUiGridContractTests
     [InlineData("click_row")]
     [InlineData("right_click_row")]
     [InlineData("double_click_row")]
-    public void MutationNeverProducesAProviderRequest(string action)
+    public void GridGestureRequiresItsOwnWriteKindAndCannotCrossObservationPipe(string action)
     {
-        var args = Parse($$"""{"action":"{{action}}","automation_id":"Grid","row_index":0,"start_index":0,"end_index":0}""");
-        var (result, observation) = Admit(args);
-        Assert.Null(observation);
-        Assert.Equal("BLOCKED", (string?)result!["status"]);
-        Assert.Equal(action, (string?)result["canonical_action"]);
-        Assert.False(BridgeAccepts(new JsonObject { ["action"] = action, ["automation_id"] = "Grid" }));
+        var (result, request) = Admit(Parse($$"""{"action":"{{action}}","automation_id":"Grid","root_id":"Pane","row_index":120,"row_key":"Other","column":"Name","columns":["Name"],"ensure_visible":true,"max_scrolls":2}"""));
+        Assert.Null(result);
+        Assert.NotNull(request);
+        Assert.Equal("Name", (string?)request["column"]);
+        Assert.Equal(120, (int?)request["row_index"]);
+        var contract = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.NativeUiActionContract", throwOnError: true)!;
+        var read = contract.GetMethod("TryReadSelector", Static)!;
+        var kind = read.GetParameters()[0].ParameterType;
+        var expected = Enum.Parse(kind, action switch
+        {
+            "click_row" => "GridClick", "right_click_row" => "GridRightClick", _ => "GridDoubleClick",
+        });
+        Assert.True((bool)read.Invoke(null, [expected, request, null])!);
+        Assert.False((bool)read.Invoke(null, [Enum.Parse(kind, "GridSingle"), request, null])!);
+        Assert.False(BridgeAccepts(request));
+        request["row_witness"] = new JsonObject();
+        Assert.False((bool)read.Invoke(null, [expected, request, null])!);
+    }
+
+    [Theory]
+    [InlineData("selectedHwnd", "99")]
+    [InlineData("logicalIndex", "2")]
+    [InlineData("searchRootRuntimeId", "[]")]
+    [InlineData("point", "{\"x\":99,\"y\":3}")]
+    [InlineData("column", "null")]
+    [InlineData("receiverHwnd", "0")]
+    public void PointerPermitRejectsAnUnboundWindowRowColumnOrPoint(string key, string value)
+    {
+        var contract = Host.GetType("FlaUIBridge.Commands.NativeUiGridContract", throwOnError: true)!;
+        var valid = contract.GetMethod("ValidGestureWitness", Static)!.CreateDelegate<Func<JsonObject, JsonObject, bool, bool>>();
+        var request = JsonNode.Parse("""
+            {"hwnd":81,"expectedTarget":{"rootRuntimeId":[42]},
+             "selector":{"action":"right_click_row","row_index":120,"column":"Label"}}
+            """)!.AsObject();
+        var witness = JsonNode.Parse("""
+            {"gesture":"right_click_row","selectedHwnd":81,"rootRuntimeId":[42],"searchRootRuntimeId":[43],"gridRuntimeId":[44],
+             "rowRuntimeId":[45],"logicalIndex":120,"visibleOrdinal":3,
+             "rowIdentityDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "column":{"requested":"Label","actual":"Label","gridColumn":1,"cellRuntimeId":[46]},
+             "point":{"x":2,"y":3},"targetBounds":{"left":1,"top":2,"right":5,"bottom":7},
+             "windowBounds":{"left":0,"top":0,"right":30,"bottom":30},"dpi":96,"hitRuntimeId":[47],"receiverHwnd":81}
+            """)!.AsObject();
+        Assert.True(valid(witness, request, false));
+        Assert.False(valid(witness, request, true));
+        witness[key] = JsonNode.Parse(value);
+        Assert.False(valid(witness, request, false));
+    }
+
+    [Theory]
+    [InlineData("column", "null")]
+    [InlineData("column", "{\"requested\":null,\"actual\":\"Name\",\"gridColumn\":0,\"cellRuntimeId\":[]}")]
+    [InlineData("point", "{\"x\":262,\"y\":461}")]
+    [InlineData("targetBounds", "{\"left\":261,\"top\":471,\"right\":546,\"bottom\":473}")]
+    public void DoubleClickWithoutAColumnStillRequiresAnExactCellInterior(string key, string changed)
+    {
+        var contract = Host.GetType("FlaUIBridge.Commands.NativeUiGridContract", throwOnError: true)!;
+        var valid = contract.GetMethod("ValidGestureWitness", Static)!.CreateDelegate<Func<JsonObject, JsonObject, bool, bool>>();
+        var request = JsonNode.Parse("""
+            {"hwnd":81,"expectedTarget":{"rootRuntimeId":[42]},"selector":{"action":"double_click_row","row_index":120}}
+            """)!.AsObject();
+        var witness = JsonNode.Parse("""
+            {"gesture":"double_click_row","selectedHwnd":81,"rootRuntimeId":[42],"searchRootRuntimeId":[43],"gridRuntimeId":[44],
+             "rowRuntimeId":[45],"logicalIndex":120,"visibleOrdinal":3,
+             "rowIdentityDigest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "column":{"requested":null,"actual":"Name","gridColumn":0,"cellRuntimeId":[46]},
+             "point":{"x":403,"y":472},"targetBounds":{"left":261,"top":460,"right":546,"bottom":484},
+             "windowBounds":{"left":255,"top":400,"right":690,"bottom":550},"dpi":96,"hitRuntimeId":[47],"receiverHwnd":81}
+            """)!.AsObject();
+        Assert.True(valid(witness, request, false));
+        witness[key] = JsonNode.Parse(changed);
+        Assert.False(valid(witness, request, false));
     }
 
     [Theory]
     [InlineData("select_range")]
     [InlineData("select_row")]
     [InlineData("ensure_visible")]
+    [InlineData("click_row")]
+    [InlineData("right_click_row")]
+    [InlineData("double_click_row")]
     public void AGridWriteNeverDropsXPathAndMutatesTheFirstGrid(string action)
     {
         var args = Parse($$"""{"action":"{{action}}","xpath":"//*[@AutomationId='OtherGrid']","row_index":0,"start_index":0,"end_index":0}""");
@@ -203,6 +271,123 @@ public sealed class NativeUiGridContractTests
         Assert.Equal("order-a", (string?)row["identity"]);
         Assert.Equal(providerIndex, (int?)compact["row_index"]);
         Assert.Equal(providerIndex.HasValue ? 7 : (int?)null, (int?)compact["index"]);
+    }
+
+    [Theory]
+    [InlineData("click_row", null, "clicked", "clicked")]
+    [InlineData("right_click_row", "right", "right_clicked", "rightClicked")]
+    [InlineData("double_click_row", "double", "double_clicked", "doubleClicked")]
+    public void GridGestureReturnsReleasedClickFlagsWithoutClaimingDelivery(string action, string? kind, string topFlag, string resultFlag)
+    {
+        var bridge = NativeUiActionContractTests.Bridge;
+        var grid = bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var pointer = bridge.GetType("FlaUIBridge.Commands.OwnedPointerInput", throwOnError: true)!;
+        const BindingFlags nested = BindingFlags.NonPublic;
+        var row = JsonNode.Parse("""{"index":2,"row_index":20,"automation_id":"order-a","cells":{"Name":"Order A"}}""")!.AsObject();
+        var id = new[] { 1, 20 };
+        var match = Activator.CreateInstance(grid.GetNestedType("RowMatch", nested)!, [null, row, id]);
+        var binding = Activator.CreateInstance(grid.GetNestedType("OwnedRowBinding", nested)!, [match, id, 20]);
+        var point = Activator.CreateInstance(pointer.GetNestedType("Point", nested)!, [-45, 75]);
+        var bounds = Activator.CreateInstance(pointer.GetNestedType("Rect", nested)!);
+        var receiver = Activator.CreateInstance(pointer.GetNestedType("Receiver", nested)!, [(nint)101, bounds]);
+        var target = Activator.CreateInstance(grid.GetNestedType("GestureTarget", nested)!,
+            [binding, null, null, id, point, bounds, receiver, 96]);
+
+        var payload = (JsonObject)grid.GetMethod("ProjectGesture", Static)!.Invoke(null, [target, action, new JsonObject()])!;
+        var expectedClick = new JsonObject { ["x"] = -45, ["y"] = 75, [resultFlag] = true };
+        Assert.Equal("PASS", (string?)payload["status"]);
+        Assert.Equal(kind, (string?)payload["click_kind"]);
+        Assert.True((bool?)payload[topFlag]);
+        Assert.True(JsonNode.DeepEquals(expectedClick, payload["click_result"]));
+        Assert.True((bool?)payload["pointer_submitted"]);
+        Assert.False((bool?)payload["application_delivery_confirmed"]);
+        Assert.Equal("pre_dispatch", (string?)payload["target_evidence"]);
+
+        var contract = bridge.GetType("FlaUIBridge.Commands.NativeUiGridContract", throwOnError: true)!;
+        var admit = contract.GetMethod("TryAdmitGestureResult", Static)!.CreateDelegate<Func<JsonObject, JsonObject, bool>>();
+        var digest = contract.GetMethod("GestureIdentityDigest", Static)!.CreateDelegate<Func<JsonObject, string>>();
+        var witness = new JsonObject
+        {
+            ["gesture"] = action,
+            ["visibleOrdinal"] = 2,
+            ["logicalIndex"] = 20,
+            ["rowIdentityDigest"] = digest(row),
+            ["point"] = new JsonObject { ["x"] = -45, ["y"] = 75 },
+        };
+        var configuredReply = payload.DeepClone().AsObject();
+        configuredReply.Remove("target_evidence");
+        if (kind != "double")
+        {
+            configuredReply.Remove("pointer_submitted");
+            configuredReply.Remove("application_delivery_confirmed");
+        }
+        Assert.True(admit(witness, configuredReply));
+        Assert.True(JsonNode.DeepEquals(payload, configuredReply));
+        var contradictory = payload.DeepClone().AsObject();
+        contradictory["application_delivery_confirmed"] = true;
+        Assert.False(admit(witness, contradictory));
+        contradictory = payload.DeepClone().AsObject();
+        contradictory["target_evidence"] = "post_dispatch";
+        Assert.False(admit(witness, contradictory));
+        if (kind == "double")
+        {
+            contradictory = configuredReply.DeepClone().AsObject();
+            contradictory.Remove("pointer_submitted");
+            Assert.False(admit(witness, contradictory));
+        }
+    }
+
+    [Fact]
+    public void GridRevealAcceptsAnOrdinalChangeOnlyForTheSameBoundRow()
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", true)!;
+        var matchType = grid.GetNestedType("RowMatch", BindingFlags.NonPublic)!;
+        var bindingType = grid.GetNestedType("OwnedRowBinding", BindingFlags.NonPublic)!;
+        var match = grid.GetMethod("MatchesRevealedGestureRow", Static)!;
+        var row = JsonNode.Parse("""{"index":2,"row_index":20,"automation_id":"order-a","cells":{"Name":"Order A"}}""")!.AsObject();
+        var original = Bind(row, [1, 20], 20);
+        var fresh = row.DeepClone().AsObject();
+        fresh["index"] = 5;
+        Assert.True((bool)match.Invoke(null, [original, Bind(fresh, [1, 20], 20)])!);
+        Assert.False((bool)match.Invoke(null, [original, Bind(fresh, [1, 21], 20)])!);
+        Assert.False((bool)match.Invoke(null, [original, Bind(fresh, [1, 20], 21)])!);
+        fresh["cells"]!["Name"] = "Another order";
+        Assert.False((bool)match.Invoke(null, [original, Bind(fresh, [1, 20], 20)])!);
+
+        object Bind(JsonObject evidence, int[] id, int logicalIndex) => Activator.CreateInstance(bindingType,
+            [Activator.CreateInstance(matchType, [null, evidence, id]), id, logicalIndex])!;
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void GridViewportStopsAtTheFirstStaleScopeOrDisconnectedEffect(bool alreadyScrolled, bool scopeReplaced)
+    {
+        var grid = NativeUiActionContractTests.Bridge.GetType("FlaUIBridge.Commands.GridCommands", throwOnError: true)!;
+        var dispatch = grid.GetMethod("TryDispatchOwnedViewport", Static)!
+            .CreateDelegate<Func<Func<bool>, Func<bool>?, Action, bool>>();
+        using var connection = new CancellationTokenSource();
+        var offsets = new List<int>();
+        var nestedScope = new object();
+        var attachedScope = nestedScope;
+        bool Connected() => !connection.IsCancellationRequested;
+        bool OwnsGrid() => ReferenceEquals(attachedScope, nestedScope);
+        if (alreadyScrolled)
+            Assert.True(dispatch(OwnsGrid, Connected, () => offsets.Add(4)));
+
+        if (scopeReplaced)
+            attachedScope = new object();
+        var submitted = dispatch(() =>
+        {
+            if (!scopeReplaced) connection.Cancel();
+            return OwnsGrid();
+        }, Connected, () => offsets.Add(8));
+
+        Assert.False(submitted);
+        int[] expected = alreadyScrolled ? [4] : [];
+        Assert.Equal(expected, offsets);
     }
 
     [Theory]

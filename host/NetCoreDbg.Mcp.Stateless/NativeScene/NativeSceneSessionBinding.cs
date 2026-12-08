@@ -339,15 +339,19 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             !TryGetBoundWindowHandle(out var hwnd))
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_UNAVAILABLE");
 
-        bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
-            session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
-            TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+        bool SameTarget() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current);
+        bool Current() => SameTarget() && TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+        if (!SameTarget()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
         var result = await observe(bridgePath, target, hwnd, Current).ConfigureAwait(false);
         if (NativeUiDiscoveryContract.Text(result, "kind") == "tool_error")
             return result;
         if (cancellationToken.IsCancellationRequested)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_CANCELLED");
-        return Current() ? result : NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
+        if (!Current()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
+        if (!string.IsNullOrEmpty(bridgePath) && !cancellationToken.IsCancellationRequested)
+            PublishFileDialogOwner(ref _originalFileDialogOwner, target, hwnd, result);
+        return result;
     }
 
     internal bool TryGetCandidate(out JsonElement candidate)
