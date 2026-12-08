@@ -694,7 +694,10 @@ try
         try {
             try { Write-Stage 'publisher.restore' 'start' ([ordered]@{} + $evidence.publisher) }
             finally {
-                Restore-GuestPublisher $evidence.publisher { $publisherLease.owned.Remove() } {
+                Restore-GuestPublisher $evidence.publisher {
+                    Write-Stage 'publisher.remove-owned' 'start' ([ordered]@{} + $evidence.publisher)
+                    $publisherLease.owned.Remove()
+                } {
                     [HostedGuestPublisher]::Contains($evidence.publisher.signerSha256)
                 }
             }
