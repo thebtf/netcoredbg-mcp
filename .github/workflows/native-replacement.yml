@@ -3465,6 +3465,12 @@ jobs:
             }
           }
 
+      - name: Capture the installed selector click after restoring the guest display
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        env:
+          PARITY_READ_PROFILE: primary
+        run: python -m tests.native_pointer_qualification capture-click
+
       - name: Replay and index all original pointer observations
         if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
         env:

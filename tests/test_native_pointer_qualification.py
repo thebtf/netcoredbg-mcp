@@ -1,8 +1,10 @@
 import json
+import sys
 from copy import deepcopy
 
 import pytest
 
+from . import native_pointer_qualification as qualification
 from .native_physical_click_consumer import SIGNATURE, Display
 from .native_pointer_qualification import check_offset_placement, group_profiles
 from .native_pointer_qualification_replay import (
@@ -16,6 +18,28 @@ from .native_pointer_qualification_replay import (
     selected,
     stale_cache_refusal,
 )
+
+
+def test_deferred_click_refuses_a_changed_install_before_starting_a_receiver(tmp_path, monkeypatch):
+    workspace = tmp_path / 'installed'
+    install = workspace / 'candidate'
+    digests = {}
+    for name in qualification.MEMBERS:
+        member = install / name
+        member.parent.mkdir(parents=True, exist_ok=True)
+        member.write_bytes(name.encode())
+        digests[name] = qualification.sha256(member)
+    host = qualification.MEMBERS[0]
+    (install / host).write_bytes(b'a different installed host')
+    stamp = {'hostSha256': digests[host], 'packageMembers': digests}
+    evidence = tmp_path / 'evidence'
+    monkeypatch.setattr(sys, 'argv', ['pointer-qualification', 'capture-click'])
+    monkeypatch.setattr(qualification, 'environment', lambda: (
+        tmp_path, evidence, workspace, None, None, None, None, stamp,
+    ))
+    with pytest.raises(ValueError, match='installed package members no longer identify the candidate'):
+        qualification.main()
+    assert not evidence.exists()
 
 
 def observed_call(tool, arguments, outcome):

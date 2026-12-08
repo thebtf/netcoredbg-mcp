@@ -28,6 +28,10 @@ STAGES = {
     'scroll': ('scroll', partial(replay.scroll.journey, profile='primary', qualify=True)),
     'released-drag': ('owned-drag', replay.drag.journey),
 }
+# The selector click is captured after the restored mixed-DPI offset so its repeated
+# flash refusal cannot cost the base stages or the offset observation that precede it.
+DEFERRED = 'click'
+BASE_STAGES = tuple(stage for stage in STAGES if stage != DEFERRED)
 
 
 def release_observations(root, archives=None):
@@ -295,7 +299,8 @@ async def capture_base(scratch, root, workspace, package, fixture, debugger, ref
     for source in (fixture, fixture.with_suffix('.exe')):
         shutil.copyfile(source, root / source.name)
     paths = (fixture, host, Path(stamp['installedBridge']), debugger, runtime)
-    for stage, (pointer_case, journey) in STAGES.items():
+    for stage in BASE_STAGES:
+        pointer_case, journey = STAGES[stage]
         print(f'Capturing installed pointer stage {stage}', flush=True)
         selected = (fixture, reference, reference_bridge, debugger, runtime) if stage == 'released-drag' else paths
         await capture_stage(root, workspace, stamp, stage, selected, journey, pointer_case)
@@ -303,7 +308,7 @@ async def capture_base(scratch, root, workspace, package, fixture, debugger, ref
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('originals', 'audit-reference', 'capture', 'capture-offset', 'index', 'receipt', 'replay'))
+    parser.add_argument('action', choices=('originals', 'audit-reference', 'capture', 'capture-click', 'capture-offset', 'index', 'receipt', 'replay'))
     parser.add_argument('--output', type=Path)
     parser.add_argument('--package', type=Path)
     parser.add_argument('--source-sha')
@@ -332,13 +337,17 @@ def main():
         asyncio.run(capture_base(scratch, root, workspace, package, fixture, debugger, bridge, stamp))
         return
     verify_install(workspace, stamp)
-    if args.action == 'capture-offset':
-        displays = tuple(map(replay.physical.Display.from_witness, json.loads(os.environ['NCD031_LIVE_TOPOLOGY'])))
-        runtime = workspace / 'fixture-runtime' / 'dotnet.exe'
+    if args.action in ('capture-click', 'capture-offset'):
+        runtime = Path(stamp['fixtureRuntime'])
         require(runtime.is_file(), 'installed fixture runtime was not staged')
         paths = (fixture, Path(stamp['installedHost']), Path(stamp['installedBridge']), debugger, runtime)
-        asyncio.run(capture_stage(root, workspace, stamp, 'offset', paths,
-                                  partial(replay.physical.journey, topology=displays), 'physical-click'))
+        if args.action == 'capture-click':
+            pointer_case, journey = STAGES[DEFERRED]
+            asyncio.run(capture_stage(root, workspace, stamp, DEFERRED, paths, journey, pointer_case))
+        else:
+            displays = tuple(map(replay.physical.Display.from_witness, json.loads(os.environ['NCD031_LIVE_TOPOLOGY'])))
+            asyncio.run(capture_stage(root, workspace, stamp, 'offset', paths,
+                                      partial(replay.physical.journey, topology=displays), 'physical-click'))
         return
     if args.action == 'index':
         checked_evidence(root, stamp, write=True)
