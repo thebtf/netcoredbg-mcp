@@ -277,7 +277,10 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
             (output / "wpf-candidate-wire.json").write_text("[]", encoding="utf-8")
             events.append("peer retired")
 
+    parent_readbacks = 0
+
     def inspect(path):
+        nonlocal parent_readbacks
         if not events:
             assert path == target.parent
             return None
@@ -285,11 +288,11 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
             assert events[-2:] == ["peer retired", "original-file"]
             return None
         assert path == target.parent and events[-2:] == ["original-file", "original-parent"]
-        return None if parent_removed else {"attributes": 0x410, "fileId": 72}
+        parent_readbacks += 1
+        return {"attributes": 0x410, "fileId": 72} if not parent_removed and parent_readbacks == 1 else None
 
     monkeypatch.setattr(literal_open, "path_status", inspect)
     monkeypatch.setattr(literal_open, "LiteralOpenLease", Lease)
-    monkeypatch.setattr("tests.native_literal_open_lease.time", SimpleNamespace(monotonic=iter((0, 4)).__next__))
     monkeypatch.setattr(literal_open, "capture_side", capture)
     monkeypatch.setattr(literal_open, "call", launched)
     monkeypatch.setattr(literal_open, "wait_for_phase", ready)
@@ -299,6 +302,7 @@ def test_refused_open_retains_post_retirement_readback(local_capture, monkeypatc
     assert raised.value is refusal
     cleanup = json.loads((output / "literal-open-cleanup.json").read_text(encoding="utf-8"))
     assert events[-3:] == ["peer retired", "original-file", "original-parent"]
+    assert parent_readbacks == 1
     assert cleanup["fileAfter"] is None and cleanup["closeOrder"] == ["file", "parent"]
     if parent_removed:
         require_cleanup(cleanup, {"fileIdentity": file_identity})
