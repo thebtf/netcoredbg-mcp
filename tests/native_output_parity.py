@@ -19,6 +19,8 @@ from uuid import uuid4
 
 import psutil
 
+from . import native_smoke_cursor_observations as cursors
+from . import native_smoke_cursor_ownership as custody
 from .installed_reference_consumer import CLIENT, PROTOCOL
 from .native_inspection_runner import InspectionWire, data, top_fixture_frame
 from .native_install_journey import Family, private_env
@@ -38,7 +40,7 @@ V1_SCOPE = "smoke-v1-scope"
 V2_PREFLIGHT = "smoke-v2-preflight"
 DIRECTORY_POLL = "app-diagnostics-poll"
 PAIRED_MODES = (BASELINE_LAUNCH, V1_OUTPUT, V1_LAUNCH)
-PRE_EOF_JOURNEYS = ("smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, LAUNCH_DIAGNOSTICS, *PAIRED_MODES)
+PRE_EOF_JOURNEYS = (cursors.JOURNEY, custody.JOURNEY, "smoke-owned-cleanup", V1_SCOPE, V2_PREFLIGHT, BASELINE_BUILD, LAUNCH_DIAGNOSTICS, *PAIRED_MODES)
 BEFORE, AFTER = "NCD042 before [β]", "NCD042 after [β]"
 
 
@@ -1701,8 +1703,10 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
                    mode=None, diagnostic=False, neighbor_program=None):
     ids = count(1)
 
-    async def call(name, label=None, /, **args):
-        return await wire.tool(f"{next(ids)}:{label or name}", name, **args)
+    owner = custody.OWNER if journey == custody.JOURNEY else None
+
+    async def call(name, label=None, /, *, mux_owner=owner, **args):
+        return await wire.tool(f"{next(ids)}:{label or name}", name, mux_owner=mux_owner, **args)
 
     if journey == DIRECTORY_POLL:
         return await exercise_directory_poll(call, workspace / "project", evidence)
@@ -1749,8 +1753,10 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
         empty = data(await call("output_assert_since", "v1-empty-before-launch", checkpoint="before"))
         require(empty["status"] == "PASS" and empty["searched_range"]["line_count"] == 0 and not identity.exists(),
                 "The idle checkpoint did not start with an empty range")
-    if journey == "app-diagnostics":
+    if journey in ("app-diagnostics", cursors.JOURNEY):
         launch_env["NCD044_DIAGNOSTIC_FILE"] = str(project / f"{nonce}.diagnostic.json")
+    if journey == cursors.JOURNEY:
+        launch_env["NCD045_CURSOR_CONTROL"] = "1"
     launched_at = monotonic()
     family.begin()
     started = data(
@@ -1781,6 +1787,15 @@ async def exercise(wire, family, workspace: Path, program: Path | None, side, ev
         before_out == [BEFORE, "NCD042 before barrier"] and before_err == ["NCD042 before stderr"],
         "Unexpected early output or category",
     )
+
+    if journey == custody.JOURNEY:
+        return await custody.exercise(call, family, program, workspace, evidence, target, ticks, nonce, wait_outputs, stop_output_fixture)
+
+    if journey == cursors.JOURNEY:
+        proof = await cursors.exercise_live_sources(call, program, workspace, evidence, nonce, pid,
+                                                   (before_out, before_err), wait_outputs)
+        cleanup = await stop_output_fixture(call, family, target, ticks, nonce)
+        return {**cleanup, "cursors": proof}
 
     if journey == "smoke-owned-cleanup":
         return await exercise_owned_cleanup(
@@ -1942,7 +1957,8 @@ async def stop_output_fixture(call, family, target, ticks, nonce):
     }
 
 
-async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None, *, diagnostic=False):
+async def observe(side, entry, adapter, environment, cwd, out, program, journey, mode=None, *, diagnostic=False,
+                  discover_tools=False):
     family = Family()
     out.mkdir()
     directory_poll = journey == DIRECTORY_POLL
@@ -1980,6 +1996,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
             )
             require(init.get("protocolVersion") == PROTOCOL, "Wrong output MCP dialect")
             await wire.send(method="notifications/initialized", params={})
+            if discover_tools:
+                await wire.catalog("tools/list", "tools", "name")
             family.sample()
             # NativeOutputApp exits on its own after 45 seconds without the first release.
             # Bound this journey from before launch so such an exit cannot pass as cleanup.
@@ -2041,6 +2059,9 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
         and bool(family.current_adapters(str(adapter))) != directory_poll,
         f"{side}: output peers did not drain",
     )
+    if journey == custody.JOURNEY and fixture is not None:
+        await custody.require_retired_host_refusal(command, cwd, {**environment, "NETCOREDBG_PATH": str(adapter)},
+                                                  out, fixture["ownedCursor"])
     if side == "candidate":
         images = [Path(row["image"]) for row in cleanup["observed"] if row["image"]]
         require(
@@ -2051,6 +2072,9 @@ async def observe(side, entry, adapter, environment, cwd, out, program, journey,
 
 
 def capture_cells(platform, journey, *, diagnostic):
+    if journey == custody.JOURNEY:
+        require(not diagnostic, "Owner isolation uses the single native installed path")
+        return [("candidate", None)]
     if diagnostic:
         if platform == "windows-x64" and journey == BASELINE_LAUNCH:
             return [("candidate", "direct")]
@@ -2089,15 +2113,12 @@ async def prepare_smoke_inputs(root, inputs, platform, native, sdk):
     return program, stock, digest
 
 
-async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
-    cells = capture_cells(platform, journey, diagnostic=diagnostic)
-    directory_poll = journey == DIRECTORY_POLL
-    root, inputs = prepare(platform, None if directory_poll else FIXTURE)
-    evidence = root / "evidence"
+async def observe_cells(root, evidence, inputs, prepared, journey, *, diagnostic=False, discover_tools=False):
+    platform = inputs["platform"]
     native, wheel, sdk = (Path(inputs[k]) for k in ("host", "reference", "buildSdk"))
-    program, stock, digest = await prepare_smoke_inputs(root, inputs, platform, native, sdk)
+    program, stock, digest = prepared
     failures = []
-    for side, mode in cells:
+    for side, mode in capture_cells(platform, journey, diagnostic=diagnostic):
         entry = native if side == "candidate" else wheel
         path = Path(side, mode) if mode else Path(side)
         cwd = root / path
@@ -2109,12 +2130,24 @@ async def capture(platform, journey="stock-output-boundary", *, diagnostic=False
         out = evidence / path
         out.parent.mkdir(exist_ok=True)
         try:
-            await observe(side, entry, adapter, env, cwd, out, program, journey, mode, diagnostic=diagnostic)
+            await observe(side, entry, adapter, env, cwd, out, program, journey, mode,
+                          diagnostic=diagnostic, discover_tools=discover_tools)
         except (ValueError, OSError) as exc:
             failures.append(f"{mode}: {exc}" if mode else str(exc))
+    return failures
+
+
+async def capture(platform, journey="stock-output-boundary", *, diagnostic=False):
+    cells = capture_cells(platform, journey, diagnostic=diagnostic)
+    root, inputs = prepare(platform, None if journey == DIRECTORY_POLL else FIXTURE,
+                           qualification_zip=journey == custody.JOURNEY)
+    evidence = root / "evidence"
+    prepared = await prepare_smoke_inputs(root, inputs, platform, Path(inputs["host"]), Path(inputs["buildSdk"]))
+    failures = await observe_cells(root, evidence, inputs, prepared, journey, diagnostic=diagnostic)
+    card = "NCD-045" if journey in (cursors.JOURNEY, custody.JOURNEY) else "NCD-042" if journey == "stock-output-boundary" else "NCD-044"
     save(
         evidence / "summary.json",
-        {"card": "NCD-042" if journey == "stock-output-boundary" else "NCD-044",
+        {"card": card,
          "diagnostic": journey, **({"cells": cells} if diagnostic or journey == BASELINE_BUILD else {}), "failures": failures},
     )
     require(not failures, "; ".join(failures))

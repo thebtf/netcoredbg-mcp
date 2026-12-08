@@ -40,7 +40,8 @@ Console.WriteLine("NCD042 before barrier");
 if (!Released("after")) return 3;
 Console.Error.WriteLine("NCD042 after [β]");
 Console.WriteLine("NCD042 before [β]");
-for (var index = 1; index <= 52; index++)
+var sampleCount = Environment.GetEnvironmentVariable("NCD045_CURSOR_CONTROL") == "1" ? 2 : 52;
+for (var index = 1; index <= sampleCount; index++)
     Console.WriteLine(FormattableString.Invariant($"NCD042 sample-{index:D2} Σ"));
 if (Environment.GetEnvironmentVariable("NCD042_SMOKE_ORACLE") == "1")
     Console.WriteLine($"source=oracle reason=ready marker={nonce:N}");

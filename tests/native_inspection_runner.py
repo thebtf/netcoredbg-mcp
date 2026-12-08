@@ -34,9 +34,12 @@ class InspectionWire(Wire):
         self.inbox: dict[int, dict] = {}
         self.calls: dict[str, int] = {}
 
-    async def request_tool(self, label, name, /, **arguments):
+    async def request_tool(self, label, name, /, *, mux_owner=None, **arguments):
         require(label not in self.calls, f"Duplicate inspection operation: {label}")
-        key = await self.begin("tools/call", {"name": name, "arguments": arguments})
+        params = {"name": name, "arguments": arguments}
+        if mux_owner is not None:
+            params["_meta"] = {"muxSessionId": mux_owner}
+        key = await self.begin("tools/call", params)
         self.calls[label] = key
         self.outstanding[key] = label
         return key

@@ -156,7 +156,7 @@ internal static class LegacySmokeAppDiagnostics
 
     internal static async Task<JsonObject> ObserveAsync(JsonObject probe, string? project,
         Func<LegacyDebugFreshness.Arguments, CancellationToken, Task<JsonObject>> freshnessObserver, CancellationToken token,
-        LaunchSource? launch = null)
+        LaunchSource? launch = null, Action<string, JsonObject>? progress = null)
     {
         if (launch is null && probe[DeclaredLaunchField] is JsonObject declared)
             launch = new(declared, Environment.CurrentDirectory, boundary: null, advertisedBoundary: null);
@@ -174,7 +174,7 @@ internal static class LegacySmokeAppDiagnostics
         string sourceId = $"{Kind}.{acquisition?.Field ?? "observations"}";
         JsonObject? payload = null, acquisitionEvidence = null;
         if (acquisition is not null)
-            (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, directBoundary, token).ConfigureAwait(false);
+            (payload, acquisitionEvidence) = await ReadAsync(acquisition, root, launchDirectory, directBoundary, token, progress).ConfigureAwait(false);
         var declaration = payload is null ? probe : Merge(probe, payload);
         bool reported = acquisition is null || payload is not null;
         JsonObject? freshness = null;
@@ -322,7 +322,7 @@ internal static class LegacySmokeAppDiagnostics
     }
 
     private static async Task<(JsonObject? Payload, JsonObject Evidence)> ReadAsync(FileAcquisition acquisition, PinnedFrameSourceRoot? root,
-        string? launchDirectory, (decimal Modified, string Name)? directBoundary, CancellationToken token)
+        string? launchDirectory, (decimal Modified, string Name)? directBoundary, CancellationToken token, Action<string, JsonObject>? progress)
     {
         var wait = acquisition.Options;
         bool poll = acquisition.Kind == AcquisitionKind.Poll;
@@ -356,6 +356,7 @@ internal static class LegacySmokeAppDiagnostics
         }
         var started = Stopwatch.GetTimestamp();
         int polls = 0;
+        JsonObject? previous = null;
         while (true)
         {
             token.ThrowIfCancellationRequested();
@@ -416,6 +417,7 @@ internal static class LegacySmokeAppDiagnostics
                             projected["terminal"] = true;
                             projected["error"] = $"condition jsonpath evaluation failed: {exception.Message}";
                             evidence["reason"] = "diagnostic JSON condition not satisfied";
+                            PublishProgress();
                             return (null, evidence);
                         }
                     }
@@ -444,9 +446,40 @@ internal static class LegacySmokeAppDiagnostics
                 evidence["reason"] = "diagnostic JSON is not readable";
                 if (poll) evidence["error"] = exception.Message;
             }
+            PublishProgress();
             int remaining = (int)Math.Max(0, timeout - Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             if (remaining == 0) return (null, evidence);
             await Task.Delay(Math.Min(remaining, interval), token).ConfigureAwait(false);
+        }
+
+        void PublishProgress()
+        {
+            if (progress is null || (previous is not null && previous.Count == evidence.Count &&
+                evidence.All(item => item.Key == "polls" || previous.ContainsKey(item.Key) && JsonNode.DeepEquals(item.Value, previous[item.Key])))) return;
+            previous = (JsonObject)evidence.DeepClone();
+            var metadata = (JsonObject)LegacyRuntimeSmokeFileRunner.Compact(evidence)!;
+            if (Text(metadata["reason"]) == missing) metadata.Remove("reason");
+            if (metadata["condition"] is JsonObject condition)
+            {
+                var removed = new JsonArray();
+                foreach (var key in new[] { "expected", "value" })
+                {
+                    bool redacted = condition.Remove(key);
+                    redacted |= condition.Remove(key + "_length");
+                    if (redacted) removed.Add(key);
+                }
+                if (removed.Count != 0)
+                {
+                    if (condition["omitted_fields"] is JsonArray omitted)
+                    {
+                        for (int i = omitted.Count - 1; i >= 0; i--)
+                            if (Text(omitted[i]) is "expected" or "value") omitted.RemoveAt(i);
+                        if (omitted.Count == 0) condition.Remove("omitted_fields");
+                    }
+                    condition["redacted_fields"] = removed;
+                }
+            }
+            progress(acquisition.Field, metadata);
         }
     }
 

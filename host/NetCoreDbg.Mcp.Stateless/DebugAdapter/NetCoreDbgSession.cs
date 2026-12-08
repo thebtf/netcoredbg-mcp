@@ -4630,8 +4630,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             return false;
         }
 
+        var variablesReference = body.TryGetProperty("variablesReference", out var reference) && reference.ValueKind == JsonValueKind.Number
+            && reference.TryGetInt32(out var value) && value > 0 ? value : 0;
         lock (_stateGate) _activityOutput++;
-        return _outputBuffer.Append(text, category);
+        return _outputBuffer.Append(text, category, variablesReference);
     }
 
     private static bool TryDecodeOutputString(JsonElement element, out string text)

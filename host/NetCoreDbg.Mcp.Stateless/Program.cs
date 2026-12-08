@@ -626,6 +626,8 @@ internal static partial class Program
             public double timestamp { get; private set; }
             internal string? Caller { get; init; }
             internal LegacyTraceHitScope? SmokeScope { get; init; }
+            internal long DebuggerGeneration { get; init; }
+            internal long Sequence { get; init; }
 
             internal void MarkPublished() => timestamp = (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
         }
@@ -2033,7 +2035,11 @@ internal static partial class Program
                     else if (name == "runtime_smoke_cleanup_contract")
                         data = _legacySmoke.CleanupContract(muxId, _legacyGroups.Count == 0 && _legacyBreakpointSessionId is null ? _legacyOutputEvidence.Clear : null);
                     else if (name is "runtime_smoke_evidence_bundle" or "runtime_smoke_tail_events" or "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta")
-                        data = _legacySmoke.Observe(name, arguments, muxId);
+                    {
+                        var sources = name is "runtime_smoke_mark_event_cursor" or "runtime_smoke_get_event_delta"
+                            ? CaptureLegacySmokeCursorSources() : default;
+                        data = _legacySmoke.Observe(name, arguments, muxId, sources.Output, sources.Trace);
+                    }
                     else
                     {
                         if (!arguments.TryGetValue("run_id", out var runIdValue) || runIdValue.ValueKind != JsonValueKind.String ||
@@ -3457,7 +3463,8 @@ internal static partial class Program
                                 && IsLegacyTraceSourceConfirmed(point.File) && LegacyTraceObservationCurrent(point)
                                 && session.LegacyBreakpointEventsComplete;
                             var entry = new LegacyTraceEntry(point.File, point.Line, point.Expression, value, threadId, point.Id)
-                                { Caller = point.Caller, SmokeScope = originalBinding ? attempt.Scope : null };
+                                { Caller = point.Caller, SmokeScope = originalBinding ? attempt.Scope : null,
+                                    DebuggerGeneration = generation, Sequence = _legacyTraceAppendCount + 1 };
                             if (_legacyTraceLog.Count == 1000) { _legacyTraceLog.Dequeue(); _legacyTraceDropCount++; }
                             _legacyTraceLog.Enqueue(entry);
                             _legacyTraceAppendCount++;
@@ -4471,6 +4478,74 @@ internal static partial class Program
                 LegacyLaunchSummary.StartMessage(appType) ?? LegacyStateMessage(launchState));
         }
 
+        private (LegacySmokeOutputSource? Output, LegacySmokeTraceSource? Trace) CaptureLegacySmokeCursorSources()
+        {
+            if (_legacySessionId is not { } id || _legacyStarting || _legacyStopping || _legacyAttachClosing) return default;
+            var origin = new LegacySmokeDebuggerOrigin(_legacySessionGeneration, id);
+            LegacySmokeOutputSource? output;
+            lock (_lifetimeGate)
+                output = _outputs.TryGetValue(id, out var lifetime) ? new(origin, lifetime.Buffer) : null;
+            return (output, new LegacySmokeTraceSource(origin, ReadLegacySmokeTracePage));
+        }
+
+        private (JsonObject Cursor, JsonObject? Delta) ReadLegacySmokeTracePage(LegacySmokeTraceCursor? cursor, int limit)
+        {
+            long after = cursor?.AfterSequence ?? _legacyTraceAppendCount, nextSequence = after;
+            long firstNew = 0, ordinal = 0, boundaryOrdinal = 0;
+            int count = 0, available = 0;
+            double? start = null, latest = null, boundary = null;
+            var entries = cursor is not null ? new JsonArray() : null;
+            foreach (var entry in _legacyTraceLog)
+            {
+                if (entry.DebuggerGeneration != _legacySessionGeneration) continue;
+                count++;
+                start ??= entry.timestamp;
+                ordinal = latest == entry.timestamp ? ordinal + 1 : 1;
+                latest = entry.timestamp;
+                if (entry.Sequence <= after)
+                {
+                    boundary = entry.timestamp;
+                    boundaryOrdinal = ordinal;
+                    continue;
+                }
+                available++;
+                if (firstNew == 0) firstNew = entry.Sequence;
+                if (entries is null || entries.Count == limit) continue;
+                var row = new JsonObject
+                {
+                    ["timestamp"] = entry.timestamp, ["line"] = entry.line, ["thread_id"] = entry.thread_id,
+                };
+                LegacyRuntimeSmokeFileRunner.PutCompactText(row, "file", entry.file);
+                LegacyRuntimeSmokeFileRunner.PutCompactText(row, "expression", entry.expression);
+                LegacyRuntimeSmokeFileRunner.PutCompactText(row, "value", entry.value);
+                LegacyRuntimeSmokeFileRunner.PutCompactText(row, "tracepoint_id", entry.tracepoint_id);
+                entries.Add(row);
+                boundary = entry.timestamp;
+                boundaryOrdinal = ordinal;
+                nextSequence = entry.Sequence;
+            }
+            if (boundary is null && cursor is { } startCursor)
+            {
+                TryReadTraceTimestamp(startCursor.Token, "after_timestamp", out boundary);
+                TryReadTraceInteger(startCursor.Token, "after_ordinal", out boundaryOrdinal);
+            }
+            var continuation = new JsonObject
+            {
+                ["after_sequence"] = nextSequence, ["after_timestamp"] = boundary, ["after_ordinal"] = boundaryOrdinal,
+                ["global_after_timestamp"] = boundary, ["global_after_ordinal"] = boundaryOrdinal, ["tracepoint_id"] = null,
+                ["buffer_start_timestamp"] = start, ["buffer_size"] = count,
+                ["append_generation"] = _legacyTraceAppendCount, ["drop_generation"] = _legacyTraceDropCount,
+            };
+            if (entries is null) return (continuation, null);
+            long dropped = after >= _legacyTraceAppendCount ? 0 : (firstNew == 0 ? _legacyTraceAppendCount : firstNew - 1) - after;
+            return (continuation, new JsonObject
+            {
+                ["entries"] = entries, ["available"] = available, ["limit"] = limit, ["limited"] = available > limit,
+                ["stale_cursor"] = dropped > 0 || after > _legacyTraceAppendCount,
+                ["dropped_count"] = dropped, ["truncated"] = count >= 1000,
+            });
+        }
+
         private (LegacyRuntimeSmokeEffect? Effect, Func<JsonObject, CancellationToken, Task<JsonObject>>? Observer) CreateLegacySmokeBindings(
             JsonNode? plan, long generation, string? sessionId, string? owner, string? projectRoot, RequestId requestId)
         {
@@ -4493,6 +4568,7 @@ internal static partial class Program
             Func<JsonObject, CancellationToken, Task<JsonObject>>? observer = null;
             var effect = new LegacyRuntimeSmokeEffect
             {
+                CursorOrigin = sessionId is null ? null : new(generation, sessionId),
                 V1 = v1 ? new(projectRoot, RunV1Step, (teardown, fixtures) => cleanup.Scope.FinishV1!(teardown, fixtures)) : null,
                 BaselineLaunch = v1 ? null : (launch, runEffect, token) => Launch(launch.Deserialize<Dictionary<string, JsonElement>>()!, runEffect, token),
                 BaselineHygiene = hasHygiene ? RunHygiene : null,
@@ -4605,7 +4681,8 @@ internal static partial class Program
                         CallToolResult started;
                         try
                         {
-                            started = await StartLegacyUnderGateAsync(null, arguments, owner, restarting: false, token, projectRoot, Publish)
+                            started = await StartLegacyUnderGateAsync(null, arguments, owner, restarting: false, token, projectRoot,
+                                    (publishedGeneration, publishedSessionId) => Publish(runEffect, publishedGeneration, publishedSessionId))
                                 .ConfigureAwait(false);
                         }
                         finally
@@ -4637,10 +4714,11 @@ internal static partial class Program
                 sessionId = null;
             }
 
-            void Publish(long publishedGeneration, string publishedSessionId)
+            void Publish(LegacyRuntimeSmokeEffect runEffect, long publishedGeneration, string publishedSessionId)
             {
                 generation = publishedGeneration;
                 sessionId = publishedSessionId;
+                runEffect.CursorOrigin = new(publishedGeneration, publishedSessionId);
                 if (cleanup.Scope is not null) cleanup = CreateLegacySmokeCleanupScope(generation, sessionId, owner, sequential: v1, requestId, v1 ? V1Stopped : null);
                 if (v1)
                 {
@@ -4661,9 +4739,11 @@ internal static partial class Program
             var tracepoints = LegacyRuntimeSmokeFileRunner.UsesTracepoint(plan);
             var processMetrics = sessionId is not null;
             var planCleanup = LegacyRuntimeSmokeFileRunner.UsesPlanCleanup(plan) || LegacyRuntimeSmokeFileRunner.UsesCaseDebugCleanup(plan);
-            if (hygiene is null && fixtureProjectRoot is null && !tracepoints && !processMetrics && !planCleanup && !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan)) return null;
+            if (hygiene is null && fixtureProjectRoot is null && !tracepoints && !processMetrics && !planCleanup &&
+                !LegacyRuntimeSmokeFileRunner.UsesEvaluation(plan) && !LegacyRuntimeSmokeFileRunner.UsesAppDiagnostics(plan)) return null;
             return new LegacyRuntimeSmokeEffect
             {
+                CursorOrigin = sessionId is null ? null : new(generation, sessionId),
                 BaselineHygiene = hygiene,
                 FixtureProjectRoot = fixtureProjectRoot,
                 PlanCleanup = planCleanup ? CreateLegacySmokeCleanupScope(generation, sessionId, owner).Scope : null,
@@ -5168,7 +5248,7 @@ internal static partial class Program
             {
                 "app_diagnostics" => LegacySmokeAppDiagnostics.ObserveAsync(probe, diagnosticProject,
                     (expected, observationToken) => ObserveLegacyDiagnosticFreshnessAsync(expected, diagnosticProject, generation, sessionId, owner, observationToken),
-                    token, effect?.DiagnosticLaunch),
+                    token, effect?.DiagnosticLaunch, effect?.DiagnosticAcquisitionProgress),
                 "debug.evaluate" when effect is not null => ObserveLegacySmokeEvaluationAsync(probe["expression"]!.GetValue<string>(),
                     probe["name"]?.GetValue<string>(), generation, sessionId, owner, effect, token),
                 _ => ObserveLegacySmokeOutputAsync(probe, generation, sessionId, owner, token),
@@ -11376,22 +11456,22 @@ internal static partial class Program
                 Tool("ui_invoke", "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.", FlaUIBridge.Commands.NativeUiActionContract.SchemaInvoke, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_annotated_screenshot", "Capture the original or explicitly selected owned window and draw numbered UI element boxes. Returns an inline WebP preview, a session-owned HD file, and a compact or full element index.", ObservedWindowScreenshot.AnnotatedInputSchema, new ToolAnnotations { IdempotentHint = true, ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return a full-window inline WebP preview and a session-owned HD file of the original main window or the explicitly selected main window. Both honor max_width without upscaling (default 1568). Unrecognized format names use WebP. NETCOREDBG_SCREENSHOT_QUALITY sets lossy HD quality (default 80); preview quality is always 80. Eligible evidence capture may briefly activate the original owned window for one verified BitBlt after a probable-black PrintWindow and restore the previous foreground window.", ObservedWindowScreenshot.InputSchema, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
-                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"]},"args":{"type":["array","null"],"items":{"type":"string"}},"env":{"type":["object","null"]},"launch_profile":{"type":["string","null"]},"stop_at_entry":{"type":"boolean"},"pre_build":{"type":"boolean"},"build_project":{"type":["string","null"]},"build_configuration":{"type":"string","enum":["Debug","Release"]},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
+                Tool("start_debug", "Start one implicit native session. pre_build defaults to true and requires build_project; stealth_mode defaults to false.", """{"type":"object","properties":{"program":{"type":"string","minLength":1},"cwd":{"type":["string","null"],"default":null},"args":{"type":["array","null"],"items":{"type":"string"},"default":null},"env":{"type":["object","null"],"default":null},"launch_profile":{"type":["string","null"],"default":null},"stop_at_entry":{"type":"boolean","default":false},"pre_build":{"type":"boolean","default":true},"build_project":{"type":["string","null"],"default":null},"build_configuration":{"type":"string","enum":["Debug","Release"],"default":"Debug"},"stealth_mode":{"type":"boolean","default":false}},"required":["program"],"additionalProperties":false}"""),
                 Tool("inspect_debug_launch_compatibility", "Inspect target and active dbgshim versions without launching. Native launch does not automatically select cached shims.", """{"type":"object","properties":{"program":{"type":"string","minLength":1}},"required":["program"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan without running it. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. file.json, debug.evaluate, debug.tracepoint and process.metric accept before and after. process.metric samples a supported live owned Windows or Linux debug target. oracle_pack accepts file, output, evaluation, tracepoints, process metrics and app diagnostic sources. Output probes and oracle packs also accept before and after.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_plan", "Validate a supported native runtime-smoke plan without running it. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. file.json, debug.evaluate, debug.tracepoint and process.metric accept before and after. process.metric samples a supported live owned Windows or Linux debug target. oracle_pack accepts file, output, evaluation, tracepoints, process metrics and app diagnostic sources. Output probes and oracle packs also accept before and after.", """{"type":"object","properties":{"plan":{"type":["object","null"],"default":null},"plan_path":{"type":["string","null"],"default":null}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("run_runtime_smoke", "Run a supported inline runtime-smoke plan. debug.evaluate and debug.tracepoint can execute code in the owned debug session.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("ui_send_system_event", "Send a supported system event through the active UI backend.", """{"properties":{"event":{"title":"Event","type":"string"},"mode":{"default":"toggle","title":"Mode","type":"string"}},"required":["event"],"title":"ui_send_system_eventArguments","type":"object"}""", new ToolAnnotations { OpenWorldHint = false }),
-                Tool("runtime_smoke_validate_probe", "Validate a supported runtime-smoke probe without taking debugger actions. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_probe", "Start a durable runtime-smoke probe. Tracepoint guards remove only points created by their case. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"]},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"]},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"]},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_run_plan", "Start a supported native runtime-smoke plan. Evaluation can execute code. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"plan":{"type":["object","null"]},"plan_path":{"type":["string","null"]},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_validate_probe", "Validate a supported runtime-smoke probe without taking debugger actions. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"],"default":null},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"],"default":null},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"],"default":null},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_probe", "Start a durable runtime-smoke probe. Tracepoint guards remove only points created by their case. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"probe":{"type":"object"},"name":{"type":["string","null"],"default":null},"phase":{"type":"string","default":"after"},"budgets":{"type":["object","null"],"default":null},"debug_preflight":{"type":"boolean","default":false},"tracepoint_guard":{"type":["object","null"],"default":null},"agent_mode":{"type":"boolean","default":false}},"required":["probe"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_run_plan", "Start a supported native runtime-smoke plan. Evaluation can execute code. Supply either an inline plan or an in-project UTF-8 JSON or YAML plan_path. Relative plan paths resolve from the server working directory. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"plan":{"type":["object","null"],"default":null},"plan_path":{"type":["string","null"],"default":null},"agent_mode":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_get_result", "Get a retained native runtime-smoke result owned by this mux client.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned native runtime-smoke result; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_wait_for_result", "Wait up to 30 seconds for an owned runtime-smoke result and its bounded evidence. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"timeout_ms":{"type":"integer","minimum":0,"maximum":30000,"default":1000},"poll_interval_ms":{"type":"integer","minimum":0,"maximum":30000,"default":100},"after_cursor":{"type":"integer","minimum":0,"default":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_stop", "Cancel or join an owned native runtime-smoke run; an undrained run stays nonfinal.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_start", "Start a supported inline runtime-smoke plan as a durable run.", """{"type":"object","properties":{"plan":{"type":"object"}},"required":["plan"],"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_evidence_bundle", "Read bounded lifecycle evidence for an owned native runtime-smoke run; agent_mode is blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0,"maximum":128}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_mark_event_cursor", "Mark an owned native lifecycle cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"]},"include_trace_source":{"type":["boolean","null"]},"include_app_diagnostics":{"type":["boolean","null"]}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
-                Tool("runtime_smoke_get_event_delta", "Read lifecycle events after an owned cursor; additional sources and agent_mode are blocked.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":128},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_evidence_bundle", "Read bounded evidence for an owned native runtime-smoke run. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0,"default":0},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_tail_events", "Read bounded lifecycle events for an owned native runtime-smoke run.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"after_cursor":{"type":"integer","minimum":0,"default":0},"limit":{"type":"integer","minimum":0,"maximum":128,"default":50}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_mark_event_cursor", "Mark an owned lifecycle cursor and optional output, trace and diagnostic positions. Agent mode includes all available sources unless explicitly excluded.", """{"type":"object","properties":{"run_id":{"type":"string","minLength":1},"agent_mode":{"type":"boolean","default":false},"include_debug_output":{"type":["boolean","null"],"default":null},"include_trace_source":{"type":["boolean","null"],"default":null},"include_app_diagnostics":{"type":["boolean","null"],"default":null}},"required":["run_id"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("runtime_smoke_get_event_delta", "Read bounded lifecycle, debugger output, trace and diagnostic entries after an owned cursor. Use agent_mode for a follow-up request.", """{"type":"object","properties":{"cursor":{"type":"object"},"event_limit":{"type":"integer","minimum":0,"maximum":128,"default":50},"agent_mode":{"type":"boolean","default":false}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("runtime_smoke_cleanup_contract", "Check native runtime-smoke cleanup; unconfirmed cleanup remains blocked.", """{"type":"object","properties":{},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("attach_debug", "Attach to an existing local process (Windows or qualified Linux x64 stock CLR transport). Stop never terminates an attached target; CLR detach may remain unconfirmed.", """{"type":"object","properties":{"process_id":{"type":"integer","minimum":1,"maximum":2147483647}},"required":["process_id"],"additionalProperties":false}"""),
                 Tool("restart_debug", "Restart with the saved launch configuration; rebuild defaults to true and requires build_project.", """{"type":"object","properties":{"rebuild":{"type":"boolean","default":true}},"additionalProperties":false}"""),
@@ -11400,7 +11480,7 @@ internal static partial class Program
                 Tool("cleanup_processes", "View process observations or join captured cleanup owners. PIDs do not authorize termination; attached detach remains unconfirmed.", """{"type":"object","properties":{"force":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("get_debug_state", "Read observed implicit session state. Inventories are not atomic; active debuggee liveness and unobserved threads remain null. Unavailable or oversized details return only execution state with a warning.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedRead),
                 Tool("debuggee_activity", "Observe DAP events and trace entries during a bounded running-session window.", """{"type":"object","properties":{"window_ms":{"type":"integer","minimum":1,"maximum":30000,"default":1000}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
-                Tool("verify_debug_freshness", "Compare recorded DAP process metadata, observed inventories, workspace and artifact paths; a recorded PID does not prove liveness or process identity.", """{"type":"object","properties":{"expected_process_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647},"expected_process_name":{"type":["string","null"]},"expected_workspace":{"type":["string","null"]},"expected_sources":{"type":["array","null"],"items":{"type":"string"}},"expected_modules":{"type":["array","null"],"items":{"type":"string"}},"expected_artifacts":{"type":["array","null"],"items":{"type":"string"}},"require_active_process":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
+                Tool("verify_debug_freshness", "Compare recorded DAP process metadata, observed inventories, workspace and artifact paths; a recorded PID does not prove liveness or process identity.", """{"type":"object","properties":{"expected_process_id":{"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647,"default":null},"expected_process_name":{"type":["string","null"],"default":null},"expected_workspace":{"type":["string","null"],"default":null},"expected_sources":{"type":["array","null"],"items":{"type":"string"},"default":null},"expected_modules":{"type":["array","null"],"items":{"type":"string"},"default":null},"expected_artifacts":{"type":["array","null"],"items":{"type":"string"},"default":null},"require_active_process":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("get_threads", "Get threads from the implicit session.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedRead),
                 Tool("get_call_stack", "Read up to 256 frames from a stopped thread.", """{"type":"object","properties":{"thread_id":{"default":null,"type":["integer","null"]},"levels":{"default":20,"type":"integer","minimum":1,"maximum":256}},"additionalProperties":false}""", ClosedRead),
                 Tool("add_breakpoint", "Set a source breakpoint; requested options require advertised adapter support and are not proof of enforcement.", """{"type":"object","properties":{"file":{"type":"string","minLength":1},"line":{"type":"integer","minimum":1,"maximum":2147483647},"condition":{"default":null,"type":["string","null"]},"hit_condition":{"default":null,"type":["string","null"]}},"required":["file","line"],"additionalProperties":false}""", ClosedChange),
@@ -11418,7 +11498,7 @@ internal static partial class Program
                 Tool("get_trace_delta", "Read entries after a trace cursor or monotonic timestamp; stale marks report lost retention.", """{"type":"object","properties":{"cursor":{"type":["object","number","null"]},"limit":{"default":null,"type":["integer","null"]},"tracepoint_id":{"default":null,"type":["string","null"]}},"required":["cursor"],"additionalProperties":false}""", new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool("clear_trace_log", "Clear retained trace entries with owner permission.", """{"type":"object","properties":{},"additionalProperties":false}""", ClosedDestructive),
                 Tool("clear_breakpoints", "Clear source breakpoints for one file, or all source and function breakpoints. Uncertain writes are not retried.", """{"type":"object","properties":{"file":{"default":null,"type":["string","null"]}},"additionalProperties":false}""", ClosedDestructive),
-                Tool("debug_hygiene_preflight", "Clear scoped direct instrumentation and report remaining points; group owners are preserved and unconfirmed writes are not retried.", """{"type":"object","properties":{"file":{"type":["string","null"]},"clear_breakpoints":{"type":"boolean","default":true},"clear_trace_log":{"type":"boolean","default":true},"clear_exception_filters":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
+                Tool("debug_hygiene_preflight", "Clear scoped direct instrumentation and report remaining points; group owners are preserved and unconfirmed writes are not retried.", """{"type":"object","properties":{"file":{"type":["string","null"],"default":null},"clear_breakpoints":{"type":"boolean","default":true},"clear_trace_log":{"type":"boolean","default":true},"clear_exception_filters":{"type":"boolean","default":false}},"additionalProperties":false}""", new ToolAnnotations { DestructiveHint = true, OpenWorldHint = false }),
                 Tool("get_scopes", "Get scopes for the current stopped stack frame, or an explicit frame ID. Select a fresh stack after execution.", """{"type":"object","properties":{"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"additionalProperties":false}""", ClosedRead),
                 Tool("get_variables", "Get variables for a reference in the current stopped context. The adapter can filter named or indexed children before paging.", """{"type":"object","properties":{"variables_reference":{"type":"integer","minimum":1,"maximum":2147483647},"filter":{"default":null,"type":["string","null"],"enum":["named","indexed",null]},"start":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647},"count":{"default":null,"type":["integer","null"],"minimum":0,"maximum":2147483647}},"required":["variables_reference"],"additionalProperties":false}"""),
                 Tool("evaluate_expression", "Evaluate in the current stopped context. Expressions may mutate the debuggee; mux ownership is required and uncertain writes are not retried.", """{"type":"object","properties":{"expression":{"type":"string"},"frame_id":{"default":null,"type":["integer","null"],"minimum":-2147483648,"maximum":2147483647}},"required":["expression"],"additionalProperties":false}""", UncertainEvaluation),

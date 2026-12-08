@@ -7158,6 +7158,11 @@ public sealed class ModernProtocolContractTests
         Assert.False(stealth.ContainsKey("const"));
     }
 
+    [Fact]
+    public Task LegacyCompat_LaunchAndSmokeCatalog_PreserveReleasedParameterDefaults() => AssertLegacyCatalogDefaultsAsync(
+        "start_debug", "verify_debug_freshness", "debug_hygiene_preflight",
+        "runtime_smoke_validate_plan", "runtime_smoke_run_plan", "runtime_smoke_validate_probe", "runtime_smoke_run_probe");
+
     private static async Task AssertLegacyCatalogDefaultsAsync(params string[] names)
     {
         var baseline = Path.Combine(RepositoryLayout.Root, "tests", "fixtures", "installed_python_0.23.17", "catalog.json");
