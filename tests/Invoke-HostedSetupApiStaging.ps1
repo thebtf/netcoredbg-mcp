@@ -7,9 +7,10 @@ $ErrorActionPreference = 'Stop'
 
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
     $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $env:NCD031_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_JOB -cne 'display-topology' -or
-    ($env:NCD031_DISPLAY_MODE -cne 'preflight' -and
-        ($env:NCD031_DISPLAY_MODE -cne 'guest-publisher' -or $env:GITHUB_RUN_ATTEMPT -cne '1')) -or
+    $env:GITHUB_JOB -cne 'parity' -or $env:PARITY_CARD -cne 'NCD-031' -or
+    $env:PARITY_MODE -cne 'owned-reads' -or $env:PARITY_POINTER_CASE -cne 'physical-click' -or
+    $env:PARITY_READ_PROFILE -cne 'primary' -or $env:NCD031_DISPLAY_MODE -cne 'guest-publisher' -or
+    $env:GITHUB_RUN_ATTEMPT -cne '1' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP)
 {
     throw 'NO_TOPOLOGY: this operation requires the disposable hosted Windows x64 job.'
@@ -62,9 +63,15 @@ $errorFileExists = 80
 $receipt = [ordered]@{
     previousNonInteractive = $previous
     copied = $copied
-    lastError = if (!$copied) { $lastError }
-    lastErrorHex = if (!$copied) { '0x{0:X8}' -f $lastError }
-    destinationInf = if ($copied -or $lastError -eq $errorFileExists) { $destination.ToString() }
+    lastError = if (!$copied)
+    { $lastError
+    }
+    lastErrorHex = if (!$copied)
+    { '0x{0:X8}' -f $lastError
+    }
+    destinationInf = if ($copied -or $lastError -eq $errorFileExists)
+    { $destination.ToString()
+    }
 }
 [Console]::Out.WriteLine('NCD031-STAGING ' + ($receipt | ConvertTo-Json -Compress))
 [Console]::Out.Flush()
