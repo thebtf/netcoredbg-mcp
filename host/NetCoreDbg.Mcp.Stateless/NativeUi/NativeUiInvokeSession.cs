@@ -210,8 +210,15 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         bool ApproveWindow(JsonObject window) => authorizeDispatch() && (foreground
             ? NativeForeground.MatchesPin(request, window) && IsOwnedTopLevel(new IntPtr(hwnd), target.ProcessId)
             : OwnedWindow(window) && MatchesWindowStateRequest(request, window)) && authorizeDispatch();
-        Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token) => handoff is null
-            ? Task.FromResult(ApproveWindow(window)) : handoff(() => ApproveWindow(window), token);
+        var selectorStealth = (string?)request["operation"] == NativeSelectorClickWire.Prepare && (bool?)request["stealth"] == true;
+        NativeForeground.PinnedForeground? selectorPrior = null;
+        async Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token)
+        {
+            if (!(handoff is null ? ApproveWindow(window) : await handoff(() => ApproveWindow(window), token).ConfigureAwait(false)))
+                return false;
+            if (selectorStealth) selectorPrior = NativeForeground.PinnedForeground.TryCapture();
+            return true;
+        }
         JsonObject Refused(string suffix) => windowState ? new JsonObject
         {
             ["message"] = suffix switch
@@ -350,18 +357,38 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             }
         }
         var cleaned = launch is null || await CleanupHelperAsync(launch, drains).ConfigureAwait(false);
-        lock (_gate)
+        try
         {
-            if (!cleaned)
+            if (cleaned && selectorStealth && (string?)result["status"] == "complete" &&
+                (string?)result["data"]?["method"] == "InvokePattern" &&
+                (selectorPrior is null || request["selectedWindow"] is not JsonObject selected ||
+                 !NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _) ||
+                 !selectorPrior.ConfirmSelectorClick(selectedHwnd, target.ProcessId,
+                     NativeUiFallbackDiscovery.StartTicks(target.ProcessIdentity, target.ProcessId),
+                     result[NativeSelectorClickWire.ForegroundTrace] as JsonObject,
+                     () => !operation.IsCancellationRequested && ApproveWindow(selected))))
             {
-                _pendingCleanup = launch;
-                _pendingDrains = drains;
+                result["status"] = "unknown";
+                result.Remove("data");
+                result["message"] = "InvokePattern was dispatched, but the previous foreground could not be confirmed; do not automatically retry.";
             }
-            _activeCancellation = null;
-            _activeCompletion = null;
         }
-        operation.Dispose();
-        completion.TrySetResult(cleaned);
+        finally
+        {
+            selectorPrior?.Dispose();
+            lock (_gate)
+            {
+                if (!cleaned)
+                {
+                    _pendingCleanup = launch;
+                    _pendingDrains = drains;
+                }
+                _activeCancellation = null;
+                _activeCompletion = null;
+            }
+            operation.Dispose();
+            completion.TrySetResult(cleaned);
+        }
         if (!cleaned && tool == NativePhysicalClick.HoverTool && (string?)result["status"] is "complete" or "unknown")
             return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.HoverUncertain + " Window helper cleanup was not confirmed." };
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
@@ -370,6 +397,13 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " The helper did not exit cleanly after dispatch." };
         if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
         if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
+        if (!cleaned && selectorStealth && (string?)result["status"] is "complete" or "unknown")
+        {
+            result["status"] = "unknown";
+            result.Remove("data");
+            result["message"] = "The click may have executed, but window helper cleanup was not confirmed; do not automatically retry.";
+            return result;
+        }
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)

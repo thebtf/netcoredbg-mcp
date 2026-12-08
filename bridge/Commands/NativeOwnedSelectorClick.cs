@@ -95,7 +95,7 @@ internal static class NativeOwnedSelectorClick
                     prior?.IsCurrentForeground() == false)
                     return Failed("The click target changed before InvokePattern dispatch.");
                 var restored = true;
-                var trace = prior is not null && Environment.GetEnvironmentVariable("NETCOREDBG_MCP_WINDOW_TRACE") == "1";
+                var trace = prior is not null;
                 var dispatch = trace ? NativeOwnedPointer.SampleForeground() : default;
                 (uint Tick, long Hwnd) returned = default;
                 try

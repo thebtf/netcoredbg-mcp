@@ -254,7 +254,7 @@ internal static class NativeOwnedPointer
         public void Dispose() => process.Dispose();
     }
 
-    private static void WaitWhileForeground(nint hwnd)
+    internal static void WaitWhileForeground(nint hwnd)
     {
         var settle = Stopwatch.StartNew();
         _ = WaitForForegroundChange(hwnd, GetForegroundWindow,

@@ -671,6 +671,46 @@ public sealed class LegacyWindowStateContractTests
         Assert.Equal(expected ? (nint)11 : (nint)initial, foreground);
     }
 
+    [Theory]
+    [InlineData(11, 0, true, false, true, true, 0)]
+    [InlineData(22, 11, true, false, true, true, 1)]
+    [InlineData(22, 11, true, false, false, false, 1)]
+    [InlineData(22, 0, true, false, true, false, 0)]
+    [InlineData(22, 99, true, false, true, false, 0)]
+    [InlineData(22, 11, false, false, true, false, 0)]
+    [InlineData(22, 11, true, true, true, false, 0)]
+    [InlineData(33, 11, true, false, true, false, 0)]
+    [InlineData(0, 11, true, false, true, false, 0)]
+    public void OwnedSelectorClick_FinalRestoreOnlyUsesTheAttestedOwnedWindow(
+        int initial, int bridgePin, bool sourceCurrent, bool foreignAtDispatch, bool acceptsRestore, bool expected, int expectedRequests)
+    {
+        var policy = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground")!;
+        var confirm = policy.GetMethod("ConfirmSelectorRestore", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var receipt = bridgePin == 0 ? null : new JsonObject
+        {
+            ["pinnedHwnd"] = (long)bridgePin,
+            ["dispatch"] = new JsonObject { ["hwnd"] = (long)bridgePin },
+            ["restored"] = new JsonObject { ["hwnd"] = (long)bridgePin },
+            ["restorationConfirmed"] = true,
+        };
+        nint foreground = initial;
+        var requests = 0;
+        bool Activate(nint source, Func<bool> current)
+        {
+            Assert.Equal((nint)22, source);
+            if (foreignAtDispatch) foreground = 33;
+            if (!current()) return false;
+            requests++;
+            if (acceptsRestore) foreground = 11;
+            return true;
+        }
+        Assert.Equal(expected, confirm.Invoke(null, [(nint)11, (nint)22, receipt, (Func<nint>)(() => foreground),
+            (Func<bool>)(() => true), (Func<bool>)(() => sourceCurrent), (Func<nint, Func<bool>, bool>)Activate,
+            (Action<nint>)(_ => { })]));
+        Assert.Equal(expectedRequests, requests);
+        Assert.Equal(expected ? (nint)11 : foreignAtDispatch ? (nint)33 : (nint)initial, foreground);
+    }
+
     [WindowsPipeTheory]
     [InlineData("lost-reply")]
     [InlineData("altered-selector")]
