@@ -384,10 +384,12 @@ if __name__ == '__main__':
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'minimized click requires the installed primary route')
         run('NCD-031', (CLICK_AT,), minimized_click, candidate_slice=CORRECTIVE_CASE if action == CORRECTIVE_CASE else None)
     elif action == 'physical-click':
-        from .native_physical_click_consumer import journey as physical_click
+        from .native_physical_click_consumer import Display, journey as physical_click
 
         require(os.environ.get('PARITY_READ_PROFILE') == 'primary', 'the physical click proof requires the installed primary profile')
-        run('NCD-031', ('ui_click_at',), physical_click, candidate_slice='physical-click')
+        live_topology = os.environ.get('NCD031_LIVE_TOPOLOGY')
+        topology = tuple(map(Display.from_witness, json.loads(live_topology))) if live_topology is not None else None
+        run('NCD-031', ('ui_click_at',), partial(physical_click, topology=topology), candidate_slice='physical-click')
     elif action in ('owned-drag', DRIFT_CASE):
         from .native_owned_drag_consumer import TOOL as drag_tool, journey as owned_drag
 

@@ -287,9 +287,9 @@ on:
         default: normal
       mode:
         type: choice
-        description: Expression check mode (auto checks without starting installed peers)
+        description: Check mode (guest-publisher runs only the reviewed mixed-DPI physical click)
         default: auto
-        options: [auto, preflight, qualification]
+        options: [auto, preflight, qualification, guest-publisher]
       lifecycle_journey:
         description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
@@ -1798,7 +1798,7 @@ jobs:
          (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
          (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
          (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))))
-    runs-on: ${{ inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope) && 'windows-2025' || 'windows-latest' }}
+    runs-on: ${{ (inputs.mode == 'guest-publisher' || (inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope))) && 'windows-2025' || 'windows-latest' }}
     timeout-minutes: ${{ inputs.snapshot_case == 'large' && 15 || (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
       - name: Check out the exact run source
@@ -1811,12 +1811,14 @@ jobs:
       - name: Create the isolated runner scratch for this run
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
+          WRONG_GUEST_SCOPE: ${{ inputs.mode == 'guest-publisher' && !(github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case == 'physical-click' && inputs.read_profile == 'primary' && github.run_attempt == '1') }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
             throw 'An isolated GitHub-hosted Windows x64 runner is required.'
           }
+          if ($env:WRONG_GUEST_SCOPE -eq 'true') { throw 'Use the first-attempt primary mixed-DPI physical click scope.' }
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'qualification' -and $env:PROVIDER_SLICE -ne 'all') {
             throw 'NCD-030 qualification requires all provider profiles.'
           }
@@ -2024,7 +2026,7 @@ jobs:
             dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
             return
           }
-          if ($env:POINTER_CASE -ne 'click-window-name' -and $env:PARITY_MODE -notin @('grid-row-gestures','grid-offscreen-viewport','grid-stale','literal-prompt-grid','literal-prompt-open') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
+          if ($env:POINTER_CASE -notin @('click-window-name','physical-click') -and $env:PARITY_MODE -notin @('grid-row-gestures','grid-offscreen-viewport','grid-stale','literal-prompt-grid','literal-prompt-open') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -2235,8 +2237,33 @@ jobs:
           PARITY_POINTER_CASE: ${{ inputs.pointer_case }}
         run: python -m tests.native_fallback_pointer_consumer
 
+      - name: Exercise only the physical click on the live mixed-DPI guest
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'physical-click' && inputs.read_profile == 'primary' && inputs.mode == 'guest-publisher' && github.run_attempt == '1'
+        timeout-minutes: 7
+        env:
+          PARITY_READ_PROFILE: primary
+          PARITY_POINTER_CASE: physical-click
+          NCD031_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NCD031_DISPLAY_MODE: guest-publisher
+        shell: pwsh
+        run: ./tests/Invoke-HostedDisplayTopology.ps1 -Mode guest-publisher
+
+      - uses: actions/upload-artifact@v7
+        if: always() && env.PARITY_CARD == 'NCD-031' && inputs.mode == 'guest-publisher'
+        with:
+          name: diagnostic-NCD-031-live-topology-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-031-display-topology.json
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v7
+        if: always() && env.PARITY_CARD == 'NCD-031' && inputs.mode == 'guest-publisher'
+        with:
+          name: diagnostic-NCD-031-native-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.PARITY_PACKAGE }}
+          if-no-files-found: warn
+
       - name: Compare the selected installed provider action against the WPF receiver
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode != 'guest-publisher' && !contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case)
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
           PARITY_POINTER_CASE: ${{ inputs.pointer_case || 'scroll' }}

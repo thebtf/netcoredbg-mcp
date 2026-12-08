@@ -43,6 +43,24 @@ def physical_interval():
     return before, after
 
 
+@pytest.mark.parametrize('window, accepted', [
+    ((22, 288, (1360, 200, 2920, 1160)), True),
+    ((22, 96, (1360, 200, 2920, 1160)), False),
+    ((21, 288, (1360, 200, 2920, 1160)), False),
+    ((22, 288, (1023, 200, 2920, 1160)), False),
+    ((22, 288, (1360, 200, 4865, 1160)), False),
+])
+def test_click_window_must_fit_the_admitted_live_monitor(window, accepted):
+    from .native_physical_click_consumer import Display, require_display
+
+    secondary = Display(22, 288, (1024, 0, 4864, 2160))
+    if accepted:
+        require_display(Display(*window), secondary)
+    else:
+        with pytest.raises(ValueError, match='entirely within'):
+            require_display(Display(*window), secondary)
+
+
 def test_real_delivery_oracle_accepts_one_signed_pair_at_the_requested_physical_point():
     before, after = physical_interval()
     assert len(require_delivery(before, after, {'x': -2080, 'y': 152}, client=(15, 30), dpi=144)) == 2

@@ -4,6 +4,7 @@ import asyncio
 import ctypes
 import json
 from ctypes import wintypes
+from typing import NamedTuple
 
 from .native_pointer_witness_check import command, delta
 from .native_window_discovery_consumer import DecoyOracle, Oracle, Recorder, call, require, wait_for_phase, witness_log
@@ -33,6 +34,26 @@ def require_no_delivery(before, after):
             'unexpected button input reached a receiver')
 
 
+class Display(NamedTuple):
+    monitor: int
+    dpi: int
+    bounds: tuple[int, int, int, int]
+
+    @classmethod
+    def from_witness(cls, row):
+        return cls(row['Monitor'], row['Dpi'], (row['Left'], row['Top'], row['Right'], row['Bottom']))
+
+    def contains(self, window):
+        l, t, r, b = self.bounds
+        wl, wt, wr, wb = window
+        return l <= wl < wr <= r and t <= wt < wb <= b
+
+
+def require_display(window, display):
+    require(window.monitor == display.monitor and window.dpi == display.dpi and display.contains(window.bounds),
+            f'expected a live window entirely within {display}, observed {window}')
+
+
 class DesktopWitness:
     def __init__(self):
         self.user = ctypes.WinDLL('user32', use_last_error=True)
@@ -43,6 +64,7 @@ class DesktopWitness:
             'GetWindowThreadProcessId': ((wintypes.HWND, ctypes.POINTER(wintypes.DWORD)), wintypes.DWORD),
             'WindowFromPoint': ((wintypes.POINT,), wintypes.HWND),
             'MonitorFromPoint': ((wintypes.POINT, wintypes.DWORD), wintypes.HANDLE),
+            'MonitorFromWindow': ((wintypes.HWND, wintypes.DWORD), wintypes.HANDLE),
             'GetAncestor': ((wintypes.HWND, wintypes.UINT), wintypes.HWND),
             'GetWindowRect': ((wintypes.HWND, ctypes.POINTER(wintypes.RECT)), wintypes.BOOL),
             'ScreenToClient': ((wintypes.HWND, ctypes.POINTER(wintypes.POINT)), wintypes.BOOL),
@@ -81,6 +103,12 @@ class DesktopWitness:
         require(self.user.GetWindowRect(hwnd, ctypes.byref(bounds)), 'fixture has no live window rectangle')
         return bounds.left, bounds.top
 
+    def display_sample(self, hwnd):
+        bounds = wintypes.RECT()
+        require(self.user.GetWindowRect(hwnd, ctypes.byref(bounds)), 'fixture has no live physical rectangle')
+        return Display(self.user.MonitorFromWindow(hwnd, 0), self.user.GetDpiForWindow(hwnd),
+                       (bounds.left, bounds.top, bounds.right, bounds.bottom))
+
     def local(self, hwnd, point):
         client = wintypes.POINT(point['x'], point['y'])
         require(self.user.ScreenToClient(hwnd, ctypes.byref(client)), 'could not map the known receiver point')
@@ -92,7 +120,7 @@ class DesktopWitness:
                 'could not place the fixture without activation')
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side):
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, topology=None):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong physical click fixture cell')
     recorder = Recorder(framework, side, 'primary')
     decoy = DecoyOracle(decoy_dir)
@@ -113,14 +141,21 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
         require(all(before['events'][k] == after['events'][k] for k in ('key', 'mouse', 'invoke')),
                 'the foreign fixture received an input action')
 
+    if topology is not None:
+        primary, secondary = topology
+        require(primary.monitor != secondary.monitor and primary.dpi != secondary.dpi and
+                secondary.bounds[0] >= primary.bounds[2] and secondary.bounds[0] >= 1024,
+                'the installed click needs a distinct DPI and a full primary-width monitor offset')
+
     with DesktopWitness() as desktop:
-        for stealth in (True, False):
+        for stealth in ((False,) if topology is not None else (True, False)):
             label = 'flash' if stealth else 'ordinary'
             root = directory / 'flash' if stealth else directory
             root.mkdir(exist_ok=True)
             started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                                  'env': {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_ORACLE_DIR': str(root),
-                                         'NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND': '1'},
+                                         'NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND': '1',
+                                         **({'NATIVE_DISCOVERY_MIXED_DPI': '1'} if topology is not None else {})},
                                  'pre_build': False, 'stop_at_entry': False, 'stealth_mode': stealth})
             require(not started.error and started.body.get('success') is True, 'could not start the original pointer receiver')
             bound = await wait_for_phase(Oracle(root), 'main', required=('main',), next_request=wire.next_id)
@@ -146,6 +181,16 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
 
             before = await sample('before')
             own, pid = int(before['hwnd']), before['pid']
+            if topology is not None:
+                left, top, _, _ = secondary.bounds
+                desktop.place(own, pid, left + 160, top + 160, 0)
+                async with asyncio.timeout(8):
+                    while desktop.display_sample(own).dpi != secondary.dpi:
+                        await asyncio.sleep(.05)
+                before = await sample('after-placement')
+                target_display = desktop.display_sample(own)
+                require_display(target_display, secondary)
+                require(before['dpi'] == secondary.dpi, 'the receiver has not observed its new DPI')
             require(not positives or before['processStartTicks'] != positives[0]['birth'], 'same target lifetime reused')
             require(not desktop.left_down(), 'left button was already held before the installed request')
             point = before['buttonPoint']
@@ -159,6 +204,12 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             else:
                 require(current != own, 'ordinary gesture did not need to activate the target')
             client, dpi = desktop.local(own, point)
+            if topology is not None:
+                decoy_display = desktop.display_sample(cover)
+                require_display(decoy_display, primary)
+                require(dpi == secondary.dpi and desktop.user.MonitorFromPoint(wintypes.POINT(point['x'], point['y']), 0)
+                        == secondary.monitor and desktop.display_sample(own) == target_display,
+                        'the original target or click point no longer belongs to the admitted secondary')
             reply = await call(wire, TOOL, point)
             calls.append(reply)
             require(not reply.error and reply.body == {'clicked': True, 'position': point}, f'physical click refused or altered the public reply: {reply.envelope}')
@@ -173,6 +224,13 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side):
             foreign_unchanged(other, await foreign(label + '/after'))
             positives.append({'mode': label, 'pid': pid, 'birth': before['processStartTicks'], 'hwnd': own,
                               'foregroundBefore': current, 'foregroundAfter': expected, 'point': point, 'dpi': dpi, 'packets': packets})
+            if topology is not None:
+                require(desktop.display_sample(own) == target_display and desktop.display_sample(cover) == decoy_display,
+                        'target or decoy left the independently observed display after delivery')
+                positives[-1]['displays'] = {'target': target_display._asdict(), 'decoy': decoy_display._asdict()}
+                recorder.record('tool:' + TOOL, 'one signed physical click reached the original secondary-display receiver',
+                                {'dispatches': positives}, calls)
+                return recorder
             if stealth:
                 stopped = await call(wire, 'stop_debug', {})
                 require(not stopped.error, 'the first target could not stop')
