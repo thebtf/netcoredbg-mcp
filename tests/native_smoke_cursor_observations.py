@@ -147,19 +147,36 @@ async def exercise_live_sources(call, program, workspace, evidence, nonce, pid, 
                                    agent_mode=True, include_debug_output=True, include_app_diagnostics=True,
                                    include_trace_source=True)
     require_live_marks(run_id, explicit_defaults, explicit)
-    plain = await read("runtime_smoke_wait_for_result", "plain-wait-deadline", run_id=run_id,
-                       timeout_ms=40, poll_interval_ms=10)
-    zero = await read("runtime_smoke_wait_for_result", "zero-wait-held", run_id=run_id, timeout_ms=0,
-                      poll_interval_ms=0, after_cursor=initial_cursor["after_cursor"], event_limit=1, agent_mode=True)
-    require(all(reply["run_id"] == run_id and reply["status"] == "BLOCKED" and reply["final"] is False
-                and reply["reason"] == "runtime smoke wait timed out" for reply in (plain, zero))
-            and zero["agent_mode"]["profile"] == "compact" and len(zero["events"]) <= 1,
-            "Waiting changed the held run instead of returning its bounded observation")
-    require(not release.exists() and read_document(path, pid, False) == initial,
-            "The fixture advanced before the original live cursor was marked")
+    first_release = workspace / f"{nonce}.after"
 
-    (workspace / f"{nonce}.after").touch(exist_ok=False)
-    (workspace / f"{nonce}.diagnostic-ready").touch(exist_ok=False)
+    def release_first():
+        first_release.touch(exist_ok=False)
+        (workspace / f"{nonce}.diagnostic-ready").touch(exist_ok=False)
+
+    loop = asyncio.get_running_loop()
+    # Both waits must return before the independent release. The advertised 1,000 ms
+    # default would allow that release even if the reply still claims a timeout.
+    guard = loop.call_later(.75, release_first)
+    wait_clock = {"guardReleaseAt": guard.when()}
+    try:
+        started_at = wait_clock["plainSentAt"] = loop.time()
+        plain = await read("runtime_smoke_wait_for_result", "plain-wait-deadline", run_id=run_id,
+                           timeout_ms=40, poll_interval_ms=10)
+        wait_clock["plainReplyAt"] = loop.time()
+        require(wait_clock["plainReplyAt"] - started_at >= .030 and not first_release.exists(),
+                "The ordinary wait returned immediately or waited through the fixture deadline")
+        zero = await read("runtime_smoke_wait_for_result", "zero-wait-held", run_id=run_id, timeout_ms=0,
+                          poll_interval_ms=0, after_cursor=initial_cursor["after_cursor"], event_limit=1, agent_mode=True)
+        wait_clock["compactReplyAt"] = loop.time()
+        require(all(reply["run_id"] == run_id and reply["status"] == "BLOCKED" and reply["final"] is False
+                    and reply["reason"] == "runtime smoke wait timed out" for reply in (plain, zero))
+                and zero["agent_mode"]["profile"] == "compact" and zero["events"] == []
+                and not first_release.exists() and not release.exists() and read_document(path, pid, False) == initial,
+                "Waiting advanced the fixture, replayed a consumed event or lost the requested deadline")
+    finally:
+        guard.cancel()
+        save(evidence / "cursor-wait-clock.json", {**wait_clock, "guardReleased": first_release.exists()})
+    release_first()
     stdout, stderr = await wait_outputs("NCD042 after barrier", "NCD042 final stderr")
     async with asyncio.timeout(5):
         while not (workspace / f"{nonce}.diagnostic-ready-published").is_file():
@@ -199,17 +216,18 @@ async def exercise_live_sources(call, program, workspace, evidence, nonce, pid, 
             "Independent lifecycle tail lost the admitted run")
     drained = require_cursor_pages(run_id, initial_cursor, exchanges, tail=tail["events"], outputs=outputs,
                                    trace=trace, diagnostic=published, held_path=str(release))
-    bounded = await read("runtime_smoke_tail_events", "bounded-tail", run_id=run_id,
-                         after_cursor=initial_cursor["after_cursor"], limit=1)
-    require(bounded["run_id"] == run_id and bounded["final"] is False and bounded["events"] == [
-        event for event in tail["events"] if event["cursor"] > initial_cursor["after_cursor"]
-    ][:1], "Bounded tail ignored the original lifecycle window")
     compact = await read("runtime_smoke_get_event_delta", "compact-cursor-read", cursor=drained,
                          event_limit=1, agent_mode=True)
+    next_request = compact["agent_mode"]["next_request"]
     require(compact["run_id"] == run_id and compact["final"] is False and not compact["events"]
+            and not any(item["available"] for item in compact["source_deltas"].values())
             and compact["agent_mode"]["profile"] == "compact"
-            and compact["agent_mode"]["next_request"]["arguments"]["cursor"]["run_id"] == run_id,
-            "Compact delta replaced the current run or repeated consumed lifecycle events")
+            and next_request["tool"] == "runtime_smoke_get_event_delta"
+            and next_request["arguments"]["agent_mode"] is True
+            and next_request["arguments"]["cursor"] == compact["cursor"]
+            and compact["cursor"]["after_cursor"] == drained["after_cursor"]
+            and compact["cursor"]["sources"] == drained["sources"],
+            "Compact guidance did not preserve the drained run and its complete source positions")
 
     copyfile(path, release)
     waited = await read("runtime_smoke_wait_for_result", "wait-after-release", run_id=run_id, timeout_ms=5000)
@@ -220,14 +238,6 @@ async def exercise_live_sources(call, program, workspace, evidence, nonce, pid, 
             "The held run did not retain its final verdict after the controlled release")
     first, second = retained["cases"]
     require((first["id"], second["id"]) == ("published", "held"), "The final result lost the original execution order")
-    compact_bundle = await read("runtime_smoke_evidence_bundle", "bounded-bundle", run_id=run_id,
-                                after_cursor=initial_cursor["after_cursor"], event_limit=1, agent_mode=True)
-    require(compact_bundle["run_id"] == run_id and compact_bundle["status"] == "PASS"
-            and compact_bundle["final"] is True and len(compact_bundle["events"]) == 1
-            and compact_bundle["events"][0]["cursor"] > initial_cursor["after_cursor"]
-            and compact_bundle["agent_mode"]["profile"] == "compact",
-            "The bounded final bundle did not preserve the original successful run")
-
     pending = project / f"{nonce}.canceled.json"
     stop_plan = {**plan, "name": "durable-stop-while-held", "cases": [diagnostic_case("pending", pending)]}
     stopping = await read("runtime_smoke_start", "start-run-for-live-stop", plan=stop_plan)
@@ -249,6 +259,18 @@ async def exercise_live_sources(call, program, workspace, evidence, nonce, pid, 
             and [event["kind"] for event in stop_tail["events"]].count("stop_requested") == 1
             and stop_tail["events"][-1]["kind"] == "stopped" and not pending.exists(),
             "The held plan did not stop once and retain its real late result")
+    started_event, stop_event, stopped_event = stop_tail["events"]
+    require((started_event["kind"], stop_event["kind"], stopped_event["kind"]) ==
+            ("started", "stop_requested", "stopped"), "Expected two events eligible after the start cursor")
+    after_start = started_event["cursor"]
+    bounded = await read("runtime_smoke_tail_events", "bounded-tail", run_id=stopped_id,
+                         after_cursor=after_start, limit=1)
+    compact_bundle = await read("runtime_smoke_evidence_bundle", "bounded-bundle", run_id=stopped_id,
+                                after_cursor=after_start, event_limit=1, agent_mode=True)
+    require(all(reply["run_id"] == stopped_id and reply["final"] is True and reply["events"] == [stop_event]
+                for reply in (bounded, compact_bundle))
+            and compact_bundle["agent_mode"]["profile"] == "compact",
+            "The bounded read skipped the first eligible event or returned the second")
     clean = await read("runtime_smoke_cleanup_contract", "cleanup-after-stop")
     require(clean["status"] == "PASS" and clean["contaminated"] is False,
             "Stopping a held plan left cleanup contamination")

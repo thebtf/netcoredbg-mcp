@@ -121,7 +121,7 @@ def cases(evidence, candidate, reference, owner):
     original = ("start-held-run", "implicit-source-defaults", "explicit-trace-exclusion", "live-source-page-0",
                 "tail-held-run", "wait-after-release", "get-original-verdict", "get-original-bundle")
     controls = ("plain-wait-deadline", "zero-wait-held", "stop-owned-held-run", "fetch-stopped-run",
-                "tail-stopped-run", "cleanup-after-stop")
+                "tail-stopped-run", "bounded-tail", "bounded-bundle", "cleanup-after-stop")
     require(all(peer.observation["fixture"]["cursors"]["pageCount"] > 1 for peer in (candidate, reference)),
             "Neither lifecycle-only output nor one empty page can prove original source paging")
     own = ("same-owner-actual-token", "cancel-only-the-held-plan", "retrieve-stopped-original",
@@ -140,8 +140,10 @@ def cases(evidence, candidate, reference, owner):
          "actual": {label: candidate.call(label) for label in original}},
         {"id": "AC-045-2", "observed": "A live wait did not cancel the run. Only the owner stopped it and recovered cleanup; the replacement process and retired host boundaries held.",
          "request": {"journeys": [parity.cursors.JOURNEY, parity.custody.JOURNEY], "calls": [*controls, *own]},
-         "reference": {label: reference.call(label) for label in controls},
+         "reference": {"calls": {label: reference.call(label) for label in controls},
+                       "waitClock": f"{reference.directory}/cursor-wait-clock.json"},
          "actual": {"paired": {label: candidate.call(label) for label in controls},
+                    "waitClock": f"{candidate.directory}/cursor-wait-clock.json",
                     "owner": {label: owner.call(label) for label in own},
                     "foreign": {label: owner.call(label, refusal=True)
                                 for label in ("foreign-actual-token", "foreign-cleanup-refusal")},
