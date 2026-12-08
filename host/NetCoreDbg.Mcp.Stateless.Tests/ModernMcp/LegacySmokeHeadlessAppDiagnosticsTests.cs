@@ -33,8 +33,10 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
         finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
     }
 
-    [Fact]
-    public async Task DiagnosticCursorReadsOriginalPublicationWhileTheNextCaseIsHeld()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiagnosticCursorReadsOriginalPublicationWhileTheNextCaseIsHeld(bool inOraclePack)
     {
         string scratch = ModernMcpScratchDirectory.Create();
         try
@@ -49,6 +51,16 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
             held["id"] = "held";
             held["transitions"]![0]!["probes"]![0]!["wait_json"]!["path"] = "second.json";
             cases.Add(held);
+            if (inOraclePack)
+            {
+                cases[0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+                {
+                    ["kind"] = "oracle_pack", ["phase"] = "after", ["id"] = "report-pack",
+                    ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["status"] = "PASS",
+                    ["checks"] = new JsonArray(), ["limits"] = probe["limits"]!.DeepClone(),
+                    ["sources"] = new JsonArray(new JsonObject { ["id"] = "report", ["probe"] = probe.DeepClone() }),
+                });
+            }
             var started = await CallPlanAsync(driver, "runtime_smoke_start", plan, "cursor-start");
             var runId = Assert.IsType<string>((string?)started["run_id"]);
             var sequence = 0;
