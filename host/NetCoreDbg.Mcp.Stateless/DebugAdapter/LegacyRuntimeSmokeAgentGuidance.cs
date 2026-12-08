@@ -14,6 +14,7 @@ internal static class LegacyRuntimeSmokeAgentGuidance
     private const string Cleanup = "runtime_smoke_cleanup_contract";
     private const string MarkCursor = "runtime_smoke_mark_event_cursor";
     private const string GetDelta = "runtime_smoke_get_event_delta";
+    private const string Wait = "runtime_smoke_wait_for_result";
 
     internal static void ApplyAdmission(string tool, IReadOnlyDictionary<string, JsonElement> arguments, JsonObject data)
     {
@@ -59,7 +60,22 @@ internal static class LegacyRuntimeSmokeAgentGuidance
         });
     }
 
-    internal static JsonObject ApplyLifecycleObservation(JsonObject data)
+    internal static JsonObject ApplyCursorMark(JsonObject data)
+    {
+        if (data["cursor"] is not JsonObject cursor) return ApplyLifecycleObservation(data);
+        var marked = (JsonObject)cursor.DeepClone();
+        var arguments = new JsonObject { ["cursor"] = cursor.DeepClone(), ["agent_mode"] = true, ["event_limit"] = EventLimit };
+        const string reason = "source evidence is absent";
+        data["agent_mode"] = Compact(GetDelta, arguments, marked, new JsonObject
+        {
+            ["time_to_verdict_ms"] = NoData(reason), ["retry_count"] = NoData(reason),
+            ["evidence_completeness"] = NoData(reason), ["wrong_target_prevention"] = NoData(reason),
+            ["focus_foreground_checks"] = NoData(reason),
+        });
+        return data;
+    }
+
+    internal static JsonObject ApplyLifecycleObservation(JsonObject data, bool wait = false)
     {
         var window = data["event_cursor"]!.AsObject();
         bool found = window["oldest_cursor"] is not null;
@@ -94,8 +110,18 @@ internal static class LegacyRuntimeSmokeAgentGuidance
             cursor["after_cursor"] = next;
             cursor["next_cursor"] = next;
         }
-        var arguments = new JsonObject { ["cursor"] = cursor.DeepClone(), ["agent_mode"] = true, ["event_limit"] = EventLimit };
-        data["agent_mode"] = Compact(GetDelta, arguments, cursor.Parent is null ? cursor : (JsonObject)cursor.DeepClone(), metrics);
+        if (wait && final && data["contaminated"]?.GetValue<bool>() == true && Text(data["cleanup_contract"]?["next_action"]) == Cleanup)
+        {
+            data["agent_mode"] = Compact(Cleanup, new JsonObject(), cursor.Parent is null ? cursor : (JsonObject)cursor.DeepClone(), metrics);
+            return data;
+        }
+        bool waiting = wait && !final && (window["sources"]?["app_diagnostics"]?["entry_count"]?.GetValue<int>() ?? 0) == 0;
+        var arguments = waiting ? new JsonObject
+        {
+            ["run_id"] = cursor["run_id"]!.GetValue<string>(), ["after_cursor"] = next,
+            ["agent_mode"] = true, ["event_limit"] = EventLimit, ["timeout_ms"] = 5000, ["poll_interval_ms"] = 500,
+        } : new JsonObject { ["cursor"] = cursor.DeepClone(), ["agent_mode"] = true, ["event_limit"] = EventLimit };
+        data["agent_mode"] = Compact(waiting ? Wait : GetDelta, arguments, cursor.Parent is null ? cursor : (JsonObject)cursor.DeepClone(), metrics);
         return data;
     }
 
@@ -131,12 +157,17 @@ internal static class LegacyRuntimeSmokeAgentGuidance
 
     private static JsonObject NoData(string reason) => new() { ["status"] = Missing, ["reason"] = reason };
 
-    private static JsonObject LifecycleCursor(JsonObject data, string runId, int next) => new()
+    private static JsonObject LifecycleCursor(JsonObject data, string runId, int next)
     {
-        ["run_id"] = runId, ["after_cursor"] = next, ["next_cursor"] = next,
-        ["oldest_cursor"] = data["oldest_cursor"]?.DeepClone(), ["dropped_count"] = data["dropped_count"]?.GetValue<int>() ?? 0,
-        ["stale_cursor"] = data["stale_cursor"]?.GetValue<bool>() ?? false,
-    };
+        var cursor = new JsonObject
+        {
+            ["run_id"] = runId, ["after_cursor"] = next, ["next_cursor"] = next,
+            ["oldest_cursor"] = data["oldest_cursor"]?.DeepClone(), ["dropped_count"] = data["dropped_count"]?.GetValue<int>() ?? 0,
+            ["stale_cursor"] = data["stale_cursor"]?.GetValue<bool>() ?? false,
+        };
+        if (data["sources"] is JsonObject sources) cursor["sources"] = sources.DeepClone();
+        return cursor;
+    }
 
     private static string? Text(JsonNode? node) => node is JsonValue { } value && value.TryGetValue<string>(out var text) ? text : null;
 }

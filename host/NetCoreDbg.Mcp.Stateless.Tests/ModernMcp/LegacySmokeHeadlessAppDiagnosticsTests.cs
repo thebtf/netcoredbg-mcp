@@ -34,6 +34,114 @@ public sealed class LegacySmokeHeadlessAppDiagnosticsTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DiagnosticCursorReadsOriginalPublicationWhileTheNextCaseIsHeld(bool inOraclePack)
+    {
+        string scratch = ModernMcpScratchDirectory.Create();
+        try
+        {
+            await using var driver = await StartAsync(scratch);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var probe = Diagnostic();
+            probe["wait_json"] = new JsonObject { ["path"] = "first.json", ["timeout_ms"] = 8000, ["poll_interval_ms"] = 25 };
+            var plan = Plan(probe);
+            var cases = plan["cases"]!.AsArray();
+            var held = cases[0]!.DeepClone();
+            held["id"] = "held";
+            held["transitions"]![0]!["probes"]![0]!["wait_json"]!["path"] = "second.json";
+            cases.Add(held);
+            if (inOraclePack)
+            {
+                cases[0]!["transitions"]![0]!["probes"] = new JsonArray(new JsonObject
+                {
+                    ["kind"] = "oracle_pack", ["phase"] = "after", ["id"] = "report-pack",
+                    ["schema"] = "netcoredbg.runtime_smoke.diagnostics.v1", ["status"] = "PASS",
+                    ["checks"] = new JsonArray(), ["limits"] = probe["limits"]!.DeepClone(),
+                    ["sources"] = new JsonArray(new JsonObject { ["id"] = "report", ["probe"] = probe.DeepClone() }),
+                });
+            }
+            var started = await CallPlanAsync(driver, "runtime_smoke_start", plan, "cursor-start");
+            var runId = Assert.IsType<string>((string?)started["run_id"]);
+            var sequence = 0;
+            async Task<JsonObject> Call(string tool, JsonObject args)
+            {
+                var response = ModernMcpProcessDriver.RequireResult(await driver.CallToolRawAsync(tool, args,
+                    new JsonObject { ["muxSessionId"] = "headless-diagnostics" }, new RequestId($"cursor-{++sequence}")).WaitAsync(deadline.Token));
+                return Assert.IsType<JsonObject>(ModernMcpProcessDriver.LegacyPayload(response)?["data"]);
+            }
+            async Task Publish(string name, string marker)
+            {
+                var path = Path.Combine(scratch, name);
+                await WriteReportAsync(path + ".pending", marker);
+                File.Move(path + ".pending", path);
+            }
+            Task<JsonObject> Mark() => Call("runtime_smoke_mark_event_cursor", new JsonObject
+            {
+                ["run_id"] = runId, ["include_app_diagnostics"] = true,
+            });
+            Task<JsonObject> Delta(JsonNode cursor) => Call("runtime_smoke_get_event_delta", new JsonObject
+            {
+                ["cursor"] = cursor.DeepClone(), ["event_limit"] = 1,
+            });
+            while (true)
+            {
+                var waiting = await Call("runtime_smoke_evidence_bundle", new JsonObject { ["run_id"] = runId });
+                Assert.False((bool?)waiting["final"]);
+                if ((int?)waiting["event_cursor"]?["sources"]?["app_diagnostics"]?["entry_count"] == 1) break;
+                await Task.Delay(25, deadline.Token);
+            }
+            var marked = await Mark();
+            Assert.False((bool?)marked["final"]);
+            var original = Assert.IsType<JsonObject>(marked["cursor"]);
+            Assert.Equal(1, (int?)original["sources"]?["app_diagnostics"]?["after_index"]);
+            await Publish("first.json", "original report");
+
+            JsonObject delta;
+            while (true)
+            {
+                delta = await Delta(original);
+                Assert.Equal(runId, (string?)delta["run_id"]);
+                Assert.False((bool?)delta["final"]);
+                if (Assert.IsType<JsonArray>(delta["source_deltas"]?["app_diagnostics"]?["entries"]).Count != 0) break;
+                await Task.Delay(25, deadline.Token);
+            }
+            var entry = Assert.Single(Assert.IsType<JsonArray>(delta["source_deltas"]?["app_diagnostics"]?["entries"]));
+            Assert.Equal("report", (string?)entry?["case_id"]);
+            Assert.Equal("original report", (string?)entry?["value"]?["observations"]?[0]?["value"]?["marker"]);
+            var continuation = Assert.IsType<JsonObject>(delta["cursor"]);
+            Assert.Equal(2, (int?)continuation["sources"]?["app_diagnostics"]?["after_index"]);
+            JsonObject heldProgress;
+            while (true)
+            {
+                heldProgress = await Delta(continuation);
+                Assert.False((bool?)heldProgress["final"]);
+                if (Assert.IsType<JsonArray>(heldProgress["source_deltas"]?["app_diagnostics"]?["entries"]).Count != 0) break;
+                await Task.Delay(25, deadline.Token);
+            }
+            var waitingRecord = Assert.Single(Assert.IsType<JsonArray>(heldProgress["source_deltas"]?["app_diagnostics"]?["entries"]));
+            Assert.Equal("RUNNING", (string?)waitingRecord?["status"]);
+            Assert.Equal("held", (string?)waitingRecord?["case_id"]);
+            Assert.False((bool?)waitingRecord?["progress"]?["metadata"]?["observed"]);
+            Assert.Null(waitingRecord?["value"]);
+            continuation = Assert.IsType<JsonObject>(heldProgress["cursor"]);
+            var quiet = await Delta(continuation);
+            Assert.False((bool?)quiet["final"]);
+            Assert.Empty(Assert.IsType<JsonArray>(quiet["source_deltas"]?["app_diagnostics"]?["entries"]));
+            await Publish("second.json", "second report");
+            var final = await Call("runtime_smoke_wait_for_result", new JsonObject { ["run_id"] = runId, ["timeout_ms"] = 5000 });
+            Assert.Equal("PASS", (string?)final["status"]);
+            Assert.True((bool?)final["final"]);
+            var last = await Delta(continuation);
+            var next = Assert.Single(Assert.IsType<JsonArray>(last["source_deltas"]?["app_diagnostics"]?["entries"]));
+            Assert.Equal("held", (string?)next?["case_id"]);
+            Assert.Equal("second report", (string?)next?["value"]?["observations"]?[0]?["value"]?["marker"]);
+            Assert.Equal(4, (int?)last["cursor"]?["sources"]?["app_diagnostics"]?["after_index"]);
+        }
+        finally { await ModernMcpScratchDirectory.DeleteAsync(scratch); }
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, true)]
