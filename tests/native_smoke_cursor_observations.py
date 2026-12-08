@@ -26,6 +26,7 @@ def require_cursor_pages(run_id, initial, exchanges, *, tail, outputs, trace, di
     """Compare a stable held interval before EOF; each exchange is (sent arguments, received data)."""
     events = []
     entries = {source: [] for source in SOURCES}
+    remaining = {}
     cursor = initial
     require(bool(exchanges), "No bounded cursor reads were observed")
     for sent, reply in exchanges:
@@ -50,8 +51,11 @@ def require_cursor_pages(run_id, initial, exchanges, *, tail, outputs, trace, di
             available = result["available"]
             require(type(available) is int and available >= 0 and result["limit"] == 1
                     and len(selected) == min(available, 1) and result["limited"] is (available > 1)
-                    and result["stale_cursor"] is False and result["dropped_count"] in (0, None),
+                    and result["stale_cursor"] is False
+                    and type(result["dropped_count"]) is int and result["dropped_count"] == 0,
                     f"{name} exceeded its cap or lost retained entries")
+            require(available == remaining.get(name, available), f"{name} reported the wrong remaining entries")
+            remaining[name] = available - len(selected)
             before, after = cursor["sources"][name], continuation["sources"][name]
             if "session" in before:
                 require(after.get("session") == before["session"], f"{name} moved to a different debugger")
@@ -62,6 +66,10 @@ def require_cursor_pages(run_id, initial, exchanges, *, tail, outputs, trace, di
                                               and type(selected[0].get("variables_reference")) is int
                                               and selected[0]["variables_reference"] >= 0)),
                         "Output page skipped or duplicated an original sequence")
+            if name == "trace_source" and not selected:
+                require(all(after[key] == value for key, value in before.items()
+                            if key.startswith(("after_", "global_after_"))),
+                        "An empty trace page advanced the original position")
             if name == "app_diagnostics":
                 require(after["after_index"] == before["after_index"] + len(selected),
                         "Diagnostic page skipped or duplicated an original entry")

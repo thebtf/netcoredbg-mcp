@@ -78,6 +78,28 @@ def test_rejects_substituted_or_skipped_evidence(live_interval, path, replacemen
         require_cursor_pages(run_id, initial, exchanges, **expected)
 
 
+@pytest.mark.parametrize("counter", [None, False])
+def test_page_cannot_claim_no_loss_without_a_numeric_counter(live_interval, counter):
+    run_id, initial, exchanges, expected = live_interval
+    exchanges[0][1]["source_deltas"]["debug_output"]["dropped_count"] = counter
+    with pytest.raises(ValueError, match="lost retained entries"):
+        require_cursor_pages(run_id, initial, exchanges, **expected)
+
+
+def test_pages_cannot_understate_the_remaining_records(live_interval):
+    run_id, initial, exchanges, expected = live_interval
+    exchanges[0][1]["source_deltas"]["app_diagnostics"].update(available=1, limited=False)
+    with pytest.raises(ValueError, match="wrong remaining entries"):
+        require_cursor_pages(run_id, initial, exchanges, **expected)
+
+
+def test_empty_page_cannot_discard_a_future_trace_record(live_interval):
+    run_id, initial, exchanges, expected = live_interval
+    exchanges[-1][1]["cursor"]["sources"]["trace_source"]["after_ordinal"] += 1
+    with pytest.raises(ValueError, match="empty trace page advanced"):
+        require_cursor_pages(run_id, initial, exchanges, **expected)
+
+
 def test_pending_case_cannot_pass_with_another_files_progress(live_interval):
     run_id, initial, exchanges, expected = live_interval
     progress = exchanges[1][1]["source_deltas"]["app_diagnostics"]["entries"][0]["progress"]

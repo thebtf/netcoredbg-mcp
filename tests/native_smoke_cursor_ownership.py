@@ -62,6 +62,7 @@ async def exercise(call, family, program, workspace, evidence, original, ticks, 
     retired = await stop_fixture(call, family, original, ticks, nonce)
 
     second_nonce = uuid4().hex
+    family.begin()
     launch = await read("start_debug", "start-replacement-generation", program=str(program), cwd=str(program.parent),
                         pre_build=False, stop_at_entry=False,
                         env={"NCD042_OUTPUT_DIR": str(workspace), "NCD042_OUTPUT_NONCE": second_nonce})
