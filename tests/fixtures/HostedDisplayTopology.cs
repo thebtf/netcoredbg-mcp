@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 
 public static class HostedDisplayTopology
@@ -122,6 +124,76 @@ public static class HostedDisplayTopology
     private static extern bool DestroyWindow(IntPtr hwnd);
     [DllImport("user32.dll")]
     private static extern int SetDisplayConfig(uint pathCount, IntPtr paths, uint modeCount, IntPtr modes, uint flags);
+}
+
+public sealed class HostedGuestPublisher
+{
+    private const uint X509AsnEncoding = 1;
+    private const uint AddNewOnly = 1;
+    private readonly X509Store store = new X509Store(StoreName.TrustedPublisher, StoreLocation.LocalMachine);
+    private IntPtr ownedContext;
+
+    private HostedGuestPublisher(byte[] signerDer)
+    {
+        try
+        {
+            store.Open(OpenFlags.OpenExistingOnly | OpenFlags.ReadWrite);
+            if (!CertAddEncodedCertificateToStore(store.StoreHandle, X509AsnEncoding, signerDer,
+                (uint)signerDer.Length, AddNewOnly, out ownedContext))
+                throw new Win32Exception();
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
+    }
+
+    public static HostedGuestPublisher Add(byte[] signerDer) => new HostedGuestPublisher(signerDer);
+
+    public static bool Contains(string signerSha256)
+    {
+        using var reader = new X509Store(StoreName.TrustedPublisher, StoreLocation.LocalMachine);
+        reader.Open(OpenFlags.OpenExistingOnly | OpenFlags.ReadOnly);
+        var certificates = reader.Certificates;
+        try
+        {
+            foreach (var certificate in certificates)
+                if (certificate.GetCertHashString(HashAlgorithmName.SHA256) == signerSha256)
+                    return true;
+            return false;
+        }
+        finally
+        {
+            foreach (var certificate in certificates)
+                certificate.Dispose();
+        }
+    }
+
+    public void Remove()
+    {
+        if (ownedContext == IntPtr.Zero)
+            throw new InvalidOperationException("No owned certificate context to retire.");
+        try
+        {
+            // Windows consumes this exact context even if deletion fails. Never retry by lookup.
+            var context = ownedContext;
+            ownedContext = IntPtr.Zero;
+            if (!CertDeleteCertificateFromStore(context))
+                throw new Win32Exception();
+        }
+        finally
+        {
+            store.Dispose();
+        }
+    }
+
+    [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool CertAddEncodedCertificateToStore(IntPtr store, uint encoding, byte[] der,
+        uint size, uint disposition, out IntPtr context);
+
+    [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool CertDeleteCertificateFromStore(IntPtr context);
 }
 
 public sealed class HostedDisplayDevice : IDisposable

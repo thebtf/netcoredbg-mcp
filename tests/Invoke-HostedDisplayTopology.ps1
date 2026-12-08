@@ -1,11 +1,13 @@
-param([ValidateSet('probe', 'preflight')] [string] $Mode = 'probe')
+param([Parameter(Mandatory)] [ValidateSet('preflight', 'guest-publisher')] [string] $Mode)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
     $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $env:NCD031_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP)
+    $env:GITHUB_JOB -cne 'display-topology' -or $env:NCD031_DISPLAY_MODE -cne $Mode -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP -or
+    ($Mode -eq 'guest-publisher' -and $env:GITHUB_RUN_ATTEMPT -cne '1'))
 {
     throw 'NO_TOPOLOGY: this operation requires the disposable hosted Windows x64 job.'
 }
@@ -30,8 +32,14 @@ $evidence = [ordered]@{
         snapshots = [Collections.Generic.List[object]]::new()
         setupApi = [ordered]@{ status = 'unavailable'; reason = 'Staging did not start.'; beforeByteOffset = $null; rows = @() }
     }
+    publisher = [ordered]@{
+        policy = if ($Mode -eq 'preflight') { 'unchanged' } else { 'guest-only-leaf' }
+        store = if ($Mode -eq 'guest-publisher') { 'LocalMachine\TrustedPublisher' }
+        signerSha256 = $null; presentBefore = $null; addState = 'not-attempted'; presentAtStaging = $null
+        removeState = 'not-attempted'; presentAfter = $null; baselineRestored = $null
+    }
     before = @(); during = @(); after = @()
-    cleanup = [ordered]@{ errors = @() }
+    cleanup = [ordered]@{ status = 'pending'; errors = @() }
 }
 
 function Save-Evidence
@@ -60,6 +68,35 @@ function Invoke-Stage([string] $Name, [scriptblock] $Action)
         Write-Stage $Name 'failed' $_.Exception.Message
         throw
     }
+}
+
+function Initialize-GuestPublisher($Receipt, [scriptblock] $Observe, [scriptblock] $Add)
+{
+    $Receipt.presentBefore = & $Observe
+    if ($Receipt.presentBefore) {
+        $Receipt.addState = 'preexisting'
+    } else {
+        $Receipt.addState = 'unknown'
+        & $Add
+        $Receipt.addState = 'owned'
+    }
+    $Receipt.presentAtStaging = & $Observe
+    if (!$Receipt.presentAtStaging) { throw 'The pinned publisher was not present before staging.' }
+}
+
+function Restore-GuestPublisher($Receipt, [scriptblock] $RemoveOwned, [scriptblock] $Observe)
+{
+    try {
+        if ($Receipt.addState -eq 'owned') {
+            $Receipt.removeState = 'unknown'
+            & $RemoveOwned
+            $Receipt.removeState = 'removed'
+        }
+    } finally {
+        $Receipt.presentAfter = & $Observe
+        $Receipt.baselineRestored = $Receipt.presentAfter -eq $Receipt.presentBefore
+    }
+    if (!$Receipt.baselineRestored) { throw 'The pinned publisher store baseline was not restored.' }
 }
 
 function Invoke-BoundedCommand([string] $Stage, [string] $Command, [string[]] $Arguments,
@@ -326,12 +363,13 @@ $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $nonce = [Guid]::NewGuid().ToString('N')
 $scratch = Join-Path $env:RUNNER_TEMP "ncd-031-display-$nonce"
 $config = 'C:\VirtualDisplayDriver'
-$configOwned = $false
-$scratchOwned = $false
+$ownedPaths = @{ configuration = $false; scratch = $false }
 $stagingAttempted = $false
 $infHash = $null
 $device = $null
 $setupLog = $null
+$catalogSigner = $null
+$publisherLease = @{ owned = $null }
 $probeStatus = 'NO_TOPOLOGY'
 $unknownPnp = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
@@ -354,7 +392,7 @@ try
         if ($unavailable.Count -ne 0) { throw "Hosted runner prerequisite unavailable: $($unavailable -join ', ')." }
     }
 
-    if ($Mode -eq 'probe') {
+    if ($Mode -eq 'guest-publisher') {
         Invoke-Stage 'topology.load-observer' { Add-Type -Path (Join-Path $PSScriptRoot 'fixtures/HostedDisplayTopology.cs') }
         $evidence.before = @(Observe-Layout)
         if ($evidence.before.Count -ne 1 -or !$evidence.before[0].Primary -or
@@ -373,8 +411,10 @@ try
         }
     }
 
-    $null = Invoke-Stage 'scratch.create' { New-Item -Path $scratch -ItemType Directory }
-    $scratchOwned = $true
+    Invoke-Stage 'scratch.create' {
+        $null = New-Item -Path $scratch -ItemType Directory
+        $ownedPaths.scratch = $true
+    }
     $zip = Join-Path $scratch 'driver.zip'
     $contents = Join-Path $scratch 'driver'
     $uri = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/26.12.3/VirtualDisplayDriver-x64.Driver.Only.zip'
@@ -392,28 +432,31 @@ try
         throw 'The pinned VDD ZIP does not contain the four expected files.'
     }
     foreach ($file in ($files | Where-Object Extension -in '.cat', '.dll')) {
-        Invoke-Stage "signature.$($file.Name)" {
+        $signer = Invoke-Stage "signature.$($file.Name)" {
             $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
-            $thumbprint = $signature.SignerCertificate.Thumbprint
-            $evidence.archive.signatures += @{
-                file = $file.Name; status = $signature.Status.ToString(); message = $signature.StatusMessage
-                signer = $signature.SignerCertificate.Subject; thumbprint = $thumbprint
-            }
-            if ($signature.Status -ne 'Valid' -or $thumbprint -ne '3CF8CF26D8BA266C3A483AB7D26D4A818E317D76') {
-                throw "Existing runner trust did not validate $($file.Name) against the pinned signer."
-            }
+            $certificate = $signature.SignerCertificate
+            try {
+                $thumbprint = $certificate.Thumbprint
+                $evidence.archive.signatures += @{
+                    file = $file.Name; status = $signature.Status.ToString(); message = $signature.StatusMessage
+                    signer = $certificate.Subject; thumbprint = $thumbprint
+                }
+                if ($signature.Status -ne 'Valid' -or $thumbprint -ne '3CF8CF26D8BA266C3A483AB7D26D4A818E317D76') {
+                    throw "Existing runner trust did not validate $($file.Name) against the pinned signer."
+                }
+                if ($Mode -eq 'guest-publisher' -and $file.Name -eq 'MttVDD.cat') {
+                    if ($certificate.HasPrivateKey -or ($certificate.Extensions | Where-Object {
+                        $_ -is [Security.Cryptography.X509Certificates.X509BasicConstraintsExtension] -and $_.CertificateAuthority
+                    })) { throw 'The pinned catalog signer is not a public leaf certificate.' }
+                    $certificate
+                    $certificate = $null
+                }
+            } finally { if ($certificate) { $certificate.Dispose() } }
         }
+        if ($signer) { $catalogSigner = $signer }
     }
     $inf = ($files | Where-Object Name -eq 'MttVDD.inf').FullName
     $infHash = Invoke-Stage 'driver.source-inf-hash' { (Get-FileHash -LiteralPath $inf -Algorithm SHA256).Hash }
-    if ($Mode -eq 'probe') {
-        $null = Invoke-Stage 'device.create-configuration' { New-Item -Path $config -ItemType Directory }
-        $configOwned = $true
-        Invoke-Stage 'device.copy-configuration' {
-            Copy-Item -LiteralPath ($files | Where-Object Name -eq 'vdd_settings.xml').FullName -Destination $config
-        }
-    }
-
     try {
         $setupLog = Invoke-Stage 'setupapi.open-baseline' {
             [IO.File]::Open((Join-Path $env:SystemRoot 'INF\setupapi.dev.log'),
@@ -423,31 +466,37 @@ try
     } catch {
         $evidence.pnp.setupApi.reason = "Could not anchor SetupAPI.dev.log ($($_.Exception.GetBaseException().GetType().Name))."
     }
-    $stagingAttempted = $true
-    if ($Mode -eq 'preflight') {
-        Invoke-SetupApiStage $inf $infHash
-        $stage = $evidence.pnp.stage
-        switch ($stage.nativeStatus) {
-            'no-ack' {
-                $probeStatus = 'STAGING_NO_ACK'
-                throw 'No acknowledged SetupCopyOEMInfW result; the operation was not replayed. See pnp.stage.'
-            }
-            'rejected-preexisting' {
-                $probeStatus = 'STAGING_PREEXISTING'
-                throw 'SetupCopyOEMInfW returned ERROR_FILE_EXISTS; the existing INF is not owned by this probe.'
-            }
-            'refused' {
-                $probeStatus = 'STAGING_REFUSED'
-                throw "SetupCopyOEMInfW refused the package ($($stage.native.lastErrorHex)); see pnp.stage."
+    if ($Mode -eq 'guest-publisher') {
+        if (!$catalogSigner) { throw 'No OS-verified pinned catalog leaf was selected.' }
+        $evidence.publisher.signerSha256 = $catalogSigner.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
+        Invoke-Stage 'publisher.prepare' {
+            Initialize-GuestPublisher $evidence.publisher {
+                [HostedGuestPublisher]::Contains($evidence.publisher.signerSha256)
+            } {
+                Write-Stage 'publisher.add-new' 'start' ([ordered]@{} + $evidence.publisher)
+                $publisherLease.owned = [HostedGuestPublisher]::Add($catalogSigner.RawData)
             }
         }
-        $probeStatus = 'STAGING_UNVERIFIED'
-    } else {
-        $evidence.pnp.stage = Invoke-Pnp 'driver.stage' @('/add-driver', $inf) -TimeoutMs 25000
-        $evidence.pnp.stage.backend = 'pnputil-add-driver'
-        if ($evidence.pnp.stage.state -eq 'unknown') { throw 'The staging outcome is unknown; the command was not replayed.' }
-        if ($evidence.pnp.stage.exitCode -ne 0) { throw 'PnPUtil refused staging; see pnp.stage.' }
     }
+
+    $stagingAttempted = $true
+    Invoke-SetupApiStage $inf $infHash
+    $stage = $evidence.pnp.stage
+    switch ($stage.nativeStatus) {
+        'no-ack' {
+            $probeStatus = 'STAGING_NO_ACK'
+            throw 'No acknowledged SetupCopyOEMInfW result; the operation was not replayed. See pnp.stage.'
+        }
+        'rejected-preexisting' {
+            $probeStatus = 'STAGING_PREEXISTING'
+            throw 'SetupCopyOEMInfW returned ERROR_FILE_EXISTS; the existing INF is not owned by this probe.'
+        }
+        'refused' {
+            $probeStatus = 'STAGING_REFUSED'
+            throw "SetupCopyOEMInfW refused the package ($($stage.native.lastErrorHex)); see pnp.stage."
+        }
+    }
+    $probeStatus = 'STAGING_UNVERIFIED'
     $packages = @(Find-VddPackage 'staged')
     if ($packages.Count -ne 1) { throw 'The staged driver could not be identified uniquely.' }
     $published = Join-Path $env:SystemRoot "INF\$($packages[0])"
@@ -455,7 +504,7 @@ try
     if ($stagedInfHash -ne $infHash) {
         throw 'The staged INF does not match the verified package.'
     }
-    if ($Mode -eq 'preflight' -and $evidence.pnp.stage.publishedInf -ne $packages[0]) {
+    if ($stage.publishedInf -ne $packages[0]) {
         throw 'The native staging acknowledgement does not name the INF found by independent inventory.'
     }
     $evidence.pnp.publishedInf = $packages[0]
@@ -466,6 +515,14 @@ try
         $probeStatus = 'STAGING_READY'
         $evidence.reason = 'SetupCopyOEMInfW staged the pinned package (verified by independent inventory and hash). No device or display topology was exercised.'
     } else {
+        $probeStatus = 'NO_TOPOLOGY'
+        Invoke-Stage 'device.create-configuration' {
+            $null = New-Item -Path $config -ItemType Directory
+            $ownedPaths.configuration = $true
+        }
+        Invoke-Stage 'device.copy-configuration' {
+            Copy-Item -LiteralPath ($files | Where-Object Name -eq 'vdd_settings.xml').FullName -Destination $config
+        }
         $device = [HostedDisplayDevice]::new()
         Invoke-Stage 'device.create' { $device.Create($nonce) }
         if ($device.CreateResult -lt 0) { throw 'SwDeviceCreate failed; see pnp.createHresult.' }
@@ -542,7 +599,10 @@ try
             }
         } catch {
             $evidence.pnp.setupApi.reason = "Could not read appended SetupAPI.dev.log ($($_.Exception.GetBaseException().GetType().Name))."
-        } finally { Invoke-Stage 'setupapi.close' { $setupLog.Dispose() } }
+        } finally {
+            try { $setupLog.Dispose() }
+            catch { $evidence.cleanup.errors += $_.Exception.Message }
+        }
     }
     try { Save-Evidence } catch { $evidence.cleanup.errors += $_.Exception.Message }
 
@@ -582,12 +642,12 @@ try
             }
             $packages = @(Find-VddPackage 'before-cleanup')
             if ($packages.Count -gt 1) { throw 'Refusing deletion of ambiguous MttVDD packages.' }
-            if ($Mode -eq 'preflight' -and $stage.nativeStatus -eq 'rejected-preexisting') {
+            if ($stage.nativeStatus -eq 'rejected-preexisting') {
                 $evidence.cleanup.existingPackagePreserved = $true
-            } elseif ($Mode -eq 'preflight' -and $stage.nativeStatus -eq 'no-ack') {
+            } elseif ($stage.nativeStatus -eq 'no-ack') {
                 throw 'No native acknowledgement established ownership or final absence; no package was deleted.'
             } elseif ($packages.Count -eq 1) {
-                if ($Mode -eq 'preflight' -and ($stage.nativeStatus -ne 'copied' -or $stage.publishedInf -ne $packages[0])) {
+                if ($stage.nativeStatus -ne 'copied' -or $stage.publishedInf -ne $packages[0]) {
                     throw 'Refusing deletion of a package not identified by the native copy acknowledgement.'
                 }
                 $published = Join-Path $env:SystemRoot "INF\$($packages[0])"
@@ -597,14 +657,15 @@ try
                     }
                 }
                 $evidence.cleanup.deleteDriver = Invoke-Pnp 'driver.delete' @('/delete-driver', $packages[0])
-                if ($evidence.cleanup.deleteDriver.exitCode -ne 0 -or @(Find-VddPackage 'after-cleanup').Count -ne 0) {
+                $remainingPackages = @(Find-VddPackage 'after-cleanup')
+                if ($evidence.cleanup.deleteDriver.exitCode -ne 0 -or $remainingPackages.Count -ne 0) {
                     throw 'The owned driver package was not proven removed.'
                 }
             }
             if ($stage.state -eq 'unknown') {
                 throw 'The staging command had an unknown outcome; this inventory cannot establish final absence.'
             }
-            if ($Mode -eq 'preflight' -and $stage.nativeStatus -eq 'copied') {
+            if ($stage.nativeStatus -eq 'copied') {
                 if (!$stage.publishedInf -or (Test-Path -LiteralPath (Join-Path $env:SystemRoot "INF\$($stage.publishedInf)"))) {
                     throw 'The INF reported by SetupCopyOEMInfW was not proven absent.'
                 }
@@ -629,7 +690,26 @@ try
             if (!$evidence.cleanup.layoutRestored) { throw 'The final monitor inventory differs from the baseline.' }
         } catch { $evidence.cleanup.errors += $_.Exception.Message }
     }
-    foreach ($owned in @(@{ path = $config; remove = $configOwned }, @{ path = $scratch; remove = $scratchOwned })) {
+    if ($null -ne $evidence.publisher.presentBefore) {
+        try {
+            try { Write-Stage 'publisher.restore' 'start' ([ordered]@{} + $evidence.publisher) }
+            finally {
+                Restore-GuestPublisher $evidence.publisher { $publisherLease.owned.Remove() } {
+                    [HostedGuestPublisher]::Contains($evidence.publisher.signerSha256)
+                }
+            }
+            Write-Stage 'publisher.restore' 'completed' $evidence.publisher
+        } catch {
+            $evidence.cleanup.errors += $_.Exception.Message
+            try { Write-Stage 'publisher.restore' 'unknown' $evidence.publisher }
+            catch { $evidence.cleanup.errors += $_.Exception.Message }
+        }
+    }
+    if ($catalogSigner) {
+        try { $catalogSigner.Dispose() }
+        catch { $evidence.cleanup.errors += $_.Exception.Message }
+    }
+    foreach ($owned in @(@{ path = $config; remove = $ownedPaths.configuration }, @{ path = $scratch; remove = $ownedPaths.scratch })) {
         if (!$owned.remove) { continue }
         try {
             $phase = if ($owned.path -eq $scratch) { 'scratch.remove' } else { 'device.remove-configuration' }
@@ -641,8 +721,10 @@ try
         } catch { $evidence.cleanup.errors += $_.Exception.Message }
     }
     if ($evidence.cleanup.errors.Count -eq 0) {
+        $evidence.cleanup.status = 'completed'
         $evidence.status = $probeStatus
     } else {
+        $evidence.cleanup.status = 'unknown'
         $evidence.observedStatus = $probeStatus
         $evidence.reason += ' Cleanup was not established; see cleanup.errors.'
     }
