@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)] [ValidateSet('preflight', 'guest-publisher')] [string] $Mode)
+param([Parameter(Mandatory)] [ValidateSet('guest-publisher')] [string] $Mode)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -11,7 +11,7 @@ if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -n
     $env:PARITY_POINTER_CASE -cne 'physical-click' -or $env:PARITY_READ_PROFILE -cne 'primary' -or
     $env:NCD031_DISPLAY_MODE -cne $Mode -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP -or
-    ($Mode -eq 'guest-publisher' -and $env:GITHUB_RUN_ATTEMPT -cne '1'))
+    $env:GITHUB_RUN_ATTEMPT -cne '1')
 {
     throw 'NO_TOPOLOGY: this operation requires the disposable hosted Windows x64 job.'
 }
@@ -38,14 +38,8 @@ $evidence = [ordered]@{
         setupApi = [ordered]@{ status = 'unavailable'; reason = 'Staging did not start.'; beforeByteOffset = $null; rows = @() }
     }
     publisher = [ordered]@{
-        policy = if ($Mode -eq 'preflight')
-        { 'unchanged'
-        } else
-        { 'guest-only-leaf'
-        }
-        store = if ($Mode -eq 'guest-publisher')
-        { 'LocalMachine\TrustedPublisher'
-        }
+        policy = 'guest-only-leaf'
+        store = 'LocalMachine\TrustedPublisher'
         signerSha256 = $null; presentBefore = $null; addState = 'not-attempted'; presentAtStaging = $null
         removeState = 'not-attempted'; presentAfter = $null; baselineRestored = $null
     }
@@ -255,6 +249,11 @@ function Invoke-BoundedCommand([string] $Stage, [string] $Command, [string[]] $A
     return $result
 }
 
+function Test-PnpRepeatAllowed([string[]] $Arguments, [bool] $ProcessExited)
+{
+    $ProcessExited -and $Arguments[0] -in @('/enum-drivers', '/enum-devices')
+}
+
 function Invoke-Pnp([string] $Stage, [string[]] $Arguments, [int] $TimeoutMs = 8000, [switch] $Inventory)
 {
     $key = ConvertTo-Json -InputObject $Arguments -Compress
@@ -269,7 +268,7 @@ function Invoke-Pnp([string] $Stage, [string[]] $Arguments, [int] $TimeoutMs = 8
     { 8192
     }
     $result = Invoke-BoundedCommand $Stage $pnputil $Arguments $TimeoutMs $limit -Inventory:$Inventory
-    if ($result.state -eq 'unknown')
+    if ($result.state -eq 'unknown' -and !(Test-PnpRepeatAllowed $Arguments $result.processExited))
     { $null = $unknownPnp.Add($key)
     }
     return $result
@@ -348,7 +347,7 @@ function Test-ExactDriverStarted($Result, [string] $InstanceId, [string] $Publis
     $records[0] -match '(?im)^Status:[ \t]*Started[ \t]*\r?$'
 }
 
-function Read-OwnedSetupApi([IO.FileStream] $Log, [string[]] $OwnedIdentifiers)
+function Read-OwnedSetupApi([IO.Stream] $Log, [string[]] $OwnedIdentifiers)
 {
     $receipt = $evidence.pnp.setupApi
     $offset = $receipt.beforeByteOffset
@@ -394,7 +393,9 @@ function Read-OwnedSetupApi([IO.FileStream] $Log, [string[]] $OwnedIdentifiers)
         { continue
         }
         if ($row -match $ownedHeader -or
+            $row -match '^(?:>>>|<<<)\s+Section (?:start|end)\s+\d{4}/\d{2}/\d{2} [\d:.]+\s*$' -or
             $row -match '^(?:>>>\s+|<<<\s+\[)\d{4}/\d{2}/\d{2} [\d:.]+:? Section (?:start|end)\]?\s*$' -or
+            $row -match '^<<<\s+\[Exit status: (?:SUCCESS|FAILURE(?:\(0x[0-9a-f]+\))?|0x[0-9a-f]+)\]\s*$' -or
             $row -match '^<<<\s+\[Exit Status\((?:SUCCESS|FAILURE(?:\(0x[0-9a-f]+\))?|0x[0-9a-f]+)\)\]\s*$' -or
             $row -match '^!+\s+(?:ndv|dvi|ump):\s+Device not started: Device has problem: 0x[0-9a-f]+: CM_PROB_[A-Z0-9_]+, problem status: 0x[0-9a-f]+\.?\s*$')
         {
@@ -403,7 +404,7 @@ function Read-OwnedSetupApi([IO.FileStream] $Log, [string[]] $OwnedIdentifiers)
         {
             $kept.Add("$($Matches[1]) $($Matches[2])")
         }
-        if ($row -match '^<<<\s+\[Exit Status\(')
+        if ($row -match '^<<<\s+\[Exit [Ss]tatus[:(]')
         { $ownedSection = $false
         }
         if ($kept.Count -eq 80)
@@ -728,123 +729,115 @@ try
     $evidence.pnp.stagedInfSha256 = $stagedInfHash
     Save-Evidence
 
-    if ($Mode -eq 'preflight')
+    Invoke-Stage 'device.create-configuration' {
+        $null = New-Item -Path $config -ItemType Directory
+        $ownedPaths.configuration = $true
+    }
+    Invoke-Stage 'device.write-high-dpi-descriptor' {
+        $configuration = [xml][IO.File]::ReadAllText(($files | Where-Object Name -eq 'vdd_settings.xml').FullName)
+        Set-HiDpiConfiguration $configuration
+        $configuration.Save((Join-Path $config 'vdd_settings.xml'))
+        $descriptor = Join-Path $config 'user_edid.bin'
+        [IO.File]::WriteAllBytes($descriptor, [HostedDisplayTopology]::CreateHiDpiDescriptor())
+        $evidence.edid.sha256 = (Get-FileHash -LiteralPath $descriptor -Algorithm SHA256).Hash
+    }
+    $pnp = $evidence.pnp
+    $pnp.hardwareId = [HostedDisplayDevice]::HardwareId
+    $pnp.instanceId = "$($pnp.hardwareId)\$nonce"
+    if (![HostedDisplayDevice]::IsAbsent($pnp.instanceId))
     {
-        $probeStatus = 'STAGING_READY'
-        $evidence.reason = 'SetupCopyOEMInfW staged the pinned package (verified by independent inventory and hash). No device or display topology was exercised.'
-    } else
+        throw 'The exact root instance already exists and is not owned by this probe.'
+    }
+    $device = [HostedDisplayDevice]::new()
+    $deviceRetired = $false
+    $pnp.registerState = 'unknown'
+    Write-Stage 'device.register-root' 'unknown' $pnp.instanceId
+    $device.Register($pnp.instanceId)
+    $pnp.registerState = 'registered'
+    Write-Stage 'device.register-root' 'registered' $pnp.instanceId
+
+    $pnp.bindState = 'unknown'
+    Write-Stage 'device.bind-exact-inf' 'unknown' @{ instanceId = $pnp.instanceId; publishedInf = $pnp.publishedInf }
+    $pnp.needsReboot = $device.Bind($published)
+    $pnp.bindState = 'acknowledged'
+    Write-Stage 'device.bind-exact-inf' 'acknowledged' @{ needsReboot = $pnp.needsReboot }
+    if ($pnp.needsReboot)
+    { throw 'Binding the exact device requires reboot; no reboot was attempted.'
+    }
+
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    do
     {
-        $probeStatus = 'NO_TOPOLOGY'
-        Invoke-Stage 'device.create-configuration' {
-            $null = New-Item -Path $config -ItemType Directory
-            $ownedPaths.configuration = $true
-        }
-        Invoke-Stage 'device.write-high-dpi-descriptor' {
-            $configuration = [xml][IO.File]::ReadAllText(($files | Where-Object Name -eq 'vdd_settings.xml').FullName)
-            Set-HiDpiConfiguration $configuration
-            $configuration.Save((Join-Path $config 'vdd_settings.xml'))
-            $descriptor = Join-Path $config 'user_edid.bin'
-            [IO.File]::WriteAllBytes($descriptor, [HostedDisplayTopology]::CreateHiDpiDescriptor())
-            $evidence.edid.sha256 = (Get-FileHash -LiteralPath $descriptor -Algorithm SHA256).Hash
-        }
-        $pnp = $evidence.pnp
-        $pnp.hardwareId = [HostedDisplayDevice]::HardwareId
-        $pnp.instanceId = "$($pnp.hardwareId)\$nonce"
-        if (![HostedDisplayDevice]::IsAbsent($pnp.instanceId))
-        {
-            throw 'The exact root instance already exists and is not owned by this probe.'
-        }
-        $device = [HostedDisplayDevice]::new()
-        $deviceRetired = $false
-        $pnp.registerState = 'unknown'
-        Write-Stage 'device.register-root' 'unknown' $pnp.instanceId
-        $device.Register($pnp.instanceId)
-        $pnp.registerState = 'registered'
-        Write-Stage 'device.register-root' 'registered' $pnp.instanceId
-
-        $pnp.bindState = 'unknown'
-        Write-Stage 'device.bind-exact-inf' 'unknown' @{ instanceId = $pnp.instanceId; publishedInf = $pnp.publishedInf }
-        $pnp.needsReboot = $device.Bind($published)
-        $pnp.bindState = 'acknowledged'
-        Write-Stage 'device.bind-exact-inf' 'acknowledged' @{ needsReboot = $pnp.needsReboot }
-        if ($pnp.needsReboot)
-        { throw 'Binding the exact device requires reboot; no reboot was attempted.'
-        }
-
-        $deadline = [Diagnostics.Stopwatch]::StartNew()
-        do
-        {
-            $null = Add-PnpSnapshot $pnp.instanceId 'poll'
-            $connected = Add-PnpSnapshot $pnp.instanceId 'connected'
-            $pnp.started = Test-ExactDriverStarted $connected $pnp.instanceId $pnp.publishedInf
-            if (!$pnp.started)
-            { Start-Sleep -Milliseconds 500
-            }
-        } until ($pnp.started -or $deadline.Elapsed.TotalSeconds -ge 12 -or $pnp.snapshots.Count -ge 48)
+        $null = Add-PnpSnapshot $pnp.instanceId 'poll'
+        $connected = Add-PnpSnapshot $pnp.instanceId 'connected'
+        $pnp.started = Test-ExactDriverStarted $connected $pnp.instanceId $pnp.publishedInf
         if (!$pnp.started)
-        { throw 'The owned device did not start with the staged INF; see pnp.snapshots.'
+        { Start-Sleep -Milliseconds 500
         }
-        Write-Stage 'device.verify-bound' 'started' @{ instanceId = $pnp.instanceId; publishedInf = $pnp.publishedInf }
+    } until ($pnp.started -or $deadline.Elapsed.TotalSeconds -ge 12 -or $pnp.snapshots.Count -ge 48)
+    if (!$pnp.started)
+    { throw 'The owned device did not start with the staged INF; see pnp.snapshots.'
+    }
+    Write-Stage 'device.verify-bound' 'started' @{ instanceId = $pnp.instanceId; publishedInf = $pnp.publishedInf }
 
+    $evidence.during = @(Observe-Layout)
+    $pair = @(Find-ExtendedPair $evidence.during)
+    if ($pair.Count -ne 2)
+    {
+        $evidence.extendWin32 = Invoke-Stage 'topology.extend' { [HostedDisplayTopology]::Extend() }
+        if ($evidence.extendWin32 -ne 0)
+        { throw 'Windows refused the extended guest topology.'
+        }
+    }
+
+    $deadline.Restart()
+    do
+    {
         $evidence.during = @(Observe-Layout)
         $pair = @(Find-ExtendedPair $evidence.during)
-        if ($pair.Count -ne 2)
-        {
-            $evidence.extendWin32 = Invoke-Stage 'topology.extend' { [HostedDisplayTopology]::Extend() }
-            if ($evidence.extendWin32 -ne 0)
-            { throw 'Windows refused the extended guest topology.'
-            }
+        $evidence.edid.admission = Test-ObservedHiDpi $evidence.before[0] $pair $evidence.during.Count
+        if ($evidence.edid.admission -eq 'ADMITTED')
+        { break
         }
+        Start-Sleep -Milliseconds 500
+    } until ($deadline.Elapsed.TotalSeconds -ge 12)
 
-        $deadline.Restart()
-        do
-        {
-            $evidence.during = @(Observe-Layout)
-            $pair = @(Find-ExtendedPair $evidence.during)
-            $evidence.edid.admission = Test-ObservedHiDpi $evidence.before[0] $pair $evidence.during.Count
-            if ($evidence.edid.admission -eq 'ADMITTED')
-            { break
-            }
-            Start-Sleep -Milliseconds 500
-        } until ($deadline.Elapsed.TotalSeconds -ge 12)
-
-        if ($pair.Count -ne 2)
-        { throw 'No active extended monitor with a distinct physical offset; see during and extendWin32.'
-        }
-        if ($evidence.edid.admission -ne 'ADMITTED')
-        {
-            $probeStatus = 'PARTIAL_TOPOLOGY'
-            $evidence.reason = "The observed topology did not qualify: $($evidence.edid.admission)."
-        } else
-        {
-            $probeStatus = 'TOPOLOGY_ADMITTED'
-            $evidence.reason = 'The new descriptor reached the offset monitor, its real HWND has different DPI, and the primary is unchanged.'
-            Invoke-Stage 'pointer.installed-click' {
-                $env:NCD031_LIVE_TOPOLOGY = ConvertTo-Json -InputObject $pair -Depth 5 -Compress
-                try
-                {
-                    if ($env:PARITY_MODE -ceq 'qualification')
-                    { & python -m tests.native_pointer_qualification capture-offset
-                    } else
-                    { & python -m tests.native_pointer_scroll_consumer
-                    }
-                    if ($LASTEXITCODE -ne 0)
-                    { throw "Installed mixed-DPI click exited $LASTEXITCODE."
-                    }
-                } finally
-                {
-                    Remove-Item Env:NCD031_LIVE_TOPOLOGY
+    if ($pair.Count -ne 2)
+    { throw 'No active extended monitor with a distinct physical offset; see during and extendWin32.'
+    }
+    if ($evidence.edid.admission -ne 'ADMITTED')
+    {
+        $probeStatus = 'PARTIAL_TOPOLOGY'
+        $evidence.reason = "The observed topology did not qualify: $($evidence.edid.admission)."
+    } else
+    {
+        $probeStatus = 'TOPOLOGY_ADMITTED'
+        $evidence.reason = 'The new descriptor reached the offset monitor, its real HWND has different DPI, and the primary is unchanged.'
+        Invoke-Stage 'pointer.installed-click' {
+            $env:NCD031_LIVE_TOPOLOGY = ConvertTo-Json -InputObject $pair -Depth 5 -Compress
+            try
+            {
+                if ($env:PARITY_MODE -ceq 'qualification')
+                { & python -m tests.native_pointer_qualification capture-offset
+                } else
+                { & python -m tests.native_pointer_scroll_consumer
                 }
-                $afterClick = @(Observe-Layout)
-                if ((Get-LayoutKey $afterClick) -cne (Get-LayoutKey $evidence.during))
-                {
-                    throw 'The live topology changed during the installed click.'
+                if ($LASTEXITCODE -ne 0)
+                { throw "Installed mixed-DPI click exited $LASTEXITCODE."
                 }
-                $evidence.afterClick = $afterClick
+            } finally
+            {
+                Remove-Item Env:NCD031_LIVE_TOPOLOGY
             }
-            $probeStatus = 'INSTALLED_CLICK_OBSERVED'
-            $evidence.reason = 'Observed the installed click at distinct DPI before removing the exact display fixture.'
+            $afterClick = @(Observe-Layout)
+            if ((Get-LayoutKey $afterClick) -cne (Get-LayoutKey $evidence.during))
+            {
+                throw 'The live topology changed during the installed click.'
+            }
+            $evidence.afterClick = $afterClick
         }
+        $probeStatus = 'INSTALLED_CLICK_OBSERVED'
+        $evidence.reason = 'Observed the installed click at distinct DPI before removing the exact display fixture.'
     }
 } catch
 {
@@ -905,7 +898,18 @@ try
     {
         try
         {
-            Invoke-Stage 'device.close-setup-set' { $device.Dispose() }
+            try
+            { $device.Dispose()
+            } catch
+            {
+                $evidence.cleanup.setupSetCloseError = $_.Exception.GetBaseException().Message
+                $evidence.cleanup.errors += "Closing the owned SetupAPI device list failed: $($evidence.cleanup.setupSetCloseError)"
+            }
+            try
+            { Write-Stage 'device.close-setup-set' $(if ($evidence.cleanup.setupSetCloseError) { 'failed' } else { 'completed' })
+            } catch
+            { $evidence.cleanup.errors += $_.Exception.Message
+            }
             $instanceId = $evidence.pnp.instanceId
             $cleanup = $evidence.cleanup
             $cleanup.deviceRemoveState = 'not-attempted'
@@ -934,8 +938,8 @@ try
             if (!$cleanup.deviceAbsent)
             { throw 'The exact device instance remains registered, including phantom devices.'
             }
-            Write-Stage 'device.verify-absent' 'absent' $instanceId
             $deviceRetired = $true
+            Write-Stage 'device.verify-absent' 'absent' $instanceId
         } catch
         { $evidence.cleanup.errors += $_.Exception.Message
         }
@@ -1037,7 +1041,11 @@ try
             } finally
             {
                 Restore-GuestPublisher $evidence.publisher {
-                    Write-Stage 'publisher.remove-owned' 'start' ([ordered]@{} + $evidence.publisher)
+                    try
+                    { Write-Stage 'publisher.remove-owned' 'start' ([ordered]@{} + $evidence.publisher)
+                    } catch
+                    { $evidence.cleanup.errors += $_.Exception.Message
+                    }
                     $publisherLease.owned.Remove()
                 } {
                     [HostedGuestPublisher]::Contains($evidence.publisher.signerSha256)

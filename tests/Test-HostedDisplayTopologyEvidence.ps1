@@ -8,7 +8,7 @@ if ($errors)
     throw ($errors -join [Environment]::NewLine)
 }
 
-$predicates = foreach ($name in @('Test-ExactDriverStarted', 'Set-HiDpiConfiguration', 'Test-ObservedHiDpi')) {
+$predicates = foreach ($name in @('Test-ExactDriverStarted', 'Set-HiDpiConfiguration', 'Test-ObservedHiDpi', 'Test-PnpRepeatAllowed', 'Read-OwnedSetupApi')) {
     $predicate = $ast.EndBlock.Statements | Where-Object Name -eq $name
     if (!$predicate) { throw "The $name predicate was not found." }
     $predicate.Extent.Text
@@ -101,3 +101,193 @@ foreach ($case in $topologies) {
     if ($actual -ne $case.expected) { throw "Wrong admission for $($case.name): $actual" }
 }
 Write-Output "$($topologies.Count) offline owned topology controls passed."
+
+$repeatCases = @(
+    @{ arguments = @('/enum-drivers', '/instanceid', 'ROOT\MttVDD\owned'); exited = $true; expected = $true },
+    @{ arguments = @('/enum-devices'); exited = $true; expected = $true },
+    @{ arguments = @('/enum-drivers'); exited = $false; expected = $false },
+    @{ arguments = @('/remove-device', 'ROOT\MttVDD\owned'); exited = $true; expected = $false },
+    @{ arguments = @('/delete-driver', 'oem12.inf'); exited = $true; expected = $false },
+    @{ arguments = @('/add-driver', 'MttVDD.inf'); exited = $true; expected = $false }
+)
+foreach ($case in $repeatCases)
+{
+    if ((Test-PnpRepeatAllowed $case.arguments $case.exited) -ne $case.expected)
+    { throw "Wrong repeat verdict for $($case.arguments[0]) with exited=$($case.exited)."
+    }
+}
+Write-Output "$($repeatCases.Count) offline PnP repeat controls passed."
+
+$owned = 'ROOT\MttVDD\owned'
+$header = ">>>  [Device Install (DiInstallDevice) - $owned]"
+$msSample = @(
+    $header
+    '>>>  Section start 2018/11/15 12:26:41.659'
+    '<<<  Section end 2018/11/15 12:26:41.751'
+    '<<<  [Exit status: SUCCESS]'
+)
+$unsuccessful = @(
+    $header
+    '>>>  Section start 2018/11/15 12:26:41.659'
+    '<<<  Section end 2018/11/15 12:26:41.751'
+    '<<<  [Exit status: FAILURE(0x00000005)]'
+)
+$unowned = @(
+    '>>>  [Device Install (DiInstallDevice) - ROOT\Other\foreign]'
+    '>>>  Section start 2018/11/15 12:26:41.659'
+    '<<<  Section end 2018/11/15 12:26:41.751'
+    '<<<  [Exit status: SUCCESS]'
+)
+$filterCases = @(
+    @{ name = 'Microsoft sample section start, end and exit status'; log = $msSample; status = 'captured'; rows = @($msSample) },
+    @{ name = 'failed exit status'; log = $unsuccessful; status = 'captured'; rows = @($unsuccessful) },
+    @{ name = 'foreign section is not owned'; log = $unowned; status = 'unavailable'; rows = @() }
+)
+foreach ($case in $filterCases)
+{
+    $evidence = [ordered]@{ pnp = [ordered]@{ setupApi = [ordered]@{ status = 'unavailable'; reason = 'unset'; beforeByteOffset = 0L; rows = @() } } }
+    $bytes = [Text.Encoding]::Latin1.GetBytes(($case.log -join "
+") + "
+")
+    $stream = [IO.MemoryStream]::new($bytes, $false)
+    try
+    { Read-OwnedSetupApi $stream @($owned)
+    } finally
+    { $stream.Dispose()
+    }
+    $receipt = $evidence.pnp.setupApi
+    if ($receipt.status -ne $case.status -or (($receipt.rows -join "`n") -cne ($case.rows -join "`n")))
+    { throw "Wrong SetupAPI filter result for $($case.name): $($receipt.status) / $($receipt.rows -join '|')"
+    }
+}
+Write-Output "$($filterCases.Count) offline owned SetupAPI line controls passed."
+
+class HostedDeviceStub
+{
+    [bool] $ThrowOnDispose
+    [bool] $Disposed
+    HostedDeviceStub([bool] $throwOnDispose)
+    { $this.ThrowOnDispose = $throwOnDispose
+    }
+    [void] Dispose()
+    {
+        $this.Disposed = $true
+        if ($this.ThrowOnDispose)
+        { throw [ComponentModel.Win32Exception]::new(6, 'SetupDiDestroyDeviceInfoList failed')
+        }
+    }
+    static [bool] IsAbsent([string] $instanceId)
+    { return $true
+    }
+}
+class HostedPublisherStub
+{
+    static [bool] $RemoveCalled = $false
+    static [bool] $Added = $false
+    static [bool] Contains([string] $sha)
+    { return [HostedPublisherStub]::Added
+    }
+    [void] Remove()
+    { [HostedPublisherStub]::RemoveCalled = $true; [HostedPublisherStub]::Added = $false
+    }
+}
+
+$restoreSource = $ast.EndBlock.Statements | Where-Object Name -eq 'Restore-GuestPublisher'
+if (!$restoreSource)
+{ throw 'The Restore-GuestPublisher function was not found.'
+}
+. ([scriptblock]::Create($restoreSource.Extent.Text))
+
+$deviceBlock = $ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+        $node.Extent.Text.StartsWith('if ($device)') -and $node.Extent.Text -match 'device\.close-setup-set'
+    }, $true) | Select-Object -First 1
+if (!$deviceBlock)
+{ throw 'The owned-device cleanup block was not found.'
+}
+
+function Write-Stage([string] $Name, [string] $State, $Detail)
+{
+    if ($script:Ncd031FailStage -and $Name -eq $script:Ncd031FailStage)
+    { throw "Simulated receipt write failure for $Name"
+    }
+}
+function Invoke-Stage([string] $Name, [scriptblock] $Action)
+{
+    Write-Stage $Name 'start'
+    & $Action
+    Write-Stage $Name 'completed'
+}
+
+[HostedPublisherStub]::Added = $false
+$device = [HostedDeviceStub]::new($true)
+$deviceRetired = $false
+$evidence = [ordered]@{
+    pnp = [ordered]@{ instanceId = 'ROOT\MttVDD\owned'; registerState = 'registered' }
+    cleanup = [ordered]@{ status = 'pending'; errors = @() }
+}
+$cleanup = $evidence.cleanup
+$script:Ncd031FailStage = $null
+function Invoke-Pnp([string] $Stage, [string[]] $Arguments)
+{ [ordered]@{ state = 'exited'; exitCode = 0; stdout = '' }
+}
+try
+{ . ([scriptblock]::Create($deviceBlock.Extent.Text))
+} catch
+{
+}
+$closeFailures = @()
+if (!$device.Disposed)
+{ $closeFailures += 'Dispose was not attempted'
+}
+if (!$evidence.cleanup.setupSetCloseError)
+{ $closeFailures += 'the close failure was not recorded separately'
+}
+if (!$deviceRetired)
+{ $closeFailures += 'a close failure blocked retirement after confirmed absence'
+}
+if ($evidence.cleanup.deviceAbsent -ne $true)
+{ $closeFailures += 'exact device absence was not confirmed'
+}
+if ($closeFailures)
+{ throw "SetupAPI close control failed: $($closeFailures -join '; ')."
+}
+
+$restoreBlock = $ast.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.TryStatementAst] -and
+        $node.Extent.Text -match 'Restore-GuestPublisher \$evidence\.publisher'
+    }, $true) | Select-Object -First 1
+if (!$restoreBlock)
+{ throw 'The publisher restore block was not found.'
+}
+
+[HostedPublisherStub]::Added = $true
+[HostedPublisherStub]::RemoveCalled = $false
+$evidence = [ordered]@{
+    publisher = [ordered]@{
+        presentBefore = $false; presentAtStaging = $true; presentAfter = $null; baselineRestored = $null
+        addState = 'owned'; removeState = 'not-attempted'; signerSha256 = 'ABC'
+    }
+    cleanup = [ordered]@{ errors = @() }
+}
+$publisherLease = @{ owned = [HostedPublisherStub]::new() }
+$script:Ncd031FailStage = 'publisher.remove-owned'
+try
+{ . ([scriptblock]::Create($restoreBlock.Extent.Text))
+} catch
+{
+}
+$script:Ncd031FailStage = $null
+$receiptFailures = @()
+if (![HostedPublisherStub]::RemoveCalled)
+{ $receiptFailures += 'a receipt write failure skipped the owned certificate removal'
+}
+if ($evidence.publisher.baselineRestored -ne $true)
+{ $receiptFailures += 'the publisher store baseline was not re-observed'
+}
+if ($receiptFailures)
+{ throw "Publisher receipt control failed: $($receiptFailures -join '; ')."
+}
+Write-Output 'Owned cleanup controls passed: close failure and receipt failure both preserved owned removal.'
