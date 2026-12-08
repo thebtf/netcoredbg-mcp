@@ -11,12 +11,16 @@ internal sealed class DapOutputBuffer
     private static readonly long MaximumEntryScalars = ReadLimit("NETCOREDBG_MAX_OUTPUT_ENTRY", 100_000);
     private static readonly long MaximumTotalScalars = ReadLimit("NETCOREDBG_MAX_OUTPUT_BYTES", 10_000_000);
     private readonly object _gate = new();
-    private readonly Queue<(string Text, string Category, int Scalars, int Bytes, long Sequence)> _entries = new();
+    private readonly Queue<Entry> _entries = new();
     private long _retainedScalars;
     private long _retainedBytes;
     private long _sequence;
     private long _discardedThrough;
 
+    private readonly record struct Entry(string Text, string Category, int Scalars, int Bytes, long Sequence, int VariablesReference);
+    internal readonly record struct DeltaPosition(long AfterSequence, long DiscardedThrough);
+    internal readonly record struct DeltaEntry(string Text, string Category, long Sequence, int VariablesReference);
+    internal readonly record struct Delta(DeltaPosition Next, DeltaEntry[] Entries, int Available, bool Stale, long Dropped);
     internal readonly record struct Position(long Sequence, int EntryCount, long ByteOffset);
     internal readonly record struct Range(bool Complete, string Text, int EndEntry, long EndByte, long? EndSequence);
 
@@ -24,6 +28,35 @@ internal sealed class DapOutputBuffer
     {
         lock (_gate)
             return new Position(_sequence, _entries.Count, _retainedBytes);
+    }
+
+    internal DeltaPosition MarkDelta()
+    {
+        lock (_gate) return new(_sequence, _discardedThrough);
+    }
+
+    internal Delta ReadDelta(DeltaPosition cursor, int limit)
+    {
+        lock (_gate)
+        {
+            int available = (int)Math.Min(_entries.Count, Math.Max(0, _sequence - cursor.AfterSequence));
+            long dropped = Math.Max(0, _discardedThrough - Math.Max(cursor.AfterSequence, cursor.DiscardedThrough));
+            bool stale = dropped != 0 || cursor.AfterSequence > _sequence;
+            int count = Math.Min(available, limit);
+            if (count == 0)
+                return new(new(cursor.AfterSequence, _discardedThrough), [], available, stale, dropped);
+
+            var page = new DeltaEntry[count];
+            int skipped = _entries.Count - available;
+            int i = 0;
+            foreach (var entry in _entries)
+            {
+                if (skipped > 0) { skipped--; continue; }
+                page[i++] = new(entry.Text, entry.Category, entry.Sequence, entry.VariablesReference);
+                if (i == count) break;
+            }
+            return new(new(page[^1].Sequence, _discardedThrough), page, available, stale, dropped);
+        }
     }
 
     internal Range CaptureSince(Position position, Stopwatch timer, CancellationToken cancellationToken)
@@ -59,7 +92,7 @@ internal sealed class DapOutputBuffer
         }
     }
 
-    internal bool Append(string text, string category)
+    internal bool Append(string text, string category, int variablesReference)
     {
         var (retainedText, scalars) = BoundEntry(text);
         if (retainedText.Length == 0)
@@ -72,7 +105,7 @@ internal sealed class DapOutputBuffer
         {
             var hadEntries = _entries.Count != 0;
             var sequence = ++_sequence;
-            _entries.Enqueue((retainedText, category, scalars, bytes, sequence));
+            _entries.Enqueue(new(retainedText, category, scalars, bytes, sequence, variablesReference));
             if (!string.Equals(retainedText, text, StringComparison.Ordinal)) _discardedThrough = sequence;
             _retainedScalars += scalars;
             _retainedBytes += bytes;
@@ -220,13 +253,13 @@ internal sealed class DapOutputBuffer
 
     private struct OutputCursor
     {
-        private Queue<(string Text, string Category, int Scalars, int Bytes, long Sequence)>.Enumerator _entries;
+        private Queue<Entry>.Enumerator _entries;
         private readonly string? _category;
         private string _text;
         private int _offset;
         private bool _skipLf;
 
-        internal OutputCursor(Queue<(string Text, string Category, int Scalars, int Bytes, long Sequence)> entries, string? category)
+        internal OutputCursor(Queue<Entry> entries, string? category)
         {
             _entries = entries.GetEnumerator();
             _category = category;
