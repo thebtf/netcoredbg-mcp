@@ -624,6 +624,26 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
+    [InlineData("11,0,22", 2, 22, 2)]
+    [InlineData("0,0,22", 1, 0, 1)]
+    [InlineData("0,33,22", 2, 33, 1)]
+    [InlineData("33,22", 1, 33, 0)]
+    [InlineData("0,22", 0, 0, 0)]
+    [InlineData("22,0", 1, 22, 0)]
+    public void OwnedSelectorClick_ForegroundWaitAllowsAnUnownedGapButNeverWaitsThroughAnotherWindow(
+        string timeline, int remainingPolls, int expected, int expectedPolls)
+    {
+        var policy = Client.Assembly.GetType("FlaUIBridge.Commands.NativeOwnedPointer")!;
+        var wait = policy.GetMethod("WaitForForegroundChange", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var samples = Array.ConvertAll(timeline.Split(','), int.Parse);
+        var poll = 0;
+        var observed = (nint)wait.Invoke(null, [(nint)11, (Func<nint>)(() => samples[poll]),
+            (Func<bool>)(() => poll < remainingPolls), (Action)(() => poll++)])!;
+        Assert.Equal((nint)expected, observed);
+        Assert.Equal(expectedPolls, poll);
+    }
+
+    [Theory]
     [InlineData(11, true, true, true, 0)]
     [InlineData(22, true, true, true, 1)]
     [InlineData(22, true, false, false, 1)]

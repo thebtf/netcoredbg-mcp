@@ -181,6 +181,7 @@ internal static class NativeOwnedPointer
 
             JsonObject Apply()
             {
+                var active = foreground;
                 if (foreground != Window)
                 {
                     if (!stealth && !mayActivate) return Failed("The original physical receiver is not in the foreground.");
@@ -188,15 +189,14 @@ internal static class NativeOwnedPointer
                         GetForegroundWindow() == foreground && prior?.IsCurrentForeground() != false);
                     if (!restoreNeeded) return Failed("The physical click lost foreground or receiver authority before requesting activation.");
                     var settle = Stopwatch.StartNew();
-                    while (GetForegroundWindow() == foreground && NativeReceiverCurrent() && settle.ElapsedMilliseconds < 750)
-                        Thread.Sleep(10);
+                    active = WaitForForegroundChange(foreground, GetForegroundWindow,
+                        () => settle.ElapsedMilliseconds < 750 && NativeReceiverCurrent(), static () => Thread.Sleep(10));
                 }
-                var active = GetForegroundWindow();
                 if (active != Window) return Failed(active == 0
                     ? "Windows reported no foreground window before physical click movement."
                     : active == foreground ? "The previous window was still foreground at the physical click check."
                     : "An unexpected window was foreground at the physical click check.");
-                if (!IsOwnedRoot(Window, Pid) || !stillResolves() || !NativeReceiverCurrent())
+                if (!stillResolves() || !NativeReceiverCurrent() || !InFront())
                     return Failed("The selector or original physical receiver changed after foreground preparation.");
                 if (!SetPhysicalCursorPos(Point.X, Point.Y)) return Failed("Windows did not move the cursor to the original click point.");
                 var gui = new GuiThreadInfo { Size = (uint)Marshal.SizeOf<GuiThreadInfo>() };
@@ -257,7 +257,20 @@ internal static class NativeOwnedPointer
     private static void WaitWhileForeground(nint hwnd)
     {
         var settle = Stopwatch.StartNew();
-        while (GetForegroundWindow() == hwnd && settle.ElapsedMilliseconds < 250) Thread.Sleep(10);
+        _ = WaitForForegroundChange(hwnd, GetForegroundWindow,
+            () => settle.ElapsedMilliseconds < 250, static () => Thread.Sleep(10));
+    }
+
+    internal static nint WaitForForegroundChange(nint previous, Func<nint> foreground, Func<bool> stillAdmitted, Action pause)
+    {
+        // Windows can report no foreground while the previous window is losing activation.
+        var active = foreground();
+        while ((active == previous || active == 0) && stillAdmitted())
+        {
+            pause();
+            active = foreground();
+        }
+        return active;
     }
 
     internal static bool RestoreForeground(nint destination, Func<nint> foreground, Func<bool> destinationCurrent,
