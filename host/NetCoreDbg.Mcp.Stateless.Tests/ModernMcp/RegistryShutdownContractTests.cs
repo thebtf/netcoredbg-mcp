@@ -3487,13 +3487,16 @@ public sealed class RegistryShutdownContractTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LegacyRuntimeSmoke_TracepointEvidenceRequiresRecordedCurrentHit(bool expressionFails)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task LegacyRuntimeSmoke_TracepointEvidenceRequiresRecordedCurrentHit(bool expressionFails, bool initialLaunch)
     {
+        var initialRelease = initialLaunch ? Path.Combine(Path.GetTempPath(), $"initial-trace-{Guid.NewGuid():N}") : null;
         await using var harness = await RegistryHostHarness.CreateAsync(new FixtureConfiguration(
-            LifecycleMode: "all-stop", StopReason: "entry", NextResponseMode: "continue-trace-then-user-stop",
-            StackTraceResponseMode: "legacy-breakpoint-frame"));
+            LifecycleMode: "all-stop", StopReason: initialLaunch ? "breakpoint" : "entry",
+            NextResponseMode: "continue-trace-then-user-stop", StackTraceResponseMode: "legacy-breakpoint-frame"),
+            outputScript: initialRelease is null ? null : new JsonObject { ["initialStopRelease"] = initialRelease });
         harness.EnableLegacyCompat();
         const string owner = "trace-evidence-owner";
         const string sourceVariable = "CONTROLLED_DAP_BREAKPOINT_SOURCE";
@@ -3541,17 +3544,33 @@ public sealed class RegistryShutdownContractTests
         async Task Start()
         {
             var launch = await Call("start_debug", new JsonObject
-                { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = true });
+                { ["program"] = source, ["pre_build"] = false, ["stop_at_entry"] = !initialLaunch });
             Assert.True((bool?)launch["data"]?["success"], launch.ToJsonString());
+            if (initialLaunch) return;
             await harness.Fixture.WaitForEventAsync("stopped", deadline.Token);
             _ = await Call("get_threads", new JsonObject());
         }
         Task<JsonObject>? continuing = null;
+        var releasedInitial = false;
         try
         {
             var id = Assert.IsType<string>((string?)(await Call("add_tracepoint", Trace()))["data"]?["id"]);
-            Assert.Null((await Call("add_breakpoint", Location(3)))["error"]);
+            Assert.Null((await Call("add_breakpoint", Location(initialLaunch ? 2 : 3)))["error"]);
             await Start();
+            if (initialRelease is not null)
+            {
+                await harness.Fixture.WaitForTranscriptKindAsync("initial-stop-gated", deadline.Token);
+                await using (var gate = new FileStream(initialRelease, FileMode.CreateNew))
+                {
+                    releasedInitial = true;
+                    await gate.WriteAsync(new byte[] { 1 }, deadline.Token);
+                }
+                var result = await Call("run_runtime_smoke", Input(After("expected_hit_count", 1), id));
+                Assert.Equal("PASS", (string?)result["data"]?["status"]);
+                Assert.Equal(1, (int?)Observation(result)?["value"]?["hit_count"]);
+                Assert.DoesNotContain(await harness.Fixture.ReadTranscriptAsync(), entry => entry.Command == "continue");
+                return;
+            }
             continuing = Call("continue_execution", new JsonObject());
             if (!expressionFails)
             {
@@ -3607,9 +3626,16 @@ public sealed class RegistryShutdownContractTests
         finally
         {
             harness.Fixture.ReleaseStackTraceResponse();
-            if (continuing is not null) await Record.ExceptionAsync(async () => await continuing.WaitAsync(deadline.Token));
-            await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "trace-evidence-stop", owner);
-            Environment.SetEnvironmentVariable(sourceVariable, previous);
+            try
+            {
+                if (continuing is not null) await Record.ExceptionAsync(async () => await continuing.WaitAsync(deadline.Token));
+                await harness.CallLegacyWithMetaAsync("stop_debug", new JsonObject(), "trace-evidence-stop", owner);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(sourceVariable, previous);
+                if (releasedInitial) File.Delete(initialRelease!);
+            }
         }
     }
 

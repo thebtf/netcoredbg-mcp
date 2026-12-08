@@ -4361,7 +4361,8 @@ internal static partial class Program
                     () => adapterStartAttempted = true, new CleanupAuthority(true, muxId), progress: progress,
                     buildReporter: !restarting && arguments["pre_build"].ValueKind == JsonValueKind.True ? context?.Server : null,
                     requestedStealth: requestedStealth, captureForeground: foreground is null ? null : foreground.Capture,
-                    resolvedProjectRoot: resolvedProjectRoot).ConfigureAwait(false);
+                    resolvedProjectRoot: resolvedProjectRoot,
+                    launchTraceExecution: new LegacyTraceExecution(traceGeneration, muxId)).ConfigureAwait(false);
                 startCompleted = true;
             }
             finally
@@ -6920,7 +6921,8 @@ internal static partial class Program
             LegacyFunctionBreakpoint[]? functionBreakpoints = null, LegacyResolvedLaunch? resolvedLaunch = null, Action<LegacyResolvedLaunch>? captureResolvedLaunch = null,
             Action? adapterStartAttempted = null, CleanupAuthority cleanupAuthority = default,
             LegacyLaunchTarget? progress = null, McpServer? buildReporter = null,
-            bool requestedStealth = false, Action? captureForeground = null, string? resolvedProjectRoot = null)
+            bool requestedStealth = false, Action? captureForeground = null, string? resolvedProjectRoot = null,
+            LegacyTraceExecution? launchTraceExecution = null)
         {
             var arguments = argumentsOverride ?? context?.Params.Arguments;
             if (!TryReadProgram(arguments, out var program, out var hasProgram)
@@ -7257,7 +7259,8 @@ internal static partial class Program
                     startupCancellation.Token, resourceObserver, functionBreakpoints, _jobObservationForTest,
                     _launchPhaseForTest, _launchTerminateForTest, _launchWaitForTest, shimStage,
                     progress is { } observed ? (stage, stageToken) =>
-                        LegacyLaunchProgress.ReportAsync(observed, stage, stageToken) : null).ConfigureAwait(false);
+                        LegacyLaunchProgress.ReportAsync(observed, stage, stageToken) : null,
+                    launchExecution: launchTraceExecution).ConfigureAwait(false);
                 shimStage = null;
                 _beforePublishForTest?.Invoke(session);
                 binding.AttachSession(session);

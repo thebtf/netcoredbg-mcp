@@ -184,6 +184,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     private long _legacyCallerTraceStopRevision = -1;
     private LegacyTraceStopEvidence? _legacyTraceStopEvidence;
     private LegacyTraceExecution? _lateLegacyTraceExecution;
+    private LegacyTraceExecution? _launchLegacyTraceExecution;
     private BreakpointUpdate? _activeBreakpointUpdate;
     private int _requestedBreakpointCount;
     private bool _breakpointUpdatesClosed;
@@ -692,7 +693,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         CancellationToken cancellationToken, Action<string>? resourceEventObserver = null, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
         Action<object>? jobObservationForTest = null, Action<string, IntPtr, IntPtr>? launchPhaseForTest = null,
         Func<IntPtr, IntPtr, bool>? launchTerminateForTest = null, Func<IntPtr, uint, uint>? launchWaitForTest = null,
-        NativeShimStage? shimStage = null, Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null)
+        NativeShimStage? shimStage = null, Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null,
+        LegacyTraceExecution? launchExecution = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(debuggerPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(programPath);
@@ -745,7 +747,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             session._encHookPresent = OperatingSystem.IsWindows() && resolvedDebugger is not null
                 && File.Exists(Path.Combine(Path.GetDirectoryName(resolvedDebugger)!, "ncdbhook.dll"));
             await session.StartProtocolAsync(programPath, initializeTimeout, dapEnvironment, breakpoints, launchOptions, cancellationToken,
-                functionBreakpoints, progressObserver, resolvedDebugger, removals?.Contains("PATH") == true).ConfigureAwait(false);
+                functionBreakpoints, progressObserver, resolvedDebugger, removals?.Contains("PATH") == true,
+                launchExecution).ConfigureAwait(false);
             return session;
         }
         catch (Exception startupFailure)
@@ -2412,7 +2415,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         DapLaunchOptions? launchOptions,
         CancellationToken cancellationToken, LegacyFunctionBreakpoint[]? functionBreakpoints = null,
         Func<LegacyLaunchStage, CancellationToken, Task>? progressObserver = null,
-        string? resolvedDebuggerPath = null, bool inheritedPathRemoved = false)
+        string? resolvedDebuggerPath = null, bool inheritedPathRemoved = false, LegacyTraceExecution? launchExecution = null)
     {
         if (progressObserver is not null)
             await progressObserver(LegacyLaunchStage.AdapterInitializing, cancellationToken).ConfigureAwait(false);
@@ -2498,7 +2501,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
             "launch",
             launchArguments,
             _requestTimeout,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            onWriteStarted: launchExecution is null ? null : () =>
+            {
+                lock (_stateGate) _launchLegacyTraceExecution = launchExecution;
+            }).ConfigureAwait(false);
         try
         {
             if (_supportsConfigurationDone)
@@ -2532,6 +2539,11 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 await custody.ConfirmAsync(_requestTimeout, cancellationToken).ConfigureAwait(false);
             _startupPhase = NativeStartupDiagnostic.PhaseStarted;
             _providerLaunchAccepted = true;
+        }
+        catch
+        {
+            lock (_stateGate) _launchLegacyTraceExecution = null;
+            throw;
         }
         finally
         {
@@ -3633,6 +3645,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                         _inspectionContextId = null;
                     }
                     _lateLegacyTraceExecution = null;
+                    _launchLegacyTraceExecution = null;
                     stepOver?.MarkWriteStarted();
                     continueExecution?.MarkWriteStarted();
                 }
@@ -4969,8 +4982,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 if (reason == "step") _activityStepStops++;
                 _legacyTraceStopEvidence = null;
                 var traceExecution = _activeContinue is { Finalized: false, WriteStarted: true } continuing
-                    ? continuing.LegacyExecution : _lateLegacyTraceExecution;
+                    ? continuing.LegacyExecution : _lateLegacyTraceExecution ?? _launchLegacyTraceExecution;
                 _lateLegacyTraceExecution = null;
+                _launchLegacyTraceExecution = null;
                 if (_activeContinue is { Finalized: false, WriteStarted: true, CallerClassifiesTrace: true })
                     _legacyCallerTraceStopRevision = _activityStopped;
                 if (_activeContinue is { Finalized: false } continued)
@@ -5139,6 +5153,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 _activeStepOver?.ObserveTerminal(eventName, _state.ExitCode);
                 _activeContinue?.ObserveTerminal(eventName, _state.ExitCode);
                 _lateLegacyTraceExecution = null;
+                _launchLegacyTraceExecution = null;
                 _legacyTermination?.TrySetResult(true);
                 _breakpointUpdatesClosed = true;
                 _activeBreakpointUpdate?.ObserveFailure(new InvalidDataException("The debug session terminated during breakpoint update."));
