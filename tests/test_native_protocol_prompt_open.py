@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 from io import BytesIO
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from zipfile import ZipFile
 
@@ -12,7 +12,63 @@ from . import native_protocol_prompt_open as literal_open
 from .native_protocol_prompt_open import CELL, NONCE, ROUTE, TOOLS, replay, replay_archives, require_cleanup, require_literal_runner
 from . import native_window_discovery_runner as runner
 from .native_window_read_pair import candidate_reference_frameworks
-from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES
+from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES, Oracle, state, wait_for_phase
+
+
+@pytest.mark.parametrize("wrong_birth", [False, True])
+def test_original_picker_reaches_selection_only_for_the_same_birth(tmp_path, wrong_birth):
+    data = json.loads((Path(__file__).parent / "fixtures/ncd043-literal-open-47948753827.json").read_bytes())
+    assert hashlib.sha256(data["witnesses"].encode()).hexdigest() == (
+        "05cb8b53c0bd40afa725824e6835b88cade9211b2768fbc9f747a9678aa8e37d"
+    )
+    main, picker = map(json.loads, data["witnesses"].splitlines())
+    original = iter(json.loads(frame["text"]) for frame in data["frames"])
+    (tmp_path / "observation.json").write_text(json.dumps(main["observation"]), encoding="utf-8")
+    selected = []
+
+    class EndOfOriginalPrefix(Exception):
+        pass
+
+    class Wire:
+        next_id = main["nextRequest"]
+
+        async def begin(self, method, params):
+            if self.next_id == picker["nextRequest"]:
+                selected.append((method, params))
+                raise EndOfOriginalPrefix
+            request = next(original)
+            assert (request["id"], request["method"], request["params"]) == (self.next_id, method, params)
+            self.next_id += 1
+            return request["id"]
+
+        async def response(self, request_id):
+            reply = next(original)
+            assert reply["id"] == request_id
+            return reply
+
+        async def call(self, method, params):
+            request_id = await self.begin(method, params)
+            request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+            return {"request": request, "response": await self.response(request_id)}
+
+    async def sample(wire, action, phase, label):
+        assert (wire.next_id, action, phase, label) == (picker["nextRequest"], "open-file-dialog", "open", picker["label"])
+        observed = picker["observation"]
+        return {**observed, "processStartTicks": str(int(observed["processStartTicks"]) + 1)} if wrong_birth else observed
+
+    async def run():
+        wire = Wire()
+        bound = await wait_for_phase(Oracle(tmp_path), "main", required=("main",), next_request=wire.next_id)
+        await literal_open.open_from_prompt(wire, SimpleNamespace(command=sample), bound, "unused before selection")
+
+    if wrong_birth:
+        with pytest.raises(ValueError, match="owned by the original fixture"):
+            asyncio.run(run())
+        assert selected == []
+    else:
+        with pytest.raises(EndOfOriginalPrefix):
+            asyncio.run(run())
+        assert selected == [("tools/call", {"name": "ui_switch_window", "arguments": {"name": literal_open.DIALOG_TITLE}})]
 
 
 @pytest.fixture
@@ -60,8 +116,12 @@ def staged_open():
     return frames, {"nextRequest": 7, "observation": opened}, {"nextRequest": 8, "observation": closed}, fixture
 
 
+def replay_staged(frames, before, after, fixture):
+    return replay(frames, before, after, state(fixture, required=("main",)))
+
+
 def test_binds_original_wire_and_fixture_read_separately(staged_open):
-    fact = replay(*staged_open)
+    fact = replay_staged(*staged_open)
     assert fact["promptRequestId"] == 3 and fact["toolRequestId"] == 7
     assert fact["literal"] == 'ui_file_dialog(path="C:/data/test.txt")'
     assert fact["receiverPath"] == r"C:\data\test.txt"
@@ -84,7 +144,7 @@ def test_rejects_changed_public_render_or_action(staged_open, frame, change, rea
     change(message)
     raw["text"] = json.dumps(message)
     with pytest.raises(ValueError, match=reason):
-        replay(*staged_open)
+        replay_staged(*staged_open)
 
 
 @pytest.mark.parametrize(("sample", "field", "change", "reason"), [
@@ -102,7 +162,7 @@ def test_rejects_changed_public_render_or_action(staged_open, frame, change, rea
 def test_rejects_absent_or_misdirected_receiver_effect(staged_open, sample, field, change, reason):
     staged_open[sample]["observation"][field] = change
     with pytest.raises(ValueError, match=reason):
-        replay(*staged_open)
+        replay_staged(*staged_open)
 
 
 @pytest.mark.parametrize(("key", "value"), [
@@ -332,7 +392,7 @@ def test_archived_open_binds_package_attempt_and_original_receiver(staged_open, 
              "requestedProfiles": ["primary"], "requestedReferenceFrameworks": [], "productStatus": "NOT_QUALIFIED"}
     setup = {"mcpServers": {"netcoredbg": {"command": str(native_host), "args": ["--legacy-compat", "--project-from-cwd"],
                                          "env": {"NETCOREDBG_PATH": str(debugger), "FLAUI_BRIDGE_PATH": str(bridge)}}}}
-    replayed = {**replay(frames, before, after, receiver), "receiverPid": 21, "stopRequestId": 8, "fixtureSha256": fixture_digest}
+    replayed = {**replay_staged(frames, before, after, receiver), "receiverPid": 21, "stopRequestId": 8, "fixtureSha256": fixture_digest}
     diagnostic = tmp_path / "diagnostic.zip"
 
     def write_diagnostic():

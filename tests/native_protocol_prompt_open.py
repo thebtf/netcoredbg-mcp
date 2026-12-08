@@ -17,7 +17,7 @@ from .native_protocol_prompt_grid import PROMPT, TITLE
 from .native_provider_evidence import original_tool_pairs, require_single_lifetime
 from .native_replacement_verify import load, require, save, sha256, stream_sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_consumer import Call, Oracle, TITLES, call, state, tree_facts, wait_for_phase
+from .native_window_discovery_consumer import Call, FixtureState, Oracle, TITLES, call, state, tree_facts, wait_for_phase
 from .native_window_discovery_runner import capture_side
 from .native_window_read_pair import drained
 
@@ -48,10 +48,10 @@ def prompt_step(exchange):
             "literal": match[1], "params": {"name": TOOL, "arguments": {"path": match[2]}}}
 
 
-def require_owned_open(before, fixture, path):
-    bound = state(fixture, required=("main",))
-    require((before.get("pid"), before.get("processStartTicks"), before.get("ownerHandle")) ==
-            (bound["pid"], bound["started"], bound["windows"]["main"]["hwnd"])
+def require_owned_open(before, owner: FixtureState, path):
+    require(owner["started"].isdigit() and int(owner["started"]) > 0
+            and (before.get("pid"), before.get("processStartTicks"), before.get("ownerHandle")) ==
+            (owner["pid"], owner["started"], owner["windows"]["main"]["hwnd"])
             and before.get("schemaVersion") == 1 and before.get("role") == "main"
             and before.get("title") == DIALOG_TITLE and before.get("kind") == "open"
             and isinstance(before.get("dialogHandle"), str) and before["dialogHandle"].isdigit()
@@ -64,14 +64,14 @@ def require_owned_open(before, fixture, path):
     require(before.get("expectedPath") == path.replace("/", "\\"), "the original fixture staged a different file path")
 
 
-def replay_effect(answer, before, after, fixture, *, nonce=None):
+def replay_effect(answer, before, after, owner: FixtureState, *, nonce=None):
     path = answer.arguments.get("path")
     require(isinstance(path, str) and answer.arguments == {"path": path}, "Open changed its exact tool arguments")
     request_id = answer.request["id"]
     require(before.get("nextRequest") == request_id and after.get("nextRequest") == request_id + 1,
             "the receiver samples did not bracket the original Open request")
     opened, closed = before["observation"], after["observation"]
-    require_owned_open(opened, fixture, path)
+    require_owned_open(opened, owner, path)
     payload = answer.body
     require(answer.error is None and payload.get("completed") is True and payload.get("path") == path
             and payload.get("input_status") == "acknowledged" and payload.get("application_outcome") == "unconfirmed"
@@ -115,28 +115,28 @@ def require_selected_open(answer):
             "the installed peer did not select the owned Open picker")
 
 
-async def open_from_prompt(wire, own, fixture, nonce):
+async def open_from_prompt(wire, own, owner: FixtureState, nonce):
     step = prompt_step(await wire.call("prompts/get", PROMPT))
     debug = await call(wire, "get_debug_state")
-    require(debug.error is None and debug.body.get("debuggeePid") == fixture["pid"],
+    require(debug.error is None and debug.body.get("debuggeePid") == owner["pid"],
             "the installed peer names a different receiver")
     require_original_main(await call(wire, "ui_get_window_tree", {"max_depth": 0}))
     opened = await own.command(wire, "open-file-dialog", "open", "prompt-open:picker")
-    require_owned_open(opened, fixture, LITERAL_PATH)
+    require_owned_open(opened, owner, LITERAL_PATH)
     require_selected_open(await call(wire, "ui_switch_window", {"name": DIALOG_TITLE}))
     before = await own.command(wire, "sample-file-dialog", "open", "prompt-open:before")
     next_before = wire.next_id
-    require_owned_open(before, fixture, LITERAL_PATH)
+    require_owned_open(before, owner, LITERAL_PATH)
     require(opened["openSeq"] == opened["seq"] == 1 and before["seq"] == 2
             and all(before[key] == opened[key] for key in ("dialogHandle", "generation", "openSeq", "literalFileIdentity")),
             "the original Open picker changed before dispatch")
     answer = await call(wire, **step["params"])
     after = await own.command(wire, "sample-file-dialog", "closed", "prompt-open:after", retain_receiver_error=True)
     return {**step, **replay_effect(answer, {"observation": before, "nextRequest": next_before},
-                                   {"observation": after, "nextRequest": wire.next_id}, fixture, nonce=nonce)}
+                                   {"observation": after, "nextRequest": wire.next_id}, owner, nonce=nonce)}
 
 
-def replay(frames, before, after, fixture):
+def replay(frames, before, after, owner: FixtureState):
     messages = [(frame["direction"], json.loads(frame["text"])) for frame in frames]
     prompts = [message for direction, message in messages if direction == "sent" and message.get("method") == "prompts/get"]
     require(len(prompts) == 1, "missing or duplicate original prompt request")
@@ -165,7 +165,7 @@ def replay(frames, before, after, fixture):
     require(positions == sorted(positions), "the Open owner was not observed before dispatch")
     debug, tree, select = [Call(name, arguments, pair["request"], pair["response"])
                            for (name, arguments), pair in zip(controls, active, strict=True)]
-    require(debug.error is None and debug.body.get("debuggeePid") == fixture["pid"],
+    require(debug.error is None and debug.body.get("debuggeePid") == owner["pid"],
             "the installed peer names a different receiver")
     require_original_main(tree)
     require_selected_open(select)
@@ -175,7 +175,7 @@ def replay(frames, before, after, fixture):
     require(set(pairs) == {lifetime["start_debug"], lifetime["stop_debug"], request["id"],
                           *(pair["request"]["id"] for pair in active)}, "unexpected action in the literal Open lifetime")
     return {**step, **replay_effect(Call(TOOL, step["params"]["arguments"], request, response),
-                                   before, after, fixture, nonce=nonce)}
+                                   before, after, owner, nonce=nonce)}
 
 
 def replay_original(path):
@@ -192,8 +192,8 @@ def replay_original(path):
         rows = [json.loads(line) for line in archive.read(prefix + "fixture-witnesses.jsonl").splitlines()]
         before, after = (next(row for row in rows if row["label"] == label)
                          for label in ("open:selected-wrong-mode:after", "open:after"))
-        fixture = next(row["observation"] for row in rows if row["label"] == "main")
-        return replay_effect(Call(TOOL, params["arguments"], pair["request"], pair["response"]), before, after, fixture)
+        owner = state(next(row["observation"] for row in rows if row["label"] == "main"), required=("main",))
+        return replay_effect(Call(TOOL, params["arguments"], pair["request"], pair["response"]), before, after, owner)
 
 
 def require_literal_runner(source_sha):
@@ -301,10 +301,10 @@ def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_h
     main, opened, before, after = samples
     require([row["label"] for row in samples] == ["main", "prompt-open:picker", "prompt-open:before", "prompt-open:after"],
             "literal Open needs exactly one original picker and its two bracketing samples")
-    fixture = main["observation"]
-    facts = replay(frames, before, after, fixture)
+    owner = state(main["observation"], required=("main",))
+    facts = replay(frames, before, after, owner)
     picker, previous, effect = (row["observation"] for row in (opened, before, after))
-    require_owned_open(picker, fixture, LITERAL_PATH)
+    require_owned_open(picker, owner, LITERAL_PATH)
     require((picker["generation"], picker["openSeq"], picker["seq"], previous["seq"], effect["seq"]) == (1, 1, 1, 2, 3)
             and all(picker[key] == previous[key] for key in ("dialogHandle", "generation", "openSeq", "literalFileIdentity")),
             "literal Open changed the original picker or used more than one acceptance")
@@ -318,12 +318,11 @@ def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_h
             "literal Open evidence describes a different installed cell")
     require(drained(processes), "the installed peer or decoy did not drain naturally")
     peer = processes["peer"]
-    bound = state(fixture, required=("main",))
-    pid = bound["pid"]
+    pid = owner["pid"]
     peer_images = {PureWindowsPath(image) for image in peer["images"]}
     adapters = {item["pid"] for item in peer["inventory"]
                 if PureWindowsPath(item["imagePath"]) == PureWindowsPath(debugger) and item["parent"] == peer["pid"]}
-    birth_ticks = int(bound["started"]) - 621355968000000000
+    birth_ticks = int(owner["started"]) - 621355968000000000
     require(any(item["pid"] == pid and PureWindowsPath(item["imagePath"]) == PureWindowsPath(runtime)
                 and item["parent"] in adapters
                 and abs(round(item["birth"] * 10_000_000) - birth_ticks) <= math.ceil(2 * math.ulp(item["birth"]) * 10_000_000)
