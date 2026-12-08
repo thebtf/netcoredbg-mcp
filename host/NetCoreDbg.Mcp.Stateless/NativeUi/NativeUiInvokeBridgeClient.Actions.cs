@@ -95,6 +95,98 @@ internal sealed partial class NativeUiInvokeBridgeClient
         }
     }
 
+    internal async Task<JsonObject> SendGridGestureAsync(string nonce, JsonObject request, Func<bool> authorize,
+        System.Diagnostics.Process helper, CancellationToken token)
+    {
+        if (Interlocked.Exchange(ref _started, 1) != 0 || !IsRequestWithinBounds(request))
+            return Refused(NativeUiActionContract.RefusedInvalidArguments);
+        var phase = GridGesturePhase.Prepare;
+        JsonObject? visibility = null;
+        try
+        {
+            var correlationId = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+            await _pipe.ConnectAsync(token).ConfigureAwait(false);
+            if (!ConnectedTo(helper)) return Refused(NativeUiActionContract.RefusedTargetChanged);
+            await WriteRequestAsync(nonce, correlationId, request, token).ConfigureAwait(false);
+            var reply = await Read().ConfigureAwait(false);
+            JsonObject? reveal = null;
+            if (NativeUiActionContract.ReadStatus(reply) == NativeUiGridContract.RevealReady)
+            {
+                reveal = Witness(reply, NativeUiGridContract.RevealWitness, reveal: true);
+                RequireAuthority();
+                phase = GridGesturePhase.Reveal;
+                await Commit(NativeUiGridContract.RevealCommit, NativeUiGridContract.RevealWitness, reveal).ConfigureAwait(false);
+                reply = await Read().ConfigureAwait(false);
+            }
+            if (NativeUiActionContract.ReadStatus(reply) != "ready")
+            {
+                if (phase == GridGesturePhase.Prepare && NativeUiActionContract.ReadStatus(reply) is "blocked" or "refused" or "failed") return reply;
+                if (phase == GridGesturePhase.Reveal && reply["result"] is JsonObject { } report &&
+                    report["action_skipped"]?.GetValue<bool>() == true &&
+                    (NativeUiActionContract.ReadStatus(reply) == "blocked" && report["viewport_effect_unconfirmed"]?.GetValue<bool>() == false ||
+                     NativeUiActionContract.ReadStatus(reply) == "unknown" && report["viewport_effect_unconfirmed"]?.GetValue<bool>() == true)) return reply;
+                return Interrupted();
+            }
+            var row = Witness(reply, NativeUiGridContract.RowWitness, reveal: false);
+            if (reveal is not null && new[] { "rootRuntimeId", "searchRootRuntimeId", "gridRuntimeId" }.Any(
+                key => !JsonNode.DeepEquals(row[key], reveal[key]))) return Interrupted();
+            if (request["selector"]?["ensure_visible"]?.GetValue<bool>() == true)
+            {
+                if (reply["ensure_visible_result"] is not JsonObject receipt || NativeUiActionContract.ReadStatus(receipt) != "PASS" ||
+                    (reveal is null && receipt["already_visible"]?.GetValue<bool>() != true)) return Interrupted();
+                visibility = receipt;
+                if (reveal is not null) phase = GridGesturePhase.Revealed;
+            }
+            RequireAuthority();
+            phase = GridGesturePhase.Pointer;
+            await Commit(NativeUiActionContract.OperationCommit, NativeUiGridContract.RowWitness, row).ConfigureAwait(false);
+            reply = await Read().ConfigureAwait(false);
+            return reply["result"] is JsonObject result && (NativeUiActionContract.ReadStatus(reply) switch
+            {
+                "succeeded" => JsonNode.DeepEquals(visibility, result["ensure_visible_result"]) &&
+                    NativeUiGridContract.TryAdmitGestureResult(row, result),
+                "blocked" => result["action_skipped"]?.GetValue<bool>() == true &&
+                    JsonNode.DeepEquals(visibility, result["ensure_visible_result"]),
+                "unknown" => result["pointer_effect_unconfirmed"]?.GetValue<bool>() == true &&
+                    JsonNode.DeepEquals(visibility, result["ensure_visible_result"]),
+                _ => false,
+            }) ? reply : Interrupted();
+
+            Task<JsonObject> Read() => ReadActionResponseAsync(nonce, correlationId, token, NativeUiGridContract.MaximumActionResponseBytes);
+            Task Commit(string operation, string key, JsonObject permit) => WriteRequestAsync(nonce, correlationId,
+                new JsonObject { ["operation"] = operation, [key] = permit.DeepClone() }, token);
+            void RequireAuthority()
+            {
+                token.ThrowIfCancellationRequested();
+                if (!ConnectedTo(helper) || !authorize()) throw new InvalidOperationException("The original grid transaction is no longer current.");
+                token.ThrowIfCancellationRequested();
+            }
+            JsonObject Witness(JsonObject frame, string key, bool reveal) => frame[key] is JsonObject permit &&
+                NativeUiGridContract.ValidGestureWitness(permit, request, reveal) ? permit :
+                throw new InvalidDataException("The Grid helper sent an invalid effect permit.");
+        }
+        catch (Exception)
+        {
+            return Interrupted();
+        }
+        finally { ClosePipe(); }
+
+        JsonObject Interrupted()
+        {
+            if (phase == GridGesturePhase.Prepare) return Refused(NativeUiActionContract.RefusedTargetChanged);
+            var report = new JsonObject
+            {
+                ["status"] = "FAIL", ["action_skipped"] = phase != GridGesturePhase.Pointer,
+                ["viewport_effect_unconfirmed"] = phase == GridGesturePhase.Reveal,
+                ["pointer_effect_unconfirmed"] = phase == GridGesturePhase.Pointer,
+            };
+            if (visibility is not null) report["ensure_visible_result"] = visibility.DeepClone();
+            return new JsonObject { ["status"] = "unknown", ["result"] = report };
+        }
+    }
+
+    private enum GridGesturePhase { Prepare, Reveal, Revealed, Pointer }
+
     private async Task<JsonObject> ReadActionResponseAsync(string nonce, string correlationId,
         CancellationToken cancellationToken, int maximumBytes)
     {

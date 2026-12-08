@@ -10400,7 +10400,7 @@ internal static partial class Program
             internal static readonly Dictionary<string, string[]> RequiredInputs = Definitions.Tools
                 .Where(static tool => tool.OutputSchema.HasValue || tool.Name is "ui_collapse" or "ui_expand" or
                     "ui_get_selected_item" or "ui_property" or "ui_select_items" or "ui_set_value" or
-                    FlaUIBridge.Commands.NativeUiActionContract.ToolRealize or
+                    FlaUIBridge.Commands.NativeUiActionContract.ToolRealize or FlaUIBridge.Commands.NativeUiActionContract.ToolFileDialog or
                     FlaUIBridge.Commands.NativeUiGridContract.ToolGrid)
                 .Where(static tool => tool.InputSchema.TryGetProperty("required", out _))
                 .ToDictionary(static tool => tool.Name, static tool => tool.InputSchema.GetProperty("required")
@@ -10487,6 +10487,7 @@ internal static partial class Program
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSetValue, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSetValue, FlaUIBridge.Commands.NativeUiActionContract.SchemaSetValue, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolSelectItems, FlaUIBridge.Commands.NativeUiActionContract.DescriptionSelectItems, FlaUIBridge.Commands.NativeUiActionContract.SchemaSelectItems, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolRealize, FlaUIBridge.Commands.NativeUiActionContract.DescriptionRealize, FlaUIBridge.Commands.NativeUiActionContract.SchemaRealize, new ToolAnnotations { IdempotentHint = true, OpenWorldHint = false }),
+                Tool(FlaUIBridge.Commands.NativeUiActionContract.ToolFileDialog, FlaUIBridge.Commands.NativeUiActionContract.DescriptionFileDialog, FlaUIBridge.Commands.NativeUiActionContract.SchemaFileDialog, new ToolAnnotations { IdempotentHint = false, OpenWorldHint = false }),
                 Tool("ui_invoke", "Invoke the selected control through InvokePattern. A prior observation remains pinned. No physical click or automatic retry.", FlaUIBridge.Commands.NativeUiActionContract.SchemaInvoke, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),
                 Tool("ui_take_annotated_screenshot", "Capture the original or explicitly selected owned window and draw numbered UI element boxes. Returns an inline WebP preview, a session-owned HD file, and a compact or full element index.", ObservedWindowScreenshot.AnnotatedInputSchema, new ToolAnnotations { IdempotentHint = true, ReadOnlyHint = true, OpenWorldHint = false }),
                 Tool("ui_take_screenshot", "Return a full-window inline WebP preview and a session-owned HD file of the original main window or the explicitly selected main window. Both honor max_width without upscaling (default 1568). Unrecognized format names use WebP. NETCOREDBG_SCREENSHOT_QUALITY sets lossy HD quality (default 80); preview quality is always 80. Eligible evidence capture may briefly activate the original owned window for one verified BitBlt after a probable-black PrintWindow and restore the previous foreground window.", ObservedWindowScreenshot.InputSchema, new ToolAnnotations { ReadOnlyHint = false, OpenWorldHint = false }),

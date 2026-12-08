@@ -96,6 +96,8 @@ public static partial class GridCommands
             _boundActionEvidence = boundActionEvidence;
         }
 
+        internal GridReadScope Fresh() => new(_pid, _boundary, _excludedLimit, _boundActionEvidence);
+
         internal void AdmitProjectedRow(JsonObject row)
         {
             if (!_boundActionEvidence) return;
