@@ -263,13 +263,16 @@ try
         }
     }
 
-    # Retire only the session this attempt created, and only while it is still that session.
-    # An observed child is retired even when another proof condition failed, so a failed
-    # attempt never leaves its own session behind.
+    # Retire only a session this attempt created, and only while it is still that session.
+    # Admission proved no child existed before the attempt, so a child that exists now was
+    # created here even when a failed proof never recorded its id. A changed identity is
+    # refused instead of being logged off.
     $current = Read-Child
-    if ($null -ne $result.childSession -and $null -ne $current -and
-        $current -eq $result.childSession -and $current -ne $parentSession)
+    $own = $null -ne $current -and $current -ne $parentSession -and
+        ($null -eq $result.childSession -or $current -eq $result.childSession)
+    if ($own)
     {
+        if ($null -eq $result.childSession) { $result.childSessionRecoveredForCleanup = $current }
         $result.childStateAfter = [HostedChildSessionReadiness]::ConnectState([uint32]$current)
         $result.logoffIssued = [HostedChildSessionReadiness]::WTSLogoffSession([IntPtr]::Zero, [uint32]$current, $true)
         if (!$result.logoffIssued)
@@ -279,7 +282,7 @@ try
         while ([DateTime]::UtcNow -lt $drain -and $null -ne (Read-Child))
         { Start-Sleep -Milliseconds 500 
         }
-    } elseif ($null -ne $current -and $current -ne $result.childSession)
+    } elseif ($null -ne $current -and $null -ne $result.childSession -and $current -ne $result.childSession)
     { $result.cleanupRefused = 'The observed child session changed identity.' 
     }
     $result.childSessionAfter = Read-Child
