@@ -152,6 +152,9 @@ def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp
     peer.children.return_value = [] if lifetime == "missing" else [target]
     decoy = Mock(pid=decoy_pid)
     stops = []
+    monkeypatch.setenv("PARITY_CARD", "NCD-006")
+    monkeypatch.setenv("PARITY_MODE", "qualification")
+    monkeypatch.setenv("PARITY_STATE_CASE", "foreground-denial")
 
     def lookup(pid):
         if pid == peer.pid:
@@ -164,6 +167,8 @@ def test_capture_keeps_results_after_stop_only_for_the_original_live_fixture(tmp
     @asynccontextmanager
     async def managed_process(*args, decoy_dir=None, **kwargs):
         proof = args[4]
+        assert "NATIVE_DISCOVERY_FOREGROUND_GUARD" not in args[2]
+        assert "NETCOREDBG_MCP_WINDOW_TRACE" not in args[2]
         process = decoy if decoy_dir is not None else peer
         try:
             yield process, {process}

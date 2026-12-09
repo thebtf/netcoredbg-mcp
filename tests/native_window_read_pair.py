@@ -279,6 +279,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     require_runner(sha)
     env = os.environ
     mode = env["PARITY_MODE"]
+    window_stage = qualification_stage or env.get("PARITY_STATE_CASE")
     grid_gestures = card == "NCD-034" and scope == "grid-row-gestures"
     theme_effects = card == "NCD-032" and scope == "theme-effects"
     scoped_keys = card == "NCD-032" and scope in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary") and candidate_slice == "scoped-keys"
@@ -372,7 +373,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                         ("minimized-click", "fallback-pointer-comparison") else
                         env["PROVIDER_SLICE"] if card == "NCD-030"
                         and env.get("PROVIDER_SLICE") in ("action-repair", "selection-removal", "avalonia-selection", "sibling-window", "provider-boundaries")
-                        else env.get("PARITY_STATE_CASE"))
+                        else window_stage)
     previous_bridge = inside(scratch / "prior-bridge/FlaUIBridge.exe") if prior_bridge else None
     if previous_bridge is not None:
         stamp["priorBridgeSha256"] = sha256(previous_bridge)
@@ -409,7 +410,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
         if maintained_foreground:
             from .native_foreground_consumer import maintained_install
 
-            require(env.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial")
+            require(window_stage in ("foreground", "foreground-denial")
                     and tuple(tools) == ("ui_bring_to_front",), "wrong maintained foreground scope")
             reference, maintained_bridge, active_reference = maintained_install(root, dependencies, "primary" in profiles)
             stamp["activeReference"] = active_reference
@@ -558,7 +559,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                             side, framework, paths, root / workplace, output, {}, profile, journey=guarded_journey, tools=tools,
                             after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
                             configured_bridge=profile == "configured-prior",
-                            decoy_environment=decoy_environment,
+                            decoy_environment=decoy_environment, window_stage=window_stage,
                         ))
                     if stamp["journey"] in ("fallback-pointer-comparison", "fallback-scoped-click"):
                         from .native_fallback_pointer_consumer import CASES, SCOPED_CASES, replay, require_scoped_click

@@ -286,7 +286,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
                       archive_held_invoke=False, reference_command=None, decoy_environment=None, literal_prompt_grid=False,
-                       before_stop=None):
+                       before_stop=None, window_stage=None):
     require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
@@ -308,7 +308,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         pointer_qualification_click = (os.environ.get("PARITY_CARD"), os.environ.get("PARITY_MODE"),
                                        os.environ.get("PARITY_POINTER_CASE")) == ("NCD-031", "qualification", "click")
         if (pointer_qualification_click or os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions", "literal-prompt-open")
-            or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial")):
+            or window_stage in ("reads", "controls", "control-focus", "foreground", "foreground-denial")):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]
@@ -333,7 +333,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                     **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if literal_prompt_grid or os.environ.get("PARITY_POINTER_CASE") in ("click", "click-remaining", "click-window-name", "click-foreground-order", "click-foreground-control", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
                     **({"NATIVE_DISCOVERY_ELEMENT_GESTURES": "1"} if os.environ.get("PARITY_POINTER_CASE") == "element-gestures" else {}),
                     **({"NATIVE_DISCOVERY_OWNED_DRAG": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("owned-drag", "drag-modifier-drift") else {}),
-                    **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),
+                    **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if window_stage == "foreground-denial" else {}),
                     "NATIVE_DISCOVERY_ORACLE_DIR": str(decoy),
                 },
                 de,
@@ -411,7 +411,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
         if holds_reply:
             require(sorted(path.name for path in oracle.glob("invoke-effect-*.json")) == ["invoke-effect-1.json"],
                     "a further provider action was observed during teardown")
-        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("controls", "control-focus"):
+        if side == "candidate" and window_stage in ("controls", "control-focus"):
             from .native_control_focus_consumer import verify_executions
             witnesses = [json.loads(line) for line in (oracle / "witnesses.jsonl").read_text(encoding="utf-8").splitlines()]
             receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
@@ -425,7 +425,7 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             stderr = (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace")
             execution = bridge_foreground_order(stderr, fact, target["pid"])
             save(output / f"{label}-selector-foreground-execution.json", execution)
-        if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial"):
+        if side == "candidate" and window_stage in ("foreground", "foreground-denial"):
             from .native_foreground_consumer import native_receipt
             receipt = native_receipt(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"), observations.rows['tool:ui_bring_to_front']['facts'])
             save(output / f"{label}-foreground-execution.json", receipt)

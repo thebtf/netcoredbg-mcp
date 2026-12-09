@@ -73,7 +73,8 @@ def show_first_window(directory):
     (directory / 'show-window').touch(exist_ok=False)
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False, geometry_only=False, control_focus=False, foreground=False, combined=False):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, profile, initial_only=False,
+                  geometry_only=False, control_focus=False, foreground=False, combined=False, window_stage=None):
     require(not initial_only or profile == 'primary', 'initial binding requires the primary bridge')
     require(framework == 'wpf' and profile in ('primary', 'fallback') and oracle_dir != decoy_dir, 'wrong window-state scene')
     recorder, oracle, decoy = Recorder(framework, side), FocusOracle(oracle_dir), DecoyOracle(decoy_dir)
@@ -96,7 +97,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     fixture_env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), FOCUS_FLAG: '1'}
     delayed = combined and side == 'candidate'
     if delayed: fixture_env['NATIVE_DISCOVERY_DEFER_WINDOW'] = '1'
-    denial = foreground and os.environ.get('PARITY_STATE_CASE') == 'foreground-denial'
+    denial = foreground and window_stage == 'foreground-denial'
     if denial:
         fixture_env.update({k: os.environ[k] for k in ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'GITHUB_REPOSITORY')})
         fixture_env['NATIVE_DISCOVERY_FOREGROUND_GUARD'] = 'background-target'
@@ -257,8 +258,10 @@ def run_case(case):
     foreground = case in ('foreground', 'foreground-denial')
     tools = (('ui_bring_to_front',) if foreground else ('ui_set_focus',) if control_focus else ('ui_move_window', 'ui_resize_window', 'ui_close_window') if geometry_only
              else ('ui_maximize_window', 'ui_restore_window') if initial_only else TOOLS)
-    run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only, control_focus=control_focus, foreground=foreground),
-        fallback=partial(journey, profile='fallback', geometry_only=geometry_only, control_focus=control_focus, foreground=foreground),
+    run('NCD-029', tools, partial(journey, profile='primary', initial_only=initial_only, geometry_only=geometry_only, control_focus=control_focus,
+                           foreground=foreground, window_stage=case),
+        fallback=partial(journey, profile='fallback', geometry_only=geometry_only, control_focus=control_focus,
+                         foreground=foreground, window_stage=case),
         scope='owned-window-states', maintained_foreground=foreground)
 
 
