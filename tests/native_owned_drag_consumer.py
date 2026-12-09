@@ -105,7 +105,8 @@ def require_drift_abort(before, after, *, local):
     return proof
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modifier_drift=False, prompt_linked=False):
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modifier_drift=False,
+                  prompt_linked=False, paired=False):
     require(framework == 'wpf' and side in ('candidate', 'reference') and directory != decoy_dir, 'wrong owned drag fixture cell')
     catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
     require_catalog(catalog)
@@ -217,9 +218,16 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             return recorder
 
         if side == 'reference':
+            if paired:
+                await drag(coords, 'absolute-default', False)
             tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})
             require(not tree.error, 'released element cache could not be populated')
-            observed = await drag({**SELECTORS, 'speed_ms': 350, 'hold_modifiers': ['ctrl']}, 'released-cache', True)
+            modifiers = [' Ctrl ', 'ctrl'] if paired else ['ctrl']
+            mark = 'cache-copy' if paired else 'released-cache'
+            observed = await drag({**SELECTORS, 'speed_ms': 350, 'hold_modifiers': modifiers}, mark, True)
+            if paired:
+                await drag({'from_x': coords['from_x'], 'from_y': coords['from_y'],
+                            'to_automation_id': SELECTORS['to_automation_id']}, 'absolute-to-cache', False)
             recorder.record('tool:' + TOOL, 'released drag delivered a copy with signed button and modifier transitions',
                             {'cache': observed}, calls)
             return recorder

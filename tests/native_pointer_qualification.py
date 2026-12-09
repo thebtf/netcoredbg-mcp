@@ -190,11 +190,7 @@ def read_stage(root, stamp, stage):
     side = 'reference' if stage == 'released-drag' else 'candidate'
     cell = replay.installed_cell(root, stamp, stage, side=side)
     rows = replay.records(cell, stage)
-    accounted = [row['call']['request']['id'] for row in rows]
-    originals = {ident for ident, pair in cell.pairs.items() if pair['request']['params']['name'] in replay.TOOLS}
-    require(len(accounted) == len(originals) and set(accounted) == originals,
-            f'{stage}: missing or replayed original pointer call')
-    return [{**row, 'stage': stage} for row in rows]
+    return replay.accounted_records(cell, stage, rows)
 
 
 def persist(path, data, write):
@@ -253,7 +249,7 @@ def verify_install(workspace, stamp):
             'installed package members no longer identify the candidate')
 
 
-async def capture_stage(root, workspace, stamp, stage, paths, journey, pointer_case):
+async def capture_stage(root, workspace, stamp, stage, paths, journey, pointer_case, *, side=None, profile='primary'):
     output = root / 'raw' / stage
     output.mkdir(parents=True)
     save(output / 'identity.json', stamp)
@@ -261,11 +257,10 @@ async def capture_stage(root, workspace, stamp, stage, paths, journey, pointer_c
     os.environ['PARITY_POINTER_CASE'] = pointer_case
     try:
         decoy_environment = {'NATIVE_DISCOVERY_POINTER': '1'}
-        if stage == 'scroll':
-            decoy_environment['NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS'] = '1'
-        side = 'reference' if stage == 'released-drag' else 'candidate'
+        decoy_environment['NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS'] = '1'
+        side = side or ('reference' if stage == 'released-drag' else 'candidate')
         proof = {}
-        await capture_side(side, 'wpf', paths, workspace / stage, output, proof,
+        await capture_side(side, 'wpf', paths, workspace / stage, output, proof, profile,
                            journey=journey, tools=replay.TOOLS, decoy_environment=decoy_environment)
         require(replay.drained({'peer': proof[side], 'decoy': proof[side + 'Decoy']}),
                 f'{stage}: earlier peer or receiver did not retire naturally')
@@ -302,6 +297,43 @@ async def capture_base(scratch, root, workspace, package, fixture, debugger, ref
         print(f'Capturing installed pointer stage {stage}', flush=True)
         selected = (fixture, reference, reference_bridge, debugger, runtime) if stage == 'released-drag' else paths
         await capture_stage(root, workspace, stamp, stage, selected, journey, pointer_case)
+
+
+def capture_prepared_pointer_base(prepared, debugger, output):
+    """Capture both installed sides on baseline displays while PreparedPair is open."""
+    from .native_pointer_pair_adapter import BASE, capture, inputs
+
+    output, identity = inputs(prepared, debugger, output)
+    asyncio.run(capture(prepared, output, identity, BASE))
+    return identity
+
+
+def capture_prepared_pointer_offset(prepared, debugger, output, identity, monitor_rows):
+    """Capture the two offset clicks while PreparedPair and the display lease are open."""
+    from .native_pointer_pair_adapter import OFFSET, capture, display_pair, inputs
+
+    output, current = inputs(prepared, debugger, output)
+    require(current == identity, 'prepared pointer inputs changed before the offset phase')
+    displays = display_pair(monitor_rows)
+    asyncio.run(capture(prepared, output, identity, OFFSET, displays=displays))
+    save(output / 'pointer' / 'offset-displays.json', list(monitor_rows))
+
+
+def capture_prepared_pointer_restored(prepared, debugger, output, identity):
+    """Capture selector clicks after display restoration, before PreparedPair closes."""
+    from .native_pointer_pair_adapter import RESTORED, capture, inputs, verified_display
+
+    output, current = inputs(prepared, debugger, output)
+    require(current == identity, 'prepared pointer inputs changed before restored selector clicks')
+    verified_display(output, identity, load(output / 'display-topology.json'))
+    asyncio.run(capture(prepared, output, identity, RESTORED))
+
+
+def replay_prepared_pointer(output, identity, display_cleanup):
+    """Return raw pointer anchors only after exact replay and confirmed display cleanup."""
+    from .native_pointer_pair_adapter import replay_pointer
+
+    return replay_pointer(output, identity, display_cleanup)
 
 
 def main():

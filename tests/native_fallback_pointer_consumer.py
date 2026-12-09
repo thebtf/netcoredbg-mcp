@@ -141,13 +141,17 @@ def observe(case, reply, first, last, foreign):
         require(body == {'clicked': True, 'position': before[point_key]}, 'wrong absolute click reply')
         unchanged_effects(before, after, changes={'nonInvokeClicks': 1})
     elif tool == 'ui_double_click':
-        require(body == {'double_clicked': True, 'method': 'cache', 'position': before[point_key]},
+        route = {'method': 'element_search'} if args and args.keys() - BUTTON.keys() else {
+            'method': 'cache', 'position': before[point_key]}
+        require(body == {'double_clicked': True, **route},
                 'wrong public cached double-click reply')
         clicks = after['buttonClicks'] - before['buttonClicks']
         require(0 <= clicks <= 2, 'double-click generated additional activations')
         unchanged_effects(before, after, changes={'doubleClicks': 1, 'buttonClicks': clicks})
     else:
-        require(tool == 'ui_right_click' and body == {'right_clicked': True, 'method': 'cache', 'position': before[point_key]} and
+        route = {'method': 'element_search'} if args and args.keys() - BUTTON.keys() else {
+            'method': 'cache', 'position': before[point_key]}
+        require(tool == 'ui_right_click' and body == {'right_clicked': True, **route} and
                 before['menuOpen'] is False and after['menuOpen'] is after['menuOwnsButton'] is True,
                 'the original button did not open its own context menu at the cached point')
         unchanged_effects(before, after, changes={'menuOpens': 1})

@@ -88,7 +88,8 @@ def require_hover(before, after, point, *, client, dpi):
 
 
 async def journey(wire, fixture, directory, decoy_dir, framework, side, *, qualify=False):
-    require(framework == 'wpf' and side == 'candidate' and directory != decoy_dir, 'wrong hover fixture cell')
+    require(framework == 'wpf' and directory != decoy_dir and
+            (side == 'candidate' or side == 'reference' and qualify), 'wrong hover fixture cell')
     catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
     reference = json.loads((REFERENCE / 'catalog.json').read_bytes())['catalog']['tools'][TOOL]
     require(all(catalog[TOOL][key] == reference[key] for key in ('inputSchema', 'annotations')), 'hover public descriptor changed')
@@ -206,6 +207,11 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, quali
             moves['name-and-type'] = await hover('name-and-type', {'name': 'Pointer target', 'control_type': 'Button'},
                                                  {'criterion': 'name+controlType', 'name': 'Pointer target',
                                                   'controlType': 'Button'})
+
+        if side == 'reference':
+            recorder.record('tool:' + TOOL, 'the released bridge moved over the original WPF receiver',
+                            {'moves': moves}, calls)
+            return recorder
 
         async def refuse(mark, selector, reason):
             start, foreign_before = await parked(mark), await foreign(mark + '/before')
