@@ -166,10 +166,13 @@ def verify_other_stop(frames, calls, identity, observation, *, retained_clock=Fa
     return stop
 
 
-async def journey(wires, _markers, daemon, prepared, *, other_stop=None):
+async def journey(wires, _markers, daemon, prepared, *, other_stop=None, owner_observer=None):
+    """Run an optional observer with (ask, prepared, live_stop) at the owned breakpoint."""
     require(set(wires) == set(CLIENTS) and wires["a"] is not wires["b"], "two independent receivers are required")
+    require(other_stop is None or owner_observer is None, "use a separate run for each owner observation")
     calls = {client: {} for client in CLIENTS}
-    order = count(1) if other_stop is not None else None
+    order = count(1) if other_stop is not None or owner_observer is not None else None
+    observation = {}
 
     async def ask(client, label, method, params):
         wire = wires[client]
@@ -276,6 +279,19 @@ async def journey(wires, _markers, daemon, prepared, *, other_stop=None):
                         break
                     message = await wires["a"].receive()
                     require("method" in message and "id" not in message, "a received an unexpected frame while stopped")
+            if owner_observer is not None:
+                initial = selected_stop(state, identity["pid"])
+
+                def live_stop(observed):
+                    require(active.bind_identity(observed, daemon, prepared, launched_at) == identity,
+                            "a did not retain the same live PID and birth during owner observation")
+                    selected = selected_stop(observed, identity["pid"])
+                    require(selected["lastStopAt"] == initial["lastStopAt"]
+                            and selected["currentThreadId"] == initial["currentThreadId"],
+                            "a did not retain the original breakpoint during owner observation")
+                    return selected
+
+                observation["ownerObservation"] = await owner_observer(ask, prepared, live_stop)
         else:
             stop = selected_stop(state, identity["pid"])
             other_stop["before"] = active.bind_identity(state, daemon, prepared, launched_at)
@@ -321,4 +337,4 @@ async def journey(wires, _markers, daemon, prepared, *, other_stop=None):
             "fixture": prepared, "launchNotBeforeUnixSeconds": launched_at,
             "programSha256": active.sha256(Path(prepared["program"])),
             "managedDescendants": [{"pid": pid, "birth": born} for pid, born in sorted(launched)],
-            "managedCleanup": cleanup}
+            "managedCleanup": cleanup, **observation}
