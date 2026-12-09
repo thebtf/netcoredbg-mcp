@@ -11,6 +11,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-031' && inputs.scope == 'qualification' && 'Native replacement / NCD-031' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight' && 'Held modifier lifecycle without a desktop / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers-retire' && 'Installed Ctrl owner retirement / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers' && 'Installed Ctrl hold across separate MCP calls / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
@@ -2743,8 +2744,11 @@ jobs:
           PY
 
   theme-recovery:
-    name: ${{ inputs.scope == 'text-keys-timing' && 'Keyboard timing' || 'Theme recovery' }} / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && contains(fromJSON('["preflight","theme-effects","text-keys-timing"]'), inputs.scope)
+    name: ${{ inputs.scope == 'owned-held-modifiers-retire' && 'Held modifier lifecycle' || inputs.scope == 'text-keys-timing' && 'Keyboard timing' || 'Theme recovery' }} / windows-x64
+    if: >-
+      github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' &&
+      (contains(fromJSON('["preflight","theme-effects","text-keys-timing"]'), inputs.scope) ||
+       (inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary'))
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -2755,8 +2759,13 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
+      - name: Exercise held modifier lifecycle without a desktop
+        if: inputs.scope == 'owned-held-modifiers-retire'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~NativeHeldModifiersTests' -- RunConfiguration.TreatNoTestsAsError=true
       - name: Exercise theme recovery without a desktop
-        if: inputs.scope != 'text-keys-timing'
+        if: inputs.scope == 'preflight' || inputs.scope == 'theme-effects'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ThemeRecoveryTests'
@@ -2885,7 +2894,7 @@ jobs:
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'qualification' && inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
-         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary') ||
+         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && !(inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight')) ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
          (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
          (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||

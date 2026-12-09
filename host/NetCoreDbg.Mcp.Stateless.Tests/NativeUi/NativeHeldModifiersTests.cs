@@ -129,7 +129,9 @@ public sealed class NativeHeldModifiersTests
     [InlineData("stop_debug", true)]
     [InlineData("cleanup_processes", false)]
     [InlineData("cleanup_processes", true)]
-    public async Task StopAndForcedCleanupKeepTerminalReceiverWarningRegardlessOfStopResult(string tool, bool missingSlot)
+    [InlineData("restart_debug", true)]
+    [InlineData("terminate_debug", true)]
+    public async Task LifecycleResultKeepsTerminalReceiverWarningRegardlessOfDebuggerOutcome(string tool, bool missingSlot)
     {
         var packets = new List<(ushort, bool)>();
         var originalGone = false;
@@ -141,6 +143,12 @@ public sealed class NativeHeldModifiersTests
 
         var arguments = new JsonObject();
         if (tool == "cleanup_processes") arguments["force"] = true;
+        if (tool == "restart_debug")
+        {
+            arguments["rebuild"] = false;
+            registry.GetType().GetField("_legacyLaunchConfig", Instance)!.SetValue(registry,
+                new Dictionary<string, JsonElement>());
+        }
         var result = await CallLegacy(registry, tool, arguments);
 
         var body = result.StructuredContent!.Value;

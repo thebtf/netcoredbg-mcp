@@ -1794,7 +1794,7 @@ internal static partial class Program
                             gateHeld = true;
                             _legacySessionStopActive = false;
                         }
-                        if (stopped.IsError == true) { _legacyResources.Restore(retired); return LegacyNativeError(stopped); }
+                        if (stopped.IsError == true) { _legacyResources.Restore(retired); return WithModifierWarning(LegacyNativeError(stopped)); }
                         _legacyOutputEvidence.Clear();
                         if (breakpointSession is not null)
                             breakpointSession.WithLegacyBreakpointLock(() =>
@@ -2529,7 +2529,7 @@ internal static partial class Program
                         ? LegacyResponse(new { modules = Array.Empty<object>(), count = 0 }, "idle")
                         : LegacyResponse(new { progress = Array.Empty<object>(), count = 0 }, "idle");
                 }
-                if (_legacySessionId is not { } sessionId) return LegacyError("No active debug session.");
+                if (_legacySessionId is not { } sessionId) return WithModifierWarning(LegacyError("No active debug session."));
                 if (name == QuickEvaluate)
                 {
                     if (!arguments.TryGetValue("expression", out var expression) || expression.ValueKind != JsonValueKind.String
@@ -2591,10 +2591,11 @@ internal static partial class Program
                 if (name == TerminateDebug)
                 {
                     if (!_sessions.TryGetValue(sessionId, out var terminatingSession) || !_slots.TryGetValue(sessionId, out var terminatingSlot))
-                        return LegacyError("No active debug session.");
-                    if (terminatingSlot.IsAttached) return LegacyError("Cannot terminate an externally owned process. Use stop_debug for passive detach.");
+                        return WithModifierWarning(LegacyError("No active debug session."));
+                    if (terminatingSlot.IsAttached)
+                        return WithModifierWarning(LegacyError("Cannot terminate an externally owned process. Use stop_debug for passive detach."));
                     using var lease = terminatingSlot.TryAcquire();
-                    if (lease is null) return LegacyError("No active debug session.");
+                    if (lease is null) return WithModifierWarning(LegacyError("No active debug session."));
                     cancellationToken.ThrowIfCancellationRequested();
                     var restore = terminatingSlot.RevokeStealthRestore();
                     _legacySessionStopActive = true;
@@ -2614,7 +2615,7 @@ internal static partial class Program
                         _legacySessionStopActive = false;
                     }
                     if (_legacySessionId != sessionId)
-                        return LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", "unknown");
+                        return WithModifierWarning(LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", "unknown"));
                     if (outcome == "unsupported")
                     {
                         lease.Dispose();
@@ -2629,10 +2630,10 @@ internal static partial class Program
                         _legacyCurrentFrameId = null;
                         _legacyInspectionRevision++;
                         var observed = outcome == "terminated" ? "terminated" : LegacySnapshot(sessionId).State;
-                        if (outcome == "unknown") return LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", observed);
+                        if (outcome == "unknown")
+                            return WithModifierWarning(LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", observed));
                         var message = outcome == "timeout" ? "Terminate sent but program did not exit within 10s." : "Program terminated gracefully.";
-                        return WithHeldModifierRetirementWarning(LegacyResponseWithMessage(new { state = observed }, observed, message),
-                            modifierCleanupWarning);
+                        return WithModifierWarning(LegacyResponseWithMessage(new { state = observed }, observed, message));
                     }
                 }
                 if (name == StopDebug && _legacyAttachSession is not null && _legacyAttachSlot is { } attachedSlot)
