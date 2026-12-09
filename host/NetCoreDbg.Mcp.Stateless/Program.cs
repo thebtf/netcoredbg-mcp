@@ -1835,6 +1835,7 @@ internal static partial class Program
                     LegacyResourceOwner.Generation? attachResources = null;
                     var attachRegistered = false;
                     var attachSucceeded = false;
+                    string? attachDiagnostic = null;
                     try
                     {
                         using var startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _startShutdown.Token);
@@ -1885,6 +1886,7 @@ internal static partial class Program
                     }
                     catch (Exception exception)
                     {
+                        if (OperatingSystem.IsMacOS()) attachDiagnostic = NativeStartupDiagnostic.Describe(exception);
                         if (exception is DapStartupCleanupException startupCleanup) RecordStartupCleanupException(startupCleanup, new CleanupAuthority(true, muxId));
                         else _ = TryRetainAttachStartupResource(exception, new CleanupAuthority(true, muxId));
                     }
@@ -1940,9 +1942,12 @@ internal static partial class Program
                     {
                         if (attachResources is not null) _legacyResources.Discard(attachResources);
                         if (!attachRegistered) { _legacyHasOwner = false; _legacyOwner = null; }
-                        return attachRegistered
-                            ? LegacyUncertainError("Attach outcome and cleanup are unconfirmed; do not retry automatically.", "unknown")
-                            : LegacyError("Attach preparation failed.", "unknown");
+                        const string attachUnknown = "Attach outcome and cleanup are unconfirmed; do not retry automatically.";
+                        const string attachRefused = "Attach preparation failed.";
+                        if (attachDiagnostic is not null)
+                            return attachRegistered ? LegacyUncertainError(attachUnknown, "unknown", new { diagnostic = attachDiagnostic }) :
+                                LegacyError(attachRefused, "unknown", new { diagnostic = attachDiagnostic });
+                        return attachRegistered ? LegacyUncertainError(attachUnknown, "unknown") : LegacyError(attachRefused, "unknown");
                     }
                     _legacyBreakpointObserverSession = attached;
                     ReconcileLegacyFunctionBreakpoints();

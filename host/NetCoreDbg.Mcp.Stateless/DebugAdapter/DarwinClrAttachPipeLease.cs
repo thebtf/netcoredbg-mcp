@@ -8,7 +8,7 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
 {
     private const string StageParent = "/private/tmp";
     private const int DirectoryType = 0x4000, FifoType = 0x1000, Permissions = 0x0fff, Type = 0xf000;
-    private const int OwnerDirectory = 0x1c0, OwnerFifo = 0x180, StickyTemp = 0x3ff;
+    private const int OwnerDirectory = 0x1c0, OwnerReadWrite = 0x180, StickyTemp = 0x3ff;
     private readonly uint _uid;
     private readonly string _source;
     private readonly FileStatus _sourceIdentity;
@@ -103,6 +103,9 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
         (current.Mode & Type) == DirectoryType && current.Uid == uid && (current.Mode & 0x12) == 0;
     private static bool SameInode(FileStatus left, FileStatus right) => left.Dev == right.Dev && left.Inode == right.Inode;
 
+    internal static bool IsOwnedFifo(int mode, uint owner, uint expectedOwner) => owner == expectedOwner &&
+        (mode & (Type | Permissions)) is (FifoType | OwnerDirectory) or (FifoType | OwnerReadWrite);
+
     private sealed class Endpoint
     {
         private readonly string _source, _private;
@@ -120,7 +123,7 @@ internal sealed class DarwinClrAttachPipeLease : IDisposable
         }
 
         internal FileStatus Identity { get; }
-        private bool IsOwnedFifo(FileStatus current) => (current.Mode & (Type | Permissions)) == (FifoType | OwnerFifo) && current.Uid == _uid;
+        private bool IsOwnedFifo(FileStatus current) => DarwinClrAttachPipeLease.IsOwnedFifo(current.Mode, current.Uid, _uid);
         private bool IsOriginal(FileStatus current) => IsOwnedFifo(current) && SameInode(Identity, current);
         internal bool Matches() => _linked && UnixShimFile.TryInspect(_source, out var original) && IsOriginal(original) &&
             UnixShimFile.TryInspect(_private, out var linked) && IsOriginal(linked);

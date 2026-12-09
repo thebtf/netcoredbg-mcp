@@ -27,6 +27,20 @@ public sealed class DarwinClrAttachTargetTests
     public void TargetTemp_RefusesAmbiguousRelativeOrTruncatedValue(string env) =>
         Assert.Throws<IOException>(() => TemporaryDirectory(Args(env)));
 
+    [Theory]
+    [InlineData(4544, 501, true)]
+    [InlineData(4480, 501, true)]
+    [InlineData(4552, 501, false)]
+    [InlineData(4544, 502, false)]
+    [InlineData(16832, 501, false)]
+    public void Endpoint_AdmitsOnlyTheOriginalUsersFifoWithOwnerOnlyPermissions(int mode, int owner, bool accepted)
+    {
+        var lease = TemporaryDirectory.Method.DeclaringType!.Assembly.GetType(
+            "NetCoreDbg.Mcp.Stateless.DebugAdapter.DarwinClrAttachPipeLease", throwOnError: true)!;
+        var boundary = lease.GetMethod("IsOwnedFifo", BindingFlags.Static | BindingFlags.NonPublic)!;
+        Assert.Equal(accepted, (bool)boundary.Invoke(null, [mode, (uint)owner, 501u])!);
+    }
+
     private static byte[] Args(string env) => [2, 0, 0, 0,
         .. "/usr/local/share/dotnet/dotnet\0\0\0dotnet\0TMPDIR=/not-the-environment\0"u8,
         .. Encoding.UTF8.GetBytes(env)];
