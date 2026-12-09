@@ -83,13 +83,19 @@ def check_scoped_refusal(reply, before, after, *, disabled=False):
         require(after == before, 'an invalid selector affected the original receiver')
 
 
+def focus_prefix_edges(stroke):
+    if stroke == 'F2':
+        return ([(0x11, 0x1D, False, True), (0x10, 0x2A, False, True)] + pair(0x71, 0x3C) +
+                [(0x10, 0x2A, False, False), (0x11, 0x1D, False, False)])
+    return pair(9, 0x0F)
+
+
 def check_focus_prefix(reply, before, after, stroke):
     check_scoped_reply(reply, 'FAIL', [stroke])
     require(reply.body.get('release_result') == {'released': True, 'modifiers': [], 'failures': []} and
             reply.body.get('final_held_modifiers') == reply.body.get('unreleased_keys') == [] and
             reply.body.get('reason') == FOCUS_CHANGED, 'focus change did not stop the next requested down')
-    expected = ([(0x11, 0x1D, False, True), (0x10, 0x2A, False, True)] + pair(0x71, 0x3C) +
-                [(0x10, 0x2A, False, False), (0x11, 0x1D, False, False)]) if stroke == 'F2' else pair(9, 0x0F)
+    expected = focus_prefix_edges(stroke)
     packets = suffix(before['packets'], after['packets'])
     next_editor = 'ScopedKeysNext'
     focuses = [packet['focus'] for packet in packets]
@@ -257,7 +263,15 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
         stroke = 'F2' if editor else 'TAB'
         modifiers = ('ctrl', 'shift') if editor else ()
         changed = await keys({'xpath': SCOPED_EDITOR_XPATH}, [stroke, 'F8'], modifiers)
-        tabbed = await target('focus-changed', lambda k: k['focus'] == 'ScopedKeysNext')
+        expected_packets = len(no_focus['packets']) + len(focus_prefix_edges(stroke))
+
+        def received_prefix(keyboard):
+            return keyboard['focus'] == 'ScopedKeysNext' and len(keyboard['packets']) >= expected_packets
+
+        if editor:
+            tabbed = await target('focus-changed', received_prefix, fresh=True)
+        else:
+            tabbed = await target('focus-changed', received_prefix)
         check_focus_prefix(changed, no_focus, tabbed, stroke)
         require(all(async_key(vk) >= 0 for vk in (0x10, 0x11, 0x71)), 'a key stayed physically down after focus failure')
         if editor:
