@@ -3388,6 +3388,7 @@ jobs:
             dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter FullyQualifiedName~NativeHeldModifiersTests
             python -m tests.native_held_modifier_consumer
           } elseif ($env:PARITY_MODE -eq 'owned-held-modifiers-retire') {
+            dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter FullyQualifiedName~Retire_OnlyTerminalLossAllowsStoppingWithoutAnUnsafeKeyUp
             python -m tests.native_held_modifier_consumer
           } elseif ($env:PARITY_MODE -eq 'fallback-text-shortcut') {
             if ($env:PARITY_READ_PROFILE -ne 'fallback') { throw 'Select read_profile=fallback for the shortcut witness.' }

@@ -23,18 +23,26 @@ internal static partial class Program
     {
         private LegacyWpfScope? _legacyWpfScope;
 
-        private NativeHeldModifiers.Failure? RetireLegacyWpfScope(bool force = false)
+        private NativeHeldModifiers.Failure? RetireLegacyWpfScope() => RetireLegacyWpfScope(out _);
+
+        private NativeHeldModifiers.Failure? RetireLegacyWpfScope(out string? warning, bool force = false)
         {
-            NativeHeldModifiers.Failure? failure;
+            NativeHeldModifiers.Retirement retirement;
             LegacyWpfScope? retiring;
             lock (_lifetimeGate)
             {
-                failure = DrainHeldModifiersUnderLifetimeGate();
-                if (failure is not null && !force) return failure;
+                retirement = DrainHeldModifiersUnderLifetimeGate();
+                warning = retirement.Warning;
+                if (retirement.Blocker is not null && !force) return retirement.Blocker;
                 retiring = Interlocked.Exchange(ref _legacyWpfScope, null);
             }
             retiring?.Retire();
-            return failure;
+            if (warning is not null)
+            {
+                try { Console.Error.WriteLine(warning); }
+                catch (IOException) { }
+            }
+            return retirement.Blocker;
         }
 
         private sealed class LegacyWpfScope(string sessionId, string? owner)

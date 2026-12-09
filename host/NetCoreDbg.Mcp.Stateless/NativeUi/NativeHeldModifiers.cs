@@ -4,7 +4,8 @@ using FlaUIBridge.Commands;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 
-internal sealed class NativeHeldModifiers(Func<bool> canReceive, Func<ushort, bool> isDown, Action<ushort, bool> send)
+internal sealed class NativeHeldModifiers(Func<bool> canReceive, Func<ushort, bool> isDown, Action<ushort, bool> send,
+    Func<bool> recipientGone)
 {
     internal const string Hold = "ui_hold_modifiers", Read = "ui_get_held_modifiers", Release = "ui_release_modifiers";
     internal const string HoldSchema = """{"properties":{"modifiers":{"items":{"type":"string"},"title":"Modifiers","type":"array"}},"required":["modifiers"],"title":"ui_hold_modifiersArguments","type":"object"}""";
@@ -17,6 +18,7 @@ internal sealed class NativeHeldModifiers(Func<bool> canReceive, Func<ushort, bo
     private const string LostReceiver = "The original keyboard recipient is not in foreground.";
 
     internal sealed record Failure(string Message, bool Uncertain = false);
+    internal readonly record struct Retirement(Failure? Blocker, string? Warning);
     internal bool HasOwnedKeys => _owned.Count != 0;
     internal bool CanReceive() => canReceive();
 
@@ -68,8 +70,18 @@ internal sealed class NativeHeldModifiers(Func<bool> canReceive, Func<ushort, bo
         return data;
     }
 
-    internal static NativeHeldModifiers ForWindows(Func<bool> canReceive) => new(canReceive,
-        key => SignedKeyboardInput.IsDown(new(key)), (key, up) => SignedKeyboardInput.Send(new(key), up));
+    internal static NativeHeldModifiers ForWindows(Func<bool> canReceive, Func<bool> recipientGone) => new(canReceive,
+        key => SignedKeyboardInput.IsDown(new(key)), (key, up) => SignedKeyboardInput.Send(new(key), up), recipientGone);
+
+    internal Retirement Retire()
+    {
+        var incomplete = ReleaseOwned(selected: null);
+        if (incomplete is null) return default;
+        if (!recipientGone()) return new(incomplete, null);
+        var modifiers = string.Join(", ", _owned.Select(static key => KeyFor(key).Name));
+        _owned.Clear();
+        return new(null, $"Held modifier cleanup is unconfirmed ({modifiers}). The original window closed; no release was sent to another window. Clear the affected keys before using further UI input.");
+    }
 
     internal Failure? Acquire(ushort[] requested, Func<bool> current)
     {

@@ -1188,6 +1188,7 @@ internal static partial class Program
                 if (mux is not null && (mux is not JsonValue muxValue || !muxValue.TryGetValue<string>(out _)))
                     return LegacyError("Invalid muxSessionId.");
                 var muxId = mux?.GetValue<string>();
+                string? modifierCleanupWarning = null;
                 if (name is (StartDebug or AttachDebug) && _legacySessionId is not null)
                     return LegacyError("A debug session is already active; stop it before starting another.");
                 if (mutation && (_legacyStarting || _legacyStopping) &&
@@ -1212,7 +1213,7 @@ internal static partial class Program
                     {
                         if (_slots.TryGetValue(expiredId, out var expiredSlot))
                             _ = expiredSlot.RevokeStealthRestore();
-                        if (RetireLegacyWpfScope() is { } expiredModifiers)
+                        if (RetireLegacyWpfScope(out modifierCleanupWarning) is { } expiredModifiers)
                             return HeldModifierRetirementRefused(expiredModifiers, LegacySnapshot().State);
                         _legacyHasOwner = false;
                         _legacyOwner = null;
@@ -1226,8 +1227,12 @@ internal static partial class Program
                     }
                     if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
-                if (name is (StartDebug or StopDebug or TerminateDebug or AttachDebug) && RetireLegacyWpfScope() is { } retiringModifiers)
-                    return HeldModifierRetirementRefused(retiringModifiers, LegacySnapshot().State);
+                if (name is StartDebug or StopDebug or TerminateDebug or AttachDebug)
+                {
+                    if (RetireLegacyWpfScope(out var warning) is { } retiringModifiers)
+                        return HeldModifierRetirementRefused(retiringModifiers, LegacySnapshot().State);
+                    modifierCleanupWarning ??= warning;
+                }
                 if (providerWrite || name is "ui_clipboard_read" or "ui_clipboard_write")
                 {
                     var response = providerWrite ? BeginProviderWrite(arguments, muxId, context.JsonRpcRequest.Id, cancellationToken) :
@@ -1752,8 +1757,9 @@ internal static partial class Program
                     if (_legacySessionId is { } previous)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        if (RetireLegacyWpfScope() is { } restartingModifiers)
+                        if (RetireLegacyWpfScope(out var warning) is { } restartingModifiers)
                             return HeldModifierRetirementRefused(restartingModifiers, LegacySnapshot().State);
+                        modifierCleanupWarning ??= warning;
                         if (_sessions.TryGetValue(previous, out var restartSession)) restartSession.VetoQuickPause();
                         _legacySessionGeneration++;
                         _legacySessionStopActive = true;
@@ -1971,7 +1977,8 @@ internal static partial class Program
                     }, false);
                 }
                 if (name == StartDebug)
-                    return await StartLegacyUnderGateAsync(context, arguments, muxId, restarting, cancellationToken, progress: progressTarget).ConfigureAwait(false);
+                    return WithHeldModifierRetirementWarning(await StartLegacyUnderGateAsync(context, arguments, muxId, restarting,
+                        cancellationToken, progress: progressTarget).ConfigureAwait(false), modifierCleanupWarning);
                 if (name == GetBuildDiagnostics)
                 {
                     if (arguments.TryGetValue("include_warnings", out var include) && include.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
@@ -2612,7 +2619,8 @@ internal static partial class Program
                         var observed = outcome == "terminated" ? "terminated" : LegacySnapshot(sessionId).State;
                         if (outcome == "unknown") return LegacyUncertainError("Terminate outcome is unknown; do not retry automatically.", observed);
                         var message = outcome == "timeout" ? "Terminate sent but program did not exit within 10s." : "Program terminated gracefully.";
-                        return LegacyResponseWithMessage(new { state = observed }, observed, message);
+                        return WithHeldModifierRetirementWarning(LegacyResponseWithMessage(new { state = observed }, observed, message),
+                            modifierCleanupWarning);
                     }
                 }
                 if (name == StopDebug && _legacyAttachSession is not null && _legacyAttachSlot is { } attachedSlot)
@@ -2797,9 +2805,9 @@ internal static partial class Program
                             ? LegacyCleanupResult(cleanupObservations!, false, "Debugger stopped; runtime smoke is still draining.", "idle")
                             : LegacyError("Debugger stopped; runtime smoke is still draining.", "idle");
                     if (cleanupForce) return LegacyCleanupResult(cleanupObservations!, true);
-                    return terminateFallback
+                    return WithHeldModifierRetirementWarning(terminateFallback
                         ? LegacyResponseWithMessage(new { state = "idle" }, "idle", "Adapter does not support terminate; used disconnect instead.")
-                        : LegacyResponse(new { success = true });
+                        : LegacyResponse(new { success = true }), modifierCleanupWarning);
                 }
                 if (compositeMayEvaluate || name is WriteMemory or ApplyCodeChange)
                 {
@@ -9529,14 +9537,15 @@ internal static partial class Program
                 cancelProvision = !_startShutdownDisposed;
                 shutdownToken = _startShutdownDisposed ? cancellationToken : _startShutdown.Token;
             }
-            var heldCleanup = RetireLegacyWpfScope(force: true);
+            var heldCleanup = RetireLegacyWpfScope(out var heldWarning, force: true);
             var provisionCancellation = cancelProvision ? _provisionShutdown.CancelAsync() : Task.CompletedTask;
 
             var closes = slots.ToDictionary(static slot => slot, slot => slot.CloseAndDrainAsync(shutdownToken));
             foreach (var entry in owned)
                 _ = CompleteRetirementAsync(entry.Key, entry.Value.Session, entry.Value.Slot, entry.Value.Output, closes[entry.Value.Slot]);
-            var smokeCleanup = Task.WhenAll(_legacySmoke.CloseAsync(shutdownToken), CloseProviderTextAsync(), heldCleanup is null
-                ? Task.CompletedTask : Task.FromException(new InvalidOperationException($"Held modifier cleanup is unconfirmed: {heldCleanup.Message}")));
+            var heldCleanupError = heldWarning ?? (heldCleanup is null ? null : $"Held modifier cleanup is unconfirmed: {heldCleanup.Message}");
+            var smokeCleanup = Task.WhenAll(_legacySmoke.CloseAsync(shutdownToken), CloseProviderTextAsync(), heldCleanupError is null
+                ? Task.CompletedTask : Task.FromException(new InvalidOperationException(heldCleanupError)));
             _ = DisposeCoreAsync(closes.Values, outputCleanup, startsDrained, smokeCleanup, provisionCancellation, shutdownToken, completion);
             return new ValueTask(completion.Task);
         }

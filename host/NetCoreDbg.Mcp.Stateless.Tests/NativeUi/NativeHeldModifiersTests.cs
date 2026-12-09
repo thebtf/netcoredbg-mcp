@@ -76,8 +76,28 @@ public sealed class NativeHeldModifiersTests
         Assert.Empty(Held(owner));
     }
 
-    private static object Start(Func<bool> canReceive, Func<ushort, bool> down, Action<ushort, bool> send) =>
-        Activator.CreateInstance(Contract, Instance | BindingFlags.Public, null, [canReceive, down, send], null)!;
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Retire_OnlyTerminalLossAllowsStoppingWithoutAnUnsafeKeyUp(bool originalGone)
+    {
+        var foreground = true;
+        var packets = new List<(ushort, bool)>();
+        var owner = Start(() => foreground, _ => false, (key, up) => packets.Add((key, up)), () => originalGone);
+        Assert.Null(Acquire(owner, [LeftCtrl], () => true));
+        foreground = false;
+
+        var outcome = Contract.GetMethod("Retire", Instance)!.Invoke(owner, null)!;
+
+        Assert.Equal(originalGone, outcome.GetType().GetProperty("Blocker")!.GetValue(outcome) is null);
+        Assert.Equal(originalGone, outcome.GetType().GetProperty("Warning")!.GetValue(outcome) is string);
+        Assert.Equal(new[] { (LeftCtrl, false) }, packets);
+        Assert.Equal(originalGone ? Array.Empty<string>() : new[] { "ctrl" }, Held(owner));
+    }
+
+    private static object Start(Func<bool> canReceive, Func<ushort, bool> down, Action<ushort, bool> send,
+        Func<bool>? recipientGone = null) =>
+        Activator.CreateInstance(Contract, Instance | BindingFlags.Public, null, [canReceive, down, send, recipientGone ?? (() => false)], null)!;
 
     private static object? Acquire(object owner, ushort[] requested, Func<bool> current) =>
         Contract.GetMethod("Acquire", Instance)!.Invoke(owner, [requested, current]);

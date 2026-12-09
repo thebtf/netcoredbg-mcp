@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 using NetCoreDbg.Mcp.Stateless.NativeScene;
 using NetCoreDbg.Mcp.Stateless.NativeUi;
@@ -10,12 +12,22 @@ internal static partial class Program
     {
         private (LegacyWpfScope Scope, NativeHeldModifiers State)? _heldModifierLease;
 
-        private NativeHeldModifiers.Failure? DrainHeldModifiersUnderLifetimeGate()
+        private NativeHeldModifiers.Retirement DrainHeldModifiersUnderLifetimeGate()
         {
-            if (_heldModifierLease is not { } lease) return null;
-            var failure = lease.State.ReleaseOwned(selected: null);
-            if (!lease.State.HasOwnedKeys) _heldModifierLease = null;
-            return failure;
+            if (_heldModifierLease is not { } lease) return default;
+            var outcome = lease.State.Retire();
+            if (outcome.Blocker is null) _heldModifierLease = null;
+            return outcome;
+        }
+
+        private static CallToolResult WithHeldModifierRetirementWarning(CallToolResult result, string? warning)
+        {
+            if (warning is null || result.StructuredContent is not { ValueKind: JsonValueKind.Object } structured) return result;
+            var body = JsonNode.Parse(structured.GetRawText())!.AsObject();
+            body["modifier_cleanup_warning"] = warning;
+            body["message"] = body["message"] is JsonValue message && message.TryGetValue<string>(out var existing)
+                ? existing + " " + warning : warning;
+            return Result(body, result.IsError == true);
         }
 
         private bool HeldInputMatches(LegacyWpfScope scope)
@@ -61,9 +73,9 @@ internal static partial class Program
                 if (lease is null)
                 {
                     var selected = scope.WindowExplicitlySelected ? scope.Window : null;
-                    if (binding.BindHeldModifierRecipient(selected, scope.InitialStateWindow) is not { } canReceive)
+                    if (binding.BindHeldModifierRecipient(selected, scope.InitialStateWindow) is not { } recipient)
                         return LegacyError("The original keyboard recipient could not be confirmed in foreground.", state);
-                    lease = (scope, NativeHeldModifiers.ForWindows(canReceive));
+                    lease = (scope, NativeHeldModifiers.ForWindows(recipient.CanReceive, recipient.Gone));
                 }
                 var ledger = lease.Value.State;
                 var failure = operation == NativeHeldModifiers.Hold ? ledger.Acquire(requested!, current) : ledger.ReleaseOwned(requested, current);

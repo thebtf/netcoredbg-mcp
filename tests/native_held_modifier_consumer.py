@@ -414,7 +414,15 @@ def main():
                                  before_stop=retire_original if terminal else None,
                                  after_stop=after_retirement if terminal else None))
         if terminal:
-            save(output / 'summary.json', {**stamp, 'observed': 'original exited before one successful stop; decoy unchanged'})
+            pairs = original_tool_pairs(load(Path(f'{prefix}-wire.json')))
+            (stopped,) = [pair for pair in pairs.values() if pair['request']['params']['name'] == 'stop_debug']
+            stop = Call('stop_debug', {}, stopped['request'], stopped['response'])
+            warning = stop.envelope.get('modifier_cleanup_warning', '')
+            require(not stop.error and stop.body.get('success') is True and stop.envelope.get('state') == 'idle' and
+                    warning.startswith('Held modifier cleanup is unconfirmed (ctrl).'),
+                    'stop must retire the debugger and report unconfirmed modifier cleanup separately')
+            save(output / 'summary.json', {**stamp, 'observed': 'original exited before one successful stop; decoy unchanged',
+                                           'modifierCleanupWarning': warning})
             return
         journals = [list(map(json.loads, Path(f'{prefix}-{kind}-witnesses.jsonl').read_text(
                         encoding='utf-8').splitlines())) for kind in ('fixture', 'decoy')]
