@@ -19,7 +19,7 @@ from .native_protocol_qualification import ReleasedWheel
 
 CARD = "NCD-007"
 JOB = "debugger-qualification"
-LABEL = "007-qualification"
+LABEL = "007-qual"
 PLATFORMS = ("windows-x64", "linux-x64")
 
 
