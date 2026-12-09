@@ -1770,7 +1770,7 @@ jobs:
       - name: Check Darwin process arguments without an adapter
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter FullyQualifiedName~DarwinClrAttachTargetTests
+          -p:EnableWindowsTargeting=true --filter FullyQualifiedName~DarwinClrAttachTargetTests
       - name: Observe only the installed original-target Darwin attach and detach
         run: python -m tests.native_darwin_stock_attach "$ATTACH_PLATFORM"
       - name: Retain original MCP and receiver evidence without a qualification receipt
