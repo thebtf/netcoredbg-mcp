@@ -154,7 +154,7 @@ def capture_families(prepared, debugger: Path, output: Path) -> dict:
 
     pointer_root, raster_root = output / "pointer", output / "raster"
     pointer_identity = pointer.capture_prepared_pointer_base(prepared, debugger, pointer_root)
-    with display_controller.live_display(prepared, output / "display") as display:
+    with display_controller.live_display(prepared, pointer_root) as display:
         pointer.capture_prepared_pointer_offset(
             prepared, debugger, pointer_root, pointer_identity, display.pair
         )
