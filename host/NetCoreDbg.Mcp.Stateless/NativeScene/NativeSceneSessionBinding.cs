@@ -238,6 +238,23 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 AnchorCurrent(), handoff, token);
     }
 
+    internal Func<bool>? BindHeldModifierRecipient(JsonObject? selected, InitialStateRoot? initial)
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || initial is null ||
+            _session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) ||
+            !target.Equals(initial.Target) || !TryGetBoundWindowHandle(out var anchor) ||
+            !NativeUiFallbackDiscovery.TryReadWindowIdentity(selected ?? initial.Window, out var hwnd, out _)) return null;
+        var thread = GetWindowThreadProcessId(new IntPtr(hwnd), out var pid);
+        if (thread == 0 || pid != target.ProcessId) return null;
+        bool IsCurrent() => Volatile.Read(ref _disposed) == 0 &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
+            TryGetBoundWindowHandle(out var bound) && (bound == anchor || bound == hwnd &&
+                GetWindowThreadProcessId(new IntPtr(anchor), out var owner) != 0 && owner == target.ProcessId) &&
+            GetWindowThreadProcessId(new IntPtr(hwnd), out var observedPid) == thread && observedPid == target.ProcessId &&
+            NativeForeground.IsInForeground(hwnd, target.ProcessId);
+        return IsCurrent() ? IsCurrent : null;
+    }
+
     internal Task<JsonObject> SendTextKeysAsync(string tool, JsonObject input, JsonObject? selected, InitialStateRoot? initial,
         Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, TimeSpan scheduledWait)
     {

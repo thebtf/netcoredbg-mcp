@@ -1,0 +1,75 @@
+using ModelContextProtocol.Protocol;
+using NetCoreDbg.Mcp.Stateless.NativeScene;
+using NetCoreDbg.Mcp.Stateless.NativeUi;
+
+namespace NetCoreDbg.Mcp.Stateless;
+
+internal static partial class Program
+{
+    private sealed partial class DebugSessionRegistry
+    {
+        private (LegacyWpfScope Scope, NativeHeldModifiers State)? _heldModifierLease;
+
+        private NativeHeldModifiers.Failure? DrainHeldModifiersUnderLifetimeGate()
+        {
+            if (_heldModifierLease is not { } lease) return null;
+            var failure = lease.State.ReleaseOwned(selected: null);
+            if (!lease.State.HasOwnedKeys) _heldModifierLease = null;
+            return failure;
+        }
+
+        private bool HeldInputMatches(LegacyWpfScope scope)
+        {
+            lock (_lifetimeGate)
+                return _heldModifierLease is not { } lease || ReferenceEquals(lease.Scope, scope) && lease.State.CanReceive();
+        }
+
+        private bool HasHeldInput(LegacyWpfScope scope)
+        {
+            lock (_lifetimeGate)
+                return _heldModifierLease is { } lease && ReferenceEquals(lease.Scope, scope);
+        }
+
+        private static CallToolResult HeldModifierFailure(NativeHeldModifiers.Failure failure, string state) => failure.Uncertain
+            ? LegacyUncertainError(failure.Message, state)
+            : LegacyError(failure.Message, state);
+
+        private static CallToolResult HeldModifierRetirementRefused(NativeHeldModifiers.Failure failure, string state) =>
+            LegacyUncertainError($"Release of held modifiers is incomplete: {failure.Message} Restore focus to the original window and release its modifiers before changing the session. Do not automatically retry.", state);
+
+        private async Task<CallToolResult> CallHeldModifiersAsync(string operation, ushort[]? requested, string state,
+            LegacyWpfScope scope, NativeSceneSessionBinding binding, bool stealth, Func<bool> current, CancellationToken token)
+        {
+            if (!binding.ActionsUseConfiguredBridge && operation != NativeHeldModifiers.Read)
+                return LegacyError($"FlaUI bridge required for {operation[3..]}. The pywinauto backend does not track persistent modifier state.", state);
+            if (operation == NativeHeldModifiers.Hold && requested is { Length: > 0 })
+            {
+                if (stealth) return LegacyError("Persistent modifier input requires the original foreground window, with stealth disabled.", state);
+                if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
+                await BindInitialWindowOnceAsync(scope, binding, current, token).ConfigureAwait(false);
+            }
+            lock (_lifetimeGate)
+            {
+                if (!current()) return LegacyError("The selected window is no longer observable.", state);
+                var lease = _heldModifierLease;
+                if (lease is { } active && !ReferenceEquals(active.Scope, scope))
+                    return LegacyError("A prior input owner has unreleased modifiers.", state);
+                if (operation == NativeHeldModifiers.Read || requested is { Length: 0 })
+                    return LegacyResponse(lease?.State.Snapshot(operation) ?? NativeHeldModifiers.Empty(operation), state);
+                if (operation == NativeHeldModifiers.Release && lease is null)
+                    return LegacyResponse(NativeHeldModifiers.Empty(operation), state);
+                if (lease is null)
+                {
+                    var selected = scope.WindowExplicitlySelected ? scope.Window : null;
+                    if (binding.BindHeldModifierRecipient(selected, scope.InitialStateWindow) is not { } canReceive)
+                        return LegacyError("The original keyboard recipient could not be confirmed in foreground.", state);
+                    lease = (scope, NativeHeldModifiers.ForWindows(canReceive));
+                }
+                var ledger = lease.Value.State;
+                var failure = operation == NativeHeldModifiers.Hold ? ledger.Acquire(requested!, current) : ledger.ReleaseOwned(requested, current);
+                _heldModifierLease = ledger.HasOwnedKeys ? lease : null;
+                return failure is null ? LegacyResponse(ledger.Snapshot(operation), state) : HeldModifierFailure(failure, state);
+            }
+        }
+    }
+}

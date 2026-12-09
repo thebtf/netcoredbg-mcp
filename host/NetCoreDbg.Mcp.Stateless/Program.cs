@@ -1212,7 +1212,8 @@ internal static partial class Program
                     {
                         if (_slots.TryGetValue(expiredId, out var expiredSlot))
                             _ = expiredSlot.RevokeStealthRestore();
-                        RetireLegacyWpfScope();
+                        if (RetireLegacyWpfScope() is { } expiredModifiers)
+                            return HeldModifierRetirementRefused(expiredModifiers, LegacySnapshot().State);
                         _legacyHasOwner = false;
                         _legacyOwner = null;
                     }
@@ -1225,8 +1226,8 @@ internal static partial class Program
                     }
                     if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
-                if (name is StartDebug or StopDebug or TerminateDebug or AttachDebug)
-                    RetireLegacyWpfScope();
+                if (name is (StartDebug or StopDebug or TerminateDebug or AttachDebug) && RetireLegacyWpfScope() is { } retiringModifiers)
+                    return HeldModifierRetirementRefused(retiringModifiers, LegacySnapshot().State);
                 if (providerWrite || name is "ui_clipboard_read" or "ui_clipboard_write")
                 {
                     var response = providerWrite ? BeginProviderWrite(arguments, muxId, context.JsonRpcRequest.Id, cancellationToken) :
@@ -1267,12 +1268,15 @@ internal static partial class Program
                     JsonObject? scopedKeys = null;
                     if (name == NativeKeySequence.Tool && !NativeKeySequence.TryRead(arguments, out scopedKeys, out var invalidKeys))
                         return LegacyResponse(invalidKeys, state);
+                    ushort[]? heldModifiers = null;
+                    if (NativeHeldModifiers.IsTool(name) && NativeHeldModifiers.Parse(name, arguments, out heldModifiers) is { } invalidModifiers)
+                        return HeldModifierFailure(invalidModifiers, state);
                     if (state == "idle" && _legacySessionId is null && _legacyAttachSession is null)
                     {
                         const string noSession = "No debug session is active. Start debugging first.";
                         if (name is FlaUIBridge.Commands.NativeUiPropertyContract.ToolText or FlaUIBridge.Commands.NativeUiSelectionContract.ToolSelectedItem or
                             FlaUIBridge.Commands.NativeUiGridContract.ToolGrid or NativeKeySequence.Tool ||
-                            NativePhysicalClick.IsTool(name) || NativeTextKeys.IsTool(name))
+                            NativePhysicalClick.IsTool(name) || NativeTextKeys.IsTool(name) || NativeHeldModifiers.IsTool(name))
                             return LegacyError(noSession, state);
                         if (IsWindowStateTool(name) || name is "ui_set_focus" or "ui_bring_to_front" or "ui_send_system_event" or NativeProviderScroll.Tool)
                             return WindowStateReply(state, null, noSession);
@@ -1296,7 +1300,11 @@ internal static partial class Program
                         if (_legacyWpfScope is { } existing && existing.SessionId == id && existing.Owner == muxId)
                             scope = existing;
                         else
-                            Interlocked.Exchange(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId))?.Retire();
+                        {
+                            if (RetireLegacyWpfScope() is { } replacedModifiers)
+                                return HeldModifierRetirementRefused(replacedModifiers, state);
+                            Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
+                        }
                     }
                     var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
                     if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
@@ -1312,7 +1320,7 @@ internal static partial class Program
                     try
                     {
                         return await CallLegacyWpfAsync(name, arguments, state, scope, binding, debug, wpfSlot,
-                            context.JsonRpcRequest.Id, cancellationToken, gridRead, scopedKeys).ConfigureAwait(false);
+                            context.JsonRpcRequest.Id, cancellationToken, gridRead, scopedKeys, heldModifiers).ConfigureAwait(false);
                     }
                     finally { if (!monitorRead) scope.Exit(); }
                 }
@@ -1744,7 +1752,8 @@ internal static partial class Program
                     if (_legacySessionId is { } previous)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        RetireLegacyWpfScope();
+                        if (RetireLegacyWpfScope() is { } restartingModifiers)
+                            return HeldModifierRetirementRefused(restartingModifiers, LegacySnapshot().State);
                         if (_sessions.TryGetValue(previous, out var restartSession)) restartSession.VetoQuickPause();
                         _legacySessionGeneration++;
                         _legacySessionStopActive = true;
@@ -4677,7 +4686,8 @@ internal static partial class Program
                         if (generation != _legacySessionGeneration || _legacySessionId is not null || _legacyHasOwner ||
                             _legacyStarting || _legacyStopping || _legacyAttachClosing || _legacyBreakpointSessionId is not null || !LegacyIdleCleanupConfirmed())
                             return (null, "Runtime smoke baseline launch no longer has an idle debugger.");
-                        RetireLegacyWpfScope();
+                        if (RetireLegacyWpfScope() is { } oldModifiers)
+                            return (null, oldModifiers.Message);
                         CallToolResult started;
                         try
                         {
@@ -5068,7 +5078,8 @@ internal static partial class Program
                     return null;
                 }
                 if (_legacyAttachSession is not null) return "CLR detach is unconfirmed; use the explicit attached-session stop.";
-                RetireLegacyWpfScope();
+                if (RetireLegacyWpfScope() is { } stoppingModifiers)
+                    return stoppingModifiers.Message;
                 if (_slots.TryGetValue(sessionId, out var slot)) _ = slot.RevokeStealthRestore();
                 CallToolResult stopped;
                 try
@@ -9518,13 +9529,14 @@ internal static partial class Program
                 cancelProvision = !_startShutdownDisposed;
                 shutdownToken = _startShutdownDisposed ? cancellationToken : _startShutdown.Token;
             }
-            RetireLegacyWpfScope();
+            var heldCleanup = RetireLegacyWpfScope(force: true);
             var provisionCancellation = cancelProvision ? _provisionShutdown.CancelAsync() : Task.CompletedTask;
 
             var closes = slots.ToDictionary(static slot => slot, slot => slot.CloseAndDrainAsync(shutdownToken));
             foreach (var entry in owned)
                 _ = CompleteRetirementAsync(entry.Key, entry.Value.Session, entry.Value.Slot, entry.Value.Output, closes[entry.Value.Slot]);
-            var smokeCleanup = Task.WhenAll(_legacySmoke.CloseAsync(shutdownToken), CloseProviderTextAsync());
+            var smokeCleanup = Task.WhenAll(_legacySmoke.CloseAsync(shutdownToken), CloseProviderTextAsync(), heldCleanup is null
+                ? Task.CompletedTask : Task.FromException(new InvalidOperationException($"Held modifier cleanup is unconfirmed: {heldCleanup.Message}")));
             _ = DisposeCoreAsync(closes.Values, outputCleanup, startsDrained, smokeCleanup, provisionCancellation, shutdownToken, completion);
             return new ValueTask(completion.Task);
         }
@@ -11436,6 +11448,9 @@ internal static partial class Program
                 Tool(NativeTextKeys.Focused, "Send text and named keys to the current verified focus without another selector search.", NativeTextKeys.FocusedSchema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(NativeTextKeys.Batch, "Send ordered key strings to one verified receiver with a delay between nonempty entries.", NativeTextKeys.BatchSchema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(NativeKeySequence.Tool, "Send scoped keys while holding modifiers and report cleanup evidence. NUMPADENTER and ordinary ENTER use distinct scan-code flags.", NativeKeySequence.Schema, new ToolAnnotations { OpenWorldHint = false }),
+                Tool(NativeHeldModifiers.Hold, "Hold modifiers across subsequent UI input calls.", NativeHeldModifiers.HoldSchema, new ToolAnnotations { OpenWorldHint = false }),
+                Tool(NativeHeldModifiers.Release, "Release held modifiers or all held modifiers.", NativeHeldModifiers.ReleaseSchema, new ToolAnnotations { OpenWorldHint = false }),
+                Tool(NativeHeldModifiers.Read, "Inspect currently held modifiers.", NativeHeldModifiers.ReadSchema, new ToolAnnotations { ReadOnlyHint = true, IdempotentHint = true, OpenWorldHint = false }),
                 Tool(NativePhysicalClick.Tool, "Physically left-click the verified owned window at signed absolute screen coordinates.", NativePhysicalClick.Schema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(NativePhysicalClick.AnnotatedTool, "Physically left-click a numbered mark from the last annotated screenshot. A stale generation or a changed receiver is refused before clicking.", NativePhysicalClick.AnnotatedSchema, new ToolAnnotations { OpenWorldHint = false }),
                 Tool(NativePhysicalClick.RightTool, "Physically right-click the verified control in the owned window.", NativePhysicalClick.GestureSchema(NativePhysicalClick.RightTool), new ToolAnnotations { OpenWorldHint = false }),
