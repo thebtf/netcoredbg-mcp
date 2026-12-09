@@ -27,6 +27,20 @@ public sealed class DarwinClrAttachTargetTests
     public void TargetTemp_RefusesAmbiguousRelativeOrTruncatedValue(string env) =>
         Assert.Throws<IOException>(() => TemporaryDirectory(Args(env)));
 
+    [Fact]
+    public void OrdinaryMacBuild_DoesNotAdmitOrSuggestStockAttach()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+
+        var host = TemporaryDirectory.Method.DeclaringType!.Assembly;
+        const BindingFlags member = BindingFlags.Static | BindingFlags.NonPublic;
+        var session = host.GetType("NetCoreDbg.Mcp.Stateless.DebugAdapter.NetCoreDbgSession", throwOnError: true)!;
+        var registry = host.GetType("NetCoreDbg.Mcp.Stateless.Program+DebugSessionRegistry", throwOnError: true)!;
+
+        Assert.False((bool)session.GetProperty("SupportsAttach", member)!.GetValue(null)!);
+        Assert.DoesNotContain("attach_debug", (string[])registry.GetMethod("LegacyActions", member)!.Invoke(null, ["idle"])!);
+    }
+
     [Theory]
     [InlineData(4544, 501, true)]
     [InlineData(4480, 501, true)]
