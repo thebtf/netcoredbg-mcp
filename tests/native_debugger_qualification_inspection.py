@@ -124,7 +124,8 @@ def replay(output: Path, origin: dict) -> dict:
             "Inspection source differs from the original fixture")
     source_lines = source.read_text(encoding="utf-8-sig").splitlines()
     path_type = PureWindowsPath if platform == "windows-x64" else PurePosixPath
-    inputs = {"host": origin["candidateEntry"], "project": fixture["project"]}
+    inputs = {"host": origin["candidateEntry"], "reference": origin["referenceEntry"],
+              "project": fixture["project"]}
     trials, witness = {}, {side: {} for side in SIDES}
     for scope in TRIALS:
         adapter = origin["stockAdapter"] if scope == "stock" else identity["controlledAdapter"]
