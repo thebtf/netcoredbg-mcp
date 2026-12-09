@@ -212,9 +212,9 @@ def qualification_origin(candidate, reference):
 class Originals:
     """Read only originals stamped during capture. An upload is checked again before printing."""
 
-    def __init__(self, directory: Path, candidate: CandidateInstall, reference: ReleasedWheel):
+    def __init__(self, directory: Path, origin: dict):
         self.directory = directory.resolve(strict=True)
-        self.origin = qualification_origin(candidate, reference)
+        self.origin = origin
         self.members = {}
         self.read("origin.json", self.origin)
 
@@ -320,16 +320,16 @@ def begin_qualification(directory, candidate, reference, *, expected_source, own
     require(directory == expected and not directory.exists(), "Expected fresh exact qualification evidence directory")
     candidate.verify()
     reference.verify()
-    pair.save(directory / "origin.json", qualification_origin(candidate, reference))
-    retain_original(directory, "raw/admission.json", candidate, reference, admission)
-    retain_original(directory, "raw/reference-install.json", candidate, reference,
+    origin = qualification_origin(candidate, reference)
+    pair.save(directory / "origin.json", origin)
+    retain_original(directory, "raw/admission.json", origin, admission)
+    retain_original(directory, "raw/reference-install.json", origin,
                     {"entrySha256": reference.entry_digest(), "packageFiles": reference.package_files(job.platform)})
 
 
-def retain_original(directory, name, candidate, reference, capture):
+def retain_original(directory, name, origin, capture):
     """Called by the live producer at capture time, not by diagnostic archive replay."""
     require(re.fullmatch(r"raw/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.json", name), "Invalid raw member name")
-    origin = qualification_origin(candidate, reference)
     require(encoded(load(directory / "origin.json")) == encoded(origin), "Live capture does not own this archive")
     pair.save(directory / name, {"origin": origin, "capture": capture})
 
@@ -351,13 +351,14 @@ def capture_console(output, candidate, reference, *, expected_source, adapter, a
             "Console capture requires the admitted private installs and debugger")
     begin_qualification(output, candidate, reference, expected_source=expected_source,
                         owned_children=console_child_count() + additional_children)
-    retain_original(output, "raw/stock-input.json", candidate, reference,
+    origin = qualification_origin(candidate, reference)
+    retain_original(output, "raw/stock-input.json", origin,
                     {"adapter": str(adapter), "sha256": pair.sha256(adapter)})
     sides = {"reference": (reference.executable, [], work / "run/reference"),
              "candidate": (candidate.executable, ["--legacy-compat"], work / "run/candidate")}
 
     def retain(name, capture):
-        retain_original(output, name, candidate, reference, capture)
+        retain_original(output, name, origin, capture)
 
     (diagnostics / "raw").mkdir(parents=True)
     runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, diagnostics, retain)
@@ -749,7 +750,7 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
     reference.verify()
     require(not reference.executable.is_relative_to(candidate.executable.parent),
             "The reference and candidate must use different installs")
-    originals = Originals(output, candidate, reference)
+    originals = Originals(output, qualification_origin(candidate, reference))
     reference_install = originals.read("raw/reference-install.json")
     require(reference_install.get("entrySha256") == reference.entry_digest(),
             "The installed reference entry changed after capture")

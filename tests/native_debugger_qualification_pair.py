@@ -31,7 +31,7 @@ class PreparedDebuggerPair:
     candidate: Path
     reference: ReleasedWheel
     adapter: Path
-    stamp: dict
+    origin: dict
 
 
 def admit(platform: str, checkout: Path) -> dict:
@@ -108,17 +108,16 @@ def prepare(platform: str, checkout: Path) -> PreparedDebuggerPair:
     reference = ReleasedWheel(wheel, executable)
     reference.verify()
     adapter = pair.stock_adapter(platform, scratch)
-    pair.save(
-        evidence / "origin.json",
-        {
-            **stamp,
-            "candidateEntry": str(candidate),
-            "referenceEntry": str(executable),
-            "referenceEntrySha256": reference.entry_digest(),
-            "referenceCommit": RELEASE,
-            "wheelSha256": DIGEST,
-            "referenceFiles": reference.package_files(platform),
-            "stockAdapter": {"path": str(adapter), "sha256": pair.sha256(adapter)},
-        },
-    )
-    return PreparedDebuggerPair(scratch, evidence, package, candidate, reference, adapter, stamp)
+    origin = {
+        **stamp,
+        "scope": "qualification",
+        "candidateEntry": str(candidate),
+        "referenceEntry": str(executable),
+        "referenceEntrySha256": reference.entry_digest(),
+        "referenceCommit": RELEASE,
+        "wheelSha256": DIGEST,
+        "referenceFiles": reference.package_files(platform),
+        "stockAdapter": {"path": str(adapter), "sha256": pair.sha256(adapter)},
+    }
+    pair.save(evidence / "origin.json", origin)
+    return PreparedDebuggerPair(scratch, evidence, package, candidate, reference, adapter, origin)
