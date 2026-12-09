@@ -20,6 +20,7 @@ from . import native_protocol_encoding as encoding
 from . import native_protocol_negotiation as negotiation
 from . import native_protocol_prompt_grid as grid
 from . import native_protocol_replay as replay
+from .native_lifecycle_launch import payload, refusal_of
 from .native_provider_evidence import original_tool_pairs
 from .installed_python_reference import DIGEST, RELEASE, TESTS, WHEEL
 from .native_replacement_verify import encoded, load, require
@@ -276,64 +277,111 @@ def prompt_sites(reply, catalog):
             if row["kind"] != "unrecognised"}
 
 
+def literal_at(result, message_index, line, literal):
+    messages = result["messages"]
+    require(type(message_index) is int and 0 <= message_index < len(messages) and type(line) is int and line > 0,
+            "Invalid prompt occurrence locator")
+    lines = messages[message_index]["content"]["text"].splitlines(keepends=True)
+    first_line = literal.splitlines()[0]
+    column = lines[line - 1].find(first_line) if line <= len(lines) else -1
+    return column >= 0 and "".join(lines[line - 1:])[column:].startswith(literal)
+
+
+def prior_operand(origin, frames, rendered_at, sent_at):
+    reply_id, path = origin["replyId"], origin["path"]
+    require(type(reply_id) is int and isinstance(path, list) and bool(path), "Invalid prompt operand source")
+    position, reply = frames["received", reply_id]
+    require(rendered_at < position < sent_at and "result" in reply and not reply["result"].get("isError"),
+            "Prompt operand did not come from an earlier successful reply on this connection")
+    value = reply["result"]
+    if frames["sent", reply_id][1]["method"] == "tools/call":
+        require(refusal_of(*payload(value)) is None, "Prompt operand source tool refused the request")
+    for key in path:
+        if isinstance(value, dict) and isinstance(key, str) and key in value:
+            value = value[key]
+        elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+            value = value[key]
+        else:
+            raise ValueError("Prompt operand source is absent from its original reply")
+    return value
+
+
 def bind_prompt_uses(originals, profile, fresh, runtime, catalog):
-    """Allow reuse across variants only when their original messages contain the same example."""
-    required = {literal for entry in fresh.values() for literal in prompt_sites(entry["response"], catalog)}
+    """Bind journey observations to actual render occurrences, not every illustrative mention."""
+    fresh_results = [entry["response"].get("result") for entry in fresh.values() if "result" in entry["response"]]
+    uses = runtime["actual"].get("promptUses", [])
+    require(uses or not any(prompt_sites(entry["response"], catalog) for entry in fresh.values()),
+            f"Missing original runtime calls for {profile}")
     seen = set()
+    verified = []
     wires = {}
-    for use in runtime["actual"].get("promptUses", []):
+    for use in uses:
         member, render_id, call_id, literal = (use[key] for key in ("member", "renderId", "callId", "literal"))
-        require(member in runtime["originals"] and literal in required
+        require(member in runtime["originals"] and isinstance(literal, str) and bool(literal)
                 and type(render_id) is int and type(call_id) is int and render_id != call_id,
                 f"Unbound runtime prompt use for {profile}")
         if member not in wires:
             wire = originals.read(member)
             require(wire["command"][0] == originals.origin["candidateEntry"], "Prompt use ran a different candidate")
             runner.verify_frames(wire, profile)
-            frames = {(row["direction"], message.get("id")): (index, message)
-                      for index, row in enumerate(wire["frames"]) if (message := json.loads(row["text"])).get("id") is not None}
-            wires[member] = frames
+            wires[member] = {(direction, message["id"]): (index, message)
+                             for index, (direction, message) in enumerate(replay.messages(wire["frames"]))
+                             if "id" in message and (direction == "sent" or "method" not in message)}
         frames = wires[member]
         start, prompt = frames["sent", render_id]
         rendered_at, rendered = frames["received", render_id]
         sent_at, request = frames["sent", call_id]
         received_at, reply = frames["received", call_id]
-        params = prompt["params"]
         require(start < rendered_at < sent_at < received_at and prompt["method"] == "prompts/get"
-                and params["name"] == profile.split(":", 1)[1].split("/", 1)[0],
+                and prompt["params"]["name"] == profile.split(":", 1)[1].split("/", 1)[0],
                 f"Wrong original prompt or call order for {profile}")
         site = prompt_sites(rendered, catalog).get(literal)
-        if site is None:
-            raise ValueError(f"Call does not follow the original prompt: {literal}")
+        result = rendered.get("result")
+        message_index, line = use["messageIndex"], use["line"]
+        if site is None or not isinstance(result, dict) or result not in fresh_results:
+            raise ValueError(f"Call does not follow an original prompt render: {literal}")
+        require(literal_at(result, message_index, line, literal),
+                f"Call does not follow the original prompt occurrence: {literal}")
+        occurrence = (member, render_id, message_index, line, literal)
+        require(occurrence not in seen, f"Repeated prompt occurrence: {literal}")
+        seen.add(occurrence)
+        kind = site["kind"]
+        method = {"tool": "tools/call", "resource": "resources/read", "prompt": "prompts/get"}[kind]
+        selector = "uri" if kind == "resource" else "name"
         invoked = request["params"]
         arguments = invoked.get("arguments", {})
-        if site["kind"] != "resource":
+        sources = use.get("operandSources", {})
+        require(request["method"] == method and invoked.get(selector) == site["name"]
+                and set(sources) <= set(site["arguments"]) <= set(arguments),
+                f"Wrong original request for {literal}")
+        for key, origin in sources.items():
+            require(encoded(arguments[key]) == encoded(prior_operand(origin, frames, rendered_at, sent_at)),
+                    f"Wrong literal argument {key} in {literal}: value differs from its original source")
+        if kind != "resource":
             try:
                 expression = ast.parse(literal, mode="eval").body
             except SyntaxError:
                 expression = None
             if isinstance(expression, ast.Call):
                 for keyword in expression.keywords:
+                    if keyword.arg is None or keyword.arg in sources:
+                        continue
                     try:
                         value = ast.literal_eval(keyword.value)
-                        if value is Ellipsis or keyword.arg is None:
-                            continue
-                        expected = encoded(value)
                     except (ValueError, TypeError):
                         continue
-                    require(keyword.arg in arguments and encoded(arguments[keyword.arg]) == expected,
-                            f"Wrong literal argument {keyword.arg} in {literal}")
-        kind = site["kind"]
-        method = {"tool": "tools/call", "resource": "resources/read", "prompt": "prompts/get"}[kind]
-        selector = "uri" if kind == "resource" else "name"
-        require(request["method"] == method and invoked.get(selector) == site["name"]
-                and set(site["arguments"]) <= set(invoked.get("arguments", {}))
-                and ("result" in reply or kind == "resource" and "error" in reply),
-                f"Wrong original request or response for {literal}")
-        if kind == "tool":
-            require(reply["result"].get("isError") is not True, f"Prompt tool refused: {literal}")
-        seen.add(literal)
-    require(required == seen, f"Missing original runtime calls for {profile}: {sorted(required - seen)}")
+                    if value is not Ellipsis:
+                        require(encoded(arguments[keyword.arg]) == encoded(value),
+                                f"Wrong literal argument {keyword.arg} in {literal}")
+        if "error" in reply:
+            refusal = reply["error"].get("message")
+            require(isinstance(refusal, str) and bool(refusal), "Prompt reply has an empty JSON-RPC error")
+        else:
+            refusal = refusal_of(*payload(reply["result"])) if kind == "tool" else None
+        require(refusal == use.get("refusal"), f"Prompt refusal differs for {literal}: {refusal!r}")
+        verified.append({**use, "arguments": arguments, "refusal": refusal,
+                         "renderResponseIndex": rendered_at, "callResponseIndex": received_at})
+    return verified
 
 
 def renders(reference, candidate, expected_entries, profiles):
@@ -472,7 +520,8 @@ def replay_grid(candidate, samples, processes, retirement, *, program, oracle_di
     }, {
         "replies": [row["response"] for row in exchanges], "receiver": result, "retirement": retirement,
         "promptUses": [{"member": wire_member, "renderId": step["promptRequestId"],
-                        "callId": step["toolRequestId"], "literal": step["literal"]} for step in result["bindings"]],
+                        "callId": step["toolRequestId"], "literal": step["literal"],
+                        "messageIndex": step["messageIndex"], "line": step["line"]} for step in result["bindings"]],
     }
 
 
@@ -537,7 +586,8 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
     catalog = content.catalog_view(content.catalog_of(right["capture"]))
     for key, rows in render_rows.items():
         if key.startswith("prompt:"):
-            bind_prompt_uses(originals, key, rows["candidate"], live[key], catalog)
+            observed = live[key]
+            observed["actual"]["promptUses"] = bind_prompt_uses(originals, key, rows["candidate"], observed, catalog)
     documents = {}
 
     def emit(key, checks):

@@ -228,17 +228,70 @@ def test_prompt_use_requires_the_literal_receiver_selector(staged, index):
             frame("sent", id=6, method="tools/call", params={"name": tool, "arguments": {
                 "automation_id": f"CueDataGrid_Row_{index}",
             }}),
-            frame("received", id=6, result={"content": [], "isError": False}),
+            frame("received", id=6, result={"structuredContent": {"invoked": True}, "isError": False}),
         ],
     }})
     archive = qualification.Originals(output, candidate, reference)
     catalog = {"tools": {tool: {}}, "prompts": {}, "resources": {}}
     fresh = {"3": {"response": {"result": render}}}
     runtime = {"originals": {name: None}, "actual": {"promptUses": [
-        {"member": name, "renderId": 3, "callId": 6, "literal": literal},
+        {"member": name, "renderId": 3, "callId": 6, "literal": literal, "messageIndex": 0, "line": 1},
     ]}}
     if index == 150:
         qualification.bind_prompt_uses(archive, profile, fresh, runtime, catalog)
     else:
         with pytest.raises(ValueError, match="Wrong literal argument automation_id"):
             qualification.bind_prompt_uses(archive, profile, fresh, runtime, catalog)
+
+
+@pytest.mark.parametrize("fault", (None, "wrong-occurrence", "stale-reported-success", "wrong-handle", "refused-origin"))
+def test_repeated_prompt_call_uses_original_context_and_real_handle(staged, fault):
+    candidate, reference, output = staged
+    literal = "get_variables(variables_reference=42)"
+    text = f"Read current variables.\n{literal}\nAfter continue, the old handle must be refused.\n{literal}"
+    render = {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+    origin = qualification.qualification_origin(candidate, reference)
+    name = "raw/mistakes.json"
+    save(output / "origin.json", origin)
+
+    def call(number, method, params, reply):
+        return [frame("sent", id=number, method=method, params=params), frame("received", id=number, result=reply)]
+
+    def tool(number, name, args, body):
+        return call(number, "tools/call", {"name": name, "arguments": args}, {"structuredContent": body})
+
+    refusal = {"error": "Stale variables reference"} if fault != "stale-reported-success" else {"data": []}
+    saved_handle = 83
+    scopes: dict[str, object] = {"data": [{"variablesReference": saved_handle}]}
+    if fault == "refused-origin":
+        scopes["error"] = "Scopes unavailable"
+    frames = [frame("sent", method="notifications/initialized"),
+              *call(1, "prompts/get", {"name": "debug-mistakes"}, render),
+              *tool(2, "get_scopes", {}, scopes),
+              *tool(3, "get_variables", {"variables_reference": saved_handle}, {"data": ["current"]}),
+              *tool(4, "continue_execution", {}, {"state": "stopped"}),
+              *tool(5, "get_variables", {"variables_reference": 84 if fault == "wrong-handle" else saved_handle}, refusal)]
+    save(output / name, {"origin": origin, "capture": {"command": [str(candidate.executable)],
+                                                      "exchanges": [], "frames": frames}})
+    common = {"member": name, "renderId": 1, "literal": literal, "messageIndex": 0,
+              "operandSources": {"variables_reference": {
+                  "replyId": 2, "path": ["structuredContent", "data", 0, "variablesReference"],
+              }}}
+    first = {**common, "callId": 3, "line": 2}
+    second = {**common, "callId": 5, "line": 2 if fault == "wrong-occurrence" else 4,
+              "refusal": "Stale variables reference"}
+    runtime = {"originals": {name: None}, "actual": {"promptUses": [first, second]}}
+    fresh = {"1": {"response": {"result": render}}}
+    catalog = {"tools": {"get_variables": {}}, "prompts": {}, "resources": {}}
+    archive = qualification.Originals(output, candidate, reference)
+    if fault is None:
+        uses = qualification.bind_prompt_uses(archive, "prompt:debug-mistakes", fresh, runtime, catalog)
+        assert [(use["line"], use["arguments"]["variables_reference"], use["refusal"]) for use in uses] == [
+            (2, saved_handle, None), (4, saved_handle, "Stale variables reference"),
+        ]
+    else:
+        expected = {"wrong-occurrence": "Repeated prompt occurrence", "stale-reported-success": "refusal differs",
+                    "wrong-handle": "Wrong literal argument variables_reference",
+                    "refused-origin": "operand source tool refused"}
+        with pytest.raises(ValueError, match=expected[fault]):
+            qualification.bind_prompt_uses(archive, "prompt:debug-mistakes", fresh, runtime, catalog)
