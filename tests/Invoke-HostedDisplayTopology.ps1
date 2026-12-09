@@ -1,27 +1,63 @@
-param([Parameter(Mandatory)] [ValidateSet('guest-publisher')] [string] $Mode)
+param(
+    [Parameter(Mandatory)] [ValidateSet('guest-publisher')] [string] $Mode,
+    [string] $LeaseId
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch' -or
-    $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $env:NCD031_RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $Mode -cne 'guest-publisher' -or
-    !(($env:GITHUB_JOB -ceq 'parity' -and $env:PARITY_CARD -ceq 'NCD-031' -and
-            $env:PARITY_MODE -cin @('owned-reads', 'qualification') -and
-            ($env:PARITY_MODE -cne 'qualification' -or $env:PARITY_JOB_ID -cmatch '^[1-9][0-9]*$') -and
-            $env:PARITY_POINTER_CASE -ceq 'physical-click' -and $env:PARITY_READ_PROFILE -ceq 'primary') -or
-        ($env:GITHUB_JOB -ceq 'raster-qualification' -and $env:PARITY_CARD -ceq 'NCD-036' -and
-        $env:PARITY_MODE -ceq 'qualification' -and $env:RASTER_JOB_ID -cmatch '^[1-9][0-9]*$' -and $env:RASTER_ROOT)) -or
-    $env:NCD031_DISPLAY_MODE -cne $Mode -or
+    $env:GITHUB_REPOSITORY -ne 'thebtf/netcoredbg-mcp' -or $Mode -cne 'guest-publisher' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or !$env:ImageOS -or !$env:RUNNER_TEMP -or
-    $env:GITHUB_RUN_ATTEMPT -cne '1')
+    $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+    !(($env:NCD031_RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:NCD031_DISPLAY_MODE -ceq $Mode -and
+            !$LeaseId -and
+            (($env:GITHUB_JOB -ceq 'parity' -and $env:PARITY_CARD -ceq 'NCD-031' -and
+                $env:PARITY_MODE -cin @('owned-reads', 'qualification') -and
+                ($env:PARITY_MODE -cne 'qualification' -or $env:PARITY_JOB_ID -cmatch '^[1-9][0-9]*$') -and
+                $env:PARITY_POINTER_CASE -ceq 'physical-click' -and $env:PARITY_READ_PROFILE -ceq 'primary') -or
+            ($env:GITHUB_JOB -ceq 'raster-qualification' -and $env:PARITY_CARD -ceq 'NCD-036' -and
+            $env:PARITY_MODE -ceq 'qualification' -and $env:RASTER_JOB_ID -cmatch '^[1-9][0-9]*$' -and $env:RASTER_ROOT))) -or
+        ($env:GITHUB_JOB -ceq 'parity' -and $env:PARITY_CARD -ceq 'NCD-006' -and
+        $env:PARITY_MODE -ceq 'qualification' -and $env:PARITY_DISPATCH_MODE -ceq 'qualification' -and
+        $env:PARITY_INSTALL_PLATFORM -ceq 'windows-x64' -and $env:PARITY_READ_PROFILE -ceq 'both' -and
+        $env:RUNNER_ENVIRONMENT -ceq 'github-hosted' -and $env:ImageOS -ceq 'win25' -and
+        $env:RUNNER_OS -ceq 'Windows' -and $env:RUNNER_ARCH -ceq 'X64' -and
+        $LeaseId -cmatch '\A[a-f0-9]{32}\z' -and $env:GITHUB_SHA -cmatch '\A[a-f0-9]{40}\z' -and
+        $env:PARITY_JOB_ID -cmatch '\A[1-9][0-9]*\z' -and $env:GITHUB_RUN_ID -cmatch '\A[1-9][0-9]*\z' -and
+        $env:PARITY_SCRATCH -and [IO.Path]::IsPathFullyQualified($env:PARITY_SCRATCH) -and
+        [IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP) -and
+        [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($env:PARITY_SCRATCH)) -eq
+        [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP "native-replacement-$env:GITHUB_RUN_ID-1")))))
 {
     throw 'NO_TOPOLOGY: this operation requires the disposable hosted Windows x64 job.'
 }
 
+$integrated = $env:PARITY_CARD -ceq 'NCD-006'
 $raster = $env:GITHUB_JOB -ceq 'raster-qualification'
-$observedStatus = if ($raster) { 'INSTALLED_RASTER_OBSERVED' } else { 'INSTALLED_CLICK_OBSERVED' }
+$observedStatus = if ($integrated)
+{ 'DISPLAY_LIFETIME_COMPLETED' } elseif ($raster)
+{ 'INSTALLED_RASTER_OBSERVED' } else
+{ 'INSTALLED_CLICK_OBSERVED' }
+$runnerEnvironment = $env:NCD031_RUNNER_ENVIRONMENT
 $evidencePath = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
+if ($integrated)
+{
+    $runnerEnvironment = $env:RUNNER_ENVIRONMENT
+    $displayRoot = Join-Path $env:PARITY_SCRATCH 'hosted-display'
+    foreach ($path in @($env:PARITY_SCRATCH, $displayRoot))
+    {
+        $directory = Get-Item -LiteralPath $path -Force
+        if (!$directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint))
+        { throw 'NO_TOPOLOGY: the integrated display scratch must be an owned directory.' }
+    }
+    $evidencePath = Join-Path $displayRoot 'display-topology.json'
+    $readyPath = Join-Path $displayRoot 'ready.json'
+    $releasePath = Join-Path $displayRoot 'release.json'
+    if ((Test-Path -LiteralPath $evidencePath) -or (Test-Path -LiteralPath $readyPath))
+    { throw 'NO_TOPOLOGY: the integrated display scratch already contains a controller receipt.' }
+    [IO.File]::Open((Join-Path $displayRoot 'controller.lock'), [IO.FileMode]::CreateNew).Dispose()
+}
 $cleanupStarted = $false
 $evidence = [ordered]@{
     status = 'NO_TOPOLOGY'
@@ -29,11 +65,15 @@ $evidence = [ordered]@{
     mode = $Mode
     stages = [Collections.Generic.List[object]]::new()
     runner = [ordered]@{
-        name = $env:RUNNER_NAME; environment = $env:NCD031_RUNNER_ENVIRONMENT; image = $env:ImageOS
+        name = $env:RUNNER_NAME; environment = $runnerEnvironment; image = $env:ImageOS
         imageVersion = $env:ImageVersion; os = [Runtime.InteropServices.RuntimeInformation]::OSDescription
         architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
         session = $null; sha = $env:GITHUB_SHA; runId = $env:GITHUB_RUN_ID
-        attempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB; jobId = $(if ($raster) { $env:RASTER_JOB_ID } else { $env:PARITY_JOB_ID })
+        attempt = $env:GITHUB_RUN_ATTEMPT; job = $env:GITHUB_JOB; jobId = $(if ($raster)
+            { $env:RASTER_JOB_ID
+            } else
+            { $env:PARITY_JOB_ID
+            })
     }
     archive = [ordered]@{ version = '26.12.3'; assetId = 825458097; sha256 = $null; signatures = @() }
     pnp = [ordered]@{
@@ -54,6 +94,50 @@ $evidence = [ordered]@{
     cleanup = [ordered]@{ status = 'pending'; errors = @() }
 }
 
+if ($integrated)
+{
+    $evidence.lifetime = [ordered]@{
+        identity = [ordered]@{
+            leaseId = $LeaseId; controllerPid = [string]$PID; sha = $env:GITHUB_SHA
+            runId = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT; jobId = $env:PARITY_JOB_ID
+        }
+        pair = @(); release = $null; afterRelease = @()
+    }
+}
+
+function Read-LiveDisplayRelease([string] $Json, $Identity)
+{
+    $message = ConvertFrom-Json -InputObject $Json -AsHashtable -NoEnumerate
+    if ($message -isnot [Collections.IDictionary] -or $message.Count -ne 2 -or
+        $message.identity -isnot [Collections.IDictionary] -or $message.identity.Count -ne $Identity.Count)
+    { throw 'Malformed display release signal.' }
+    foreach ($key in $Identity.Keys)
+    {
+        if ($message.identity[$key] -isnot [string] -or $message.identity[$key] -cne $Identity[$key])
+        { throw 'The display release signal belongs to another controller or run.' }
+    }
+    if ($message.state -isnot [string] -or $message.state -cnotin @('completed', 'aborted'))
+    { throw 'Invalid display release state.' }
+    return $message.state
+}
+
+function Wait-LiveDisplayRelease
+{
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.Elapsed.TotalMinutes -lt 12)
+    {
+        if (Test-Path -LiteralPath $releasePath)
+        {
+            $signal = Get-Item -LiteralPath $releasePath -Force
+            if ($signal.PSIsContainer -or ($signal.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $signal.Length -gt 4096)
+            { throw 'Invalid file for the display release signal.' }
+            return Read-LiveDisplayRelease ([IO.File]::ReadAllText($releasePath)) $evidence.lifetime.identity
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'The caller did not release the owned display before its deadline.'
+}
+
 function Save-Evidence
 {
     # Step cancellation must leave the last complete JSON checkpoint readable.
@@ -72,7 +156,9 @@ function Write-Stage([string] $Name, [string] $State, $Detail)
         Save-Evidence
     } catch
     {
-        if (!$cleanupStarted) { throw }
+        if (!$cleanupStarted)
+        { throw
+        }
         $evidence.cleanup.errors += "Receipt write failed ($Name / ${State}): $($_.Exception.Message)"
     }
 }
@@ -138,18 +224,24 @@ function Retire-OwnedDisplay($Device, $Pnp, $Cleanup, [scriptblock] $IsAbsent)
         $Cleanup.setupSetCloseError = $_.Exception.GetBaseException().Message
         $Cleanup.errors += "Closing the owned SetupAPI device list failed: $($Cleanup.setupSetCloseError)"
     }
-    Write-Stage 'device.close-setup-set' $(if ($Cleanup.setupSetCloseError) { 'failed' } else { 'completed' })
+    Write-Stage 'device.close-setup-set' $(if ($Cleanup.setupSetCloseError)
+        { 'failed'
+        } else
+        { 'completed'
+        })
     $instanceId = $Pnp.instanceId
     $Cleanup.deviceRemoveState = 'not-attempted'
     if (!(& $IsAbsent $instanceId))
     {
         if ($Pnp.registerState -ne 'registered')
-        { throw 'Registration ownership is unknown; the exact root instance will not be removed.' }
+        { throw 'Registration ownership is unknown; the exact root instance will not be removed.'
+        }
         $Cleanup.deviceRemoveState = 'unknown'
         Write-Stage 'device.remove-exact-root' 'unknown' $instanceId
         $Cleanup.removeDevice = Invoke-Pnp 'device.remove' @('/remove-device', $instanceId)
         if ($Cleanup.removeDevice.state -eq 'unknown')
-        { throw 'The exact device removal outcome is unknown.' }
+        { throw 'The exact device removal outcome is unknown.'
+        }
         $Cleanup.deviceRemoveState = 'exited'
     }
     $deadline = [Diagnostics.Stopwatch]::StartNew()
@@ -157,10 +249,12 @@ function Retire-OwnedDisplay($Device, $Pnp, $Cleanup, [scriptblock] $IsAbsent)
     {
         $Cleanup.deviceAbsent = & $IsAbsent $instanceId
         if (!$Cleanup.deviceAbsent)
-        { Start-Sleep -Milliseconds 500 }
+        { Start-Sleep -Milliseconds 500
+        }
     } until ($Cleanup.deviceAbsent -or $deadline.Elapsed.TotalSeconds -ge 8)
     if (!$Cleanup.deviceAbsent)
-    { throw 'The exact device instance remains registered, including phantom devices.' }
+    { throw 'The exact device instance remains registered, including phantom devices.'
+    }
     Write-Stage 'device.verify-absent' 'absent' $instanceId
     return $true
 }
@@ -556,6 +650,8 @@ function Get-LayoutKey([object[]] $Inventory)
     if ($null -ne $evidence.before[0].Dpi)
     { $fields += 'Dpi'
     }
+    if ($integrated)
+    { $fields += 'Interfaces' }
     ($Inventory | Sort-Object Name | Select-Object -Property $fields | ConvertTo-Json -Compress -AsArray)
 }
 
@@ -614,6 +710,11 @@ $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $stagingHelper = Join-Path $PSScriptRoot 'Invoke-HostedSetupApiStaging.ps1'
 $nonce = [Guid]::NewGuid().ToString('N')
 $scratch = Join-Path $env:RUNNER_TEMP "ncd-031-display-$nonce"
+if ($integrated)
+{
+    $nonce = $LeaseId
+    $scratch = Join-Path $displayRoot 'setup'
+}
 $config = 'C:\VirtualDisplayDriver'
 $ownedPaths = @{ configuration = $false; scratch = $false }
 $stagingAttempted = $false
@@ -885,11 +986,38 @@ try
     {
         $probeStatus = 'PARTIAL_TOPOLOGY'
         $evidence.reason = "The observed topology did not qualify: $($evidence.edid.admission)."
+    } elseif ($integrated)
+    {
+        $probeStatus = 'TOPOLOGY_ADMITTED'
+        $evidence.lifetime.pair = $pair
+        Invoke-Stage 'display.live' {
+            $ready = [ordered]@{ identity = $evidence.lifetime.identity; pair = $pair }
+            $ready | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$readyPath.pending" -Encoding utf8
+            [IO.File]::Move("$readyPath.pending", $readyPath)
+            $evidence.lifetime.release = Wait-LiveDisplayRelease
+            $afterRelease = @(Observe-Layout)
+            $evidence.lifetime.afterRelease = $afterRelease
+            $observedPair = @(Find-ExtendedPair $afterRelease)
+            if ((Test-ObservedHiDpi $evidence.before[0] $observedPair $afterRelease.Count) -cne 'ADMITTED' -or
+                (Get-LayoutKey $afterRelease) -cne (Get-LayoutKey $evidence.during))
+            { throw 'The owned live topology changed before the caller released it.' }
+        }
+        if ($evidence.lifetime.release -ceq 'aborted')
+        {
+            $probeStatus = 'DISPLAY_LIFETIME_ABORTED'
+            throw 'The caller aborted the live display observation.'
+        }
+        $probeStatus = $observedStatus
+        $evidence.reason = 'The caller completed its observation on the admitted display and the layout remained unchanged.'
     } else
     {
         $probeStatus = 'TOPOLOGY_ADMITTED'
         $evidence.reason = 'The new descriptor reached the offset monitor, its real HWND has different DPI, and the primary is unchanged.'
-        $stage = if ($raster) { 'raster.installed-capture' } else { 'pointer.installed-click' }
+        $stage = if ($raster)
+        { 'raster.installed-capture'
+        } else
+        { 'pointer.installed-click'
+        }
         Invoke-Stage $stage {
             $env:NCD031_LIVE_TOPOLOGY = ConvertTo-Json -InputObject $pair -Depth 5 -Compress
             try
