@@ -44,6 +44,36 @@ def scope_observations():
             observation(sibling, 4, editor.OWED), observation(hwnd, 6, []))
 
 
+@pytest.mark.parametrize('changed', [None, 'confirmed', 'wrong-owner', 'not-attempted', 'os-refusal', 'foreign', 'signed-input', 'owed-release'])
+def test_no_debt_requires_independent_restoration_not_activation_ack(changed):
+    original = scope_observations()[0]
+    before = deepcopy(original['keyboard'])
+    hwnd, pid = original['foreground'], original['pid']
+    reply = {'activated': changed == 'confirmed', 'hwnd': hwnd,
+             'target': {'hwnd': hwnd, 'expected_pid': pid, 'observed_pid': pid},
+             'foreground': {'hwnd': hwnd, 'pid': pid}, 'foreground_matches_target': True,
+             'activation_requested': True, 'activation_attempted': True, 'activation_api_result': True,
+             'stealth_mode': False}
+    if changed == 'wrong-owner':
+        reply['target']['observed_pid'] = pid + 1
+    elif changed == 'not-attempted':
+        reply.update(activation_attempted=False, activation_api_result=None)
+    elif changed == 'os-refusal':
+        reply['activation_api_result'] = False
+    elif changed == 'foreign':
+        original['foreground'] = int(before['sibling']['hwnd'])
+    elif changed == 'signed-input':
+        original['keyboard']['packets'].append({'signature': SIGNATURE})
+    elif changed == 'owed-release':
+        reply['scoped_key_release'] = {'released': False, 'unreleased_keys': ['ctrl']}
+    response = SimpleNamespace(error=None, body=reply)
+    if changed is None or changed == 'confirmed':
+        editor.check_focus_restored(response, before, original)
+    else:
+        with pytest.raises(ValueError, match='foreground restoration without debt'):
+            editor.check_focus_restored(response, before, original)
+
+
 @pytest.mark.parametrize('changed', ['early-up', 'forbidden-suffix', 'decoy-root', 'proxy-foreground', 'late-trigger', 'modified-text', 'foreign-packet', 'stuck'])
 def test_scope_loss_rejects_wrong_receiver_order_and_physical_cleanup(changed):
     baseline = deepcopy(scope_observations())

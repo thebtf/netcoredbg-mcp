@@ -57,11 +57,24 @@ def check_wrong_focus_refusal(refused, wrong, after):
 
 
 def check_focus_restored(brought, before, restored):
-    require(not brought.error and brought.body.get('activated') is True and restored['foreground'] == int(before['hwnd']) and
-            restored['pressed'] == [] and restored['keyboard']['packets'] == before['packets'] and
-            not restored['keyboard']['sibling']['packets'] and
-            all(restored['keyboard'][key] == before[key] for key in ('text', 'nextText')),
-            'foreground restoration without debt changed the input stream')
+    report = brought.body
+    hwnd, pid = int(before['hwnd']), restored['pid']
+    activated, api = report.get('activated'), report.get('activation_api_result')
+    require(not brought.error and report.get('activation_requested') is True and
+            report.get('activation_attempted') is True and type(api) is bool and
+            (activated is True or activated is False and api is True) and
+            report.get('hwnd') == hwnd and report.get('foreground_matches_target') is True and
+            report.get('target') == {'hwnd': hwnd, 'expected_pid': pid, 'observed_pid': pid} and
+            report.get('foreground') == {'hwnd': hwnd, 'pid': pid} and report.get('stealth_mode') is False and
+            'scoped_key_release' not in report,
+            'foreground restoration without debt did not report one request to the original window')
+    keyboard = restored['keyboard']
+    require(restored['foreground'] == hwnd and keyboard['hwnd'] == keyboard['foreground'] == before['hwnd'] and
+            restored['owners'] == [pid, pid] and restored['roots'] == [hwnd, int(before['sibling']['hwnd'])] and
+            keyboard['sibling']['hwnd'] == before['sibling']['hwnd'] and restored['pressed'] == [] and
+            keyboard['scopeLoss'] is None and keyboard['packets'] == before['packets'] and
+            not keyboard['sibling']['packets'] and all(keyboard[key] == before[key] for key in ('text', 'nextText')),
+            'foreground restoration without debt changed the recipient or input stream')
 
 
 def check_sibling(reply, before, after):
