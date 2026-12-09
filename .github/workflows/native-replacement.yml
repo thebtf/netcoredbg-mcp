@@ -2763,7 +2763,7 @@ jobs:
         if: inputs.scope == 'owned-held-modifiers-retire'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeHeldModifiersTests|FullyQualifiedName~NativeKeySequenceTests|FullyQualifiedName~NativeTextKeysTests|FullyQualifiedName~LegacyWindowStateContractTests.Foreground|FullyQualifiedName~LegacyWindowStateContractTests.Activation_PreparedWindowRequiresCompletedHandoff'
+          --filter 'FullyQualifiedName~NativeHeldModifiersTests|FullyQualifiedName~NativeKeySequenceTests|FullyQualifiedName~NativeTextKeysTests|FullyQualifiedName~LegacyWindowStateContractTests.Foreground|FullyQualifiedName~LegacyWindowStateContractTests.Activation_PreparedWindowRequiresCompletedHandoff|FullyQualifiedName~LegacyWindowStateContractTests.ScopedKeyReady_RequiresGuardedReleaseDebtBeforeCommit'
           -- RunConfiguration.TreatNoTestsAsError=true
       - name: Exercise theme recovery without a desktop
         if: inputs.scope == 'preflight' || inputs.scope == 'theme-effects'
