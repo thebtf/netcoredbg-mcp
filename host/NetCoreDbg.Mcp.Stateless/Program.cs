@@ -1794,7 +1794,7 @@ internal static partial class Program
                 }
                 if (name == AttachDebug)
                 {
-                    if (!NetCoreDbgSession.SupportsProcessBoundAttach) return LegacyError("Safe process-bound attach is unavailable on this platform.");
+                    if (!NetCoreDbgSession.SupportsAttach) return LegacyError("Safe process-bound attach is unavailable on this platform.");
                     if (!arguments.TryGetValue("process_id", out var requestedPid) || requestedPid.ValueKind != JsonValueKind.Number
                         || !requestedPid.TryGetInt32(out var processId) || processId <= 0) return LegacyError("Invalid process_id.");
                     if (string.IsNullOrWhiteSpace(_debuggerPath)) return LegacyError("Debugger is unavailable.");
@@ -6343,7 +6343,7 @@ internal static partial class Program
 
         private static string[] LegacyActions(string state) => state switch
         {
-            "idle" => NetCoreDbgSession.SupportsProcessBoundAttach ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
+            "idle" => NetCoreDbgSession.SupportsAttach ? ["start_debug", "attach_debug", "get_progress"] : ["start_debug", "get_progress"],
             "stopped" => ["get_debug_state", "get_threads", "get_call_stack", "get_scopes", "get_variables", "evaluate_expression", "step_over", "step_into", "step_out", "continue_execution", "get_progress", "apply_code_change", "get_output", "get_output_tail", "search_output", "stop_debug"],
             "running" => ReleasedActions(state),
             _ => ["get_debug_state", "get_output", "get_output_tail", "stop_debug"],
