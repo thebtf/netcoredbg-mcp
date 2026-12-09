@@ -573,7 +573,7 @@ def capture_negotiation(sides, adapter, output, profile, *, separate_workspace=F
     return records
 
 
-def capture_console_observers(platform, sides, adapter, checkout, work, output, retain):
+def capture_console_observers(platform, sides, adapter, checkout, work, output, retain, *, owner_observer=None):
     """Capture the staged assembler's own peers. No build/install of either product here."""
     fixture = work / "fixture"
     fixture.mkdir()
@@ -628,7 +628,8 @@ def capture_console_observers(platform, sides, adapter, checkout, work, output, 
         (evidence / "raw").mkdir(parents=True)
         mux_sides = {side: (peer, argv, stage / side) for side, (peer, argv, _) in sides.items()}
         capture_mux(platform, mux_sides, adapter, stage, evidence, active_checkout=checkout,
-                    other_client_stop=other_stop, retain=retain)
+                    other_client_stop=other_stop, retain=retain,
+                    owner_observer=None if other_stop else owner_observer)
 
 
 def run_owned(args, checkout, scratch, output):
@@ -887,7 +888,8 @@ def allocate_mux_root(platform, environ):
     return root
 
 
-def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None, other_client_stop=False, retain=None):
+def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
+                other_client_stop=False, retain=None, owner_observer=None):
     from .native_protocol_mux_transport import capture as capture_transport
 
     launch = {
@@ -925,7 +927,8 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
             try:
                 report = asyncio.run(capture_transport(
                     settings, Path(plan["executable"]),
-                    partial(mux_active.journey, prepared=prepared, other_stop=observation), raw, with_daemon=True,
+                    partial(mux_active.journey, prepared=prepared, other_stop=observation,
+                            owner_observer=owner_observer), raw, with_daemon=True,
                     record_commands=retain is not None,
                 ))
             except Exception:

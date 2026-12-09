@@ -1,7 +1,9 @@
 """Collect and replay the console MCP observations on the NCD-007 installed pair."""
 
+import asyncio
 from pathlib import Path
 
+from . import native_debugger_qualification_foreign as foreign
 from . import native_installed_pair as pair
 from . import native_protocol_content as content
 from . import native_protocol_content_runner as runner
@@ -19,6 +21,18 @@ def originals(evidence: Path, origin: dict) -> protocol.Originals:
         "Expected the NCD-007 qualification origin",
     )
     return protocol.Originals(evidence, origin)
+
+
+def replay_foreign(reference, candidate):
+    def recheck(record):
+        return asyncio.run(foreign.replay(record["wires"]["clients"], record["report"]["journey"]))
+
+    calls = candidate["report"]["journey"]["calls"]["b"]
+    requests = {
+        label: calls[label]["request"]
+        for label in ("foreign-scopes", "foreign-output", "foreign-delta")
+    }
+    return requests, recheck(reference), recheck(candidate)
 
 
 def replay(archive: protocol.Originals) -> dict:
@@ -41,8 +55,11 @@ def replay(archive: protocol.Originals) -> dict:
             )
         runtime_prompts[key] = result
     protocol.require_stale_uses(runtime_prompts["prompt:debug-mistakes"]["actual"]["promptUses"])
+    mux_members, _ = protocol.console_observers()["mux-receivers"]
+    stock_ownership = archive.paired_protocol(mux_members, replay_foreign)
     return {
         "protocol": protocol_report["observations"],
+        "stockOwnership": stock_ownership,
         "renders": renders,
         "runtimePrompts": runtime_prompts,
         "releasedUnresolved": released_unresolved,
@@ -65,7 +82,14 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path) -> dict:
         protocol.retain_original(output, name, prepared.origin, observation)
 
     runner.capture_console_observers(
-        prepared.origin["platform"], sides, prepared.adapter, checkout, work, diagnostics, keep
+        prepared.origin["platform"],
+        sides,
+        prepared.adapter,
+        checkout,
+        work,
+        diagnostics,
+        keep,
+        owner_observer=foreign.observe,
     )
     prompts.capture_console_prompts(
         checkout,
