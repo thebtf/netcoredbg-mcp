@@ -57,6 +57,15 @@ STAGES = (
 class SelectionOracle(Oracle):
     commands = (SAMPLE,)
 
+    async def sample(self):
+        seq = self.send(SAMPLE)
+        async with asyncio.timeout(8):
+            while True:
+                raw = read_observation(self.directory)
+                if isinstance(raw, dict) and raw.get('seq') == seq:
+                    return raw
+                await asyncio.sleep(.025)
+
 
 def hosted(scope=SCOPE):
     from .native_target_binding_consumer import require_runner
@@ -181,13 +190,7 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
 
     with DesktopWitness() as desktop:
         async def sample(label):
-            seq = oracle.send(SAMPLE)
-            async with asyncio.timeout(8):
-                while True:
-                    raw = read_observation(directory)
-                    if isinstance(raw, dict) and raw.get('seq') == seq:
-                        break
-                    await asyncio.sleep(.025)
+            raw = await oracle.sample()
             rows = []
             for row in raw['heldSelection']['rows']:
                 point = row['point']
@@ -300,8 +303,8 @@ async def terminal_hold(wire, fixture, directory, decoy_directory, framework, si
                 'the original is not the sole admitted key recipient')
         held = await call(wire, HOLD, {'modifiers': ['ctrl']})
         check_reply(STAGES[0], held, {})
-        await oracle.settled(SAMPLE, required=('main',), next_request=wire.next_id)
-        original = read_observation(directory)
+        original = await oracle.sample()
+        witness_log(directory, 'held-before-exit', original, next_request=wire.next_id)
         require(receiver_id(original) == (bound['pid'], bound['started'], str(hwnd)) and
                 transitions(original['keyboard']['packets'], str(hwnd)) == [(0x11, 0x1D, False, True)] and
                 pressed(desktop) == list(CTRL), 'the original did not receive exactly one Ctrl down')
@@ -311,6 +314,7 @@ async def terminal_hold(wire, fixture, directory, decoy_directory, framework, si
 
 
 async def retire_original(wire, directory, decoy_directory, original):
+    import _winapi
     import psutil
 
     decoy = DecoyOracle(decoy_directory)
@@ -325,8 +329,16 @@ async def retire_original(wire, directory, decoy_directory, original):
             'refusing to close an unverified process lifetime')
     oracle = Oracle(directory)
     oracle.sequence = original['seq']
-    sequence = oracle.send('exit')
-    code = await asyncio.to_thread(process.wait, timeout=10)
+    process_handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, pid)
+    try:
+        require(process.is_running() and psutil.Process(pid).create_time() == started,
+                'the original process changed before the exit command')
+        sequence = oracle.send('exit')
+        require(await asyncio.to_thread(_winapi.WaitForSingleObject, process_handle, 10000) == _winapi.WAIT_OBJECT_0,
+                'the original process did not signal exit')
+        code = _winapi.GetExitCodeProcess(process_handle)
+    finally:
+        _winapi.CloseHandle(process_handle)
     with DesktopWitness() as desktop:
         require(code == 0 and desktop.owner(int(handle)) != pid and desktop.foreground() != int(handle),
                 'the original receiver did not naturally exit before stop_debug')
