@@ -113,6 +113,41 @@ def test_replay_binds_fallback_refusal_to_actual_request_receiver_and_cleanup(tm
         replay()
 
 
+@pytest.mark.parametrize("defect", [None, "missing", "wrong-birth", "wrong-image"])
+def test_restarted_write_receiver_must_match_its_own_inventory_entry(tmp_path, stamp, monkeypatch, defect):
+    from . import native_ui_text_clipboard_qualification as qualification
+
+    key, stage = "native-fallback-launch", tmp_path / "writes"
+    stage.mkdir()
+    image = stamp["runtime"]["path"]
+    owner = {"image": image, "sample": {"pid": 320, "processStartTicks": "621355968100000000"}}
+    restarted = {"pid": 321, "processStartTicks": "621355968200000000"}
+    observed = [{"pid": 61, "image": stamp["profiles"]["fallback"]["entry"], "birth": 5},
+                {"pid": 500, "image": stamp["debugger"], "birth": 6},
+                {"pid": 320, "image": image, "birth": 10}]
+    if defect != "missing":
+        observed.append({"pid": 321, "image": stamp["debugger"] if defect == "wrong-image" else image,
+                         "birth": 21 if defect == "wrong-birth" else 20})
+    records = {"restart": {"request": {"requestId": 4}, "after": {"after": restarted}}}
+    peer = {"pid": 61, "exit_code": 0, "forced": False, "remaining_observed_processes": 0}
+    rows = [{"initialize": {"protocolVersion": qualification.PROTOCOL}}, {"schemas": []},
+            {"exitedReceiver": {"pid": 321, "birth": restarted["processStartTicks"]}}]
+    (stage / f"{key}.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    (stage / f"{key}-fields.json").write_text("{}", encoding="utf-8")
+    (stage / f"{key}-exit.json").write_text(json.dumps({"peer": peer, "attached": None}), encoding="utf-8")
+    monkeypatch.setattr(qualification, "provider_schemas", lambda *_: {})
+    monkeypatch.setattr(qualification, "_replay_transport", lambda *_, **_kwargs: {4: 4})
+    monkeypatch.setattr(qualification, "_replay_receiver", lambda *_: (owner, 1, 8))
+    monkeypatch.setattr(qualification, "text", lambda *_: (records, {"processes": {"observed": observed}}))
+    args = (tmp_path, "writes", key, "launch", "native", "fallback", stamp, None)
+    if defect is None:
+        events, _ = _replay_cell(*args)
+        assert events["restart"]["after"]["after"] == restarted
+    else:
+        with pytest.raises(ValueError, match="restart receiver not owned"):
+            _replay_cell(*args)
+
+
 @pytest.mark.parametrize("defect", [None, "missing", "foreign", "alternate-operation"])
 def test_maintained_attach_replays_confirmed_retirement_with_the_original_write_refusal(defect):
     from .native_provider_fields import FIELD, MODE

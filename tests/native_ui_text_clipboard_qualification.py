@@ -239,7 +239,7 @@ def _replay_receiver(rows, facts, events, key, stage, lifecycle, stamp, session)
     return owner, owner_index, stop
 
 
-def _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, processes):
+def _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, processes, replacement):
     outcome = load(group / f"{key}-exit.json")
     peer = outcome["peer"]
     require(exited_cleanly(peer) and "retirementFailure" not in peer and "journeyFailure" not in peer,
@@ -257,14 +257,18 @@ def _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, processe
     image = PureWindowsPath(owner["image"])
     fixture = PureWindowsPath(stamp["fixture"]["exe"])
     if lifecycle == "launch":
-        observed = [row for row in inventory
-                    if row["pid"] == pid and PureWindowsPath(row["image"]) == image]
-        birth = observed[0].get("birth") if len(observed) == 1 else None
-        ticks = int(owner["sample"]["processStartTicks"]) - 621355968000000000
-        require(outcome["attached"] is None and image in (fixture, PureWindowsPath(stamp["runtime"]["path"]))
-                and type(birth) in (int, float) and math.isfinite(birth) and birth > 0
-                and abs(round(birth * 10_000_000) - ticks) <= math.ceil(2 * math.ulp(birth) * 10_000_000),
+        require(outcome["attached"] is None and image in (fixture, PureWindowsPath(stamp["runtime"]["path"])),
                 f"launch receiver not owned by installed peer: {key}")
+        incarnations = [("launch", owner["sample"])]
+        if replacement is not None:
+            incarnations.append(("restart", replacement))
+        for label, sample in incarnations:
+            ticks = int(sample["processStartTicks"]) - 621355968000000000
+            matches = [row for row in inventory if row["pid"] == sample["pid"]
+                       and PureWindowsPath(row["image"]) == image
+                       and type(birth := row.get("birth")) in (int, float) and math.isfinite(birth) and birth > 0
+                       and abs(round(birth * 10_000_000) - ticks) <= math.ceil(2 * math.ulp(birth) * 10_000_000)]
+            require(len(matches) == 1, f"{label} receiver not owned by installed peer: {key}")
     else:
         require(image == fixture and outcome["attached"] == {"pid": pid, "exitCode": 0}
                 and not any(row["pid"] == pid for row in inventory), f"external receiver did not exit cleanly after EOF: {key}")
@@ -295,7 +299,9 @@ def _replay_cell(raw, stage, key, lifecycle, side, profile, stamp, session):
     else:
         events, lifetime = text(group, key, rows, facts)
     owner, first, stop = _replay_receiver(rows, facts, events, key, stage, lifecycle, stamp, session)
-    _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, lifetime["processes"])
+    restart = events.get("restart")
+    _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, lifetime["processes"],
+                    restart["after"]["after"] if restart is not None else None)
     if lifecycle == "attach":
         _require_passive_detach(rows[stop + 2:], stage, key, lifetime)
     else:

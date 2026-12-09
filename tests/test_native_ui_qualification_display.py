@@ -256,6 +256,91 @@ def test_expiring_display_cancels_capture_before_aborting_the_lease(hosted_data,
     assert controller.release == {"identity": IDENTITY, "state": "aborted"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["read", "wait", "timeout"])
+async def test_installed_raster_drains_and_checks_inventory_even_if_capture_is_cancelled(tmp_path, monkeypatch, phase):
+    from . import native_raster_qualification as raster
+
+    receiving, finish = asyncio.Event(), asyncio.Event()
+    observed = []
+
+    class Child:
+        pid = 62
+
+    child = Child()
+
+    async def blocked(stage):
+        if stage == phase:
+            receiving.set()
+            await finish.wait()
+
+    class Peer:
+        pid = 61
+        returncode = None
+
+        def __init__(self):
+            self.stdin = SimpleNamespace(close=lambda: observed.append("eof"))
+            self.stdout = SimpleNamespace(read=self.read)
+
+        async def read(self):
+            if phase == "timeout":
+                raise TimeoutError("stdout did not drain")
+            await blocked("read")
+            return b""
+
+        async def wait(self):
+            await blocked("wait")
+            if self.returncode is None:
+                self.returncode = 0
+            return self.returncode
+
+        def kill(self):
+            observed.append("killed")
+            self.returncode = 1
+
+    async def spawn(*_, **_kwargs):
+        return Peer()
+
+    async def scenario(*_):
+        return None
+
+    def wait_children(processes, *, timeout):
+        assert [process.pid for process in processes] == [62]
+        observed.append("checked child")
+        return processes, []
+
+    monkeypatch.setattr(raster.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(raster.subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    monkeypatch.setattr(raster.psutil, "Process", lambda _pid: SimpleNamespace(children=lambda **_: [child]))
+    monkeypatch.setattr(raster.psutil, "wait_procs", wait_children)
+    monkeypatch.setattr(raster, "bundle_processes", lambda _: [])
+
+    def check_watched(_):
+        observed.append("checked installed images")
+        return []
+
+    monkeypatch.setattr(raster.stock_observer, "bundle_processes", check_watched)
+    monkeypatch.setattr(raster, "scenario", scenario)
+    monkeypatch.setattr(raster.pair, "environment", lambda *_: {})
+    output = tmp_path / "evidence"
+    task = asyncio.create_task(raster.observe(tmp_path / "peer.exe", tmp_path / "bridge.exe", tmp_path / "debugger.exe",
+                                              tmp_path / "fixture.dll", tmp_path / "scratch", output, {}))
+    if phase == "timeout":
+        with pytest.raises(TimeoutError, match="stdout did not drain"):
+            await task
+        assert observed == ["eof", "killed", "checked child", "checked installed images"]
+    else:
+        await asyncio.wait_for(receiving.wait(), 1)
+        task.cancel()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await task
+        assert cancelled.value.__cause__ is None
+        assert observed == ["eof", "checked child", "checked installed images"]
+    assert (output / "frames.json").is_file()
+    assert not (output / "summary.json").exists()
+
+
 def test_display_never_starts_a_cell_without_its_cleanup_budget(hosted_data, monkeypatch):
     prepared, output, controller = hosted_data
     monkeypatch.setattr(display, "_CLEANUP_RESERVE_SECONDS", 501)

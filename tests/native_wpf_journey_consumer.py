@@ -45,6 +45,47 @@ IGNORED_SCREENSHOT_DEFAULT_WIDTH = 173
 ADMISSION_QUALITY = 42
 
 
+async def drain_owned_raster_peer(host, seen, watched):
+    async def drain():
+        host.stdin.close()
+        try:
+            async with asyncio.timeout(20):
+                tail = await host.stdout.read()
+                await host.wait()
+        except TimeoutError:
+            if host.returncode is None:
+                try:
+                    host.kill()
+                except ProcessLookupError:
+                    pass
+            async with asyncio.timeout(10):
+                await host.wait()
+            raise
+        finally:
+            _, alive = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=10)
+            require(not alive and not bundle_processes(watched), "owned raster processes survived peer retirement")
+        require(host.returncode == 0 and not tail, "installed raster peer did not drain naturally")
+        return tail, alive
+
+    cleanup = asyncio.create_task(drain())
+    cancellation = None
+    while True:
+        try:
+            result = await asyncio.shield(cleanup)
+            break
+        except asyncio.CancelledError as error:
+            if cleanup.cancelled():
+                raise
+            cancellation = error
+        except Exception as error:
+            if cancellation is not None:
+                raise cancellation from error
+            raise
+    if cancellation is not None:
+        raise cancellation
+    return result
+
+
 async def tool_call(wire: Wire, tool: str, **args) -> dict:
     return await wire.request("tools/call", {"name": tool, "arguments": args})
 
@@ -1466,21 +1507,7 @@ async def qualify(args: argparse.Namespace, *, prompt_linked=False) -> dict:
                 sha = await fixture_journey(Wire(host, frames=frames), parent, args, root, seen, captures,
                                             prompt_linked=prompt_linked)
         finally:
-            host.stdin.close()
-            try:
-                async with asyncio.timeout(20):
-                    tail = await host.stdout.read()
-                    await host.wait()
-                require(not tail, "unclaimed data on MCP stdout after stdin EOF")
-            except TimeoutError:
-                host.kill()
-                await host.wait()
-                raise
-        _, alive = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=10)
-        require(
-            host.returncode == 0 and not alive and not bundle_processes(watched),
-            "owned process cleanup incomplete",
-        )
+            tail, alive = await drain_owned_raster_peer(host, seen, watched)
         require(
             not any(artifacts.rglob("*")) and not any(root.rglob("*.png")),
             "unexpected capture files",

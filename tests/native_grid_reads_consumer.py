@@ -267,13 +267,15 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, incl
             require(blocked.get("reason") == "grid row is not visible" and blocked.get("action_skipped") is True,
                     f"{action}: expected an offscreen refusal without reveal: {blocked}")
 
+    after = await oracle.sample(bound, wire, "after-grid-reads")
+    require(before == after, "the owned virtual Grid container or selection changed")
+    last = await call(wire, TOOL, {"action": "selected_rows", **SELECTOR, "columns": ["Label"]})
+    terminal = await oracle.sample(bound, wire, "after-final-selection")
     foreign_after = await decoy.bracket()
     witness_log(decoy_dir, "after-grid-reads", foreign_after[1], next_request=wire.next_id)
     require_fresh_pair(foreign_before, foreign_after, bound)
     require(grid_sample(foreign_after[1]) == grid_sample(foreign_before[1]), "the foreign Grid changed")
-    after = await oracle.sample(bound, wire, "after-grid-reads")
-    require(before == after, "the owned virtual Grid container or selection changed")
-    last = await call(wire, TOOL, {"action": "selected_rows", **SELECTOR, "columns": ["Label"]})
+    require(terminal == after, "the final selected_rows changed the owned Grid")
     require(selected_row(action_body(last, "selected_rows", "selected_rows")) == chosen, "the preselected fixture row changed")
     recorder.record("ui_grid/no-effect", "Owned and foreign Grid selection and realization stayed unchanged",
                     {"selected": chosen, "virtual_target_realized": False}, [last])

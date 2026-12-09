@@ -355,15 +355,34 @@ def install_cell(root, stamp, stage, side, *, prepared=False):
 
 
 def replay_grid_effects(stage, calls, receiver, decoy):
-    foreign = [row["observation"] for row in decoy]
-    decoy_grid = realize.grid_sample(foreign[0])
-    require(len(foreign) >= 2 and all(a["seq"] < b["seq"] for a, b in zip(foreign, foreign[1:]))
-            and all(realize.grid_sample(row) == decoy_grid for row in foreign), "the independent decoy Grid changed")
+    def check_decoy(expected):
+        require(tuple((row["label"], row["nextRequest"]) for row in decoy) == expected,
+                "independent decoy Grid request brackets are missing or out of order")
+        foreign = [row["observation"] for row in decoy]
+        decoy_grid = realize.grid_sample(foreign[0])
+        require(all(a["seq"] < b["seq"] for a, b in zip(foreign, foreign[1:]))
+                and all(realize.grid_sample(row) == decoy_grid for row in foreign), "the independent decoy Grid changed")
+
+    if stage != "reads":
+        check_decoy({
+            "realize": (("before-realization", 5), ("after-realization", 6), ("after-boundaries", 10)),
+            "options": (("options:before", 5), ("options:after", 9)),
+            "range": (("range:foreign-before", 5), ("range:foreign-after", 6), ("range:foreign-terminal", 7)),
+            "rows": (("rows:foreign-before", 5), ("rows:foreign-after", 9)),
+        }[stage])
+
+    seq = 0
 
     def sample(label, request):
-        witness, = (row for row in receiver if row["label"] == label)
-        require(witness["nextRequest"] == request, f"{label}: missing original Grid request bracket")
-        return realize.grid_sample(witness["observation"])
+        nonlocal seq
+        matches = [row for row in receiver if row["label"] == label]
+        require(len(matches) == 1 and matches[0]["nextRequest"] == request,
+                f"{label}: missing original Grid request bracket")
+        observation = matches[0]["observation"]
+        require(type(observation["seq"]) is int and observation["seq"] > seq,
+                f"{label}: Grid request bracket was not freshly observed")
+        seq = observation["seq"]
+        return realize.grid_sample(observation)
 
     if stage == "realize":
         before = sample("before-realization", 5)
@@ -379,11 +398,13 @@ def replay_grid_effects(stage, calls, receiver, decoy):
                     and sample("after-" + label, reply.request["id"] + 1) == after,
                     "a realization refusal changed the owned receiver")
     elif stage == "reads":
-        last, = (row["nextRequest"] for row in receiver if row["label"] == "after-grid-reads")
-        before, after = sample("before-grid-reads", 5), sample("after-grid-reads", last)
-        require(before == after and before["target"]["containerId"] is None,
+        last_read = max(ident for ident, pair in calls.items() if pair["request"]["params"]["name"] == reads.TOOL)
+        check_decoy((("before-grid-reads", 5), ("after-grid-reads", last_read + 1)))
+        before, after = sample("before-grid-reads", 5), sample("after-grid-reads", last_read)
+        terminal = sample("after-final-selection", last_read + 1)
+        require(before == after == terminal and before["target"]["containerId"] is None,
                 "Grid reads changed selection or realization")
-        last_rows = reads.selected_row(reads.action_body(as_call(calls[last]), "selected_rows", "selected_rows"))
+        last_rows = reads.selected_row(reads.action_body(as_call(calls[last_read]), "selected_rows", "selected_rows"))
         first_rows = reads.selected_row(reads.action_body(as_call(calls[11]), "selected_rows", "selected_rows"))
         check_equal(last_rows, first_rows, "the original Grid selection after the read journey")
     elif stage == "options":

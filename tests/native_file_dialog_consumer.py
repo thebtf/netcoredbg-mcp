@@ -434,6 +434,7 @@ async def released_journey(wire, fixture, oracle_dir, decoy_dir, framework, side
     decoy = DialogOracle(decoy_dir, "decoy", foreign["pid"], foreign["handle"])
     decoy.birth = foreign["processStartTicks"]
     decoy_state = await decoy.command(wire, "open-file-dialog", "open", "decoy:live")
+    primary_error = None
     try:
         started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
             "env": {**PROFILE, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle_dir)},
@@ -454,7 +455,9 @@ async def released_journey(wire, fixture, oracle_dir, decoy_dir, framework, side
             require_unaccepted_close(opened, retired)
             decoy_before = await decoy.command(wire, "sample-file-dialog", "open", "closed:decoy-before")
             answer = await call(wire, TOOL, {"path": opened["expectedPath"]})
-            decoy_state = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), "closed:decoy-after")
+            decoy_state = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), "closed:decoy-after",
+                                              retain_receiver_error=True)
+            require(not decoy_state.get("error"), f"released call affected the decoy picker: {decoy_state}")
             terminal = await own.command(wire, "sample-file-dialog", "closed", "closed:after")
             released_closed(answer, opened, retired, terminal, decoy_before, decoy_state)
         else:
@@ -465,7 +468,9 @@ async def released_journey(wire, fixture, oracle_dir, decoy_dir, framework, side
                 require(before["expectedPath"] == path, "released picker must use its disposable path")
                 decoy_before = await decoy.command(wire, "sample-file-dialog", "open", kind + ":decoy-before")
                 answer = await call(wire, TOOL, {"path": path, **({"accept_button": "Save"} if kind == "save" else {})})
-                decoy_state = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), kind + ":decoy-after")
+                decoy_state = await decoy.command(wire, "sample-file-dialog", ("open", "closed"), kind + ":decoy-after",
+                                                  retain_receiver_error=True)
+                require(not decoy_state.get("error"), f"released call affected the decoy picker: {decoy_state}")
                 after = await own.command(wire, "sample-file-dialog", ("open", "closed"), kind + ":after",
                                           retain_receiver_error=True)
                 outcome = released_submission(kind, answer, before, after, decoy_before, decoy_state)
@@ -477,9 +482,17 @@ async def released_journey(wire, fixture, oracle_dir, decoy_dir, framework, side
                     require(Path(path).is_file() == (outcome == "preserved"), "unexpected released Save file effect")
                     if outcome == "preserved":
                         require(Path(path).read_bytes() == FILES[kind][2].encode(), "wrong released Save marker")
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
         if decoy_state["phase"] == "open":
-            await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
+            try:
+                await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
+            except Exception as cleanup_error:
+                if primary_error is None:
+                    raise
+                primary_error.add_note(f"Released decoy cleanup failed: {cleanup_error}")
     return Recorder(framework, side)
 
 

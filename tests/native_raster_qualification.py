@@ -342,26 +342,13 @@ async def observe(entry, bridge, adapter, fixture, root, output, identity, *, re
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, limit=8 * 1024 * 1024,
             creationflags=subprocess.CREATE_NO_WINDOW)
         process = psutil.Process(host.pid)
-        children = set()
         try:
             async with asyncio.timeout(150):
                 await scenario(Wire(host, frames=frames), process, fixture, adapter, root, output, artifacts, rows,
                                reference, trace, display)
         finally:
             try:
-                children.update(process.children(recursive=True))
-                host.stdin.close()
-                try:
-                    async with asyncio.timeout(20):
-                        tail = await host.stdout.read()
-                        await host.wait()
-                except TimeoutError:
-                    host.kill()
-                    await host.wait()
-                    raise
-                _, alive = await asyncio.to_thread(psutil.wait_procs, list(children), timeout=10)
-                require(host.returncode == 0 and not tail and not alive and not bundle_processes(watched),
-                        "installed peer did not drain naturally")
+                tail, alive = await stock_observer.drain_owned_raster_peer(host, process.children(recursive=True), watched)
             finally:
                 pair.save(output / "frames.json", frames)
                 pair.save(output / "captures.json", rows)
