@@ -70,8 +70,10 @@ internal static class NativeScopedKeys
         var anchor = new IntPtr((long)request["hwnd"]!);
         var hwnd = new IntPtr(handle);
         var initialForeground = GetForegroundWindow();
-        bool Owned() => NativeUiInvokeCommand.IsTargetCurrent(retained, birth, anchor) &&
-            ElementCommands.GetWindowThreadProcessId(hwnd, out var owner) != 0 && owner == (uint)pid;
+        var thread = ElementCommands.GetWindowThreadProcessId(hwnd, out _);
+        bool Pinned() => thread != 0 && NativeUiInvokeCommand.IsProcessWindowCurrent(retained, birth, hwnd) &&
+            ElementCommands.GetWindowThreadProcessId(hwnd, out var owner) == thread && owner == (uint)pid;
+        bool Owned() => Pinned() && NativeUiInvokeCommand.IsTargetCurrent(retained, birth, anchor);
         bool InWindow(AutomationElement element, AutomationElement root, NativeRootBoundary boundary) =>
             ScopedDiscoveryXPath.WithinRoot(element, root, pid, node => !boundary.IsContentOfRoot(node));
         AutomationElement Root()
@@ -122,8 +124,10 @@ internal static class NativeScopedKeys
         var initialFocus = initialForeground == hwnd && automation.FocusedElement() is { } focusedAtPrepare &&
             InWindow(focusedAtPrepare, original, preparedBoundary)
             ? Id(focusedAtPrepare) : null;
-        await send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = targetId?.DeepClone() });
-        if (await read() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
+        await send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = targetId?.DeepClone(),
+            [ScopedKeyGrammar.CapabilityField] = ScopedKeyGrammar.GuardedReleaseDebt });
+        if (await read() is not { Count: 4 } commit || (string?)commit["operation"] != "commit_window_state" ||
+            (string?)commit[ScopedKeyGrammar.CapabilityField] != ScopedKeyGrammar.GuardedReleaseDebt ||
             !JsonNode.DeepEquals(window, commit["window"]) || !JsonNode.DeepEquals(targetId, commit["elementRuntimeId"])) return;
 
         using var cancelled = new CancellationTokenSource();
@@ -131,11 +135,24 @@ internal static class NativeScopedKeys
         var token = cancelled.Token;
         var focus = new JsonObject { ["focused"] = false, ["foreground_verified"] = false, ["target_focus_verified"] = false,
             ["method"] = target.Equals(original) ? "Window.Focus" : "UIA.Focus" };
-        var accepted = new List<Key>();
-        var owed = new List<Key>();
-        var failures = new JsonArray();
-        string? reason = null;
-        bool QuickCheck() => !token.IsCancellationRequested && Owned() && GetForegroundWindow() == hwnd;
+        var releaseAuthorityLost = false;
+        bool WindowInForeground()
+        {
+            if (!releaseAuthorityLost && (!Pinned() || GetForegroundWindow() != hwnd)) releaseAuthorityLost = true;
+            return !releaseAuthorityLost;
+        }
+        bool QuickCheck() => !token.IsCancellationRequested && NativeUiInvokeCommand.IsTargetCurrent(retained, birth, anchor) && WindowInForeground();
+        async Task<bool> CanRelease()
+        {
+            if (!WindowInForeground()) return false;
+            try { await Task.Run(Root).WaitAsync(FocusDeadline); }
+            catch (Exception)
+            {
+                releaseAuthorityLost = true;
+                return false;
+            }
+            return WindowInForeground();
+        }
         bool ProviderFocusMatches(NativeRootBoundary boundary)
         {
             var root = Root();
@@ -147,17 +164,6 @@ internal static class NativeScopedKeys
             token.ThrowIfCancellationRequested();
             if (!QuickCheck() || !await Task.Run(() => ProviderFocusMatches(boundary)).WaitAsync(FocusDeadline, token) || !QuickCheck())
                 throw new InvalidOperationException("The original window or exact keyboard focus changed before the next key down.");
-        }
-        void Down(Key key)
-        {
-            if (!QuickCheck()) throw new InvalidOperationException("The original window lost admission before key down.");
-            KeySequenceCommands.SendSignedKeyDown(key.Code, key.KeypadEnter);
-            owed.Add(key);
-        }
-        void Up(Key key)
-        {
-            KeySequenceCommands.SendSignedKeyUp(key.Code, key.KeypadEnter);
-            owed.RemoveAt(owed.Count - 1);
         }
 
         AutomationElement FocusOriginalReceiver(out NativeRootBoundary boundary)
@@ -182,62 +188,38 @@ internal static class NativeScopedKeys
             return pinned;
         }
 
-        try
+        NativeRootBoundary? boundary = null;
+        async Task Admit()
         {
-            var pinned = FocusOriginalReceiver(out var boundary);
+            if (boundary is not null) { await AdmitAsync(boundary); return; }
+            var pinned = FocusOriginalReceiver(out boundary);
             await AdmitAsync(boundary);
             focus["focused"] = true;
             focus["foreground_verified"] = true;
             focus["target_focus_verified"] = true;
             focus["automationId"] = pinned.Properties.AutomationId.ValueOrDefault ?? "";
             focus["name"] = pinned.Properties.Name.ValueOrDefault ?? "";
-            foreach (var modifier in modifiers)
-            {
-                await AdmitAsync(boundary);
-                if (GetAsyncKeyState((int)modifier.Code) >= 0) Down(modifier);
-            }
-            if (owed.Count != 0) await Task.Delay(30, token);
-            foreach (var key in keys)
-            {
-                await AdmitAsync(boundary);
-                if (modifiers.Any(modifier => GetAsyncKeyState((int)modifier.Code) >= 0))
-                    throw new InvalidOperationException("A requested modifier was released before the next key down.");
-                if (GetAsyncKeyState((int)key.Code) < 0)
-                    throw new InvalidOperationException($"Key {key.Name} was already down; no input was sent for it.");
-                Down(key);
-                accepted.Add(key);
-                Up(key);
-                // Allow the receiver to apply a focus-changing key before admitting another down.
-                await Task.Delay(30, token);
-            }
-            if (owed.Count != 0 && accepted.Count != 0) await Task.Delay(100, token);
         }
-        catch (OperationCanceledException) { reason = "Scoped key sequence cancelled; do not replay the accepted prefix."; }
-        catch (TimeoutException) { reason = "The exact focus could not be verified before the next key down."; }
-        catch (Exception error) { reason = error.Message; }
-        finally
+        var planned = modifiers.Concat(keys).Distinct().ToDictionary(key => key.Name, StringComparer.Ordinal);
+        var signed = new Dictionary<string, SignedKeyboardInput.ScanStroke>(StringComparer.Ordinal);
+        void Send(string name, bool up)
         {
-            for (var index = owed.Count - 1; index >= 0; index--)
-            {
-                var key = owed[index];
-                try { KeySequenceCommands.SendSignedKeyUp(key.Code, key.KeypadEnter); owed.RemoveAt(index); }
-                catch (Exception error) { failures.Add($"{key.Name}: {error.Message}"); }
-            }
+            if (!up) signed[name] = SignedKeyboardInput.CaptureStroke((ushort)planned[name].Code, planned[name].KeypadEnter);
+            if (!(up ? WindowInForeground() : QuickCheck()))
+                throw new InvalidOperationException("The original window lost admission before key insertion.");
+            SignedKeyboardInput.SendStroke(signed[name], up, name);
         }
-        var remaining = Names(owed);
-        var result = new JsonObject
+        var result = await ScopedKeyDispatch.DispatchAsync(modifiers.Select(key => key.Name).ToArray(), keys.Select(key => key.Name).ToArray(),
+            focus, Admit, CanRelease, name => GetAsyncKeyState((int)planned[name].Code) < 0, Send, token);
+        var debt = new JsonArray();
+        foreach (var node in result["unreleased_keys"]!.AsArray())
         {
-            ["status"] = reason is null && owed.Count == 0 ? "PASS" : "FAIL",
-            ["focused"] = focus,
-            ["sent_count"] = accepted.Count,
-            ["sent_keys"] = Names(accepted),
-            ["held_modifiers_during_sequence"] = Names(modifiers),
-            ["release_result"] = new JsonObject { ["released"] = owed.Count == 0, ["modifiers"] = Names(owed.Where(modifiers.Contains)), ["failures"] = failures },
-            ["final_held_modifiers"] = Names(owed.Where(modifiers.Contains)),
-            ["unreleased_keys"] = remaining,
-        };
-        if (reason is not null || owed.Count != 0) result["reason"] = reason ?? "Key release was not confirmed.";
-        await send(new JsonObject { ["status"] = "complete", ["data"] = result });
+            var name = (string)node!;
+            var stroke = signed[name];
+            debt.Add(new JsonObject { ["name"] = name, ["scan"] = (int)stroke.Scan, ["extended"] = stroke.Extended });
+        }
+        await send(new JsonObject { ["status"] = "complete", ["data"] = result,
+            ["releaseDebt"] = new JsonObject { ["window"] = window.DeepClone(), ["threadId"] = (long)thread, ["keys"] = debt } });
     }
 
     private static async Task CancelOnFrameOrDisconnectAsync(Func<Task<JsonObject?>> read, CancellationTokenSource source)
@@ -249,7 +231,6 @@ internal static class NativeScopedKeys
     }
 
     private static JsonNode? Id(AutomationElement element) => JsonSerializer.SerializeToNode(NativeUiInvokeCommand.ReadRuntimeId(element));
-    private static JsonArray Names(IEnumerable<Key> keys) => new(keys.Select(k => (JsonNode?)JsonValue.Create(k.Name)).ToArray());
 
     private static Key[] Read(JsonNode? node, Func<string, (string Name, VirtualKeyShort Code)> parse)
     {

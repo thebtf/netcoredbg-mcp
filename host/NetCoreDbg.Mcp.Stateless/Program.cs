@@ -1065,6 +1065,18 @@ internal static partial class Program
 
         internal async ValueTask<CallToolResult> CallLegacyAsync(RequestContext<CallToolRequestParams> context, CancellationToken cancellationToken)
         {
+            string? scopedExpiryWarning = null;
+            var result = await CallLegacyCoreAsync(context, cancellationToken, warning => scopedExpiryWarning = warning).ConfigureAwait(false);
+            if (scopedExpiryWarning is null) return result;
+            if (result.StructuredContent is { ValueKind: JsonValueKind.Object } structured)
+                return structured.TryGetProperty("modifier_cleanup_warning", out _) ? result : WithHeldModifierRetirementWarning(result, scopedExpiryWarning);
+            result.Content = [.. result.Content, new TextContentBlock { Text = scopedExpiryWarning }];
+            return result;
+        }
+
+        private async ValueTask<CallToolResult> CallLegacyCoreAsync(RequestContext<CallToolRequestParams> context,
+            CancellationToken cancellationToken, Action<string?> recordScopedExpiryWarning)
+        {
             var name = context.Params.Name;
             var providerWrite = name == "ui_text" && context.Params.Arguments is { } input &&
                 input.TryGetValue("action", out var textAction) && textAction.ValueKind == JsonValueKind.String && textAction.GetString() == "set_text";
@@ -1213,12 +1225,17 @@ internal static partial class Program
                         && !_legacySmoke.HasOwnedDebuggerCleanup(_legacyOwner)
                         && _legacySessionId is { } expiredId)
                     {
+                        var foreignScopedKeys = ScopedKeyExpiryRequiresTerminalReceiver(expiredId, muxId, name, out var recoveringScopedKeys);
                         if (HeldModifierOwnerBlocksExpiry(expiredId, muxId, name, out recoveringHeldModifiers))
                             return LegacyError("Debug session is owned by another agent.");
+                        recoveringHeldModifiers |= recoveringScopedKeys;
                         if (!recoveringHeldModifiers && (!_nativeSceneBindings.TryGetValue(expiredId, out var expiredBinding) || expiredBinding.TryClearRetainedUiHelper()))
                         {
-                            if (RetireLegacyWpfScope(out modifierCleanupWarning) is { } expiredModifiers)
-                                return HeldModifierRetirementRefused(expiredModifiers, LegacySnapshot().State);
+                            var expiredModifiers = RetireLegacyWpfScopeCore(out modifierCleanupWarning, terminalScopedOnly: foreignScopedKeys);
+                            if (foreignScopedKeys) recordScopedExpiryWarning(modifierCleanupWarning);
+                            if (expiredModifiers is not null)
+                                return foreignScopedKeys ? LegacyError("Debug session is owned by another agent.")
+                                    : HeldModifierRetirementRefused(expiredModifiers, LegacySnapshot().State);
                             if (_slots.TryGetValue(expiredId, out var expiredSlot))
                                 _ = expiredSlot.RevokeStealthRestore();
                             _legacyHasOwner = false;

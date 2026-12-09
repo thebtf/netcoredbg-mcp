@@ -19,9 +19,6 @@ public static class KeySequenceCommands
     private const int INPUT_SETTLE_MS = 30;
     private const int MODIFIER_OBSERVATION_MS = 100;
 
-    private static readonly IReadOnlyDictionary<string, VirtualKeyShort> SpecialKeys = ScopedKeyGrammar.Special
-        .ToDictionary(p => p.Key, p => (VirtualKeyShort)p.Value, StringComparer.OrdinalIgnoreCase);
-
     internal static readonly IReadOnlyDictionary<string, VirtualKeyShort> KeypadKeys = ScopedKeyGrammar.Keypad
         .ToDictionary(p => p.Key, p => (VirtualKeyShort)p.Value, StringComparer.OrdinalIgnoreCase);
 
@@ -221,22 +218,8 @@ public static class KeySequenceCommands
     internal static (string Name, VirtualKeyShort Key) ParseKey(string key)
     {
         var normalized = ScopedKeyGrammar.Token(key.Trim());
-        if (SpecialKeys.TryGetValue(normalized, out var special) ||
-            KeypadKeys.TryGetValue(normalized, out special))
-            return (normalized.ToUpperInvariant(), special);
-        if (normalized.Length == 1)
-        {
-            var character = normalized[0];
-            var isAsciiLetter =
-                (character >= 'a' && character <= 'z') ||
-                (character >= 'A' && character <= 'Z');
-            var isAsciiDigit = character >= '0' && character <= '9';
-            if (isAsciiLetter || isAsciiDigit)
-            {
-                var upper = char.ToUpperInvariant(character);
-                return (upper.ToString(), (VirtualKeyShort)upper);
-            }
-        }
+        if (ScopedKeyGrammar.KeyCode(normalized) is { } code)
+            return (normalized.ToUpperInvariant(), (VirtualKeyShort)code);
         throw new ArgumentException($"Unknown key: {key}");
     }
 
@@ -244,7 +227,7 @@ public static class KeySequenceCommands
     {
         var normalized = modifier.Trim().ToLowerInvariant();
         if (ScopedKeyGrammar.ModifierCode(normalized) is { } code)
-            return (normalized, Enum.Parse<VirtualKeyShort>(code));
+            return (normalized, (VirtualKeyShort)code);
         throw new ArgumentException(
             $"Unknown modifier names: {modifier}. Accepted values: alt, ctrl, shift, win");
     }

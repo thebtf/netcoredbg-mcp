@@ -150,10 +150,15 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
-        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token)
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, NativeSceneSessionBinding.ScopedKeyRecipient? scopedRecipient)
     {
         var request = TargetRequest(NativeForeground.Prepare, target, hwnd);
         request["tool"] = NativeForeground.Tool;
+        if (scopedRecipient is not null)
+        {
+            request["selectedWindow"] = scopedRecipient.Window.DeepClone();
+            request["selectedThreadId"] = (long)scopedRecipient.Thread;
+        }
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
@@ -395,7 +400,15 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             return new JsonObject { ["status"] = "unknown", ["message"] = ((string?)result["message"] ?? (tool == NativePhysicalClick.DragTool ? NativePhysicalClick.DragUnknown : NativePhysicalClick.Uncertain)) + " Window helper cleanup was not confirmed." };
         if (dragExitedNaturally == false && (string?)result["status"] is "complete" or "unknown")
             return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " The helper did not exit cleanly after dispatch." };
-        if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
+        if (!cleaned && keys)
+        {
+            if ((string?)result["status"] == "unknown")
+                return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
+            if ((string?)result["status"] != "complete")
+                return NativeKeySequence.Refused((string?)result["message"] + " The scoped key helper cleanup could not be confirmed.");
+            result["cleanupUnconfirmed"] = true;
+            return result;
+        }
         if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
         if (!cleaned && selectorStealth && (string?)result["status"] is "complete" or "unknown")
         {

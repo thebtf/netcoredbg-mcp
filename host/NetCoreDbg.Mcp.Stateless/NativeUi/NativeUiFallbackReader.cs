@@ -641,13 +641,15 @@ internal static partial class NativeUiFallbackReader
     /// empty. Only two confirmed matches prove ambiguity.
     /// </summary>
     internal static SearchResult Search(CUIAutomation8Class automation, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
+        string? controlType, int processId, IntPtr rootHwnd, bool includeSelf = false, SearchMode mode = SearchMode.Visible,
+        Func<IUIAutomationElement, FallbackMatch>? observeRoot = null)
     {
-        return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode);
+        return SearchWithin(new ReadContext(automation, processId, rootHwnd), scope, automationId, name, controlType, includeSelf, mode, observeRoot);
     }
 
     private static SearchResult SearchWithin(ReadContext context, IUIAutomationElement scope, string? automationId, string? name,
-        string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible)
+        string? controlType, bool includeSelf = false, SearchMode mode = SearchMode.Visible,
+        Func<IUIAutomationElement, FallbackMatch>? observeRoot = null)
     {
         var pending = new Queue<IUIAutomationElement>();
         if (includeSelf)
@@ -655,6 +657,9 @@ internal static partial class NativeUiFallbackReader
         else
             context.EnqueueChildren(scope, pending);
 
+        FallbackMatch ObserveSelector(IUIAutomationElement element) => NativeUiFallbackSelection.Judge(automationId, name, controlType,
+            ReadMatchFacts(element, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
+        Func<IUIAutomationElement, FallbackMatch> readSelector = ObserveSelector;
         IUIAutomationElement? match = null;
         var confirmed = 0;
         var unconfirmed = 0;
@@ -664,39 +669,32 @@ internal static partial class NativeUiFallbackReader
             if (!context.Budget.TryTake())
                 throw new InvalidOperationException("The search exceeded the observation limit.");
 
-            switch (context.Classify(current))
+            FallbackMatch candidate;
+            var descend = true;
+            if (observeRoot is not null)
+                (candidate, descend) = context.ObserveBatchCandidate(current, readSelector, observeRoot);
+            else
             {
-                // A subtree owned by another process, or another live top-level window of
-                // the bound process, is outside this root: it is never read and never
-                // descended, and it is not an error. UIA can present an owned dialog as a
-                // child of the window that owns it, so tree position cannot decide this.
-                // It is still a sibling the traversal touched, so it spends one visit
-                // before it is left behind.
-                case ElementScope.Foreign:
+                if (context.Classify(current) == ElementScope.Foreign)
                     continue;
+                candidate = readSelector(current);
+            }
 
-                case ElementScope.Content:
-                    switch (NativeUiFallbackSelection.Judge(automationId, name, controlType, ReadMatchFacts(current, automationId, name, controlType, mode),
-                        visibleOnly: mode != SearchMode.RealizedFocus))
-                    {
-                        case FallbackMatch.Confirmed:
-                            match ??= current;
-                            confirmed++;
-                            break;
-                        case FallbackMatch.Unconfirmed:
-                            unconfirmed++;
-                            break;
-                    }
-
-                    // Two confirmed matches prove ambiguity on their own: no unread element
-                    // can undo it, so the walk stops here instead of spending the budget.
+            switch (candidate)
+            {
+                case FallbackMatch.Confirmed:
+                    match ??= current;
+                    confirmed++;
                     if (confirmed > 1)
                         return new SearchResult(SearchOutcome.Ambiguous, match, confirmed);
-
+                    break;
+                case FallbackMatch.Unconfirmed:
+                    unconfirmed++;
                     break;
             }
 
-            context.EnqueueChildren(current, pending);
+            if (descend)
+                context.EnqueueChildren(current, pending);
         }
 
         return NativeUiFallbackSelection.Decide(confirmed, unconfirmed) switch
@@ -807,9 +805,8 @@ internal static partial class NativeUiFallbackReader
         Ambiguous,
 
         /// <summary>
-        /// At least one in-scope element stayed undecided because the provider could not
-        /// answer a property that decides visibility or a criterion. It is neither a match
-        /// nor a proven non-match, so the search published no selection at all.
+        /// At least one potential match stayed undecided because its root membership,
+        /// visibility or a criterion could not be verified. The search published no selection.
         /// </summary>
         Unobservable,
     }
@@ -844,6 +841,14 @@ internal static partial class NativeUiFallbackReader
         private IUIAutomationCondition? _true;
 
         internal NodeBudget Budget { get; } = new(NativeUiFallbackDiscovery.MaximumNodes);
+
+        internal (FallbackMatch Match, bool Descend) ObserveBatchCandidate(IUIAutomationElement element,
+            Func<IUIAutomationElement, FallbackMatch> readSelector, Func<IUIAutomationElement, FallbackMatch> observeExactRoot) =>
+            NativeUiFallbackSelection.ObserveBatchCandidate(element, processId, rootHwnd.ToInt64(),
+                static item => TryReadInt(item, UiaProcessId, out var pid) ? pid : 0,
+                static item => TryReadInt(item, UiaNativeWindowHandle, out var handle) && handle != 0
+                    ? GetAncestor(new IntPtr(handle), GetAncestorRoot).ToInt64() : 0,
+                readSelector, observeExactRoot);
 
         /// <summary>
         /// Decides the boundary of the bound root for one element.
