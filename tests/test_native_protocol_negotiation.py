@@ -2,9 +2,14 @@
 import asyncio
 import copy
 import json
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 
+from tests import native_protocol_negotiation as negotiation
 from tests.native_protocol_negotiation import META, MODERN, capture, summary
 
 
@@ -269,9 +274,190 @@ def test_breakpoint_configuration_is_bounded_but_not_promised_repeatable():
     assert names.isdisjoint(state_change_differences(dict.fromkeys(names, {'openWorldHint': False})))
 
 
+@pytest.mark.parametrize('change', (None, 'missing-screenshot-change', 'unexpected-open-world', 'unreviewed-tool'))
+def test_effective_annotation_contract_retains_only_reviewed_tool_differences(change):
+    from tests.native_protocol_encoding import annotation_findings
+
+    reference = {
+        'ui_take_screenshot': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False},
+        'add_breakpoint': {'idempotentHint': True, 'openWorldHint': False},
+        'get_progress': {'readOnlyHint': True},
+    }
+    candidate = {**reference, 'ui_take_screenshot': {'readOnlyHint': False, 'openWorldHint': False},
+                 'add_breakpoint': {'openWorldHint': False}}
+    defect = None
+    if change == 'missing-screenshot-change':
+        defect = 'ui_take_screenshot'
+        candidate[defect] = reference[defect]
+    elif change == 'unexpected-open-world':
+        defect = 'ui_take_screenshot'
+        candidate[defect]['openWorldHint'] = True
+    elif change == 'unreviewed-tool':
+        defect = 'get_progress'
+        candidate[defect] = {'readOnlyHint': False}
+
+    findings = annotation_findings(reference, candidate)
+    assert set(findings['annotationContractDifferences']) == ({defect} if defect else set())
+    if not defect:
+        assert findings['effectiveAnnotationDifferences'] == ['add_breakpoint', 'ui_take_screenshot']
+        assert findings['annotationDifferences']['ui_take_screenshot'] == {
+            'reference': reference['ui_take_screenshot'], 'candidate': candidate['ui_take_screenshot'],
+        }
+
+
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"
     with pytest.raises(ValueError, match="hosted project runner required"):
-        asyncio.run(capture(tmp_path / "not-executed", [], target, {}))
+        asyncio.run(capture(tmp_path / "not-executed", [], target, {}, observe_family=lambda: None))
     assert not target.exists()
+
+
+@pytest.mark.parametrize(("samples", "deadline"), [((1,), False), ((2, 1), False), ((2, 1), True), ((2,), True), ((2, None), False)])
+def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypatch, tmp_path, samples, deadline):
+    from tests import native_expression_family as family
+
+    work = tmp_path.resolve()
+    peer = work / "reference/env/Scripts/netcoredbg-mcp.exe"
+    peer.parent.mkdir(parents=True)
+    peer.touch()
+    monkeypatch.setattr(negotiation, "hosted_work", lambda: ("windows-x64", work))
+    monkeypatch.setattr(negotiation.psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 123.0))
+    ticks = iter((0.0, 0.0, 5.0 if deadline else 0.1, 5.1))
+    monkeypatch.setattr(family, "monotonic", lambda: next(ticks), raising=False)
+    reaped = set()
+    opened = []
+    refusal = {"code": -32602, "data": "", "message": "Invalid request parameters"}
+
+    async def start(*args, **kwargs):
+        pid = 40 + len(opened)
+        opened.append(pid)
+        stdout = asyncio.StreamReader()
+        if pid == 40:
+            stdout.feed_data(wire_frame("received", 1, error=refusal)["text"].encode())
+        stdout.feed_eof()
+
+        async def drain():
+            pass
+
+        async def wait():
+            reaped.add(pid)
+            return 0
+
+        stdin = SimpleNamespace(write=lambda _: None, drain=drain, close=lambda: None)
+        return SimpleNamespace(pid=pid, stdin=stdin, stdout=stdout, wait=wait)
+
+    async def observe_legacy(wire, markers):
+        return {"scope": "known-good control"}
+
+    monkeypatch.setattr(negotiation.asyncio, "create_subprocess_exec", start)
+    monkeypatch.setattr(negotiation, "legacy", observe_legacy)
+    current = iter(samples)
+
+    def observe():
+        assert opened[-1] in reaped
+        active = next(current, samples[-1])
+        if active is None:
+            raise OSError("kernel accounting interrupted")
+        return {"kind": "private-self-job", "observerPid": 24, "activeProcesses": active, "totalProcesses": 5}
+
+    records = asyncio.run(capture(peer, [], work / "reference-negotiation", {}, observe_family=observe))
+    modern = records["modern"]
+    assert modern["observation"] == {"outcome": "discovery_error", "error": refusal}
+    negotiation.require_clean_pagination_eof(modern)
+    if samples[0] == 2:
+        assert modern["processFamilyBeforeDrain"]["activeProcesses"] == 2
+    else:
+        assert "processFamilyBeforeDrain" not in modern
+    if samples[-1] != 1:
+        assert list(records) == ["modern"] and opened == [40]
+        if samples[-1] is None:
+            assert "kernel accounting interrupted" in modern["ownershipError"]
+            assert "processFamily" not in modern
+        with pytest.raises(ValueError, match="original owned lifetime drained"):
+            negotiation.require_owned_lifetime(modern, "reference", "windows-x64")
+    else:
+        assert list(records) == ["modern", "legacy"]
+        negotiation.require_owned_lifetime(modern, "reference", "windows-x64",
+                                           profile=negotiation.NEGOTIATION, dialect="modern")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows kernel job accounting")
+def test_job_liveness_distinguishes_a_retained_process_handle_from_a_running_child():
+    import ctypes
+    from ctypes import wintypes as w
+    from tests.native_expression_family import windows_job_liveness
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateJobObjectW.argtypes, api.CreateJobObjectW.restype = (w.LPVOID, w.LPCWSTR), w.HANDLE
+    api.AssignProcessToJobObject.argtypes, api.AssignProcessToJobObject.restype = (w.HANDLE, w.HANDLE), w.BOOL
+    api.CloseHandle.argtypes, api.CloseHandle.restype = (w.HANDLE,), w.BOOL
+    query = api.QueryInformationJobObject
+    query.argtypes, query.restype = (w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, w.LPVOID), w.BOOL
+    job = api.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        cmd = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+        with subprocess.Popen([cmd, "/d", "/q", "/c", "set /p reply="],
+                              stdin=subprocess.PIPE, creationflags=subprocess.DETACHED_PROCESS) as child:
+            if not api.AssignProcessToJobObject(job, child._handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            assert windows_job_liveness(job, query) == {
+                "stable": True, "members": [{"pid": child.pid, "state": "running"}],
+            }
+            child.communicate(input=b"done\r\n", timeout=5)
+            assert child.returncode == 0
+            drained = windows_job_liveness(job, query)
+            assert drained["stable"] and all(row["state"] == "exited" for row in drained["members"])
+    finally:
+        api.CloseHandle(job)
+
+
+@pytest.mark.parametrize("outcome", ("clean", "late-child", "startup-error", "foreign-workspace"))
+def test_hosted_worker_preserves_terminal_failure_but_not_transport_failure(monkeypatch, tmp_path, outcome):
+    env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+           "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_RUN_ID": "77",
+           "GITHUB_RUN_ATTEMPT": "1", "RUNNER_OS": "Linux", "RUNNER_TEMP": str(tmp_path),
+           "GH_TOKEN": "must-not-cross-the-boundary"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    work = tmp_path.resolve() / "ncd-043-content-linux-x64-77-1/work"
+    peer = work / "install/NetCoreDbg.Mcp.Stateless"
+    peer.parent.mkdir(parents=True)
+    peer.touch()
+    workspace = work / "run/candidate-roots-fallback"
+    adapter = work / "not-provisioned-debugger"
+    record = {"command": [str(peer), "--legacy-compat"], "startupCwd": str(workspace),
+              "peerPid": 25, "peerBirth": 112.5, "frames": [], "exchanges": [], "forced": False,
+              "afterClose": {"stdoutEof": True, "exitCode": 0, "bytes": 0}}
+    if outcome == "foreign-workspace":
+        record["startupCwd"] = str(work / "run/other")
+    record["processFamily"] = {
+        "kind": "child-subreaper", "observerPid": 24, "profile": negotiation.ROOTS_FALLBACK,
+        "dialect": "legacy", "waitStatus": "child-live" if outcome == "late-child" else "ECHILD",
+        "connectionSha256": negotiation.connection_digest(record),
+    }
+
+    def worker(command, *, env, **kwargs):
+        assert command[2:] == ["-m", negotiation.MODULE, negotiation.ROOTS_FALLBACK, str(workspace),
+                               str(peer), str(adapter), "--", "--legacy-compat"]
+        assert "GH_TOKEN" not in env
+        if outcome == "startup-error":
+            raise subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(stdout=json.dumps({"legacy": record}).encode())
+
+    monkeypatch.setattr(negotiation.subprocess, "run", worker)
+    retained = []
+    args = (negotiation.ROOTS_FALLBACK, peer, ["--legacy-compat"], workspace, adapter, retained.append)
+    if outcome in ("startup-error", "foreign-workspace"):
+        with pytest.raises(RuntimeError, match="Negotiation worker failed"):
+            negotiation.capture_installed(*args)
+        assert retained == []
+    elif outcome == "late-child":
+        with pytest.raises(ValueError, match="child-live"):
+            negotiation.capture_installed(*args)
+        assert retained == [{"legacy": record}]
+    else:
+        assert negotiation.capture_installed(*args) == {"legacy": record}
+        assert retained == [{"legacy": record}]

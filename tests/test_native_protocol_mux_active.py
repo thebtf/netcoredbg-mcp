@@ -43,6 +43,19 @@ def test_live_output_rejects_evidence_from_another_target(tmp_path, mismatch):
         mux_active.tagged_output(output({**facts, mismatch: other[mismatch]}), "this-launch", identity, program)
 
 
+@pytest.mark.parametrize("program", ("/hosted/run/NativePauseApp.dll", r"D:\hosted\run\NativePauseApp.dll"))
+def test_live_output_replays_either_hosted_path_flavor(program):
+    facts = {"generation": "owned", "pid": 123, "startedUnixMs": 1_234_500, "argv": [program]}
+    identity = {"pid": 123, "createTime": 1234.5}
+
+    def output(path):
+        return "NATIVE_PAUSE_READY\nNCD037_FACTS " + json.dumps({**facts, "argv": [path]})
+
+    assert mux_active.tagged_output(output(program), "owned", identity, program) == facts
+    with pytest.raises(ValueError, match="owned console"):
+        mux_active.tagged_output(output(program.replace("hosted", "foreign")), "owned", identity, program)
+
+
 @pytest.mark.parametrize("gap", [None, "substituted reply", "wrong reply id", "wrong birth", "new stop", "live residue",
                                 "out of order", "duplicate order"])
 def test_other_client_stop_replays_both_receivers(gap):

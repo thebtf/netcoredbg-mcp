@@ -1,15 +1,22 @@
-"""Read-only modern stdio diagnostic on a new caller-owned connection; no process launch."""
+"""Observe installed MCP negotiation in a dedicated hosted child process."""
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import ntpath
 import os
 import subprocess
+import sys
 from pathlib import Path
 
-from .installed_python_reference import REFERENCE
+import psutil
+
+from . import native_installed_pair as pair
+from .installed_python_reference import REFERENCE, TESTS
 from .installed_reference_consumer import PROTOCOL, require
+from .native_expression_family import consumer_family, family_empty, wait_for_family
+from .native_replacement_verify import digest, encoded
 from .native_protocol_subscriptions import NotificationWire
 
 MODERN = "2026-07-28"
@@ -122,7 +129,7 @@ def summary(frames, markers):
         lines = data.get("lines") if isinstance(data, dict) else None
         observed.append(delivery.get("resultType") == "complete" and not delivery.get("isError")
                         and isinstance(data, dict) and isinstance(data.get("project_root"), str)
-                        and Path(data["project_root"]) == root and isinstance(lines, list) and len(lines) == 1
+                        and type(root)(data["project_root"]) == root and isinstance(lines, list) and len(lines) == 1
                         and isinstance(lines[0], dict) and lines[0].get("text") == line)
     require(idx == len(pairs), "unexpected trailing requests")
     return {"outcome": "both_roots_read" if all(observed) else "root_result_differs",
@@ -317,6 +324,29 @@ def pagination_exchanges(frames, modern):
     return MODERN if modern else PROTOCOL, pages
 
 
+def connection_digest(record):
+    return digest({key: value for key, value in record.items() if key != "processFamily"})
+
+
+def require_owned_lifetime(record, label, platform, *, profile=None, dialect=None):
+    require("observationError" not in record, record.get("observationError"))
+    require_terminal_family(record, label, platform, profile=profile, dialect=dialect)
+
+
+def require_terminal_family(record, label, platform, *, profile, dialect):
+    require(not record.get("closeTimedOut"), f"{label} timed out closing its original stdio")
+    family = record.get("processFamily")
+    require(type(record.get("peerPid")) is int and record["peerPid"] > 0
+            and type(record.get("peerBirth")) in (int, float) and record["peerBirth"] > 0
+            and "ownershipError" not in record and family_empty(platform, family)
+            and family["observerPid"] != record["peerPid"],
+            f"{label} did not prove its original owned lifetime drained: {record.get('ownershipError', family)}")
+    if profile is not None:
+        require(family.get("profile") == profile and family.get("dialect") == dialect
+                and family.get("connectionSha256") == connection_digest(record),
+                f"{label} terminal witness belongs to a different connection or profile")
+
+
 def require_clean_pagination_eof(record):
     close = record.get("afterClose") or {}
     require(close.get("stdoutEof") is True and close.get("exitCode") == 0 and close.get("bytes") == 0
@@ -475,43 +505,62 @@ def catalog_guidance_summary(record, *, modern, candidate):
                 body = investigation_body(reply, symptom, candidate)
                 bodies[symptom] = body
                 row["bodySha256"] = text_digest(body)
+                row["description"] = reply["result"].get("description")
             except ValueError as error:
                 row["error"] = str(error)
         observation["guidance"] = guidance
     return observation, bodies
 
 
-async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roots_only=False,
-                  prompt_pagination=False, catalog_guidance=False):
-    """Exercise independent first-wire clients only on the disposable project runner."""
+NEGOTIATION = "negotiation"
+ENCODING = "encoding"
+ROOTS_FALLBACK = "roots-fallback"
+PLATFORM_REFUSAL = "platform-refusal"
+TARGET_FREE = (ROOTS_FALLBACK, PROMPT_PAGINATION, CATALOG_GUIDANCE)
+PROFILES = (NEGOTIATION, ENCODING, *TARGET_FREE, PLATFORM_REFUSAL)
+MODULE = "tests.native_protocol_negotiation"
+
+
+def hosted_work():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "hosted project runner required")
     run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
     require(run.isdecimal() and attempt.isdecimal(), "invalid hosted attempt")
     platform = {"Windows": "windows-x64", "Linux": "linux-x64"}[os.environ["RUNNER_OS"]]
-    work = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / f"ncd-043-content-{platform}-{run}-{attempt}" / "work"
-    require(workspace.resolve().is_relative_to(work) and peer.resolve(strict=True).is_relative_to(work),
-            "negotiation workspace and installed peer must belong to this attempt")
+    return platform, pair.owned_scratch("043-content", platform, int(run), int(attempt)) / "work"
+
+
+def installed_side(platform, work, peer, arguments):
     windows = platform == "windows-x64"
     native = work / "install" / ("NetCoreDbg.Mcp.Stateless.exe" if windows else "NetCoreDbg.Mcp.Stateless")
     reference = work / "reference/env" / ("Scripts/netcoredbg-mcp.exe" if windows else "bin/netcoredbg-mcp")
-    require((peer == native and list(arguments) == ["--legacy-compat"]) or (peer == reference and not arguments),
-            "only the two installed MCP registration entries may be observed")
+    require(peer.resolve(strict=True) == peer and peer.is_file() and (
+        (peer == native and list(arguments) == ["--legacy-compat"]) or (peer == reference and not arguments)),
+        "only the two installed MCP registration entries may be observed")
+    return "candidate" if peer == native else "reference"
+
+
+async def capture(peer, arguments, workspace, env, *, observe_family, profile=NEGOTIATION, encoding_fixture=None):
+    """Exercise independent first-wire clients in the dedicated hosted observer."""
+    platform, work = hosted_work()
+    side = installed_side(platform, work, peer, arguments)
+    require(workspace.resolve().is_relative_to(work), "negotiation workspace must belong to this attempt")
     workspace.mkdir(parents=True)
     markers = []
-    if prompt_pagination or catalog_guidance:
-        require(not roots_only and encoding_fixture is None and not (prompt_pagination and catalog_guidance),
-                "select one target-free pagination probe without a source fixture")
-        requests = catalog_guidance_requests if catalog_guidance else prompt_pagination_requests
+    if profile == PLATFORM_REFUSAL:
+        from .native_protocol_qualification_desktop import linux_probe
+
+        dialects = (("legacy", linux_probe),)
+    elif profile in (PROMPT_PAGINATION, CATALOG_GUIDANCE):
+        requests = catalog_guidance_requests if profile == CATALOG_GUIDANCE else prompt_pagination_requests
         dialects = (("legacy", lambda wire, _: observe_prompt_pagination(wire, False, requests)),)
-        if peer == native:
+        if side == "candidate":
             dialects += (("modern", lambda wire, _: observe_prompt_pagination(wire, True, requests)),)
-    elif roots_only:
-        require(encoding_fixture is None, "root fallback must not pin the project explicitly")
+    elif profile == ROOTS_FALLBACK:
         for _, name, marker in ROOT_FALLBACK_CASES:
             (workspace / name).write_bytes((marker + "\n").encode("utf-8"))
         dialects = (("legacy", lambda wire, _: observe_roots_fallback(wire, workspace)),)
-    elif encoding_fixture is None:
+    elif profile == NEGOTIATION:
         for name in ("First", "Second"):
             root = workspace / name
             root.mkdir()
@@ -533,15 +582,16 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                 limit=4 * 1024 * 1024, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             wire = NotificationWire(proc)
-            result: dict = {"frames": wire.frames}
-            if roots_only:
-                result["startupCwd"] = str(workspace)
-            if prompt_pagination or catalog_guidance:
-                result["peerPid"] = proc.pid
+            result: dict = {
+                "frames": wire.frames, "exchanges": wire.exchanges,
+                "command": [str(peer), *arguments], "startupCwd": str(workspace),
+                "peerPid": proc.pid,
+            }
             try:
+                result["peerBirth"] = psutil.Process(proc.pid).create_time()
                 async with asyncio.timeout(60):
                     result["observation"] = await observe(wire, markers)
-            except (ValueError, KeyError, OSError, TimeoutError) as exc:
+            except (ValueError, KeyError, OSError, TimeoutError, psutil.Error) as exc:
                 result["observationError"] = type(exc).__name__ + ": " + str(exc)
             finally:
                 stdin, stdout = proc.stdin, proc.stdout
@@ -560,14 +610,126 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                         result["afterClose"] = {"text": prefix.decode("utf-8", errors="replace"), "bytes": count,
                                                 "truncated": len(prefix) != count, "stdoutEof": True, "exitCode": code}
                 except TimeoutError:
-                    if proc.returncode is None:
-                        proc.kill()
-                        forced = True
-                    await asyncio.wait_for(proc.wait(), 10)
                     result["closeTimedOut"] = True
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                            forced = True
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await asyncio.wait_for(proc.wait(), 10)
+                        except TimeoutError:
+                            result["peerWaitTimedOut"] = True
+                else:
+                    # The peer was reaped. A separate kernel witness can still find an EOF-time orphan.
+                    try:
+                        initial = observe_family()
+                        if not family_empty(platform, initial):
+                            result["processFamilyBeforeDrain"] = initial
+                        result["processFamily"] = await wait_for_family(platform, observe_family, initial)
+                    except OSError as exc:
+                        result["ownershipError"] = f"{type(exc).__name__}: {exc}"
                 result["forced"] = forced
             outcomes[dialect] = result
-    if roots_only:
+            family = result.get("processFamily")
+            if family is not None:
+                family.update(profile=profile, dialect=dialect, connectionSha256=connection_digest(result))
+            if not family_empty(platform, family):
+                break
+    if profile == ROOTS_FALLBACK:
         require(all((workspace / file).read_bytes() == (marker + "\n").encode("utf-8")
                     for _, file, marker in ROOT_FALLBACK_CASES), "read-only CWD markers were modified")
     return outcomes
+
+
+def capture_installed(profile, peer, arguments, workspace, adapter, retain, *, encoding_fixture=None):
+    """Retain the worker's records before interpreting an uncertain or live family."""
+    platform, work = hosted_work()
+    side = installed_side(platform, work, peer, arguments)
+    command = [sys.executable, "-B", "-m", MODULE, profile, str(workspace), str(peer), str(adapter)]
+    if encoding_fixture is not None:
+        command.extend(("--encoding-fixture", str(encoding_fixture)))
+    command.extend(("--", *arguments))
+    keys = ("GITHUB_ACTIONS", "GITHUB_REPOSITORY", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_TEMP",
+            "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_EVENT_NAME", "GITHUB_JOB", "GITHUB_SHA",
+            "RUNNER_ARCH", "NCD043_CARD", "NCD043_SCOPE", "NCD043_PLATFORM", "NCD043_JOB_ID",
+            "SystemRoot", "WINDIR", "PATH", "DOTNET_ROOT", "DOTNET_ROOT_X64", "LD_LIBRARY_PATH")
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    try:
+        child = subprocess.run(command, cwd=TESTS.parent, env=env, stdout=subprocess.PIPE, check=True, timeout=185)
+        require(0 < len(child.stdout) <= pair.MAX_ARTIFACT_BYTES, "invalid worker output size")
+        records = json.loads(child.stdout)
+        expected = ("legacy",) if (profile in (ROOTS_FALLBACK, PLATFORM_REFUSAL)
+                                   or profile in TARGET_FREE and side == "reference") else (
+                       ("legacy", "modern") if profile in TARGET_FREE else ("modern", "legacy"))
+        require(isinstance(records, dict) and 0 < len(records) <= len(expected)
+                and records.keys() == set(expected[:len(records)]), "invalid worker dialect records")
+        expected_command = [str(peer), *arguments]
+        if encoding_fixture is not None:
+            expected_command.extend(("--project", str(encoding_fixture)))
+        require(all(isinstance(record, dict) and record.get("command") == expected_command
+                    and record.get("startupCwd") == str(workspace) for record in records.values()),
+                "worker reported a different installed peer or workspace")
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"Negotiation worker failed for {side}/{profile}: {exc}") from exc
+    retain(records)
+    for dialect, record in records.items():
+        require_terminal_family(record, f"{side}/{profile}/{dialect}", platform, profile=profile, dialect=dialect)
+    require(records.keys() == set(expected), f"incomplete {side}/{profile} negotiation")
+    return records
+
+
+def observe_worker(profile, workspace, peer, adapter, arguments, encoding_fixture):
+    platform, work = hosted_work()
+    require(sys.platform == pair.RUNNERS[platform][1] and workspace.resolve() == workspace,
+            "Expected the hosted worker platform and an unlinked workspace")
+    side = installed_side(platform, work, peer, arguments)
+    if profile == PLATFORM_REFUSAL:
+        from .native_protocol_qualification_job import hosted
+
+        require(platform == "linux-x64", "Platform refusal is only observed on Linux")
+        hosted(platform)
+        allowed = {work / f"linux-ui-{side}"}
+    else:
+        allowed = {work / "run" / f"{side}-{profile}"}
+        if profile == NEGOTIATION:
+            allowed.add(work / "negotiation" / side)
+        else:
+            allowed.add(work / "run" / side)
+    require(workspace in allowed and not workspace.exists(), "Expected a fresh workspace for this attempt and profile")
+    unprovisioned = profile in TARGET_FREE and adapter == work / "not-provisioned-debugger" and not adapter.exists()
+    require(unprovisioned or (adapter.is_file() and adapter.name == pair.STOCK[platform][2]
+                              and adapter.resolve(strict=True).is_relative_to(work / "stock")),
+            "Expected the attempt's pinned stock debugger or the target-free placeholder")
+    expected_fixture = work / "fixture" if profile == ENCODING else None
+    require(encoding_fixture == expected_fixture and (encoding_fixture is None or (
+        encoding_fixture.is_dir() and encoding_fixture.resolve(strict=True) == encoding_fixture)),
+        "Unexpected encoding fixture for this attempt and profile")
+    env = pair.environment(workspace, peer, adapter)
+    if side == "candidate":
+        pair.require_no_python(env)
+    with consumer_family(windows_liveness=True) as observe:
+        return asyncio.run(capture(peer, arguments, workspace, env, observe_family=observe,
+                                   profile=profile, encoding_fixture=encoding_fixture))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("profile", choices=PROFILES)
+    parser.add_argument("workspace", type=Path)
+    parser.add_argument("peer", type=Path)
+    parser.add_argument("adapter", type=Path)
+    parser.add_argument("--encoding-fixture", type=Path)
+    inputs = sys.argv[1:]
+    delimiter = inputs.index("--") if "--" in inputs else len(inputs)
+    args = parser.parse_args(inputs[:delimiter])
+    require(delimiter < len(inputs), "Expected fixed installed registration arguments")
+    result = observe_worker(args.profile, args.workspace, args.peer, args.adapter, inputs[delimiter + 1:], args.encoding_fixture)
+    data = encoded(result)
+    require(len(data) <= pair.MAX_ARTIFACT_BYTES, "Negotiation worker output exceeds the artifact bound")
+    sys.stdout.buffer.write(data)
+
+
+if __name__ == "__main__":
+    main()

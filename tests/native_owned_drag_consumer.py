@@ -26,6 +26,14 @@ def position(packet):
     return {'x': packet['screenX'], 'y': packet['screenY']}
 
 
+def require_drag_response(answer, start, end):
+    body = answer.body
+    require(not answer.error and body.get('dragged') is True and
+            [body.get(key) for key in ('x1', 'y1', 'x2', 'y2')] == [start['x'], start['y'], end['x'], end['y']] and
+            body.get('final_pointer') == end and body['steps'] == len(body['path_points']) - 1 and
+            body['duration_ms'] >= answer.arguments.get('speed_ms', 200), f'drag operation did not complete: {answer.response}')
+
+
 def require_no_input(before, after):
     require(all(row['kind'] == 'move' and not row['left'] and row['signature'] != SIGNATURE
                 for row in delta(before, after)) and before['drag'] == after['drag'],
@@ -97,10 +105,17 @@ def require_drift_abort(before, after, *, local):
     return proof
 
 
-async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modifier_drift=False):
+async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modifier_drift=False, prompt_linked=False):
     require(framework == 'wpf' and side in ('candidate', 'reference') and directory != decoy_dir, 'wrong owned drag fixture cell')
     catalog, _, _ = await wire.catalog('tools/list', 'tools', 'name')
     require_catalog(catalog)
+    selectors = SELECTORS
+    if prompt_linked:
+        from .native_protocol_qualification_desktop import DRAG_LITERAL, locate
+
+        render = await wire.call("prompts/get", {"name": "debug-gui"})
+        locate(render, DRAG_LITERAL, "| Drag (threshold-safe) |")
+        selectors = {"from_automation_id": "src", "to_automation_id": "dst"}
     recorder = Recorder(framework, side)
     decoy = DecoyOracle(decoy_dir)
     calls = []
@@ -119,7 +134,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
 
     started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                          'env': {'NATIVE_DISCOVERY_POINTER': '1', 'NATIVE_DISCOVERY_ORACLE_DIR': str(directory),
-                                 'NATIVE_DISCOVERY_OWNED_DRAG': '1'},
+                                 'NATIVE_DISCOVERY_OWNED_DRAG': '1',
+                                 **({'NATIVE_DISCOVERY_PROMPT_DRAG': '1'} if prompt_linked else {})},
                          'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False})
     require(not started.error and started.body.get('success') is True, 'could not start the owned drag receiver')
     bound = await wait_for_phase(Oracle(directory), 'main', required=('main',), next_request=wire.next_id)
@@ -155,7 +171,7 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
         require(own != cover and pid != other['pid'] and desktop.owner(cover) == other['pid'], 'decoy is not a separate receiver')
         selected = await call(wire, 'ui_switch_window', {'automation_id': 'DiscoveryMainWindow'})
         require(not selected.error and selected.body.get('switched') is True, 'could not select original window')
-        focused = await call(wire, 'ui_set_focus', {'automation_id': SELECTORS['from_automation_id']})
+        focused = await call(wire, 'ui_set_focus', {'automation_id': selectors['from_automation_id']})
         require(not focused.error and focused.body.get('focused') is True and desktop.foreground() == own and released(),
                 'original drag receiver is not ready for physical input')
         calls.extend([selected, focused])
@@ -181,16 +197,24 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             calls.append(answer)
             after, foreign_after = await sample(mark + '/after'), await foreign(mark + '/after')
             buttons_released = released()
-            body = answer.body
-            require(not answer.error and body.get('dragged') is True and
-                    [body['x1'], body['y1'], body['x2'], body['y2']] == list(coords.values()) and
-                    body['final_pointer'] == target and body['steps'] == len(body['path_points']) - 1 and
-                    body['duration_ms'] >= args.get('speed_ms', 200), f'drag operation did not complete: {answer.response}')
-            proof = require_drag(before, after, control=control, route=body['path_points'], local=local,
+            require_drag_response(answer, source, target)
+            proof = require_drag(before, after, control=control, route=answer.body['path_points'], local=local,
                                  reference=side == 'reference')
             unchanged(foreign_before, foreign_after)
             require(buttons_released, 'physical buttons or modifiers remained down')
             return proof
+
+        if prompt_linked:
+            tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})
+            require(not tree.error, 'the original drag selector tree could not be observed')
+            observed = await drag({**selectors, 'speed_ms': 200}, 'literal-drag', False)
+            points = []
+            for packet in observed['packets']:
+                point = position(packet)
+                client, dpi = local(point)
+                points.append({'point': point, 'client': list(client), 'dpi': dpi})
+            witness_log(directory, 'literal-drag/desktop', {'points': points, 'released': released()}, next_request=wire.next_id)
+            return recorder
 
         if side == 'reference':
             tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})

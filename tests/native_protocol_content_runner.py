@@ -113,6 +113,7 @@ async def capture(
     prompt_snapshot_only: bool = False,
     prompt_function_only: bool = False,
     released_prompt: bool = False,
+    prompt_stale_example: bool = False,
 ) -> dict:
     """Record a whole content capture from one installed peer over its own frames.
 
@@ -176,7 +177,7 @@ async def capture(
                     f"protocol negotiation returned {init.get('protocolVersion')!r}",
                 )
                 await wire.send(method="notifications/initialized", params={})
-                catalog, idle, record, binding = {}, None, None, None
+                catalog, idle, live, record, binding = {}, None, None, None, None
                 if not (breakpoints_only or prompt_only):
                     live = await subscriptions.capture(wire, fixture / "Marker.cs")
                     idle = subscriptions.summarize(live, wire.frames, fixture / "Marker.cs")
@@ -208,7 +209,7 @@ async def capture(
                             "the installed peer started a debugger before the prompt console journey")
                     if prompt_exception_only:
                         prompt_record = await prompt_exception.observe(wire, active, owner, sample_children, workspace,
-                                                                       released=released_prompt)
+                                                                       released=released_prompt, stale_example=prompt_stale_example)
                     elif prompt_snapshot_only or prompt_function_only:
                         prompt_record = await prompt_examples.observe(wire, active, owner, sample_children,
                                                                      snapshot_only=prompt_snapshot_only, function_only=prompt_function_only)
@@ -241,7 +242,7 @@ async def capture(
                 code = await asyncio.wait_for(process.wait(), EOF_TIMEOUT)
                 _, alive = await asyncio.to_thread(psutil.wait_procs, observed, timeout=5)
                 require(
-                    not residue.strip() and code == 0 and not alive,
+                    not residue and code == 0 and not alive,
                     f"unclean EOF: residue={residue[:200]!r} code={code} alive={len(alive)}",
                 )
         except BaseException as error:
@@ -264,6 +265,7 @@ async def capture(
         "protocol": init["protocolVersion"],
         "catalog": catalog,
         "subscriptions": idle,
+        "quietCalls": live,
         "capture": record,
         "binding": binding,
         "active": stage,
@@ -559,17 +561,74 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     return result
 
 
-def capture_negotiation(sides, adapter, output, label, *, separate_workspace=False, **probe):
+def capture_negotiation(sides, adapter, output, profile, *, separate_workspace=False, retain=None, encoding_fixture=None):
     records = {}
     for side, (peer, argv, workspace) in sides.items():
         if separate_workspace:
-            workspace = workspace.with_name(f"{side}-{label}")
-        env = pair.environment(workspace, peer, adapter)
-        if side == "candidate":
-            pair.require_no_python(env)
-        records[side] = asyncio.run(negotiation.capture(peer, argv, workspace, env, **probe))
-        pair.save(output / "raw" / f"{side}-{label}.json", records[side])
+            workspace = workspace.with_name(f"{side}-{profile}")
+        name = f"raw/{side}-{profile}.json"
+        record = partial(pair.save, output / name) if retain is None else partial(retain, name)
+        records[side] = negotiation.capture_installed(profile, peer, argv, workspace, adapter, record,
+                                                      encoding_fixture=encoding_fixture)
     return records
+
+
+def capture_console_observers(platform, sides, adapter, checkout, work, output, retain):
+    """Capture the staged assembler's own peers. No build/install of either product here."""
+    fixture = work / "fixture"
+    fixture.mkdir()
+    (fixture / "Marker.cs").write_bytes(FIXTURE)
+    for profile in (negotiation.NEGOTIATION, negotiation.CATALOG_GUIDANCE, negotiation.PROMPT_PAGINATION,
+                    negotiation.ENCODING, negotiation.ROOTS_FALLBACK):
+        capture_negotiation(sides, adapter, output, profile, separate_workspace=True, retain=retain,
+                            encoding_fixture=fixture if profile == negotiation.ENCODING else None)
+
+    logs = work / "qualification-logs"
+    logs.mkdir()
+    breakpoints = work / "breakpoints"
+    breakpoints.mkdir()
+    (breakpoints / "Marker.cs").write_bytes(FIXTURE)
+    scopes = {"content": fixture, "breakpoints": breakpoints}
+    projects = {(label, side): active_stage.prepare(checkout, directory / side)
+                for label, directory in scopes.items() for side in SIDES}
+    for side, (peer, arguments, workspace) in sides.items():
+        for label, directory in scopes.items():
+            home = workspace.with_name(f"{side}-{label}")
+            prepared = projects[label, side]
+            env = pair.environment(home, peer, adapter)
+            env.update(owned_build_environment(home))
+            if side == "candidate":
+                pair.require_no_python(env)
+            name = side if label == "content" else f"{side}-{label}"
+            result = asyncio.run(capture(
+                peer, arguments, directory, home, env, logs / f"{name}.stderr",
+                output / "raw" / name / "failure.json", prepared, breakpoints_only=label == "breakpoints",
+            ))
+            retain(f"raw/{name}.json", result)
+
+    peers = {side: peer for side, (peer, _, _) in sides.items()}
+    outcomes = asyncio.run(execution.capture(checkout, work, output / "raw", adapter, peers))
+    execution.require_pair(outcomes)
+    witness = output / "raw" / execution.JOURNEY
+    source = (witness / "Program.cs").read_text(encoding="utf-8-sig")
+    for side in SIDES:
+        base = witness / side
+        observation = json.loads((base / "observation.json").read_bytes())
+        journal = base / "fixture.jsonl"
+        retain(f"raw/{side}-execution.json", {
+            "command": [observation["peer"], *observation["arguments"]],
+            "frames": json.loads((base / "frames.json").read_bytes()), "observation": observation,
+            "source": source, "journal": journal.read_bytes().decode("utf-8") if journal.is_file() else None,
+        })
+
+    for other_stop, journey in ((False, mux_active.JOURNEY), (True, mux_active.STOP_JOURNEY)):
+        stage = work / journey
+        stage.mkdir()
+        evidence = output / journey
+        (evidence / "raw").mkdir(parents=True)
+        mux_sides = {side: (peer, argv, stage / side) for side, (peer, argv, _) in sides.items()}
+        capture_mux(platform, mux_sides, adapter, stage, evidence, active_checkout=checkout,
+                    other_client_stop=other_stop, retain=retain)
 
 
 def run_owned(args, checkout, scratch, output):
@@ -673,13 +732,11 @@ def run_owned(args, checkout, scratch, output):
             return summary
         if qualification or no_adapter or args.journey == "encoding":
             if qualification:
-                catalog = capture_negotiation(sides, adapter, output, "catalog-guidance",
-                                              separate_workspace=True, catalog_guidance=True)
+                catalog = capture_negotiation(sides, adapter, output, "catalog-guidance", separate_workspace=True)
                 evidence["catalogGuidance"] = prompt_pagination_observation(catalog, catalog_guidance=True)
             records = capture_negotiation(
                 sides, adapter, output, "encoding" if qualification else args.journey, separate_workspace=qualification,
-                encoding_fixture=None if no_adapter else fixture, roots_only=roots_only,
-                prompt_pagination=pagination_only, catalog_guidance=catalog_only,
+                encoding_fixture=None if no_adapter else fixture,
             )
             if pagination_only or catalog_only:
                 require(not adapter.exists(), "headless catalog capture provisioned an unexpected debugger")
@@ -830,7 +887,7 @@ def allocate_mux_root(platform, environ):
     return root
 
 
-def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None, other_client_stop=False):
+def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None, other_client_stop=False, retain=None):
     from .native_protocol_mux_transport import capture as capture_transport
 
     launch = {
@@ -869,6 +926,7 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
                 report = asyncio.run(capture_transport(
                     settings, Path(plan["executable"]),
                     partial(mux_active.journey, prepared=prepared, other_stop=observation), raw, with_daemon=True,
+                    record_commands=retain is not None,
                 ))
             except Exception:
                 failure_record_path = raw / "failure.json"
@@ -897,6 +955,12 @@ def capture_mux(platform, sides, adapter, work, output, *, active_checkout=None,
             except ValueError as error:
                 outcome.update(observedIsolation=False, receiverError=str(error))
         pair.save(raw / "result.json", report)
+        if retain is not None:
+            retain(f"raw/{side}-{mux_active.STOP_JOURNEY if other_client_stop else mux_active.JOURNEY}.json", {
+                "command": launch[side]["server"], "clients": [row["argv"] for row in settings["clients"]],
+                "report": report, "wires": json.loads((raw / "wires.json").read_bytes()),
+                "otherStop": observation,
+            })
         require(report["cleanup"]["confirmed"] is True, f"{side} mux cleanup unconfirmed")
         results[side] = mux_result(report)
         if active_checkout is not None:
@@ -1044,12 +1108,10 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
         neg = []
         if not (breakpoints_only or prompt_only):
             probe = work / "negotiation" / label
-            neg = asyncio.run(
-                negotiation.capture(
-                    peer, arguments, probe, pair.environment(probe, peer, adapter)
-                )
+            neg = negotiation.capture_installed(
+                negotiation.NEGOTIATION, peer, arguments, probe, adapter,
+                partial(pair.save, raw / f"{label}-negotiation.json"),
             )
-            pair.save(raw / f"{label}-negotiation.json", neg)
             require(
                 len(neg) == NEGOTIATION_DIALECTS,
                 f"the negotiation stage ran {len(neg)} processes on {label}; "

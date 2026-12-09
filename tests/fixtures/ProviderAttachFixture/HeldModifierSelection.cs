@@ -13,11 +13,12 @@ internal sealed class HeldModifierSelection
     internal HeldModifierSelection()
     {
         AutomationProperties.SetAutomationId(List, "HeldModifierList");
+        var prompt = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PROMPT_MODIFIERS") == "1";
         for (var index = 0; index < _rows.Length; index++)
         {
             var row = new ListBoxItem { Content = $"Held modifier row {index}", MinHeight = 28 };
             _rows[index] = row;
-            AutomationProperties.SetAutomationId(row, $"HeldModifierRow{index}");
+            AutomationProperties.SetAutomationId(row, prompt ? $"Row_{3 + index * 2}" : $"HeldModifierRow{index}");
             List.Items.Add(row);
         }
     }

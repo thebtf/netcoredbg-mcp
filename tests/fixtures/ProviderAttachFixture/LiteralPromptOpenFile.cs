@@ -30,22 +30,35 @@ internal sealed class LiteralPromptOpenFile
         if (!Environment.Is64BitProcess || !Environment.UserInteractive ||
             !HasEnvironment("GITHUB_ACTIONS", "true") || !HasEnvironment("GITHUB_EVENT_NAME", "workflow_dispatch") ||
             !HasEnvironment("RUNNER_ENVIRONMENT", "github-hosted") || !HasEnvironment("RUNNER_ARCH", "X64") ||
-            !HasEnvironment("GITHUB_REPOSITORY", "thebtf/netcoredbg-mcp") || !HasEnvironment("GITHUB_JOB", "parity") ||
-            !HasEnvironment("PARITY_CARD", "NCD-043") || !HasEnvironment("PARITY_MODE", "literal-prompt-open") ||
-            !HasEnvironment("PARITY_INSTALL_PLATFORM", "windows-x64") || !HasEnvironment("PARITY_READ_PROFILE", "primary") ||
+            !HasEnvironment("GITHUB_REPOSITORY", "thebtf/netcoredbg-mcp") ||
             nonce.Length != 32 || nonce.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
             Environment.GetEnvironmentVariable("RUNNER_TEMP") is not { } temp || !System.IO.Path.IsPathFullyQualified(temp) ||
             !long.TryParse(Environment.GetEnvironmentVariable("GITHUB_RUN_ID"), out var run) || run <= 0 ||
             !long.TryParse(Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"), out var attempt) || attempt <= 0 ||
-            !string.Equals(System.IO.Path.GetFullPath(scratch), System.IO.Path.Combine(temp,
-                $"native-replacement-{run}-{attempt}", "installed-read", "primary-wpf-candidate", "fixture"),
-                StringComparison.OrdinalIgnoreCase))
+            !OwnsScratch(scratch, temp, run, attempt))
             throw new IOException("The literal Open fixture requires the isolated NCD-043 primary Windows job.");
 
         var identity = ProbeIdentity();
         if (!HasEnvironment(IdentityVariable, identity))
             throw new IOException("The literal Open input did not match the runner's lease.");
         return new LiteralPromptOpenFile(identity, Encoding.UTF8.GetBytes($"ncd-043-literal-open:{nonce}"));
+    }
+
+    private static bool OwnsScratch(string scratch, string temp, long run, long attempt)
+    {
+        string expected;
+        if (HasEnvironment("GITHUB_JOB", "parity") && HasEnvironment("PARITY_CARD", "NCD-043") &&
+            HasEnvironment("PARITY_MODE", "literal-prompt-open") && HasEnvironment("PARITY_INSTALL_PLATFORM", "windows-x64") &&
+            HasEnvironment("PARITY_READ_PROFILE", "primary"))
+            expected = System.IO.Path.Combine(temp, $"native-replacement-{run}-{attempt}", "installed-read",
+                "primary-wpf-candidate", "fixture");
+        else if (HasEnvironment("GITHUB_JOB", "mcp-qualification") && HasEnvironment("NCD043_CARD", "NCD-043") &&
+            HasEnvironment("NCD043_SCOPE", "qualification") && HasEnvironment("NCD043_PLATFORM", "windows-x64") &&
+            long.TryParse(Environment.GetEnvironmentVariable("NCD043_JOB_ID"), out var job) && job > 0)
+            expected = System.IO.Path.Combine(temp, $"ncd-043-content-windows-x64-{run}-{attempt}", "work", "ui", "open", "fixture");
+        else
+            return false;
+        return string.Equals(System.IO.Path.GetFullPath(scratch), expected, StringComparison.OrdinalIgnoreCase);
     }
 
     internal (string Marker, string Sha256) Read(string acceptedPath)

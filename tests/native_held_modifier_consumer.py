@@ -23,6 +23,9 @@ RETIREMENT = 'owned-held-modifiers-retire'
 HOLD, GET, CLICK, RELEASE = TOOLS = ('ui_hold_modifiers', 'ui_get_held_modifiers', 'ui_click_at', 'ui_release_modifiers')
 SCENE = 'NATIVE_DISCOVERY_HELD_MODIFIERS'
 PROFILE = {SCENE: '1'}
+PROMPT_FLAG = "NATIVE_DISCOVERY_PROMPT_MODIFIERS"
+PROMPT_ROWS = ("Row_3", "Row_5", "Row_7")
+SELECTOR_CLICK = "ui_click"
 LIST = {'automation_id': 'HeldModifierList', 'control_type': 'List'}
 SAMPLE = 'snapshot-sample'
 CTRL = (0x11, 0xA2)
@@ -39,6 +42,11 @@ class Stage:
     def exchange(self, before):
         if self.row is not None:
             point = before['fixture']['heldSelection']['rows'][self.row]['point']
+            if self.tool == SELECTOR_CLICK:
+                row = PROMPT_ROWS[self.row]
+                return {"automation_id": row}, {
+                    "clicked": True, "automationId": row, "method": "MouseClick", **point,
+                }
             return point, {'clicked': True, 'position': point}
         if self.tool == HOLD:
             return {'modifiers': ['ctrl']}, {'held': True, 'modifiers': ['ctrl']}
@@ -51,6 +59,13 @@ STAGES = (
     Stage('hold', HOLD), Stage('get-before-clicks', GET),
     Stage('click-first', CLICK, (0,), 0), Stage('click-last', CLICK, (0, 2), 2),
     Stage('get-after-clicks', GET, (0, 2)), Stage('release-all', RELEASE, (0, 2)), Stage('get-clear', GET, (0, 2)),
+)
+
+
+PROMPT_STAGES = (
+    *STAGES[:2],
+    *(Stage(f"click-{row}", SELECTOR_CLICK, tuple(range(index + 1)), index) for index, row in enumerate(PROMPT_ROWS)),
+    *(Stage(stage.label, stage.tool, (0, 1, 2)) for stage in STAGES[-3:]),
 )
 
 
@@ -96,7 +111,7 @@ def receiver_id(raw):
     return identity
 
 
-def check_sample(sample, identity, seq, selected, physical):
+def check_sample(sample, identity, seq, selected, physical, *, prompt_linked=False):
     raw, desktop = sample['fixture'], sample['desktop']
     pid, _, hwnd = identity
     pointer, keyboard, selection = (raw[key] for key in ('pointer', 'keyboard', 'heldSelection'))
@@ -109,7 +124,8 @@ def check_sample(sample, identity, seq, selected, physical):
     require(selection['selected'] == list(selected), f'wrong independently observed selection: {selection["selected"]}')
     require(desktop['pressed'] == list(physical), 'unexpected physical key or button state')
     rows = selection['rows']
-    require([row['id'] for row in rows] == [f'HeldModifierRow{index}' for index in range(3)] and
+    row_ids = PROMPT_ROWS if prompt_linked else tuple(f'HeldModifierRow{index}' for index in range(3))
+    require(tuple(row['id'] for row in rows) == row_ids and
             all(set(row['point']) == {'x', 'y'} and all(type(v) is int for v in row['point'].values()) for row in rows) and
             rows[0]['point']['y'] < rows[1]['point']['y'] < rows[2]['point']['y'], 'missing distinct original row points')
     require(len(desktop['rows']) == len(rows) and all(row['hit'] == [int(hwnd), pid] and
@@ -123,12 +139,14 @@ def check_sample(sample, identity, seq, selected, physical):
 
 def check_reply(stage, reply, before):
     arguments, expected = stage.exchange(before)
+    body_matches = reply.body.items() >= expected.items() if stage.tool == SELECTOR_CLICK else reply.body == expected
     require(reply.name == stage.tool and reply.arguments == arguments and
-            not reply.error and reply.body == expected, f'{stage.label}: wrong public modifier or click reply')
+            not reply.error and body_matches, f'{stage.label}: wrong public modifier or click reply')
 
 
-def check_step(stage, before, after, identity, seq):
-    check_sample(after, identity, seq, stage.selected, CTRL if stage.tool != RELEASE and stage.label != 'get-clear' else ())
+def check_step(stage, before, after, identity, seq, *, prompt_linked=False):
+    physical = CTRL if stage.tool != RELEASE and stage.label != 'get-clear' else ()
+    check_sample(after, identity, seq, stage.selected, physical, prompt_linked=prompt_linked)
     early, late = before['fixture'], after['fixture']
     require(early['heldSelection']['rows'] == late['heldSelection']['rows'] and
             before['desktop']['rows'] == after['desktop']['rows'], 'original row geometry changed')
@@ -143,7 +161,7 @@ def check_step(stage, before, after, identity, seq):
                 f'{stage.label}: an extra pointer action reached the original receiver')
         return
     buttons = [packet for packet in packets if packet['kind'] != 'move']
-    point, _ = stage.exchange(before)
+    point = early['heldSelection']['rows'][stage.row]['point']
     mapped = before['desktop']['rows'][stage.row]
     require([packet['kind'] for packet in buttons] == ['left-down', 'left-up'], 'not exactly one physical click')
     for packet, down in zip(buttons, (True, False), strict=True):
@@ -184,13 +202,23 @@ def check_setup(lookup):
             'the original list was not resolved on the installed session')
 
 
-async def journey(wire, fixture, directory, decoy_directory, framework, side, *, qualification=False):
-    hosted('qualification' if qualification else SCOPE)
+async def journey(wire, fixture, directory, decoy_directory, framework, side, *, qualification=False, prompt_linked=False):
+    stages = PROMPT_STAGES if prompt_linked else STAGES
+    if prompt_linked:
+        from .native_protocol_qualification_desktop import modifier_literals, locate
+        from .native_protocol_qualification_job import hosted as qualification_job
+
+        qualification_job("windows-x64")
+        render = await wire.call("prompts/get", {"name": "debug-gui"})
+        for literal in modifier_literals().values():
+            locate(render, literal, after_heading="### Ctrl+click multi-select workflow")
+    else:
+        hosted('qualification' if qualification else SCOPE)
     require(framework == 'wpf' and side in ('reference', 'candidate') and directory != decoy_directory,
             'wrong installed held-modifier cell')
     oracle, decoy = SelectionOracle(directory), DecoyOracle(decoy_directory)
     start = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent), 'env': {
-        **PROFILE, 'NATIVE_DISCOVERY_ORACLE_DIR': str(directory),
+        **PROFILE, **({PROMPT_FLAG: '1'} if prompt_linked else {}), 'NATIVE_DISCOVERY_ORACLE_DIR': str(directory),
     }, 'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False})
     require(not start.error and start.body.get('success') is True, 'could not start the ordinary held-modifier receiver')
     bound = await wait_for_phase(oracle, 'main', required=('main',), next_request=wire.next_id)
@@ -222,29 +250,30 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
 
         other = await foreign('before')
         before = await sample('before')
-        check_sample(before, identity, 1, (), ())
-        for seq, stage in enumerate(STAGES, 2):
+        check_sample(before, identity, 1, (), (), prompt_linked=prompt_linked)
+        for seq, stage in enumerate(stages, 2):
             args, _ = stage.exchange(before)
             require(desktop.foreground() == hwnd and desktop.owner(hwnd) == pid and
                     pressed(desktop) == before['desktop']['pressed'], 'receiver or physical key state changed before dispatch')
             if stage.row is not None:
-                require(desktop.hit(args) == (hwnd, pid), 'original row no longer receives the physical point')
+                point = before['fixture']['heldSelection']['rows'][stage.row]['point']
+                require(desktop.hit(point) == (hwnd, pid), 'original row no longer receives the physical point')
             reply = await call(wire, stage.tool, args)
             after = await sample(stage.label)
             check_reply(stage, reply, before)
-            check_step(stage, before, after, identity, seq)
+            check_step(stage, before, after, identity, seq, prompt_linked=prompt_linked)
             replies.append(reply)
             before = after
         after_clicks = await foreign('after')
         check_decoy(other, after_clicks, before['fixture'])
         settled = await sample('settled')
-        check_step(STAGES[-1], before, settled, identity, len(STAGES) + 2)
+        check_step(stages[-1], before, settled, identity, len(stages) + 2, prompt_linked=prompt_linked)
         extra = []
         if qualification:
             extra = await ownership_edges(wire, desktop, sample, settled, identity)
             check_decoy(after_clicks, await foreign('ownership-after'), settled['fixture'])
     record = Recorder(framework, side, 'primary')
-    record.record('held-modifier-sequence', 'Signed Ctrl persisted across two original list row clicks, then cleared',
+    record.record('held-modifier-sequence', 'Signed Ctrl persisted across original list row clicks, then cleared',
                   {'selected': before['fixture']['heldSelection']['selected']}, replies + extra)
     if qualification:
         for tool in (HOLD, GET, RELEASE):
@@ -381,23 +410,25 @@ async def ownership_edges(wire, desktop, sample, before, identity):
     return calls
 
 
-def replay(frames, fixture_journal, decoy_journal, processes):
+def replay(frames, fixture_journal, decoy_journal, processes, *, prompt_linked=False):
     """Validate either installed peer's original frames and independent witnesses without input."""
     from .native_window_read_pair import drained
 
+    stages = PROMPT_STAGES if prompt_linked else STAGES
     pairs = original_tool_pairs(frames)
     calls = []
     for pair in pairs.values():
         req, res = pair['request'], pair['response']
         calls.append(Call(req['params']['name'], req['params']['arguments'], req, res))
     require([reply.name for reply in calls] == ['start_debug', 'get_debug_state', 'ui_find_element',
-                                                *(stage.tool for stage in STAGES), 'stop_debug'],
+                                                *(stage.tool for stage in stages), 'stop_debug'],
             'missing, extra, reordered or replayed public operation')
     start, owner, lookup, *actions, stop = calls
     require(start.arguments.get('stealth_mode') is False and start.arguments.get('env', {}).get(SCENE) == '1'
             and owner.arguments == stop.arguments == {} and lookup.arguments == LIST, 'not the ordinary installed journey')
     check_setup(lookup)
-    require(len(fixture_journal) == len(STAGES) + 3 and [row['label'] for row in decoy_journal] == ['before', 'after'],
+    require((start.arguments['env'].get(PROMPT_FLAG) == '1') is prompt_linked, 'wrong modifier fixture selectors')
+    require(len(fixture_journal) == len(stages) + 3 and [row['label'] for row in decoy_journal] == ['before', 'after'],
             'missing or extra receiver samples')
     main, first, *samples, settled = fixture_journal
     require(main['label'] == 'main' and main['nextRequest'] == owner.request['id'], 'missing launched receiver sample')
@@ -409,19 +440,19 @@ def replay(frames, fixture_journal, decoy_journal, processes):
     identity = receiver_id(before['fixture'])
     require(receiver_id(main['observation']) == identity and not owner.error and
             owner.body.get('debuggeePid') == identity[0], 'wire did not identify the original launched receiver')
-    check_sample(before, identity, 1, (), ())
+    check_sample(before, identity, 1, (), (), prompt_linked=prompt_linked)
     origins = {}
-    for seq, (stage, reply, row, following) in enumerate(zip(STAGES, actions, samples, (*actions[1:], stop), strict=True), 2):
+    for seq, (stage, reply, row, following) in enumerate(zip(stages, actions, samples, (*actions[1:], stop), strict=True), 2):
         request_id = reply.request['id']
         require(row['label'] == stage.label and row['nextRequest'] == following.request['id'] == request_id + 1,
                 'receiver sample did not follow its original request')
         after = row['observation']
         check_reply(stage, reply, before)
-        check_step(stage, before, after, identity, seq)
+        check_step(stage, before, after, identity, seq, prompt_linked=prompt_linked)
         origins[stage.label] = {'firstRequest': request_id, 'nextStageRequest': row['nextRequest']}
         before = after
     require(settled['label'] == 'settled' and settled['nextRequest'] == end, 'missing settled pre-stop sample')
-    check_step(STAGES[-1], before, settled['observation'], identity, len(STAGES) + 2)
+    check_step(stages[-1], before, settled['observation'], identity, len(stages) + 2, prompt_linked=prompt_linked)
     require_single_lifetime(pairs, origins)
     d0, d1 = (row['observation'] for row in decoy_journal)
     check_decoy(d0, d1, first['observation']['fixture'])

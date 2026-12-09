@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import ntpath
 from pathlib import Path
 
 from .native_replacement_probe import RecordingWire, require
@@ -45,7 +45,7 @@ def summarize(record, frames, file):
     def reply(label):
         return calls[label]["response"]
     initial, added, cleared = (resource(reply(label)) for label in ("initial", "added", "cleared"))
-    key = str(file).lower() if os.name == "nt" else str(file)
+    key = str(file).lower() if ntpath.splitdrive(str(file))[0] else str(file)
     rows = added.get(key, []) if isinstance(added, dict) else []
     def position(direction, message):
         hits = [i for i, row in enumerate(frames) if row["direction"] == direction and json.loads(row["text"]) == message]

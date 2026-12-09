@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 from itertools import count
 from pathlib import Path
 from uuid import uuid4
@@ -96,8 +97,9 @@ def top_fixture_frame(reply, marker, source, method):
     location = top.get("source")
     if isinstance(location, dict):
         location = location.get("path")
-    require(isinstance(location, str) and Path(location).resolve() == source.resolve()
-            and marker(top["line"]) and method(top["name"]),
+    matches = isinstance(location, str) and (Path(location).resolve() == source.resolve()
+              if isinstance(source, Path) else source.is_absolute() and type(source)(location) == source)
+    require(matches and marker(top["line"]) and method(top["name"]),
             f"Unexpected source or frame for the actual stop: {top}")
     return top
 
@@ -382,7 +384,8 @@ async def observe(side, entry, adapter, environment, cwd, out, program, source, 
     with (out / "stderr.log").open("xb") as stderr:
         proc = await asyncio.create_subprocess_exec(str(entry), *args, cwd=cwd, env=env,
                                                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                                                   stderr=stderr, limit=4 * 1024 * 1024)
+                                                   stderr=stderr, limit=4 * 1024 * 1024,
+                                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         wire = InspectionWire(proc)
         failure, eof, forced = None, False, False
         scenario = None

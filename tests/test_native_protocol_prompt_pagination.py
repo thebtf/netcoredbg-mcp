@@ -188,6 +188,34 @@ def test_a_stable_native_page_is_not_judged_against_the_wheels_tool_set():
     assert observed["catalog"]["tools/list"]["samePage"] is True
 
 
+@pytest.mark.parametrize("defect", (None, "reference-refusal", "candidate-refusal", "undocumented-edit", "wrong-description"))
+def test_formal_pagination_requires_both_guidance_replies_and_retains_their_wire(defect):
+    from tests.native_protocol_qualification import replay_pagination
+
+    left = with_guidance({**catalog_recording(False), "peerPid": 1}, candidate=False,
+                         refuse_crash=defect == "reference-refusal")
+    right = with_guidance({**catalog_recording(False), "peerPid": 2}, candidate=True,
+                          refuse_crash=defect == "candidate-refusal")
+    modern = {**catalog_recording(True), "peerPid": 3}
+    if defect == "undocumented-edit":
+        change(right, -7, lambda msg: msg["result"]["messages"][0]["content"].update(
+            text=msg["result"]["messages"][0]["content"]["text"].replace("selected frame", "first frame")))
+    if defect == "wrong-description":
+        change(right, -5, lambda msg: msg["result"].update(description="A different debugging plan"))
+    args = ({"legacy": left}, {"legacy": right, "modern": modern},
+            {"legacy": recording(False)}, {"legacy": recording(False), "modern": recording(True)})
+    if defect:
+        with pytest.raises(ValueError, match="guidance"):
+            replay_pagination(*args)
+        return
+    request, reference, candidate = replay_pagination(*args)
+    for side, capture, evidence in (("reference", left, reference), ("candidate", right, candidate)):
+        sent = [json.loads(row["text"]) for row in capture["frames"][-10::2]]
+        received = [json.loads(row["text"]) for row in capture["frames"][-9::2]]
+        assert [row for row in request[side]["legacy"] if row["method"] == "prompts/get"] == sent
+        assert evidence["legacy"]["replies"][-5:] == received
+
+
 def test_guidance_uses_the_prompt_reply_for_its_own_request_and_keeps_other_observations():
     from tests.native_protocol_content_runner import prompt_pagination_observation
 

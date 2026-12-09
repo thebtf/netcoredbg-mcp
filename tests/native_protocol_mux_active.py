@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from itertools import count
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from uuid import uuid4
 
 import psutil
@@ -54,11 +54,15 @@ def tagged_output(text, tag, identity, program):
     row = facts[0]
     started = row.get("startedUnixMs")
     argv = row.get("argv")
+    path = PurePosixPath if str(program).startswith("/") else PureWindowsPath
+    expected = path(program)
+    actual = path(argv[0]) if isinstance(argv, list) and argv and isinstance(argv[0], str) else path()
+    same_assembly = actual == expected or ({actual.suffix.lower(), expected.suffix.lower()} == {".dll", ".exe"}
+                                           and actual.with_suffix("") == expected.with_suffix(""))
     require(row.get("generation") == tag and type(row.get("pid")) is int and row["pid"] == identity["pid"]
             and type(started) is int and started > 0
             and abs(started - identity["createTime"] * 1000) <= BIRTH_TOLERANCE_MS
-            and isinstance(argv, list) and bool(argv) and isinstance(argv[0], str)
-            and Path(argv[0]).is_absolute() and same_program(argv[0], program),
+            and actual.is_absolute() and same_assembly,
             "output identity does not match the owned console's tag, PID, birth and staged assembly")
     return row
 
@@ -295,9 +299,9 @@ async def journey(wires, _markers, daemon, prepared, *, other_stop=None):
         finally:
             cleanup = await asyncio.gather(*(active.termination({"pid": pid, "createTime": born})
                                              for pid, born in sorted(launched)))
+            cleanup = [{**row, "birth": born} for (_, born), row in zip(sorted(launched), cleanup, strict=True)]
             if other_stop is not None:
-                other_stop["managedCleanup"] = [{**row, "birth": born}
-                                                for (_, born), row in zip(sorted(launched), cleanup)]
+                other_stop["managedCleanup"] = cleanup
             require(all(row["terminated"] is True for row in cleanup), f"new managed descendants survived stop: {cleanup}")
             remaining = descendants(daemon) - before
             if other_stop is not None:

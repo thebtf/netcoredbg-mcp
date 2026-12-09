@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -289,7 +290,7 @@ def test_open_retires_only_its_own_input_and_parent():
 
 @pytest.fixture
 def local_capture(monkeypatch, tmp_path):
-    monkeypatch.setattr(literal_open, "require_literal_runner", lambda _sha: None)
+    monkeypatch.setattr(literal_open, "require_literal_runner", lambda _sha: ROUTE)
     for name, value in {**ROUTE, "RUNNER_OS": "Windows", "GITHUB_SHA": "a" * 40,
                         "RUNNER_TEMP": str(tmp_path), "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "2"}.items():
         monkeypatch.setenv(name, value)
@@ -592,6 +593,35 @@ def test_archived_open_binds_package_attempt_and_original_receiver(staged_open, 
 
     write_diagnostic()
     assert verify() == replayed
+
+    from . import native_protocol_qualification_desktop as desktop
+    from .native_protocol_qualification_job import ROUTE as JOB_ROUTE
+
+    formal_request = json.loads(frames[0]["text"])
+    formal_env = formal_request["params"]["arguments"]["env"]
+    formal_env.update(JOB_ROUTE, NCD043_PLATFORM="windows-x64",
+                      GITHUB_SHA=stamp["sourceSha"], NCD043_JOB_ID="8")
+    formal_frames = [{**frames[0], "text": json.dumps(formal_request)}, *frames[1:]]
+    formal_stamp = {**stamp, "scope": "qualification"}
+    original = {"program": launch["program"],
+                "dllBase64": base64.b64encode(b"fixture").decode("ascii")}
+    witness = {
+        "samples": witnesses, "processes": processes, "cleanup": cleanup, "stamp": formal_stamp,
+        "images": {"host": str(native_host), "bridge": str(bridge),
+                   "debugger": str(debugger), "runtime": str(runtime)},
+    }
+    names, observe = desktop.observers("windows-x64")[f"debug-gui/{desktop.OPEN}"]
+    captures = {
+        desktop.wire_member(desktop.OPEN): {"frames": formal_frames},
+        desktop.receiver_member(desktop.OPEN): witness,
+        "raw/windows-receiver.json": original,
+    }
+    _, _, actual = observe(*(captures[name] for name in names))
+    assert actual["receiver"]["fixtureSha256"] == fixture_digest
+    formal_stamp["fixtureSha256"] = digest(b"substitute")
+    with pytest.raises(ValueError, match="different installed cell"):
+        observe(*(captures[name] for name in names))
+
     with pytest.raises(ValueError, match="GitHub digest"):
         verify(diagnostic_sha256="0" * 64)
     with pytest.raises(ValueError, match="different sources or attempts"):

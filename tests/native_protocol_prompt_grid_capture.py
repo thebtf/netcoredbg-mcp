@@ -45,8 +45,21 @@ async def capture_grid(source_sha, paths, workspace, output, proof):
     run_scratch = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / (
         f"native-replacement-{int(os.environ['GITHUB_RUN_ID'])}-{int(os.environ['GITHUB_RUN_ATTEMPT'])}"
     )
+    if os.environ.get("GITHUB_JOB") == "mcp-qualification":
+        from .native_installed_pair import owned_evidence
+        from .native_protocol_content_runner import scratch_root
+        from .native_protocol_qualification_job import hosted
+
+        job = hosted("windows-x64")
+        require(job.source == source_sha, "Wrong formal Grid source")
+        run_scratch = scratch_root(job.platform, job.run, job.attempt).resolve(strict=True)
+        require(workspace == run_scratch / "work/ui/grid"
+                and output == owned_evidence("043-qualification-diagnostic", job.platform, job.run, job.attempt) / "windows/grid",
+                "Wrong formal Grid cell")
+    else:
+        require(output.resolve().is_relative_to(run_scratch), "Wrong diagnostic Grid output")
     require(all(path.resolve().is_relative_to(run_scratch) and path.resolve() != run_scratch
-                for path in (*paths, workspace, output)), "grid capture paths must belong to this hosted run")
+                for path in (*paths, workspace)), "grid capture paths must belong to this hosted run")
     program, _, bridge, _, _ = paths
     require(bridge.is_file(), "the installed primary provider is required")
     oracle = workspace / "fixture"
@@ -111,7 +124,8 @@ async def capture_grid(source_sha, paths, workspace, output, proof):
     await capture_side("candidate", "wpf", paths, workspace, output, proof, CELL, journey=journey,
                        tools=TOOLS, after_stop=after_stop, literal_prompt_grid=True)
     result = replay(load(output / f"{label}-wire.json"), [load(path) for path in sample_paths.values()],
-                    load(output / f"{label}-processes.json"), load(retirement_path), program, oracle)
+                    load(output / f"{label}-processes.json"), load(retirement_path),
+                    program, oracle, program_sha=sha256(program))
     save(output / f"{label}-replay.json", result)
     require(result["observedHit"] == "direct-provider-cell-text",
             "the literal grid did not exercise the passive text hit")
