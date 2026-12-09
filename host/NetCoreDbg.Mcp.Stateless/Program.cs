@@ -3306,7 +3306,7 @@ internal static partial class Program
             LegacyTraceStopEvidence? stopEvidence = null;
             LegacyTraceAttempt[]? attempts = null;
             var callerClassifies = requestedStop is not null;
-            var diagnostic = callerClassifies && LegacyTraceDiagnostics?.IsEnabled(LogLevel.Debug) == true
+            var diagnostic = LegacyTraceDiagnostics?.IsEnabled(LogLevel.Debug) == true
                 ? LegacyTraceDiagnostics : null;
             var stage = "admit";
             var stageStarted = diagnostic is null ? 0L : Stopwatch.GetTimestamp();

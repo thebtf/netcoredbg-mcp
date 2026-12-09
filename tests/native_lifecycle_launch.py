@@ -3441,6 +3441,9 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     env = child_environment(
         inputs.root, inputs.entry, inputs.debugger, Path(dotnet) if dotnet else None
     )
+    if inputs.peer == "native" and inputs.platform == "windows-x64" and inputs.journey == "owner-tools":
+        env["LOG_LEVEL"] = "DEBUG"
+        env["LOG_FILE"] = str(inputs.output / "native-trace-debug.log")
     shim = None
     if inputs.shim_inputs is not None:
         stock, alternate = inputs.shim_inputs

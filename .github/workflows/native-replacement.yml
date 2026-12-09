@@ -4260,6 +4260,13 @@ jobs:
         shell: pwsh
         run: python -m tests.native_lifecycle_managed_evidence ${{ matrix.platform }} $env:NCD037_LIFECYCLE_JOB_ID
 
+      - name: Verify autonomous trace logging without a desktop
+        if: matrix.platform == 'windows-x64' && inputs.mode == 'diagnostic' && env.LIFECYCLE_JOURNEY == 'owner-tools'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves'
+
       - name: Run the two-sided lifecycle diagnostic
         if: ${{ !cancelled() && inputs.lifecycle_journey != 'attach-managed' && (success() || env.LIFECYCLE_JOURNEY == 'compound') }}
         env:
