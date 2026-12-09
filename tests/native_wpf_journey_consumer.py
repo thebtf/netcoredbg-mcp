@@ -688,11 +688,19 @@ def verify_annotation_pixels(data, encoding, size, boxes, *, marked, numbered=Tr
                 strokes = [tuple(px for px in columns if min(rgb.getpixel((px, py))) >= threshold)
                            for py in range(top - 12, top - 2)]
                 ink = [row for row in strokes if row]
-                # In this fixture, 1 has a narrow lower stem and 2 has a wide foot.
-                require(len(ink) >= 7 and (
-                    (number == 1 and max(map(len, ink[-2:])) <= 2) or
-                    (number == 2 and len(ink[-1]) >= 3)
-                ), f"badge above {left, top} does not show element number {number}")
+                bottom = ink[-1] if ink else ()
+                if len(ink) < 7:
+                    matches = False
+                elif number == 1:
+                    matches = max(map(len, ink[-2:])) <= 2
+                elif number in (2, 3) and len(bottom) >= 3:
+                    midpoint = (bottom[0] + bottom[-1]) / 2
+                    lower = ink[-2]
+                    matches = (sum(lower) / len(lower) < midpoint if number == 2
+                               else sum(lower) / len(lower) > midpoint)
+                else:
+                    matches = False
+                require(matches, f"badge above {left, top} does not show element number {number}")
 
 
 async def raster_annotated_click_journey(wire, app, cover_root, original, cover, target, artifacts, evidence, captures):

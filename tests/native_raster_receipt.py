@@ -204,18 +204,32 @@ class RasterReplay:
         if tool == ANNOTATION:
             marks = meta["elements"]
             require(meta["element_count"] == len(marks) and type(meta["generation"]) is int, "wrong annotation index")
+            root_only = stage == "root-only"
+            controls = (("button", ACTION, "Record fixture action"), ("text", "nativeAnnotationText", "Annotation text witness"))
+            indexed = {}
             if args.get("compact", True):
-                require(any(isinstance(mark, str) and "Record fixture action" in mark for mark in marks),
-                        "compact index lacks the known receiver")
-            elif args.get("max_depth") == 0:
+                labels = [re.fullmatch(r"([1-9][0-9]*): (.+)", mark) for mark in marks if isinstance(mark, str)]
+                require(len(labels) == len(marks) and all(labels), "invalid compact annotation index")
+                for label in labels:
+                    indexed.setdefault(label[2], int(label[1]))
+            elif root_only:
                 require([mark["type"] for mark in marks] == ["Window"], "depth zero must identify only the root")
             else:
-                require(sum(mark.get("automationId") == ACTION for mark in marks) == 1, "receiver mark is missing or duplicated")
+                for _, automation_id, _ in controls:
+                    numbers = [mark.get("id") for mark in marks if mark.get("automationId") == automation_id]
+                    require(len(numbers) <= 1, "duplicate fixture control in the annotation index")
+                    if numbers:
+                        require(type(numbers[0]) is int and numbers[0] > 0, "invalid annotation element number")
+                        indexed[automation_id] = numbers[0]
             independent = report["annotationGeometry"]
             boxes = []
-            for number, key in enumerate(("button", "text"), 1):
-                if key == "text" and (stage == "button-index" or (self.reference and args.get("interactive_only", True))):
+            for key, automation_id, name in controls:
+                if key == "text" and stage == "button-index":
                     break
+                number = indexed.get(name if args.get("compact", True) else automation_id)
+                if key == "text" and self.reference and not root_only and number is None:
+                    continue
+                require(root_only or number is not None, "fixture control is missing from the annotation index")
                 rect = independent[key]
                 box = tuple((rect[edge] - bounds[origin]) * dimensions[axis] // size[axis]
                             for edge, origin, axis in (("left", "left", 0), ("top", "top", 1),
@@ -224,7 +238,7 @@ class RasterReplay:
             if hd is not None:
                 marker = INVOKED if stage == "published-index" else INITIAL
                 for data, codec in ((inline, "WEBP"), (hd, encoding)):
-                    verify_annotation_pixels(data, codec, dimensions, boxes, marked=stage != "root-only",
+                    verify_annotation_pixels(data, codec, dimensions, boxes, marked=not root_only,
                                              numbered=not self.reference, expected_marker=marker)
         elif stage == "stock-compositor-frame":
             require(not self.reference and meta["method"] == "WindowsGraphicsCapture"
@@ -427,7 +441,11 @@ def _check_stage(replay, stage):
     record = replay.refusal(stage, tool, inventory=True)
     row = replay.rows[stage]
     if stage == "wrong-hwnd":
-        _strict_request(row, record["request"]["params"]["arguments"], wrong=True)
+        args = record["request"]["params"]["arguments"]
+        target, cover = _origin(row["window"]), _origin(replay.initial["cover"])
+        require(type(args.get("expected_hwnd")) is int and args["expected_hwnd"] == cover[0] > 0
+                and cover[0] != target[0] and cover[1] != target[1], "wrong HWND case lacks the observed independent cover")
+        _strict_request(row, args, wrong=True)
     if stage == "stale-root":
         original, replacement = _origin(row["window"]), _origin(row["replacement"])
         require(original[0] != replacement[0] and original[1:] == replacement[1:],
@@ -448,8 +466,12 @@ def _check_stage(replay, stage):
         require(row["publicationFailureObserved"] is True, "publication failure was not independently observed")
     if stage == "same-bounds-different-receiver":
         before = row["before"]
+        expected_hit = list(_origin(before)[:2])
         require(before["annotationOverlay"] == before["annotationGeometry"]["button"]
-                and before["annotationOverlayReceivesCenter"] is True, "same-bounds decoy was not in the input path")
+                and before["annotationOverlayReceivesCenter"] is True
+                and row.get("hitBefore") == row.get("hitAfter") == expected_hit
+                and before["annotationOverlayClicks"] == row["after"]["annotationOverlayClicks"] == 0
+                and "receiver changed" in record["error"].lower(), "same-bounds decoy was not the isolated refusal")
     if stage in ("moved-mark", "explicit-stale-generation", "no-marks", "missing-number") and not replay.reference:
         observed = replay.rows[row["annotationStage"]]
         _, mark_request, mark_reply = replay.call(row["annotationStage"], ANNOTATION)

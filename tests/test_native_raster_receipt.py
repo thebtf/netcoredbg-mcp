@@ -24,7 +24,8 @@ class OriginalRasterReplayTests(unittest.TestCase):
         assert ARCHIVES is not None
         path = ARCHIVES / f"{run}-1" / f"{artifact}.zip"
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
-        archive = self.enterContext(ZipFile(path))
+        archive = ZipFile(path)
+        self.addCleanup(archive.close)
         self.assertIsNone(archive.testzip())
 
         def read(name):
@@ -82,6 +83,32 @@ class OriginalRasterReplayTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 self.assertEqual(replay.image(stage, ANNOTATION)["media"]["hd"]["format"], codec)
 
+    def test_real_annotation_rejects_an_index_with_swapped_element_numbers(self):
+        def transform(name, data):
+            if name != "frames.json":
+                return data
+            frames = json.loads(data)
+            for row in frames:
+                payload = json.loads(row["text"])
+                blocks = payload.get("result", {}).get("content", [])
+                if row["direction"] != "received" or len(blocks) != 2 or blocks[-1]["type"] != "text":
+                    continue
+                meta = json.loads(blocks[-1]["text"])
+                if meta.get("generation") != 2 or not isinstance(meta.get("elements"), list):
+                    continue
+                first, second, *_ = meta["elements"]
+                first["id"], second["id"] = second["id"], first["id"]
+                blocks[-1]["text"] = json.dumps(meta)
+                if "structuredContent" in payload["result"]:
+                    payload["result"]["structuredContent"] = meta
+                row["text"] = json.dumps(payload)
+            return json.dumps(frames).encode()
+
+        replay = self.original("47833373472", "16064939117", "0edd535467d571f85a1ab8affad0526cb5185255f100879affc2096c57cbb6ab",
+                               {"full-reduced": {"hd": "full-reduced-hd.png"}}, transform=transform)
+        with self.assertRaisesRegex(ValueError, "element number"):
+            replay.image("full-reduced", ANNOTATION)
+
     def test_changed_retained_raster_cannot_be_substituted(self):
         def transform(name, data):
             return data[:-1] + bytes([data[-1] ^ 1]) if name == "png.png" else data
@@ -120,6 +147,65 @@ def display_receipt(stamp) -> dict[str, Any]:
 
 
 class HostedRasterAdmissionTests(unittest.TestCase):
+    def test_wrong_window_refusal_requires_the_actual_foreign_identity(self):
+        from .native_raster_receipt import _check_stage
+
+        bounds = {"left": 0, "top": 0, "right": 100, "bottom": 90}
+        target = {"hwnd": "24", "pid": 300, "processStartTicks": "400"}
+        cover = {"hwnd": "25", "pid": 301, "processStartTicks": "401"}
+        reply = {"id": 5, "result": {"content": [
+            {"type": "text", "text": '{"error":"Physical target does not match expected HWND"}'},
+        ]}}
+
+        def replay(hwnd):
+            args = {"evidence": True, "expected_hwnd": hwnd, "expected_physical_width": 100,
+                    "expected_physical_height": 90}
+            request = {"id": 5, "method": "tools/call", "params": {"name": SCREEN, "arguments": args}}
+            row = {"stage": "wrong-hwnd", "requestId": 5, "window": target, "geometry": [bounds, {}, 96],
+                   "filesBefore": {}, "filesAfter": {}}
+            frames = [{"direction": kind, "text": json.dumps(frame)} for kind, frame in
+                      (("sent", request), ("received", reply))]
+            members = {"captures.json": json.dumps([{"stage": "initial", "cover": cover}, row]).encode(),
+                       "frames.json": json.dumps(frames).encode()}
+            return _check_stage(RasterReplay(members.__getitem__), "wrong-hwnd")
+
+        self.assertEqual(replay(25)["reply"]["id"], 5)
+        for hwnd in (0, 24, 26):
+            with self.subTest(hwnd=hwnd), self.assertRaises(ValueError):
+                replay(hwnd)
+
+    def test_same_window_overlay_requires_original_top_level_hit_and_refusal(self):
+        from .native_raster_receipt import _check_stage
+
+        button = {"left": 20, "top": 35, "right": 70, "bottom": 70}
+
+        def receiver(hwnd, pid):
+            identity = {"hwnd": hwnd, "pid": pid, "processStartTicks": "400"}
+            return {**identity, "invokeCount": 0, "annotationOverlayClicks": 0,
+                    "pointer": {**identity, "seq": 1, "buttonClicks": 0, "lastSequence": 0, "packets": [], "dropped": 0}}
+
+        def replay(before_hit, after_hit, error):
+            target = {**receiver("24", 300), "annotationGeometry": {"button": button}, "annotationOverlay": button,
+                      "annotationOverlayReceivesCenter": True}
+            cover = receiver("25", 301)
+            args = {"element_id": 1, "generation": 4}
+            request = {"id": 5, "method": "tools/call", "params": {"name": CLICK, "arguments": args}}
+            reply = {"id": 5, "result": {"content": [{"type": "text", "text": json.dumps({"error": error})}]}}
+            row = {"stage": "same-bounds-different-receiver", "requestId": 5, "before": target, "after": dict(target, pointer=dict(target["pointer"], seq=2)),
+                   "foreignBefore": cover, "foreignAfter": dict(cover, pointer=dict(cover["pointer"], seq=2)), "filesBefore": {}, "filesAfter": {},
+                   "foregroundBefore": 24, "foregroundAfter": 24, "hitBefore": before_hit, "hitAfter": after_hit}
+            frames = [{"direction": kind, "text": json.dumps(frame)} for kind, frame in
+                      (("sent", request), ("received", reply))]
+            members = {"captures.json": json.dumps([row]).encode(), "frames.json": json.dumps(frames).encode()}
+            return _check_stage(RasterReplay(members.__getitem__), "same-bounds-different-receiver")
+
+        message = "Annotated receiver changed"
+        self.assertEqual(replay([24, 300], [24, 300], message)["reply"]["id"], 5)
+        for before, after, reply in (([25, 301], [24, 300], message), ([24, 300], [25, 301], message),
+                                     ([24, 300], [24, 300], "Visible receiver is not the original window")):
+            with self.subTest(before=before, after=after, reply=reply), self.assertRaises(ValueError):
+                replay(before, after, reply)
+
     def test_published_index_requires_post_click_marker_in_both_images(self):
         initial, invoked = (36, 59, 225), (26, 196, 86)
         bounds = {"left": 0, "top": 0, "right": 100, "bottom": 90}
@@ -139,7 +225,7 @@ class HostedRasterAdmissionTests(unittest.TestCase):
             row = {"stage": stage, "requestId": 5, "window": target, "geometry": [bounds, {}, 96],
                    "media": {"hd": "annotation.png"}}
             meta = {"width": 100, "height": 90, "preview_width": 100, "format": "png", "hd_path": "annotation.png",
-                    "generation": 4, "element_count": 1, "elements": [{"automationId": "nativeBindingAction"}],
+                    "generation": 4, "element_count": 1, "elements": [{"id": 1, "automationId": "nativeBindingAction"}],
                     "sha256": hashlib.sha256(hd).hexdigest()}
             request = {"id": 5, "method": "tools/call", "params": {"name": ANNOTATION, "arguments": args}}
             reply = {"id": 5, "result": {"content": [

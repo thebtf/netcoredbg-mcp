@@ -816,6 +816,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
+      - name: Reject unsupported raster platform
+        shell: pwsh
+        env:
+          RASTER_PLATFORM: ${{ inputs.install_platform }}
+        run: |
+          if ($env:RASTER_PLATFORM -cnotin @('all', 'windows-x64')) {
+            throw 'NCD-036 qualification requires windows-x64 or all.'
+          }
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
@@ -852,6 +860,7 @@ jobs:
         shell: pwsh
         run: ./tests/Test-HostedDisplayJobBinding.ps1
       - name: Prepare both packages and desktop fixtures
+        id: raster-prepare
         shell: pwsh
         run: python -m tests.native_raster_qualification prepare $env:RASTER_ROOT $env:RASTER_JOB_ID
       - name: Observe both installed peers and restore the guest display
@@ -909,6 +918,15 @@ jobs:
             ${{ env.RASTER_ROOT }}/evidence
             ${{ env.RASTER_ROOT }}/work/prepared.json
           if-no-files-found: warn
+          overwrite: false
+      - name: Retain the exact package for a failed qualification
+        if: ${{ !cancelled() && failure() && steps.raster-prepare.outcome == 'success' && steps.raster-package.outcome != 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-036-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.RASTER_ROOT }}/packages/netcoredbg-mcp-native-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
           overwrite: false
       - name: Remove this run's retained scratch after upload
         if: ${{ always() && env.RASTER_ROOT != '' }}

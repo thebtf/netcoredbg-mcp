@@ -207,7 +207,7 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
 
             await record.image("compact-default", ANNOTATION, {}, **actual)
             await record.image("root-only", ANNOTATION, dict(compact=False, interactive_only=False, max_depth=0), **actual)
-            options = dict(compact=False, interactive_only=False, max_depth=3, format="png", max_width=PREVIEW_WIDTH)
+            options = dict(compact=False, interactive_only=True, max_depth=3, format="png", max_width=PREVIEW_WIDTH)
             _, index = await record.image("full-reduced", ANNOTATION, options, **actual)
             (mark,) = [item for item in index["elements"] if item["automationId"] == ACTION]
             rect = first["annotationGeometry"]["button"]
@@ -225,13 +225,18 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
                         and placed_receiver(original, before, current_geometry, display, marked=True)
                         and placed_receiver(original_cover, foreign, cover_geometry, display),
                         "annotation click did not retain both measured receivers on the attested secondary")
-                if not refused:
+                overlay_case = stage == "same-bounds-different-receiver"
+                hits = {}
+                if not refused or overlay_case:
                     require(before["annotationGeometry"]["button"] == rect, "published receiver rectangle moved")
-                    require(desktop.hit(point) == (hwnd, target.pid) and not desktop.left_down(),
+                    hit = desktop.hit(point)
+                    require(hit == (hwnd, target.pid) and not desktop.left_down(),
                             "annotated point is not exclusively owned by the fixture")
+                    if overlay_case:
+                        hits["hitBefore"] = list(hit)
                 row, reply = await record.call(stage, CLICK, arguments, annotationStage=annotation,
                     before=before, foreignBefore=foreign, foregroundBefore=foreground, filesBefore=retained,
-                    clientOrigin=origin, coverGeometry=cover_geometry)
+                    clientOrigin=origin, coverGeometry=cover_geometry, **hits)
                 current, other = await asyncio.gather(observation(app, before["sequence"]), observation(cover_root, foreign["sequence"]))
                 current, other = await asyncio.gather(observation(app, current["sequence"]), observation(cover_root, other["sequence"]))
                 row.update(after=current, foreignAfter=other, foregroundAfter=desktop.foreground(), filesAfter=inventory(artifacts))
@@ -240,7 +245,12 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
                         and placed_receiver(original, current, geometry, display, marked=True)
                         and placed_receiver(original_cover, other, cover_geometry, display),
                         "annotation click changed the witnessed window placement or lifetime")
-                envelope(reply, refused=refused)
+                response = envelope(reply, refused=refused)
+                if overlay_case:
+                    hit = desktop.hit(point)
+                    require(hit == (hwnd, target.pid) and "receiver changed" in response["error"].lower(),
+                            "same-window overlay was not the reason for refusal")
+                    row["hitAfter"] = list(hit)
                 require(retained == row["filesAfter"], "click changed retained files")
                 require_no_delivery(foreign["pointer"], other["pointer"])
                 if refused:
@@ -251,17 +261,21 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
             await click("missing-number", {"element_id": max(item["id"] for item in index["elements"]) + 1}, "full-reduced", refused=True)
             _, refreshed = await record.image("explicit-index", ANNOTATION, options, **actual)
             (fresh_mark,) = [item for item in refreshed["elements"] if item["automationId"] == ACTION]
+            cover_origin = desktop.location(cover_hwnd)
             if not reference:
                 await click("explicit-stale-generation", dict(element_id=fresh_mark["id"], generation=index["generation"]),
                             "explicit-index", refused=True)
+                desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
                 overlay = app / "overlay.request"
                 overlay.touch()
-                await next_report(app, lambda row: row["annotationOverlayReceivesCenter"])
-                await click("same-bounds-different-receiver", dict(element_id=fresh_mark["id"], generation=refreshed["generation"]),
-                            "explicit-index", refused=True)
-                overlay.unlink()
+                try:
+                    await next_report(app, lambda row: row["annotationOverlayReceivesCenter"])
+                    await click("same-bounds-different-receiver", dict(element_id=fresh_mark["id"], generation=refreshed["generation"]),
+                                "explicit-index", refused=True)
+                finally:
+                    overlay.unlink()
+                    desktop.place(cover_hwnd, cover["pid"], *cover_origin, -1)
                 await next_report(app, lambda row: row["annotationOverlay"] is None)
-            cover_origin = desktop.location(cover_hwnd)
             desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
             await click("click-explicit-generation", dict(element_id=fresh_mark["id"], generation=refreshed["generation"]), "explicit-index")
             desktop.place(cover_hwnd, cover["pid"], *cover_origin, -1)
