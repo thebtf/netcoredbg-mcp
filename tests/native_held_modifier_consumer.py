@@ -41,10 +41,12 @@ class Stage:
 
     def exchange(self, before):
         if self.row is not None:
+            point = before['fixture']['heldSelection']['rows'][self.row]['point']
             if self.tool == SELECTOR_CLICK:
                 row = PROMPT_ROWS[self.row]
-                return {"automation_id": row}, {"clicked": True, "automationId": row, "method": "MouseClick"}
-            point = before['fixture']['heldSelection']['rows'][self.row]['point']
+                return {"automation_id": row}, {
+                    "clicked": True, "automationId": row, "method": "MouseClick", **point,
+                }
             return point, {'clicked': True, 'position': point}
         if self.tool == HOLD:
             return {'modifiers': ['ctrl']}, {'held': True, 'modifiers': ['ctrl']}

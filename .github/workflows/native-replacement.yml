@@ -474,6 +474,13 @@ jobs:
           path: ${{ runner.temp }}/clean-linux-transport/evidence/
           if-no-files-found: warn
 
+  invalid-mcp-qualification-platform:
+    name: Refuse single-platform NCD-043 qualification
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform != 'all'
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'NCD-043 qualification requires install_platform=all for the paired Windows/Linux run.' >&2; exit 1
+
   mcp-qualification:
     name: NCD-043 / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all'

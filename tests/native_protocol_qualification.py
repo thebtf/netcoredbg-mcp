@@ -232,7 +232,7 @@ class Originals:
                         len(tail) == 2 and tail[0] == "--project" and replay.target_path(tail[1]).is_absolute())),
                         f"{side} used a different installed MCP entry mode")
                     if dialects:
-                        negotiation.require_owned_lifetime(record, f"{side} negotiation")
+                        negotiation.require_owned_lifetime(record, f"{side} negotiation", self.origin["platform"])
             return observer(*captures)
 
         return self.replay(names, verify)
@@ -292,7 +292,8 @@ def console_child_count():
     return stdio_spawns + mux_spawns
 
 
-def capture_console(output, candidate, reference, *, expected_source, adapter, additional_children, diagnostics):
+def capture_console(output, candidate, reference, *, expected_source, adapter, additional_children, diagnostics,
+                    observe_family):
     """Collect the fixed protocol observations from the admitted installed pair."""
     job = candidate.job
     work = pair.owned_scratch(runner.SCRATCH_LABEL, job.platform, job.run, job.attempt) / "work"
@@ -312,7 +313,7 @@ def capture_console(output, candidate, reference, *, expected_source, adapter, a
         retain_original(output, name, candidate, reference, capture)
 
     (diagnostics / "raw").mkdir(parents=True)
-    runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, diagnostics, retain)
+    runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, diagnostics, retain, observe_family)
 
 
 def prompt_sites(reply, catalog):

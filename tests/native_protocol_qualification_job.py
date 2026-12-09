@@ -10,6 +10,7 @@ from . import native_protocol_content_runner as runner
 from . import native_protocol_qualification as qualification
 from . import native_protocol_qualification_prompts as prompts
 from .installed_python_reference import TESTS, WHEEL
+from .native_expression_family import consumer_family
 from .native_replacement_verify import require
 
 JOB = "mcp-qualification"
@@ -63,9 +64,11 @@ def run(platform, uploads=None):
     observers = prompts.observers(platform)
     if uploads is None:
         adapter = pair.stock_adapter(platform, work)
-        qualification.capture_console(output, candidate, reference, expected_source=job.source, adapter=adapter,
-                                      additional_children=prompts.child_count(platform), diagnostics=diagnostics)
-        prompts.capture(checkout, work, output, candidate, reference, adapter, diagnostics)
+        with consumer_family() as observe_family:
+            qualification.capture_console(output, candidate, reference, expected_source=job.source, adapter=adapter,
+                                          additional_children=prompts.child_count(platform), diagnostics=diagnostics,
+                                          observe_family=observe_family)
+            prompts.capture(checkout, work, output, candidate, reference, adapter, diagnostics, observe_family)
         qualification.prepare_receipt(output, candidate, reference, observers, store=True)
         return None
     evidence_id, evidence_digest, package_id, package_digest = uploads

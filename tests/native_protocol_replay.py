@@ -380,6 +380,7 @@ def breakpoints(reference, candidate, live_reference, live_candidate):
 
 def execution_records(record):
     frames, observation = record["frames"], record["observation"]
+    require(observation["failure"] is None, observation["failure"])
     messages(frames)
     require(record["journal"] is not None, "Missing original held fixture journal")
     target = tuple(observation["target"])

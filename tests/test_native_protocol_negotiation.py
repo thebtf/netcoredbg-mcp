@@ -304,5 +304,5 @@ def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"
     with pytest.raises(ValueError, match="hosted project runner required"):
-        asyncio.run(capture(tmp_path / "not-executed", [], target, {}))
+        asyncio.run(capture(tmp_path / "not-executed", [], target, {}, observe_family=lambda: None))
     assert not target.exists()

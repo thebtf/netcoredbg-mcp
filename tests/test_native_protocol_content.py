@@ -415,7 +415,7 @@ def test_a_released_argument_defect_is_reported_apart_from_the_candidate():
     assert repaired["candidate_state"]["missing_arguments"] == []
 
 
-@pytest.mark.parametrize("defect", (None, "wrong", "missing", "cross-prompt", "outside-branch"))
+@pytest.mark.parametrize("defect", (None, "wrong", "missing", "cross-prompt", "outside-branch", "literal-only-outside"))
 def test_only_the_scoped_frozen_null_example_can_be_superseded(defect):
     from .native_protocol_content import INVESTIGATE_NULL_HEADING, INVESTIGATE_NULL_NEW, INVESTIGATE_NULL_OLD
 
@@ -443,6 +443,10 @@ def test_only_the_scoped_frozen_null_example_can_be_superseded(defect):
     elif defect == "outside-branch":
         for row in (before[1], after[1]):
             row["messages"][0]["body"] += 'set_variable(ref=..., name="suspect", value="new object()")\n'
+    elif defect == "literal-only-outside":
+        before[1] = face(variants[1], INVESTIGATE_NULL_OLD)
+        before[1]["messages"][0]["body"] += 'set_variable(ref=..., name="suspect", value="new object()")\n'
+        after[1]["messages"][0]["body"] += 'set_variable(variables_reference=..., name="suspect", value="new object()")\n'
 
     result = compare_references({"prompts": before}, {"prompts": after}, catalog, catalog)
     key = "tool:set_variable(name,ref,value)"

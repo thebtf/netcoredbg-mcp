@@ -1221,6 +1221,9 @@ def _null_repair_sources(left, right, catalog, key):
         matches = [entry for entry in references(before, catalog) if reference_key(entry) == key]
         if len(matches) != 1 or matches[0]["call"] != 'set_variable(ref=..., name="suspect", value="new object()")':
             continue
+        branch = before.partition(INVESTIGATE_NULL_HEADING)[2].partition("\n## ")[0]
+        if INVESTIGATE_NULL_OLD.replace("variables_reference=", "ref=") not in branch:
+            continue
         changes = explained_body_changes(before, after, prompt_name="investigate", message_index=0)
         if changes and _INVESTIGATE_NULL_REPAIR in changes:
             repaired.add(f"{prompt['label']}#0")

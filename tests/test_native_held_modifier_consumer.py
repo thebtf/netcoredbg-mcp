@@ -169,8 +169,9 @@ def tool_frames(held_after_release):
         }})}
 
 
-@pytest.mark.parametrize("selector", ("Row_5", "HeldModifierRow1"))
-def test_prompt_middle_row_binds_selector_to_the_signed_receiver(selector):
+@pytest.mark.parametrize("selector, x_shift, y_shift", (("Row_5", 0, 0), ("HeldModifierRow1", 0, 0),
+                                                        ("Row_5", 1, 0), ("Row_5", 0, -1)))
+def test_prompt_middle_row_binds_selector_to_the_signed_receiver(selector, x_shift, y_shift):
     index = 1
     stage = consumer.PROMPT_STAGES[3]
     states = [sample('before', 7, 4, (0,), (True,), (POINTS[0],))['observation'],
@@ -180,9 +181,10 @@ def test_prompt_middle_row_binds_selector_to_the_signed_receiver(selector):
             row['id'] = name
     reply = consumer.Call(consumer.SELECTOR_CLICK, {'automation_id': selector}, {'id': 7}, {
         'result': {'structuredContent': {'data': {'clicked': True, 'automationId': consumer.PROMPT_ROWS[index],
-                                                 'method': 'MouseClick'}}},
+                                                 'method': 'MouseClick', 'x': POINTS[index]['x'] + x_shift,
+                                                 'y': POINTS[index]['y'] + y_shift}}},
     })
-    if selector != consumer.PROMPT_ROWS[index]:
+    if selector != consumer.PROMPT_ROWS[index] or x_shift or y_shift:
         with pytest.raises(ObservationError, match='wrong public modifier or click reply'):
             consumer.check_reply(stage, reply, states[0])
     else:

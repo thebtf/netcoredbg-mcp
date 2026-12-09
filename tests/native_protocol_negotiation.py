@@ -12,6 +12,7 @@ import psutil
 
 from .installed_python_reference import REFERENCE
 from .installed_reference_consumer import PROTOCOL, require
+from .native_expression_family import family_empty
 from .native_protocol_subscriptions import NotificationWire
 
 MODERN = "2026-07-28"
@@ -319,11 +320,15 @@ def pagination_exchanges(frames, modern):
     return MODERN if modern else PROTOCOL, pages
 
 
-def require_owned_lifetime(record, label):
+def require_owned_lifetime(record, label, platform):
+    require("observationError" not in record, record.get("observationError"))
+    require(not record.get("closeTimedOut"), f"{label} timed out closing its original stdio")
+    family = record.get("processFamily")
     require(type(record.get("peerPid")) is int and record["peerPid"] > 0
             and type(record.get("peerBirth")) in (int, float) and record["peerBirth"] > 0
-            and record.get("remainingChildren") == [] and "ownershipError" not in record,
-            f"{label} did not prove its original owned lifetime drained")
+            and "ownershipError" not in record and family_empty(platform, family)
+            and family["observerPid"] != record["peerPid"],
+            f"{label} did not prove its original owned lifetime drained: {record.get('ownershipError', family)}")
 
 
 def require_clean_pagination_eof(record):
@@ -490,7 +495,7 @@ def catalog_guidance_summary(record, *, modern, candidate):
     return observation, bodies
 
 
-async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roots_only=False,
+async def capture(peer, arguments, workspace, env, *, observe_family, encoding_fixture=None, roots_only=False,
                   prompt_pagination=False, catalog_guidance=False, legacy_probe=None):
     """Exercise independent first-wire clients only on the disposable project runner."""
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
@@ -550,23 +555,13 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                 "command": [str(peer), *arguments], "startupCwd": str(workspace),
                 "peerPid": proc.pid,
             }
-            owner = None
-            observed = []
             try:
-                owner = psutil.Process(proc.pid)
-                result["peerBirth"] = owner.create_time()
+                result["peerBirth"] = psutil.Process(proc.pid).create_time()
                 async with asyncio.timeout(60):
                     result["observation"] = await observe(wire, markers)
             except (ValueError, KeyError, OSError, TimeoutError, psutil.Error) as exc:
                 result["observationError"] = type(exc).__name__ + ": " + str(exc)
             finally:
-                if owner is not None:
-                    try:
-                        observed = owner.children(recursive=True)
-                    except psutil.NoSuchProcess:
-                        pass
-                    except psutil.Error as exc:
-                        result["ownershipError"] = str(exc)
                 stdin, stdout = proc.stdin, proc.stdout
                 assert stdin is not None and stdout is not None
                 stdin.close()
@@ -583,14 +578,24 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                         result["afterClose"] = {"text": prefix.decode("utf-8", errors="replace"), "bytes": count,
                                                 "truncated": len(prefix) != count, "stdoutEof": True, "exitCode": code}
                 except TimeoutError:
-                    if proc.returncode is None:
-                        proc.kill()
-                        forced = True
-                    await asyncio.wait_for(proc.wait(), 10)
                     result["closeTimedOut"] = True
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                            forced = True
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            await asyncio.wait_for(proc.wait(), 10)
+                        except TimeoutError:
+                            result["peerWaitTimedOut"] = True
+                else:
+                    # The peer was reaped. A separate kernel witness can still find an EOF-time orphan.
+                    try:
+                        result["processFamily"] = observe_family()
+                    except OSError as exc:
+                        result["ownershipError"] = f"{type(exc).__name__}: {exc}"
                 result["forced"] = forced
-                _, alive = await asyncio.to_thread(psutil.wait_procs, observed, timeout=5) if observed else ([], [])
-                result["remainingChildren"] = [child.pid for child in alive]
             outcomes[dialect] = result
     if roots_only:
         require(all((workspace / file).read_bytes() == (marker + "\n").encode("utf-8")

@@ -7,7 +7,6 @@ import json
 import subprocess
 from argparse import Namespace
 from functools import partial
-from pathlib import Path
 
 from . import native_installed_pair as pair
 from . import native_protocol_content_runner as runner
@@ -93,7 +92,7 @@ async def linux_probe(wire, _markers):
     await wire.call("tools/call", {"name": "get_debug_state", "arguments": {}})
 
 
-def capture(checkout, work, output, candidate, reference, adapter, record):
+def capture(checkout, work, output, candidate, reference, adapter, record, observe_family):
     if candidate.job.platform == "linux-x64":
         for side, entry in (("reference", reference.executable), ("candidate", candidate.executable)):
             home = work / f"linux-ui-{side}"
@@ -101,7 +100,8 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
             argv = ["--legacy-compat"] if side == "candidate" else []
             if argv:
                 pair.require_no_python(env)
-            connection = asyncio.run(negotiation.capture(entry, argv, home, env, legacy_probe=linux_probe))
+            connection = asyncio.run(negotiation.capture(entry, argv, home, env, observe_family=observe_family,
+                                                         legacy_probe=linux_probe))
             record(f"raw/linux-ui-{side}.json", connection["legacy"])
         return
 
@@ -206,9 +206,8 @@ def tool_refusal(reply):
 
 
 def platform_refusal(connection):
+    negotiation.require_owned_lifetime(connection, "Linux UI observation", "linux-x64")
     negotiation.require_clean_pagination_eof(connection)
-    negotiation.require_owned_lifetime(connection, "Linux UI observation")
-    require("observationError" not in connection, "Linux UI observation did not finish")
     rows = list(ordered_exchanges(connection["frames"]))
     require(rows[0]["response"]["result"]["protocolVersion"] == runner.PROTOCOL,
             "The platform observation did not negotiate released stdio")

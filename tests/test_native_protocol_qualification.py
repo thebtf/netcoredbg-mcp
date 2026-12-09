@@ -83,7 +83,7 @@ def test_formal_drag_launch_admits_a_separate_pointer_witness(tmp_path, monkeypa
     monkeypatch.setattr(desktop, "window_wire", lambda *_args: {})
     monkeypatch.setattr(desktop, "load", lambda _path: {})
     with pytest.raises(DecoyLaunchObserved):
-        desktop.capture(checkout, work, output, candidate, None, tmp_path / "adapter", lambda *_args: None)
+        desktop.capture(checkout, work, output, candidate, None, tmp_path / "adapter", lambda *_args: None, None)
 
 
 def test_receipt_rejects_missing_runtime_producers(staged):
@@ -300,7 +300,8 @@ def test_native_roots_replay_keeps_only_a_correlated_cancellation_error(terminal
             qualification.replay.roots_eof({"legacy": released}, {"legacy": native})
 
 
-def test_console_replay_keeps_verified_eof_when_other_originals_are_unavailable(staged):
+@pytest.mark.parametrize("family_defect", (None, "old-snapshot", "late-survivor", "wrong-platform", "unwitnessed-empty", "peer-as-observer"))
+def test_console_replay_requires_terminal_family_even_when_peer_closes_cleanly(staged, family_defect):
     candidate, reference, output = staged
     origin = qualification.qualification_origin(candidate, reference)
     save(output / "origin.json", origin)
@@ -309,10 +310,27 @@ def test_console_replay_keeps_verified_eof_when_other_originals_are_unavailable(
         capture = roots_connection(released=released)
         capture.update(command=[str(entry)] if released else [str(entry), "--legacy-compat"],
                        peerPid=81 if released else 82, peerBirth=100.1, remainingChildren=[])
+        capture["processFamily"] = {"kind": "private-self-job", "observerPid": 80, "activeProcesses": 1,
+                                    "totalProcesses": 2 if released else 3}
+        if not released:
+            if family_defect == "old-snapshot":
+                del capture["processFamily"]
+            elif family_defect == "late-survivor":
+                capture["processFamily"]["activeProcesses"] = 2
+            elif family_defect == "wrong-platform":
+                capture["processFamily"] = {"kind": "child-subreaper", "observerPid": 80, "waitStatus": "ECHILD"}
+            elif family_defect == "unwitnessed-empty":
+                capture["processFamily"] = {"empty": True, "observerPid": 80}
+            elif family_defect == "peer-as-observer":
+                capture["processFamily"]["observerPid"] = capture["peerPid"]
         qualification.retain_original(output, f"raw/{side}-negotiation.json", candidate, reference, {"legacy": capture})
 
     replayed = qualification.replay_console(qualification.Originals(output, candidate, reference))
-    assert replayed["observations"]["roots-eof"]["actual"]["pendingCallback"]["id"] == 14
+    if family_defect:
+        assert "roots-eof" not in replayed["observations"]
+        assert "original owned lifetime" in replayed["gaps"]["roots-eof"]
+    else:
+        assert replayed["observations"]["roots-eof"]["actual"]["pendingCallback"]["id"] == 14
     assert "negotiation" in replayed["gaps"]
     assert "annotations-encoding" in replayed["gaps"]
     assert not (output / "qualification.json").exists()
@@ -481,8 +499,8 @@ def test_linux_refusal_is_not_a_windows_effect(tool, reply, refused, ownership_d
     exchange(3, "tools/call", state, idle)
     exchange(4, "tools/call", {"name": tool, "arguments": WINDOWS_PROBES[tool]}, {"structuredContent": reply})
     exchange(5, "tools/call", state, idle)
-    record = {"frames": frames, "remainingChildren": [], "forced": False,
-              "peerPid": 19, "peerBirth": 400.0,
+    record = {"frames": frames, "forced": False, "peerPid": 19, "peerBirth": 400.0,
+              "processFamily": {"kind": "child-subreaper", "observerPid": 18, "waitStatus": "ECHILD"},
               "afterClose": {"bytes": 0, "exitCode": 0, "stdoutEof": True}}
     if ownership_defect:
         if ownership_defect == "ownershipError":
@@ -500,7 +518,8 @@ def test_linux_refusal_is_not_a_windows_effect(tool, reply, refused, ownership_d
         assert dispositions["ui_hold_modifiers"] == {"outcome": "not-advertised"}
 
 
-def test_linux_prompt_capture_can_bind_actual_render_and_call(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shutdown", ("clean", "late-survivor", "stdout-timeout"))
+def test_linux_prompt_capture_can_bind_actual_render_and_call(tmp_path, monkeypatch, shutdown):
     from . import native_protocol_qualification_desktop as desktop
 
     env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
@@ -513,25 +532,55 @@ def test_linux_prompt_capture_can_bind_actual_render_and_call(tmp_path, monkeypa
     peer.parent.mkdir(parents=True)
     peer.touch()
 
+    state = {"closed": False, "waited": False, "survivor": False}
+
+    def observe_family():
+        assert state["closed"] and state["waited"]
+        return {"kind": "child-subreaper", "observerPid": 18,
+                "waitStatus": "child-live" if state["survivor"] else "ECHILD"}
+
     async def spawn(*args, **kwargs):
         stdout = asyncio.StreamReader()
         text = {"type": "text", "text": "get_debug_state()"}
         prompt = {"messages": [{"role": "user", "content": text}]}
-        state = {"structuredContent": {"state": "idle", "data": {}}}
+        idle = {"structuredContent": {"state": "idle", "data": {}}}
         results = ({"protocolVersion": qualification.runner.PROTOCOL},
-                   prompt, prompt, {"tools": []}, state, state)
+                   prompt, prompt, {"tools": []}, idle, idle)
         for ident, result in enumerate(results, 1):
             stdout.feed_data(frame("received", id=ident, result=result)["text"].encode())
-        stdout.feed_eof()
-        stdin = SimpleNamespace(write=lambda _: None, drain=AsyncMock(), close=lambda: None)
-        return SimpleNamespace(pid=19, stdout=stdout, stdin=stdin, wait=AsyncMock(return_value=0))
+
+        def close():
+            state.update(closed=True, survivor=shutdown == "late-survivor")
+            if shutdown == "stdout-timeout":
+                stdout.read = AsyncMock(side_effect=TimeoutError)
+            else:
+                stdout.feed_eof()
+
+        async def wait():
+            state["waited"] = True
+            return 0
+
+        stdin = SimpleNamespace(write=lambda _: None, drain=AsyncMock(), close=close)
+        return SimpleNamespace(pid=19, stdout=stdout, stdin=stdin, wait=wait, returncode=0)
 
     monkeypatch.setattr(qualification.negotiation.asyncio, "create_subprocess_exec", spawn)
-    owner = SimpleNamespace(create_time=lambda: 400.0, children=lambda **_: [])
+    owner = SimpleNamespace(create_time=lambda: 400.0)
     monkeypatch.setattr(qualification.negotiation.psutil, "Process", lambda _: owner)
     capture = asyncio.run(qualification.negotiation.capture(
-        peer, ["--legacy-compat"], work / "ui", {}, legacy_probe=desktop.linux_probe,
+        peer, ["--legacy-compat"], work / "ui", {}, observe_family=observe_family, legacy_probe=desktop.linux_probe,
     ))["legacy"]
+    if shutdown == "stdout-timeout":
+        assert capture["closeTimedOut"] is True and capture["forced"] is False
+        assert "processFamily" not in capture
+        with pytest.raises(ValueError, match="timed out closing its original stdio"):
+            desktop.linux_replay(capture, capture, profile=desktop.GUI)
+        return
+    assert capture["afterClose"]["stdoutEof"] is True and capture["afterClose"]["exitCode"] == 0
+    if shutdown == "late-survivor":
+        assert capture["processFamily"]["waitStatus"] == "child-live"
+        with pytest.raises(ValueError, match="original owned lifetime"):
+            desktop.linux_replay(capture, capture, profile=desktop.GUI)
+        return
     _, _, evidence = desktop.linux_replay(capture, capture, profile=desktop.GUI)
     qualification.runner.verify_frames(capture, desktop.GUI)
     use, = evidence["promptUses"]

@@ -5,6 +5,7 @@ import json
 import pytest
 
 from .native_protocol_execution import verify_wire
+from .native_protocol_replay import execution_records
 
 SOURCE = "/owned/Program.cs"
 LINE = 33
@@ -85,6 +86,13 @@ def test_receiver_progress_binds_the_stop_and_cancel_to_the_original_target():
         ("nonce:stop", 0), ("nonce:stop", 30), ("nonce:stop", 30), ("nonce:stop", 100),
     ]
     assert [row["progress"] for row in report["progress"]["cancel"]] == [0, 30, 30]
+
+
+def test_missing_journal_does_not_replace_the_original_execution_failure():
+    record = {"frames": [], "observation": {"failure": "TimeoutError: fixture callback never arrived"},
+              "journal": None}
+    with pytest.raises(ValueError, match="TimeoutError: fixture callback never arrived"):
+        execution_records(record)
 
 
 @pytest.mark.parametrize("damage, diagnostic", [

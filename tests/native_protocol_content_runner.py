@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from typing import TypedDict
@@ -59,6 +60,7 @@ from .installed_python_reference import (
     release_dependencies,
 )
 from .installed_reference_consumer import PROTOCOL, require
+from .native_expression_family import consumer_family
 
 CARD = "NCD-043"
 SCRATCH_LABEL = "043-content"
@@ -561,7 +563,7 @@ def run(args: argparse.Namespace, checkout: Path) -> dict:
     return result
 
 
-def capture_negotiation(sides, adapter, output, label, *, separate_workspace=False, retain=None, **probe):
+def capture_negotiation(sides, adapter, output, label, *, observe_family, separate_workspace=False, retain=None, **probe):
     records = {}
     for side, (peer, argv, workspace) in sides.items():
         if separate_workspace:
@@ -569,7 +571,7 @@ def capture_negotiation(sides, adapter, output, label, *, separate_workspace=Fal
         env = pair.environment(workspace, peer, adapter)
         if side == "candidate":
             pair.require_no_python(env)
-        records[side] = asyncio.run(negotiation.capture(peer, argv, workspace, env, **probe))
+        records[side] = asyncio.run(negotiation.capture(peer, argv, workspace, env, observe_family=observe_family, **probe))
         name = f"raw/{side}-{label}.json"
         if retain is None:
             pair.save(output / name, records[side])
@@ -578,7 +580,7 @@ def capture_negotiation(sides, adapter, output, label, *, separate_workspace=Fal
     return records
 
 
-def capture_console_observers(platform, sides, adapter, checkout, work, output, retain):
+def capture_console_observers(platform, sides, adapter, checkout, work, output, retain, observe_family):
     """Capture the staged assembler's own peers. No build/install of either product here."""
     fixture = work / "fixture"
     fixture.mkdir()
@@ -590,7 +592,8 @@ def capture_console_observers(platform, sides, adapter, checkout, work, output, 
         ("encoding", {"encoding_fixture": fixture}),
         ("roots-fallback", {"roots_only": True}),
     ):
-        capture_negotiation(sides, adapter, output, label, separate_workspace=True, retain=retain, **probe)
+        capture_negotiation(sides, adapter, output, label, observe_family=observe_family,
+                            separate_workspace=True, retain=retain, **probe)
 
     logs = work / "qualification-logs"
     logs.mkdir()
@@ -616,7 +619,8 @@ def capture_console_observers(platform, sides, adapter, checkout, work, output, 
             retain(f"raw/{name}.json", result)
 
     peers = {side: peer for side, (peer, _, _) in sides.items()}
-    asyncio.run(execution.capture(checkout, work, output / "raw", adapter, peers))
+    outcomes = asyncio.run(execution.capture(checkout, work, output / "raw", adapter, peers))
+    execution.require_pair(outcomes)
     witness = output / "raw" / execution.JOURNEY
     source = (witness / "Program.cs").read_text(encoding="utf-8-sig")
     for side in SIDES:
@@ -719,7 +723,10 @@ def run_owned(args, checkout, scratch, output):
     }
     live_breakpoints = None
     evidence = {}
+    scope = ExitStack()
     try:
+        observe_family = (scope.enter_context(consumer_family())
+                          if full or qualification or no_adapter or args.journey == "encoding" else None)
         if args.journey == prompt_console.JOURNEY:
             result = asyncio.run(prompt_console.capture_remaining(
                 checkout, work, output / "raw", adapter,
@@ -741,11 +748,11 @@ def run_owned(args, checkout, scratch, output):
         if qualification or no_adapter or args.journey == "encoding":
             if qualification:
                 catalog = capture_negotiation(sides, adapter, output, "catalog-guidance",
-                                              separate_workspace=True, catalog_guidance=True)
+                                              observe_family=observe_family, separate_workspace=True, catalog_guidance=True)
                 evidence["catalogGuidance"] = prompt_pagination_observation(catalog, catalog_guidance=True)
             records = capture_negotiation(
                 sides, adapter, output, "encoding" if qualification else args.journey, separate_workspace=qualification,
-                encoding_fixture=None if no_adapter else fixture, roots_only=roots_only,
+                observe_family=observe_family, encoding_fixture=None if no_adapter else fixture, roots_only=roots_only,
                 prompt_pagination=pagination_only, catalog_guidance=catalog_only,
             )
             if pagination_only or catalog_only:
@@ -769,7 +776,7 @@ def run_owned(args, checkout, scratch, output):
                 return result
         if full or breakpoints_only or prompt_only:
             recorded, frames = capture_sides(sides, fixture, adapter, work, output, checkout, active,
-                                             breakpoints_only=breakpoints_only,
+                                             observe_family=observe_family, breakpoints_only=breakpoints_only,
                                              prompt_examples_only=prompt_examples_only,
                                              prompt_exception_only=prompt_exception_only,
                                              prompt_snapshot_only=prompt_snapshot_only, prompt_function_only=prompt_function_only)
@@ -798,7 +805,7 @@ def run_owned(args, checkout, scratch, output):
                                 for side, (peer, argv, workspace) in sides.items()}
             breakpoint_records, breakpoint_frames = capture_sides(
                 breakpoint_sides, breakpoint_fixture, adapter, work, output, checkout, breakpoint_active,
-                breakpoints_only=True, evidence_group="breakpoints",
+                observe_family=observe_family, breakpoints_only=True, evidence_group="breakpoints",
             )
             observations = {side: breakpoint_observation(row) for side, row in breakpoint_records.items()}
             mismatch = None
@@ -830,6 +837,8 @@ def run_owned(args, checkout, scratch, output):
         except ValueError:
             pass
         raise
+    finally:
+        scope.close()
     live_mux_key = LIVE_MUX_SUMMARIES.get(args.journey)
     summary = {**args.stamp, "slice": args.journey if live_mux_key else "mux-only", "hashes": hashes,
                live_mux_key or "muxClients": mux_results["sides"],
@@ -1093,7 +1102,7 @@ def owned_build_environment(workspace):
 
 
 def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, *,
-                  breakpoints_only=False, prompt_examples_only=False, prompt_exception_only=False,
+                  observe_family, breakpoints_only=False, prompt_examples_only=False, prompt_exception_only=False,
                   prompt_snapshot_only=False, prompt_function_only=False, evidence_group=None):
     """Drive both installed peers, retaining raw evidence for each side."""
     prompt_only = prompt_examples_only or prompt_exception_only or prompt_snapshot_only or prompt_function_only
@@ -1120,7 +1129,7 @@ def capture_sides(sides, fixture, adapter, work, output, checkout, active=None, 
             probe = work / "negotiation" / label
             neg = asyncio.run(
                 negotiation.capture(
-                    peer, arguments, probe, pair.environment(probe, peer, adapter)
+                    peer, arguments, probe, pair.environment(probe, peer, adapter), observe_family=observe_family
                 )
             )
             pair.save(raw / f"{label}-negotiation.json", neg)
