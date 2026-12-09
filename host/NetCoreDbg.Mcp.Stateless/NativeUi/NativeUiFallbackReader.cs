@@ -666,15 +666,14 @@ internal static partial class NativeUiFallbackReader
             if (!context.Budget.TryTake())
                 throw new InvalidOperationException("The search exceeded the observation limit.");
 
-            // Read searches admit owned windows. Batch recipients must belong to the exact native root.
-            var membership = observeRoot?.Invoke(current) ?? (context.Classify(current) == ElementScope.Content
-                ? FallbackMatch.Confirmed : FallbackMatch.Rejected);
-            if (membership == FallbackMatch.Rejected)
+            if (context.Classify(current) == ElementScope.Foreign)
                 continue;
 
             var selector = NativeUiFallbackSelection.Judge(automationId, name, controlType,
                 ReadMatchFacts(current, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
-            switch (NativeUiFallbackSelection.MatchInRoot(selector, membership))
+            if (observeRoot is not null && selector != FallbackMatch.Rejected)
+                selector = NativeUiFallbackSelection.MatchInRoot(selector, observeRoot(current));
+            switch (selector)
             {
                 case FallbackMatch.Confirmed:
                     match ??= current;

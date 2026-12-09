@@ -2772,11 +2772,12 @@ jobs:
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ThemeRecoveryTests'
-      - name: Exercise keyboard schedules and timer admission without a desktop
+      - name: Exercise keyboard timing and recipient selection without a desktop
         if: inputs.scope == 'text-keys-timing'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeTextKeysTests'
+          --filter 'FullyQualifiedName~NativeTextKeysTests|FullyQualifiedName~NativeUiFallbackSelectionTests|FullyQualifiedName~NativeUiFallbackContainmentTests'
+          -- RunConfiguration.TreatNoTestsAsError=true
 
   clipboard-preflight:
     if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-033' && inputs.scope == 'clipboard-preflight'
