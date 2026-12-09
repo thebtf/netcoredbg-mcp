@@ -276,8 +276,31 @@ def test_cached_early_uncertainty_is_accepted_but_an_early_value_is_not():
         race.replay_originals(*evidence_fixture(early=True, early_value=True))
 
 
-def test_original_cancellation_and_eof_without_reply_remain_unknown():
-    result = race.replay_originals(*evidence_fixture())
+@pytest.mark.parametrize("envelope", ["mirrored", "text-only", "conflicting"])
+def test_original_cancellation_and_eof_without_reply_remain_unknown(envelope):
+    report, wires, journal, origin, timeline = evidence_fixture()
+    frames = wires["clients"]["a"]
+    for index, frame in enumerate(frames):
+        message = json.loads(frame["text"])
+        logical = message.get("result", {}).get("structuredContent")
+        if logical is None or envelope == "mirrored":
+            continue
+        if envelope == "conflicting" and message.get("id") != 3:
+            continue
+        result = message["result"]
+        if envelope == "text-only":
+            del result["structuredContent"]
+        else:
+            logical = {**logical, "state": "idle"}
+        result["content"] = [{"type": "text", "text": json.dumps(logical)}]
+        frames[index] = recorded(frame["direction"], **message)
+        if message.get("id") == report["journey"]["stale"]["id"]:
+            report["journey"]["stale"] = message
+    if envelope == "conflicting":
+        with pytest.raises(ValueError, match="text mirror and the structured content disagree"):
+            race.replay_originals(report, wires, journal, origin, timeline)
+        return
+    result = race.replay_originals(report, wires, journal, origin, timeline)
     assert result["evaluation"]["kind"] == "uncertain"
     assert result["stop"]["kind"] == "eof-without-reply"
 

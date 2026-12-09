@@ -133,13 +133,6 @@ def _reply(frames, start, ident):
     return found[0]
 
 
-def _structured(message):
-    result = message.get("result")
-    require(isinstance(result, dict) and isinstance(result.get("structuredContent"), dict),
-            "A correlated reply carries no structured content")
-    return result["structuredContent"]
-
-
 def _generation_parties(journal, generation):
     """The adapter and child the journal recorded for one generation, as births."""
     segment = control.generations(journal)[generation]
@@ -255,7 +248,7 @@ def verify_timeline(stored, report, streams, journal):
     stack_index, stack = at("old-stack-request", "sent")
     require(_request(streams["a"], stack["id"], "get_call_stack") == stack_index,
             "The old stack request is not the recorded call")
-    old_stack_reply = _structured(streams["a"][_reply(streams["a"], stack_index, stack["id"])][1])
+    old_stack_reply = control.require_tool_reply(streams["a"][_reply(streams["a"], stack_index, stack["id"])][1])
     frames = old_stack_reply.get("data", {}).get("frames")
     require(isinstance(frames, list) and frames and frames[0].get("id") == old["frame"],
             "The old stack exchange did not issue the reported frame")
@@ -267,7 +260,7 @@ def verify_timeline(stored, report, streams, journal):
         "The held evaluate did not address the old stopped frame")
 
     transition_index, transition = at("restart-transition", "received")
-    require(_structured(transition).get("state") == "unknown",
+    require(control.require_tool_reply(transition).get("state") == "unknown",
             "The restart transition was not witnessed by a state-unknown reply")
     require(_reply(streams["a"], _request(streams["a"], transition.get("id"), "get_debug_state"),
                    transition.get("id")) == transition_index,
@@ -299,7 +292,7 @@ def verify_timeline(stored, report, streams, journal):
                 "The evaluation reply was not collected during restart")
     restart_index, restart_reply = at("restart-reply", "received")
     require(restart_reply.get("id") == restart["requestId"]
-            and _structured(restart_reply).get("data", {}).get("success") is True
+            and control.require_tool_reply(restart_reply).get("data", {}).get("success") is True
             and restart_index >= evaluation["releaseFrameCount"],
             "The restart reply was not a successful reply after its release")
 
@@ -312,7 +305,7 @@ def verify_timeline(stored, report, streams, journal):
     fresh_stack_index, fresh_stack = at("fresh-stack-request", "sent")
     require(_request(streams["a"], fresh_stack["id"], "get_call_stack") == fresh_stack_index,
             "The fresh stack request is not the recorded call")
-    fresh_reply = _structured(
+    fresh_reply = control.require_tool_reply(
         streams["a"][_reply(streams["a"], fresh_stack_index, fresh_stack["id"])][1]
     )
     fresh_frames = fresh_reply.get("data", {}).get("frames")
@@ -366,8 +359,8 @@ def verify_timeline(stored, report, streams, journal):
         require(stop_reply.get("id") == stop["requestId"], "The stop reply answers another request")
         refused = json.dumps(stop_reply)
         if "result" in stop_reply:
-            body = _structured(stop_reply)
-            recognized = body.get("data", {}).get("success") is True or (
+            is_error, body = control.tool_reply(stop_reply)
+            recognized = (not is_error and body.get("data", {}).get("success") is True) or (
                 body.get("error", "").casefold() == "request cancelled"
                 if isinstance(body.get("error"), str)
                 else False
