@@ -132,10 +132,19 @@ def prepare(checkout: Path, work: Path) -> dict:
         (work / name).write_bytes(data)
         sources[name] = hashlib.sha256(data).hexdigest()
     source = work / "Program.cs"
+    text = source.read_text(encoding="utf-8-sig")
+    breakpoint_line = source_line(text)
+    lines = text.splitlines()
+    trace_lines = [number for number, line in enumerate(lines, 1)
+                   if line.strip() == "iteration = unchecked(iteration + 1);"]
+    require(len(trace_lines) == 1 and trace_lines[0] + 1 < breakpoint_line
+            and lines[trace_lines[0]].strip() == LOOP_CONDITION,
+            "the fixture must increment iteration immediately before the heartbeat condition")
+    trace_line = trace_lines[0]
     return {
         "sources": sources, "source": str(source), "buildProject": str(work / "NativePauseApp.csproj"),
         "program": str(work / "bin" / "Debug" / "net8.0" / ASSEMBLY),
-        "breakpointLine": source_line(source.read_text(encoding="utf-8-sig")),
+        "breakpointLine": breakpoint_line, "traceLine": trace_line, "resumedBreakpointLine": trace_line + 1,
     }
 
 

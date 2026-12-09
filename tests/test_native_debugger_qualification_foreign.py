@@ -1,19 +1,22 @@
 import asyncio
 import json
 from itertools import count
+from pathlib import Path
 
 import pytest
 
 from . import native_debugger_qualification_foreign as foreign
+from . import native_protocol_active as active
 
 
-def capture(*, stale=False, owner_rows=()):
+def capture(*, stale=False, source="/owned/active/Program.cs"):
     frames = {"a": [], "b": []}
     calls = {"a": {}, "b": {}}
     order = count(1)
-    source, line = "/owned/active/Program.cs", 47
+    trace_line, resumed_line, line = 43, 44, 47
     stopped = {"state": "stopped", "debuggeePid": 321, "currentThreadId": 5,
                "currentFrameId": 83, "stopReason": "breakpoint", "lastStopAt": 400}
+    resumed = {**stopped, "lastStopAt": 401, "currentFrameId": 85}
 
     def exchange(client, label, method, params, result):
         key = len(calls[client]) + 1
@@ -23,9 +26,11 @@ def capture(*, stale=False, owner_rows=()):
         for direction, message in (("sent", request), ("received", reply)):
             frames[client].append({"direction": direction, "text": json.dumps(message), "observationOrder": next(order)})
 
+    def resource(client, label, uri, text):
+        exchange(client, label, "resources/read", {"uri": uri}, {"contents": [{"uri": uri, "text": text}]})
+
     def state(client, label, value):
-        uri = "debug://state"
-        exchange(client, label, "resources/read", {"uri": uri}, {"contents": [{"uri": uri, "text": json.dumps(value)}]})
+        resource(client, label, "debug://state", json.dumps(value))
 
     def tool(client, label, name, arguments, **payload):
         result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
@@ -34,7 +39,10 @@ def capture(*, stale=False, owner_rows=()):
         exchange(client, label, "tools/call", {"name": name, "arguments": arguments}, result)
 
     checkpoint = "ncd007-foreign-owner"
-    cursor = {"after_timestamp": 123.5, "tracepoint_id": None, "buffer_start_timestamp": 120.25, "buffer_size": 2}
+    trace_id = "trace-7"
+    cursor = {"after_timestamp": None, "tracepoint_id": trace_id, "buffer_start_timestamp": None, "buffer_size": 0}
+    row = {"tracepoint_id": trace_id, "file": source, "line": trace_line, "expression": "iteration",
+           "value": "40", "thread_id": 5, "timestamp": 400.9}
     scope_error = "DAP client not running"
     state("a", "still-stopped", {**stopped, "currentFrameId": None})
     tool("a", "owner-stack", "get_call_stack", {"levels": 1}, state="stopped",
@@ -42,26 +50,44 @@ def capture(*, stale=False, owner_rows=()):
     state("a", "owner-read-before", stopped)
     tool("a", "owner-checkpoint", "output_checkpoint", {"name": checkpoint}, state="stopped",
          data={"status": "PASS", "checkpoint": checkpoint, "entry_count": 6, "byte_offset": 211})
-    tool("a", "owner-cursor", "mark_trace_cursor", {}, state="stopped", data={"cursor": cursor, "buffer_size": 2})
     tool("b", "foreign-scopes", "get_scopes", {"frame_id": 83}, state="idle", error=scope_error)
     tool("b", "foreign-output", "output_assert_since", {"checkpoint": checkpoint}, state="idle",
          data={"status": "FAIL", "reason": "output checkpoint not found", "checkpoint": checkpoint})
-    tool("b", "foreign-delta", "get_trace_delta", {"cursor": cursor}, state="idle",
-         data={"entries": [], "total": 0, "available": 0, "stale": stale, "cursor": cursor})
     state("b", "foreign-read-after", {"state": "idle", "threads": []})
     state("a", "owner-read-after", stopped)
     tool("a", "owner-scopes", "get_scopes", {"frame_id": 83}, state="stopped",
          data=[{"name": "Locals", "variablesReference": 1024}])
     tool("a", "owner-output", "output_assert_since", {"checkpoint": checkpoint}, state="stopped",
          data={"status": "PASS", "checkpoint": checkpoint, "searched_range": {"start_entry": 6, "start_byte": 211}})
+    tracepoint = {"file": source, "line": trace_line, "expression": "iteration"}
+    tool("a", "owner-tracepoint", "add_tracepoint", tracepoint, state="stopped", data={"id": trace_id, **tracepoint})
+    breakpoint = {"file": source, "line": resumed_line}
+    tool("a", "owner-resumed-breakpoint", "add_breakpoint", breakpoint, state="stopped",
+         data={"verified": True, **breakpoint})
+    tool("a", "owner-cursor", "mark_trace_cursor", {"tracepoint_id": trace_id}, state="stopped",
+         data={"cursor": cursor, "buffer_size": 0})
+    state("a", "owner-read-before-resume", stopped)
+    output = "NATIVE_PAUSE_READY\nNATIVE_PAUSE_HEARTBEAT iteration=20\n"
+    resource("a", "owner-heartbeat-before", "debug://output", output)
+    tool("a", "owner-continue", "continue_execution", {}, state="stopped",
+         reason="breakpoint", timed_out=False, thread_id=5, location=breakpoint)
+    state("a", "owner-read-resumed", resumed)
+    resource("a", "owner-heartbeat", "debug://output", output + "NATIVE_PAUSE_HEARTBEAT iteration=40\n")
     tool("a", "owner-delta", "get_trace_delta", {"cursor": cursor}, state="stopped",
-         data={"stale": False, "cursor": cursor, "entries": list(owner_rows)})
+         data={"entries": [row], "total": 1, "available": 1, "stale": False, "cursor": cursor})
+    tool("b", "foreign-delta", "get_trace_delta", {"cursor": cursor}, state="idle",
+         data={"entries": [], "total": 0, "available": 0, "stale": stale, "cursor": cursor})
+    state("b", "foreign-trace-state", {"state": "idle", "threads": []})
     tool("a", "stop", "stop_debug", {}, state="idle", data={"success": True})
     journey = {
-        "calls": calls, "fixture": {"source": source, "breakpointLine": line},
+        "calls": calls,
+        "fixture": {"source": source, "breakpointLine": line, "traceLine": trace_line, "resumedBreakpointLine": resumed_line},
         "identity": {"pid": 321, "createTime": 33.5, "error": None},
-        "ownerObservation": {"scopeError": scope_error, "ownerTraceRows": len(owner_rows),
-                             "stop": {key: stopped[key] for key in ("currentThreadId", "currentFrameId", "stopReason", "lastStopAt")}},
+        "ownerObservation": {
+            "scopeError": scope_error, "ownerTraceRows": 1,
+            "stop": {key: stopped[key] for key in ("currentThreadId", "currentFrameId", "stopReason", "lastStopAt")},
+            "resumedStop": {key: resumed[key] for key in ("currentThreadId", "currentFrameId", "stopReason", "lastStopAt")},
+        },
     }
     return frames, journey
 
@@ -74,11 +100,94 @@ def change_original(frames, journey, client, label, field, change):
     frame["text"] = json.dumps(message)
 
 
-@pytest.mark.parametrize(("stale", "owner_rows"), [(False, ()), (True, ({"value": "a-only"},))])
-def test_replay_distinguishes_empty_idle_delta_from_owner_rows(stale, owner_rows):
-    observed = asyncio.run(foreign.replay(*capture(stale=stale, owner_rows=owner_rows)))
-    assert observed["ownerTraceRows"] == len(owner_rows)
+def change_tool(frames, journey, client, label, change):
+    def update(reply):
+        content = reply["result"]["content"][0]
+        payload = json.loads(content["text"])
+        change(payload)
+        content["text"] = json.dumps(payload)
+        if "structuredContent" in reply["result"]:
+            reply["result"]["structuredContent"] = payload
+
+    change_original(frames, journey, client, label, "response", update)
+
+
+@pytest.mark.parametrize(("stale", "source"), [
+    (False, "/owned/active/Program.cs"),
+    (True, r"D:\owned\active\Program.cs"),
+])
+def test_replay_distinguishes_empty_idle_delta_from_owner_rows(stale, source):
+    observed = asyncio.run(foreign.replay(*capture(stale=stale, source=source)))
+    assert observed["ownerTraceRows"] == 1
     assert observed["scopeError"] == "DAP client not running"
+    assert observed["resumedStop"]["lastStopAt"] > observed["stop"]["lastStopAt"]
+
+
+def test_replay_rejects_an_empty_owner_delta():
+    frames, journey = capture()
+    change_tool(frames, journey, "a", "owner-delta",
+                lambda row: row["data"].update(entries=[], available=0, total=0))
+    journey["ownerObservation"]["ownerTraceRows"] = 0
+    with pytest.raises(ValueError, match="one trace row"):
+        asyncio.run(foreign.replay(frames, journey))
+
+
+@pytest.mark.parametrize(("key", "unexpected"), [
+    ("tracepoint_id", "another-trace"), ("file", "/foreign/Program.cs"), ("line", 44),
+    ("expression", "other"), ("value", "20"), ("thread_id", 6),
+])
+def test_replay_rejects_trace_row_not_bound_to_the_fixture_stop(key, unexpected):
+    frames, journey = capture()
+    change_tool(frames, journey, "a", "owner-delta",
+                lambda row: row["data"]["entries"][0].update({key: unexpected}))
+    with pytest.raises(ValueError, match="trace row did not match"):
+        asyncio.run(foreign.replay(frames, journey))
+
+
+@pytest.mark.parametrize("line", [43, 47])
+def test_replay_rejects_resume_to_tracepoint_or_original_breakpoint(line):
+    frames, journey = capture()
+    change_tool(frames, journey, "a", "owner-continue", lambda row: row["location"].update(line=line))
+    with pytest.raises(ValueError, match="next ordinary breakpoint"):
+        asyncio.run(foreign.replay(frames, journey))
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"lastStopAt": 400}, "newer breakpoint"),
+    ({"debuggeePid": 322}, "selected stop on the fixture"),
+])
+def test_replay_requires_a_new_stop_on_the_same_pid(changes, message):
+    frames, journey = capture()
+
+    def change_state(reply):
+        item = reply["result"]["contents"][0]
+        item["text"] = json.dumps({**json.loads(item["text"]), **changes})
+
+    change_original(frames, journey, "a", "owner-read-resumed", "response", change_state)
+    with pytest.raises(ValueError, match=message):
+        asyncio.run(foreign.replay(frames, journey))
+
+
+def test_replay_requires_b_to_read_after_the_positive_delta_on_a():
+    frames, journey = capture()
+
+    def span(client, label):
+        request = journey["calls"][client][label]["request"]
+        index = next(i for i, row in enumerate(frames[client]) if json.loads(row["text"]) == request)
+        return frames[client][index:index + 2]
+
+    for owner, peer in zip(span("a", "owner-delta"), span("b", "foreign-delta"), strict=True):
+        owner["observationOrder"], peer["observationOrder"] = peer["observationOrder"], owner["observationOrder"]
+    with pytest.raises(ValueError, match="observation order"):
+        asyncio.run(foreign.replay(frames, journey))
+
+
+def test_prepare_uses_the_staged_increment_condition_and_heartbeat_lines(tmp_path):
+    fixture = active.prepare(Path(__file__).resolve().parents[1], tmp_path / "active")
+    lines = Path(fixture["source"]).read_text(encoding="utf-8-sig").splitlines()
+    assert lines[fixture["traceLine"] - 1].strip() == "iteration = unchecked(iteration + 1);"
+    assert lines[fixture["resumedBreakpointLine"] - 1].strip() == "if (iteration % 20 == 0)"
+    assert lines[fixture["breakpointLine"] - 1].strip() == 'Console.WriteLine($"NATIVE_PAUSE_HEARTBEAT iteration={iteration}");'
 
 
 @pytest.mark.parametrize(("label", "arguments"), [

@@ -92,12 +92,14 @@ def idle_state(state):
             and state.get("currentThreadId") is None)
 
 
-def selected_stop(state, pid):
+def selected_stop(state, pid, *, after=None):
     require(state.get("state") == "stopped" and state.get("stopReason") == "breakpoint"
             and active.candidate_pid(state) == pid and type(pid) is int and pid > 0
             and type(state.get("currentThreadId")) is int
             and type(state.get("lastStopAt")) in (int, float) and state["lastStopAt"] > 0,
             "a did not report its selected stop on the fixture")
+    if after is not None:
+        require(state["lastStopAt"] > after, "a did not report a newer breakpoint stop after resume")
     return {key: state.get(key) for key in ("currentThreadId", "currentFrameId", "stopReason", "lastStopAt")}
 
 
@@ -167,7 +169,7 @@ def verify_other_stop(frames, calls, identity, observation, *, retained_clock=Fa
 
 
 async def journey(wires, _markers, daemon, prepared, *, other_stop=None, owner_observer=None):
-    """Run an optional observer with (ask, prepared, live_stop) at the owned breakpoint."""
+    """Run an optional observer at the owned breakpoint. live_stop can also validate a later stop."""
     require(set(wires) == set(CLIENTS) and wires["a"] is not wires["b"], "two independent receivers are required")
     require(other_stop is None or owner_observer is None, "use a separate run for each owner observation")
     calls = {client: {} for client in CLIENTS}
@@ -282,13 +284,14 @@ async def journey(wires, _markers, daemon, prepared, *, other_stop=None, owner_o
             if owner_observer is not None:
                 initial = selected_stop(state, identity["pid"])
 
-                def live_stop(observed):
+                def live_stop(observed, *, after=None):
                     require(active.bind_identity(observed, daemon, prepared, launched_at) == identity,
                             "a did not retain the same live PID and birth during owner observation")
-                    selected = selected_stop(observed, identity["pid"])
-                    require(selected["lastStopAt"] == initial["lastStopAt"]
-                            and selected["currentThreadId"] == initial["currentThreadId"],
-                            "a did not retain the original breakpoint during owner observation")
+                    selected = selected_stop(observed, identity["pid"], after=after)
+                    if after is None:
+                        require(selected["lastStopAt"] == initial["lastStopAt"]
+                                and selected["currentThreadId"] == initial["currentThreadId"],
+                                "a did not retain the original breakpoint during owner observation")
                     return selected
 
                 observation["ownerObservation"] = await owner_observer(ask, prepared, live_stop)
