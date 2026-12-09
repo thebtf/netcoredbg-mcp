@@ -159,15 +159,23 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, StealthRestoreHandoff handoff,
-        Func<Func<bool>, bool> confirmActivation, CancellationToken token)
+        Func<Func<bool>, bool> confirmActivation, CancellationToken token, HeldModifierRecipient? heldRecipient)
     {
+        static JsonObject Unavailable() => new() { ["message"] = "The bound debuggee window is unavailable." };
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
-            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
-            return new JsonObject { ["message"] = "The bound debuggee window is unavailable." };
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target)) return Unavailable();
+        long hwnd;
+        if (heldRecipient is { } recipient)
+        {
+            if (!recipient.IsCurrent()) return Unavailable();
+            hwnd = recipient.Hwnd;
+        }
+        else if (!TryGetBoundWindowHandle(out hwnd)) return Unavailable();
         if (NativeControlFocus.ResolveLaunch(NativeForeground.Mode) is not { } launch)
             return new JsonObject { ["message"] = "The packaged foreground helper is unavailable." };
         bool Current() => Volatile.Read(ref _disposed) == 0 && current() && !token.IsCancellationRequested &&
-            session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) && TryGetBoundWindowHandle(out var live) && live == hwnd;
+            session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) &&
+            (heldRecipient is { } pinned ? pinned.IsCurrent() : TryGetBoundWindowHandle(out var live) && live == hwnd);
         var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, handoff, token).ConfigureAwait(false);
         if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
         {
@@ -236,6 +244,26 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         return _uiInvoke.ChangeControlAsync(launch, target, hwnd, tool, selector, primary, selected,
             () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var actual) && target.Equals(actual) &&
                 AnchorCurrent(), handoff, token);
+    }
+
+    internal readonly record struct HeldModifierRecipient(long Hwnd, Func<bool> IsCurrent, Func<bool> CanReceive, Func<bool> Gone);
+
+    internal HeldModifierRecipient? BindHeldModifierRecipient(JsonObject? selected, InitialStateRoot? initial)
+    {
+        if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || initial is null ||
+            _session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) ||
+            !target.Equals(initial.Target) || !TryGetBoundWindowHandle(out var anchor) ||
+            !NativeUiFallbackDiscovery.TryReadWindowIdentity(selected ?? initial.Window, out var hwnd, out _)) return null;
+        var thread = GetWindowThreadProcessId(new IntPtr(hwnd), out var pid);
+        if (thread == 0 || pid != target.ProcessId) return null;
+        bool IsCurrent() => Volatile.Read(ref _disposed) == 0 &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
+            TryGetBoundWindowHandle(out var bound) && (bound == anchor || bound == hwnd &&
+                GetWindowThreadProcessId(new IntPtr(anchor), out var owner) != 0 && owner == target.ProcessId) &&
+            !Gone();
+        bool CanReceive() => IsCurrent() && NativeForeground.IsInForeground(hwnd, target.ProcessId);
+        bool Gone() => GetWindowThreadProcessId(new IntPtr(hwnd), out var observedPid) != thread || observedPid != target.ProcessId;
+        return CanReceive() ? new(hwnd, IsCurrent, CanReceive, Gone) : null;
     }
 
     internal Task<JsonObject> SendTextKeysAsync(string tool, JsonObject input, JsonObject? selected, InitialStateRoot? initial,

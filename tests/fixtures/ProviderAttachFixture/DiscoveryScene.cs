@@ -32,6 +32,7 @@ internal sealed class DiscoveryScene
         Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PROMPT_GRID") == "1";
     private PromptGridScene? _promptGrid;
     private readonly KeyboardScene? _keyboard;
+    private readonly HeldModifierSelection? _heldSelection;
     private readonly DiscoveryObservationWriter? _pointerWriter;
     private PatternScene? _patterns, _otherPatterns;
     private Button? _namedButton;
@@ -72,7 +73,13 @@ internal sealed class DiscoveryScene
     {
         _directory = directory;
         _virtualGridEnabled = Environment.GetEnvironmentVariable(DiscoveryContract.VirtualGridVariable) == "1";
-        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS") == "1") _keyboard = new KeyboardScene();
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_MODIFIERS") == "1")
+        {
+            _keyboard = new KeyboardScene();
+            _pointer = new PointerScene();
+            if (!decoy) _heldSelection = new HeldModifierSelection();
+        }
+        else if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS") == "1") _keyboard = new KeyboardScene();
         if (Environment.GetEnvironmentVariable(VirtualGridScene.GestureProfile) == "1")
             _pointer = new PointerScene();
         if (decoy)
@@ -150,12 +157,13 @@ internal sealed class DiscoveryScene
             // this window" answer is distinguishable from "focus is on this control".
             _focus.AddMainControls(content);
         }
-        if (role == "main" && _pointer is not null)
+        if (role == "main" && _heldSelection is not null) content.Children.Add(_heldSelection.List);
+        else if (role == "main" && _pointer is not null)
         {
             if (_literalPromptGrid) _promptGrid = new PromptGridScene(content, _pointer);
             else if (_pointerWriter is not null) _pointer.AddControls(content);
         }
-        if (role == "main") _keyboard?.AddControls(content);
+        if (role == "main" && _heldSelection is null) _keyboard?.AddControls(content);
         if (role == "main" && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PATTERNS") == "1")
         {
             var heldInvoke = Guid.TryParseExact(Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_HELD_INVOKE"), "N", out var token)
@@ -235,6 +243,8 @@ internal sealed class DiscoveryScene
             window.AddHandler(UIElement.PreviewMouseDownEvent, new MouseButtonEventHandler((_, _) => ++_namedPointerDown), true);
             window.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, _) => ++_namedKeyDown), true);
         }
+        if (role == "main" && _heldSelection is { } held)
+            window.Loaded += (_, _) => held.List.Focus();
         window.SourceInitialized += (_, _) =>
         {
             CaptureHandle(role, window);
@@ -461,6 +471,9 @@ internal sealed class DiscoveryScene
             Exit();
             return true;
         }
+
+        if (_heldSelection is not null && command.Action != DiscoveryContract.Exit)
+            return command.Action == DiscoveryContract.SnapshotSample || Refuse("the held modifier receiver only honours sampling and exit");
 
         if (_promptGrid is not null && command.Action != DiscoveryContract.Exit)
             return command.Action == DiscoveryContract.PromptGridSample || Refuse("the prompt grid only honours sampling and exit");
@@ -934,6 +947,13 @@ internal sealed class DiscoveryScene
             var witness = _pointer.Snapshot(includeOrigin: true);
             witness["seq"] = _sequence;
             observation["pointer"] = witness;
+        }
+        if (_heldSelection is not null && _pointer is not null && !_exitRequested)
+        {
+            observation["heldSelection"] = _heldSelection.Snapshot();
+            var pointer = _pointer.Snapshot();
+            pointer["seq"] = _sequence;
+            observation["pointer"] = pointer;
         }
         if (_theme is not null) observation["theme"] = _theme.Observation();
         if (_keyboard is not null) observation["keyboard"] = _keyboard.Snapshot();

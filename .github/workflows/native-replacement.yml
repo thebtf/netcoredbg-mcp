@@ -11,6 +11,9 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-031' && inputs.scope == 'qualification' && 'Native replacement / NCD-031' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight' && 'Held modifier lifecycle without a desktop / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers-retire' && 'Installed Ctrl owner retirement / NCD-032' ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers' && 'Installed Ctrl hold across separate MCP calls / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
@@ -176,6 +179,8 @@ on:
             owned-text-long-batch,
             text-keys-timing,
             fallback-text-shortcut,
+            owned-held-modifiers,
+            owned-held-modifiers-retire,
             provider-fields,
             provider-reads,
             provider-read-close,
@@ -1823,11 +1828,16 @@ jobs:
   invalid-window-scope:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      ((inputs.pointer_case == 'click-foreground-control' && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'primary')) ||
+      ((contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) &&
+      !(inputs.card == 'NCD-032' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary')) ||
+      (inputs.pointer_case == 'click-foreground-control' && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'primary')) ||
       (inputs.card == 'NCD-031' && inputs.scope == 'qualification' && !(inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1')) || (inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary' || inputs.pointer_case == 'decoy-exit')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
-      - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
+      - if: contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope)
+        run: echo 'Held-modifier diagnostics require card=NCD-032, install_platform=windows-x64 and read_profile=primary.' >&2; exit 1
+      - if: ${{ !contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) }}
+        run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
 
   smoke-compatibility-controls:
     name: ${{ inputs.scope == 'smoke-probe-guard' && 'Installed smoke guard' || inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || inputs.scope == 'smoke-evidence-guidance' && 'Installed smoke evidence guidance' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
@@ -2734,8 +2744,11 @@ jobs:
           PY
 
   theme-recovery:
-    name: ${{ inputs.scope == 'text-keys-timing' && 'Keyboard timing' || 'Theme recovery' }} / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' && contains(fromJSON('["preflight","theme-effects","text-keys-timing"]'), inputs.scope)
+    name: ${{ inputs.scope == 'owned-held-modifiers-retire' && 'Held modifier lifecycle' || inputs.scope == 'text-keys-timing' && 'Keyboard timing' || 'Theme recovery' }} / windows-x64
+    if: >-
+      github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-032' &&
+      (contains(fromJSON('["preflight","theme-effects","text-keys-timing"]'), inputs.scope) ||
+       (inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary'))
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -2746,8 +2759,13 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
+      - name: Exercise held modifier lifecycle without a desktop
+        if: inputs.scope == 'owned-held-modifiers-retire'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~NativeHeldModifiersTests' -- RunConfiguration.TreatNoTestsAsError=true
       - name: Exercise theme recovery without a desktop
-        if: inputs.scope != 'text-keys-timing'
+        if: inputs.scope == 'preflight' || inputs.scope == 'theme-effects'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~ThemeRecoveryTests'
@@ -2876,6 +2894,7 @@ jobs:
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'qualification' && inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
+         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && !(inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight')) ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
          (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
          (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
@@ -2921,7 +2940,7 @@ jobs:
               ($env:PARITY_MODE -eq 'owned-window-states' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035'))) {
             throw 'Invalid scope for window qualification.'
           }
-          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch','fallback-text-shortcut'))) {
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch','fallback-text-shortcut','owned-held-modifiers','owned-held-modifiers-retire'))) {
             throw 'Use the dedicated NCD-032 theme or key scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
@@ -3370,7 +3389,7 @@ jobs:
           python -m tests.native_window_state_consumer
 
       - name: Build and exercise the installed WPF keyboard receiver and its independent decoy
-        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), env.PARITY_MODE)
+        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","owned-held-modifiers","owned-held-modifiers-retire"]'), env.PARITY_MODE)
         shell: pwsh
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
@@ -3379,7 +3398,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'Keyboard delivery requires an isolated interactive desktop.' }
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
-          if ($env:PARITY_MODE -eq 'fallback-text-shortcut') {
+          if ($env:PARITY_MODE -eq 'owned-held-modifiers') {
+            dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter FullyQualifiedName~NativeHeldModifiersTests
+            python -m tests.native_held_modifier_consumer
+          } elseif ($env:PARITY_MODE -eq 'owned-held-modifiers-retire') {
+            dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter FullyQualifiedName~NativeHeldModifiersTests
+            python -m tests.native_held_modifier_consumer
+          } elseif ($env:PARITY_MODE -eq 'fallback-text-shortcut') {
             if ($env:PARITY_READ_PROFILE -ne 'fallback') { throw 'Select read_profile=fallback for the shortcut witness.' }
             dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter FullyQualifiedName~FallbackShortcut
             python -m tests.native_text_keys_consumer
@@ -3524,7 +3549,7 @@ jobs:
         run: python -m tests.native_grid_stale_consumer --range-only
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","grid-reads","grid-selection","grid-row-actions","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
+        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","owned-held-modifiers","owned-held-modifiers-retire","grid-reads","grid-selection","grid-row-actions","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

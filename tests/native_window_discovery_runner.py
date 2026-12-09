@@ -285,7 +285,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
-                      archive_held_invoke=False, reference_command=None, decoy_environment=None, literal_prompt_grid=False):
+                      archive_held_invoke=False, reference_command=None, decoy_environment=None, literal_prompt_grid=False,
+                       before_stop=None):
     require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
@@ -376,6 +377,8 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                                 "original fixture lifetime was not live under the installed peer before stop")
                     except psutil.NoSuchProcess as error:
                         raise ValueError("original fixture lifetime disappeared before stop") from error
+                    if before_stop is not None:
+                        await before_stop(wire, oracle, decoy, target)
                     stopped = await wire.request(
                         "tools/call", {"name": "stop_debug", "arguments": {}}
                     )
