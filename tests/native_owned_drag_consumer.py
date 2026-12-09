@@ -201,6 +201,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             return proof
 
         if prompt_linked:
+            tree = await call(wire, 'ui_get_window_tree', {'max_depth': 6})
+            require(not tree.error, 'the original drag selector tree could not be observed')
             observed = await drag({**selectors, 'speed_ms': 200}, 'literal-drag', False)
             points = []
             for packet in observed['packets']:

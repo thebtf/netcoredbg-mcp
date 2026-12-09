@@ -553,6 +553,13 @@ jobs:
           name: diagnostic-NCD-043-qualification-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-043-qualification-diagnostic-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
+      - name: Retain the incomplete attempt package
+        if: failure() && !cancelled() && steps.mcp-package.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-package-NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-content-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/work/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: warn
       - name: Retain originals from an incomplete attempt
         if: failure() && !cancelled() && steps.mcp-evidence.outcome != 'success'
         uses: actions/upload-artifact@v7

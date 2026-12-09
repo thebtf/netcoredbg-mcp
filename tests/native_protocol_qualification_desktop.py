@@ -4,7 +4,6 @@ import asyncio
 import base64
 import hashlib
 import json
-import shutil
 import subprocess
 from argparse import Namespace
 from functools import partial
@@ -44,7 +43,10 @@ WINDOWS_PROBES = {
 
 
 def child_count(platform):
-    return 2 * len(qualification.GUI) if platform == "windows-x64" else len(runner.SIDES)
+    if platform == "linux-x64":
+        return len(runner.SIDES)
+    # Each cell owns a peer and a decoy. Four cells also execute native setup.
+    return 3 * len(qualification.GUI) - 1
 
 
 def wire_member(cell):
@@ -100,8 +102,8 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
             record(f"raw/linux-ui-{side}.json", connection["legacy"])
         return
 
+    from . import native_held_modifier_consumer as modifiers
     from . import native_owned_drag_consumer as drag
-    from . import native_protocol_prompt_modifiers as modifiers
     from . import native_wpf_journey_consumer as wpf
     from .native_protocol_prompt_grid_capture import capture_grid
     from .native_window_discovery_runner import capture_side, fixture_runtime, private_environment
@@ -112,17 +114,7 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
     require(dotnet is not None, "The Windows fixture requires dotnet")
     runtime = fixture_runtime(dotnet, stage / "runtime")
     fixture_name = "ProviderAttachFixture"
-    modifiers.predecessor()
-    sources = stage / "source" / fixture_name
-    for name in (fixture_name, "NativeDiscoveryFixture"):
-        shutil.copytree(checkout / "tests/fixtures" / name, sources.with_name(name),
-                        ignore=shutil.ignore_patterns("bin", "obj"))
-    held_source = sources / "HeldModifierSelection.cs"
-    source_text = held_source.read_text(encoding="utf-8-sig")
-    old_id = '"HeldModifierRow{index}"'
-    require(source_text.count(old_id) == 1, f"Held selector fixture no longer matches {modifiers.PREDECESSOR}")
-    held_source.write_text(source_text.replace(old_id, '"Row_{3 + index * 2}"'), encoding="utf-8")
-    project = sources / f"{fixture_name}.csproj"
+    project = checkout / "tests/fixtures" / fixture_name / f"{fixture_name}.csproj"
     fixture = stage / "binary" / f"{fixture_name}.dll"
     subprocess.run([dotnet, "build", project, "-c", "Debug", "-o", fixture.parent, "--disable-build-servers"],
                    cwd=checkout, timeout=120, check=True)
@@ -163,7 +155,8 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
     for cell, journey, tools, decoy in (
         (DRAG, partial(drag.journey, prompt_linked=True), (drag.TOOL,),
          {"NATIVE_DISCOVERY_POINTER": "1", "NATIVE_DISCOVERY_OWNED_DRAG": "1", "NATIVE_DISCOVERY_PROMPT_DRAG": "1"}),
-        (MODIFIERS, modifiers.journey, (modifiers.HOLD, modifiers.GET, modifiers.CLICK, modifiers.RELEASE), modifiers.PROFILE),
+        (MODIFIERS, partial(modifiers.journey, prompt_linked=True),
+         (modifiers.HOLD, modifiers.GET, modifiers.SELECTOR_CLICK, modifiers.RELEASE), modifiers.PROFILE),
     ):
         dest = base / cell
         dest.mkdir()
@@ -191,7 +184,14 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
 def tool_refusal(reply):
     if "error" in reply:
         return reply["error"]["message"]
-    return refusal_of(*payload(reply["result"]))
+    result = reply["result"]
+    try:
+        return refusal_of(*payload(result))
+    except json.JSONDecodeError:
+        blocks = result.get("content", [])
+        require(result.get("isError") is True and len(blocks) == 1 and blocks[0].get("type") == "text",
+                "The original tool response does not have a valid refusal")
+        return blocks[0]["text"]
 
 
 def platform_refusal(connection):
@@ -232,8 +232,10 @@ def platform_refusal(connection):
         require(row is not None and row["request"]["params"] == {"name": name, "arguments": arguments},
                 f"Missing exact Linux UI refusal for {name}")
         reason = tool_refusal(row["response"])
-        require(isinstance(reason, str) and reason.strip() and "timeout" not in reason.lower()
-                and "unknown outcome" not in reason.lower(), f"Linux accepted or did not explicitly refuse {name}")
+        message = reason.lower() if isinstance(reason, str) else ""
+        require(any(text in message for text in ("no active debug session", "no debug session is active",
+                                                 "no ui backend available", "windows-only", "requires windows")),
+                f"Linux accepted or did not explicitly refuse {name} for the expected no-target/platform reason")
         dispositions[name] = {"outcome": "refused-without-target", "requestId": row["request"]["id"], "reason": reason}
     require(next(sent, None) is None, "Unexpected Linux UI action")
     return {"dispositions": dispositions, "stateBefore": start, "stateAfter": stop, "eof": connection["afterClose"]}
@@ -315,7 +317,10 @@ def replay_drag(wire, witness):
     require(before["nextRequest"] == other["nextRequest"] == request_id
             and after["nextRequest"] == untouched["nextRequest"] == target[key + "desktop"]["nextRequest"] == request_id + 1,
             "Drag witnesses did not bracket the original call")
-    require_single_lifetime(pairs, {"drag": {"firstRequest": request_id, "nextStageRequest": request_id + 1}})
+    lifetime = require_single_lifetime(pairs, {"drag": {"firstRequest": request_id, "nextStageRequest": request_id + 1}})
+    tree, = [tool_call(row) for ident, row in pairs.items() if lifetime["start_debug"] < ident < request_id
+             and row["request"]["params"]["name"] == "ui_get_window_tree"]
+    require(not tree.error and tree.arguments == {"max_depth": 6}, "Drag lacks the original selector tree")
     before, after, other, untouched = (row["observation"] for row in (before, after, other, untouched))
     require((before["pid"], before["processStartTicks"], before["hwnd"]) ==
             (after["pid"], after["processStartTicks"], after["hwnd"])
@@ -335,19 +340,26 @@ def replay_drag(wire, witness):
     }
 
 
+def modifier_literals():
+    from .native_held_modifier_consumer import PROMPT_ROWS
+
+    return {"hold": 'ui_hold_modifiers(modifiers=["ctrl"])',
+            **{f"click-{row}": f'ui_click(automation_id="{row}")' for row in PROMPT_ROWS},
+            "release-all": 'ui_release_modifiers(modifiers="all")'}
+
+
 def replay_modifiers(wire, witness):
-    from . import native_protocol_prompt_modifiers as modifiers
+    from . import native_held_modifier_consumer as modifiers
     from .native_protocol_qualification_prompts import binding
 
     frames = wire["frames"]
     render = one_render(frames, "debug-gui")
-    effect = modifiers.replay(frames, witness["fixture"], witness["decoy"], witness["processes"])
+    effect = modifiers.replay(frames, witness["fixture"], witness["decoy"], witness["processes"], prompt_linked=True)
     pairs = original_tool_pairs(frames)
     anchors = []
-    for index, (*_, literal) in enumerate(modifiers.STAGES):
-        if literal is not None:
-            anchor = locate(render, literal, after_heading="### Ctrl+click multi-select workflow")
-            anchors.append({**anchor, "toolRequestId": effect["requests"][index]["firstRequest"]})
+    for label, literal in modifier_literals().items():
+        anchor = locate(render, literal, after_heading="### Ctrl+click multi-select workflow")
+        anchors.append({**anchor, "toolRequestId": effect["requests"][label]["firstRequest"]})
     replies = [pairs[row["toolRequestId"]] for row in anchors]
     return {"calls": [row["request"] for row in replies]}, {"selectionBefore": []}, {
         "replies": [row["response"] for row in replies], "receiver": effect, "retirement": witness["processes"],

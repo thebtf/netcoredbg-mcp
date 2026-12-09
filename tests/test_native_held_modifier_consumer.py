@@ -169,6 +169,27 @@ def tool_frames(held_after_release):
         }})}
 
 
+@pytest.mark.parametrize("selector", ("Row_5", "HeldModifierRow1"))
+def test_prompt_middle_row_binds_selector_to_the_signed_receiver(selector):
+    index = 1
+    stage = consumer.PROMPT_STAGES[3]
+    states = [sample('before', 7, 4, (0,), (True,), (POINTS[0],))['observation'],
+              sample('after', 8, 5, (0, 1), (True,), POINTS[:2])['observation']]
+    for state in states:
+        for row, name in zip(state['fixture']['heldSelection']['rows'], consumer.PROMPT_ROWS, strict=True):
+            row['id'] = name
+    reply = consumer.Call(consumer.SELECTOR_CLICK, {'automation_id': selector}, {'id': 7}, {
+        'result': {'structuredContent': {'data': {'clicked': True, 'automationId': consumer.PROMPT_ROWS[index],
+                                                 'method': 'MouseClick'}}},
+    })
+    if selector != consumer.PROMPT_ROWS[index]:
+        with pytest.raises(ObservationError, match='wrong public modifier or click reply'):
+            consumer.check_reply(stage, reply, states[0])
+    else:
+        consumer.check_reply(stage, reply, states[0])
+        consumer.check_step(stage, *states, (PID, BIRTH, HWND), 5, prompt_linked=True)
+
+
 def test_replay_rejects_stale_held_ledger_after_independently_observed_release():
     both = (POINTS[0], POINTS[2])
     originals = [

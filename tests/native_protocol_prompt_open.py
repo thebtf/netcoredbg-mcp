@@ -288,6 +288,7 @@ async def capture_open(source_sha, paths, workspace, output, proof):
         scratch = scratch_root("windows-x64", run, attempt).resolve(strict=True)
         expected_output = owned_evidence("043-qualification-diagnostic", "windows-x64", run, attempt) / "windows" / "open"
         require(workspace == scratch / "work/ui/open" and output == expected_output, "Wrong formal Open cell")
+        runner_env.update({key: os.environ[key] for key in ("NCD043_JOB_ID", "GITHUB_SHA")})
     else:
         require(output.resolve().is_relative_to(scratch), "Wrong diagnostic Open output")
     require(all(path.resolve().is_relative_to(scratch) and path.resolve() != scratch for path in (*paths, workspace)),
@@ -386,6 +387,11 @@ def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_h
             and stamp["requestedProfiles"] == ["primary"] and stamp["requestedReferenceFrameworks"] == []
             and (formal or stamp["productStatus"] == "NOT_QUALIFIED") and stamp["fixtureSha256"] == program_hash,
             "literal Open evidence describes a different installed cell")
+    if formal:
+        env = launch["env"]
+        require(env["GITHUB_SHA"] == stamp["sourceSha"] and env["NCD043_JOB_ID"] == str(stamp["jobId"])
+                and env["GITHUB_RUN_ID"] == str(stamp["runId"]) and env["GITHUB_RUN_ATTEMPT"] == str(stamp["attempt"]),
+                "The literal lease belongs to a different qualification job")
     require(drained(processes), "the installed peer or decoy did not drain naturally")
     peer = processes["peer"]
     pid = owner["pid"]

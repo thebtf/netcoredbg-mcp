@@ -53,7 +53,8 @@ internal sealed class LiteralPromptOpenFile
             expected = System.IO.Path.Combine(temp, $"native-replacement-{run}-{attempt}", "installed-read",
                 "primary-wpf-candidate", "fixture");
         else if (HasEnvironment("GITHUB_JOB", "mcp-qualification") && HasEnvironment("NCD043_CARD", "NCD-043") &&
-            HasEnvironment("NCD043_SCOPE", "qualification") && HasEnvironment("NCD043_PLATFORM", "windows-x64"))
+            HasEnvironment("NCD043_SCOPE", "qualification") && HasEnvironment("NCD043_PLATFORM", "windows-x64") &&
+            long.TryParse(Environment.GetEnvironmentVariable("NCD043_JOB_ID"), out var job) && job > 0)
             expected = System.IO.Path.Combine(temp, $"ncd-043-content-windows-x64-{run}-{attempt}", "work", "ui", "open", "fixture");
         else
             return false;

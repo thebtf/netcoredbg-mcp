@@ -49,9 +49,9 @@ def run(platform, uploads=None):
     wheel = work / WHEEL
     script = "Scripts/netcoredbg-mcp.exe" if platform == "windows-x64" else "bin/netcoredbg-mcp"
     reference = qualification.ReleasedWheel(wheel, work / "reference/env" / script)
+    pair.admission(qualification.CARD, platform, checkout, job.source, run_id=job.run, attempt=job.attempt,
+                   owned_children=qualification.console_child_count() + prompts.child_count(platform))
     if uploads is None:
-        pair.admission(qualification.CARD, platform, checkout, job.source, run_id=job.run, attempt=job.attempt,
-                       owned_children=qualification.console_child_count() + prompts.child_count(platform))
         work.mkdir(parents=True)
         require(pair.build(platform, checkout, work) == package, "Unexpected candidate package")
         require(pair.unpack(package, work / "install", host, require_linux_helpers=platform == "linux-x64") == executable,

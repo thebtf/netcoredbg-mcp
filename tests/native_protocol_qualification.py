@@ -234,8 +234,8 @@ def begin_qualification(directory, candidate, reference, *, expected_source, own
     job = candidate.job
     require(expected_source == job.source == os.environ.get("GITHUB_SHA")
             and os.environ.get("GITHUB_ACTIONS") == "true", "Expected exact hosted qualification source")
-    pair.admission(CARD, job.platform, TESTS.parent, job.source, run_id=job.run,
-                   attempt=job.attempt, owned_children=owned_children)
+    admission = pair.admission(CARD, job.platform, TESTS.parent, job.source, run_id=job.run,
+                               attempt=job.attempt, owned_children=owned_children)
     scratch = pair.owned_scratch(runner.SCRATCH_LABEL, job.platform, job.run, job.attempt).resolve(strict=True)
     require(all(path.resolve(strict=True).is_relative_to(scratch) for path in (
         candidate.package, candidate.executable, reference.wheel, reference.executable,
@@ -245,6 +245,7 @@ def begin_qualification(directory, candidate, reference, *, expected_source, own
     candidate.verify()
     reference.verify()
     pair.save(directory / "origin.json", qualification_origin(candidate, reference))
+    retain_original(directory, "raw/admission.json", candidate, reference, admission)
 
 
 def retain_original(directory, name, candidate, reference, capture):
@@ -272,6 +273,8 @@ def capture_console(output, candidate, reference, *, expected_source, adapter, a
             "Console capture requires the admitted private installs and debugger")
     begin_qualification(output, candidate, reference, expected_source=expected_source,
                         owned_children=console_child_count() + additional_children)
+    retain_original(output, "raw/stock-input.json", candidate, reference,
+                    {"adapter": str(adapter), "sha256": pair.sha256(adapter)})
     sides = {"reference": (reference.executable, [], work / "run/reference"),
              "candidate": (candidate.executable, ["--legacy-compat"], work / "run/candidate")}
 
@@ -648,6 +651,15 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
     expected_entries = {side: originals.origin[f"{side}Entry"] for side in ("reference", "candidate")}
     left, right = (originals.read(name) for name in render_paths)
     render_rows = renders(left, right, expected_entries, profiles)
+    admission = originals.read("raw/admission.json")
+    require(all(admission.get(key) == candidate.header[key] for key in ("sourceSha", "runId", "attempt", "platform"))
+            and type(admission.get("ownedChildren")) is int and admission["ownedChildren"] > console_child_count(),
+            "Missing exact admission for the full qualification cohort")
+    stock = originals.read("raw/stock-input.json")
+    adapter = Path(stock["adapter"])
+    require(adapter.is_absolute() and adapter.resolve(strict=True) == adapter
+            and sha(stock["sha256"]) and pair.sha256(adapter) == stock["sha256"],
+            "The stock debugger changed after the installed capture")
     render_origins = {name: originals.members[name] for name in render_paths}
     live = {key: (originals.paired_protocol if key in fixed else originals.replay)(*observers[key])
             for key in sorted(required)}

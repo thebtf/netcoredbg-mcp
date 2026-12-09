@@ -499,7 +499,8 @@ def capture_case(monkeypatch, tmp_path):
 def test_debugger_lifetime_controls_eof_after_the_name_is_sampled(monkeypatch, capture_case, exited):
     _, owner, child, _, capture = capture_case
 
-    async def exercise(_call, bind, _prepared, _confirm_cleanup, *, live):
+    async def exercise(_call, bind, _prepared, _confirm_cleanup, *, live, snapshot_only, function_only):
+        assert live and not snapshot_only and not function_only
         owner.children_now = [child]
         bind({})
         child.gone = exited

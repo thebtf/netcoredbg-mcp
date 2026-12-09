@@ -1494,8 +1494,9 @@ async def qualify(args: argparse.Namespace, *, prompt_linked=False) -> dict:
         **({"printwindow_grade_preserved": True} if args.raster_compositor == "full" else {}),
         **({"original_window_annotation_pixels": True, "compact_and_full_index": True,
             "stale_annotation_capture_refused": True, "stop_removed_hd_files": True} if args.raster_annotations else {}),
-        **({"annotated_click_signed_pair": True, "stale_and_wrong_receiver_refused": True,
-            "stop_removed_hd_files": True} if args.raster_annotated_click else {}),
+        **({"annotated_click_signed_pair": True, "stop_removed_hd_files": True,
+            **({"stale_and_wrong_receiver_refused": True} if not prompt_linked else {})}
+           if args.raster_annotated_click else {}),
         **({"stale_capture_refused": True, "decoy_unchanged": True}
            if not (args.raster_evidence or args.raster_geometry or args.raster_compositor or args.raster_annotations
                    or args.raster_annotated_click or args.raster_bitblt_diagnostic) else {}),
