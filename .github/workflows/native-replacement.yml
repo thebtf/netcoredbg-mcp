@@ -11,6 +11,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-031' && inputs.scope == 'qualification' && 'Native replacement / NCD-031' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers' && 'Installed Ctrl hold across separate MCP calls / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
@@ -176,6 +177,7 @@ on:
             owned-text-long-batch,
             text-keys-timing,
             fallback-text-shortcut,
+            owned-held-modifiers,
             provider-fields,
             provider-reads,
             provider-read-close,
@@ -2876,6 +2878,7 @@ jobs:
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'qualification' && inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1') ||
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
+         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary') ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
          (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
          (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
@@ -2921,7 +2924,7 @@ jobs:
               ($env:PARITY_MODE -eq 'owned-window-states' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035'))) {
             throw 'Invalid scope for window qualification.'
           }
-          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch','fallback-text-shortcut'))) {
+          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch','fallback-text-shortcut','owned-held-modifiers'))) {
             throw 'Use the dedicated NCD-032 theme or key scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
@@ -3370,7 +3373,7 @@ jobs:
           python -m tests.native_window_state_consumer
 
       - name: Build and exercise the installed WPF keyboard receiver and its independent decoy
-        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), env.PARITY_MODE)
+        if: env.PARITY_CARD == 'NCD-032' && contains(fromJSON('["scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","owned-held-modifiers"]'), env.PARITY_MODE)
         shell: pwsh
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
@@ -3379,7 +3382,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if (-not [Environment]::UserInteractive) { throw 'Keyboard delivery requires an isolated interactive desktop.' }
           dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
-          if ($env:PARITY_MODE -eq 'fallback-text-shortcut') {
+          if ($env:PARITY_MODE -eq 'owned-held-modifiers') {
+            python -m tests.native_held_modifier_consumer
+          } elseif ($env:PARITY_MODE -eq 'fallback-text-shortcut') {
             if ($env:PARITY_READ_PROFILE -ne 'fallback') { throw 'Select read_profile=fallback for the shortcut witness.' }
             dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter FullyQualifiedName~FallbackShortcut
             python -m tests.native_text_keys_consumer
@@ -3524,7 +3529,7 @@ jobs:
         run: python -m tests.native_grid_stale_consumer --range-only
 
       - name: Retain the read diagnostic and original client frames
-        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","grid-reads","grid-selection","grid-row-actions","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
+        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","owned-held-modifiers","grid-reads","grid-selection","grid-row-actions","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}

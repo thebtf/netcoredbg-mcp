@@ -1,0 +1,97 @@
+import json
+
+import pytest
+
+from .native_held_modifier_consumer import replay
+from .native_window_discovery_consumer import MARKER_ID, MARKERS, ROOT_ID, TITLES, ObservationError
+
+
+PID, HWND, BIRTH = 200, '12345', '638355968000000000'
+POINTS = [{'x': 300, 'y': y} for y in (320, 349, 382)]
+
+
+def receiver(seq, selected, keys, buttons):
+    marker = {'automationId': MARKER_ID, 'name': MARKERS['main'], 'controlType': 'Text'}
+    return {
+        'schemaVersion': 1, 'seq': seq, 'phase': 'main', 'exitRequested': False, 'rejections': [],
+        'appliedActions': ['snapshot-sample'] * seq, 'pid': PID, 'processStartTicks': BIRTH,
+        'rootAutomationId': ROOT_ID, 'markerAutomationId': MARKER_ID, 'markerNames': MARKERS,
+        'windows': [{'role': 'main', 'title': TITLES['main'], 'visible': True, 'identityKind': 'hwnd', 'handle': HWND,
+                     'automationId': 'DiscoveryMainWindow', 'root': {'automationId': ROOT_ID}, 'marker': marker}],
+        'markers': [{'windowRole': 'main', **marker}],
+        'heldSelection': {'id': 'HeldModifierList', 'focusWithin': True, 'selected': selected,
+                          'rows': [{'id': f'HeldModifierRow{i}', 'point': point} for i, point in enumerate(POINTS)]},
+        'keyboard': {'hwnd': HWND, 'foreground': HWND, 'packets': [
+            dict(hwnd=HWND, vk=17, scan=29, extended=False, down=down, signature=0x4E434442) for down in keys]},
+        'pointer': {'pid': PID, 'processStartTicks': BIRTH, 'hwnd': HWND, 'foregroundHwnd': HWND, 'seq': seq,
+                    'dpi': 96, 'dropped': 0, 'lastSequence': len(buttons), 'packets': buttons},
+    }
+
+
+def sample(label, next_request, seq, selected=(), keys=(), points=()):
+    packets = []
+    for point in points:
+        for down in (True, False):
+            x, y = point['x'], point['y']
+            packets.append(dict(seq=len(packets) + 1, kind='left-down' if down else 'left-up', mapped=True,
+                                screenX=x, screenY=y, clientX=x - 220, clientY=y - 220, dpi=96,
+                                left=down, right=False, control=True, signature=0x4E434442))
+    return {'label': label, 'nextRequest': next_request, 'observation': {
+        'fixture': receiver(seq, list(selected), keys, packets),
+        'desktop': {'foreground': int(HWND), 'owner': PID, 'pressed': [17, 162] if keys == (True,) else [],
+                    'rows': [{'hit': [int(HWND), PID], 'client': [p['x'] - 220, p['y'] - 220], 'dpi': 96} for p in POINTS]},
+    }}
+
+
+def decoy(label, request, seq):
+    return {'label': label, 'nextRequest': request, 'observation': {
+        'pid': 201, 'processStartTicks': BIRTH, 'handle': '54321', 'seq': seq, 'sampledSeq': seq, 'visible': True,
+        'title': 'Discovery Decoy', 'automationId': 'DiscoveryDecoyWindow', 'root': {}, 'marker': {},
+        'events': {}, 'childEvents': {}, 'exitRequested': False, 'rect': {},
+        'pointer': {'pid': 201, 'processStartTicks': BIRTH, 'hwnd': '54321', 'seq': seq,
+                    'dropped': 0, 'lastSequence': 0, 'packets': []},
+        'keyboard': {'hwnd': '54321', 'packets': []},
+    }}
+
+
+def tool_frames(held_after_release):
+    exchanges = [
+        ('start_debug', {'env': {'NATIVE_DISCOVERY_HELD_MODIFIERS': '1'}, 'stealth_mode': False}, {'success': True}),
+        ('get_debug_state', {}, {'debuggeePid': PID}),
+        ('ui_find_element', {'automation_id': 'HeldModifierList', 'control_type': 'List'},
+         {'found': True, 'automationId': 'HeldModifierList', 'controlType': 'List'}),
+        ('ui_hold_modifiers', {'modifiers': ['ctrl']}, {'held': True, 'modifiers': ['ctrl']}),
+        ('ui_get_held_modifiers', {}, {'modifiers': ['ctrl']}),
+        ('ui_click_at', POINTS[0], {'clicked': True, 'position': POINTS[0]}),
+        ('ui_click_at', POINTS[2], {'clicked': True, 'position': POINTS[2]}),
+        ('ui_get_held_modifiers', {}, {'modifiers': ['ctrl']}),
+        ('ui_release_modifiers', {'modifiers': 'all'}, {'released': True, 'modifiers': []}),
+        ('ui_get_held_modifiers', {}, {'modifiers': held_after_release}),
+        ('stop_debug', {}, {'success': True}),
+    ]
+    for request, (tool, args, body) in enumerate(exchanges, 1):
+        yield {'direction': 'sent', 'text': json.dumps({'jsonrpc': '2.0', 'id': request, 'method': 'tools/call',
+                                                        'params': {'name': tool, 'arguments': args}})}
+        yield {'direction': 'received', 'text': json.dumps({'jsonrpc': '2.0', 'id': request, 'result': {
+            'structuredContent': {'state': 'idle' if tool == 'stop_debug' else 'running', 'data': body},
+        }})}
+
+
+def test_replay_rejects_stale_held_ledger_after_independently_observed_release():
+    both = (POINTS[0], POINTS[2])
+    originals = [
+        {'label': 'main', 'nextRequest': 2, 'observation': receiver(0, [], (), ())},
+        sample('before', 4, 1), sample('hold', 5, 2, keys=(True,)), sample('get-before-clicks', 6, 3, keys=(True,)),
+        sample('click-first', 7, 4, (0,), (True,), (POINTS[0],)), sample('click-last', 8, 5, (0, 2), (True,), both),
+        sample('get-after-clicks', 9, 6, (0, 2), (True,), both), sample('release-all', 10, 7, (0, 2), (True, False), both),
+        sample('get-clear', 11, 8, (0, 2), (True, False), both),
+        sample('settled', 11, 9, (0, 2), (True, False), both),
+    ]
+    foreign = [decoy('before', 4, 1), decoy('after', 11, 2)]
+    natural = {'exit_code': 0, 'forced': False, 'remaining_observed_processes': 0}
+    processes = {'peer': {'pid': 100, **natural, 'inventory': [{'pid': PID, 'parent': 100, 'birth': 1_700_000_000.0}]},
+                 'decoy': {'pid': 201, **natural}}
+
+    assert replay(tool_frames([]), originals, foreign, processes)['selected'] == [0, 2]
+    with pytest.raises(ObservationError, match='get-clear: wrong public modifier'):
+        replay(tool_frames(['ctrl']), originals, foreign, processes)
