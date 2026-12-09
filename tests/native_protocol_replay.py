@@ -336,7 +336,10 @@ def breakpoints(reference, candidate, live_reference, live_candidate):
         }
         require(qcalls.keys() == quiet_expected.keys(), "Quiet breakpoint exchanges incomplete")
         for label, (method, params) in quiet_expected.items():
-            matches(qcalls[label]["request"], method, params)
+            if method == "tools/call":
+                tool(qcalls[label], params["name"], params["arguments"])
+            else:
+                matches(qcalls[label]["request"], method, params)
         order(qframes, [qcalls[label] for label in quiet_expected])
         barrier = active.window(qframes, qcalls["barrier"])[1]
         quiet_result = subscriptions.summarize(q, qframes[:barrier + 1], target_path(file))

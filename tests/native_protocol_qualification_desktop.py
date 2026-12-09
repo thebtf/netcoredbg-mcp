@@ -229,9 +229,18 @@ def platform_refusal(connection):
     state = {"name": "get_debug_state", "arguments": {}}
     require(start["request"]["params"] == stop["request"]["params"] == state,
             "The UI checks lack an original before and after state")
-    before, after = (payload(row["response"]["result"])[1] for row in (start, stop))
-    require(before.get("state") == after.get("state") == "idle" and before.get("data") == after.get("data"),
-            "UI platform checks changed the receiver")
+    states = []
+    for row in (start, stop):
+        reply = row["response"]
+        require(isinstance(reply.get("result"), dict), "UI platform checks lack a successful state reply")
+        is_error, body = payload(reply["result"])
+        data = body.get("data")
+        require(refusal_of(is_error, body) is None and body.get("state") == "idle"
+                and isinstance(data, dict) and refusal_of(False, data) is None
+                and all(data.get(key) is None and body.get(key) is None for key in ("debuggeePid", "processId")),
+                "UI platform checks require successful idle state without a target")
+        states.append(data)
+    require(states[0] == states[1], "UI platform checks changed the receiver")
     sent = iter(actions)
     dispositions = {}
     for name, arguments in WINDOWS_PROBES.items():
@@ -323,7 +332,7 @@ def tool_call(exchange):
 
 
 def replay_drag(wire, witness):
-    from .native_owned_drag_consumer import require_drag, require_no_input
+    from .native_owned_drag_consumer import require_drag, require_drag_response, require_no_input
     from .native_protocol_qualification_prompts import binding
     from .native_provider_evidence import require_single_lifetime
 
@@ -332,8 +341,7 @@ def replay_drag(wire, witness):
     pairs = original_tool_pairs(frames)
     exchange, = [row for row in pairs.values() if row["request"]["params"]["name"] == "ui_drag"]
     drag = tool_call(exchange)
-    require(drag.arguments == WINDOWS_PROBES["ui_drag"] and not drag.error and drag.body.get("dragged") is True,
-            "The rendered drag did not complete")
+    require(drag.arguments == WINDOWS_PROBES["ui_drag"], "Wrong rendered drag arguments")
     target = {row["label"]: row for row in witness["fixture"]}
     foreign = {row["label"]: row for row in witness["decoy"]}
     key = "literal-drag/"
@@ -357,7 +365,7 @@ def replay_drag(wire, witness):
             and desktop["released"] is True and drained(witness["processes"]), "Drag receiver, decoy or retirement changed")
     require_no_input(other["pointer"], untouched["pointer"])
     points = {tuple(row["point"][key] for key in ("x", "y")): (tuple(row["client"]), row["dpi"]) for row in desktop["points"]}
-    require(drag.body["duration_ms"] >= drag.arguments["speed_ms"], "The exact rendered speed was not observed")
+    require_drag_response(drag, before["drag"]["start"], before["drag"]["end"])
     effect = require_drag(before, after, control=False, route=drag.body["path_points"],
                           local=lambda point: points[(point["x"], point["y"])])
     anchor = locate(render, DRAG_LITERAL, "| Drag (threshold-safe) |")
@@ -431,7 +439,8 @@ def replay_annotated(wire, witness):
     stopped = tool_call(retired)
     cleanup = witness["cleanup"]
     require(stopped.name == "stop_debug" and not stopped.error and stopped.envelope["state"] == "idle"
-            and cleanup["clean"] is True and cleanup["natural_eof"] is True and cleanup["stop_removed_hd_files"] is True
+            and stopped.body.get("success") is True, "Stop did not successfully retire the annotated receiver")
+    require(cleanup["clean"] is True and cleanup["natural_eof"] is True and cleanup["stop_removed_hd_files"] is True
             and cleanup["exitCode"] == cleanup["stdoutBytesAfterClose"] == 0 and cleanup["remainingPids"] == []
             and {cleanup["hostPid"], before["pid"]} <= set(cleanup["observedPids"]),
             "The annotated receiver or images did not retire")

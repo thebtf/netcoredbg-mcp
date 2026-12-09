@@ -26,6 +26,14 @@ def position(packet):
     return {'x': packet['screenX'], 'y': packet['screenY']}
 
 
+def require_drag_response(answer, start, end):
+    body = answer.body
+    require(not answer.error and body.get('dragged') is True and
+            [body.get(key) for key in ('x1', 'y1', 'x2', 'y2')] == [start['x'], start['y'], end['x'], end['y']] and
+            body.get('final_pointer') == end and body['steps'] == len(body['path_points']) - 1 and
+            body['duration_ms'] >= answer.arguments.get('speed_ms', 200), f'drag operation did not complete: {answer.response}')
+
+
 def require_no_input(before, after):
     require(all(row['kind'] == 'move' and not row['left'] and row['signature'] != SIGNATURE
                 for row in delta(before, after)) and before['drag'] == after['drag'],
@@ -189,12 +197,8 @@ async def journey(wire, fixture, directory, decoy_dir, framework, side, *, modif
             calls.append(answer)
             after, foreign_after = await sample(mark + '/after'), await foreign(mark + '/after')
             buttons_released = released()
-            body = answer.body
-            require(not answer.error and body.get('dragged') is True and
-                    [body['x1'], body['y1'], body['x2'], body['y2']] == list(coords.values()) and
-                    body['final_pointer'] == target and body['steps'] == len(body['path_points']) - 1 and
-                    body['duration_ms'] >= args.get('speed_ms', 200), f'drag operation did not complete: {answer.response}')
-            proof = require_drag(before, after, control=control, route=body['path_points'], local=local,
+            require_drag_response(answer, source, target)
+            proof = require_drag(before, after, control=control, route=answer.body['path_points'], local=local,
                                  reference=side == 'reference')
             unchanged(foreign_before, foreign_after)
             require(buttons_released, 'physical buttons or modifiers remained down')

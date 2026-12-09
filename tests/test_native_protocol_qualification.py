@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zipfile import ZipFile
@@ -466,6 +467,25 @@ def test_inventory_distinguishes_two_identical_calls_on_one_line():
     assert second["uses"] == [{"member": "raw/runtime.json", "renderId": 8, "callId": 9}]
 
 
+@pytest.mark.parametrize("conflict", (False, True))
+def test_occurrences_keep_each_original_call_once(conflict):
+    literal = "get_debug_state()"
+    render = {"messages": [{"role": "user", "content": {"type": "text", "text": literal}}]}
+    entry = {"request": {"id": 4}, "response": {"result": render}}
+    catalog = {"tools": {"get_debug_state": {}}, "prompts": {}, "resources": {}}
+    use = {"renderSha256": qualification.content.digest(render), "messageIndex": 0, "line": 1,
+           "column": 1, "literal": literal, "refusal": None, "member": "raw/runtime.json",
+           "renderId": 8, "callId": 9}
+    duplicate = {**use, "refusal": "unexpected refusal" if conflict else None}
+    uses = [use, duplicate, {**use, "callId": 10}]
+    if conflict:
+        with pytest.raises(ValueError, match="Conflicting.*provenance"):
+            qualification.prompt_occurrences([entry], catalog, uses, platform="windows-x64")
+    else:
+        row, = qualification.prompt_occurrences([entry], catalog, uses, platform="windows-x64")
+        assert row["uses"] == [{"member": "raw/runtime.json", "renderId": 8, "callId": key} for key in (9, 10)]
+
+
 def test_original_null_example_is_unresolved_and_superseded_in_each_formal_occurrence():
     content = qualification.content
     catalog = {"tools": {"set_variable": {"properties": ["name", "value", "variables_reference"]},
@@ -540,6 +560,45 @@ def test_linux_refusal_is_not_a_windows_effect(tool, reply, refused, ownership_d
         assert dispositions["ui_hold_modifiers"] == {"outcome": "not-advertised"}
 
 
+@pytest.mark.parametrize("defect", (None, "opening-error", "closing-error", "debuggeePid", "processId", "changed"))
+def test_linux_refusal_replays_two_successful_target_free_states(defect):
+    from .native_protocol_qualification_desktop import platform_refusal
+
+    state = {"name": "get_debug_state", "arguments": {}}
+    data = {"debuggeePid": None, "processId": None}
+    if defect in data:
+        data[defect] = 123
+    before = {"structuredContent": {"state": "idle", "data": data}}
+    after = {"structuredContent": {"state": "idle", "data": dict(data)}}
+    if defect == "opening-error":
+        before["isError"] = True
+    elif defect == "closing-error":
+        after["isError"] = True
+    elif defect == "changed":
+        after["structuredContent"]["data"]["threads"] = []
+    record = {"frames": [
+        frame("sent", id=1, method="initialize", params={}),
+        frame("received", id=1, result={"protocolVersion": qualification.runner.PROTOCOL}),
+        frame("sent", method="notifications/initialized", params={}),
+        frame("sent", id=2, method="tools/list", params={}),
+        frame("received", id=2, result={"tools": []}),
+        frame("sent", id=3, method="tools/call", params=state),
+        frame("received", id=3, result=before),
+        frame("sent", id=4, method="tools/call", params=state),
+        frame("received", id=4, result=after),
+    ], "forced": False, "peerPid": 19, "peerBirth": 400.0,
+        "processFamily": {"kind": "child-subreaper", "observerPid": 18, "waitStatus": "ECHILD"},
+        "afterClose": {"bytes": 0, "exitCode": 0, "stdoutEof": True}}
+    if defect:
+        with pytest.raises(ValueError, match="UI platform checks"):
+            platform_refusal(record)
+    else:
+        observed = platform_refusal(record)
+        assert observed["stateBefore"]["response"]["result"] == before
+        assert observed["stateAfter"]["response"]["result"] == after
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="Hosted negotiation capture uses asyncio.timeout")
 @pytest.mark.parametrize("shutdown", ("clean", "late-survivor", "stdout-timeout"))
 def test_linux_prompt_capture_can_bind_actual_render_and_call(tmp_path, monkeypatch, shutdown):
     from . import native_protocol_qualification_desktop as desktop

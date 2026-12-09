@@ -799,7 +799,9 @@ async def raster_annotated_click_journey(wire, app, cover_root, original, cover,
             await attempt("click-published-mark", {"element_id": matches[0]["id"]})
             captures.append({"stage": "stop", "requestId": wire.next_id})
             stopped = envelope(await tool_call(wire, "stop_debug"))
-            require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left annotation files")
+            require(stopped["state"] == "idle" and (stopped.get("data") or {}).get("success") is True,
+                    "stop did not successfully retire the annotated receiver")
+            require(not any(artifacts.rglob("*")), "stop left annotation files")
             await asyncio.to_thread(target.wait, 10)
             return full["sha256"]
 

@@ -469,6 +469,10 @@ def bind_prompt_uses(originals, profile, fresh, runtime, catalog):
 
 
 def prompt_occurrences(entries, catalog, uses, *, platform, released_unresolved=None):
+    unique = {}
+    for use in uses:
+        key = (use["member"], use["renderId"], use["callId"])
+        require(unique.setdefault(key, use) == use, f"Conflicting prompt call provenance: {key}")
     evidence = []
     for entry in entries:
         render = entry["response"].get("result")
@@ -482,7 +486,7 @@ def prompt_occurrences(entries, catalog, uses, *, platform, released_unresolved=
                 if site["kind"] == "unrecognised":
                     continue
                 line, column = text.count("\n", 0, offset) + 1, offset - text.rfind("\n", 0, offset)
-                linked = [use for use in uses if (use["renderSha256"], use["messageIndex"], use["line"], use["column"], use["literal"])
+                linked = [use for use in unique.values() if (use["renderSha256"], use["messageIndex"], use["line"], use["column"], use["literal"])
                           == (digest, message_index, line, column, site["call"])]
                 diagnostics = {}
                 legacy = released_unresolved.get(content.reference_key(site)) if released_unresolved else None
@@ -550,19 +554,29 @@ def renders(reference, candidate, expected_entries, profiles):
 def replay_pagination(reference, candidate, prompt_reference, prompt_candidate):
     evidence = {}
     request = {}
-    for side, records in (("reference", reference), ("candidate", candidate)):
+    peers = {"reference": reference, "candidate": candidate}
+    comparison = runner.prompt_pagination_observation(peers, catalog_guidance=True)
+    for side, records in peers.items():
         require(records.keys() == set(runner.PROMPT_PAGINATION_CONNECTIONS[side]), f"Wrong {side} pagination connections")
         evidence[side] = {}
         request[side] = {}
         for dialect, record in records.items():
             modern = dialect == "modern"
-            observations, _ = negotiation.catalog_guidance_summary(record, modern=modern, candidate=side == "candidate")
-            require(not any("error" in page for page in observations["catalog"].values()),
+            observed = comparison[side][dialect]
+            require("error" not in observed, f"{side}/{dialect} catalog guidance failed: {observed.get('error')}")
+            require(not any("error" in page for page in observed["catalog"].values()),
                     f"{side}/{dialect} has an invalid cursor or listing")
-            _, pages = negotiation.pagination_exchanges(record["frames"], modern)
-            request[side][dialect] = [row[0] for row in pages if row[0]["method"].endswith("/list")]
-            evidence[side][dialect] = {"replies": [row[1] for row in pages if row[0]["method"].endswith("/list")],
-                                       "close": record["afterClose"]}
+            guidance = observed.get("guidance", {})
+            if not modern:
+                require(guidance.keys() == negotiation.INVESTIGATE_VARIANTS.keys(), f"{side} missing legacy guidance")
+                for symptom, render in guidance.items():
+                    require("error" not in render and (side == "reference" or "documentedChanges" in render),
+                            f"{side} {symptom} guidance failed: {render.get('error')}")
+            _, exchanges = negotiation.pagination_exchanges(record["frames"], modern)
+            request[side][dialect] = [sent for sent, _ in exchanges]
+            evidence[side][dialect] = {"replies": [reply for _, reply in exchanges], "close": record["afterClose"]}
+            if guidance:
+                evidence[side][dialect]["guidance"] = guidance
     for side, records in (("reference", prompt_reference), ("candidate", prompt_candidate)):
         require(records.keys() == set(runner.PROMPT_PAGINATION_CONNECTIONS[side]), f"Wrong {side} prompt connections")
         for dialect, record in records.items():
