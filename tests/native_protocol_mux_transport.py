@@ -38,14 +38,14 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import psutil
 
 from . import native_installed_pair as pair
 from . import native_protocol_mux as mux
 from .installed_reference_consumer import require
-from .native_protocol_subscriptions import NotificationWire
+from .native_replacement_probe import RecordingWire
 
 CLIENTS = ("a", "b")
 STREAM_LIMIT = 4 * 1024 * 1024
@@ -403,19 +403,74 @@ def markers(rows: list[dict]) -> dict:
     return found
 
 
+class MuxWire(RecordingWire):
+    """Retain out-of-order outcomes until the caller consumes their request IDs."""
+
+    def __init__(self, process):
+        super().__init__(process)
+        self.pending: set[int] = set()
+        self.replies: dict[int, dict] = {}
+        self.roots: tuple[dict, ...] | None = None
+        self.reader = asyncio.Lock()
+
+    async def begin(self, method, params):
+        self.pending.add(self.next_id)
+        return await super().begin(method, params)
+
+    async def _correlate(self, message):
+        ident = message.get("id")
+        if "method" in message:
+            require(isinstance(message["method"], str) and not {"result", "error"} & message.keys(),
+                    "Malformed mux notification or callback")
+            if "id" in message:
+                require(message["method"] == "roots/list" and self.roots is not None
+                        and type(ident) in (int, str), "Unexpected mux callback")
+                await self.send(id=ident, result={"roots": self.roots})
+            return
+        require(type(ident) is int and ident in self.pending and ident not in self.replies
+                and (("result" in message) != ("error" in message)),
+                f"Unexpected or duplicate mux reply: {ident}")
+        self.replies[ident] = message
+
+    async def response(self, request_id):
+        async with self.reader, asyncio.timeout(self.response_timeout):
+            require(request_id in self.pending, f"No original mux request: {request_id}")
+            while request_id not in self.replies:
+                await self._correlate(await self.receive())
+            self.pending.remove(request_id)
+            return self.replies.pop(request_id)
+
+    async def through_eof(self, on_message=None):
+        """Drain one receiving stream and account for requests without a terminal reply."""
+        stdout = cast(asyncio.StreamReader, self.process.stdout)
+        frames = cast(list[dict], self.frames)
+        async with self.reader, asyncio.timeout(EOF_TIMEOUT):
+            while line := await stdout.readline():
+                text = line.decode("utf-8")
+                frames.append({"direction": "received", "text": text})
+                message = json.loads(text)
+                require(line.endswith(b"\n") and isinstance(message, dict)
+                        and message.get("jsonrpc") == "2.0", "Invalid mux frame before EOF")
+                if on_message is not None:
+                    on_message(message)
+                await self._correlate(message)
+            result = {"replied": self.replies, "unknown": sorted(self.pending - self.replies.keys())}
+            self.replies = {}
+            self.pending.clear()
+            return result
+
+
 def wires(processes: dict) -> dict:
     """One recording wire per launched client, connected and still uninitialised."""
-    return {client: NotificationWire(processes[client]) for client in CLIENTS}
+    return {client: MuxWire(processes[client]) for client in CLIENTS}
 
 
 async def record_receiver_eof(wire) -> None:
-    async with asyncio.timeout(EOF_TIMEOUT):
-        while line := await wire.process.stdout.readline():
-            text = line.decode("utf-8")
-            wire.frames.append({"direction": "received", "text": text})
-            message = json.loads(text)
-            require(line.endswith(b"\n") and message.get("jsonrpc") == "2.0"
-                    and "method" in message and "id" not in message, "unexpected frame after the final ping")
+    def notification_only(message):
+        require("method" in message and "id" not in message, "unexpected frame after the final ping")
+
+    tail = await wire.through_eof(notification_only)
+    require(not tail["unknown"] and not tail["replied"], "unresolved request at the final mux ping")
 
 
 def evidence(out_dir, carried: dict, endpoint) -> None:

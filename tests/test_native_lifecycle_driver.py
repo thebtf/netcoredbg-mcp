@@ -940,13 +940,16 @@ def test_compound_requires_every_scope_on_the_same_install(gap):
     assert summary["productStatus"] == "NOT_QUALIFIED" and summary["receipt"] is None
 
 
-def test_windows_compound_cannot_omit_alternate_shim_scope():
+@pytest.mark.parametrize("console_only", [False, True])
+def test_windows_compound_cannot_omit_alternate_shim_scope(console_only):
     identity, scopes = compound_records()
     identity["platform"] = "windows-x64"
+    if console_only:
+        identity["card"] = "NCD-007"
     for records in scopes.values():
         for record in records.values():
-            record["identity"]["platform"] = "windows-x64"
-    summary = driver.summarize_compound(identity, scopes)
+            record["identity"].update(platform="windows-x64", card=identity["card"])
+    summary = driver.summarize_compound(identity, scopes, console_only=console_only)
     assert summary["complete"] is False
     assert summary["scopes"]["shim-alternate"] == {"adapter": "stock", "sides": {}}
     assert all(side["passed"] for scope, row in summary["scopes"].items()

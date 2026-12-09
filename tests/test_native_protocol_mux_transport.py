@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -89,6 +90,70 @@ class Probe:
 
     def children(self, recursive=True):
         return list(self._children)
+
+
+def mux_receiver():
+    process = SimpleNamespace(stdin=Stdin(), stdout=asyncio.StreamReader())
+    return transport.MuxWire(process), process
+
+
+def deliver(process, *messages):
+    for message in messages:
+        encoded = json.dumps({"jsonrpc": "2.0", **message}) + "\n"
+        process.stdout.feed_data(encoded.encode())
+
+
+def test_mux_receiver_correlates_overlapping_replies_and_answers_its_own_root():
+    async def scenario():
+        wire, process = mux_receiver()
+        wire.roots = ({"uri": "file:///case-original", "name": "original"},)
+        held = await wire.begin("tools/call", {"name": "evaluate", "arguments": {}})
+        restart = await wire.begin("tools/call", {"name": "restart_debug", "arguments": {}})
+        deliver(process, {"id": restart, "result": {"generation": "replacement"}},
+                {"method": "notifications/resources/updated", "params": {"uri": "debug://state"}},
+                {"id": held, "method": "roots/list"},
+                {"id": held, "error": {"code": 0, "message": "Outcome unknown"}})
+        assert (await wire.response(held))["error"]["message"] == "Outcome unknown"
+        assert (await wire.response(restart))["result"] == {"generation": "replacement"}
+        sent = list(map(json.loads, process.stdin.written))
+        assert sent[-1] == {"jsonrpc": "2.0", "id": held, "result": {"roots": list(wire.roots)}}
+        assert sum(frame.get("method") == "tools/call" for frame in sent) == 2
+
+    asyncio.run(scenario())
+
+
+def test_mux_eof_keeps_unanswered_requests_unknown_and_retains_one_late_reply():
+    async def scenario():
+        wire, process = mux_receiver()
+        held = await wire.begin("tools/call", {"name": "evaluate", "arguments": {}})
+        stop = await wire.begin("tools/call", {"name": "stop_debug", "arguments": {}})
+        await wire.send(method="notifications/cancelled", params={"requestId": stop})
+        original = {"id": stop, "error": {"code": 0, "message": "Request cancelled"}}
+        deliver(process, original)
+        process.stdout.feed_eof()
+        observed = []
+        assert await wire.through_eof(observed.append) == {
+            "replied": {stop: {"jsonrpc": "2.0", **original}}, "unknown": [held],
+        }
+        assert observed == [{"jsonrpc": "2.0", **original}]
+        assert len(process.stdin.written) == 3
+        await transport.record_receiver_eof(wire)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("defect", ["foreign", "duplicate"])
+def test_mux_eof_does_not_accept_another_receivers_reply_or_a_duplicate(defect):
+    async def scenario():
+        wire, process = mux_receiver()
+        request = await wire.begin("ping", {})
+        reply = {"id": request, "result": {}}
+        deliver(process, *([reply, reply] if defect == "duplicate" else [{**reply, "id": request + 1}]))
+        process.stdout.feed_eof()
+        with pytest.raises(ValueError, match="Unexpected or duplicate mux reply"):
+            await wire.through_eof()
+
+    asyncio.run(scenario())
 
 
 class Table:

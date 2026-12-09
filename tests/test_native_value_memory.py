@@ -1,12 +1,48 @@
 """Reject incorrect artificial-byte witnesses without launching an adapter."""
 
+import asyncio
 import json
 
 import pytest
 
+from . import native_value_memory as memory
 from .native_value_memory import (
-    AFTER_FULL, AFTER_PARTIAL, BEFORE, encoded, exact_effects, require_current_after_step, require_explicit_evaluation,
+    AFTER_FULL,
+    AFTER_PARTIAL,
+    BEFORE,
+    encoded,
+    exact_effects,
+    require_current_after_step,
+    require_explicit_evaluation,
 )
+
+
+def test_buffer_uses_the_supplied_adapter_for_both_installs(tmp_path, monkeypatch):
+    adapter = tmp_path / "lifecycle" / "ControlledDapAdapter"
+    adapter.parent.mkdir()
+    adapter.write_bytes(b"prepared controlled adapter")
+    work = tmp_path / "memory"
+    evidence = tmp_path / "evidence"
+    work.mkdir()
+    evidence.mkdir()
+    entries = {"candidate": tmp_path / "native", "reference": tmp_path / "released"}
+    inputs = {"platform": "linux-x64", "host": str(entries["candidate"]),
+              "reference": str(entries["reference"]), "buildSdk": str(tmp_path / "dotnet"),
+              "project": str(tmp_path / "NativeValueApp.csproj")}
+    observations = []
+
+    async def observe(side, entry, configured_adapter, environment, _, output, *__, controlled):
+        observations.append((side, entry, configured_adapter, controlled.adapter, output))
+
+    def refuse_publish(*_):
+        pytest.fail("The supplied lifecycle adapter must not be replaced")
+
+    monkeypatch.setattr(memory, "observe", observe)
+    monkeypatch.setattr(memory, "publish_adapter", refuse_publish)
+    monkeypatch.setattr(memory, "private_env", lambda *_: {})
+    asyncio.run(memory.capture_buffer(work, inputs, evidence, adapter=adapter))
+    assert observations == [(side, entry, adapter, adapter, evidence / side)
+                            for side, entry in entries.items()]
 
 
 def buffer_records():

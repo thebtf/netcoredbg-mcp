@@ -1,8 +1,7 @@
-"""Data-only checks for the NCD-037 lifecycle observer.
+"""Desktop-free checks for the NCD-037 lifecycle observer.
 
-No peer, adapter or fixture process is created here: every case either feeds recorded
-reply shapes and facts to the pure helpers or asserts that admission refuses before any
-subprocess exists. That is what lets this module run on a developer workstation.
+The stderr test runs only a console Python writer. No installed product, debugger, or
+GUI fixture is launched.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -868,6 +868,28 @@ def test_child_environment_disables_shared_build_servers(
     assert env["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] == "1"
     assert env["MSBUILDDISABLENODEREUSE"] == "1"
     assert env["UseSharedCompilation"] == "false"
+
+
+def test_peer_exits_and_retains_stderr_even_when_it_exceeds_the_pipe(tmp_path):
+    log = tmp_path / "peer.stderr"
+    size = 16 * 1024 * 1024
+    marker = "complete"
+    writer = f"import sys; sys.stderr.buffer.write(b'x' * {size} + b'{marker}'); sys.stderr.flush()"
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
+
+    async def run_writer():
+        with log.open("xb") as stderr:
+            peer = await observer.spawn(Path(sys.executable), ["-c", writer], tmp_path, env, stderr=stderr)
+        try:
+            assert await asyncio.wait_for(peer.wait(), 5) == 0
+        finally:
+            if peer.returncode is None:
+                peer.kill()
+                await asyncio.wait_for(peer.communicate(), 5)
+
+    asyncio.run(run_writer())
+    assert log.stat().st_size == size + len(marker)
+    assert observer.read_diagnostics(log) == "x" * (4000 - len(marker)) + marker
 
 
 # ------------------------------------------------------------------ preparing
@@ -1734,7 +1756,7 @@ def test_observe_preserves_raw_evidence_when_escalated_wait_times_out(tmp_path, 
     async def wait():
         raise asyncio.TimeoutError("original peer did not exit")
 
-    async def spawn(*args):
+    async def spawn(*args, stderr):
         return SimpleNamespace(pid=7, wait=wait, kill=lambda: killed.append(7), stderr=None,
                                stdin=SimpleNamespace(is_closing=lambda: True), stdout=object())
 

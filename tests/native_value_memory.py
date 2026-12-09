@@ -198,11 +198,13 @@ class ValueMemory(ControlledInspection):
         self.observed["explicit-frame-evaluation"] = reply
 
 
-async def capture_buffer(root, inputs, evidence):
+async def capture_buffer(root, inputs, evidence, *, adapter=None):
+    """Capture the artificial buffer with the supplied adapter or standalone fixture."""
     platform = inputs["platform"]
     native, wheel, project, sdk = (Path(inputs[key]) for key in ("host", "reference", "project", "buildSdk"))
     program = project.parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
-    adapter = publish_adapter(root, inputs)
+    if adapter is None:
+        adapter = publish_adapter(root, inputs)
     save(evidence / "identity.json", {**inputs, "controlledAdapterSha256": sha256(adapter),
          "referenceOrigin": "fixed strings in the independent synthetic console adapter contract; not public discovery"})
     failures = []

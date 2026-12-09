@@ -64,11 +64,11 @@ def _wire_path(scope: str, side: str) -> Path:
     return Path("scopes", scope, "raw", side, "frames.json")
 
 
-def profile_records(output: Path, platform: str) -> dict[str, list[dict]]:
+def profile_records(output: Path, platform: str, *, include_stealth: bool = True) -> dict[str, list[dict]]:
     """Use observed calls only after case-specific verdicts have checked their effects."""
     definitions = frozen("catalog")["catalog"]["tools"]
     scope_names = {name for name, _ in compound_scopes(platform)}
-    if platform == "windows-x64":
+    if platform == "windows-x64" and include_stealth:
         scope_names.add("stealth")
     wires = {}
     for scope in sorted(

@@ -254,6 +254,57 @@ def argv(
     return line
 
 
+def derive_side(
+    platform_key: str,
+    executable: Path,
+    scratch: Path,
+    side: str,
+    launch: dict,
+    *,
+    ambient: Path,
+    shared_identity: bool = True,
+) -> dict:
+    """Give two clients one private daemon and the same installed registration."""
+    attestable(platform_key)
+    require(bool(launch.get("server")), f"{side} has no upstream command")
+    where = layout(scratch, side)
+    for name in ("private", "temp", "home", "evidence"):
+        where[name].mkdir(parents=True)
+    space = private_namespace(platform_key, where["temp"], scratch, ambient)
+    env = environment(where, executable, base=launch["env"])
+    if shared_identity:
+        where["shared"].mkdir()
+    clients = []
+    for client, place in where["clients"].items():
+        place["cwd"].mkdir(parents=True)
+        project = where["shared"] if shared_identity else place["project"]
+        if not shared_identity:
+            place["project"].mkdir()
+        clients.append(
+            {
+                "client": client,
+                "cwd": str(where["shared"] if shared_identity else place["cwd"]),
+                "project": str(project),
+                "marker": str(project / f"{CLIENTS[client]}Marker.cs"),
+                "argv": argv(executable, launch["server"], project=project),
+                "env": dict(env, MCP_MUX_SHIM_LOG=str(where["evidence"] / f"shim-{client}.log")),
+            }
+        )
+    identities = {(tuple(row["argv"][1:]), row["cwd"]) for row in clients}
+    require(not shared_identity or len(identities) == 1,
+            "the clients of one side differ where mux derives their server id")
+    require(len({row["marker"] for row in clients}) == len(CLIENTS),
+            "the clients of one side would share one breakpoint marker")
+    return {
+        "private": str(where["private"]),
+        "namespace": space,
+        "endpoint": endpoint(space),
+        "env": env,
+        "projects": sorted({row["project"] for row in clients}),
+        "clients": clients,
+    }
+
+
 def derive(
     platform_key: str,
     executable: Path,
@@ -263,66 +314,15 @@ def derive(
     ambient: Path,
     shared_identity: bool = True,
 ) -> dict:
-    """Derive both sides' private namespaces and ordinary client launch shapes.
-
-    ``sides`` maps each compared side to ``{"server": [argv...], "env": {...}}``;
-    the server argv is the released server's own command line, unaltered.
-    """
+    """Derive separate private namespaces for the two installed releases."""
     require(set(sides) == set(SIDES), "both compared sides are required")
-    attestable(platform_key)
-    scratch = Path(scratch)
-    derived: dict = {}
-    seen: dict[str, str] = {}
-    for side, launch in sides.items():
-        require(bool(launch.get("server")), f"{side} has no upstream command")
-        where = layout(scratch, side)
-        for name in ("private", "temp", "home", "evidence"):
-            where[name].mkdir(parents=True)
-        space = private_namespace(platform_key, where["temp"], scratch, ambient)
-        address = endpoint(space)
-        require(
-            address not in seen,
-            f"{side} would share a daemon namespace with {seen.get(address)}",
-        )
-        seen[address] = side
-        env = environment(where, executable, base=launch["env"])
-        if shared_identity:
-            where["shared"].mkdir()
-        clients = []
-        for client, place in where["clients"].items():
-            place["cwd"].mkdir(parents=True)
-            project = where["shared"] if shared_identity else place["project"]
-            if not shared_identity:
-                place["project"].mkdir()
-            clients.append(
-                {
-                    "client": client,
-                    "cwd": str(where["shared"] if shared_identity else place["cwd"]),
-                    "project": str(project),
-                    "marker": str(project / f"{CLIENTS[client]}Marker.cs"),
-                    "argv": argv(executable, launch["server"], project=project),
-                    "env": dict(
-                        env, MCP_MUX_SHIM_LOG=str(where["evidence"] / f"shim-{client}.log")
-                    ),
-                }
-            )
-        identities = {(tuple(row["argv"][1:]), row["cwd"]) for row in clients}
-        require(
-            not shared_identity or len(identities) == 1,
-            "the clients of one side differ where mux derives their server id",
-        )
-        require(
-            len({row["marker"] for row in clients}) == len(CLIENTS),
-            "the clients of one side would share one breakpoint marker",
-        )
-        derived[side] = {
-            "private": str(where["private"]),
-            "namespace": space,
-            "endpoint": address,
-            "env": env,
-            "projects": sorted({row["project"] for row in clients}),
-            "clients": clients,
-        }
+    derived = {
+        side: derive_side(platform_key, executable, scratch, side, launch,
+                          ambient=ambient, shared_identity=shared_identity)
+        for side, launch in sides.items()
+    }
+    require(len({side["endpoint"] for side in derived.values()}) == len(sides),
+            "the two sides would share a daemon namespace")
     return {
         "card": CARD,
         "platform": platform_key,

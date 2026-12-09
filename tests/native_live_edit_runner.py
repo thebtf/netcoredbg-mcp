@@ -359,7 +359,7 @@ async def capture(platform, *, prepared=None, reference_only=False):
         )
         save(
             evidence / "summary.json",
-            {"card": "NCD-041", "diagnostic": "linux-enc-setup-refusal", "noLiveTarget": True},
+            {"card": inputs.get("card", "NCD-041"), "diagnostic": "linux-enc-setup-refusal", "noLiveTarget": True},
         )
         return
     require(
@@ -419,7 +419,7 @@ async def capture(platform, *, prepared=None, reference_only=False):
             failures.append(str(exc))
     save(
         evidence / "summary.json",
-        {"card": "NCD-041", "diagnostic": "same-process-enc-recovery", "failures": failures},
+        {"card": inputs.get("card", "NCD-041"), "diagnostic": "same-process-enc-recovery", "failures": failures},
     )
     require(not failures, "; ".join(failures))
 

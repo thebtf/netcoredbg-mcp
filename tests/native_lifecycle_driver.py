@@ -762,14 +762,14 @@ def retain_compound_capture(scope: str, plan: dict, archive: Path, record: dict)
 
 
 def summarize_compound(identity: dict, scopes: dict[str, dict[str, dict]],
-                       stealth: dict | None = None) -> dict:
+                       stealth: dict | None = None, *, console_only: bool = False) -> dict:
     labels = {label for label, _, _ in SIDES}
     expected = dict(compound_scopes(identity["platform"]))
     entries = {"candidate": identity["hostSha256"], "reference": identity["referenceEntrySha256"]}
     seen_peers = set()
     result = {}
     complete = identity["journey"] == COMPOUND and set(scopes) == set(expected)
-    if identity["platform"] == "windows-x64":
+    if identity["platform"] == "windows-x64" and not console_only:
         complete = complete and stealth is not None and stealth["complete"] is True
     for scope, role in expected.items():
         records = scopes.get(scope, {})
@@ -793,7 +793,7 @@ def summarize_compound(identity: dict, scopes: dict[str, dict[str, dict]],
             sides[label] = {**outcome, "capture": capture, "record": f"scopes/{scope}/sides/{label}.json"}
         result[scope] = {"adapter": role, "sides": sides}
     return {
-        "card": CARD,
+        "card": identity["card"],
         "journey": COMPOUND,
         "diagnostic": True,
         "complete": complete,
@@ -1028,9 +1028,9 @@ def load_adapter(role: str, checkout: Path, work: Path, platform: str, hashes: d
     return adapter
 
 
-def alternate_inputs(work: Path, hashes: dict) -> tuple[Path, Path]:
+def alternate_inputs(work: Path, hashes: dict, *, stock_archive: Path | None = None) -> tuple[Path, Path]:
     archive, digest, _ = pair.STOCK[alternate_shim.PLATFORM]
-    stock = work / archive
+    stock = stock_archive if stock_archive is not None else work / archive
     package = alternate_shim.fetch_alternate_package(work / "microsoft-dbgshim.nupkg")
     hashes["alternateShim"] = {
         "stockArchiveSha256": digest,
@@ -1081,20 +1081,32 @@ def run_stealth(entries: dict[str, Path], debugger: Path, checkout: Path, work: 
 
 def run_compound(
     entries: dict[str, Path], program: Path, checkout: Path, work: Path, archive: Path,
-    stamp: dict, hashes: dict,
+    stamp: dict, hashes: dict, *, staged_stock: tuple[Path, Path] | None = None, console_only: bool = False,
 ) -> dict:
     adapters = {}
     setup_errors = {}
     enabled = compound_scopes(stamp["platform"])
     for role in dict.fromkeys(role for _, role in enabled):
         try:
-            adapters[role] = load_adapter(role, checkout, work, stamp["platform"], hashes)
+            if role == "stock" and staged_stock is not None:
+                adapter, archive_path = staged_stock
+                asset, digest, _ = pair.STOCK[stamp["platform"]]
+                require(archive_path.name == asset and pair.sha256(archive_path) == digest,
+                        "The staged stock archive changed")
+                adapter_digest = pair.sha256(adapter)
+                require(stamp["stockAdapter"] == {"path": str(adapter), "sha256": adapter_digest},
+                        "The staged stock adapter changed")
+                hashes.update(stockRelease=pair.STOCK_RELEASE, stockAdapter=adapter.name,
+                              stockAdapterSha256=adapter_digest)
+                adapters[role] = adapter
+            else:
+                adapters[role] = load_adapter(role, checkout, work, stamp["platform"], hashes)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             setup_errors[role] = error
     shim_inputs = None
     if stamp["platform"] == alternate_shim.PLATFORM and "stock" in adapters:
         try:
-            shim_inputs = alternate_inputs(work, hashes)
+            shim_inputs = alternate_inputs(work, hashes, stock_archive=staged_stock[1] if staged_stock else None)
         except (OSError, ValueError) as error:
             setup_errors[SHIM_ALTERNATE] = error
     identity = {**stamp, **hashes}
@@ -1103,7 +1115,7 @@ def run_compound(
     stealth = None
     for index, (scope, role) in enumerate(enabled):
         # Desktop cells use the already installed entries, before the final controlled EOF scope.
-        if scope == "stop-overlap" and stamp["platform"] == "windows-x64":
+        if scope == "stop-overlap" and stamp["platform"] == "windows-x64" and not console_only:
             stealth = (run_stealth(entries, adapters["stock"], checkout, work, archive, stamp)
                        if "stock" in adapters else {"complete": False, "error": str(setup_errors["stock"])})
         scope_archive = archive / "scopes" / scope
@@ -1131,7 +1143,7 @@ def run_compound(
                 if record["outcome"]["passed"]:
                     record["outcome"].update(passed=False, error=f"could not archive {scope}/{label}: {error}")
         scopes[scope] = records
-    return summarize_compound(identity, scopes, stealth)
+    return summarize_compound(identity, scopes, stealth, console_only=console_only)
 
 
 def run(args: argparse.Namespace, checkout: Path) -> dict:

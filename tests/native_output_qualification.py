@@ -88,7 +88,7 @@ def arguments(call):
     return call.request["params"]["arguments"]
 
 
-def replay_side(path, inputs, side):
+def replay_side(path, inputs, side, *, observer_root=None):
     observation = load(path / "observation.json")
     cleanup, fixture = (observation[k] for k in ("cleanup", "fixture"))
     require(
@@ -114,11 +114,9 @@ def replay_side(path, inputs, side):
         f"{side}: wrong observed installed runtime",
     )
     debugger = observation["adapter"]
-    expected_adapter = (
-        path_type(inputs["host"]).parent.parent
-        / side
-        / "stock"
-        / ("netcoredbg.exe" if inputs["platform"] == "windows-x64" else "netcoredbg")
+    stock_root = path_type(inputs["host"]).parent.parent if observer_root is None else path_type(observer_root)
+    expected_adapter = stock_root / side / "stock" / (
+        "netcoredbg.exe" if inputs["platform"] == "windows-x64" else "netcoredbg"
     )
     require(
         path_type(debugger["path"]) == expected_adapter

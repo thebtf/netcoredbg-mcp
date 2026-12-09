@@ -8,7 +8,8 @@ import json
 import os
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import unquote, urlsplit
 
 from .installed_python_reference import DIGEST
 from .installed_reference_consumer import PROTOCOL
@@ -17,7 +18,7 @@ from .native_install_runner import admit, archive_member, prepare, sha256
 from .native_live_edit_runner import capture as capture_live_edit
 from .native_live_edit_runner import require_progress
 from .native_replacement_verify import frozen, load, require, save
-from .native_source_roots_runner import observe_project_profile
+from .native_source_roots_runner import SYMBOL, expect_rows, locations, observe_project_profile
 
 CARD = "NCD-041"
 SIDES = ("candidate", "reference")
@@ -27,7 +28,11 @@ ALL_TOOLS = (*SOURCE_TOOLS, "get_build_diagnostics", "apply_code_change")
 
 async def capture(platform):
     root, inputs = prepare(platform, fixture=None)
-    evidence = root / "evidence"
+    await capture_phases(root, inputs, root / "evidence")
+
+
+async def capture_phases(root, inputs, evidence):
+    platform = inputs["platform"]
     for key, profile in (("source", "qualification"), ("build", "diagnostics"), ("enc", None)):
         scratch = root / key
         output = evidence / key
@@ -111,6 +116,38 @@ def arguments(call):
     return call["request"]["params"]["arguments"]
 
 
+def verify_symbol_rows(calls, fixtures, platform):
+    windows = platform == "windows-x64"
+    path_type = PureWindowsPath if windows else PurePosixPath
+    declarations = {path_type(root): locations(files) for root, files in fixtures.items()}
+    require(len(declarations) == 2 and all(len(rows) == 2 for rows in declarations.values()),
+            "Missing original source declaration fixtures")
+    observed = set()
+    for call in calls:
+        if tool_name(call) != "find_code_symbol":
+            continue
+        (grant,) = call["rootsReply"]["result"]["roots"]
+        uri = urlsplit(grant["uri"])
+        require(uri.scheme == "file" and not (uri.netloc or uri.query or uri.fragment),
+                "Symbol lookup did not receive a local fixture root")
+        path = unquote(uri.path)
+        root = path_type(path.lstrip("/") if windows else path)
+        args = arguments(call)
+        kind = args.get("kind")
+        require(root in declarations and args.get("name") == SYMBOL and kind in (None, "class", "method"),
+                "Symbol lookup did not use the expected fixture and selector")
+        body = tool_body(call["response"])
+        data = body.get("data")
+        require(body.get("state") == "idle" and "error" not in body and isinstance(data, dict)
+                and path_type(data.get("project_root", "")) == root,
+                "Symbol lookup did not return a result for its granted root")
+        expected = [] if kind == "method" else [dict(row, name=SYMBOL, kind="class") for row in declarations[root]]
+        expect_rows(data, expected)
+        observed.add((root, kind))
+    require(observed == {(root, kind) for root in declarations for kind in (None, "class", "method")},
+            "Missing symbol lookup results for a granted root or selector")
+
+
 def success_rows(output, inputs, side):
     source_path, build_path = (output / kind / side for kind in ("source", "build"))
     expected_entry = inputs["host" if side == "candidate" else "reference"]
@@ -138,6 +175,7 @@ def success_rows(output, inputs, side):
         {tool_name(call) for call in calls} == set(SOURCE_TOOLS),
         "Missing requested source functions",
     )
+    verify_symbol_rows(calls, load(source_path.parent / "fixtures.json"), inputs["platform"])
     context = [call for call in calls if tool_name(call) == "get_source_context"]
     require(
         len(context) >= 5
@@ -240,6 +278,27 @@ def success_rows(output, inputs, side):
     return calls, diagnostics, managed
 
 
+def profile_pairs(peers):
+    properties = frozen("catalog")["catalog"]["tools"]
+    for tool in ALL_TOOLS:
+        fields = properties[tool]["inputSchema"]["properties"]
+        for field in (None, *fields):
+            pair = []
+            for sources, build, live in peers.values():
+                if tool == "apply_code_change" and "calls" not in live:
+                    pair.append(live)
+                    continue
+                wire = live["calls"].values() if tool == "apply_code_change" else (*sources, *build)
+                matches = [
+                    row
+                    for row in wire
+                    if tool_name(row) == tool and (field is None or field in arguments(row))
+                ]
+                require(bool(matches), f"Missing explicit observed input {tool}/{field}")
+                pair.append({"calls": matches})
+            yield f"tool:{tool}" + (f"/{field}" if field else ""), pair
+
+
 def assemble(output, *, store, run, attempt, job):
     inputs = load(output / "inputs.json")
     require(inputs["wheelSha256"] == DIGEST, "Wrong frozen release wheel")
@@ -272,25 +331,7 @@ def assemble(output, *, store, run, attempt, job):
 
     if store:
         (output / "traces").mkdir()
-    properties = frozen("catalog")["catalog"]["tools"]
-    profiles = []
-    for tool in ALL_TOOLS:
-        fields = properties[tool]["inputSchema"]["properties"]
-        for field in (None, *fields):
-            pair = []
-            for sources, build, live in peers.values():
-                if tool == "apply_code_change" and "calls" not in live:
-                    pair.append(live)
-                    continue
-                wire = live["calls"].values() if tool == "apply_code_change" else (*sources, *build)
-                matches = [
-                    row
-                    for row in wire
-                    if tool_name(row) == tool and (field is None or field in arguments(row))
-                ]
-                require(bool(matches), f"Missing explicit observed input {tool}/{field}")
-                pair.append({"calls": matches})
-            profiles.append(emit(f"tool:{tool}" + (f"/{field}" if field else ""), pair))
+    profiles = [emit(key, pair) for key, pair in profile_pairs(peers)]
     retain("profiles.json", {**header, "rows": profiles})
     cases = [
         emit("AC-041-1", [{"source": q, "diagnostics": b} for q, b, _ in peers.values()]),

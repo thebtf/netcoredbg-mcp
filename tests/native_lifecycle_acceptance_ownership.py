@@ -840,9 +840,29 @@ def prove_ownership(output: Path, identity: dict) -> dict:
     platform = identity.get("platform")
     require(platform in {"linux-x64", "windows-x64"} and identity.get("card") == "NCD-037" and
             identity.get("journey") == "compound", "wrong NCD-037 compound install identity")
+    result = replay_ownership(output, identity)
     managed = {"managed/attach.trx": WINDOWS_ATTACH if platform == "windows-x64" else LINUX_ATTACH}
     if platform == "windows-x64":
         managed["managed/cleanup.trx"] = WINDOWS_CLEANUP
+    result["request"]["managedRetry"] = list(managed)
+    result["actual"]["managedRetry"] = retry = {}
+    for name, required in managed.items():
+        path = output / name
+        if not path.is_file():
+            result["gaps"].append({"path": name, "error": "missing same-job managed retry evidence"})
+            continue
+        try:
+            retry[name] = _managed(path, required)
+        except (OSError, KeyError, ElementTree.ParseError, ValueError) as error:
+            raise ValueError(f"{name}: {error}") from error
+    return result
+
+
+def replay_ownership(output: Path, identity: dict) -> dict:
+    """Rebuild installed ownership observations without relying on managed test receipts."""
+    platform = identity.get("platform")
+    require(platform in {"linux-x64", "windows-x64"} and identity.get("card") in {"NCD-007", "NCD-037"}
+            and identity.get("journey") == "compound", "wrong installed ownership identity")
     traces = {}
     gaps = []
     seen = set()
@@ -867,15 +887,5 @@ def prove_ownership(output: Path, identity: dict) -> dict:
                     gaps.append({"path": capture.files["observation.json"], "error": OLD_ABORT})
             except (OSError, KeyError, TypeError, AttributeError, ValueError, IndexError) as error:
                 raise ValueError(f"{scope}/{side}: {error}") from error
-    traces["candidate"]["managedRetry"] = retry = {}
-    for name, required in managed.items():
-        path = output / name
-        if not path.is_file():
-            gaps.append({"path": name, "error": "missing same-job managed retry evidence"})
-            continue
-        try:
-            retry[name] = _managed(path, required)
-        except (OSError, KeyError, ElementTree.ParseError, ValueError) as error:
-            raise ValueError(f"{name}: {error}") from error
-    return {"request": {"platform": platform, "scopes": list(_REPLAY), "managedRetry": list(managed)},
+    return {"request": {"platform": platform, "scopes": list(_REPLAY)},
             "reference": traces["reference"], "actual": traces["candidate"], "gaps": gaps}
