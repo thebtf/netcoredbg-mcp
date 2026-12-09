@@ -446,7 +446,7 @@ def bind_prompt_uses(originals, profile, fresh, runtime, catalog):
     return verified
 
 
-def prompt_occurrences(entries, catalog, uses, *, platform):
+def prompt_occurrences(entries, catalog, uses, *, platform, released_unresolved=None):
     evidence = []
     for entry in entries:
         render = entry["response"].get("result")
@@ -462,15 +462,24 @@ def prompt_occurrences(entries, catalog, uses, *, platform):
                 line, column = text.count("\n", 0, offset) + 1, offset - text.rfind("\n", 0, offset)
                 linked = [use for use in uses if (use["renderSha256"], use["messageIndex"], use["line"], use["column"], use["literal"])
                           == (digest, message_index, line, column, site["call"])]
-                if linked:
+                diagnostics = {}
+                legacy = released_unresolved.get(content.reference_key(site)) if released_unresolved else None
+                if legacy is not None:
+                    require(not linked and not legacy["blocks"] and content.resolve(site, catalog) == legacy["released_state"],
+                            f"Historical reference disposition differs for {site['call']}")
+                    disposition, reason = "released-unresolved", legacy["note"]
+                    diagnostics = {"missingArguments": legacy["released_state"]["missing_arguments"],
+                                   **{key: legacy[key] for key in ("correctedReference", "supersededBy") if legacy.get(key)}}
+                elif linked:
                     disposition = "expected-refusal" if linked[0]["refusal"] is not None else "runtime-use"
                     reason = "Original request and outcome on the rendered connection"
                 elif platform == "linux-x64" and site["name"].startswith("ui_"):
                     disposition, reason = "platform-inapplicable", "Windows desktop effect; see negotiated Linux UI disposition"
                 else:
-                    disposition, reason = "illustrative", "Reference resolved against the installed catalog; not a registered effect"
+                    disposition, reason = "illustrative", "Catalog name recognized; not a registered effect"
                 evidence.append({"renderId": entry["request"]["id"], "messageIndex": message_index, "line": line, "column": column,
                                  "kind": site["kind"], "literal": site["call"], "disposition": disposition, "reason": reason,
+                                 **diagnostics,
                                  **({"uses": [{key: row[key] for key in ("member", "renderId", "callId")} for row in linked]} if linked else {})})
     return evidence
 
@@ -513,7 +522,7 @@ def renders(reference, candidate, expected_entries, profiles):
             selected[side] = {str(row["request"]["id"]): {"request": row["request"], "response": row["response"]}
                               for row in rows}
         result[profile] = selected
-    return result
+    return result, comparison["references"]["released_unresolved"]
 
 
 def replay_pagination(reference, candidate, prompt_reference, prompt_candidate):
@@ -681,7 +690,7 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
     render_paths = ("raw/reference.json", "raw/candidate.json")
     expected_entries = {side: originals.origin[f"{side}Entry"] for side in ("reference", "candidate")}
     left, right = (originals.read(name) for name in render_paths)
-    render_rows = renders(left, right, expected_entries, profiles)
+    render_rows, released_unresolved = renders(left, right, expected_entries, profiles)
     admission = originals.read("raw/admission.json")
     require(all(admission.get(key) == candidate.header[key] for key in ("sourceSha", "runId", "attempt", "platform"))
             and type(admission.get("ownedChildren")) is int and admission["ownedChildren"] > console_child_count(),
@@ -694,7 +703,7 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
     render_origins = {name: originals.members[name] for name in render_paths}
     live = {key: (originals.paired_protocol if key in fixed else originals.replay)(*observers[key])
             for key in sorted(required)}
-    catalog = content.catalog_view(content.catalog_of(right["capture"]))
+    catalog = content.catalog_of(right["capture"])
     for key, rows in render_rows.items():
         if key.startswith("prompt:"):
             observed = live[key]
@@ -708,7 +717,7 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
                 originals, profile, render_rows[profile]["candidate"], observed, catalog
             )
     documents = {}
-    left_catalog = content.catalog_view(content.catalog_of(left["capture"]))
+    left_catalog = content.catalog_of(left["capture"])
     for profile, rows in render_rows.items():
         if not profile.startswith("prompt:") or "/" in profile:
             continue
@@ -720,7 +729,8 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
         dynamic = {row["request"]["id"]: row for observation in observations
                    for row in observation.get("pairedRuntimeRenders", [])}
         documents[path] = {**candidate.header,
-                           "reference": prompt_occurrences(rows["reference"].values(), left_catalog, (), platform=candidate.job.platform),
+                           "reference": prompt_occurrences(rows["reference"].values(), left_catalog, (),
+                                                           platform=candidate.job.platform, released_unresolved=released_unresolved),
                            "candidate": prompt_occurrences(rows["candidate"].values(), catalog, uses, platform=candidate.job.platform),
                            "runtimeVariants": prompt_occurrences(dynamic.values(), catalog, uses, platform=candidate.job.platform)}
         live[profile]["actual"]["occurrences"] = path

@@ -225,11 +225,12 @@ def test_paired_render_extracts_original_default_and_omitted_arguments(staged):
                         "stdout_residue": ""}, "children": {"unnamedPids": []}}
 
     profile = "prompt:investigate/app_type"
-    rows = qualification.renders(
+    paired, _ = qualification.renders(
         paired_render(reference.executable), paired_render(candidate.executable, prefix=NOTICE),
         {"reference": str(reference.executable), "candidate": str(candidate.executable)},
         {profile: ("investigate", "app_type")},
-    )[profile]
+    )
+    rows = paired[profile]
     assert rows["candidate"].keys() == rows["reference"].keys()
     requests = [row["request"]["params"] for row in rows["candidate"].values()]
     assert {"app_type" in (request.get("arguments") or {}) for request in requests} == {False, True}
@@ -423,6 +424,36 @@ def test_inventory_distinguishes_two_identical_calls_on_one_line():
     assert first["column"] == 1 and first["disposition"] == "illustrative" and "uses" not in first
     assert second["column"] == len(literal) + 6 and second["disposition"] == "runtime-use"
     assert second["uses"] == [{"member": "raw/runtime.json", "renderId": 8, "callId": 9}]
+
+
+def test_original_null_example_is_unresolved_and_superseded_in_each_formal_occurrence():
+    content = qualification.content
+    catalog = {"tools": {"set_variable": {"properties": ["name", "value", "variables_reference"]},
+                         "restart_debug": {"properties": ["rebuild"]}, "continue_execution": {"properties": []}},
+               "prompts": {}, "resources": {}}
+    prefix = content.INVESTIGATE_NULL_HEADING + "\n"
+    original = prefix + content.INVESTIGATE_NULL_OLD.replace("variables_reference=", "ref=")
+    revised = prefix + content.INVESTIGATE_NULL_NEW
+    variants = ("required-only", "supplied:app_type")
+
+    def capture(text):
+        return {"prompts": [
+            {"label": f"investigate/{variant}", "key": f"prompt:investigate?{variant}", "name": "investigate",
+             "error": None, "messages": [{"body": text}]}
+            for variant in variants]}
+
+    comparison = content.compare_references(capture(original), capture(revised), catalog, catalog)
+    entries = [{"request": {"id": number}, "response": {"result": {"messages": [
+        {"role": "user", "content": {"type": "text", "text": original}}]}}} for number in (41, 42)]
+    rows = qualification.prompt_occurrences(entries, catalog, (), platform="linux-x64",
+                                            released_unresolved=comparison["released_unresolved"])
+    retired = [row for row in rows if row["literal"].startswith("set_variable(")]
+    assert [(row["renderId"], row["disposition"], row["missingArguments"], row["supersededBy"]) for row in retired] == [
+        (41, "released-unresolved", ["ref"], "investigate-null-source-repair"),
+        (42, "released-unresolved", ["ref"], "investigate-null-source-repair"),
+    ]
+    assert all("uses" not in row for row in retired)
+    assert [row["disposition"] for row in rows if row["literal"] == "continue_execution()"] == ["illustrative"] * 2
 
 
 @pytest.mark.parametrize("tool, reply, refused", (
@@ -620,7 +651,7 @@ def test_receipt_budgets_total_referenced_trace_bytes_before_writing(
     monkeypatch.setattr(qualification, "runtime_requirements", lambda *_: required)
     monkeypatch.setattr(qualification, "console_observers", lambda: {})
     monkeypatch.setattr(qualification, "renders",
-                        lambda *_: {profile: {"reference": {}, "candidate": {}}})
+                        lambda *_: ({profile: {"reference": {}, "candidate": {}}}, {}))
     monkeypatch.setattr(qualification, "require_stale_uses", lambda _: None)
 
     def replay(*_):
