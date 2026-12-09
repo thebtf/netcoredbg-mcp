@@ -21,10 +21,18 @@ internal static class ScopedKeyGrammar
         ["NUMPADDIVIDE"] = 0x6F, ["NUMPADDECIMAL"] = 0x6E, ["NUMPADENTER"] = 0x0D, ["NUMLOCK"] = 0x90,
     };
 
-    internal static string? ModifierCode(string normalized) => normalized switch
+    internal static ushort? ModifierCode(string normalized) => normalized switch
     {
-        "ctrl" => "CONTROL", "shift" => "SHIFT", "alt" => "ALT", "win" => "LWIN", _ => null,
+        "ctrl" => 0x11, "shift" => 0x10, "alt" => 0x12, "win" => 0x5B, _ => null,
     };
+
+    internal static ushort? KeyCode(string token)
+    {
+        if (Special.TryGetValue(token, out var code) || Keypad.TryGetValue(token, out code)) return code;
+        if (token.Length != 1) return null;
+        var c = token[0];
+        return c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' ? char.ToUpperInvariant(c) : null;
+    }
 
     internal static string Token(string trimmed) => trimmed.StartsWith('{') && trimmed.EndsWith('}') ? trimmed[1..^1] : trimmed;
 }

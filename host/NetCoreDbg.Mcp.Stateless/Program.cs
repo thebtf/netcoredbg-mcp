@@ -1213,8 +1213,11 @@ internal static partial class Program
                         && !_legacySmoke.HasOwnedDebuggerCleanup(_legacyOwner)
                         && _legacySessionId is { } expiredId)
                     {
+                        if (ScopedKeyOwnerBlocksExpiry(expiredId, muxId, name, out var recoveringScopedKeys))
+                            return LegacyError("Debug session is owned by another agent.");
                         if (HeldModifierOwnerBlocksExpiry(expiredId, muxId, name, out recoveringHeldModifiers))
                             return LegacyError("Debug session is owned by another agent.");
+                        recoveringHeldModifiers |= recoveringScopedKeys;
                         if (!recoveringHeldModifiers && (!_nativeSceneBindings.TryGetValue(expiredId, out var expiredBinding) || expiredBinding.TryClearRetainedUiHelper()))
                         {
                             if (RetireLegacyWpfScope(out modifierCleanupWarning) is { } expiredModifiers)

@@ -31,8 +31,11 @@ internal static partial class Program
             LegacyWpfScope? retiring;
             lock (_lifetimeGate)
             {
-                retirement = DrainHeldModifiersUnderLifetimeGate();
-                warning = retirement.Warning;
+                var scoped = RetireScopedKeysUnderLifetimeGate();
+                warning = scoped.Warning;
+                if (scoped.Blocker is not null && !force) return scoped.Blocker;
+                retirement = scoped.Blocker is not null ? scoped : DrainHeldModifiersUnderLifetimeGate();
+                warning = warning is null ? retirement.Warning : retirement.Warning is null ? warning : warning + " " + retirement.Warning;
                 if (retirement.Blocker is not null && !force) return retirement.Blocker;
                 retiring = Interlocked.Exchange(ref _legacyWpfScope, null);
             }
@@ -1146,13 +1149,14 @@ internal static partial class Program
             if (name != "ui_monitor_wait")
                 cancellation.CancelAfter((gridRead is null ? null : NativeUiGridContract.RowActionBudget(gridRead)) ?? deadline);
             if (!_uiInvokeRequests.TryAdd(requestId, cancellation)) return LegacyError("Repeated active request ID.", state);
-            bool Current() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
+            bool OwnerCurrent() => !Volatile.Read(ref _shutdownRequested) && Volatile.Read(ref _legacyHasOwner) &&
                 Volatile.Read(ref _legacyOwner) == scope.Owner && Volatile.Read(ref _legacySessionId) == scope.SessionId &&
                 ReferenceEquals(Volatile.Read(ref _legacyWpfScope), scope) &&
                 _sessions.TryGetValue(scope.SessionId, out var current) && ReferenceEquals(current, session) &&
                 _nativeSceneBindings.TryGetValue(scope.SessionId, out var active) && ReferenceEquals(active, binding) &&
                 _slots.TryGetValue(scope.SessionId, out var currentSlot) && ReferenceEquals(currentSlot, slot) &&
-                !slot.IsClosing && !cancellation.IsCancellationRequested && (!existingInputRoute || HeldInputMatches(scope));
+                !slot.IsClosing;
+            bool Current() => OwnerCurrent() && !cancellation.IsCancellationRequested && (!existingInputRoute || HeldInputMatches(scope));
             Task<bool> Handoff(Func<bool> preparedTargetCurrent, CancellationToken token)
             {
                 lock (_lifetimeGate) return slot.HandoffStealthRestoreAsync(() => preparedTargetCurrent() && Current(), token);
@@ -1164,8 +1168,15 @@ internal static partial class Program
                 {
                     await scope.WindowSample.WaitAsync(cancellation.Token).ConfigureAwait(false);
                     ownsWindowSample = true;
-                    if (!Current()) return LegacyError("The selected window is no longer observable.", state);
+                    if (!OwnerCurrent() || cancellation.IsCancellationRequested)
+                        return LegacyError("The selected window is no longer observable.", state);
                 }
+                ScopedKeyLease? scopedLease;
+                lock (_lifetimeGate) scopedLease = _scopedKeyLease;
+                if (scopedLease is not null && (existingInputRoute || heldInput && name != NativeHeldModifiers.Read ||
+                    name is "ui_switch_window" or "ui_close_window" or "ui_minimize_window"))
+                    return LegacyUncertainError(scopedLease.Release.Pending + " Restore the original window with ui_bring_to_front before sending more input.", state);
+                if (ownsWindowSample && !Current()) return LegacyError("The selected window is no longer observable.", state);
                 if (heldInput)
                     return await CallHeldModifiersAsync(name, heldModifiers, state, scope, binding, slot.LegacyStealthEffective, Current,
                         cancellation.Token).ConfigureAwait(false);
@@ -1192,13 +1203,16 @@ internal static partial class Program
                 if (name == "ui_text") return await ReadTextAsync(args, state, scope, binding, session, Current, cancellation.Token).ConfigureAwait(false);
                 if (name == "ui_bring_to_front")
                 {
+                    if (scopedLease is not null && (!ReferenceEquals(scopedLease.Scope, scope) || !scopedLease.Release.Known ||
+                        scopedLease.Recipient is null || !scopedLease.Binding.TryClearRetainedUiHelper()))
+                        return LegacyUncertainError(scopedLease.Release.Pending + " Scoped key recovery was not attempted.", state);
                     bool Commit(Func<bool> sameTarget)
                     {
                         lock (_lifetimeGate)
                             return !_shutdownRequested && slot.TryEndLegacyStealth(sameTarget);
                     }
                     var reply = await binding.RequestForegroundAsync(Current, Handoff, Commit, cancellation.Token,
-                        HeldRecipientForForeground(scope)).ConfigureAwait(false);
+                        HeldRecipientForForeground(scope), scopedLease?.Recipient).ConfigureAwait(false);
                     if ((string?)reply["status"] != "complete" || reply["data"] is not JsonObject data)
                         return WindowStateReply(state, null, (string?)reply["message"] ?? "Foreground activation could not be confirmed; do not automatically retry.");
                     if (reply["foregroundExecution"] is JsonObject trace)
@@ -1207,6 +1221,8 @@ internal static partial class Program
                         Console.Error.WriteLine("NATIVE_FOREGROUND " + trace.ToJsonString());
                     }
                     if (!Current()) data["activated"] = false;
+                    if (scopedLease is not null)
+                        await RecoverScopedKeysAsync(scopedLease, data, OwnerCurrent).ConfigureAwait(false);
                     data["stealth_mode"] = slot.LegacyStealthEffective;
                     return WindowStateReply(state, data);
                 }
@@ -1239,15 +1255,8 @@ internal static partial class Program
                 {
                     if (state == "stopped") return LegacyError("The app is stopped at a breakpoint. Resume with continue_execution() first.", state);
                     await BindInitialWindowOnceAsync(scope, binding, Current, cancellation.Token).ConfigureAwait(false);
-                    var reply = await binding.KeySequenceAsync(scopedKeys, scope.WindowExplicitlySelected ? scope.Window : null,
-                        scope.InitialStateWindow, slot.LegacyStealthEffective, Current, cancellation.Token).ConfigureAwait(false);
-                    return (string?)reply["status"] switch
-                    {
-                        "complete" when reply["data"] is JsonObject body => LegacyResponse(body, state),
-                        "blocked" when reply["data"] is JsonObject body => LegacyResponse(body, state),
-                        "unknown" => LegacyUncertainError((string?)reply["message"] ?? NativeKeySequence.Uncertain, state),
-                        _ => LegacyResponse(NativeKeySequence.NonDelivery((string?)reply["message"] ?? "Key sequence was not dispatched."), state),
-                    };
+                    return await CallScopedKeysAsync(scopedKeys, state, scope, binding, slot.LegacyStealthEffective, Current,
+                        cancellation.Token).ConfigureAwait(false);
                 }
                 if (name == NativePhysicalClick.HoverTool)
                 {

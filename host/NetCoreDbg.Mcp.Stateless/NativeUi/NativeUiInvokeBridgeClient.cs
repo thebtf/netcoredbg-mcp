@@ -173,13 +173,14 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 decision[key] = ready[key]!.DeepClone();
             }
             await WriteRequestAsync(nonce, id, decision, token).ConfigureAwait(false);
-            var reply = keys ? await ReadKeyCompletionAsync(nonce, id, token).ConfigureAwait(false)
+            var reply = keys ? await ReadKeyCompletionAsync(nonce, id, tool == NativeKeySequence.Tool, token).ConfigureAwait(false)
                 : await ReadResponseAsync(nonce, id, token).ConfigureAwait(false);
             if (selectorClick && (bool?)request["stealth"] == true && (string?)ready["ownedClick"]?["route"] == "invoke" &&
                 reply.Remove(NativeSelectorClickWire.ForegroundTrace, out var trace) &&
                 NativeSelectorClickWire.MatchesForegroundTrace(trace, request, window, (string?)reply["status"]))
                 selectorForeground = trace;
-            if (reply.Count == 2 && (string?)reply["status"] == "failed" && (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
+            if (tool != NativeKeySequence.Tool && reply.Count == 2 && (string?)reply["status"] == "failed" &&
+                (string?)reply["message"] is { Length: > 0 } afterError) return Failed(afterError);
             if (clickRestoreApproved && reply.Count == 2 && (string?)reply["status"] == "unknown" &&
                 (string?)reply["message"] is NativePhysicalClick.PriorForegroundUnconfirmed or NativePhysicalClick.TargetForegroundUnconfirmed) return reply;
             if (textKeys && reply.Count == 2 && (string?)reply["status"] == "unknown" && (string?)reply["message"] is { Length: > 0 })
@@ -193,7 +194,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                         ? " No accepted button or modifier down remains owed by the helper."
                         : " The helper could not safely finish all owed releases."),
                 } : WithRestoreContext(PhysicalUncertain(released));
-            if (reply.Count == 2 && (string?)reply["status"] == "complete" && reply["data"] is JsonObject body &&
+            if (reply.Count == (tool == NativeKeySequence.Tool ? 3 : 2) && (string?)reply["status"] == "complete" &&
+                (tool != NativeKeySequence.Tool || reply["releaseDebt"] is JsonObject) && reply["data"] is JsonObject body &&
                 (selectorClick ? NativeSelectorClickWire.MatchesReport(request, ready["ownedClick"], body)
                     : tool == NativePhysicalClick.HoverTool ? NativePhysicalClick.IsHoverReport(request, ready["physicalHover"], window, body)
                     : IsCommittedWindowReply(request, window, body)))
@@ -255,7 +257,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
     }
 
-    private async Task<JsonObject> ReadKeyCompletionAsync(string nonce, string id, CancellationToken token)
+    private async Task<JsonObject> ReadKeyCompletionAsync(string nonce, string id, bool scoped, CancellationToken token)
     {
         // Keep the same read across cancellation. A canceled frame read may have already consumed its header.
         using var cleanup = new CancellationTokenSource();
@@ -266,7 +268,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            cleanup.CancelAfter(TimeSpan.FromMilliseconds(400));
+            // A scoped cleanup can revalidate up to five owed edges before publishing its terminal frame.
+            cleanup.CancelAfter(TimeSpan.FromMilliseconds(scoped ? 2000 : 400));
             try
             {
                 await WriteRequestAsync(nonce, id, new JsonObject { ["operation"] = "cancel_scoped_keys" }, cleanup.Token).ConfigureAwait(false);

@@ -2759,11 +2759,12 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
-      - name: Exercise held modifier lifecycle without a desktop
+      - name: Exercise held modifiers and scoped key release without a desktop
         if: inputs.scope == 'owned-held-modifiers-retire'
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
-          --filter 'FullyQualifiedName~NativeHeldModifiersTests' -- RunConfiguration.TreatNoTestsAsError=true
+          --filter 'FullyQualifiedName~NativeHeldModifiersTests|FullyQualifiedName~NativeKeySequenceTests|FullyQualifiedName~NativeTextKeysTests|FullyQualifiedName~LegacyWindowStateContractTests.Foreground|FullyQualifiedName~LegacyWindowStateContractTests.Activation_PreparedWindowRequiresCompletedHandoff'
+          -- RunConfiguration.TreatNoTestsAsError=true
       - name: Exercise theme recovery without a desktop
         if: inputs.scope == 'preflight' || inputs.scope == 'theme-effects'
         run: >-

@@ -159,8 +159,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, StealthRestoreHandoff handoff,
-        Func<Func<bool>, bool> confirmActivation, CancellationToken token, HeldModifierRecipient? heldRecipient)
+        Func<Func<bool>, bool> confirmActivation, CancellationToken token, HeldModifierRecipient? heldRecipient, ScopedKeyRecipient? scopedRecipient)
     {
+        heldRecipient = scopedRecipient?.Foreground ?? heldRecipient;
         static JsonObject Unavailable() => new() { ["message"] = "The bound debuggee window is unavailable." };
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
             !session.TryGetNativeUiInvokeTargetIdentity(out var target)) return Unavailable();
@@ -176,7 +177,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         bool Current() => Volatile.Read(ref _disposed) == 0 && current() && !token.IsCancellationRequested &&
             session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) &&
             (heldRecipient is { } pinned ? pinned.IsCurrent() : TryGetBoundWindowHandle(out var live) && live == hwnd);
-        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, handoff, token).ConfigureAwait(false);
+        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, handoff, token, scopedRecipient?.Window).ConfigureAwait(false);
         if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
         {
             var last = NativeForeground.Observe(hwnd, target.ProcessId, (bool)result["activation_attempted"]!, (bool?)result["activation_api_result"], Current());
@@ -289,19 +290,78 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 live.Equals(target) && TryGetBoundWindowHandle(out var bound) && (bound == hwnd || bound == selectedHwnd), handoff, token, scheduledWait);
     }
 
-    internal Task<JsonObject> KeySequenceAsync(JsonObject sequence, JsonObject? selected, InitialStateRoot? initial, bool stealth,
-        Func<bool> current, CancellationToken token)
+    [DllImport("user32.dll")] private static extern bool IsWindow(nint hwnd);
+
+    internal sealed class ScopedKeyRecipient(JsonObject window, uint thread, int pid, int[] runtimeId,
+        Process process, HeldModifierRecipient foreground) : IDisposable
     {
-        Task<JsonObject> Deny(string reason) => Task.FromResult(NativeKeySequence.Refused(reason));
-        if (_bridgePath is null) return Task.FromResult(NativeKeySequence.Unsupported());
+        private Task<bool>? _rootCheck;
+        internal JsonObject Window => window;
+        internal uint Thread => thread;
+        internal HeldModifierRecipient Foreground => foreground;
+
+        internal async Task<bool> ConfirmRootAsync()
+        {
+            if (!OperatingSystem.IsWindows() || _rootCheck is { IsCompleted: false }) return false;
+            var check = _rootCheck = Task.Run(() =>
+            {
+                try
+                {
+                    var automation = new Interop.UIAutomationClient.CUIAutomation8Class();
+                    var root = automation.ElementFromHandle(new IntPtr(foreground.Hwnd));
+                    return root.CurrentProcessId == pid && new IntPtr(root.CurrentNativeWindowHandle).ToInt64() == foreground.Hwnd &&
+                        runtimeId.AsSpan().SequenceEqual(root.GetRuntimeId());
+                }
+                catch (Exception) { return false; }
+            });
+            try { return await check.WaitAsync(TimeSpan.FromMilliseconds(350)).ConfigureAwait(false); }
+            catch (TimeoutException) { return false; }
+        }
+
+        public void Dispose() => process.Dispose();
+    }
+
+    internal async Task<JsonObject> KeySequenceAsync(JsonObject sequence, JsonObject? selected, InitialStateRoot? initial, bool stealth,
+        Func<bool> current, Action<ScopedKeyRecipient> retain, CancellationToken token)
+    {
+        if (_bridgePath is null) return NativeKeySequence.Unsupported();
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() ||
             !TryGetBridgePath(out var bridge) || _session is not { } session || initial is not { Packaged: true } ||
-            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !target.Equals(initial.Target) || !TryGetBoundWindowHandle(out var hwnd))
-            return Deny("The original debuggee process and window could not be verified.");
-        return _uiInvoke.KeySequenceAsync(bridge, target, hwnd, sequence, selected ?? initial.Window, stealth,
-            () => Volatile.Read(ref _disposed) == 0 && current() &&
-                session.TryGetNativeUiInvokeTargetIdentity(out var live) && live.Equals(target) &&
-                TryGetBoundWindowHandle(out var bound) && hwnd == bound, token);
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !target.Equals(initial.Target) || !TryGetBoundWindowHandle(out var anchor) ||
+            !NativeUiFallbackDiscovery.TryReadWindowIdentity(selected ?? initial.Window, out var hwnd, out var rootId))
+            return NativeKeySequence.Refused("The original debuggee process and window could not be verified.");
+        var handle = new IntPtr(hwnd);
+        var thread = GetWindowThreadProcessId(handle, out var owner);
+        if (thread == 0 || owner != target.ProcessId)
+            return NativeKeySequence.Refused("The original keyboard window is unavailable.");
+        Process? process = null;
+        try
+        {
+            process = Process.GetProcessById(target.ProcessId);
+            _ = process.SafeHandle;
+            if (process.HasExited || NativeUiFallbackDiscovery.ProcessIdentity(process.Id, process.StartTime.ToUniversalTime().Ticks) != target.ProcessIdentity)
+                throw new InvalidOperationException("The original keyboard process is unavailable.");
+        }
+        catch (Exception error) when (error is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            process?.Dispose();
+            return NativeKeySequence.Refused("The original keyboard process is unavailable.");
+        }
+        var retained = process;
+        bool Gone()
+        {
+            if (retained.HasExited || !IsWindow(handle)) return true;
+            var observed = GetWindowThreadProcessId(handle, out var pid);
+            return observed != 0 && (observed != thread || pid != target.ProcessId);
+        }
+        bool IsCurrent() => Volatile.Read(ref _disposed) == 0 && session.TryGetNativeUiInvokeTargetIdentity(out var live) && live.Equals(target) &&
+            TryGetBoundWindowHandle(out var bound) && (bound == anchor || bound == hwnd) && !retained.HasExited &&
+            GetWindowThreadProcessId(handle, out var pid) == thread && pid == target.ProcessId;
+        bool CanReceive() => IsCurrent() && NativeForeground.IsInForeground(hwnd, target.ProcessId);
+        var window = (selected ?? initial.Window).DeepClone().AsObject();
+        retain(new ScopedKeyRecipient(window, thread, target.ProcessId, rootId, retained, new(hwnd, IsCurrent, CanReceive, Gone)));
+        return await _uiInvoke.KeySequenceAsync(bridge, target, anchor, sequence, window, stealth,
+            () => current() && IsCurrent(), token).ConfigureAwait(false);
     }
 
     internal Task<JsonObject> ChangeThemeAsync(string mode, InitialStateRoot? initial, Func<bool> current, CancellationToken token)
