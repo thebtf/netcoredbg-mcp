@@ -1365,8 +1365,8 @@ def stock_winforms_removal():
         and os.environ.get("PROVIDER_SLICE") == "all")
 
 
-async def observe_action_repair(wire, recorder, directory, bound, decoy, check_envelope):
-    paired_winforms = recorder.framework == "winforms" and stock_winforms_removal()
+async def observe_action_repair(wire, recorder, directory, bound, decoy, check_envelope, *, winforms10):
+    paired_winforms = recorder.framework == "winforms" and winforms10
     require(recorder.framework in ("winforms", "avalonia") and (recorder.side == "candidate" or paired_winforms),
             "the reference is admitted only for the stock WinForms replacement comparison")
     oracle = PatternOracle(directory, recorder.framework, edges=True)
@@ -1377,7 +1377,9 @@ async def observe_action_repair(wire, recorder, directory, bound, decoy, check_e
     witness_log(decoy.directory, "before-patterns", witness[1], next_request=wire.next_id)
     try:
         if recorder.framework == "winforms":
-            await observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope)
+            await observe_winforms_list_replacement(
+                wire, recorder, oracle, bound, previous, check_envelope, winforms10=winforms10
+            )
         else:
             await observe_avalonia_selection(wire, recorder, oracle, bound, previous, check_envelope)
     finally:
@@ -1408,10 +1410,12 @@ def require_selection_witness(sample, expected):
     return managed
 
 
-async def observe_winforms_list_replacement(wire, recorder, oracle, bound, previous, check_envelope):
+async def observe_winforms_list_replacement(
+    wire, recorder, oracle, bound, previous, check_envelope, *, winforms10=None
+):
     sample = await oracle.snapshot(bound, wire.next_id, label="selection-before-first")
     require(require_selection_witness(sample, [2]) == previous, "preselection or sibling state changed")
-    modern = stock_winforms_removal()
+    modern = stock_winforms_removal() if winforms10 is None else winforms10
     major = 10 if modern else 8
     require(sample.get("winFormsAssemblyMajor") == major, "fixture loaded the wrong managed list provider")
     reference = recorder.side == "reference"

@@ -124,8 +124,6 @@ def candidate_reference_frameworks(card, tools, profiles, frameworks, candidate_
 
 
 async def capture_winforms10(peers, fixture, adapter, runtime, root, output, stamp):
-    from functools import partial
-
     from .native_provider_reads_consumer import journey
 
     output.mkdir()
@@ -141,11 +139,136 @@ async def capture_winforms10(peers, fixture, adapter, runtime, root, output, sta
             require(sha256(entry) == stamp["hostSha256"], "different native WinForms ten host")
         paths = (fixture, entry, helper, adapter, runtime)
         observed = await capture_side(side, "winforms", paths, root / ("winforms10-" + side), output, {},
-                                      journey=partial(journey, action_repair=True), tools=("ui_select_items",))
+                                      journey=partial(journey, action_repair=True, winforms10=True), tools=("ui_select_items",))
         label = "winforms-" + side
         require(drained(load(output / f"{label}-processes.json")), f"{label}: WinForms ten cleanup unconfirmed")
         row = observed.rows["tool:ui_select_items"]
         save(output / f"{label}-selection-removal.json", {"calls": row["raw"], "facts": row["facts"]})
+
+
+def _retired_read_observer(output, label):
+    from .native_provider_evidence import original_tool_pairs, retired_read_cases, retired_read_facts
+
+    async def retain_retired_reads(wire, _):
+        for tool, args in retired_read_cases().items():
+            await wire.request("tools/call", {"name": tool, "arguments": args})
+        save(output / f"{label}-retired-reads.json", retired_read_facts(original_tool_pairs(wire.frames)))
+
+    return retain_retired_reads
+
+
+def _capture_provider_artifacts(output, label, observed, tools, framework, side, profile):
+    from .native_provider_coverage import indexed_calls, replay_selected_xpath
+    from .native_provider_evidence import bind_stage_rows, original_tool_pairs, require_single_lifetime
+    from .native_window_discovery_consumer import state
+
+    frames = load(output / f"{label}-wire.json")
+    _, unanswered = indexed_calls(frames, tools, released_wire=True)
+    require(not unanswered, f"{label}: unanswered provider calls {unanswered}")
+    with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as samples:
+        fixture_samples = [json.loads(line) for line in samples]
+    replay = replay_selected_xpath(frames, fixture_samples, framework, side, profile)
+    for key, row in replay.items():
+        captured = observed.rows[key]
+        require(row["facts"] == captured["facts"] and row["calls"] == captured["raw"],
+                f"{label}: selected-row replay differs from the original journey")
+    save(output / f"{label}-selected-selectors.json", replay)
+    stages = {key: {"facts": row["facts"], "calls": row["raw"]}
+              for key, row in observed.rows.items() if not key.startswith("candidate-safety/") }
+    save(output / f"{label}-provider-stages.json", stages)
+    tri = stages["edges/tool:ui_toggle"]["facts"]["cases"]
+    range_cases = stages["edges/tool:ui_set_value"]["facts"]["cases"]
+    error = None
+    if any(case.get("cycleObserved") is False for case in tri):
+        error = "the hosted provider did not establish the three-state cycle"
+    elif any(case.get("patternObserved") is False for case in range_cases):
+        error = "the progress receiver did not establish a read-only range pattern"
+    safety = {}
+    if side == "candidate":
+        keys = ["foreign-invoke", "wrong-root-invoke"]
+        if framework != "wpf":
+            keys.append("stale-pin")
+            if framework == "winforms" and profile == "primary":
+                keys.append("hidden-root")
+        elif profile == "fallback":
+            keys.append("fallback-idless-stale")
+        elif profile == "primary":
+            keys.extend(("idless-invoke", "held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
+                         "tool:ui_set_value", "tool:ui_select_items", "unreadable-selector"))
+        for case in keys:
+            key = "candidate-safety/" + case
+            require(key in observed.rows, f"{label}: missing provider safety case {case}")
+            row = observed.rows[key]
+            safety[key] = {"facts": row["facts"], "calls": row["raw"]}
+        save(output / f"{label}-provider-safety.json", safety)
+    original_fixture = next(row["observation"] for row in fixture_samples
+                            if row["label"] == "selected-selectors/xpath:before")
+    originals = original_tool_pairs(frames)
+    with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
+        origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
+                                  state(original_fixture, required=("main",)),
+                                  fixture_journal=fixture_samples)
+    lifetime_frames = require_single_lifetime(originals, origins)
+    save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
+    return error
+
+
+def capture_provider_cells(profiles, fixtures, adapter, runtime, scratch, root, output, tools, *,
+                           after_stop=None, decoy_environment=None):
+    """Capture assembled provider profiles from explicit installed entries and fixture paths."""
+    from .native_provider_argument_probe import capture_omissions, cases, require_provider_descriptors
+
+    omitted, idle_records, errors = cases(), {}, {}
+
+    async def at_idle(wire, catalog, side):
+        require_provider_descriptors(catalog, tools, side=side)
+        omissions = await capture_omissions(wire, omitted, side=side)
+        idle_records[side] = {"descriptors": {name: catalog[name] for name in tools}, "omissions": omissions}
+
+    for profile, callback, peers in profiles:
+        for framework, fixture in fixtures.items():
+            for side, entry, helper in peers:
+                label = ("fallback-" if profile == "fallback" else "") + framework + "-" + side
+                first_provider = profile == "primary" and framework == next(iter(fixtures))
+                if not first_provider and side not in idle_records:
+                    errors[label] = "peer did not qualify the initial idle contract; target not admitted"
+                    continue
+                try:
+                    cell_journey = callback
+                    if framework == "avalonia" and side == "reference":
+                        site = (entry.parent.parent / "Lib/site-packages").resolve(strict=True)
+                        require(site.is_dir() and site.is_relative_to(scratch), "unowned Avalonia reference environment")
+                        cell_journey = partial(callback, reference_site_packages=site)
+                    observed = asyncio.run(capture_side(
+                        side, framework, (fixture, entry, helper, adapter, runtime), root / f"{profile}-{framework}-{side}",
+                        output, {}, profile, journey=cell_journey, tools=tools,
+                        at_idle=at_idle if first_provider else None,
+                        after_stop=_retired_read_observer(output, label) if framework == "wpf" else after_stop,
+                        archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
+                        decoy_environment=decoy_environment,
+                    ))
+                    discrepancy = _capture_provider_artifacts(output, label, observed, tools, framework, side, profile)
+                    if discrepancy is not None:
+                        errors[label] = discrepancy
+                except Exception as exc:
+                    errors[label] = f"{type(exc).__name__}: {exc}"
+                    save(output / f"{label}-error.json", {"error": errors[label]})
+                cleanup = output / f"{label}-processes.json"
+                require(cleanup.is_file() and drained(load(cleanup)),
+                        f"{label}: cleanup unconfirmed; no further fixture may start")
+    save(output / "idle-contract.json", idle_records)
+    if set(idle_records) != {"reference", "candidate"}:
+        errors["idleProviderContract"] = "incomplete installed idle comparison"
+    return errors
+
+
+def _install_fallback_host(package, root, stamp):
+    host = unpack(package, root / "optional-bridge-install")
+    require(sha256(host) == stamp["hostSha256"], "different optional-bridge apphost")
+    installed_bridge = host.parent / "bridge/FlaUIBridge.exe"
+    require(sha256(installed_bridge) == stamp["candidateBridgeSha256"], "different optional bridge bytes")
+    installed_bridge.rename(root / "parked-fixture-bridge.exe")  # The separate disposable install only.
+    return host
 
 
 def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf",), candidate_slice=None,
@@ -306,10 +429,11 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     save(output / "identity.json", stamp)
     scoped_reference = None
     if candidate_slice == "fallback-scoped-click":
-        from .native_fallback_pointer_consumer import REFERENCE, retained_scoped_reference
+        from .native_fallback_pointer_consumer import REFERENCE as SCOPED_CLICK_REFERENCE
+        from .native_fallback_pointer_consumer import retained_scoped_reference
 
         scoped_reference = retained_scoped_reference(inside(scratch / "fallback-pointer-original.zip"))
-        save(output / "retained-fallback-scoped-click-reference.json", {**REFERENCE, "evidence": scoped_reference})
+        save(output / "retained-fallback-scoped-click-reference.json", {**SCOPED_CLICK_REFERENCE, "evidence": scoped_reference})
     minimized_reference = None
     if candidate_slice == "minimized-click-corrective":
         from .native_minimized_click_consumer import retained_reference
@@ -333,30 +457,60 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
             raise
         return
 
+    if provider_idle:
+        def provider_profiles():
+            for profile, callback in profile_calls:
+                if profile == "primary":
+                    peers = (("reference", reference, reference_bridge), ("candidate", candidate, bridge))
+                else:
+                    host = _install_fallback_host(package, root, stamp)
+                    peers = (("reference", reference, None), ("candidate", host, None))
+                yield profile, callback, peers
+
+        errors = capture_provider_cells(provider_profiles(), fixtures, adapter, runtime, scratch, root, output,
+                                        tools, after_stop=after_stop, decoy_environment=decoy_environment)
+        completed = set()
+        if not provider_qualification:
+            from .native_provider_evidence import review_capture
+
+            report = review_capture(output, stamp["sourceSha"])
+            save(output / "replay-diagnostic.json", report)
+            for name, cell in report["cells"].items():
+                differences = cell["differences"]
+                missing = set(cell["missingMatchedAnchors"]) - cell["verifiedDifferenceLocators"].keys()
+                incomplete = {side: facts for side, facts in cell["sides"].items() if facts["status"] != "REPLAYED"}
+                if differences or missing or incomplete:
+                    errors[name] = str({"differences": differences, "missingAnchors": sorted(missing), "incomplete": incomplete})
+                else:
+                    framework, profile = name.split("/")
+                    label = profile if framework == "wpf" else f"{profile}-{framework}"
+                    save(output / f"{label}-comparison.json", cell)
+                    completed.add((profile, framework))
+        from .native_provider_coverage import request_coverage
+
+        save(output / "request-coverage.json", request_coverage(output, stamp))
+        save(output / "summary.json", {**stamp, "errors": errors, "verifiedSessionLifetimes": {},
+             "comparedCells": sorted(p.name.removesuffix("-comparison.json") for p in output.glob("*-comparison.json")),
+             "comparedProfiles": [name for name, _ in profile_calls if all((name, f) in completed for f in frameworks)]})
+        if winforms10 is not None:
+            runtime10 = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime10", major=10)
+            asyncio.run(capture_winforms10((("reference", reference, reference_bridge), ("candidate", candidate, bridge)),
+                                          winforms10, adapter, runtime10, root, output / "winforms10", stamp))
+        require(not errors, f"installed read discrepancies: {errors}")
+        if winforms10 is not None:
+            from .native_provider_qualification_matrix import assembled_report, write_evidence
+
+            write_evidence(output, stamp, assembled_report(output, stamp))
+        return
+
     from .native_monitor_lifetime import Lifetime, verify as verify_lifetime
 
     errors, lifetime_results, primary_reference = {}, {}, {}
     completed = set()
-    if provider_idle:
-        from .native_provider_argument_probe import (
-            capture_omissions, cases, require_provider_descriptors,
-        )
-
-        omitted, idle_records = cases(), {}
-
-        async def at_idle(wire, catalog, side):
-            require_provider_descriptors(catalog, tools, side=side)
-            omissions = await capture_omissions(wire, omitted, side=side)
-            idle_records[side] = {"descriptors": {name: catalog[name] for name in tools}, "omissions": omissions}
-
     for profile, callback in profile_calls:
         host, selected = candidate, bridge
         if profile == "fallback":
-            host = unpack(package, root / "optional-bridge-install")
-            require(sha256(host) == stamp["hostSha256"], "different optional-bridge apphost")
-            installed_bridge = host.parent / "bridge/FlaUIBridge.exe"
-            require(sha256(installed_bridge) == stamp["candidateBridgeSha256"], "different optional bridge bytes")
-            installed_bridge.rename(root / "parked-fixture-bridge.exe")  # The separate disposable install only.
+            host = _install_fallback_host(package, root, stamp)
             selected = None
         for framework, fixture in fixtures.items():
             cell = profile if framework == "wpf" else f"{profile}-{framework}"
@@ -374,10 +528,6 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 cleanup = output / f"{label}-processes.json"
                 if stamp["journey"] == "sibling-window" and side == "candidate" and "reference" not in sides:
                     errors[label] = "published peer did not enter and act on the owned sibling; no candidate dispatch"
-                    continue
-                first_provider = provider_idle and profile == "primary" and framework == frameworks[0]
-                if provider_idle and not first_provider and side not in idle_records:
-                    errors[label] = "peer did not qualify the initial idle contract; target not admitted"
                     continue
                 paths = (fixture, entry, helper, adapter, runtime)
                 lifetime = (Lifetime(side, paths, root / ("lifetime-" + side), output)
@@ -399,82 +549,17 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 try:
                     workplace = f"{profile}-{side}" if card in ("NCD-029", "NCD-032", "NCD-035") else f"{profile}-{framework}-{side}"
                     stop_observer = after_stop
-                    if (provider_idle and framework == "wpf") or stamp["journey"] == "sibling-window":
-                        from .native_provider_evidence import original_tool_pairs, retired_read_cases, retired_read_facts
-
-                        async def retain_retired_reads(wire, _):
-                            for tool, args in retired_read_cases().items():
-                                await wire.request("tools/call", {"name": tool, "arguments": args})
-                            save(output / f"{label}-retired-reads.json", retired_read_facts(original_tool_pairs(wire.frames)))
-
-                        stop_observer = retain_retired_reads
+                    if stamp["journey"] == "sibling-window":
+                        stop_observer = _retired_read_observer(output, label)
                     cell_journey = partial(callback, paths=paths, output=output) if grid_gestures or owned_dialog else callback
-                    if provider_idle and framework == "avalonia" and side == "reference":
-                        site = (entry.parent.parent / "Lib/site-packages").resolve(strict=True)
-                        require(site.is_dir() and site.is_relative_to(scratch), "unowned Avalonia reference environment")
-                        cell_journey = partial(callback, reference_site_packages=site)
                     capture = theme_capture(cell_journey, cleanup) if theme_effects else nullcontext(cell_journey)
                     with capture as guarded_journey:
                         observed = asyncio.run(capture_side(
                             side, framework, paths, root / workplace, output, {}, profile, journey=guarded_journey, tools=tools,
-                            at_idle=at_idle if first_provider else None,
                             after_stop=stop_observer, reopen=lifetime.reopen if lifetime is not None else None,
                             configured_bridge=profile == "configured-prior",
-                            archive_held_invoke=first_provider and framework == "wpf" and side == "candidate",
                             decoy_environment=decoy_environment,
                         ))
-                    if provider_idle:
-                        from .native_provider_coverage import indexed_calls, replay_selected_xpath
-                        from .native_provider_evidence import bind_stage_rows, original_tool_pairs, require_single_lifetime
-                        from .native_window_discovery_consumer import state
-
-                        frames = load(output / f"{label}-wire.json")
-                        _, unanswered = indexed_calls(frames, tools, released_wire=True)
-                        require(not unanswered, f"{label}: unanswered provider calls {unanswered}")
-                        with (output / f"{label}-fixture-witnesses.jsonl").open(encoding="utf-8") as samples:
-                            fixture_samples = [json.loads(line) for line in samples]
-                        replay = replay_selected_xpath(frames, fixture_samples, framework, side, profile)
-                        for key, row in replay.items():
-                            captured = observed.rows[key]
-                            require(row["facts"] == captured["facts"] and row["calls"] == captured["raw"],
-                                    f"{label}: selected-row replay differs from the original journey")
-                        save(output / f"{label}-selected-selectors.json", replay)
-                        stages = {key: {"facts": row["facts"], "calls": row["raw"]}
-                                  for key, row in observed.rows.items() if not key.startswith("candidate-safety/") }
-                        save(output / f"{label}-provider-stages.json", stages)
-                        tri = stages["edges/tool:ui_toggle"]["facts"]["cases"]
-                        range_cases = stages["edges/tool:ui_set_value"]["facts"]["cases"]
-                        if any(case.get("cycleObserved") is False for case in tri):
-                            errors[label] = "the hosted provider did not establish the three-state cycle"
-                        elif any(case.get("patternObserved") is False for case in range_cases):
-                            errors[label] = "the progress receiver did not establish a read-only range pattern"
-                        safety = {}
-                        if side == "candidate":
-                            keys = ["foreign-invoke", "wrong-root-invoke"]
-                            if framework != "wpf":
-                                keys.append("stale-pin")
-                                if framework == "winforms" and profile == "primary":
-                                    keys.append("hidden-root")
-                            elif profile == "fallback":
-                                keys.append("fallback-idless-stale")
-                            elif profile == "primary":
-                                keys.extend(("idless-invoke", "held-invoke", "tool:ui_toggle", "tool:ui_expand", "tool:ui_collapse",
-                                             "tool:ui_set_value", "tool:ui_select_items", "unreadable-selector"))
-                            for case in keys:
-                                key = "candidate-safety/" + case
-                                require(key in observed.rows, f"{label}: missing provider safety case {case}")
-                                row = observed.rows.pop(key)
-                                safety[key] = {"facts": row["facts"], "calls": row["raw"]}
-                            save(output / f"{label}-provider-safety.json", safety)
-                        original_fixture = next(row["observation"] for row in fixture_samples
-                                                if row["label"] == "selected-selectors/xpath:before")
-                        originals = original_tool_pairs(frames)
-                        with (output / f"{label}-decoy-witnesses.jsonl").open(encoding="utf-8") as samples:
-                            origins = bind_stage_rows({**stages, **safety}, originals, map(json.loads, samples),
-                                                      state(original_fixture, required=("main",)),
-                                                      fixture_journal=fixture_samples)
-                        lifetime_frames = require_single_lifetime(originals, origins)
-                        save(output / f"{label}-provider-origins.json", {"lifetime": lifetime_frames, "stages": origins})
                     if stamp["journey"] in ("fallback-pointer-comparison", "fallback-scoped-click"):
                         from .native_fallback_pointer_consumer import CASES, SCOPED_CASES, replay, require_scoped_click
                         from .native_window_discovery_consumer import normalize
@@ -557,7 +642,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                 for side, observation in sides.items():
                     save(output / f"{cell}-minimized-click-{side}.json",
                          {key: {"calls": row["raw"], "facts": row["facts"]} for key, row in observation.rows.items()})
-            if not provider_idle and set(sides) == {"reference", "candidate"}:
+            if set(sides) == {"reference", "candidate"}:
                 try:
                     if maintained_foreground:
                         from .native_foreground_consumer import compare_foreground
@@ -573,26 +658,6 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
                     completed.add((profile, framework))
                 except ValueError as exc:
                     errors[cell] = str(exc)
-    if provider_idle:
-        save(output / "idle-contract.json", idle_records)
-        if set(idle_records) != {"reference", "candidate"}:
-            errors["idleProviderContract"] = "incomplete installed idle comparison"
-        if not provider_qualification:
-            from .native_provider_evidence import review_capture
-
-            report = review_capture(output, stamp["sourceSha"])
-            save(output / "replay-diagnostic.json", report)
-            for name, cell in report["cells"].items():
-                differences = cell["differences"]
-                missing = set(cell["missingMatchedAnchors"]) - cell["verifiedDifferenceLocators"].keys()
-                incomplete = {side: facts for side, facts in cell["sides"].items() if facts["status"] != "REPLAYED"}
-                if differences or missing or incomplete:
-                    errors[name] = str({"differences": differences, "missingAnchors": sorted(missing), "incomplete": incomplete})
-                else:
-                    framework, profile = name.split("/")
-                    label = profile if framework == "wpf" else f"{profile}-{framework}"
-                    save(output / f"{label}-comparison.json", cell)
-                    completed.add((profile, framework))
     if (qualifying or lifetime_only) and (set(lifetime_results) != {"reference", "candidate"}
             or lifetime_results["reference"] != lifetime_results["candidate"]):
         errors["lifetimes"] = "incomplete or different installed-client EOF and session-retirement outcomes"
@@ -603,15 +668,7 @@ def run(card, tools, journey, *, fallback=None, profiles=None, frameworks=("wpf"
     save(output / "summary.json", {**stamp, "errors": errors, "verifiedSessionLifetimes": lifetime_results,
          "comparedCells": sorted(p.name.removesuffix("-comparison.json") for p in output.glob("*-comparison.json")),
          "comparedProfiles": [name for name, _ in profile_calls if all((name, f) in completed for f in frameworks)]})
-    if winforms10 is not None:
-        runtime10 = fixture_runtime(Path(sdk).resolve(strict=True), root / "fixture-runtime10", major=10)
-        asyncio.run(capture_winforms10((("reference", reference, reference_bridge), ("candidate", candidate, bridge)),
-                                      winforms10, adapter, runtime10, root, output / "winforms10", stamp))
     require(not errors, f"installed read discrepancies: {errors}")
-    if winforms10 is not None:
-        from .native_provider_qualification_matrix import assembled_report, write_evidence
-
-        write_evidence(output, stamp, assembled_report(output, stamp))
     if candidate_slice in ("named-no-id", "named-scope", "duplicate-ids"):
         require(profiles == ("primary",) and frameworks == ("wpf",) and (output / f"primary-{candidate_slice}.json").is_file(),
                 "missing primary WPF named receiver observation")

@@ -1397,6 +1397,85 @@ def test_provider_anchor_cannot_be_borrowed_from_another_cell():
     assert cell_locators(cells, {anchor})["avalonia/fallback"][anchor]["candidateRequestId"] == 7
 
 
+@pytest.mark.parametrize("foreign_receiver", [False, True])
+def test_prepared_anchor_exports_the_original_reply_and_its_own_receiver(tmp_path, monkeypatch, foreign_receiver):
+    from . import native_provider_qualification_matrix as matrix
+    from .native_replacement_verify import save
+
+    monkeypatch.setattr(matrix, "definitions", lambda: {"ui_set_value": ("value",)})
+    cells = {}
+    for framework in matrix.FRAMEWORKS:
+        for profile in matrix.PROFILES:
+            cell = f"{framework}/{profile}"
+            first_id = 20 + 10 * len(cells)
+            location = {"stage": "edges/tool:ui_set_value", "basis": "matched",
+                        "referenceRequestId": first_id, "candidateRequestId": first_id + 1}
+            cells[cell] = {"matchedLocators": {anchor: location for anchor in ("tool:ui_set_value", "tool:ui_set_value/value")},
+                           "verifiedDifferenceLocators": {}}
+            for side, ident in (("reference", first_id), ("candidate", first_id + 1)):
+                filename = matrix.label(cell, side)
+                pair = exchange(ident)
+                save(tmp_path / f"{filename}-wire.json", [
+                    {"direction": direction, "text": json.dumps(pair[key])}
+                    for direction, key in (("sent", "request"), ("received", "response"))
+                ])
+                bound = 21 if foreign_receiver and cell == "avalonia/fallback" and side == "candidate" else ident
+                save(tmp_path / f"{filename}-provider-origins.json", {"stages": {location["stage"]: {"requestIds": [bound]}}})
+    if foreign_receiver:
+        with pytest.raises(ValueError, match="avalonia/fallback/candidate: reply has no receiver witness"):
+            matrix._prepared_anchor_groups(tmp_path, {"cells": cells}, {})
+        return
+    groups = matrix._prepared_anchor_groups(tmp_path, {"cells": cells}, {})
+    row, option = groups["ui_set_value"]
+    assert (row["id"], option["id"], row["status"]) == ("tool:ui_set_value", "tool:ui_set_value/value", "PRODUCT_WORKS")
+    assert set(row["request"]) == set(cells)
+    assert row["request"]["avalonia/fallback"]["request"] == exchange(71)["request"]
+    assert row["actual"]["avalonia/fallback"]["response"] == exchange(71)["response"]
+    assert row["actual"]["avalonia/fallback"]["receiver"]["fixture"] == "fallback-avalonia-candidate-fixture-witnesses.jsonl"
+
+
+def test_prepared_provider_matrix_stops_before_another_launch_when_cleanup_is_unconfirmed(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from . import native_provider_argument_probe as idle_probe
+    from . import native_provider_qualification_matrix as matrix
+    from . import native_ui_qualification_pair as pair
+    from . import native_window_read_pair as read_pair
+    from .native_replacement_verify import save
+    from .test_native_ui_qualification_pair import qualification_inputs
+
+    omitted = idle_probe.cases()
+    monkeypatch.setattr(idle_probe, "cases", lambda: omitted)
+    scratch, package, wheel, reference_bridge, fixtures, _ = qualification_inputs(monkeypatch, tmp_path)
+    for framework in ("winforms", "avalonia", "winforms10"):
+        dll = scratch / f"{framework}.dll"
+        dll.write_bytes(b"fixture")
+        dll.with_suffix(".exe").write_bytes(b"fixture host")
+        fixtures[framework] = dll
+    debugger, runtime10 = scratch / "debugger.exe", scratch / "dotnet10.exe"
+    debugger.write_bytes(b"stock debugger")
+    runtime10.write_bytes(b"WinForms .NET 10 runtime")
+    launched = []
+
+    with pair.prepared_pair("a" * 40, package, wheel, reference_bridge, fixtures) as prepared:
+        async def unclean_peer(side, framework, paths, _workspace, output, _cleanup, profile, **observers):
+            launched.append((side, framework, profile, paths))
+            assert os.environ["PARITY_CARD"] == "NCD-006"
+            assert observers["at_idle"] is not None and observers["after_stop"] is not None
+            save(output / f"{framework}-{side}-processes.json", {"peer": {"forced": True}, "decoy": {}})
+            raise ValueError("receiver did not drain")
+
+        monkeypatch.setattr(read_pair, "capture_side", unclean_peer)
+        output = scratch / "provider-capture"
+        with pytest.raises(ValueError, match="wpf-reference: cleanup unconfirmed"):
+            matrix.capture_prepared_provider_matrix(prepared, debugger, output, winforms10_runtime=runtime10)
+        assert launched == [("reference", "wpf", "primary", (fixtures["wpf"], Path(prepared.wheel["entry"]),
+                            reference_bridge, debugger, prepared.fixture_runtime))]
+        assert (output / "wpf-reference-error.json").is_file()
+        assert not (output / "winforms10").exists()
+
+
 def test_qualification_refuses_winforms_ten_removal_from_a_different_run(tmp_path):
     from . import native_provider_qualification_matrix as matrix
     from .native_replacement_verify import save

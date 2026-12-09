@@ -153,13 +153,19 @@ if sys.argv[1] == 'True':
             await child.communicate()
 
 
-@pytest.mark.asyncio
-async def test_paired_winforms_keeps_false_reference_success_distinct_from_a_real_replacement(monkeypatch):
+@pytest.mark.parametrize("integrated", [False, True])
+def test_paired_winforms_keeps_false_reference_success_distinct_from_a_real_replacement(monkeypatch, integrated):
+    import asyncio
     from types import SimpleNamespace
 
     from . import native_pattern_actions_consumer as patterns
 
-    monkeypatch.setenv("PROVIDER_SLICE", "selection-removal")
+    if integrated:
+        monkeypatch.setenv("PARITY_CARD", "NCD-006")
+        monkeypatch.setenv("PARITY_MODE", "qualification")
+        monkeypatch.delenv("PROVIDER_SLICE", raising=False)
+    else:
+        monkeypatch.setenv("PROVIDER_SLICE", "selection-removal")
     before = {**BASE, "selected": [2]}
     samples = iter((before, {**before, "selected": [0, 2], "selectionChangedCount": 1},
                     {**before, "selected": [0, 2], "selectionChangedCount": 1},
@@ -186,8 +192,9 @@ async def test_paired_winforms_keeps_false_reference_success_distinct_from_a_rea
     monkeypatch.setattr(patterns, "require_list_patterns", list_patterns)
     monkeypatch.setattr(patterns, "call", call)
     recorder = SimpleNamespace(side="reference", record=lambda _key, _message, facts, _calls: observed.append(facts))
-    await patterns.observe_winforms_list_replacement(SimpleNamespace(next_id=1), recorder,
-            SimpleNamespace(snapshot=snapshot), {}, before, lambda *_: None)
+    variant = {"winforms10": True} if integrated else {}
+    asyncio.run(patterns.observe_winforms_list_replacement(SimpleNamespace(next_id=1), recorder,
+                SimpleNamespace(snapshot=snapshot), {}, before, lambda *_: None, **variant))
     assert observed[0] == "pattern admitted"
     assert observed[1]["cases"][0] == {"before": [2], "after": [0, 2],
         "request": {"automation_id": patterns.LIST, "indices": [0]},

@@ -711,7 +711,7 @@ FALLBACK_SCOPED_TEXT_MISSES = {
 
 
 async def journey(
-    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False, reference_empty_probe=False, boundaries_only=False, reference_site_packages=None
+    wire: Any, fixture_dll: Path, oracle_dir: Path, decoy_dir: Path, framework: str, side: str, *, fallback=False, selection_only=False, invoke_only=False, pins_only=False, controls_only=False, idless=False, selectors_only=False, pattern_edges=False, duplicate_ids=False, wpf_gaps=False, invoke_reply_loss=False, assembled=False, action_repair=False, named_only=False, sibling_window=False, reference_empty_probe=False, boundaries_only=False, reference_site_packages=None, winforms10=None
 ) -> Recorder:
     """Drive the owned fixture on one installed peer and record every read answer.
 
@@ -723,7 +723,9 @@ async def journey(
             "empty-read cutoff is diagnostic-only on the frozen Avalonia fallback")
     require(not invoke_reply_loss or (framework == "wpf" and side == "candidate" and not fallback),
             "held invoke requires the installed native primary WPF profile")
-    paired_winforms = framework == "winforms" and patterns.stock_winforms_removal()
+    paired_winforms = framework == "winforms" and (
+        patterns.stock_winforms_removal() if winforms10 is None else winforms10
+    )
     require(not action_repair or (not fallback and (side == "candidate" or paired_winforms)),
             "only the primary stock WinForms removal can compare both installed peers")
     boundary_cases = framework == "wpf" and not fallback and (assembled or boundaries_only)
@@ -794,7 +796,9 @@ async def journey(
         await patterns.observe_selected_sibling(wire, recorder, oracle_dir, main_state, decoy)
         return recorder
     if action_repair:
-        await patterns.observe_action_repair(wire, recorder, oracle_dir, main_state, decoy, require_envelope)
+        await patterns.observe_action_repair(
+            wire, recorder, oracle_dir, main_state, decoy, require_envelope, winforms10=paired_winforms
+        )
         return recorder
     if invoke_reply_loss:
         await patterns.observe_invoke_reply_loss(wire, recorder, oracle_dir, main_state, decoy, held_invoke,
