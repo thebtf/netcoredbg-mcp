@@ -31,7 +31,8 @@ def main() -> int:
               "runId": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "productStatus": "NOT_QUALIFIED", "verdict": "setup-or-inconclusive"}
     try:
-        installed = prepare_native_package(platform, root)
+        installed = prepare_native_package(platform, root, direct_publish_args=("-p:NativeDarwinStockAttachProof=true",))
+        record["buildProfile"] = "private-darwin-stock-attach-proof"
         save(output / "inputs.json", installed)
         host = Path(installed["host"])
         record.update(packageSha256=installed["packageSha256"], hostSha256=installed["hostSha256"],

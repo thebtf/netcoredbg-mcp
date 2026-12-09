@@ -97,8 +97,9 @@ def admit(label):
     return Path(env['RUNNER_TEMP']).resolve(strict=True) / f"install-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
 
 
-def prepare_native_package(label, root, *, qualification_zip: bool = False):
+def prepare_native_package(label, root, *, qualification_zip: bool = False, direct_publish_args: tuple[str, ...] = ()):
     windows = label == 'windows-x64'
+    require(not direct_publish_args or not (qualification_zip or windows), 'publish arguments require the direct POSIX package path')
     _, _, rid, clr = PLATFORMS[label]
     sdk = shutil.which('dotnet')
     require(sdk is not None, 'a .NET SDK is required on the build worker')
@@ -115,7 +116,8 @@ def prepare_native_package(label, root, *, qualification_zip: bool = False):
                 f'-p:NativeBundleOutput={published}', '-nr:false', '-p:UseSharedCompilation=false')
         else:
             run(sdk, 'publish', 'host/NetCoreDbg.Mcp.Stateless/NetCoreDbg.Mcp.Stateless.csproj', '-c', 'Release',
-                '-r', rid, '--self-contained', 'true', '--disable-build-servers', '-p:NativeBundleRuntime=true', '-o', published)
+                '-r', rid, '--self-contained', 'true', '--disable-build-servers', '-p:NativeBundleRuntime=true',
+                *direct_publish_args, '-o', published)
         archive = Path(shutil.make_archive(str(root / 'candidate'), 'zip' if windows else 'gztar', published))
         installed.mkdir()
         if windows:
