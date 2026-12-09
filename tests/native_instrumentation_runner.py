@@ -216,20 +216,20 @@ class Journey:
         require(launch.get("success") is True, "Stock adapter did not start the owned fixture")
         await self.generation()
 
-    async def exercise_programmable(self):
+    async def exercise_programmable(self, *, explicit_hit_default=False):
         src = self.source
         function_line, conditional_line = marker(src, "FUNCTION"), marker(src, "CHECKPOINT")
         function = "NativeInstrumentApp.Program.FunctionSite"
         condition = 'phase == "second"'
+        options = {"hit_condition": None} if explicit_hit_default else {}
+        function_point = await self.call(
+            "add_function_breakpoint", function_name=function, condition=None, **options
+        )
         require(
-            (await self.call("add_function_breakpoint", function_name=function, condition=None))[
-                "function"
-            ]
-            == function,
-            "Could not set the fixture function breakpoint",
+            function_point["function"] == function, "Could not set the fixture function breakpoint"
         )
         conditional = await self.call(
-            "add_breakpoint", file=str(src), line=conditional_line, condition=condition
+            "add_breakpoint", file=str(src), line=conditional_line, condition=condition, **options
         )
         require(
             conditional.get("condition") == condition, "Could not admit the fixture line condition"
