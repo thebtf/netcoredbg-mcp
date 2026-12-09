@@ -1213,6 +1213,62 @@ def test_the_whole_contract_capture_qualifies_both_cells_and_all_45_keys(tmp_pat
         assert recheck_record(Capture(write, stamp), write, key)["id"] == key
 
 
+@pytest.fixture
+def integrated_capture(tmp_path):
+    output, stamp = journey_capture(tmp_path, keys=[*CASES, *profiles()])
+    stamp['card'] = 'NCD-006'
+    for name in ('identity.json', 'summary.json'):
+        path = output / name
+        path.write_text(json.dumps({**load(path), 'card': stamp['card']}), encoding='utf-8')
+    return output, stamp
+
+
+def test_integrated_monitor_groups_locate_each_peers_original_reply(integrated_capture):
+    from .native_monitor_receipt import replay_groups
+
+    output, stamp = integrated_capture
+    groups = replay_groups(Capture(output, stamp, expected_card='NCD-006'))
+    assert {record['id'] for group in groups.values() for record in group} == set(profiles())
+    row = next(row for row in groups['ui_diff'] if row['id'] == 'tool:ui_diff/fields')
+    for stored in ('reference', 'actual'):
+        for peer in row[stored]['cells'].values():
+            index = {
+                (frame['direction'], parsed['id']): parsed
+                for frame in load(output / peer['receiver']['wire'])
+                if type((parsed := json.loads(frame['text'])).get('id')) is int
+            }
+            for request_id, answer_ in zip(peer['calls'], peer['answers'], strict=True):
+                request = index['sent', request_id]['params']
+                assert request['name'] == 'ui_diff' and 'fields' in request['arguments']
+                assert index['received', request_id]['result']['structuredContent'] == answer_
+    assert not (output / 'profiles.json').exists()
+
+
+def test_integrated_monitor_groups_refuse_forced_fallback_cleanup(integrated_capture):
+    from .native_monitor_receipt import replay_groups
+
+    output, stamp = integrated_capture
+    path = output / 'fallback-wpf-reference-processes.json'
+    rows = load(path)
+    rows['peer']['forced'] = True
+    path.write_text(json.dumps(rows), encoding='utf-8')
+    with pytest.raises(ValueError, match='fallback/reference: owned processes did not exit cleanly'):
+        replay_groups(Capture(output, stamp, expected_card='NCD-006'))
+
+
+def test_integrated_monitor_groups_require_the_witness_before_the_capture(integrated_capture):
+    from .native_monitor_receipt import replay_groups
+
+    output, stamp = integrated_capture
+    path = output / 'wpf-candidate-fixture-witnesses.jsonl'
+    rows = [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+    change = next(row for row in rows if row['label'] == 'snapshot-change')
+    change['nextRequest'] += 1
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+    with pytest.raises(ValueError, match='capture later reports SnapshotChanged'):
+        replay_groups(Capture(output, stamp, expected_card='NCD-006'))
+
+
 def test_a_written_trace_is_never_silently_replaced(tmp_path):
     write, stamp = journey_capture(tmp_path, keys=["tool:ui_snapshot"])
     capture = Capture(write, stamp)

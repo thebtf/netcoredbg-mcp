@@ -64,8 +64,11 @@ def profiles():
     ]
 
 
-def _header(stamp):
-    require(stamp.get("card") == CARD and stamp.get("platform") == PLATFORM, "wrong monitor cell")
+def _header(stamp, expected_card):
+    require(
+        stamp.get("card") == expected_card and stamp.get("platform") == PLATFORM,
+        "wrong monitor cell",
+    )
     require(
         stamp.get("scope") == "qualification",
         "the diagnostic was captured outside the qualification cell, so it cannot qualify the card",
@@ -98,10 +101,10 @@ def _list(value, label):
 class Capture:
     """One captured diagnostic directory, read once and re-checked on every claim."""
 
-    def __init__(self, output: Path, stamp: dict):
+    def __init__(self, output: Path, stamp: dict, *, expected_card=CARD):
         self.output = output
         self.stamp = stamp
-        self.header = _header(stamp)
+        self.header = _header(stamp, expected_card)
         self.budget = [64 * 1024**2]
         self._wires: dict[tuple[str, str], tuple[dict, list]] = {}
         self._witnesses: dict[tuple[str, str, str], list] = {}
@@ -1450,6 +1453,38 @@ def _coverage(capture):
     return required
 
 
+def replay_groups(capture: Capture) -> dict:
+    """Replay both monitor cases and group frozen tool and argument rows without a receipt."""
+    capture.identity()
+    keys = _coverage(capture)
+    for cell in CELLS:
+        for side in SIDES:
+            cleanup = capture.processes(cell, side)
+            foreign = capture.decoy(cell, side)
+            fixture = capture.base(cell, side, "main")
+            require(
+                foreign["pid"] == cleanup["decoy"]["pid"] and foreign["pid"] != fixture["pid"],
+                f"{cell}/{side}: the decoy witness did not identify the retired decoy process",
+            )
+    groups = {name: [] for name in TOOLS}
+    for key in keys:
+        record = _record(capture, key)
+        if key in CASES:
+            continue
+        for stored, side in PEERS.items():
+            for cell, reply in record[stored]["cells"].items():
+                label = _label(cell, side)
+                reply["receiver"] = {
+                    "wire": f"{label}-wire.json",
+                    "fixture": f"{label}-fixture-witnesses.jsonl",
+                    "decoy": f"{label}-decoy-witnesses.jsonl",
+                    "processes": f"{label}-processes.json",
+                }
+        tool = key.removeprefix("tool:").partition("/")[0]
+        groups[tool].append({**record, "status": "PRODUCT_WORKS"})
+    return groups
+
+
 def write_evidence(output: Path, stamp: dict):
     capture = Capture(output, stamp)
     capture.identity()
@@ -1571,19 +1606,10 @@ def legacy_wire_result(call):
             and isinstance(json.loads(blocks[0]["text"]), dict), f"{call.name}: expected a released JSON text block")
 
 
-def receipt(output: Path, stamp: dict, archive_sha256: str):
-    require(
-        isinstance(archive_sha256, str) and re.fullmatch(r"[a-f0-9]{64}", archive_sha256),
-        "missing uploaded archive digest",
-    )
+def verify_runtime(capture: Capture) -> None:
+    """Check selector options, legacy MCP envelopes and original registration lifetimes."""
     from .native_monitor_lifetime import verify as verify_lifetime
 
-    capture = Capture(output, stamp)
-    retained = load(capture.bounded(output / "reference-retention.json"))
-    require(retained.get("version") == "0.23.17" and retained.get("names") == 65
-            and retained["logicalUtf8Bytes"] > 16 * 1024**2 and retained["before"] == "s00" and retained["after"] == "s64"
-            and retained["changed"] == [{"element_id": "x", "changes": {"value": {"before": 0, "after": 64}}}],
-            "released retention boundary not observed")
     results = {}
     for side in SIDES:
         for cell in CELLS:
@@ -1596,5 +1622,19 @@ def receipt(output: Path, stamp: dict, archive_sha256: str):
                 and lifetime["peers"]["A"] == capture.processes("primary", side)["peer"], "unrelated lifetime registration")
         results[side] = verify_lifetime(lifetime)
     check_equal(results["reference"], results["candidate"], "paired monitor lifetimes")
+
+
+def receipt(output: Path, stamp: dict, archive_sha256: str):
+    require(
+        isinstance(archive_sha256, str) and re.fullmatch(r"[a-f0-9]{64}", archive_sha256),
+        "missing uploaded archive digest",
+    )
+    capture = Capture(output, stamp)
+    retained = load(capture.bounded(output / "reference-retention.json"))
+    require(retained.get("version") == "0.23.17" and retained.get("names") == 65
+            and retained["logicalUtf8Bytes"] > 16 * 1024**2 and retained["before"] == "s00" and retained["after"] == "s64"
+            and retained["changed"] == [{"element_id": "x", "changes": {"value": {"before": 0, "after": 64}}}],
+            "released retention boundary not observed")
+    verify_runtime(capture)
     result = {**verify_evidence(output, stamp), "archiveSha256": archive_sha256}
     print("NATIVE_REPLACEMENT_EVIDENCE " + json.dumps(result, separators=(",", ":")))
