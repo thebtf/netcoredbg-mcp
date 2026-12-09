@@ -177,7 +177,7 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
         bool Current() => Volatile.Read(ref _disposed) == 0 && current() && !token.IsCancellationRequested &&
             session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) &&
             (heldRecipient is { } pinned ? pinned.IsCurrent() : TryGetBoundWindowHandle(out var live) && live == hwnd);
-        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, handoff, token, scopedRecipient?.Window).ConfigureAwait(false);
+        var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, handoff, token, scopedRecipient).ConfigureAwait(false);
         if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
         {
             var last = NativeForeground.Observe(hwnd, target.ProcessId, (bool)result["activation_attempted"]!, (bool?)result["activation_api_result"], Current());
@@ -292,6 +292,14 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
     [DllImport("user32.dll")] private static extern bool IsWindow(nint hwnd);
 
+    internal static HeldModifierRecipient ScopedKeyForeground(long hwnd, uint thread, int pid, Func<bool> identityCurrent,
+        Func<long, (uint Thread, uint Pid)> receiveOwner, Func<long, int, bool> isForeground, Func<bool> gone)
+    {
+        bool IsCurrent() => identityCurrent() && receiveOwner(hwnd) == (thread, (uint)pid);
+        bool CanReceive() => IsCurrent() && isForeground(hwnd, pid);
+        return new(hwnd, IsCurrent, CanReceive, gone);
+    }
+
     internal sealed class ScopedKeyRecipient(JsonObject window, uint thread, int pid, int[] runtimeId,
         Process process, HeldModifierRecipient foreground) : IDisposable
     {
@@ -354,14 +362,14 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             var observed = GetWindowThreadProcessId(handle, out var pid);
             return observed != 0 && (observed != thread || pid != target.ProcessId);
         }
-        bool IsCurrent() => Volatile.Read(ref _disposed) == 0 && session.TryGetNativeUiInvokeTargetIdentity(out var live) && live.Equals(target) &&
-            TryGetBoundWindowHandle(out var bound) && (bound == anchor || bound == hwnd) && !retained.HasExited &&
-            GetWindowThreadProcessId(handle, out var pid) == thread && pid == target.ProcessId;
-        bool CanReceive() => IsCurrent() && NativeForeground.IsInForeground(hwnd, target.ProcessId);
+        var foreground = ScopedKeyForeground(hwnd, thread, target.ProcessId,
+            () => Volatile.Read(ref _disposed) == 0 && session.TryGetNativeUiInvokeTargetIdentity(out var live) && live.Equals(target) && !retained.HasExited,
+            candidate => (GetWindowThreadProcessId(new IntPtr(candidate), out var pid), pid), NativeForeground.IsInForeground, Gone);
         var window = (selected ?? initial.Window).DeepClone().AsObject();
-        retain(new ScopedKeyRecipient(window, thread, target.ProcessId, rootId, retained, new(hwnd, IsCurrent, CanReceive, Gone)));
+        retain(new ScopedKeyRecipient(window, thread, target.ProcessId, rootId, retained, foreground));
         return await _uiInvoke.KeySequenceAsync(bridge, target, anchor, sequence, window, stealth,
-            () => current() && IsCurrent(), token).ConfigureAwait(false);
+            () => current() && foreground.IsCurrent() && TryGetBoundWindowHandle(out var bound) && (bound == anchor || bound == hwnd),
+            token).ConfigureAwait(false);
     }
 
     internal Task<JsonObject> ChangeThemeAsync(string mode, InitialStateRoot? initial, Func<bool> current, CancellationToken token)

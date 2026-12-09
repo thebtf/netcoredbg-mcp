@@ -124,8 +124,10 @@ internal static class NativeScopedKeys
         var initialFocus = initialForeground == hwnd && automation.FocusedElement() is { } focusedAtPrepare &&
             InWindow(focusedAtPrepare, original, preparedBoundary)
             ? Id(focusedAtPrepare) : null;
-        await send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = targetId?.DeepClone() });
-        if (await read() is not { Count: 3 } commit || (string?)commit["operation"] != "commit_window_state" ||
+        await send(new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = targetId?.DeepClone(),
+            [ScopedKeyGrammar.CapabilityField] = ScopedKeyGrammar.GuardedReleaseDebt });
+        if (await read() is not { Count: 4 } commit || (string?)commit["operation"] != "commit_window_state" ||
+            (string?)commit[ScopedKeyGrammar.CapabilityField] != ScopedKeyGrammar.GuardedReleaseDebt ||
             !JsonNode.DeepEquals(window, commit["window"]) || !JsonNode.DeepEquals(targetId, commit["elementRuntimeId"])) return;
 
         using var cancelled = new CancellationTokenSource();

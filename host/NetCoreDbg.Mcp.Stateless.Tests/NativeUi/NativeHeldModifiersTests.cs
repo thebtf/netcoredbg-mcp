@@ -237,6 +237,89 @@ public sealed class NativeHeldModifiersTests
         }
     }
 
+    [Theory]
+    [InlineData("live", "stop_debug")]
+    [InlineData("unknown", "stop_debug")]
+    [InlineData("active", "stop_debug")]
+    [InlineData("unsettled", "stop_debug")]
+    [InlineData("gone", "stop_debug")]
+    [InlineData("gone", "ui_bring_to_front")]
+    public async Task ExpiredScopedCustody_OnlyLetsNewOwnerRetireSettledTerminalReceiver(string receiver, string tool)
+    {
+        var assembly = Contract.Assembly;
+        var registryType = assembly.GetType("NetCoreDbg.Mcp.Stateless.Program", true)!
+            .GetNestedType("DebugSessionRegistry", BindingFlags.NonPublic)!;
+        await using var registry = (IAsyncDisposable)registryType.GetConstructor(Instance, [typeof(string), typeof(string), typeof(string)])!
+            .Invoke([null, null, null]);
+        var scope = Activator.CreateInstance(registryType.GetNestedType("LegacyWpfScope", BindingFlags.NonPublic)!,
+            Instance | BindingFlags.Public, null, ["scoped-session", "original"], null)!;
+        var bindingType = assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", true)!;
+        await using var binding = (IAsyncDisposable)bindingType.GetConstructor(Instance, [typeof(string), typeof(string), typeof(string), typeof(bool)])!
+            .Invoke(["scoped-session", null, null, false]);
+        var leaseField = registryType.GetField("_scopedKeyLease", Instance)!;
+        var lease = Assert.Single(leaseField.FieldType.GetConstructors(Instance | BindingFlags.Public)).Invoke([scope, binding]);
+        var retirement = (CancellationToken)scope.GetType().GetProperty("Retirement", Instance)!.GetValue(scope)!;
+        var original = JsonNode.Parse("""{"hwnd":"123","runtimeId":[42,123]}""")!.AsObject();
+        var sequence = JsonNode.Parse("""{"modifiers":["ctrl"],"keys":[]}""")!.AsObject();
+        var terminal = JsonNode.Parse("""
+            {"data":{"sent_keys":[],"unreleased_keys":["ctrl"],"final_held_modifiers":["ctrl"]},
+            "releaseDebt":{"window":{"hwnd":"123","runtimeId":[42,123]},"threadId":17,
+            "keys":[{"name":"ctrl","scan":29,"extended":false}]}}
+            """)!.AsObject();
+        var keySequence = assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeKeySequence", true)!;
+        var release = keySequence.GetMethod("ReadDebt", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [sequence, original, (uint)17, terminal]);
+        if (receiver != "unknown") lease.GetType().GetProperty("Release", Instance)!.SetValue(lease, release);
+        using var process = Process.GetCurrentProcess();
+        var pin = Activator.CreateInstance(bindingType.GetNestedType("HeldModifierRecipient", BindingFlags.NonPublic)!,
+            Instance | BindingFlags.Public, null, [123L, (Func<bool>)(() => false),
+                (Func<bool>)(() => throw new InvalidOperationException("Foreign expiry may not attempt key recovery.")),
+                (Func<bool>)(() => receiver is "gone" or "active" or "unsettled")], null)!;
+        var recipient = Activator.CreateInstance(bindingType.GetNestedType("ScopedKeyRecipient", BindingFlags.NonPublic)!,
+            Instance | BindingFlags.Public, null, [original, (uint)17, process.Id, new int[] { 42, 123 }, process, pin], null)!;
+        lease.GetType().GetProperty("Recipient", Instance)!.SetValue(lease, recipient);
+        var ui = bindingType.GetField("_uiInvoke", Instance)!.GetValue(binding)!;
+        var pending = ui.GetType().GetField("_pendingCleanup", Instance)!;
+        var drains = ui.GetType().GetField("_pendingDrains", Instance)!;
+        if (receiver == "unsettled")
+        {
+            pending.SetValue(ui, System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(pending.FieldType));
+            drains.SetValue(ui, new TaskCompletionSource().Task);
+        }
+        registryType.GetField("_legacyWpfScope", Instance)!.SetValue(registry, scope);
+        registryType.GetField("_legacySessionId", Instance)!.SetValue(registry, "scoped-session");
+        registryType.GetField("_legacyHasOwner", Instance)!.SetValue(registry, true);
+        registryType.GetField("_legacyOwner", Instance)!.SetValue(registry, "original");
+        registryType.GetField("_legacyOwnerActivity", Instance)!.SetValue(registry, Stopwatch.GetTimestamp() - Stopwatch.Frequency * 86_400 * 30);
+        leaseField.SetValue(registry, lease);
+        if (receiver == "active") Assert.True((bool)scope.GetType().GetMethod("TryEnter", Instance)!.Invoke(scope, null)!);
+        try
+        {
+            var body = (await CallLegacy(registry, tool, new JsonObject(), "foreign")).StructuredContent!.Value;
+            if (receiver != "gone")
+            {
+                Assert.Equal("Debug session is owned by another agent.", body.GetProperty("error").GetString());
+                Assert.False(body.TryGetProperty("modifier_cleanup_warning", out _));
+                Assert.False(retirement.IsCancellationRequested);
+                return;
+            }
+            var warning = body.GetProperty("modifier_cleanup_warning").GetString();
+            Assert.Contains("unconfirmed for ctrl", warning, StringComparison.Ordinal);
+            Assert.Contains("No compensating key up", warning, StringComparison.Ordinal);
+            Assert.Contains(warning!, body.GetProperty("message").GetString(), StringComparison.Ordinal);
+            Assert.True(retirement.IsCancellationRequested);
+        }
+        finally
+        {
+            if (receiver == "active") scope.GetType().GetMethod("Exit", Instance)!.Invoke(scope, null);
+            leaseField.SetValue(registry, null);
+            if (receiver == "unsettled")
+            {
+                pending.SetValue(ui, null);
+                drains.SetValue(ui, Task.CompletedTask);
+            }
+        }
+    }
+
     private static IAsyncDisposable SeedRegistry(object owner, out object scope)
     {
         var type = Contract.Assembly.GetType("NetCoreDbg.Mcp.Stateless.Program", true)!

@@ -150,11 +150,15 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
     }
 
     internal Task<JsonObject> ForegroundAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd,
-        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, JsonObject? scopedWindow)
+        Func<bool> current, StealthRestoreHandoff handoff, CancellationToken token, NativeSceneSessionBinding.ScopedKeyRecipient? scopedRecipient)
     {
         var request = TargetRequest(NativeForeground.Prepare, target, hwnd);
         request["tool"] = NativeForeground.Tool;
-        if (scopedWindow is not null) request["selectedWindow"] = scopedWindow.DeepClone();
+        if (scopedRecipient is not null)
+        {
+            request["selectedWindow"] = scopedRecipient.Window.DeepClone();
+            request["selectedThreadId"] = (long)scopedRecipient.Thread;
+        }
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
@@ -398,8 +402,10 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " The helper did not exit cleanly after dispatch." };
         if (!cleaned && keys)
         {
-            if ((string?)result["status"] != "complete")
+            if ((string?)result["status"] == "unknown")
                 return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
+            if ((string?)result["status"] != "complete")
+                return NativeKeySequence.Refused((string?)result["message"] + " The scoped key helper cleanup could not be confirmed.");
             result["cleanupUnconfirmed"] = true;
             return result;
         }

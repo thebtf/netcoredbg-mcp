@@ -135,6 +135,67 @@ public sealed class NativeKeySequenceTests
         Assert.Equal(["NUMPADENTER:28:True", "ctrl:29:False"], sent);
     }
 
+    [Theory]
+    [InlineData("unchanged")]
+    [InlineData("owner")]
+    [InlineData("birth")]
+    [InlineData("thread")]
+    [InlineData("pid")]
+    [InlineData("runtime-id")]
+    [InlineData("foreground-lost")]
+    public async Task RecoveryAfterThirdMainWindow_OnlyRestoresAndReleasesToTheOriginalReceiver(string changed)
+    {
+        const long anchor = 122, original = 123, thirdMain = 124;
+        const int pid = 19;
+        var (sequence, window, reply) = InterruptedTerminal();
+        var release = ReadDebt(sequence, window, reply);
+        var binding = Contract.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", true)!;
+        var foreground = anchor;
+        var main = anchor;
+        Func<bool> ownerCurrent = () => changed != "owner";
+        Func<bool> birthCurrent = () => changed != "birth";
+        Func<long, (uint, uint)> owner = hwnd => hwnd == original
+            ? (changed == "thread" ? 18u : 17u, changed == "pid" ? 20u : (uint)pid) : (0u, 0u);
+        Func<long, int, bool> inForeground = (hwnd, observedPid) => hwnd == foreground && observedPid == pid;
+        var recipient = binding.GetMethod("ScopedKeyForeground", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null,
+            [original, 17u, pid, birthCurrent, owner, inForeground, (Func<bool>)(() => false)])!;
+        var isCurrent = (Func<bool>)recipient.GetType().GetProperty("IsCurrent", Instance)!.GetValue(recipient)!;
+        var canReceive = (Func<bool>)recipient.GetType().GetProperty("CanReceive", Instance)!.GetValue(recipient)!;
+        var hwnd = (long)recipient.GetType().GetProperty("Hwnd", Instance)!.GetValue(recipient)!;
+        main = thirdMain;
+        foreground = main;
+        var restored = new List<long>();
+        var native = Contract.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground", true)!;
+        var request = native.GetMethod("Request", BindingFlags.NonPublic | BindingFlags.Static)!;
+        bool ExactRoot() => changed != "runtime-id";
+        var activated = (bool?)request.Invoke(null, [(Func<bool>)(() => ownerCurrent() && isCurrent() && ExactRoot()),
+            (Action)(() => restored.Add(hwnd)), (Func<bool>)(() => { foreground = hwnd; return true; })]) == true;
+        var packets = new List<(long Receiver, string Key, ushort Scan, bool Extended)>();
+        await Recover(release, activated, true, () =>
+        {
+            if (changed == "foreground-lost") foreground = main;
+            return Task.FromResult(ExactRoot());
+        }, () => ownerCurrent() && canReceive(), (name, scan, extended) => packets.Add((foreground, name, scan, extended)));
+
+        Assert.Equal(changed is "unchanged" or "foreground-lost" ? new[] { original } : Array.Empty<long>(), restored);
+        if (changed == "unchanged")
+            Assert.Equal(new (long, string, ushort, bool)[] { (original, "NUMPADENTER", 28, true), (original, "ctrl", 29, false) }, packets);
+        else Assert.Empty(packets);
+    }
+
+    [Fact]
+    public void UnknownDebt_GuidesOnlyTerminalRetirement()
+    {
+        var (sequence, window, reply) = InterruptedTerminal();
+        reply.Remove("releaseDebt");
+        var release = ReadDebt(sequence, window, reply);
+        var live = release.GetType().GetMethod("Retire", Instance)!.Invoke(release, [true, false])!;
+        var blocker = live.GetType().GetProperty("Blocker", Instance)!.GetValue(live)!;
+        var message = Assert.IsType<string>(blocker.GetType().GetProperty("Message", Instance)!.GetValue(blocker));
+        Assert.Contains("original receiver is proven gone", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Restore", message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Retirement_RefusesForLiveOwnerAndWarnsWhenOriginalIsGone()
     {

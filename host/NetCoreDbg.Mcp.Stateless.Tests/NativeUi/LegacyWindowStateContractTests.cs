@@ -999,6 +999,61 @@ public sealed class LegacyWindowStateContractTests
         await exchange;
     }
 
+    [WindowsPipeTheory]
+    [InlineData(null)]
+    [InlineData("other-version")]
+    [InlineData("guarded-release-debt-v1")]
+    public async Task ScopedKeyReady_RequiresGuardedReleaseDebtBeforeCommit(string? capability)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [key, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var window = Window(7);
+        var request = new JsonObject { ["operation"] = "prepare_scoped_keys", ["tool"] = "ui_key_sequence", ["selectedWindow"] = window.DeepClone(),
+            ["keySequence"] = JsonNode.Parse("""{"keys":["F8"],"modifiers":[],"selector":{}}""") };
+        var authorizations = 0;
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (candidate, _) =>
+        {
+            authorizations++;
+            return Task.FromResult(JsonNode.DeepEquals(window, candidate));
+        };
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["key-nonce", request, authorize, helper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var prepare = await ReadFrameAsync(server, deadline.Token);
+        var ready = new JsonObject { ["status"] = "ready", ["window"] = window.DeepClone(), ["elementRuntimeId"] = new JsonArray(7) };
+        if (capability is not null) ready["scopedKeyCapability"] = capability;
+        await SendFrameAsync(server, prepare, ready, deadline.Token);
+        if (capability != "guarded-release-debt-v1")
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.Equal(0, authorizations);
+            var refused = await exchange;
+            Assert.Equal("failed", (string?)refused["status"]);
+            Assert.Contains("before dispatch", (string?)refused["message"], StringComparison.Ordinal);
+            Assert.Null(refused["data"]);
+            return;
+        }
+
+        var commit = await ReadFrameAsync(server, deadline.Token);
+        Assert.Equal(1, authorizations);
+        Assert.Equal((string?)prepare["correlationId"], (string?)commit["correlationId"]);
+        Assert.Equal("commit_window_state", (string?)commit["request"]?["operation"]);
+        Assert.Equal(capability, (string?)commit["request"]?["scopedKeyCapability"]);
+        Assert.True(JsonNode.DeepEquals(window, commit["request"]?["window"]));
+        var data = JsonNode.Parse("""
+            {"status":"PASS","sent_count":1,"sent_keys":["F8"],"held_modifiers_during_sequence":[],
+            "focused":{"focused":true,"foreground_verified":true,"target_focus_verified":true},
+            "unreleased_keys":[],"final_held_modifiers":[],"release_result":{"released":true,"modifiers":[]}}
+            """)!;
+        await SendFrameAsync(server, prepare, new JsonObject { ["status"] = "complete", ["data"] = data,
+            ["releaseDebt"] = new JsonObject { ["window"] = window.DeepClone(), ["threadId"] = 17, ["keys"] = new JsonArray() } }, deadline.Token);
+        Assert.Equal("complete", (string?)(await exchange)["status"]);
+    }
+
     private static async Task<JsonObject> ReadFrameAsync(Stream stream, CancellationToken token)
     {
         var header = new byte[sizeof(int)];

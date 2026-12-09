@@ -109,6 +109,10 @@ internal static class NativeKeySequence
             _ => "Scoped key release remains unconfirmed for " + string.Join(", ", known.Select(key => key.Name)) + ".",
         };
 
+        internal string RecoveryGuidance => Known
+            ? "Restore the original window with ui_bring_to_front before sending more input."
+            : "Scoped keys can only be retired after the helper has settled and the original receiver is proven gone. Do not guess a key up or retry input.";
+
         internal async Task RecoverAsync(bool authorized, bool settled, Func<Task<bool>> pinCurrent, Func<bool> foreground,
             Action<string, ushort, bool> sendUp)
         {
@@ -127,7 +131,9 @@ internal static class NativeKeySequence
         {
             if (settled && Clean) return default;
             if (!settled || !terminal)
-                return new(new(Pending + " Restore the original foreground window before changing the session. Do not automatically retry input.", true), null);
+                return new(new(Pending + " " + (Known
+                    ? "Restore the original foreground window before changing the session. Do not automatically retry input."
+                    : RecoveryGuidance), true), null);
             return new(null, Pending + " The original receiver is gone. No compensating key up was sent to another window.");
         }
     }

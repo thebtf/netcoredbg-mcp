@@ -25,16 +25,22 @@ internal static partial class Program
 
         private NativeHeldModifiers.Failure? RetireLegacyWpfScope() => RetireLegacyWpfScope(out _);
 
-        private NativeHeldModifiers.Failure? RetireLegacyWpfScope(out string? warning, bool force = false)
+        private NativeHeldModifiers.Failure? RetireLegacyWpfScope(out string? warning, bool force = false) =>
+            RetireLegacyWpfScopeCore(out warning, force);
+
+        private NativeHeldModifiers.Failure? RetireLegacyWpfScopeCore(out string? warning, bool force = false, bool terminalScopedOnly = false)
         {
             NativeHeldModifiers.Retirement retirement;
             LegacyWpfScope? retiring;
             lock (_lifetimeGate)
             {
-                var scoped = RetireScopedKeysUnderLifetimeGate();
+                warning = null;
+                if (terminalScopedOnly && _heldModifierLease is not null)
+                    return new("Held modifier ownership must settle before foreign scoped custody can retire.", true);
+                var scoped = RetireScopedKeysUnderLifetimeGate(terminalScopedOnly);
                 warning = scoped.Warning;
                 if (scoped.Blocker is not null && !force) return scoped.Blocker;
-                retirement = scoped.Blocker is not null ? scoped : DrainHeldModifiersUnderLifetimeGate();
+                retirement = terminalScopedOnly ? default : scoped.Blocker is not null ? scoped : DrainHeldModifiersUnderLifetimeGate();
                 warning = warning is null ? retirement.Warning : retirement.Warning is null ? warning : warning + " " + retirement.Warning;
                 if (retirement.Blocker is not null && !force) return retirement.Blocker;
                 retiring = Interlocked.Exchange(ref _legacyWpfScope, null);
@@ -1175,7 +1181,7 @@ internal static partial class Program
                 lock (_lifetimeGate) scopedLease = _scopedKeyLease;
                 if (scopedLease is not null && (existingInputRoute || heldInput && name != NativeHeldModifiers.Read ||
                     name is "ui_switch_window" or "ui_close_window" or "ui_minimize_window"))
-                    return LegacyUncertainError(scopedLease.Release.Pending + " Restore the original window with ui_bring_to_front before sending more input.", state);
+                    return LegacyUncertainError(scopedLease.Release.Pending + " " + scopedLease.Release.RecoveryGuidance, state);
                 if (ownsWindowSample && !Current()) return LegacyError("The selected window is no longer observable.", state);
                 if (heldInput)
                     return await CallHeldModifiersAsync(name, heldModifiers, state, scope, binding, slot.LegacyStealthEffective, Current,
@@ -1205,7 +1211,8 @@ internal static partial class Program
                 {
                     if (scopedLease is not null && (!ReferenceEquals(scopedLease.Scope, scope) || !scopedLease.Release.Known ||
                         scopedLease.Recipient is null || !scopedLease.Binding.TryClearRetainedUiHelper()))
-                        return LegacyUncertainError(scopedLease.Release.Pending + " Scoped key recovery was not attempted.", state);
+                        return LegacyUncertainError(scopedLease.Release.Pending + (scopedLease.Release.Known
+                            ? " Scoped key recovery was not attempted." : " " + scopedLease.Release.RecoveryGuidance), state);
                     bool Commit(Func<bool> sameTarget)
                     {
                         lock (_lifetimeGate)

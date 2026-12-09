@@ -352,14 +352,16 @@ internal static class NativeForeground
     internal static int Exchange(NativeUiFallbackLaunch launch, JsonObject request, Action<JsonObject> send, Func<JsonObject?> readCommit)
     {
         var scoped = request.ContainsKey("selectedWindow");
-        if (request.Count != (scoped ? 6 : 5) || (string?)request["operation"] != Prepare || (string?)request["tool"] != Tool ||
+        if (request.Count != (scoped ? 7 : 5) || (string?)request["operation"] != Prepare || (string?)request["tool"] != Tool ||
             (long?)request["hwnd"] != launch.RootHwnd || (int?)request["processId"] != launch.ProcessId ||
             (string?)request["processIdentity"] != launch.ProcessIdentity) return 1;
         using var process = Process.GetProcessById(launch.ProcessId);
         _ = process.SafeHandle;
         var hwnd = new IntPtr(launch.RootHwnd);
         int[]? runtimeId = null;
-        if (scoped && (request["selectedWindow"] is not JsonObject window ||
+        uint thread = 0;
+        if (scoped && (request["selectedThreadId"] is not JsonValue threadId || !threadId.TryGetValue<uint>(out thread) || thread == 0 ||
+            request["selectedWindow"] is not JsonObject window ||
             !NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out var selectedHwnd, out runtimeId) || selectedHwnd != launch.RootHwnd)) return 1;
         var automation = scoped ? new Interop.UIAutomationClient.CUIAutomation8Class() : null;
         bool Holds()
@@ -368,9 +370,11 @@ internal static class NativeForeground
             if (process.HasExited || NativeUiFallbackDiscovery.ProcessIdentity(process.Id, process.StartTime.ToUniversalTime().Ticks) != launch.ProcessIdentity ||
                 Owner(hwnd) != launch.ProcessId || GetAncestor(hwnd, 2) != hwnd || !IsWindowVisible(hwnd)) return false;
             if (automation is null) return process.MainWindowHandle == hwnd;
+            if (GetWindowThreadProcessId(hwnd, out var beforePid) != thread || beforePid != launch.ProcessId) return false;
             var root = automation.ElementFromHandle(hwnd);
             return root.CurrentProcessId == launch.ProcessId && new IntPtr(root.CurrentNativeWindowHandle) == hwnd &&
-                runtimeId.AsSpan().SequenceEqual(root.GetRuntimeId()) && Owner(hwnd) == launch.ProcessId;
+                runtimeId.AsSpan().SequenceEqual(root.GetRuntimeId()) &&
+                GetWindowThreadProcessId(hwnd, out var afterPid) == thread && afterPid == launch.ProcessId;
         }
         if (!Holds()) { send(new JsonObject { ["status"] = "failed", ["message"] = "The owned foreground window is unavailable before dispatch." }); return 0; }
         var pin = new JsonObject { ["hwnd"] = launch.RootHwnd.ToString(CultureInfo.InvariantCulture), ["processId"] = launch.ProcessId, ["processIdentity"] = launch.ProcessIdentity };

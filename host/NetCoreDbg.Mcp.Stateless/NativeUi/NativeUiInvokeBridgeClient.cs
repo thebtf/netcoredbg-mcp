@@ -93,7 +93,8 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
         var theme = (string?)request["tool"] == "ui_send_system_event";
         var tool = (string?)request["tool"];
         var textKeys = NativeTextKeys.IsTool(tool);
-        var keys = tool == NativeKeySequence.Tool || textKeys;
+        var scopedKeys = tool == NativeKeySequence.Tool;
+        var keys = scopedKeys || textKeys;
         var selectorClick = tool == NativeSelectorClickWire.Tool && (string?)request["operation"] == NativeSelectorClickWire.Prepare;
         var physical = NativePhysicalClick.IsTool(tool);
         var windowPreparationApproved = false;
@@ -110,7 +111,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                     : windowPreparationApproved
                         ? "Window preparation was requested; the window may already have been restored or activated. " + message : message
             };
-            if (physical) reply["status"] = "failed";
+            if (physical || scopedKeys) reply["status"] = "failed";
             return reply;
         }
         if (Interlocked.Exchange(ref _started, 1) != 0) return Failed("This window operation was already used.");
@@ -155,7 +156,10 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
                 return Failed(beforeError);
             var foreground = (string?)request["operation"] == NativeForeground.Prepare;
             var control = focus || scroll || keys;
-            if (ready.Count != (control || physical || selectorClick ? 3 : 2) ||
+            if (scopedKeys && ((string?)ready["status"] != "ready" || ready[ScopedKeyGrammar.CapabilityField] is not JsonValue capability ||
+                !capability.TryGetValue<string>(out var version) || version != ScopedKeyGrammar.GuardedReleaseDebt))
+                return Failed("The configured scoped key helper lacks guarded release support and was refused before dispatch.");
+            if (ready.Count != (scopedKeys ? 4 : control || physical || selectorClick ? 3 : 2) ||
                 selectorClick && !NativeSelectorClickWire.MatchesPrepared(request, ready["ownedClick"]) ||
                 physical && !NativePhysicalClick.MatchesPrepared(request, ready) || control && (ready["elementRuntimeId"] is not JsonArray { Count: >= 1 and <= 64 } ids ||
                 ids.Any(e => e is not JsonValue v || !v.TryGetValue<int>(out _))) || (string?)ready["status"] != "ready" || ready["window"] is not JsonObject window ||
@@ -166,6 +170,7 @@ internal sealed partial class NativeUiInvokeBridgeClient : IAsyncDisposable
             commitStarted = true;
             var decision = new JsonObject { ["operation"] = foreground ? NativeForeground.Commit : "commit_window_state", ["window"] = window.DeepClone() };
             if (control) decision["elementRuntimeId"] = ready["elementRuntimeId"]!.DeepClone();
+            if (scopedKeys) decision[ScopedKeyGrammar.CapabilityField] = ScopedKeyGrammar.GuardedReleaseDebt;
             if (selectorClick) decision["ownedClick"] = ready["ownedClick"]!.DeepClone();
             if (physical)
             {

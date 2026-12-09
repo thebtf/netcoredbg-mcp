@@ -21,7 +21,7 @@ internal static partial class Program
 
         private ScopedKeyLease? _scopedKeyLease;
 
-        private bool ScopedKeyOwnerBlocksExpiry(string sessionId, string? caller, string operation, out bool recover)
+        private bool ScopedKeyExpiryRequiresTerminalReceiver(string sessionId, string? caller, string operation, out bool recover)
         {
             lock (_lifetimeGate)
             {
@@ -39,7 +39,7 @@ internal static partial class Program
             lease.Dispose();
         }
 
-        private NativeHeldModifiers.Retirement RetireScopedKeysUnderLifetimeGate()
+        private NativeHeldModifiers.Retirement RetireScopedKeysUnderLifetimeGate(bool terminalOnly)
         {
             if (_scopedKeyLease is not { } lease) return default;
             if (!lease.Scope.TryEnter())
@@ -47,7 +47,10 @@ internal static partial class Program
             try
             {
                 var settled = lease.Binding.TryClearRetainedUiHelper();
-                var retired = lease.Release.Retire(settled, settled && lease.Recipient?.Foreground.Gone() == true);
+                var terminal = settled && lease.Recipient?.Foreground.Gone() == true;
+                if (terminalOnly && !terminal)
+                    return new(new("The original scoped key receiver has not been proven gone.", true), null);
+                var retired = lease.Release.Retire(settled, terminal);
                 if (retired.Blocker is null) ClearScopedKeyLease(lease);
                 return retired;
             }
@@ -61,7 +64,7 @@ internal static partial class Program
             lock (_lifetimeGate)
             {
                 if (!current()) return LegacyError("The selected window is no longer observable.", state);
-                if (_scopedKeyLease is { } pending) return LegacyUncertainError(pending.Release.Pending, state);
+                if (_scopedKeyLease is { } pending) return LegacyUncertainError(pending.Release.Pending + " " + pending.Release.RecoveryGuidance, state);
                 _scopedKeyLease = lease = new(scope, binding);
             }
             var reply = await binding.KeySequenceAsync(sequence, scope.WindowExplicitlySelected ? scope.Window : null,

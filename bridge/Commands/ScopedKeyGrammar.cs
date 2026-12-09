@@ -2,6 +2,9 @@ namespace FlaUIBridge.Commands;
 
 internal static class ScopedKeyGrammar
 {
+    internal const string CapabilityField = "scopedKeyCapability";
+    internal const string GuardedReleaseDebt = "guarded-release-debt-v1";
+
     internal static readonly IReadOnlyDictionary<string, ushort> Special = new Dictionary<string, ushort>(StringComparer.OrdinalIgnoreCase)
     {
         ["ENTER"] = 0x0D, ["RETURN"] = 0x0D, ["TAB"] = 0x09,
