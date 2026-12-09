@@ -78,10 +78,12 @@ def test_range_replay_requires_the_original_reply_and_actual_receiver(defect):
             replay_range(calls, receiver)
 
 
-@pytest.mark.parametrize("defect", [None, "early-decoy", "missing-terminal", "cloned-terminal", "realized-after-last-read"])
+@pytest.mark.parametrize("defect", [None, "early-decoy", "missing-terminal", "cloned-terminal", "realized-after-last-read",
+                                    "changed-selected-grid", "different-selected-item", "missing-selected-grid",
+                                    "virtual-target"])
 def test_final_grid_selection_requires_a_post_reply_sample_from_both_receivers(defect):
     from .native_grid_qualification import replay_grid_effects
-    from .native_grid_reads_consumer import ALPHA
+    from .native_grid_reads_consumer import ALPHA, SELECTED_GRID_ID
 
     def row(index):
         return {"rowIndex": index, "name": f"Virtual row {index}", "containerId": None, "containerMatchesItem": False}
@@ -89,16 +91,37 @@ def test_final_grid_selection_requires_a_post_reply_sample_from_both_receivers(d
     grid = {"automationId": "DiscoveryVirtualGrid", "rowCount": 160, "gridInstance": 1,
             "anchor": row(0), "target": row(120), "selectedRowNames": []}
     final = {**grid, "target": {**row(120), "containerId": 10, "containerMatchesItem": True}} if defect == "realized-after-last-read" else grid
+    selected = {"automationId": SELECTED_GRID_ID, "rowCount": 3, "selectedIndex": 0, "selectedCount": 1,
+                "selectedLabel": ALPHA, "selectedOriginalItem": True}
 
-    def sample(label, request, seq, state=grid):
-        return {"label": label, "nextRequest": request, "observation": {"seq": seq, "virtualGrid": state}}
+    def sample(label, request, seq, state=grid, selected_state=selected):
+        observation = {"seq": seq, "virtualGrid": state}
+        if selected_state is not None:
+            observation["selectedGrid"] = dict(selected_state)
+        return {"label": label, "nextRequest": request, "observation": observation}
 
+    if defect == "changed-selected-grid":
+        terminal = sample("after-final-selection", 20, 3, final, {**selected, "selectedIndex": -1,
+                                                                   "selectedCount": 0, "selectedLabel": None,
+                                                                   "selectedOriginalItem": False})
+    elif defect == "different-selected-item":
+        terminal = sample("after-final-selection", 20, 3, final, {**selected, "selectedOriginalItem": False})
+    elif defect == "missing-selected-grid":
+        terminal = sample("after-final-selection", 20, 3, final, None)
+    else:
+        terminal = sample("after-final-selection", 20, 2 if defect == "cloned-terminal" else 3, final)
     owned = [sample("before-grid-reads", 5, 1), sample("after-grid-reads", 19, 2)]
     if defect != "missing-terminal":
-        owned.append(sample("after-final-selection", 20, 2 if defect == "cloned-terminal" else 3, final))
-    foreign = [sample("before-grid-reads", 5, 1), sample("after-grid-reads", 5 if defect == "early-decoy" else 20, 2)]
-    arguments = {"action": "selected_rows"}
+        owned.append(terminal)
+    foreign = [{"label": label, "nextRequest": request,
+                "observation": {"seq": seq, "sampledSeq": seq, "virtualGrid": grid}}
+               for seq, (label, request) in enumerate((("before-grid-reads", 5),
+                                                       ("after-grid-reads", 5 if defect == "early-decoy" else 20)), 1)]
+    arguments = {"action": "selected_rows", "automation_id": SELECTED_GRID_ID, "name": SELECTED_GRID_ID,
+                 "root_id": "ScopedRoot", "columns": ["Label"]}
     calls = original_request(11, arguments) | original_request(19, arguments)
+    if defect == "virtual-target":
+        calls[19]["request"]["params"]["arguments"]["automation_id"] = "DiscoveryVirtualGrid"
     for request in calls.values():
         request["response"]["result"]["structuredContent"] = {
             "status": "PASS", "requested_action": "selected_rows", "canonical_action": "selected_rows",
@@ -108,8 +131,76 @@ def test_final_grid_selection_requires_a_post_reply_sample_from_both_receivers(d
     if defect is None:
         replay_grid_effects("reads", calls, owned, foreign)
     else:
-        with pytest.raises(ValueError, match="bracket|changed selection or realization"):
+        with pytest.raises(ValueError, match="bracket|changed|preselected"):
             replay_grid_effects("reads", calls, owned, foreign)
+
+
+@pytest.mark.parametrize("defect", [None, "cloned-terminal", "reused-before", "missing-terminal"])
+def test_prepared_range_owner_witnesses_must_be_fresh_receiver_samples(defect):
+    from .native_grid_qualification import replay_grid_effects
+
+    def row(index):
+        return {"rowIndex": index, "name": f"Virtual row {index}", "containerId": None, "containerMatchesItem": False}
+
+    names = ["Virtual row 1", "Virtual row 2"]
+
+    def grid(selected):
+        return {"automationId": "DiscoveryVirtualGrid", "rowCount": 160, "gridInstance": 1,
+                "anchor": row(0), "target": row(120), "selectedRowNames": selected}
+
+    owned = [{"label": label, "nextRequest": request, "observation": {"seq": seq, "virtualGrid": grid(selected)}}
+             for label, request, seq, selected in (
+                 ("range:before", 5, 1, []), ("range:after", 6, 2, names),
+                 ("range:out-of-viewport", 7, 3, names))]
+    if defect == "cloned-terminal":
+        owned[2]["observation"] = dict(owned[1]["observation"])
+    elif defect == "reused-before":
+        owned[2]["observation"] = dict(owned[0]["observation"])
+    elif defect == "missing-terminal":
+        owned.pop()
+    foreign = [{"label": label, "nextRequest": request,
+                "observation": {"seq": seq, "sampledSeq": seq, "virtualGrid": grid([])}}
+               for seq, (label, request) in enumerate((("range:foreign-before", 5), ("range:foreign-after", 6),
+                                                       ("range:foreign-terminal", 7)), 1)]
+    args = {"action": "select_range", "automation_id": "DiscoveryVirtualGrid"}
+    calls = original_request(5, args) | original_request(6, args)
+    kind = {"requested_action": "select_range", "canonical_action": "select_range"}
+    calls[5]["response"]["result"]["structuredContent"] = {**kind, "status": "PASS", "confirmed_selection": True,
+        "observed_selected_indices": [1, 2], "selected_rows": [{"cells": {"Name": name}} for name in names]}
+    calls[6]["response"]["result"]["structuredContent"] = {**kind, "status": "AMBIGUOUS", "selection_mutated": False}
+    if defect is None:
+        replay_grid_effects("range", calls, owned, foreign)
+    else:
+        with pytest.raises(ValueError, match="bracket|freshly"):
+            replay_grid_effects("range", calls, owned, foreign)
+
+
+@pytest.mark.parametrize("defect", [None, "stale-acknowledgement", "missing-acknowledgement", "early-bracket"])
+def test_grid_decoy_samples_must_be_acknowledged(defect):
+    from .native_grid_qualification import replay_grid_effects
+
+    grid = {"automationId": "DiscoveryVirtualGrid", "rowCount": 160, "gridInstance": 1, "selectedRowNames": [],
+            "anchor": {"rowIndex": 0, "name": "Virtual row 0", "containerId": None, "containerMatchesItem": False},
+            "target": {"rowIndex": 120, "name": "Virtual row 120", "containerId": None, "containerMatchesItem": False}}
+
+    def brackets():
+        return [{"label": label, "nextRequest": request,
+                 "observation": {"seq": seq, "sampledSeq": seq, "virtualGrid": grid}}
+                for seq, (label, request) in enumerate((("options:before", 5), ("options:after", 9)), 1)]
+
+    decoy = brackets()
+    owned = brackets()
+    if defect == "stale-acknowledgement":
+        decoy[1]["observation"]["sampledSeq"] = decoy[0]["observation"]["sampledSeq"]
+    elif defect == "missing-acknowledgement":
+        decoy[1]["observation"].pop("sampledSeq")
+    elif defect == "early-bracket":
+        decoy[1]["nextRequest"] = 5
+    if defect is None:
+        replay_grid_effects("options", {}, owned, decoy)
+    else:
+        with pytest.raises(ValueError, match="acknowledge|bracket"):
+            replay_grid_effects("options", {}, owned, decoy)
 
 
 @pytest.mark.parametrize("when", [5, 9])
@@ -121,7 +212,8 @@ def test_grid_options_decoy_brackets_end_after_the_four_requests(when):
                        "containerMatchesItem": False} for label, index in (("anchor", 0), ("target", 120))}}
 
     def brackets(after):
-        return [{"label": label, "nextRequest": request, "observation": {"seq": seq, "virtualGrid": grid}}
+        return [{"label": label, "nextRequest": request,
+                 "observation": {"seq": seq, "sampledSeq": seq, "virtualGrid": grid}}
                 for seq, (label, request) in enumerate((("options:before", 5), ("options:after", after)), 1)]
 
     if when == 9:

@@ -59,6 +59,8 @@ internal sealed class DiscoveryScene
     private SnapshotScene? _snapshotScene;
     private readonly bool _virtualGridEnabled;
     private VirtualGridScene? _virtualGrid;
+    private DataGrid? _selectedGrid;
+    private object? _originalSelectedGridRow;
     private readonly FocusSceneState? _focus;
     private readonly ThemeScene? _theme;
 
@@ -205,7 +207,9 @@ internal sealed class DiscoveryScene
             // NCD-028: the released ui_query(fields=["selection"]) route reads a
             // DataGrid's own selected rows, so the opt-in main window owns one grid
             // whose row is selected when the scene is built and one that never is.
-            content.Children.Add(CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0));
+            _selectedGrid = CreateDiscoveryGrid(SelectedGridAutomationId, selectedIndex: 0);
+            _originalSelectedGridRow = _selectedGrid.Items[0];
+            content.Children.Add(_selectedGrid);
             content.Children.Add(CreateDiscoveryGrid(EmptyGridAutomationId, selectedIndex: -1));
             _theme?.Add(content);
         }
@@ -924,6 +928,19 @@ internal sealed class DiscoveryScene
         if (_virtualGrid is not null)
         {
             observation["virtualGrid"] = _virtualGrid.Observe();
+            if (_selectedGrid is { } selectedGrid)
+            {
+                var row = selectedGrid.SelectedItem as DiscoveryGridRow;
+                observation["selectedGrid"] = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["automationId"] = AutomationProperties.GetAutomationId(selectedGrid),
+                    ["rowCount"] = selectedGrid.Items.Count,
+                    ["selectedIndex"] = selectedGrid.SelectedIndex,
+                    ["selectedCount"] = selectedGrid.SelectedItems.Count,
+                    ["selectedLabel"] = row?.Label,
+                    ["selectedOriginalItem"] = row is not null && ReferenceEquals(row, _originalSelectedGridRow),
+                };
+            }
             if (_virtualGrid.Replacement is { } replacement)
                 observation["virtualGridReplacement"] = replacement.DeepClone();
             if (_virtualGrid.LaterRowReplacement is { } laterRow)
