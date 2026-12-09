@@ -93,12 +93,141 @@ def test_column_profile_cannot_be_covered_by_a_row_only_action():
         arguments["column"] = column
 
 
+@pytest.mark.parametrize("kind", ["open", "save"])
+@pytest.mark.parametrize("outcome", ["preserved", "wrong-prefilled-path", "refused-without-effect",
+                                     "wrong-recipient", "wrong-file", "unknown"])
+def test_released_dialog_requires_current_observed_effect(kind, outcome):
+    from .native_file_dialog_consumer import FILES, released_submission
+
+    file, marker_key, marker = FILES[kind]
+    path = rf"C:\scratch\{file}"
+    before = dict(pid=1, processStartTicks="100", ownerHandle="10", dialogHandle="11", generation=1,
+                  openSeq=1, seq=1, title="Discovery File Dialog", role="main", kind=kind, phase="open",
+                  dialogVisible=True, expectedPath=path, editStateHash="a" * 64, fileOkCount=0,
+                  acceptedPath=None, dialogResult=None)
+    foreign = {**before, "pid": 2, "role": "decoy", "ownerHandle": "20", "dialogHandle": "21"}
+    after = {**before, "seq": 2, "phase": "closed", "dialogVisible": False, "dialogDestroyed": True,
+             "dialogResult": True, "fileOkCount": 1, "outcome": "accepted", "returnedPath": path,
+             "acceptedPath": path, marker_key: marker}
+    foreign_after = {**foreign, "seq": 2}
+    body = {"completed": True, "path": path}
+    if outcome in ("wrong-prefilled-path", "wrong-file"):
+        name = "not-the-requested-file.txt" if outcome == "wrong-prefilled-path" else "unrelated.txt"
+        after.update(outcome="rejected", returnedPath=rf"C:\scratch\{name}", acceptedPath=None,
+                     markerRead=None, markerWritten=None)
+    elif outcome in ("refused-without-effect", "unknown"):
+        after = {**before, "seq": 2}
+        error = "Could not enter file path." if outcome == "refused-without-effect" else "Do not automatically retry."
+        body = {"error": error}
+    elif outcome == "wrong-recipient":
+        foreign_after["fileOkCount"] = 1
+    args = {"path": path, **({"accept_button": "Save"} if kind == "save" else {})}
+    answer = Call("ui_file_dialog", args, {"id": 6}, {"result": {"structuredContent": body}})
+    if outcome in ("wrong-recipient", "wrong-file", "unknown"):
+        with pytest.raises(ValueError):
+            released_submission(kind, answer, before, after, foreign, foreign_after)
+    else:
+        assert released_submission(kind, answer, before, after, foreign, foreign_after) == outcome
+
+
+@pytest.mark.parametrize("defect", [None, "still-open", "foreign-submit", "wrong-terminal"])
+def test_released_completion_cannot_replace_the_closed_open_witness(defect):
+    from .native_file_dialog_consumer import released_closed
+
+    path = r"C:\scratch\dialog-open-input.txt"
+    opened = {"pid": 1, "processStartTicks": "100", "ownerHandle": "10", "dialogHandle": "11", "generation": 1,
+              "openSeq": 1, "seq": 1, "title": "Discovery File Dialog", "role": "main", "kind": "open",
+              "phase": "open", "dialogVisible": True, "expectedPath": path, "editStateHash": "a" * 64,
+              "fileOkCount": 0, "acceptedPath": None, "dialogResult": None}
+    closed = {**opened, "seq": 2, "closeSeq": 2, "phase": "closed", "dialogVisible": False,
+              "dialogDestroyed": True, "dialogResult": False, "outcome": "closed"}
+    terminal = {**closed, "seq": 3}
+    foreign = {**opened, "pid": 2, "role": "decoy", "ownerHandle": "20", "dialogHandle": "21"}
+    foreign_after = {**foreign, "seq": 2}
+    if defect == "still-open":
+        closed.update(dialogDestroyed=False, dialogVisible=True)
+    elif defect == "foreign-submit":
+        foreign_after["fileOkCount"] = 1
+    elif defect == "wrong-terminal":
+        terminal.update(dialogHandle="99")
+    answer = Call("ui_file_dialog", {"path": path}, {"id": 6}, {"result": {"structuredContent": {
+        "completed": True, "path": path}}})
+    if defect:
+        with pytest.raises(ValueError):
+            released_closed(answer, opened, closed, terminal, foreign, foreign_after)
+    else:
+        assert released_closed(answer, opened, closed, terminal, foreign, foreign_after) == "completion-without-effect"
+
+
 def test_same_action_for_a_different_logical_row_is_not_a_counterpart():
     requested = {"action": "right_click_row", "row_index": 1, "column": "Note"}
     installed = original_request(9, requested), [], {}
     released = original_request(6, {**requested, "row_index": 2}), [], {}
     with pytest.raises(ValueError, match="paired input for right_click_row mismatch"):
         paired("right_click_row", installed, released, (9,), (6,))
+
+
+@pytest.mark.parametrize("cleanup", [None, "forced"])
+def test_prepared_capture_does_not_launch_another_cell_without_natural_cleanup(tmp_path, monkeypatch, cleanup):
+    import asyncio
+
+    from . import native_grid_qualification as grid
+
+    launched = []
+
+    async def failed_cleanup(side, framework, paths, workspace, output, proof, **kwargs):
+        launched.append(side)
+        if cleanup:
+            retired = {"pid": 1, "exit_code": 0, "forced": False, "remaining_observed_processes": 0}
+            save(output / f"{framework}-{side}-processes.json", {"peer": retired, "decoy": {**retired, "forced": True}})
+
+    monkeypatch.setattr(grid, "capture_side", failed_cleanup)
+    with pytest.raises(ValueError, match="cleanup unconfirmed"):
+        asyncio.run(grid.capture(tmp_path / "evidence", tmp_path / "work", {}, (), (), prepared=True))
+    assert launched == ["reference"]
+
+
+@pytest.mark.parametrize("change", [None, "host", "debugger", "receiver", "decoy", "birth"])
+def test_prepared_cell_requires_exact_apphosts_and_original_incarnations(tmp_path, change):
+    from .native_grid_qualification import require_prepared_cell
+
+    stamp = {"installedHost": r"C:\run\primary\NetCoreDbg.Mcp.Stateless.exe",
+             "installedBridge": r"C:\run\primary\bridge\FlaUIBridge.exe",
+             "fixture": r"C:\run\fixture\ProviderAttachFixture.dll",
+             "fixtureApphost": r"C:\run\fixture\ProviderAttachFixture.exe",
+             "fixtureRuntime": r"C:\run\runtime\dotnet.exe",
+             "stockDebugger": r"C:\run\stock\netcoredbg.exe"}
+    peer = {"pid": 1, "images": [stamp["installedBridge"], stamp["stockDebugger"]], "inventory": [
+        {"pid": 1, "imagePath": stamp["installedHost"]},
+        {"pid": 2, "parent": 1, "imagePath": stamp["stockDebugger"]},
+        {"pid": 3, "parent": 2, "imagePath": stamp["fixtureRuntime"], "birth": 1.0}]}
+    decoy = {"pid": 4, "inventory": [{"pid": 4, "imagePath": stamp["fixtureApphost"], "birth": 2.0}]}
+    if change == "host":
+        peer["inventory"][0]["imagePath"] = r"C:\other\NetCoreDbg.Mcp.Stateless.exe"
+    elif change == "debugger":
+        peer["images"][1] = r"C:\other\netcoredbg.exe"
+    elif change == "receiver":
+        peer["inventory"][2]["imagePath"] = r"C:\other\dotnet.exe"
+    elif change == "decoy":
+        decoy["inventory"][0]["imagePath"] = r"C:\other\ProviderAttachFixture.exe"
+    elif change == "birth":
+        peer["inventory"][2]["birth"] = 0.5
+    prefix = "wpf-candidate"
+    save(tmp_path / (prefix + "-observation.json"), {"pid": 3, "processStartTicks": "621355968010000000"})
+    save(tmp_path / (prefix + "-decoy.json"), {"pid": 4, "processStartTicks": "621355968020000000"})
+    save(tmp_path / (prefix + "-setup.json"), {"mcpServers": {"netcoredbg": {"env": {"NETCOREDBG_PATH": stamp["stockDebugger"]}}}})
+    start = {"program": stamp["fixture"], "cwd": r"C:\run\fixture", "pre_build": False}
+    calls = original_request(3, start) | original_request(4, {}) | original_request(5, {})
+    for ident, tool, body in ((3, "start_debug", {"success": True}), (4, "get_debug_state", {"debuggeePid": 3}),
+                              (5, "stop_debug", {"success": True})):
+        calls[ident]["request"]["params"]["name"] = tool
+        calls[ident]["response"]["result"]["structuredContent"] = body
+    args = (tmp_path, prefix, stamp, "candidate", calls, {"peer": peer, "decoy": decoy}, [], [])
+    if change:
+        with pytest.raises(ValueError, match="exact bridge and stock debugger|wrong installed process image"):
+            require_prepared_cell(*args)
+    else:
+        require_prepared_cell(*args)
 
 
 @pytest.mark.parametrize("changed", ["sourceSha", "packageSha256"])

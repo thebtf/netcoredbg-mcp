@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import secrets
@@ -23,8 +24,10 @@ from .native_provider_evidence import original_tool_pairs
 from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import check_equal, encoded, frozen, identity, load, require, save, sha256, stream_sha256
 from .native_target_binding_consumer import require_runner
+from .native_ui_qualification_pair import CARD as PAIRED_CARD
+from .native_ui_qualification_pair import PLATFORM, PreparedPair, attachment_identity, staged_file
 from .native_window_discovery_consumer import Call, DecoyOracle, Recorder, call, require_fresh_pair, wait_for_phase, witness_log
-from .native_window_discovery_runner import capture_side, fixture_runtime
+from .native_window_discovery_runner import capture_side, exited_cleanly, fixture_runtime
 from .native_window_read_pair import drained
 
 CARD = "NCD-034"
@@ -32,6 +35,8 @@ TOOLS = ("ui_grid", "ui_realize_virtualized_item", "ui_file_dialog")
 CASES = ("AC-034-1", "AC-034-2")
 HEADER = ("card", "sourceSha", "platform", "packageSha256")
 CANDIDATE = ("realize", "reads", "options", "range", "rows", "leading", "reveal", "dialog", "stale")
+PAIRED_RAW = "raw/grid-dialog"
+REFERENCE_STAGES = tuple(stage for stage in CANDIDATE if stage != "stale") + ("closed",)
 # IDs and archive hashes identify the released *side* of these immutable captures.
 ORIGINALS = {
     "realize": ("15962919998", "43f70ed965d965a44e640968ca7fa17f94d20ddd0c9f6644fa678ca06782dbec", "owned-reads"),
@@ -198,8 +203,84 @@ def replay_range(calls, receiver):
             "out-of-viewport range caused a receiver effect")
 
 
-def install_cell(root, stamp, stage, side):
-    base = root / "raw" / stage
+def require_process(process, pid, image, *, birth_ticks=None, parents=None):
+    matches = [row for row in process["inventory"]
+               if row["pid"] == pid and PureWindowsPath(row["imagePath"]) == PureWindowsPath(image)]
+    if birth_ticks is not None:
+        ticks = int(birth_ticks) - 621355968000000000
+        matches = [row for row in matches
+                   if abs(round(row["birth"] * 10_000_000) - ticks) <= math.ceil(2 * math.ulp(row["birth"]) * 10_000_000)]
+    require(len(matches) == 1 and (parents is None or matches[0]["parent"] in parents),
+            "wrong installed process image, parent or receiver lifetime")
+
+
+def require_prepared_cell(base, prefix, stamp, side, calls, cleanup, receiver, decoy):
+    peer, foreign = cleanup["peer"], cleanup["decoy"]
+    host, bridge = ((stamp["installedHost"], stamp["installedBridge"]) if side == "candidate" else
+                    (stamp["referenceEntry"], stamp["referenceBridge"]))
+    require_process(peer, peer["pid"], host)
+    images = {PureWindowsPath(path) for path in peer["images"]}
+    require({PureWindowsPath(bridge), PureWindowsPath(stamp["stockDebugger"])} <= images,
+            "the installed peer did not execute its exact bridge and stock debugger")
+    if side == "candidate":
+        require(not any(path.name.lower().startswith(("python", "pypy")) for path in images),
+                "the native Grid peer executed Python")
+        setup = load(base / f"{prefix}-setup.json")["mcpServers"]["netcoredbg"]
+        require(setup["env"]["NETCOREDBG_PATH"] == stamp["stockDebugger"], "native Grid setup used another debugger")
+    final = load(base / f"{prefix}-observation.json")
+    foreign_final = load(base / f"{prefix}-decoy.json")
+    debugger_pids = {row["pid"] for row in peer["inventory"]
+                     if PureWindowsPath(row["imagePath"]) == PureWindowsPath(stamp["stockDebugger"])}
+    require(foreign_final["pid"] == foreign["pid"] and final["pid"] != foreign["pid"],
+            "Grid receiver and decoy do not have distinct owned lifetimes")
+    observed = [(row["pid"], row["processStartTicks"]) for row in (final, *(sample["observation"] for sample in receiver))]
+    for pid, birth in set(observed):
+        require_process(peer, pid, stamp["fixtureRuntime"], birth_ticks=birth, parents=debugger_pids)
+    for sample in (foreign_final, *(row["observation"] for row in decoy)):
+        require(sample["pid"] == foreign["pid"], "Grid decoy witness belongs to another process")
+        require_process(foreign, sample["pid"], stamp["fixtureApphost"], birth_ticks=sample["processStartTicks"])
+    lifetimes = []
+    for ident, pair in calls.items():
+        name = pair["request"]["params"]["name"]
+        if name == "start_debug":
+            start = as_call(pair)
+            require(not start.error and start.body.get("success") is True
+                    and start.arguments["program"] == stamp["fixture"]
+                    and start.arguments["cwd"] == str(PureWindowsPath(stamp["fixture"]).parent)
+                    and start.arguments["pre_build"] is False and (not lifetimes or lifetimes[-1][2] is not None),
+                    "Grid launch did not select the exact prepared fixture")
+            lifetimes.append([ident, None, None])
+        elif name == "get_debug_state":
+            answer = as_call(pair)
+            pid = answer.body.get("debuggeePid")
+            require(lifetimes and not answer.error and type(pid) is int and lifetimes[-1][2] is None
+                    and lifetimes[-1][1] in (None, pid), "Grid debug state did not attest the original receiver")
+            lifetimes[-1][1] = pid
+        elif name == "stop_debug":
+            stop = as_call(pair)
+            require(lifetimes and lifetimes[-1][1] is not None and lifetimes[-1][2] is None
+                    and not stop.error and stop.body.get("success") is True, "original Grid receiver did not stop")
+            lifetimes[-1][2] = ident
+    require(len(lifetimes) == len(set(observed)) and {pid for _, pid, _ in lifetimes} == {pid for pid, _ in observed}
+            and all(stop is not None for _, _, stop in lifetimes), "missing original Grid receiver lifetime")
+    for sample in receiver:
+        ident = sample.get("nextRequest")
+        if ident is not None:
+            require(any(start < ident <= stop and pid == sample["observation"]["pid"] for start, pid, stop in lifetimes),
+                    "Grid witness was not recorded in its original receiver lifetime")
+
+
+def require_prepared_pipes(pipes, bridge):
+    require(pipes, "no original packaged helper cleanup")
+    for name, pipe in pipes.items():
+        process = pipe["process"]
+        require(exited_cleanly(process) and process["pid"] == pipe["pipeServerPid"] == pipe["launchedPid"],
+                f"{name}: packaged helper cleanup or origin was not confirmed")
+        require_process(process, process["pid"], bridge)
+
+
+def install_cell(root, stamp, stage, side, *, prepared=False):
+    base = root / (PAIRED_RAW if prepared else "raw") / stage
     prefix = f"wpf-{side}"
     files = {kind: base / (prefix + suffix) for kind, suffix in (
         ("wire", "-wire.json"), ("receiver", "-fixture-witnesses.jsonl"),
@@ -219,32 +300,146 @@ def install_cell(root, stamp, stage, side):
     if stage == "stale":
         ledger = base / "stale-range-evidence.json"
         files.update(receiver=ledger, decoy=ledger)
-        replay_stale(load(ledger))
+        trace = load(ledger)
+        replay_stale(trace)
+        if prepared:
+            require_prepared_pipes(trace["pipes"], stamp["installedBridge"])
         receiver, decoy = [], []
+        if prepared:
+            receiver = [*trace["owned"].values(), *trace["laterRowReplacement"]["owned"].values()]
+            decoy = list(trace["decoy"].values())
     else:
         receiver, decoy = journal(files["receiver"]), journal(files["decoy"])
-    if stage == "dialog":
+    if stage == "dialog" and side == "candidate":
         owner_change = base / f"{prefix}-file-dialog-owner-change-witnesses.jsonl"
         files["ownerChange"] = owner_change
-        receiver += [row for row in journal(owner_change) if row["label"] != "main"] + decoy
+        receiver += [row for row in journal(owner_change) if row["label"] != "main"]
+        if prepared:
+            files["dialogPipe"] = base / f"{prefix}-file-dialog-pipe.json"
+            require_prepared_pipes(load(files["dialogPipe"]), stamp["installedBridge"])
+    facts = {}
     if stage in ("leading", "reveal"):
-        trace = load(base / f"{prefix}-grid-gestures.json")
-        remaining = stage == "reveal"
-        schema = "grid-row-gestures/reveal-v2" if remaining else "grid-row-gestures/leading-v1"
+        gesture_trace = base / f"{prefix}-grid-gestures.json"
+        trace = load(gesture_trace)
+        remaining = stage == "reveal" and side == "candidate"
+        schema = ("grid-row-gestures/reveal-v2" if remaining else
+                  "grid-row-gestures/leading-v1" if stage == "leading" else "grid-row-gestures/v2")
         require(trace["side"] == side and trace["schema"] == schema, "wrong exact Grid gesture slice")
         gesture.replay_public(frames, receiver, trace, decoy=decoy, remaining=remaining)
         if remaining:
             gesture.replay_controls(frames, receiver, trace, decoy=decoy, remaining=True)
         gesture.replay_decoy(receiver, decoy, trace["nonce"])
+        if prepared:
+            files["gesture"] = gesture_trace
+            if remaining:
+                require_prepared_pipes(trace["pipes"], stamp["installedBridge"])
+            elif side == "reference":
+                facts["outcomes"] = released_gestures(stage, frames, receiver, trace)
         if remaining:
             cancelled = trace["cancelRequestId"]
             frames = [frame for frame in frames if json.loads(frame["text"]).get("id") != cancelled]
     if stage == "reads":
         reads.replay_aliases(frames, 5)
     calls = original_tool_pairs(frames)
-    if stage == "range" and side == "candidate":
+    if stage == "range" and (side == "candidate" or prepared):
         replay_range(calls, receiver)
-    return calls, receiver, {"files": {kind: file.relative_to(root).as_posix() for kind, file in files.items()}}
+    if prepared:
+        files.update(identity=base / "identity.json", receiverProcess=base / f"{prefix}-observation.json",
+                     decoyProcess=base / f"{prefix}-decoy.json")
+        require_prepared_cell(base, prefix, stamp, side, calls, cleanup, receiver, decoy)
+        if stage in ("realize", "reads", "options", "range", "rows"):
+            replay_grid_effects(stage, calls, receiver, decoy)
+    if stage in ("dialog", "closed"):
+        receiver += decoy
+    return calls, receiver, {"files": {kind: file.relative_to(root).as_posix() for kind, file in files.items()}, **facts}
+
+
+def replay_grid_effects(stage, calls, receiver, decoy):
+    foreign = [row["observation"] for row in decoy]
+    decoy_grid = realize.grid_sample(foreign[0])
+    require(len(foreign) >= 2 and all(a["seq"] < b["seq"] for a, b in zip(foreign, foreign[1:]))
+            and all(realize.grid_sample(row) == decoy_grid for row in foreign), "the independent decoy Grid changed")
+
+    def sample(label, request):
+        witness, = (row for row in receiver if row["label"] == label)
+        require(witness["nextRequest"] == request, f"{label}: missing original Grid request bracket")
+        return realize.grid_sample(witness["observation"])
+
+    if stage == "realize":
+        before = sample("before-realization", 5)
+        after = sample("after-realization", 6)
+        first, lookup, repeat, missing, unsupported = (as_call(calls[i]) for i in range(5, 10))
+        realize.require_realization(before, after, first.body, realize.find_facts(lookup))
+        require(not first.error and not repeat.error and repeat.body.get("realized") is True
+                and repeat.body.get("element_id") == first.body["element_id"] and repeat.arguments == first.arguments
+                and sample("after-repeat", 8) == after, "repeat changed the realized receiver")
+        for label, reply, reason in (("missing", missing, "item not found"),
+                                     ("unsupported", unsupported, "container does not support ItemContainerPattern")):
+            require(not reply.error and reply.body == {"realized": False, "reason": reason}
+                    and sample("after-" + label, reply.request["id"] + 1) == after,
+                    "a realization refusal changed the owned receiver")
+    elif stage == "reads":
+        last, = (row["nextRequest"] for row in receiver if row["label"] == "after-grid-reads")
+        before, after = sample("before-grid-reads", 5), sample("after-grid-reads", last)
+        require(before == after and before["target"]["containerId"] is None,
+                "Grid reads changed selection or realization")
+        last_rows = reads.selected_row(reads.action_body(as_call(calls[last]), "selected_rows", "selected_rows"))
+        first_rows = reads.selected_row(reads.action_body(as_call(calls[11]), "selected_rows", "selected_rows"))
+        check_equal(last_rows, first_rows, "the original Grid selection after the read journey")
+    elif stage == "options":
+        require(sample("options:before", 5) == sample("options:after", 9), "snapshot options moved the owned Grid")
+    elif stage == "rows":
+        before, picked, shown, refused, final = (sample(label, ident) for label, ident in (
+            ("rows:before", 5), ("select-key:after", 6), ("ensure-visible:after", 7),
+            ("select-conflict:after", 8), ("select-offscreen:after", 9),
+        ))
+        row_actions.witnessed(2, picked, reads.action_body(as_call(calls[5]), "select_row", "select_row"), select=True)
+        row_actions.witnessed(120, shown, reads.action_body(as_call(calls[6]), "ensure_visible", "ensure_visible"), select=False)
+        row_actions.require_conflicting_row_refusal(shown, refused,
+            reads.action_body(as_call(calls[7]), "select_row", "select_row", "BLOCKED"),
+            {"row_index": 0, "row_key": "Virtual row 120"})
+        selected = reads.action_body(as_call(calls[8]), "select_row", "select_row")
+        row_actions.witnessed(0, final, selected, select=True)
+        row_actions.witnessed(0, final, selected["ensure_visible_result"], select=False)
+        require(not before["selectedRowNames"] and before["target"]["containerId"] is None
+                and shown["target"]["visibleInViewport"] and shown["anchor"]["containerId"] is None
+                and shown["selectedRowNames"] == picked["selectedRowNames"]
+                and shown["selectionChanges"] == picked["selectionChanges"]
+                and final["anchor"]["visibleInViewport"] and final["selectionChanges"] == refused["selectionChanges"] + 1,
+                "the real receiver did not realize and select the requested rows in order")
+
+
+def released_gestures(stage, frames, receiver, trace):
+    outcomes = {}
+    nonce = trace["nonce"]
+    for action, result in trace["public"].items():
+        if result["delivery"] and result["reportedSuccess"] and result["resultIssue"] is None:
+            outcomes[action] = "preserved"
+            continue
+        require(action == "click_row" and stage == "leading",
+                f"no recognized released recipient difference for {action}")
+        ident = result["requestId"]
+        reply = gesture.original_gesture(frames, ident)
+        before, after = gesture.bracket(receiver, action, ident)
+        if reply.error:
+            dialog.require_released_refusal(reply)
+            gesture.require_no_effect(before, after, nonce)
+            outcomes[action] = "refused-without-effect"
+            continue
+        packets = gesture.pointer_effects(before, after, nonce)
+        downs = [event["detail"] for event in gesture.events(before, after) if event["kind"] == "down"]
+        target = gesture.row(before, 2)
+        require(result["reportedSuccess"] and result["resultIssue"] is None
+                and [packet["kind"] for packet in packets] == ["left-down", "left-up"]
+                and all(packet["signature"] == gesture.SIGNATURE
+                        and (packet["screenX"], packet["screenY"]) == (reply.body.get("x"), reply.body.get("y"))
+                        for packet in packets)
+                and len(downs) == 1 and downs[0]["row"] == target and downs[0]["cell"] is None
+                and downs[0]["button"] == "Left" and downs[0]["clickCount"] == 1,
+                "the released click did not prove the known row-only hit without a cell")
+        gesture.require_selection_same(before, after)
+        outcomes[action] = "row-only-hit-without-selection"
+    return outcomes
 
 
 def require_control_options(reply, baseline):
@@ -340,7 +535,7 @@ def require_dialog_refusal(samples, label, ident, answer):
     dialog.unchanged_refusal_receivers(before, after, foreign_before, foreign_after)
 
 
-def dialog_proof(native, baseline, closed):
+def dialog_proof(native, baseline, closed, *, prepared=False):
     ids = dialog_ids(native)
     samples = {sample["label"]: sample for sample in native[1]}
     require(len(samples) == len(native[1]), "ambiguous native dialog witnesses")
@@ -374,6 +569,33 @@ def dialog_proof(native, baseline, closed):
     dialog.unchanged_dialog(*dialog.samples(samples, "foreign:before", "foreign:after", closed_id))
     require({**retired, "seq": terminal["seq"]} == terminal and terminal["dialogDestroyed"] is True
             and terminal["fileOkCount"] == 0 and terminal["acceptedPath"] is None, "missing unchanged closed picker")
+    if prepared:
+        def releases(cell, labels):
+            samples = {row["label"]: row for row in cell[1]}
+            require(len(samples) == len(cell[1]), "ambiguous released dialog witnesses")
+            ids = {samples[label]["nextRequest"] - 1 for label in labels}
+            originals = {ident for ident, pair in cell[0].items() if as_call(pair).name == dialog.TOOL}
+            require(len(ids) == len(labels) and ids == originals, "released picker call was missing, reused or repeated")
+            return samples
+
+        require({ident for ident, pair in native[0].items() if as_call(pair).name == dialog.TOOL} == set(ids.values()),
+                "native picker call was missing or repeated")
+        counterparts = []
+        released = releases(baseline, ("open:after", "save:after"))
+        for case in ("open", "save"):
+            ref_id = released[case + ":after"]["nextRequest"] - 1
+            reply = as_call(baseline[0][ref_id])
+            before, after = dialog.samples(released, case + ":before", case + ":after", ref_id)
+            other_before, other_after = dialog.samples(released, case + ":decoy-before", case + ":decoy-after", ref_id)
+            outcome = dialog.released_submission(case, reply, before, after, other_before, other_after)
+            counterparts.append(paired(case, native, baseline, (ids[case + ":after"],), (ref_id,), result=outcome))
+        released = releases(closed, ("closed:after",))
+        ref_id = released["closed:after"]["nextRequest"] - 1
+        opened, retired = dialog.samples(released, "closed:opened", "closed:retired", ref_id, both_before=True)
+        other_before, other_after = dialog.samples(released, "closed:decoy-before", "closed:decoy-after", ref_id)
+        outcome = dialog.released_closed(as_call(closed[0][ref_id]), opened, retired,
+                                         released["closed:after"]["observation"], other_before, other_after)
+        return (*counterparts, paired("closed-dialog", native, closed, (closed_id,), (ref_id,), result=outcome))
     return (
         paired("open", native, baseline, (ids["open:after"],), (6,), result="wrong-prefilled-path"),
         paired("save", native, baseline, (ids["save:after"],), (7,), result="wrong-prefilled-path"),
@@ -381,13 +603,19 @@ def dialog_proof(native, baseline, closed):
     )
 
 
-def records(root, stamp):
-    actual = {stage: install_cell(root, stamp, stage, "candidate") for stage in CANDIDATE}
-    prior = {stage: from_original(root, stage, stamp) for stage in ORIGINALS}
-    prior["options"] = install_cell(root, stamp, "options", "reference")
-    candidate_aliases = reads.replay_aliases(load(root / "raw/reads/wpf-candidate-wire.json"), 5)
-    check_equal({key: facts for key, (facts, _) in candidate_aliases.items()},
-                prior["reads"][2]["aliases"], "Grid read and alias projections")
+def records(root, stamp, *, prepared=False):
+    actual = {stage: install_cell(root, stamp, stage, "candidate", prepared=prepared) for stage in CANDIDATE}
+    if prepared:
+        prior = {stage: install_cell(root, stamp, stage, "reference", prepared=True) for stage in REFERENCE_STAGES}
+        aliases = reads.replay_aliases(load(root / prior["reads"][2]["files"]["wire"]), 5)
+        reference_aliases = {key: facts for key, (facts, _) in aliases.items()}
+    else:
+        prior = {stage: from_original(root, stage, stamp) for stage in ORIGINALS}
+        prior["options"] = install_cell(root, stamp, "options", "reference")
+        reference_aliases = prior["reads"][2]["aliases"]
+    candidate_aliases = reads.replay_aliases(load(root / actual["reads"][2]["files"]["wire"]), 5)
+    check_equal({key: facts for key, (facts, _) in candidate_aliases.items()}, reference_aliases,
+                "Grid read and alias projections")
     native_reads, released_reads = actual["reads"], prior["reads"]
     grid = {name: paired(name, native_reads, released_reads, ids)
             for name, ids in READ_GROUPS.items() if name != "selected_rows"}
@@ -401,7 +629,8 @@ def records(root, stamp):
     for stage, cases in (("range", {"select_range": (5, 6)}), ("rows", {"select_row": (5, 7, 8), "ensure_visible": (6,)}),
                          ("leading", {"click_row": (5,), "right_click_row": (6,)}), ("reveal", {"double_click_row": (5,)})):
         for name, ids in cases.items():
-            grid[name] = paired(name, actual[stage], prior[stage], ids, (6,) if stage == "reveal" else None)
+            outcome = prior[stage][2].get("outcomes", {}).get(name, "preserved")
+            grid[name] = paired(name, actual[stage], prior[stage], ids, (6,) if stage == "reveal" else None, result=outcome)
     for side in (actual["options"], prior["options"]):
         require_control_options(as_call(side[0][6]), reads.action_body(as_call(side[0][5]), "snapshot", "snapshot"))
         rejected = as_call(side[0][7])
@@ -417,7 +646,7 @@ def records(root, stamp):
         witness = {row["label"]: row["observation"] for row in cell[1]}
         realize.require_realization(realize.grid_sample(witness["before-realization"]), realize.grid_sample(witness["after-realization"]),
             as_call(cell[0][5]).body, realize.find_facts(as_call(cell[0][6])))
-    positive = dialog_proof(actual["dialog"], prior["dialog"], prior["closed"])
+    positive = dialog_proof(actual["dialog"], prior["dialog"], prior["closed"], prepared=prepared)
     grid_proofs = list(grid.values())
     report = {
         CASES[0]: index_record(CASES[0], "The installed native package realized and found row 120, exercised all released Grid operations and aliases, and the original Open and Save receivers committed their exact requested paths.",
@@ -433,7 +662,7 @@ def records(root, stamp):
         "gesture-refusals": {"trace": "raw/reveal/wpf-candidate-grid-gestures.json", **actual["reveal"][2]},
         "dialog-refusals": {**actual["dialog"][2], "calls": refusals},
     })
-    stale_trace = load(root / "raw/stale/stale-range-evidence.json")
+    stale_trace = load(root / actual["stale"][2]["files"]["receiver"])
     require(stale_trace.get("internalTransportRefused") is True and stale_trace.get("ordinaryMcpSelected") is True
             and stale_trace["realizeReplacement"]["status"] == "passed" and "error" not in stale_trace,
             "stale controls did not complete")
@@ -459,7 +688,17 @@ def records(root, stamp):
                         if arg == "accept_button" else
                         "The owned fixture recorded the exact path via default Open and explicit Save. Frozen requests instead returned the prefilled path.")
             proofs = [positive[1]] if arg == "accept_button" else list(positive[:2])
+            if prepared:
+                observed = ("The original native receiver used explicit Save and wrote the exact file."
+                            if arg == "accept_button" else "The original native Open and Save receivers consumed the exact requested paths.")
+                if not arg:
+                    proofs.append(positive[2])
         report[key] = index_record(key, observed, proofs)
+    if prepared:
+        for key in ("tool:ui_grid", "tool:ui_realize_virtualized_item"):
+            report[key]["actual"]["stale-receiver"] = actual["stale"][2]
+        report["tool:ui_file_dialog"]["actual"]["dialog-refusals"] = {**actual["dialog"][2], "calls": refusals}
+        return {key: report[key] for key in profile_ids()}
     return report
 
 
@@ -493,9 +732,10 @@ def evidence(root, stamp, *, write):
     return receipt
 
 
-async def capture(root, workspace, stamp, paths, reference_paths):
-    for stage in (*CANDIDATE,):
-        output = root / "raw" / stage
+async def capture(root, workspace, stamp, paths, reference_paths, *, prepared=False):
+    stages = (*CANDIDATE, "closed") if prepared else CANDIDATE
+    for stage in stages:
+        output = root / (PAIRED_RAW if prepared else "raw") / stage
         output.mkdir(parents=True)
         save(output / "identity.json", stamp)
         decoy = realize.PROFILE
@@ -504,7 +744,7 @@ async def capture(root, workspace, stamp, paths, reference_paths):
             nonce = secrets.token_hex(16)
             decoy = {**gesture.SCENE, gesture.NONCE: nonce}
             journey = partial(gesture.journey, paths=paths, output=output, nonce=nonce, leading=stage == "leading", remaining=stage == "reveal")
-        elif stage == "dialog":
+        elif stage in ("dialog", "closed"):
             decoy = dialog.PROFILE
             journey = partial(dialog.journey, paths=paths, output=output)
         elif stage == "stale":
@@ -518,14 +758,73 @@ async def capture(root, workspace, stamp, paths, reference_paths):
             journey = {"realize": realize.journey, "reads": partial(reads.journey, include_viewport=True),
                        "options": added_options, "range": grid_range.journey, "rows": row_actions.journey}[stage]
         try:
-            peers = (("reference", reference_paths), ("candidate", paths)) if stage == "options" else (("candidate", paths),)
+            peers = []
+            if stage == "options" or (prepared and stage in REFERENCE_STAGES):
+                peers.append(("reference", reference_paths))
+            if stage in CANDIDATE:
+                peers.append(("candidate", paths))
             for side, cell in peers:
-                await capture_side(side, "wpf", cell, workspace / f"{stage}-{side}", output, {}, journey=journey,
-                                   tools=TOOLS, decoy_environment=decoy)
-                require(drained(load(output / f"wpf-{side}-processes.json")), f"{stage}/{side}: unclean retirement")
+                handler = journey
+                if prepared and side == "reference":
+                    if stage in ("leading", "reveal"):
+                        handler = partial(gesture.journey, paths=cell, output=output, nonce=nonce,
+                                          leading=stage == "leading", remaining=False)
+                    elif stage in ("dialog", "closed"):
+                        handler = partial(dialog.released_journey, closed=stage == "closed")
+                cleanup = output / f"wpf-{side}-processes.json"
+                try:
+                    await capture_side(side, "wpf", cell, workspace / f"{stage}-{side}", output, {}, journey=handler,
+                                       tools=TOOLS, decoy_environment=decoy)
+                finally:
+                    require(cleanup.is_file() and drained(load(cleanup)),
+                            f"{stage}/{side}: cleanup unconfirmed; no further fixture may start")
         finally:
             if trace is not None:
                 save(output / "stale-range-evidence.json", trace)
+
+
+def capture_prepared_grid_dialog(prepared: PreparedPair, debugger: Path, output: Path) -> dict:
+    """Capture and replay NCD-006 Grid, row realization and dialog tool groups on the prepared pair."""
+    stamp = {key: prepared.boundary[key] for key in
+             ("card", "sourceSha", "platform", "runnerImage", "runId", "attempt", "jobId")}
+    require((stamp["card"], stamp["platform"]) == (PAIRED_CARD, PLATFORM), "wrong prepared Grid qualification")
+    output = output.resolve()
+    require(output.is_relative_to(prepared.scratch) and output != prepared.scratch, "Grid evidence outside the run scratch")
+    primary = prepared.primary
+    attached = attachment_identity(primary.root, prepared.identity["members"])
+    require(primary.bridge is not None and attached["host"] == str(primary.host)
+            and attached["bridge"] == str(primary.bridge), "Grid candidate differs from the prepared primary")
+    wheel = staged_file(Path(prepared.wheel["path"]), prepared.scratch, "frozen wheel")
+    entry = staged_file(Path(prepared.wheel["entry"]), prepared.scratch, "released entry")
+    bridge = staged_file(Path(prepared.reference_bridge["path"]), prepared.scratch, "released bridge")
+    require(sha256(wheel) == prepared.wheel["sha256"] == DIGEST
+            and sha256(entry) == prepared.wheel["entrySha256"]
+            and sha256(bridge) == prepared.reference_bridge["sha256"], "released Grid inputs changed")
+    runtime = staged_file(prepared.fixture_runtime, prepared.scratch, "fixture runtime")
+    require(sha256(runtime) == prepared.record["fixtureRuntime"]["sha256"], "Grid fixture runtime changed")
+    fixture_info = prepared.fixtures["wpf"]
+    fixture = staged_file(Path(fixture_info["dll"]), prepared.scratch, "WPF fixture")
+    apphost = staged_file(fixture.with_suffix(".exe"), prepared.scratch, "WPF fixture apphost")
+    require(fixture.name == "ProviderAttachFixture.dll" and str(apphost) == fixture_info["exe"]
+            and sha256(fixture) == fixture_info["dllSha256"] and sha256(apphost) == fixture_info["exeSha256"],
+            "the prepared WPF Grid receiver changed")
+    debugger = staged_file(debugger, prepared.scratch, "stock debugger")
+    stamp.update(packageSha256=prepared.identity["packageSha256"], hostSha256=attached["hostSha256"],
+                 packageMembers=prepared.identity["members"], installedHost=str(primary.host), installedBridge=str(primary.bridge),
+                 referenceCommit=RELEASE, wheelSha256=DIGEST, referenceEntry=str(entry),
+                 referenceEntrySha256=prepared.wheel["entrySha256"], referenceBridge=str(bridge),
+                 referenceBridgeSha256=prepared.reference_bridge["sha256"], fixture=str(fixture), fixtureSha256=fixture_info["dllSha256"],
+                 fixtureApphost=str(apphost), fixtureApphostSha256=fixture_info["exeSha256"], fixtureRuntime=str(runtime),
+                 fixtureRuntimeSha256=prepared.record["fixtureRuntime"]["sha256"], stockDebugger=str(debugger),
+                 stockDebuggerSha256=sha256(debugger))
+    native = (fixture, primary.host, primary.bridge, debugger, runtime)
+    released = (fixture, entry, bridge, debugger, runtime)
+    asyncio.run(capture(output, prepared.work / "grid-dialog", stamp, native, released, prepared=True))
+    groups = {name: [] for name in TOOLS}
+    for key, record in records(output, stamp, prepared=True).items():
+        tool_name = key.removeprefix("tool:").partition("/")[0]
+        groups[tool_name].append({**record, "status": "PRODUCT_WORKS"})
+    return groups
 
 
 def main():
