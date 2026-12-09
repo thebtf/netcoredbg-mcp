@@ -1189,6 +1189,8 @@ internal static partial class Program
                     return LegacyError("Invalid muxSessionId.");
                 var muxId = mux?.GetValue<string>();
                 string? modifierCleanupWarning = null;
+                CallToolResult WithModifierWarning(CallToolResult result) => WithHeldModifierRetirementWarning(result, modifierCleanupWarning);
+                if (name is StopDebug or TerminateDebug) cancellationToken.ThrowIfCancellationRequested();
                 if (name is (StartDebug or AttachDebug) && _legacySessionId is not null)
                     return LegacyError("A debug session is already active; stop it before starting another.");
                 if (mutation && (_legacyStarting || _legacyStopping) &&
@@ -1205,18 +1207,23 @@ internal static partial class Program
                     lock (_lifetimeGate)
                         launchCleanupClosing = _legacySessionId is { } ownedSession
                             && _ownedSlots.TryGetValue(ownedSession, out var ownership) && ownership.Slot.IsClosing;
+                    var recoveringHeldModifiers = false;
                     if (!launchCleanupClosing && !_legacyAttachClosing && !(_legacyAttachSlot?.IsClosing ?? false) && _legacyHasOwner && _legacyOwner is not null && _legacyBreakpointSessionId != _legacySessionId
                         && _legacyCompositeEvaluations == 0 && Stopwatch.GetElapsedTime(_legacyOwnerActivity).TotalSeconds > timeout
                         && !_legacySmoke.HasOwnedDebuggerCleanup(_legacyOwner)
-                        && _legacySessionId is { } expiredId
-                        && (!_nativeSceneBindings.TryGetValue(expiredId, out var expiredBinding) || expiredBinding.TryClearRetainedUiHelper()))
+                        && _legacySessionId is { } expiredId)
                     {
-                        if (_slots.TryGetValue(expiredId, out var expiredSlot))
-                            _ = expiredSlot.RevokeStealthRestore();
-                        if (RetireLegacyWpfScope(out modifierCleanupWarning) is { } expiredModifiers)
-                            return HeldModifierRetirementRefused(expiredModifiers, LegacySnapshot().State);
-                        _legacyHasOwner = false;
-                        _legacyOwner = null;
+                        if (HeldModifierOwnerBlocksExpiry(expiredId, muxId, name, out recoveringHeldModifiers))
+                            return LegacyError("Debug session is owned by another agent.");
+                        if (!recoveringHeldModifiers && (!_nativeSceneBindings.TryGetValue(expiredId, out var expiredBinding) || expiredBinding.TryClearRetainedUiHelper()))
+                        {
+                            if (RetireLegacyWpfScope(out modifierCleanupWarning) is { } expiredModifiers)
+                                return HeldModifierRetirementRefused(expiredModifiers, LegacySnapshot().State);
+                            if (_slots.TryGetValue(expiredId, out var expiredSlot))
+                                _ = expiredSlot.RevokeStealthRestore();
+                            _legacyHasOwner = false;
+                            _legacyOwner = null;
+                        }
                     }
                     if (_legacyHasOwner && _legacyOwner != muxId && !(name is (DebuggeeActivity or VerifyDebugFreshness) && _legacyOwner is null))
                         return LegacyError("Debug session is owned by another agent.");
@@ -1225,7 +1232,8 @@ internal static partial class Program
                         _legacyHasOwner = true;
                         _legacyOwner = muxId;
                     }
-                    if (muxId is not null && _legacyHasOwner && _legacyOwner == muxId) _legacyOwnerActivity = Stopwatch.GetTimestamp();
+                    if (!recoveringHeldModifiers && muxId is not null && _legacyHasOwner && _legacyOwner == muxId)
+                        _legacyOwnerActivity = Stopwatch.GetTimestamp();
                 }
                 if (name is StartDebug or StopDebug or TerminateDebug or AttachDebug)
                 {
@@ -1299,6 +1307,8 @@ internal static partial class Program
                         return LegacyError("An owned local launch is required.", state);
                     }
                     LegacyWpfScope scope;
+                    var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
+                    if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
                     lock (_lifetimeGate)
                     {
                         if (_shutdownRequested) return LegacyError("The debug session is shutting down.", state);
@@ -1310,11 +1320,9 @@ internal static partial class Program
                                 return HeldModifierRetirementRefused(replacedModifiers, state);
                             Volatile.Write(ref _legacyWpfScope, scope = new LegacyWpfScope(id, muxId));
                         }
+                        if (!monitorRead && !scope.TryEnter())
+                            return LegacyError("Another window operation is in progress.", state);
                     }
-                    var monitorRead = name is "ui_monitor_wait" or "ui_monitor_poll";
-                    if (name == "ui_bring_to_front") cancellationToken.ThrowIfCancellationRequested();
-                    if (!monitorRead && !scope.TryEnter())
-                        return LegacyError("Another window operation is in progress.", state);
                     if (gridRead is not null && FlaUIBridge.Commands.NativeUiGridContract.TryGetWriteKind(gridRead, out _))
                     {
                         _legacyCompositeEvaluations++;
@@ -1333,19 +1341,21 @@ internal static partial class Program
                     return LegacyUncertainError("Attach cleanup is unconfirmed; only owner stop can re-enter it.", "unknown");
                 if (name == StopDebug)
                 {
+                    if (cancellationToken.IsCancellationRequested && modifierCleanupWarning is not null)
+                        return WithModifierWarning(LegacyError("Debugger stop was cancelled before dispatch."));
                     cancellationToken.ThrowIfCancellationRequested();
                     if (_legacySessionId is { } stoppingId && _slots.TryGetValue(stoppingId, out var stoppingSlot))
                         _ = stoppingSlot.RevokeStealthRestore();
                     var (smokeStop, requiresDebuggerDrain) = await DrainLegacySmokeUnderGateAsync(muxId).ConfigureAwait(false);
                     if (_legacySessionStopActive || (bool?)smokeStop?["graceful_stop_unconfirmed"] == true)
-                        return LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown");
+                        return WithModifierWarning(LegacyUncertainError("Runtime smoke debugger stop is unconfirmed. Do not repeat it automatically.", "unknown"));
                     smokeDrainPending = smokeStop?["final"]?.GetValue<bool>() == false;
                     if (smokeDrainPending && requiresDebuggerDrain)
-                        return LegacyError("The runtime smoke is still draining; debugger stop was not attempted.");
+                        return WithModifierWarning(LegacyError("The runtime smoke is still draining; debugger stop was not attempted."));
                 }
                 if (cleanupRequested)
                 {
-                    if (_legacyStarting || _legacyStopping) return LegacyError("A debug session transition is in progress.");
+                    if (_legacyStarting || _legacyStopping) return WithModifierWarning(LegacyError("A debug session transition is in progress."));
                     cleanupObservations = CaptureLegacyProcessEntries();
                     if (!cleanupForce) return LegacyProcessStatus(cleanupObservations);
                 }
@@ -2432,7 +2442,7 @@ internal static partial class Program
                             .Any(authority => !authority.IsLegacy || !StringComparer.Ordinal.Equals(authority.MuxId, muxId));
                     }
                     if (foreignRetained || (orphaned.Length > 0 && (!_legacyHasOwner || _legacyOwner != muxId)))
-                        return LegacyCleanupResult(cleanupObservations!, false, "Cleanup owner is unavailable or belongs to another agent.");
+                        return WithModifierWarning(LegacyCleanupResult(cleanupObservations!, false, "Cleanup owner is unavailable or belongs to another agent."));
                     _legacySessionStopActive = true;
                     _legacyGate.Release();
                     gateHeld = false;
@@ -2488,21 +2498,23 @@ internal static partial class Program
                         gateHeld = true;
                         _legacySessionStopActive = false;
                     }
-                    return smokeDrainPending
+                    return WithModifierWarning(smokeDrainPending
                         ? LegacyCleanupResult(cleanupObservations!, false, "Debugger cleanup finished; runtime smoke is still draining.")
-                        : LegacyCleanupResult(cleanupObservations!, true);
+                        : LegacyCleanupResult(cleanupObservations!, true));
                 }
                 if (name == StopDebug && _legacySessionId is null)
                 {
                     if (_legacyBreakpointSessionId is not null)
-                        return LegacyError("A breakpoint update is still settling.");
+                        return WithModifierWarning(LegacyError("A breakpoint update is still settling."));
                     if (!LegacyIdleCleanupConfirmed())
-                        return LegacyUncertainError("Debug session cleanup is unconfirmed.", LegacySnapshot().State);
+                        return WithModifierWarning(LegacyUncertainError("Debug session cleanup is unconfirmed.", LegacySnapshot().State));
+                    if (cancellationToken.IsCancellationRequested && modifierCleanupWarning is not null)
+                        return WithModifierWarning(LegacyError("Debugger stop was cancelled before dispatch."));
                     cancellationToken.ThrowIfCancellationRequested();
                     _legacyOutputEvidence.Clear();
                     ClearLegacyGroupsAfterConfirmedStop();
-                    if (smokeDrainPending) return LegacyError("Debugger is idle; runtime smoke is still draining.", "idle");
-                    return LegacyResponse(new { success = true });
+                    return WithModifierWarning(smokeDrainPending ? LegacyError("Debugger is idle; runtime smoke is still draining.", "idle")
+                        : LegacyResponse(new { success = true }));
                 }
                 if (_legacySessionId is null && name is (GetModules or GetProgress))
                 {
@@ -2670,18 +2682,18 @@ internal static partial class Program
                         idleGeneration.Observe("thread");
                         _legacyResources.Publish(idleGeneration);
                         if (passiveSession.PassiveAdapterStopped && !smokeDrainPending)
-                            return cleanupForce ? LegacyCleanupResult(cleanupObservations!, true,
+                            return WithModifierWarning(cleanupForce ? LegacyCleanupResult(cleanupObservations!, true,
                                     "Debugger adapter stopped; CLR detach is unconfirmed.", "idle") :
-                                LegacyResponseWithMessage(new { success = true }, "idle", "Debugger adapter stopped; CLR detach is unconfirmed.");
-                        return cleanupForce
+                                LegacyResponseWithMessage(new { success = true }, "idle", "Debugger adapter stopped; CLR detach is unconfirmed."));
+                        return WithModifierWarning(cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")
-                            : LegacyUncertainError("CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
+                            : LegacyUncertainError("CLR detach is unconfirmed; adapter cleanup completed without proving detach." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown"));
                     }
                     else if (close.IsFaulted) _ = close.Exception;
                     _legacyResources.Restore(retiredAttachResources);
-                    return cleanupForce
+                    return WithModifierWarning(cleanupForce
                         ? LegacyCleanupResult(cleanupObservations!, false, "CLR detach is unconfirmed; the attach owner is retained until safe cleanup." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown")
-                        : LegacyUncertainError("CLR detach is unconfirmed; the attach owner is retained until safe cleanup." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown");
+                        : LegacyUncertainError("CLR detach is unconfirmed; the attach owner is retained until safe cleanup." + (smokeDrainPending ? " Runtime smoke is still draining." : ""), "unknown"));
                 }
                 var targetedStep = false;
                 if (name == StepInto && arguments.Remove("target_id", out var target) && target.ValueKind != JsonValueKind.Null)
@@ -2788,6 +2800,8 @@ internal static partial class Program
                 var request = LegacyRequest(name, sessionId, arguments);
                 if (name == StopDebug)
                 {
+                    if (cancellationToken.IsCancellationRequested && modifierCleanupWarning is not null)
+                        return WithModifierWarning(LegacyError("Debugger stop was cancelled before dispatch."));
                     cancellationToken.ThrowIfCancellationRequested();
                     var stopped = await StopLegacyLaunchUnderGateAsync(sessionId, request).ConfigureAwait(false);
                     if (stopped.IsError == true)
@@ -2796,18 +2810,18 @@ internal static partial class Program
                         {
                             var error = stopped.StructuredContent is { } failure && failure.TryGetProperty("error", out var value)
                                 ? value.GetString() : "Debug session cleanup is unconfirmed.";
-                            return LegacyCleanupResult(cleanupObservations!, false, error);
+                            return WithModifierWarning(LegacyCleanupResult(cleanupObservations!, false, error));
                         }
-                        return LegacyNativeError(stopped);
+                        return WithModifierWarning(LegacyNativeError(stopped));
                     }
                     if (smokeDrainPending)
-                        return cleanupForce
+                        return WithModifierWarning(cleanupForce
                             ? LegacyCleanupResult(cleanupObservations!, false, "Debugger stopped; runtime smoke is still draining.", "idle")
-                            : LegacyError("Debugger stopped; runtime smoke is still draining.", "idle");
-                    if (cleanupForce) return LegacyCleanupResult(cleanupObservations!, true);
-                    return WithHeldModifierRetirementWarning(terminateFallback
+                            : LegacyError("Debugger stopped; runtime smoke is still draining.", "idle"));
+                    if (cleanupForce) return WithModifierWarning(LegacyCleanupResult(cleanupObservations!, true));
+                    return WithModifierWarning(terminateFallback
                         ? LegacyResponseWithMessage(new { state = "idle" }, "idle", "Adapter does not support terminate; used disconnect instead.")
-                        : LegacyResponse(new { success = true }), modifierCleanupWarning);
+                        : LegacyResponse(new { success = true }));
                 }
                 if (compositeMayEvaluate || name is WriteMemory or ApplyCodeChange)
                 {
@@ -5086,7 +5100,7 @@ internal static partial class Program
                     return null;
                 }
                 if (_legacyAttachSession is not null) return "CLR detach is unconfirmed; use the explicit attached-session stop.";
-                if (RetireLegacyWpfScope() is { } stoppingModifiers)
+                if (RetireLegacyWpfScope(out var modifierWarning) is { } stoppingModifiers)
                     return stoppingModifiers.Message;
                 if (_slots.TryGetValue(sessionId, out var slot)) _ = slot.RevokeStealthRestore();
                 CallToolResult stopped;
@@ -5096,20 +5110,22 @@ internal static partial class Program
                 }
                 catch (Exception) when (sequential)
                 {
-                    return stopFailure = uncertain;
+                    return stopFailure = modifierWarning is null ? uncertain : $"{uncertain} {modifierWarning}";
                 }
                 generation = _legacySessionGeneration;
                 if (stopped.IsError == true)
                 {
                     var error = stopped.StructuredContent is { } failure && failure.TryGetProperty("error", out var code)
                         ? code.GetString() ?? uncertain : uncertain;
+                    if (modifierWarning is not null) error += " " + modifierWarning;
                     if (sequential) stopFailure = error;
                     return error;
                 }
                 stoppedOriginal = true;
                 sessionId = null;
                 publishIdle?.Invoke(generation);
-                return null;
+                if (sequential) stopFailure = modifierWarning;
+                return modifierWarning;
             }
 
             async Task<LegacySmokeV1CleanupObservation> FinishV1(LegacySmokeV1Teardown teardown, LegacyFixtureRestoreExecution? fixtures)

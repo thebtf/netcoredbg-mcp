@@ -1197,7 +1197,8 @@ internal static partial class Program
                         lock (_lifetimeGate)
                             return !_shutdownRequested && slot.TryEndLegacyStealth(sameTarget);
                     }
-                    var reply = await binding.RequestForegroundAsync(Current, Handoff, Commit, cancellation.Token).ConfigureAwait(false);
+                    var reply = await binding.RequestForegroundAsync(Current, Handoff, Commit, cancellation.Token,
+                        HeldRecipientForForeground(scope)).ConfigureAwait(false);
                     if ((string?)reply["status"] != "complete" || reply["data"] is not JsonObject data)
                         return WindowStateReply(state, null, (string?)reply["message"] ?? "Foreground activation could not be confirmed; do not automatically retry.");
                     if (reply["foregroundExecution"] is JsonObject trace)

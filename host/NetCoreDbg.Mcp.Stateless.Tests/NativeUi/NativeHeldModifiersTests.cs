@@ -1,5 +1,9 @@
+using System.Diagnostics;
 using System.Reflection;
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
 using NetCoreDbg.Mcp.Stateless.Tests.DebugAdapter;
 using Xunit;
 
@@ -93,6 +97,126 @@ public sealed class NativeHeldModifiersTests
         Assert.Equal(originalGone, outcome.GetType().GetProperty("Warning")!.GetValue(outcome) is string);
         Assert.Equal(new[] { (LeftCtrl, false) }, packets);
         Assert.Equal(originalGone ? Array.Empty<string>() : new[] { "ctrl" }, Held(owner));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetirementCannotReleaseCtrlWhileAnAdmittedWindowOperationCanStillDispatch(bool force)
+    {
+        var packets = new List<(ushort, bool)>();
+        var owner = Start(() => true, _ => false, (key, up) => packets.Add((key, up)));
+        Assert.Null(Acquire(owner, [LeftCtrl], () => true));
+        await using var registry = SeedRegistry(owner, out var scope);
+        Assert.True((bool)scope.GetType().GetMethod("TryEnter", Instance)!.Invoke(scope, null)!);
+        var retirement = (CancellationToken)scope.GetType().GetProperty("Retirement", Instance)!.GetValue(scope)!;
+        var retire = registry.GetType().GetMethod("RetireLegacyWpfScope", Instance, [typeof(string).MakeByRefType(), typeof(bool)])!;
+        try
+        {
+            Assert.NotNull(retire.Invoke(registry, [null, force]));
+            Assert.Equal(force, retirement.IsCancellationRequested);
+            Assert.Equal(new[] { (LeftCtrl, false) }, packets);
+            Assert.Equal(new[] { "ctrl" }, Held(owner));
+        }
+        finally { scope.GetType().GetMethod("Exit", Instance)!.Invoke(scope, null); }
+        Assert.Null(retire.Invoke(registry, [null, false]));
+        Assert.True(retirement.IsCancellationRequested);
+        Assert.Equal(new[] { (LeftCtrl, false), (LeftCtrl, true) }, packets);
+    }
+
+    [Theory]
+    [InlineData("stop_debug", false)]
+    [InlineData("stop_debug", true)]
+    [InlineData("cleanup_processes", false)]
+    [InlineData("cleanup_processes", true)]
+    public async Task StopAndForcedCleanupKeepTerminalReceiverWarningRegardlessOfStopResult(string tool, bool missingSlot)
+    {
+        var packets = new List<(ushort, bool)>();
+        var originalGone = false;
+        var owner = Start(() => !originalGone, _ => false, (key, up) => packets.Add((key, up)), () => originalGone);
+        Assert.Null(Acquire(owner, [LeftCtrl], () => true));
+        await using var registry = SeedRegistry(owner, out _);
+        if (missingSlot) registry.GetType().GetField("_legacySessionId", Instance)!.SetValue(registry, "held-session");
+        originalGone = true;
+
+        var arguments = new JsonObject();
+        if (tool == "cleanup_processes") arguments["force"] = true;
+        var result = await CallLegacy(registry, tool, arguments);
+
+        var body = result.StructuredContent!.Value;
+        Assert.False(result.IsError == true);
+        Assert.Equal(missingSlot, body.TryGetProperty("error", out _));
+        var warning = body.GetProperty("modifier_cleanup_warning").GetString();
+        Assert.StartsWith("Held modifier cleanup is unconfirmed (ctrl).", warning, StringComparison.Ordinal);
+        Assert.Contains(warning!, body.GetProperty("message").GetString(), StringComparison.Ordinal);
+        Assert.Equal(new[] { (LeftCtrl, false) }, packets);
+        Assert.Empty(Held(owner));
+    }
+
+    [Theory]
+    [InlineData("ui_bring_to_front")]
+    [InlineData("ui_release_modifiers")]
+    public async Task ExpiredOwnerCanReachRecoveryWhileAnotherOwnerCannotDrainOrAdoptCtrl(string tool)
+    {
+        var packets = new List<(ushort, bool)>();
+        var foreground = true;
+        var owner = Start(() => foreground, _ => false, (key, up) => packets.Add((key, up)));
+        Assert.Null(Acquire(owner, [LeftCtrl], () => true));
+        await using var registry = SeedRegistry(owner, out var scope);
+        var type = registry.GetType();
+        type.GetField("_legacySessionId", Instance)!.SetValue(registry, "held-session");
+        type.GetField("_legacyHasOwner", Instance)!.SetValue(registry, true);
+        type.GetField("_legacyOwner", Instance)!.SetValue(registry, "original");
+        var activity = type.GetField("_legacyOwnerActivity", Instance)!;
+        var expired = Stopwatch.GetTimestamp() - Stopwatch.Frequency * 86_400 * 30;
+        activity.SetValue(registry, expired);
+        foreground = false;
+        JsonObject Args() => tool == "ui_release_modifiers" ? new() { ["modifiers"] = "all" } : new();
+        try
+        {
+            var original = await CallLegacy(registry, tool, Args(), "original");
+            Assert.Equal("An owned local launch is required.", original.StructuredContent!.Value.GetProperty("error").GetString());
+            Assert.Same(scope, type.GetField("_legacyWpfScope", Instance)!.GetValue(registry));
+
+            // Regaining foreground does not let a different mux owner implicitly release the key.
+            foreground = true;
+            activity.SetValue(registry, expired);
+            var foreign = await CallLegacy(registry, tool, Args(), "foreign");
+            Assert.Equal("Debug session is owned by another agent.", foreign.StructuredContent!.Value.GetProperty("error").GetString());
+            Assert.Equal(new[] { (LeftCtrl, false) }, packets);
+            Assert.Equal(new[] { "ctrl" }, Held(owner));
+        }
+        finally { foreground = true; }
+    }
+
+    private static IAsyncDisposable SeedRegistry(object owner, out object scope)
+    {
+        var type = Contract.Assembly.GetType("NetCoreDbg.Mcp.Stateless.Program", true)!
+            .GetNestedType("DebugSessionRegistry", BindingFlags.NonPublic)!;
+        var registry = (IAsyncDisposable)type.GetConstructor(Instance, [typeof(string), typeof(string), typeof(string)])!
+            .Invoke([null, null, null]);
+        scope = Activator.CreateInstance(type.GetNestedType("LegacyWpfScope", BindingFlags.NonPublic)!,
+            Instance | BindingFlags.Public, null, ["held-session", "original"], null)!;
+        type.GetField("_legacyWpfScope", Instance)!.SetValue(registry, scope);
+        var lease = type.GetField("_heldModifierLease", Instance)!;
+        var tuple = Nullable.GetUnderlyingType(lease.FieldType)!;
+        var recipient = Activator.CreateInstance(tuple.GenericTypeArguments[2]);
+        lease.SetValue(registry, Activator.CreateInstance(tuple, scope, owner, recipient));
+        return registry;
+    }
+
+    private static async Task<CallToolResult> CallLegacy(IAsyncDisposable registry, string tool, JsonObject arguments, string? mux = null)
+    {
+        await using var server = McpServer.Create(new StreamServerTransport(new MemoryStream(), new MemoryStream()), new McpServerOptions());
+        var parameters = new CallToolRequestParams
+        {
+            Name = tool,
+            Arguments = arguments.ToDictionary(static pair => pair.Key, static pair => JsonSerializer.SerializeToElement(pair.Value)),
+            Meta = mux is null ? null : new JsonObject { ["muxSessionId"] = mux },
+        };
+        var request = new JsonRpcRequest { Id = new RequestId(1), Method = "tools/call", Params = JsonSerializer.SerializeToNode(parameters) };
+        var context = new RequestContext<CallToolRequestParams>(server, request, parameters);
+        return await (ValueTask<CallToolResult>)registry.GetType().GetMethod("CallLegacyAsync", Instance)!.Invoke(registry, [context, CancellationToken.None])!;
     }
 
     private static object Start(Func<bool> canReceive, Func<ushort, bool> down, Action<ushort, bool> send,

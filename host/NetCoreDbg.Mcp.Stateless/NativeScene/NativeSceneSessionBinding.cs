@@ -159,15 +159,23 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
     }
 
     internal async Task<JsonObject> RequestForegroundAsync(Func<bool> current, StealthRestoreHandoff handoff,
-        Func<Func<bool>, bool> confirmActivation, CancellationToken token)
+        Func<Func<bool>, bool> confirmActivation, CancellationToken token, HeldModifierRecipient? heldRecipient)
     {
+        static JsonObject Unavailable() => new() { ["message"] = "The bound debuggee window is unavailable." };
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
-            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd))
-            return new JsonObject { ["message"] = "The bound debuggee window is unavailable." };
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target)) return Unavailable();
+        long hwnd;
+        if (heldRecipient is { } recipient)
+        {
+            if (!recipient.IsCurrent()) return Unavailable();
+            hwnd = recipient.Hwnd;
+        }
+        else if (!TryGetBoundWindowHandle(out hwnd)) return Unavailable();
         if (NativeControlFocus.ResolveLaunch(NativeForeground.Mode) is not { } launch)
             return new JsonObject { ["message"] = "The packaged foreground helper is unavailable." };
         bool Current() => Volatile.Read(ref _disposed) == 0 && current() && !token.IsCancellationRequested &&
-            session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) && TryGetBoundWindowHandle(out var live) && live == hwnd;
+            session.TryGetNativeUiInvokeTargetIdentity(out var observed) && target.Equals(observed) &&
+            (heldRecipient is { } pinned ? pinned.IsCurrent() : TryGetBoundWindowHandle(out var live) && live == hwnd);
         var reply = await _uiInvoke.ForegroundAsync(launch, target, hwnd, Current, handoff, token).ConfigureAwait(false);
         if ((string?)reply["status"] == "complete" && reply["data"] is JsonObject result)
         {
@@ -238,7 +246,9 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
                 AnchorCurrent(), handoff, token);
     }
 
-    internal (Func<bool> CanReceive, Func<bool> Gone)? BindHeldModifierRecipient(JsonObject? selected, InitialStateRoot? initial)
+    internal readonly record struct HeldModifierRecipient(long Hwnd, Func<bool> IsCurrent, Func<bool> CanReceive, Func<bool> Gone);
+
+    internal HeldModifierRecipient? BindHeldModifierRecipient(JsonObject? selected, InitialStateRoot? initial)
     {
         if (!OperatingSystem.IsWindows() || Volatile.Read(ref _disposed) != 0 || initial is null ||
             _session is not { } session || !session.TryGetNativeUiInvokeTargetIdentity(out var target) ||
@@ -250,9 +260,10 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
             TryGetBoundWindowHandle(out var bound) && (bound == anchor || bound == hwnd &&
                 GetWindowThreadProcessId(new IntPtr(anchor), out var owner) != 0 && owner == target.ProcessId) &&
-            !Gone() && NativeForeground.IsInForeground(hwnd, target.ProcessId);
+            !Gone();
+        bool CanReceive() => IsCurrent() && NativeForeground.IsInForeground(hwnd, target.ProcessId);
         bool Gone() => GetWindowThreadProcessId(new IntPtr(hwnd), out var observedPid) != thread || observedPid != target.ProcessId;
-        return IsCurrent() ? (IsCurrent, Gone) : null;
+        return CanReceive() ? new(hwnd, IsCurrent, CanReceive, Gone) : null;
     }
 
     internal Task<JsonObject> SendTextKeysAsync(string tool, JsonObject input, JsonObject? selected, InitialStateRoot? initial,

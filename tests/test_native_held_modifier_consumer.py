@@ -101,11 +101,36 @@ def test_terminal_hold_records_fresh_ctrl_sample_before_exit(monkeypatch, tmp_pa
         SimpleNamespace(foreground=lambda: int(HWND), owner=lambda _hwnd: PID)))
     monkeypatch.setattr(consumer, 'pressed', lambda _desktop: list(consumer.CTRL) if wire.held else [])
 
+    monkeypatch.delattr(asyncio, 'timeout', raising=False)
     asyncio.run(consumer.terminal_hold(wire, tmp_path / 'program.dll', fixture, tmp_path / 'decoy', 'wpf', 'candidate'))
 
     _, held = map(json.loads, (fixture / 'witnesses.jsonl').read_text(encoding='utf-8').splitlines())
     assert (held['label'], held['nextRequest'], held['observation']['seq']) == ('held-before-exit', 7, 1)
     assert consumer.transitions(held['observation']['keyboard']['packets'], HWND) == [(0x11, 0x1D, False, True)]
+
+
+@pytest.mark.parametrize('signature', [0, consumer.SIGNATURE])
+def test_no_click_stage_accepts_only_unsigned_pointer_movement(signature):
+    before = sample('hold', 5, 1, keys=(True,))['observation']
+    after = sample('get-before-clicks', 6, 2, keys=(True,))['observation']
+    after['fixture']['pointer'].update(lastSequence=1, packets=[{
+        'seq': 1, 'kind': 'move', 'signature': signature,
+    }])
+    stage = consumer.STAGES[1]
+    expectation = pytest.raises(ObservationError, match='extra pointer action') if signature else nullcontext()
+    with expectation:
+        consumer.check_step(stage, before, after, (PID, BIRTH, HWND), 2)
+
+
+@pytest.mark.parametrize(('foreground', 'pid'), [(54321, 201), (54321, 202), (67890, 201)])
+def test_stop_witness_requires_the_decoy_foreground_identity(foreground, pid):
+    desktop = SimpleNamespace(foreground=lambda: foreground, owner=lambda _hwnd: pid)
+    expected = decoy('after-original-exit', 7, 2)['observation']
+    if (foreground, pid) == (54321, 201):
+        assert consumer.require_decoy_foreground(desktop, expected) == (54321, 201)
+    else:
+        with pytest.raises(ObservationError, match='decoy must be foreground'):
+            consumer.require_decoy_foreground(desktop, expected)
 
 
 def test_natural_decoy_activation_is_not_input_but_a_key_is_still_refused():

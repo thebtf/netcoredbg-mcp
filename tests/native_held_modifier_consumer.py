@@ -59,12 +59,15 @@ class SelectionOracle(Oracle):
 
     async def sample(self):
         seq = self.send(SAMPLE)
-        async with asyncio.timeout(8):
+
+        async def poll():
             while True:
                 raw = read_observation(self.directory)
                 if isinstance(raw, dict) and raw.get('seq') == seq:
                     return raw
                 await asyncio.sleep(.025)
+
+        return await asyncio.wait_for(poll(), timeout=8)
 
 
 def hosted(scope=SCOPE):
@@ -135,10 +138,11 @@ def check_step(stage, before, after, identity, seq):
     p0, p1 = early['pointer'], late['pointer']
     packets = delta(p0, p1)
     require(suffix(p0['packets'], p1['packets']) == packets, 'pointer history changed')
-    buttons = [packet for packet in packets if packet['kind'] != 'move']
     if stage.row is None:
-        require(not buttons, f'{stage.label}: an extra pointer action reached the original receiver')
+        require(all(packet['kind'] == 'move' and packet['signature'] == 0 for packet in packets),
+                f'{stage.label}: an extra pointer action reached the original receiver')
         return
+    buttons = [packet for packet in packets if packet['kind'] != 'move']
     point, _ = stage.exchange(before)
     mapped = before['desktop']['rows'][stage.row]
     require([packet['kind'] for packet in buttons] == ['left-down', 'left-up'], 'not exactly one physical click')
@@ -322,6 +326,13 @@ async def terminal_hold(wire, fixture, directory, decoy_directory, framework, si
     return record
 
 
+def require_decoy_foreground(desktop, decoy):
+    foreground = desktop.foreground()
+    owner = desktop.owner(foreground)
+    require((foreground, owner) == (int(decoy['handle']), decoy['pid']), 'the independent decoy must be foreground before stop_debug')
+    return foreground, owner
+
+
 async def retire_original(wire, directory, decoy_directory, original):
     import _winapi
     import psutil
@@ -348,16 +359,17 @@ async def retire_original(wire, directory, decoy_directory, original):
         code = _winapi.GetExitCodeProcess(process_handle)
     finally:
         _winapi.CloseHandle(process_handle)
-    with DesktopWitness() as desktop:
-        require(code == 0 and desktop.owner(int(handle)) != pid and desktop.foreground() != int(handle),
-                'the original receiver did not naturally exit before stop_debug')
-        witness_log(directory, 'original-exited-before-stop', {
-            'pid': pid, 'processStartTicks': birth, 'handle': handle, 'exitCode': code,
-            'exitCommand': sequence, 'pressed': pressed(desktop), 'foreground': desktop.foreground(),
-        }, next_request=wire.next_id)
     _, after = await decoy.bracket()
     witness_log(decoy_directory, 'after-original-exit', after, next_request=wire.next_id)
     check_decoy(before, after, original, natural_focus=True)
+    with DesktopWitness() as desktop:
+        require(code == 0 and desktop.owner(int(handle)) != pid,
+                'the original receiver did not naturally exit before stop_debug')
+        foreground, foreground_pid = require_decoy_foreground(desktop, after)
+        witness_log(directory, 'original-exited-before-stop', {
+            'pid': pid, 'processStartTicks': birth, 'handle': handle, 'exitCode': code,
+            'exitCommand': sequence, 'pressed': pressed(desktop), 'foreground': foreground, 'foregroundPid': foreground_pid,
+        }, next_request=wire.next_id)
 
 
 def main():
