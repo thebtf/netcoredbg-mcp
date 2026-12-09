@@ -33,6 +33,63 @@ def backend_refusal(reply, side):
         require(reply.error == reason, f'wrong {side} modifier fallback envelope: {reply.envelope}')
 
 
+SIBLING_ARGS = scoped.arguments({'xpath': "//*[@AutomationId='ScopedKeysSiblingOnly']"}, ['F8'])
+LOSS_ARGS = scoped.arguments({'automation_id': text.NEXT}, ['F8', 'F9'], MODIFIERS)
+
+
+def check_selection(reply):
+    require(not reply.error and switch_facts(reply).get('title') == TITLES['main'], 'the original window was not explicitly selected')
+
+
+def check_wrong_focus_start(before, wrong):
+    sibling = before['sibling']['hwnd']
+    require(all(wrong['keyboard'][key] == before[key] for key in ('text', 'nextText')) and
+            wrong['foreground'] == int(sibling) and wrong['pressed'] == [] and
+            wrong['keyboard']['foreground'] == sibling and wrong['keyboard']['focus'] == 'ScopedKeysSiblingOnly' and
+            wrong['keyboard']['scopeLoss'] is None and wrong['keyboard']['packets'] == before['packets'],
+            'the sibling was not foreground without scoped debt')
+
+
+def check_wrong_focus_refusal(refused, wrong, after):
+    text.check_refusal(refused, wrong, after, error='The selected window does not own the current keyboard focus.')
+
+
+def check_focus_restored(brought, before, restored):
+    require(not brought.error and brought.body.get('activated') is True and restored['foreground'] == int(before['hwnd']) and
+            restored['pressed'] == [] and restored['keyboard']['packets'] == before['packets'] and
+            not restored['keyboard']['sibling']['packets'] and
+            all(restored['keyboard'][key] == before[key] for key in ('text', 'nextText')),
+            'foreground restoration without debt changed the input stream')
+
+
+def check_sibling(reply, before, after):
+    scoped.check_scoped_reply(reply, 'FAIL', [])
+    require(reply.body.get('reason') == 'The scoped key XPath did not identify the requested control.' and
+            'focused' not in reply.body and after == before, 'same-process sibling selector changed the receiver')
+
+
+def check_scope_debt(reply):
+    scoped.check_scoped_reply(reply, 'FAIL', ['F8'])
+    release = reply.body.get('release_result', {})
+    blocked = 'Only the original foreground window can receive the owed key up.'
+    require(reply.body.get('reason') == scoped.FOCUS_CHANGED and
+            reply.body.get('unreleased_keys') == reply.body.get('final_held_modifiers') ==
+            reply.body.get('held_modifiers_during_sequence') == MODIFIERS and
+            release == {'released': False, 'modifiers': MODIFIERS,
+                        'failures': ['shift: ' + blocked, 'ctrl: ' + blocked]}, f'wrong owed-release reply: {reply.envelope}')
+
+
+def check_scope_recovery(reply):
+    require(not reply.error and reply.body.get('activated') is True and
+            reply.body.get('scoped_key_release') == {'released': True, 'unreleased_keys': []},
+            f'same owner did not acknowledge exact recovery: {reply.envelope}')
+
+
+def check_fallback_effect(reply, side, before, after):
+    backend_refusal(reply, side)
+    require(after == before, f'{reply.name}: fallback changed the receiver')
+
+
 def scope_loss(before, failure, pending, recovered):
     early, failed, late, final = (row['keyboard'] for row in (before, failure, pending, recovered))
     hwnd, sibling = early['hwnd'], early['sibling']['hwnd']
@@ -68,14 +125,13 @@ async def editor(wire, fixture, directory, decoy_directory, framework, side, *, 
             decoy = await foreign('backend-before')
             for tool, args in FALLBACK_CALLS:
                 reply = await call(wire, tool, args)
-                backend_refusal(reply, side)
-                require(await observe('backend-' + tool, fresh=True) == before, f'{tool}: fallback changed the receiver')
+                check_fallback_effect(reply, side, before, await observe('backend-' + tool, fresh=True))
                 record.record('tool:' + tool, 'Bridge-less limitation observed without a receiver effect', {}, [reply])
             text.unchanged_decoy(decoy, await foreign('backend-after'))
             return
 
         selected = await call(wire, 'ui_switch_window', {'name': TITLES['main']})
-        require(switch_facts(selected).get('title') == TITLES['main'], 'the original window was not explicitly selected')
+        check_selection(selected)
         before = await observe('original-selected', lambda row: (row.get('sibling') or {}).get('topology') is not None, fresh=True)
         with DesktopWitness() as desktop:
             async def sample(label, **options):
@@ -91,43 +147,30 @@ async def editor(wire, fixture, directory, decoy_directory, framework, side, *, 
 
             decoy = await foreign('focus-refusal-before')
             wrong = await sample('wrong-focus-before', action='keyboard-sibling-foreground')
-            require(wrong['foreground'] == int(before['sibling']['hwnd']) and wrong['pressed'] == [] and
-                    wrong['keyboard']['scopeLoss'] is None and wrong['keyboard']['packets'] == before['packets'],
-                    'the sibling was not foreground without scoped debt')
+            check_wrong_focus_start(before, wrong)
             refused = await call(wire, text.FOCUSED, {'keys': 'wrong'})
-            require(refused.error == 'The selected window does not own the current keyboard focus.' and
-                    await sample('wrong-focus-refused') == wrong, 'focused input reached an unselected window or refused for another reason')
+            check_wrong_focus_refusal(refused, wrong, await sample('wrong-focus-refused'))
             brought = await call(wire, 'ui_bring_to_front')
             back = await sample('wrong-focus-restored')
-            require(not brought.error and brought.body.get('activated') is True and back['foreground'] == int(hwnd) and
-                    back['pressed'] == [] and back['keyboard']['packets'] == before['packets'] and
-                    not back['keyboard']['sibling']['packets'], 'foreground restoration without debt changed the input stream')
+            check_focus_restored(brought, before, back)
             text.unchanged_decoy(decoy, await foreign('focus-refusal-after'))
             record.record('focused-refusal', 'Focused input refused with a different original-process window in foreground', {}, [selected, refused, brought])
 
-            refused_sibling = await call(wire, scoped.TOOL, {'xpath': "//*[@AutomationId='ScopedKeysSiblingOnly']",
-                                         'keys': ['F8'], 'modifiers': []})
-            require(not refused_sibling.error and refused_sibling.body.get('status') == 'FAIL' and
-                    refused_sibling.body.get('sent_count') == 0 and
-                    refused_sibling.body.get('reason') == 'The scoped key XPath did not identify the requested control.' and
-                    await sample('sibling-selector-refused') == back, 'same-process sibling selector changed the receiver')
+            refused_sibling = await call(wire, scoped.TOOL, SIBLING_ARGS)
+            check_sibling(refused_sibling, back, await sample('sibling-selector-refused'))
             record.record('sibling-refusal', 'Scoped XPath could not select the sibling of the owned original', {}, [refused_sibling])
             await scoped.journey(wire, fixture, directory, decoy_directory, framework, side,
                                  editor=(record, observe, foreign, birth, hwnd, back['keyboard'], sample))
             decoy = await foreign('scope-loss-before')
             start = await sample('scope-loss-before')
             require(start['foreground'] == int(hwnd) and start['pressed'] == [], 'scope-loss case must start clean')
-            reply = await call(wire, scoped.TOOL, {'automation_id': text.NEXT, 'keys': ['F8', 'F9'], 'modifiers': MODIFIERS})
+            reply = await call(wire, scoped.TOOL, LOSS_ARGS)
             failure = await sample('scope-loss-reply')
-            require(not reply.error and reply.body.get('status') == 'FAIL' and reply.body.get('sent_keys') == ['F8'] and
-                    reply.body.get('sent_count') == 1 and reply.body.get('unreleased_keys') == MODIFIERS and
-                    reply.body.get('release_result', {}).get('released') is False, f'wrong owed-release reply: {reply.envelope}')
+            check_scope_debt(reply)
             pending = await sample('scope-loss-before-recovery')
             restore = await call(wire, 'ui_bring_to_front')
             recovered = await sample('scope-loss-recovered')
-            require(not restore.error and restore.body.get('activated') is True and
-                    restore.body.get('scoped_key_release') == {'released': True, 'unreleased_keys': []},
-                    f'same owner did not acknowledge exact recovery: {restore.envelope}')
+            check_scope_recovery(restore)
             scope_loss(start, failure, pending, recovered)
             require(await sample('scope-loss-settled') == recovered, 'settled input replayed after recovery')
             text.unchanged_decoy(decoy, await foreign('scope-loss-after'))
@@ -166,10 +209,10 @@ async def released_fallback(wire, fixture, directory, decoy_directory, framework
     record = Recorder(framework, side, 'fallback')
     for tool, args in FALLBACK_CALLS:
         reply = await call(wire, tool, args)
-        backend_refusal(reply, side)
         after = await sample('reference-' + tool)
-        require((after['pid'], after['processStartTicks'], after['keyboard']) ==
-                (before['pid'], before['processStartTicks'], before['keyboard']), f'{tool}: released fallback changed the receiver')
+        require((after['pid'], after['processStartTicks']) == (before['pid'], before['processStartTicks']),
+                'released fallback substituted the receiver lifetime')
+        check_fallback_effect(reply, side, before['keyboard'], after['keyboard'])
         record.record('tool:' + tool, 'Released backend limitation without receiver input', {}, [reply])
     _, last = await decoy.bracket()
     text.unchanged_decoy(other, last)

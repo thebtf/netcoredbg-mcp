@@ -14,12 +14,13 @@ from . import native_held_modifier_consumer as held
 from . import native_keyboard_qualification_editor as keys
 from . import native_scoped_keys_consumer as scoped
 from . import native_text_keys_consumer as text
+from . import native_theme_consumer as theme
 from .installed_python_reference import DIGEST, RELEASE, fetch_wheel, install_reference, release_dependencies
 from .native_pointer_qualification import MEMBERS, file_members, persist
 from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import frozen, identity, load, require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_consumer import Call
+from .native_window_discovery_consumer import TITLES, Call
 from .native_window_discovery_runner import capture_side, fixture_runtime
 from .native_window_read_pair import drained
 
@@ -50,8 +51,9 @@ ORIGINALS = {
 STAGES = ('editor-primary', 'editor-fallback', 'editor-released', 'held-primary', 'theme-primary', 'theme-fallback')
 
 
-def exchanges(frames):
+def exchanges(frames, *, sequential=False):
     requests, replies, cancelled = {}, {}, {}
+    active = None
     for frame in frames:
         row = json.loads(frame['text'])
         ident = row.get('id')
@@ -60,13 +62,20 @@ def exchanges(frames):
             if row.get('method') == 'notifications/cancelled':
                 request = row['params']['requestId']
                 require(request in requests and request not in replies and request not in cancelled, 'unbound or repeated cancellation')
+                require(not sequential or active == request, 'cancellation did not follow its original request')
                 cancelled[request] = row
+                active = None
             if ident is not None:
                 require(type(ident) is int and ident not in requests, 'reused original MCP request id')
+                require(not sequential or active is None, 'a new request preceded the original reply or cancellation')
                 requests[ident] = row
+                active = ident
         elif ident is not None:
             require(ident in requests and ident not in replies and ('result' in row) != ('error' in row), 'unbound or duplicate original MCP reply')
+            require(not sequential or active == ident or ident in cancelled, 'reply did not follow its original request')
             replies[ident] = row
+            if ident == active:
+                active = None
     require(requests and set(requests) == set(replies) | set(cancelled), 'unaccounted original MCP request')
     return requests, replies, cancelled
 
@@ -137,69 +146,35 @@ def stage_origin(root, stamp, stage):
         require(not any(PureWindowsPath(p).name == 'flauibridge.exe' for p in images) and
                 str(PureWindowsPath(stamp['releasedEntry'])).casefold() in images,
                 'different executable or bridge served the released fallback')
-    req, res, cancelled = exchanges(load(originals['wire']))
+    req, res, cancelled = exchanges(load(originals['wire']), sequential=True)
     operations = {ident: msg for ident, msg in req.items() if msg['method'] == 'tools/call'}
-    require(operations and list(operations.values())[0]['params']['name'] == 'start_debug' and
-            [msg['params']['name'] for msg in operations.values()].count('start_debug') == 1 and
-            [msg['params']['name'] for msg in operations.values()].count('stop_debug') == 1 and
-            list(operations.values())[-1]['params']['name'] == 'stop_debug', f'{stage}: expected one started and drained receiver')
-    addressed = set()
-    for row in observed.values():
-        for pair in row['calls']:
-            ident = pair['request']['id']
-            require(pair['request'] == operations[ident] and pair['response'] == res[ident], 'observation does not match raw MCP exchange')
-            addressed.add(ident)
-    require({ident for ident, msg in operations.items() if msg['params']['name'] in TOOLS} ==
-            {ident for ident in addressed | cancelled.keys() if operations[ident]['params']['name'] in TOOLS},
-            f'{stage}: unaccounted installed keyboard input')
+    require(operations, f'{stage}: missing original tool calls')
     fixture, decoy = (list(map(json.loads, originals[kind].read_text(encoding='utf-8').splitlines())) for kind in ('fixture', 'decoy'))
     final, foreign = load(originals['final']), load(originals['finalDecoy'])
     require(fixture and decoy and final['pid'] != foreign['pid'] == processes['decoy']['pid'] and
             final['processStartTicks'] != foreign['processStartTicks'] and
             all((row['observation']['pid'], row['observation']['processStartTicks']) == (foreign['pid'], foreign['processStartTicks'])
                 for row in decoy), f'{stage}: missing or substituted independent decoy')
-    text.unchanged_decoy(decoy[0]['observation'], decoy[-1]['observation'])
+    for row in decoy:
+        text.unchanged_decoy(decoy[0]['observation'], row['observation'])
     text.unchanged_decoy(decoy[-1]['observation'], foreign)
-    lifetime = [row["observation"].get('fixture', row['observation']) for row in fixture]
-    require(any(row.get('processStartTicks') == final['processStartTicks'] for row in lifetime) and
-            all(row.get('pid', final['pid']) == final['pid'] for row in lifetime), f'{stage}: substituted original receiver')
-    call_ids = {name: [pair['request']['id'] for pair in row['calls']] for name, row in observed.items()}
-    if stage == 'editor-primary':
-        require(set(cancelled) == {observed['tool:' + scoped.TOOL]['facts']['cancelId']}, 'missing original cancellation notification')
-        cancel_id, = cancelled
-        prefix = {label: sample(fixture, label)['keyboard'] for label in (
-            'submenu-invoked', 'cancel-accepted-prefix', 'cancel-released', 'settled')}
-        planned = operations[cancel_id]['params']['arguments']['keys']
-        key_map = dict(zip(('F8', 'F9', 'F7'), ((0x77, 0x42), (0x78, 0x43), (0x76, 0x41)), strict=True))
-        expected = [edge for key in planned for edge in scoped.pair(*key_map[key])]
-        start, commit, end, settled = (row['packets'] for row in prefix.values())
-        hwnd = prefix['submenu-invoked']['hwnd']
-        require(scoped.cancel_prefix(scoped.suffix(start, end), hwnd, expected) > 0 and
-                4 <= len(scoped.suffix(start, commit)) <= len(end) - len(start) - 2 and
-                end == settled, 'original cancellation did not bracket exactly one accepted prefix')
-        loss_samples = [sample(fixture, 'scope-loss-' + label) for label in ('before', 'reply', 'before-recovery', 'recovered')]
-        keys.scope_loss(*loss_samples)
-        require(sample(fixture, 'scope-loss-settled') == loss_samples[-1], 'original replay shows keyboard input after recovery')
-        failure_id, recovery_id = call_ids['scope-loss']
-        expected_brackets = [failure_id, recovery_id, recovery_id, recovery_id + 1]
-        actual_brackets = [next(row['nextRequest'] for row in fixture if row['observation'] is observation) for observation in loss_samples]
-        require(expected_brackets == actual_brackets, 'scope-loss receiver samples do not bracket original dispatch and recovery')
-        for label, original in (('same-window-failure-physical', sample(fixture, 'focus-changed')['keyboard']),
-                                ('cancel-physical-clear', prefix['settled'])):
-            physical = sample(fixture, label)
-            require(physical['pressed'] == [] and physical['foreground'] == int(hwnd) and physical['keyboard'] == original,
-                    'original same-window failure or cancellation did not leave released keys and correct foreground')
-        call_ids['tool:' + scoped.TOOL] += [cancel_id]
-    else:
-        require(not cancelled, f'{stage}: unexpected abandoned input')
-    if stage == 'theme-fallback':
-        require(sample(fixture, 'registry-before') == sample(fixture, 'registry-after-refusal') and
-                sample(fixture, 'theme-before')['theme'] == sample(fixture, 'theme-refused-settled')['theme'],
-                'fallback changed the original registry or theme')
-    if stage == 'theme-primary':
-        require(sample(fixture, 'registry-before') == sample(fixture, 'registry-restored'), 'theme was not restored exactly')
-        theme_sequence([Call(THEME, operations[ident]['params']['arguments'], operations[ident], res[ident])
-                        for ident in call_ids['tool:' + THEME]], fixture)
+    for row in fixture:
+        original = row['observation'].get('fixture', row['observation'])
+        if 'pid' in original:
+            require((original['pid'], original.get('processStartTicks', original.get('birth'))) ==
+                    (final['pid'], final['processStartTicks']), f'{stage}: substituted original receiver')
+        if stage.startswith('editor-'):
+            keyboard = original['keyboard']
+            require(keyboard['hwnd'] == final['keyboard']['hwnd'] and not (keyboard.get('sibling') or {}).get('packets'),
+                    f'{stage}: substituted keyboard HWND or input reached the sibling')
+    call_ids = replay_stage(stage, StageProof(operations, res, cancelled, fixture, decoy), final)
+    indexed = {name: [pair['request']['id'] for pair in row['calls']] for name, row in observed.items()}
+    expected = {name: [ident for ident in ids if ident not in cancelled] for name, ids in call_ids.items()}
+    require(indexed == expected, f'{stage}: evidence index does not name the replayed original calls')
+    for row in observed.values():
+        for pair in row['calls']:
+            ident = pair['request']['id']
+            require(pair['request'] == operations[ident] and pair['response'] == res[ident], 'observation does not match raw MCP exchange')
     return {'files': {name: path.relative_to(root).as_posix() for name, path in originals.items()},
             'sha256': {name: sha256(path) for name, path in originals.items()}, 'calls': call_ids,
             'descriptors': descriptors(req, res), 'requests': operations,
@@ -211,6 +186,321 @@ def sample(journal, label):
     matches = [row['observation'] for row in journal if row['label'] == label]
     require(len(matches) == 1, f'missing or repeated original receiver bracket: {label}')
     return matches[0]
+
+
+class StageProof:
+    """At each journal bracket, nextRequest names the first operation not yet sent."""
+
+    def __init__(self, operations, replies, cancelled, fixture, decoy):
+        self.operations = operations
+        self.replies = replies
+        self.cancelled = cancelled
+        self.fixture = fixture
+        self.decoy = decoy
+        self.groups = {}
+        self.sampled = (set(), set())
+        self.fresh_seq = 0
+        self.next_id = next(iter(operations))
+        require(list(operations) == list(range(self.next_id, self.next_id + len(operations))),
+                'original tool request IDs are not contiguous and ordered')
+        for journal in (fixture, decoy):
+            ids = [row['nextRequest'] for row in journal]
+            require(all(type(ident) is int and ident in operations for ident in ids) and ids == sorted(ids),
+                    'original receiver samples have unordered or unbound request brackets')
+
+    def take(self, tool, arguments=None, *, abandon=False):
+        ident = self.next_id
+        request = self.operations.get(ident, {})
+        params = request.get('params', {})
+        require(params.get('name') == tool and (arguments is None or params.get('arguments') == arguments) and
+                (ident in self.cancelled) == abandon, f'wrong original {tool} dispatch at request {ident}')
+        self.next_id += 1
+        if abandon:
+            return ident
+        return Call(tool, params['arguments'], request, self.replies[ident])
+
+    def record(self, label, *calls):
+        self.groups[label] = [reply if type(reply) is int else reply.request['id'] for reply in calls]
+
+    def observe(self, label, *, foreign=False):
+        journal = self.decoy if foreign else self.fixture
+        observation = sample([row for row in journal if row['nextRequest'] == self.next_id], label)
+        self.sampled[foreign].add((label, self.next_id))
+        return observation
+
+    def keyboard(self, label, *, fresh=False):
+        row = self.observe(label)
+        if fresh:
+            action = 'keyboard-sibling-foreground' if label == 'wrong-focus-before-receiver' else 'snapshot-sample'
+            seq = row['seq']
+            require(type(seq) is int and seq > self.fresh_seq and row['appliedActions'][-1:] == [action] and
+                    all(r['seq'] != seq for r in row['rejections']), f'{label}: the original fixture did not acknowledge a fresh snapshot')
+            self.fresh_seq = seq
+        return row['keyboard']
+
+    def physical(self, label):
+        raw = self.observe(label + '-receiver')
+        keyboard = self.keyboard(label + '-receiver', fresh=True)
+        physics = self.observe(label)
+        hwnd, sibling = int(keyboard['hwnd']), int(keyboard['sibling']['hwnd'])
+        require((physics['pid'], physics['birth'], physics['keyboard']) == (raw['pid'], raw['processStartTicks'], keyboard) and
+                physics['owners'] == [raw['pid'], raw['pid']] and physics['roots'] == [hwnd, sibling] and hwnd != sibling,
+                f'{label}: independent desktop sample and original receiver disagree')
+        return physics
+
+
+def replay_text(proof, before, *, primary):
+    other = proof.observe('text-before', foreign=True)
+    targeted = []
+    selector = text.targeted_selector(primary, True)
+    if not primary:
+        before = proof.keyboard('fallback-before-exact-id', fresh=True)
+        require(before['foreground'] == before['hwnd'], 'the fallback receiver was not already foreground')
+        lookup = proof.take('ui_find_element', {'automation_id': scoped.EDITOR, 'control_type': 'Edit'})
+        text.check_fallback_editor(lookup)
+        targeted.append(lookup)
+    contradict = proof.take(text.TARGETED, {**selector, 'xpath': "//*[@AutomationId='ScopedKeysNext']", 'keys': 'wrong'})
+    steady = proof.keyboard('contradictory-selector', fresh=True)
+    text.check_refusal(contradict, before, steady)
+    typed = proof.take(text.TARGETED, {**selector, 'keys': text.TARGET_TEXT})
+    typed_state = proof.keyboard('targeted-text')
+    text.check_targeted(typed, steady, typed_state, primary)
+    targeted.extend((contradict, typed))
+    if not primary:
+        args = {'control_type': 'Edit', 'keys': '{END}'}
+        label = proof.take(text.TARGETED, {**args, 'name': text.EDITOR_LABEL})
+        refused = proof.keyboard('fallback-accessible-label-refusal', fresh=True)
+        text.check_refusal(label, typed_state, refused,
+                           error='The requested control is not a verified keyboard recipient in the selected window.')
+        end = proof.take(text.TARGETED, {**args, 'name': text.fallback_document_title(refused)})
+        typed_state = proof.keyboard('fallback-document-title-delivered')
+        text.check_fallback_end_reply(end)
+        text.check_fallback_end(refused, typed_state)
+        targeted.extend((label, end))
+
+    focus = proof.take('ui_set_focus', {'automation_id': text.NEXT})
+    focus_state = proof.keyboard('focused-before')
+    text.check_focus(focus, typed_state, focus_state)
+    focused = proof.take(text.FOCUSED, {'keys': text.FOCUSED_TEXT})
+    focused_state = proof.keyboard('focused-text')
+    text.check_focused(focused, focus_state, focused_state, primary)
+    args = text.batch_arguments(primary, True)
+    batch = proof.take(text.BATCH, args)
+    text.check_batch_reply(batch, primary)
+    batched = proof.keyboard('ordered-batch')
+    text.check_batch(focused_state, batched, args.get('delay_ms', 50))
+    for recipient, label in (('MissingKeyboardEditor', 'missing-selector-refused'), ('ScopedKeysDisabled', 'disabled-selector-refused')):
+        reply = proof.take(text.TARGETED, {'automation_id': recipient, 'keys': 'wrong'})
+        text.check_refusal(reply, batched, proof.keyboard(label, fresh=True))
+        targeted.append(reply)
+    malformed = proof.take(text.BATCH, {'automation_id': scoped.EDITOR, 'keys': ['wrong', '{NoSuchKey}']})
+    refused = proof.keyboard('before-focus-drift', fresh=True)
+    text.check_refusal(malformed, batched, refused)
+    drift = proof.take(text.BATCH, {'automation_id': scoped.EDITOR, 'keys': ['{TAB}', 'wrong', '{F8}']})
+    moved = proof.keyboard('after-focus-drift')
+    text.check_drift(drift, refused, moved)
+    text.unchanged_decoy(other, proof.observe('text-after', foreign=True))
+    require(proof.keyboard('text-settled') == moved, 'the interrupted prefix was replayed')
+    proof.record('tool:' + text.TARGETED, *targeted)
+    proof.record('tool:' + text.FOCUSED, focus, focused)
+    proof.record('tool:' + text.BATCH, batch, malformed, drift)
+    return moved
+
+
+def replay_scope_loss(proof):
+    decoy = proof.observe('scope-loss-before', foreign=True)
+    before = proof.physical('scope-loss-before')
+    reply = proof.take(scoped.TOOL, keys.LOSS_ARGS)
+    failed = proof.physical('scope-loss-reply')
+    keys.check_scope_debt(reply)
+    pending = proof.physical('scope-loss-before-recovery')
+    restore = proof.take('ui_bring_to_front', {})
+    recovered = proof.physical('scope-loss-recovered')
+    keys.check_scope_recovery(restore)
+    keys.scope_loss(before, failed, pending, recovered)
+    require(proof.physical('scope-loss-settled') == recovered, 'original replay shows keyboard input after recovery')
+    text.unchanged_decoy(decoy, proof.observe('scope-loss-after', foreign=True))
+    proof.record('scope-loss', reply, restore)
+    return before['keyboard']
+
+
+def replay_scoped(proof, text_settled):
+    selected = proof.take('ui_switch_window', {'name': TITLES['main']})
+    keys.check_selection(selected)
+    before = proof.keyboard('original-selected', fresh=True)
+    require(all(before[key] == text_settled[key] for key in ('packets', 'text', 'nextText')), 'window selection changed keyboard input')
+    decoy = proof.observe('focus-refusal-before', foreign=True)
+    wrong = proof.physical('wrong-focus-before')
+    keys.check_wrong_focus_start(before, wrong)
+    refused = proof.take(text.FOCUSED, {'keys': 'wrong'})
+    keys.check_wrong_focus_refusal(refused, wrong, proof.physical('wrong-focus-refused'))
+    front = proof.take('ui_bring_to_front', {})
+    restored = proof.physical('wrong-focus-restored')
+    keys.check_focus_restored(front, before, restored)
+    text.unchanged_decoy(decoy, proof.observe('focus-refusal-after', foreign=True))
+    proof.record('focused-refusal', selected, refused, front)
+    sibling = proof.take(scoped.TOOL, keys.SIBLING_ARGS)
+    keys.check_sibling(sibling, restored, proof.physical('sibling-selector-refused'))
+    proof.record('sibling-refusal', sibling)
+
+    decoy = proof.observe('before', foreign=True)
+    keypad = proof.take(scoped.TOOL, scoped.arguments(scoped.KEYPAD_SELECTOR, ['{numpadenter}']))
+    typed = proof.keyboard('keypad')
+    scoped.check_keypad(keypad, restored['keyboard'], typed)
+    miss = proof.take(scoped.TOOL, scoped.arguments(scoped.MISSED_SELECTOR, ['ENTER']))
+    unaffected = proof.keyboard('selector-refused')
+    scoped.check_scoped_refusal(miss, typed, unaffected)
+    disabled = proof.take(scoped.TOOL, scoped.arguments(scoped.DISABLED_SELECTOR, ['ENTER']))
+    no_focus = proof.keyboard('focus-refused')
+    scoped.check_scoped_refusal(disabled, unaffected, no_focus, disabled=True)
+    change = proof.take(scoped.TOOL, scoped.arguments({'xpath': scoped.SCOPED_EDITOR_XPATH}, ['F2', 'F8'], keys.MODIFIERS))
+    tabbed = proof.keyboard('focus-changed')
+    scoped.check_focus_prefix(change, no_focus, tabbed, 'F2')
+    scoped.check_physical_clear(proof.physical('same-window-failure-physical'), tabbed)
+    closed = proof.take('ui_find_element', scoped.CHILD_SELECTOR)
+    scoped.check_menu_closed(closed, tabbed)
+    require(proof.keyboard('submenu-before-enter', fresh=True) == tabbed, 'submenu lookup affected the original receiver')
+    ordinary = proof.take(scoped.TOOL, scoped.arguments(scoped.MENU_SELECTOR, ['ENTER']))
+    opened = proof.keyboard('submenu-open')
+    scoped.check_menu_enter(ordinary, tabbed, opened)
+    child = proof.take('ui_find_element', scoped.CHILD_SELECTOR)
+    scoped.check_menu_child(child)
+    require(proof.keyboard('submenu-before-invoke', fresh=True) == opened, 'submenu child lookup affected the original receiver')
+    invoke = proof.take('ui_invoke', scoped.CHILD_SELECTOR)
+    exercised = proof.keyboard('submenu-invoked')
+    scoped.check_menu_invoke(invoke, opened, exercised)
+    cancel = proof.take(scoped.TOOL, scoped.arguments({'automation_id': scoped.EDITOR}, scoped.CANCEL_STROKES, keys.MODIFIERS), abandon=True)
+    commit = proof.keyboard('cancel-accepted-prefix')
+    released = proof.keyboard('cancel-released')
+    settled = proof.keyboard('settled')
+    scoped.check_cancel(exercised, commit, released, settled)
+    scoped.check_physical_clear(proof.physical('cancel-physical-clear'), settled)
+    text.unchanged_decoy(decoy, proof.observe('after', foreign=True))
+    proof.record('tool:' + scoped.TOOL, keypad, miss, disabled, change, closed, ordinary, child, invoke, cancel)
+    loss_start = replay_scope_loss(proof)
+    require(loss_start == settled, 'receiver changed between scoped cancellation and scope-loss setup')
+
+
+def replay_fallback(proof, before, side):
+    released = side == 'reference'
+    label = 'reference' if released else 'backend'
+    decoy = proof.observe(label + '-before', foreign=True)
+    for tool, args in keys.FALLBACK_CALLS:
+        reply = proof.take(tool, args)
+        after = proof.keyboard(label + '-' + tool, fresh=True)
+        keys.check_fallback_effect(reply, side, before, after)
+        proof.record('tool:' + tool, reply)
+    text.unchanged_decoy(decoy, proof.observe(label + '-after', foreign=True))
+
+
+def replay_held_clicks(proof, before, identity):
+    held.check_sample(before, identity, 1, (), ())
+    calls = []
+    for seq, stage in enumerate(held.STAGES, 2):
+        args, _ = stage.exchange(before)
+        reply = proof.take(stage.tool, args)
+        after = proof.observe(stage.label)
+        held.check_reply(stage, reply, before)
+        held.check_step(stage, before, after, identity, seq)
+        before = after
+        calls.append(reply)
+    settled = proof.observe('settled')
+    held.check_step(held.STAGES[-1], before, settled, identity, len(held.STAGES) + 2)
+    return calls, settled
+
+
+def replay_held(proof, launched):
+    from .native_owned_drag_consumer import RIGHT_CTRL
+
+    held.check_setup(proof.take('ui_find_element', held.LIST))
+    decoy = proof.observe('before', foreign=True)
+    before = proof.observe('before')
+    identity = held.receiver_id(before['fixture'])
+    require(held.receiver_id(launched) == identity, 'held list did not belong to the launched receiver')
+    calls, settled = replay_held_clicks(proof, before, identity)
+    after = proof.observe('after', foreign=True)
+    held.check_decoy(decoy, after, settled['fixture'])
+    before = settled
+    for step in (*held.OWNERSHIP_STEPS, *held.external_steps(RIGHT_CTRL), held.GET_AFTER_EXTERNAL):
+        if step.label == 'refuse-foreign-ctrl' or step is held.GET_AFTER_EXTERNAL:
+            down = step.label == 'refuse-foreign-ctrl'
+            edge = proof.observe('foreign-ctrl-down' if down else 'external-released-own-key')
+            held.check_external_edge(before, edge, identity, down)
+            before = edge
+        reply = proof.take(step.tool, step.args)
+        edge = proof.observe(step.label)
+        held.check_ownership_step(step, reply, before, edge, identity)
+        before = edge
+        calls.append(reply)
+    held.check_decoy(after, proof.observe('ownership-after', foreign=True), settled['fixture'])
+    proof.record('held-modifier-sequence', *calls)
+    for tool in (held.HOLD, held.GET, held.RELEASE):
+        proof.record('tool:' + tool, *(reply for reply in calls if reply.name == tool))
+
+
+def replay_theme(proof, *, fallback):
+    initial = proof.observe('theme-before')
+    original = proof.observe('registry-before')['values']
+    decoy = proof.observe('theme-decoy-before', foreign=True)
+    calls = []
+    if fallback:
+        reply = proof.take(THEME, theme.theme_arguments(None))
+        theme.check_theme_refusal(reply, original, proof.observe('registry-refusal-reply')['values'])
+        settled = proof.observe('theme-refused-settled')
+        registry = proof.observe('registry-after-refusal')['values']
+        theme.check_theme_unchanged(initial, settled, original, registry)
+        calls.append(reply)
+    else:
+        before = initial
+        for requested, target in theme.theme_modes(initial):
+            reply = proof.take(THEME, theme.theme_arguments(requested))
+            after = proof.observe('theme-applied-' + target)
+            registry = proof.observe(f'registry-applied-{reply.request["id"]}')['values']
+            theme.check_theme_reply(reply, before, target)
+            theme.check_theme_application(before, after, registry, target)
+            before = after
+            calls.append(reply)
+        pre_restore = proof.observe('theme-before-restore')
+        require(pre_restore['theme']['notifications'] >= before['theme']['notifications'], 'theme restoration reused an older sample')
+        theme.check_theme_restoration(initial, pre_restore, proof.observe('theme-restored'), original,
+                                      proof.observe('registry-restored')['values'])
+    text.unchanged_decoy(decoy, proof.observe('theme-decoy-after', foreign=True))
+    proof.record('tool:' + THEME, *calls)
+
+
+def replay_stage(stage, proof, final):
+    start = proof.take('start_debug')
+    require(not start.error and start.body.get('success') is True, 'the installed receiver did not start')
+    if stage == 'editor-released':
+        opened = proof.observe('reference-before')
+        proof.keyboard('reference-before', fresh=True)
+    elif stage.startswith('editor-'):
+        opened = proof.observe('text-before')
+    elif stage == 'held-primary':
+        opened = proof.observe('main')
+    owner = proof.take('get_debug_state', {})
+    if stage.startswith('theme-'):
+        opened = proof.observe('theme-before')
+    require(not owner.error and owner.body.get('debuggeePid') == opened['pid'] == final['pid'] and
+            opened['processStartTicks'] == final['processStartTicks'], 'the wire did not own the original receiver lifetime')
+    if stage == 'editor-released':
+        replay_fallback(proof, opened['keyboard'], 'reference')
+    elif stage.startswith('editor-'):
+        primary = stage == 'editor-primary'
+        before = replay_text(proof, opened['keyboard'], primary=primary)
+        if primary:
+            replay_scoped(proof, before)
+        else:
+            replay_fallback(proof, before, 'candidate')
+    elif stage == 'held-primary':
+        replay_held(proof, opened)
+    else:
+        replay_theme(proof, fallback=stage == 'theme-fallback')
+    stopped = proof.take('stop_debug', {})
+    require(not stopped.error and proof.next_id == max(proof.operations) + 1, 'receiver did not stop or original tool requests remain unchecked')
+    require(tuple(len(checked) for checked in proof.sampled) == (len(proof.fixture), len(proof.decoy)),
+            'unaccounted original receiver or decoy sample')
+    return proof.groups
 
 
 def theme_sequence(calls, journal):
@@ -321,14 +611,6 @@ def indices(root, stamp, *, write):
     stages = {name: stage_origin(root, stamp, name) for name in STAGES}
     for stage, item in stages.items():
         compare_catalog(item['descriptors'], expected, candidate=stage != 'editor-released')
-    for stage in ('editor-fallback', 'editor-released'):
-        item = stages[stage]
-        wire = load(root / item['files']['wire'])
-        requests, replies, _ = exchanges(wire)
-        for tool, args in keys.FALLBACK_CALLS:
-            number, = item['calls']['tool:' + tool]
-            keys.backend_refusal(Call(tool, args, requests[number], replies[number]), 'reference' if stage.endswith('released') else 'candidate')
-            require(requests[number]['params']['arguments'] == args, 'different candidate/reference fallback request')
     sources = {field: stamp[field] for field in HEADER}
     rows, cases, paths = [], [], []
 
@@ -455,8 +737,6 @@ def verify_install(host, bridge, parked, stamp):
 
 
 async def capture(scratch, work, package, fixture, debugger, stamp):
-    from . import native_theme_consumer as theme
-
     output = scratch / 'evidence'
     retained = output / 'reference'
     retained.mkdir(parents=True)

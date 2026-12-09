@@ -104,3 +104,296 @@ def test_bridge_less_extract_must_keep_verified_parked_bridge_and_exact_host(tmp
     parked.write_bytes(b'different bridge')
     with pytest.raises(ValueError, match='exact candidate'):
         qualification.verify_install(host, None, parked, expected)
+
+
+def frame_pair(ident, tool, args, body):
+    request = {'jsonrpc': '2.0', 'id': ident, 'method': 'tools/call', 'params': {'name': tool, 'arguments': dict(args)}}
+    reply = {'jsonrpc': '2.0', 'id': ident, 'result': {'structuredContent': body}}
+    return {'request': request, 'response': reply}
+
+
+def bracket(label, ident, observation):
+    return {'label': label, 'nextRequest': ident, 'observation': observation}
+
+
+def recorded_stage(root, stage, pairs, groups, samples, decoys, final, foreign):
+    folder = root / 'raw' / stage
+    folder.mkdir(parents=True)
+    debugger, entry = r'D:\stock\netcoredbg.exe', r'D:\released\netcoredbg-mcp.exe'
+    host = r'D:\work\fallback\host.exe' if stage.endswith('fallback') else r'D:\work\primary\host.exe'
+    bridge = r'D:\work\primary\FlaUIBridge.exe'
+    stamp = {'stockDebugger': debugger, 'releasedEntry': entry, 'hostSha256': 'host', 'packageMembers': {},
+             'installations': {'primary': {'host': host, 'bridge': bridge}, 'fallback': {'host': host}}}
+    released, fallback = stage.endswith('released'), stage.endswith(('fallback', 'released'))
+    prefix = ('fallback-' if fallback else '') + 'wpf-' + ('reference' if released else 'candidate')
+
+    def write(name, value):
+        (folder / name).write_text(json.dumps(value), encoding='utf-8')
+
+    write('identity.json', stamp)
+    (root / 'reference').mkdir()
+    (root / 'reference/installed-wheel.json').write_text('{}', encoding='utf-8')
+    write('observations.json', {name: {'status': 'PRODUCT_WORKS', 'facts': {}, 'calls': calls} for name, calls in groups.items()})
+    catalog = {'request': {'jsonrpc': '2.0', 'id': 0, 'method': 'tools/list'},
+               'response': {'jsonrpc': '2.0', 'id': 0, 'result': {'tools': [{'name': name} for name in qualification.TOOLS]}}}
+    write(prefix + '-wire.json', [
+        {'direction': direction, 'text': json.dumps(pair[key])}
+        for pair in [catalog, *pairs] for key, direction in (('request', 'sent'), ('response', 'received'))])
+    natural = {'exit_code': 0, 'forced': False, 'remaining_observed_processes': 0}
+    write(prefix + '-processes.json', {'peer': natural | {'pid': 40, 'images': [debugger, entry if released else host] +
+                                                                      ([] if fallback else [bridge])},
+                                      'decoy': natural | {'pid': foreign['pid']}})
+    write(prefix + '-observation.json', final)
+    write(prefix + '-decoy.json', foreign)
+    for name, rows in (('fixture', samples), ('decoy', decoys)):
+        (folder / f'{prefix}-{name}-witnesses.jsonl').write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
+    if not released:
+        write(prefix + '-setup.json', {'mcpServers': {'netcoredbg': {
+            'command': host, 'args': ['--legacy-compat', '--project-from-cwd'],
+            'env': {'NETCOREDBG_PATH': debugger} | ({} if fallback else {'FLAUI_BRIDGE_PATH': bridge})}}})
+        write('install.json', {'host': host, 'hostSha256': 'host', 'packageMembers': {}, 'bridgePresent': not fallback,
+                               'bridgeBytes': r'D:\work\parked-verified-bridge.exe' if fallback else bridge})
+    return stamp
+
+
+def neutral_receivers():
+    owned = {'pid': 42, 'processStartTicks': '1234', 'keyboard': {'hwnd': '510', 'packets': [], 'text': ''}}
+    foreign = {'pid': 43, 'processStartTicks': '1235', 'handle': '511', 'keyboard': {'hwnd': '511', 'packets': []},
+               'events': {'key': 0, 'mouse': 0, 'invoke': 0}}
+    return owned, foreign
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_released_fallback_receipt_rejects_effect_even_with_matching_index(tmp_path, changed):
+    owned, foreign = neutral_receivers()
+    pairs = [frame_pair(1, 'start_debug', {}, {'success': True}), frame_pair(2, 'get_debug_state', {}, {'debuggeePid': 42})]
+    owned |= {'seq': 1, 'appliedActions': ['snapshot-sample'], 'rejections': []}
+    samples = [bracket('reference-before', 2, owned)]
+    groups = {}
+    for i, (tool, args) in enumerate(editor.FALLBACK_CALLS, 3):
+        if tool == 'ui_get_held_modifiers':
+            body = {'modifiers': []}
+        elif tool == 'ui_key_sequence':
+            body = {'status': 'BLOCKED', 'unsupported': True, 'backend': 'pywinauto', 'reason': editor.FALLBACK_REASON}
+        else:
+            body = {'error': f'FlaUI bridge required for {tool[3:]}. The pywinauto backend does not track persistent modifier state.'}
+        pairs.append(frame_pair(i, tool, args, body))
+        groups['tool:' + tool] = [pairs[-1]]
+        receiver = deepcopy(owned) | {'seq': i - 1}
+        if i == 3 and changed:
+            receiver['keyboard']['text'] = 'unexpected input'
+        samples.append(bracket('reference-' + tool, i + 1, receiver))
+    pairs.append(frame_pair(7, 'stop_debug', {}, {'success': True}))
+    stamp = recorded_stage(tmp_path, 'editor-released', pairs, groups, samples,
+                           [bracket('reference-before', 3, foreign), bracket('reference-after', 7, foreign)], owned, foreign)
+    if changed:
+        with pytest.raises(ValueError, match='fallback changed the receiver'):
+            qualification.stage_origin(tmp_path, stamp, 'editor-released')
+    else:
+        assert qualification.stage_origin(tmp_path, stamp, 'editor-released')['calls']['tool:ui_key_sequence'] == [3]
+
+
+@pytest.mark.parametrize('changed', [None, 'refusal', 'transient-registry', 'registry', 'visual'])
+def test_theme_fallback_receipt_requires_the_actual_refusal_and_no_effect(tmp_path, changed):
+    owned, foreign = neutral_receivers()
+    owned['theme'] = {'marker': 'Light', 'notifications': 1, 'background': 'white'}
+    body = {'error': 'FlaUI bridge required for send_system_event. The pywinauto backend cannot broadcast system events.'}
+    if changed == 'refusal':
+        body = {'error': 'other failure'}
+    pairs = [frame_pair(1, 'start_debug', {}, {'success': True}), frame_pair(2, 'get_debug_state', {}, {'debuggeePid': 42}),
+             frame_pair(3, 'ui_send_system_event', {'event': 'theme_change'}, body), frame_pair(4, 'stop_debug', {}, {'success': True})]
+    settled = deepcopy(owned) | {'appliedActions': ['snapshot-sample'], 'rejections': []}
+    if changed == 'visual':
+        settled['theme']['background'] = 'black'
+    registry = {'values': None}
+    samples = [bracket('theme-before', 3, owned), bracket('registry-before', 3, registry),
+               bracket('registry-refusal-reply', 4, {'values': {}} if changed == 'transient-registry' else registry),
+               bracket('theme-refused-settled', 4, settled),
+               bracket('registry-after-refusal', 4, {'values': {}} if changed == 'registry' else registry)]
+    stamp = recorded_stage(tmp_path, 'theme-fallback', pairs, {'tool:ui_send_system_event': [pairs[2]]}, samples,
+                           [bracket('theme-decoy-before', 3, foreign), bracket('theme-decoy-after', 4, foreign)], owned, foreign)
+    if changed is None:
+        assert qualification.stage_origin(tmp_path, stamp, 'theme-fallback')['calls'] == {'tool:ui_send_system_event': [3]}
+    else:
+        with pytest.raises(ValueError, match='refuse without writing|fallback changed the original registry or theme'):
+            qualification.stage_origin(tmp_path, stamp, 'theme-fallback')
+
+
+@pytest.mark.parametrize('changed', [None, 'registry', 'visual'])
+def test_primary_theme_receipt_rejects_disagreeing_effect_at_original_id(tmp_path, changed):
+    owned, foreign = neutral_receivers()
+    white, black = '#FFFFFFFF', '#FF000000'
+    owned['theme'] = {'marker': 'Light', 'background': white, 'foreground': black, 'notifications': 1,
+                      'appsUseLightTheme': 1, 'systemUsesLightTheme': 1}
+    original = {'values': None}
+    pairs = [frame_pair(1, 'start_debug', {}, {'success': True}), frame_pair(2, 'get_debug_state', {}, {'debuggeePid': 42})]
+    samples = [bracket('theme-before', 3, owned), bracket('registry-before', 3, original)]
+    prior = 'light'
+    for ident, requested, target in ((3, 'dark', 'dark'), (4, None, 'light'), (5, 'light', 'light')):
+        args = {'event': 'theme_change'} | ({} if requested is None else {'mode': requested})
+        pairs.append(frame_pair(ident, 'ui_send_system_event', args, {'event': 'theme_change', 'from': prior, 'to': target}))
+        value = int(target == 'light')
+        background, foreground = (white, black) if value else (black, white)
+        if ident == 3 and changed == 'visual':
+            background, foreground = white, black
+        current = owned | {'theme': {'marker': target.title(), 'background': background, 'foreground': foreground,
+                                     'notifications': ident, 'appsUseLightTheme': value, 'systemUsesLightTheme': value}}
+        registry = dict.fromkeys(('AppsUseLightTheme', 'SystemUsesLightTheme'), {'kind': 4, 'data': value})
+        if ident == 3 and changed == 'registry':
+            registry['AppsUseLightTheme'] = {'kind': 4, 'data': 1}
+        samples.extend((bracket('theme-applied-' + target, ident + 1, current),
+                        bracket(f'registry-applied-{ident}', ident + 1, {'values': registry})))
+        prior = target
+    restored = owned | {'theme': owned['theme'] | {'notifications': 6}}
+    samples.extend((bracket('theme-before-restore', 6, current), bracket('theme-restored', 6, restored),
+                    bracket('registry-restored', 6, original)))
+    pairs.append(frame_pair(6, 'stop_debug', {}, {'success': True}))
+    stamp = recorded_stage(tmp_path, 'theme-primary', pairs, {'tool:ui_send_system_event': pairs[2:-1]}, samples,
+                           [bracket('theme-decoy-before', 3, foreign), bracket('theme-decoy-after', 6, foreign)], restored, foreign)
+    if changed is None:
+        assert qualification.stage_origin(tmp_path, stamp, 'theme-primary')['calls'] == {'tool:ui_send_system_event': [3, 4, 5]}
+    else:
+        with pytest.raises(ValueError, match='registry and the receiver|did not apply the new visual'):
+            qualification.stage_origin(tmp_path, stamp, 'theme-primary')
+
+
+
+def replay_proof(pairs, samples, decoys):
+    requests = {pair['request']['id']: pair['request'] for pair in pairs}
+    replies = {pair['response']['id']: pair['response'] for pair in pairs}
+    return qualification.StageProof(requests, replies, {}, samples, decoys)
+
+
+@pytest.mark.parametrize('changed', [None, 'debt', 'recovery-reply', 'recovery-args'])
+def test_scope_loss_replay_requires_the_original_debt_and_empty_argument_recovery(changed):
+    before, failed, pending, recovered = scope_observations()
+    valid = {'status': 'FAIL', 'sent_keys': ['F8'], 'sent_count': 1, 'reason': qualification.scoped.FOCUS_CHANGED,
+             'unreleased_keys': ['ctrl', 'shift'], 'final_held_modifiers': ['ctrl', 'shift'],
+             'held_modifiers_during_sequence': ['ctrl', 'shift'], 'release_result': {
+                 'released': False, 'modifiers': ['ctrl', 'shift'], 'failures': [
+                     'shift: Only the original foreground window can receive the owed key up.',
+                     'ctrl: Only the original foreground window can receive the owed key up.']}}
+    reply = valid | {'unreleased_keys': []} if changed == 'debt' else valid
+    restore = {'activated': True, 'scoped_key_release': {'released': changed != 'recovery-reply', 'unreleased_keys': []}}
+    pairs = [frame_pair(10, 'ui_key_sequence', editor.LOSS_ARGS, reply),
+             frame_pair(11, 'ui_bring_to_front', {'window_name': 'proxy'} if changed == 'recovery-args' else {}, restore),
+             frame_pair(12, 'stop_debug', {}, {'success': True})]
+    journal = []
+    for seq, (label, ident, observation) in enumerate(zip(
+            ('before', 'reply', 'before-recovery', 'recovered', 'settled'), (10, 11, 11, 12, 12),
+            (before, failed, pending, recovered, recovered), strict=True), 1):
+        name = 'scope-loss-' + label
+        journal.extend((bracket(name + '-receiver', ident, {'pid': observation['pid'], 'processStartTicks': observation['birth'],
+                            'seq': seq, 'appliedActions': ['snapshot-sample'], 'rejections': [], 'keyboard': observation['keyboard']}),
+                        bracket(name, ident, observation)))
+    _, foreign = neutral_receivers()
+    proof = replay_proof(pairs, journal, [bracket('scope-loss-before', 10, foreign), bracket('scope-loss-after', 12, foreign)])
+    if changed is None:
+        assert qualification.replay_scope_loss(proof) == before['keyboard']
+        assert proof.groups['scope-loss'] == [10, 11]
+    else:
+        with pytest.raises(ValueError, match='owed-release reply|acknowledge exact recovery|wrong original ui_bring_to_front'):
+            qualification.replay_scope_loss(proof)
+
+
+@pytest.mark.parametrize('changed', [None, 'click', 'release'])
+def test_formal_held_list_replay_requires_real_ctrl_click_and_release(changed):
+    from .test_native_held_modifier_consumer import BIRTH, HWND, PID, POINTS, sample, tool_frames
+
+    req, res, _ = qualification.exchanges(tool_frames([]))
+    pairs = [{'request': req[ident], 'response': res[ident]} for ident in range(4, 12)]
+    points = (POINTS[0], POINTS[2])
+    journal = [
+        sample('hold', 5, 2, keys=(True,)), sample('get-before-clicks', 6, 3, keys=(True,)),
+        sample('click-first', 7, 4, (0,), (True,), () if changed == 'click' else points[:1]),
+        sample('click-last', 8, 5, (0, 2), (True,), points), sample('get-after-clicks', 9, 6, (0, 2), (True,), points),
+        sample('release-all', 10, 7, (0, 2), (True, False), points), sample('get-clear', 11, 8, (0, 2), (True, False), points),
+        sample('settled', 11, 9, (0, 2), (True, False), points),
+    ]
+    if changed == 'release':
+        journal[5]['observation']['fixture']['keyboard']['packets'].pop()
+    proof = replay_proof(pairs, journal, [])
+    before = sample('before', 4, 1)['observation']
+    if changed is None:
+        calls, settled = qualification.replay_held_clicks(proof, before, (PID, BIRTH, HWND))
+        assert [reply.request['id'] for reply in calls] == list(range(4, 11))
+        assert settled['fixture']['heldSelection']['selected'] == [0, 2]
+    else:
+        with pytest.raises(ValueError, match='one physical click|wrong signed Ctrl transition'):
+            qualification.replay_held_clicks(proof, before, (PID, BIRTH, HWND))
+
+
+@pytest.mark.parametrize('primary', [True, False])
+@pytest.mark.parametrize('changed', [None, 'receiver', 'order', 'cadence'])
+def test_text_replay_rejects_wrong_signed_recipient_order_and_timing(primary, changed):
+    consumer = qualification.text
+    owned, foreign = neutral_receivers()
+    first, second = 'ScopedKeysEditor', 'ScopedKeysNext'
+    before = owned['keyboard'] | {'foreground': '510', 'nextText': '', 'focus': first}
+    state = before
+    calls, rows = [], []
+
+    def witness(label):
+        rows.append(bracket(label, len(calls) + 3, owned | {'seq': len(rows) + 1, 'appliedActions': ['snapshot-sample'],
+                                                          'rejections': [], 'keyboard': state}))
+
+    def call(tool, args, body):
+        calls.append(frame_pair(len(calls) + 3, tool, args, body))
+
+    def signed(sequence, focus):
+        return [dict(hwnd='510', foreground='510', vk=vk, scan=scan, extended=extended, down=down, focus=focus,
+                     signature=SIGNATURE, observedMs=tick) for vk, scan, extended, down, tick in sequence]
+
+    refusal = {'error': 'The requested control is not a verified keyboard recipient in the selected window.'}
+    selector = {'name': 'Owned keyboard editor', 'control_type': 'Edit'} if primary else {'automation_id': first, 'control_type': 'Edit'}
+    if not primary:
+        witness('fallback-before-exact-id')
+        call('ui_find_element', selector, {'automationId': first, 'name': 'Owned keyboard editor', 'controlType': 'Edit'})
+    selector |= {'root_id': 'ScopedRoot', 'xpath': "//*[@AutomationId='ScopedKeysEditor']"}
+    call(consumer.TARGETED, selector | {'xpath': "//*[@AutomationId='ScopedKeysNext']", 'keys': 'wrong'}, refusal)
+    witness('contradictory-selector')
+    call(consumer.TARGETED, selector | {'keys': 'Café'}, {'sent': True, 'keys': 'Café', 'method': 'bridge'} if primary else
+         {'sent': 'Café', 'method': 'element_search'})
+    state = state | {'text': 'Café', 'packets': signed([(231, 0, False, down, 10) for down in [True, False] * 4], first)}
+    witness('targeted-text')
+    if not primary:
+        call(consumer.TARGETED, {'control_type': 'Edit', 'keys': '{END}', 'name': 'Owned keyboard editor'}, refusal)
+        witness('fallback-accessible-label-refusal')
+        call(consumer.TARGETED, {'control_type': 'Edit', 'keys': '{END}', 'name': 'Café'}, {'sent': '{END}', 'method': 'element_search'})
+        state = state | {'packets': state['packets'] + signed([(35, 79, True, down, 20) for down in (True, False)], first)}
+        witness('fallback-document-title-delivered')
+    call('ui_set_focus', {'automation_id': second}, {'focused': True})
+    state = state | {'focus': second}
+    witness('focused-before')
+    call(consumer.FOCUSED, {'keys': '雪𐍈'}, {'sent': '雪𐍈', 'target': 'focused'} | ({'method': 'bridge'} if primary else {}))
+    state = state | {'nextText': '雪𐍈', 'packets': state['packets'] + signed([(231, 0, False, down, 30) for down in [True, False] * 3],
+                                                                        first if changed == 'receiver' else second)}
+    witness('focused-text')
+    batch_args = {'automation_id': first, 'keys': ['{END}a', '', '{ENTER}', '{NUMPADENTER}', 'b']}
+    batch_args |= {} if primary else {'delay_ms': 70}
+    call(consumer.BATCH, batch_args, {'sent': True, 'count': 4, 'delay_ms': 50, 'method': 'bridge_batch'} if primary else
+         {'sent': True, 'count': 5, 'method': 'pywinauto_sequential'})
+    gap = 50 if primary else 70
+    enter_flags = (True, False) if changed == 'order' else (False, True)
+    strokes = [(35, 79, True, 40), (231, 0, False, 41), (13, 28, enter_flags[0], 41 + gap),
+               (13, 28, enter_flags[1], 41 + 2 * gap), (231, 0, False, 42 if changed == 'cadence' else 41 + 3 * gap)]
+    state = state | {'focus': first, 'text': 'Caféa\n\nb', 'packets': state['packets'] +
+                    signed([(vk, scan, extended, down, tick) for vk, scan, extended, tick in strokes for down in (True, False)], first)}
+    witness('ordered-batch')
+    for recipient, label in (('MissingKeyboardEditor', 'missing-selector-refused'), ('ScopedKeysDisabled', 'disabled-selector-refused')):
+        call(consumer.TARGETED, {'automation_id': recipient, 'keys': 'wrong'}, refusal)
+        witness(label)
+    call(consumer.BATCH, {'automation_id': first, 'keys': ['wrong', '{NoSuchKey}']}, refusal)
+    witness('before-focus-drift')
+    call(consumer.BATCH, {'automation_id': first, 'keys': ['{TAB}', 'wrong', '{F8}']}, {'error': 'do not automatically retry'})
+    state = state | {'focus': second, 'packets': state['packets'] + signed([(9, 15, False, down, 500) for down in (True, False)], first)}
+    witness('after-focus-drift')
+    witness('text-settled')
+    end = len(calls) + 3
+    call('stop_debug', {}, {'success': True})
+    proof = replay_proof(calls, rows, [bracket('text-before', 3, foreign), bracket('text-after', end, foreign)])
+    if changed is None:
+        assert qualification.replay_text(proof, before, primary=primary) == state
+    else:
+        with pytest.raises(ValueError, match='wrong packet count|wrong keyboard transitions|batch delay'):
+            qualification.replay_text(proof, before, primary=primary)

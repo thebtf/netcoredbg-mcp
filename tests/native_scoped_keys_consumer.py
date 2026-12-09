@@ -42,6 +42,109 @@ def cancel_prefix(packets, hwnd, keys):
     return len(prefix) // 2
 
 
+FOCUS_CHANGED = 'The original window or exact keyboard focus changed before the next key down.'
+SCOPED_EDITOR_XPATH = "//*[@AutomationId='ScopedKeysEditor']"
+CHILD_SELECTOR = {'automation_id': CHILD, 'control_type': 'MenuItem'}
+MENU_SELECTOR = {'automation_id': MENU, 'control_type': 'MenuItem'}
+KEYPAD_SELECTOR = {'name': 'Owned keyboard editor', 'root_id': 'ScopedRoot', 'control_type': 'Edit'}
+MISSED_SELECTOR = {'name': 'no such keyboard recipient', 'control_type': 'Edit'}
+DISABLED_SELECTOR = {'automation_id': 'ScopedKeysDisabled'}
+CANCEL_STROKES = ('F8', 'F9', 'F7') * 32
+CANCEL_EDGES = (pair(0x77, 0x42) + pair(0x78, 0x43) + pair(0x76, 0x41)) * 32
+
+
+def arguments(selector, strokes, modifiers=()):
+    return {**selector, 'keys': list(strokes), 'modifiers': list(modifiers)}
+
+
+def check_scoped_reply(reply, status, sent):
+    require(not reply.error and reply.body.get('status') == status and
+            (reply.body.get('sent_keys') == sent if sent else reply.body.get('sent_count') == 0) and
+            reply.body.get('sent_count') == len(sent), f'wrong scoped key reply: {reply.envelope}')
+
+
+def check_keypad(reply, before, after):
+    check_scoped_reply(reply, 'PASS', ['NUMPADENTER'])
+    hwnd = before['hwnd']
+    packets = suffix(before['packets'], after['packets'])
+    require(transitions(packets, hwnd) == pair(0x0D, 0x1C, True) and all(packet['focus'] == EDITOR for packet in packets) and
+            after['text'].replace('\r\n', '\n') == before['text'].replace('\r\n', '\n') + '\n' and
+            after['nextText'] == before['nextText'] and after['focus'] == EDITOR and after['foreground'] == hwnd,
+            'keypad Enter did not reach and edit the original WPF control')
+
+
+def check_scoped_refusal(reply, before, after, *, disabled=False):
+    check_scoped_reply(reply, 'FAIL', [])
+    if disabled:
+        require(reply.body.get('focused', {}).get('target_focus_verified') is False and
+                all(after[key] == before[key] for key in ('packets', 'text', 'nextText')),
+                'an unfocusable control did not refuse before input')
+    else:
+        require(after == before, 'an invalid selector affected the original receiver')
+
+
+def check_focus_prefix(reply, before, after, stroke):
+    check_scoped_reply(reply, 'FAIL', [stroke])
+    require(reply.body.get('release_result') == {'released': True, 'modifiers': [], 'failures': []} and
+            reply.body.get('final_held_modifiers') == reply.body.get('unreleased_keys') == [] and
+            reply.body.get('reason') == FOCUS_CHANGED, 'focus change did not stop the next requested down')
+    expected = ([(0x11, 0x1D, False, True), (0x10, 0x2A, False, True)] + pair(0x71, 0x3C) +
+                [(0x10, 0x2A, False, False), (0x11, 0x1D, False, False)]) if stroke == 'F2' else pair(9, 0x0F)
+    packets = suffix(before['packets'], after['packets'])
+    next_editor = 'ScopedKeysNext'
+    focuses = [packet['focus'] for packet in packets]
+    require(transitions(packets, before['hwnd']) == expected and
+            (focuses == [EDITOR] * 4 + [next_editor] * 2 if stroke == 'F2' else
+             len(focuses) == 2 and focuses[0] == EDITOR and focuses[1] in (EDITOR, next_editor)) and
+            all(packet['foreground'] == before['hwnd'] for packet in packets) and
+            after['focus'] == next_editor and after['foreground'] == before['hwnd'] and
+            all(after[key] == before[key] for key in ('text', 'nextText')),
+            'same-window focus failure did not stop the suffix and release only its modifiers')
+
+
+def check_physical_clear(physical, keyboard):
+    require(physical['pressed'] == [] and physical['foreground'] == int(keyboard['hwnd']) and
+            physical['keyboard'] == keyboard, 'original failure or cancellation did not release keys in the original foreground')
+
+
+def check_menu_closed(reply, before):
+    require(not reply.error and reply.body.get('found') is False and not before['submenuOpen'],
+            'the closed submenu did not return a clean miss for its exact child')
+
+
+def check_menu_enter(reply, before, after):
+    check_scoped_reply(reply, 'PASS', ['ENTER'])
+    packets = suffix(before['packets'], after['packets'])
+    require(len(packets) == 2 and packets[0]['hwnd'] == before['hwnd'] and packets[0]['focus'] == MENU and
+            all(p['signature'] == SIGNATURE and p['vk'] == 0x0D and p['scan'] == 0x1C and not p['extended'] for p in packets) and
+            [p['down'] for p in packets] == [True, False] and not before['submenuOpen'] and after['submenuOpen'] and
+            after['submenuInvocations'] == before['submenuInvocations'] == 0,
+            'submenu lacked the native non-keypad Enter pair or did not open independently')
+
+
+def check_menu_child(reply):
+    require(not reply.error and reply.body.get('found') is True and reply.body.get('automationId') == CHILD and
+            reply.body.get('controlType') == 'MenuItem', 'the exact real submenu child was not rediscovered after Enter')
+
+
+def check_menu_invoke(reply, before, after):
+    require(not reply.error and reply.body.get('invoked') is True and
+            reply.body.get('automationId') == CHILD and reply.body.get('method') == 'InvokePattern',
+            f'the exact submenu child did not accept its separate action: {reply.envelope}')
+    require(before['submenuOpen'] and not after['submenuOpen'] and after['submenuInvocations'] == 1 and
+            after['packets'] == before['packets'], 'provider invocation was substituted or did not close the submenu once')
+
+
+def check_cancel(before, commit, released, settled):
+    packets = suffix(before['packets'], released['packets'])
+    prefix = suffix(before['packets'], commit['packets'])
+    require(4 <= len(prefix) <= len(packets) - 2 and prefix == packets[:len(prefix)] and
+            all(packet['focus'] == EDITOR for packet in packets), 'cancellation did not bracket the original accepted prefix')
+    require(settled == released and settled['submenuInvocations'] == 1 and not settled['submenuOpen'],
+            'input replayed after cancellation or the provider action did not remain a single invocation')
+    return cancel_prefix(packets, before['hwnd'], CANCEL_EDGES)
+
+
 async def journey(wire, fixture, directory, decoy_directory, framework, side, *, editor=None):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_directory, 'wrong keyboard fixture cell')
     recorder = Recorder(framework, side, 'primary')
@@ -78,7 +181,7 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
                 'the independent receiver saw an unexpected action')
 
     async def keys(selector, strokes, modifiers=()):
-        reply = await call(wire, TOOL, {**selector, 'keys': strokes, 'modifiers': list(modifiers)})
+        reply = await call(wire, TOOL, arguments(selector, strokes, modifiers))
         calls.append(reply)
         return reply
 
@@ -137,87 +240,62 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     remaining = os.environ['PARITY_MODE'] == 'scoped-keys-remaining'
     menu_baseline = before
     if not remaining:
-        selector = {'name': 'Owned keyboard editor'} if editor else {'automation_id': EDITOR}
-        keypad = await keys({**selector, 'root_id': 'ScopedRoot', 'control_type': 'Edit'}, ['{numpadenter}'])
-        require(not keypad.error and keypad.body.get('status') == 'PASS' and keypad.body.get('sent_keys') == ['NUMPADENTER'],
-                f'keypad request did not complete: {keypad.envelope}')
+        selector = KEYPAD_SELECTOR if editor else {**KEYPAD_SELECTOR, 'automation_id': EDITOR}
+        if not editor:
+            del selector['name']
+        keypad = await keys(selector, ['{numpadenter}'])
         typed = await target('keypad', lambda k: len(k['packets']) >= len(before['packets']) + 2)
-        require(transitions(suffix(before['packets'], typed['packets']), hwnd) == pair(0x0D, 0x1C, True) and
-                typed['text'].replace('\r\n', '\n') == before['text'] + '\n' and typed['focus'] == EDITOR and
-                typed['foreground'] == hwnd, 'keypad Enter did not reach and edit the original WPF control')
+        check_keypad(keypad, before, typed)
 
-        missed = await keys({'name': 'no such keyboard recipient', 'control_type': 'Edit'}, ['ENTER'])
-        require(not missed.error and missed.body.get('status') == 'FAIL' and missed.body.get('sent_count') == 0,
-                'the selector miss did not refuse before input')
+        missed = await keys(MISSED_SELECTOR, ['ENTER'])
         unaffected = await target('selector-refused')
-        require(unaffected == typed, 'an invalid selector affected the original receiver')
-        disabled = await keys({'automation_id': 'ScopedKeysDisabled'}, ['ENTER'])
-        require(not disabled.error and disabled.body.get('status') == 'FAIL' and disabled.body.get('sent_count') == 0 and
-                disabled.body.get('focused', {}).get('target_focus_verified') is False, 'unfocusable control did not refuse before input')
+        check_scoped_refusal(missed, typed, unaffected)
+        disabled = await keys(DISABLED_SELECTOR, ['ENTER'])
         no_focus = await target('focus-refused')
-        require(no_focus['packets'] == typed['packets'] and no_focus['text'] == typed['text'], 'a focus refusal sent input')
+        check_scoped_refusal(disabled, unaffected, no_focus, disabled=True)
 
         stroke = 'F2' if editor else 'TAB'
         modifiers = ('ctrl', 'shift') if editor else ()
-        changed = await keys({'xpath': "//*[@AutomationId='ScopedKeysEditor']"}, [stroke, 'F8'], modifiers)
-        require(not changed.error and changed.body.get('status') == 'FAIL' and changed.body.get('sent_keys') == [stroke] and
-                changed.body.get('release_result', {}).get('released') is True, 'focus change did not stop the next requested down')
+        changed = await keys({'xpath': SCOPED_EDITOR_XPATH}, [stroke, 'F8'], modifiers)
         tabbed = await target('focus-changed', lambda k: k['focus'] == 'ScopedKeysNext')
-        expected = ([(0x11, 0x1D, False, True), (0x10, 0x2A, False, True)] + pair(0x71, 0x3C) +
-                    [(0x10, 0x2A, False, False), (0x11, 0x1D, False, False)]) if editor else pair(9, 0x0F)
-        require(transitions(suffix(unaffected['packets'], tabbed['packets']), hwnd) == expected and
-                tabbed['foreground'] == hwnd and all(async_key(vk) >= 0 for vk in (0x10, 0x11, 0x71)),
-                'same-window focus failure did not stop the suffix and release only its modifiers')
+        check_focus_prefix(changed, no_focus, tabbed, stroke)
+        require(all(async_key(vk) >= 0 for vk in (0x10, 0x11, 0x71)), 'a key stayed physically down after focus failure')
         if editor:
-            physical = await physical_sample('same-window-failure-physical')
-            require(physical['pressed'] == [] and physical['foreground'] == int(hwnd) and physical['keyboard'] == tabbed,
-                    'same-window failure did not settle on the original receiver without held keys')
+            check_physical_clear(await physical_sample('same-window-failure-physical'), tabbed)
         menu_baseline = tabbed
 
-    before_menu = await call(wire, 'ui_find_element', {'automation_id': CHILD, 'control_type': 'MenuItem'})
+    before_menu = await call(wire, 'ui_find_element', CHILD_SELECTOR)
     calls.append(before_menu)
-    require(not before_menu.error and before_menu.body.get('found') is False and not menu_baseline['submenuOpen'],
-            'the closed submenu did not return a clean miss for its exact child')
-    ordinary = await keys({'automation_id': MENU, 'control_type': 'MenuItem'}, ['ENTER'])
-    require(not ordinary.error and ordinary.body.get('status') == 'PASS' and ordinary.body.get('sent_keys') == ['ENTER'],
-            f'ordinary Enter did not complete: {ordinary.envelope}')
+    check_menu_closed(before_menu, menu_baseline)
+    if editor:
+        original_menu = await target('submenu-before-enter', fresh=True)
+        require(original_menu == menu_baseline, 'submenu lookup affected the original receiver')
+    ordinary = await keys(MENU_SELECTOR, ['ENTER'])
     opened = await target('submenu-open', lambda k: k['submenuOpen'] and len(k['packets']) >= len(menu_baseline['packets']) + 2)
-    menu_packets = suffix(menu_baseline['packets'], opened['packets'])
-    require(menu_packets[0]['hwnd'] == hwnd and menu_packets[0]['focus'] == MENU and
-            all(p['signature'] == SIGNATURE and p['vk'] == 0x0D and p['scan'] == 0x1C and not p['extended'] for p in menu_packets) and
-            [p['down'] for p in menu_packets] == [True, False], 'submenu lacked the native non-keypad Enter pair')
-    child = await call(wire, 'ui_find_element', {'automation_id': CHILD, 'control_type': 'MenuItem'})
+    check_menu_enter(ordinary, menu_baseline, opened)
+    child = await call(wire, 'ui_find_element', CHILD_SELECTOR)
     calls.append(child)
-    require(not child.error and child.body.get('found') is True and child.body.get('automationId') == CHILD and
-            child.body.get('controlType') == 'MenuItem', 'the exact real submenu child was not rediscovered after Enter')
-    invoke = await call(wire, 'ui_invoke', {'automation_id': CHILD, 'control_type': 'MenuItem'})
+    check_menu_child(child)
+    if editor:
+        original_open = await target('submenu-before-invoke', fresh=True)
+        require(original_open == opened, 'submenu child lookup affected the original receiver')
+    invoke = await call(wire, 'ui_invoke', CHILD_SELECTOR)
     calls.append(invoke)
-    require(not invoke.error and invoke.body.get('invoked') is True and
-            invoke.body.get('automationId') == CHILD and invoke.body.get('method') == 'InvokePattern',
-            f'the exact submenu child did not accept its separate action: {invoke.envelope}')
     exercised = await target('submenu-invoked', lambda k: k['submenuInvocations'] == 1 and not k['submenuOpen'])
-    require(exercised['packets'] == opened['packets'], 'provider invocation was substituted with keyboard input')
+    check_menu_invoke(invoke, opened, exercised)
 
-    strokes = ['F8', 'F9', 'F7'] * 32
-    expected = (pair(0x77, 0x42) + pair(0x78, 0x43) + pair(0x76, 0x41)) * 32
-    request_id = await wire.begin('tools/call', {'name': TOOL, 'arguments': {
-        'automation_id': EDITOR, 'keys': strokes, 'modifiers': ['ctrl', 'shift']}})
-    await target('cancel-accepted-prefix', lambda k: len(k['packets']) >= len(exercised['packets']) + 4)
+    request_id = await wire.begin('tools/call', {'name': TOOL, 'arguments':
+                                 arguments({'automation_id': EDITOR}, CANCEL_STROKES, ('ctrl', 'shift'))})
+    commit = await target('cancel-accepted-prefix', lambda k: len(k['packets']) >= len(exercised['packets']) + 4)
     await wire.abandon(request_id, 'receiver observed an accepted key prefix')
     released = await target('cancel-released', lambda k: len(k['packets']) > len(exercised['packets']) + 4 and
                             k['packets'][-1]['vk'] == 0x11 and not k['packets'][-1]['down'])
-    cancelled = suffix(exercised['packets'], released['packets'])
-    require(all(packet['focus'] == EDITOR for packet in cancelled), 'cancellation input reached another control')
-    accepted = cancel_prefix(cancelled, hwnd, expected)
     require(all(async_key(vk) >= 0 for vk in (0x10, 0x11, 0x76, 0x77, 0x78)), 'a key stayed physically down after cancellation')
     untouched(other, await foreign('after'))
     final = await target('settled')
-    require(final['packets'] == released['packets'], 'input replayed after cancellation')
-    require(final['submenuInvocations'] == 1 and not final['submenuOpen'], 'the provider action did not remain a single invocation')
+    accepted = check_cancel(exercised, commit, released, final)
     if editor:
-        physical = await physical_sample('cancel-physical-clear')
-        require(physical['pressed'] == [] and physical['foreground'] == int(hwnd) and physical['keyboard'] == final,
-                'cancelled input did not settle on the original receiver without held keys')
+        check_physical_clear(await physical_sample('cancel-physical-clear'), final)
     recorder.record(f'tool:{TOOL}', 'signed submenu Enter, exact child invocation, physical prefix and reverse release' if remaining else
                     'signed keypad and submenu Enter, exact focus refusal, exact child invocation, physical prefix and reverse release',
                     {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd, 'cancelId': request_id, 'cancelPrefix': accepted}, calls)
