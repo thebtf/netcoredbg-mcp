@@ -197,6 +197,46 @@ public sealed class NativeHeldModifiersTests
         finally { foreground = true; }
     }
 
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    public async Task HeldInputAdmissionDoesNotWaitForRegistryLifetimeLock(bool leased, bool foreground, bool allowed)
+    {
+        var canReceive = true;
+        var owner = Start(() => canReceive, _ => false, (_, _) => { });
+        if (leased) Assert.Null(Acquire(owner, [LeftCtrl], () => true));
+        await using var registry = SeedRegistry(owner, out var scope);
+        var type = registry.GetType();
+        if (!leased) type.GetField("_heldModifierLease", Instance)!.SetValue(registry, null);
+        canReceive = foreground;
+        var lifetimeGate = type.GetField("_lifetimeGate", Instance)!.GetValue(registry)!;
+        var matches = type.GetMethod("HeldInputMatches", Instance)!;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var holder = Task.Run(() =>
+        {
+            lock (lifetimeGate)
+            {
+                entered.SetResult();
+                release.Wait();
+            }
+        });
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            await entered.Task.WaitAsync(timeout);
+            var check = Task.Run(() => (bool)matches.Invoke(registry, [scope])!);
+            Assert.Equal(allowed, await check.WaitAsync(timeout));
+        }
+        finally
+        {
+            release.Set();
+            await holder.WaitAsync(timeout);
+            canReceive = true;
+        }
+    }
+
     private static IAsyncDisposable SeedRegistry(object owner, out object scope)
     {
         var type = Contract.Assembly.GetType("NetCoreDbg.Mcp.Stateless.Program", true)!
@@ -207,9 +247,9 @@ public sealed class NativeHeldModifiersTests
             Instance | BindingFlags.Public, null, ["held-session", "original"], null)!;
         type.GetField("_legacyWpfScope", Instance)!.SetValue(registry, scope);
         var lease = type.GetField("_heldModifierLease", Instance)!;
-        var tuple = Nullable.GetUnderlyingType(lease.FieldType)!;
-        var recipient = Activator.CreateInstance(tuple.GenericTypeArguments[2]);
-        lease.SetValue(registry, Activator.CreateInstance(tuple, scope, owner, recipient));
+        var constructor = Assert.Single(lease.FieldType.GetConstructors(Instance | BindingFlags.Public));
+        var recipient = Activator.CreateInstance(constructor.GetParameters()[2].ParameterType);
+        lease.SetValue(registry, constructor.Invoke([scope, owner, recipient]));
         return registry;
     }
 

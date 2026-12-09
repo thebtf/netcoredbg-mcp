@@ -10,7 +10,15 @@ internal static partial class Program
 {
     private sealed partial class DebugSessionRegistry
     {
-        private (LegacyWpfScope Scope, NativeHeldModifiers State, NativeSceneSessionBinding.HeldModifierRecipient Recipient)? _heldModifierLease;
+        private sealed class HeldModifierLease(LegacyWpfScope scope, NativeHeldModifiers state,
+            NativeSceneSessionBinding.HeldModifierRecipient recipient)
+        {
+            internal LegacyWpfScope Scope { get; } = scope;
+            internal NativeHeldModifiers State { get; } = state;
+            internal NativeSceneSessionBinding.HeldModifierRecipient Recipient { get; } = recipient;
+        }
+
+        private HeldModifierLease? _heldModifierLease;
 
         private NativeHeldModifiers.Retirement DrainHeldModifiersUnderLifetimeGate()
         {
@@ -25,7 +33,7 @@ internal static partial class Program
                 var outcome = lease.State.Retire();
                 if (outcome.Blocker is { } failure)
                     return new(new($"Release of held modifiers is incomplete: {failure.Message} Restore focus to the original window and release its modifiers before changing the session.", true), null);
-                _heldModifierLease = null;
+                Volatile.Write(ref _heldModifierLease, null);
                 return outcome;
             }
             finally { lease.Scope.Exit(); }
@@ -61,8 +69,9 @@ internal static partial class Program
 
         private bool HeldInputMatches(LegacyWpfScope scope)
         {
-            lock (_lifetimeGate)
-                return _heldModifierLease is not { } lease || ReferenceEquals(lease.Scope, scope) && lease.State.CanReceive();
+            // The slot's handoff continuation can call this under its own gate. Only read the published receiver.
+            var lease = Volatile.Read(ref _heldModifierLease);
+            return lease is null || ReferenceEquals(lease.Scope, scope) && lease.State.CanReceive();
         }
 
         private bool HasHeldInput(LegacyWpfScope scope)
@@ -105,16 +114,24 @@ internal static partial class Program
                     if (!binding.TryClearRetainedUiHelper())
                         return LegacyUncertainError("A previous window operation has unconfirmed cleanup; no modifier release was attempted. Do not automatically retry.", state);
                 }
+                NativeSceneSessionBinding.HeldModifierRecipient recipient;
+                NativeHeldModifiers ledger;
                 if (lease is null)
                 {
                     var selected = scope.WindowExplicitlySelected ? scope.Window : null;
-                    if (binding.BindHeldModifierRecipient(selected, scope.InitialStateWindow) is not { } recipient)
+                    if (binding.BindHeldModifierRecipient(selected, scope.InitialStateWindow) is not { } original)
                         return LegacyError("The original keyboard recipient could not be confirmed in foreground.", state);
-                    lease = (scope, NativeHeldModifiers.ForWindows(recipient.CanReceive, recipient.Gone), recipient);
+                    recipient = original;
+                    ledger = NativeHeldModifiers.ForWindows(recipient.CanReceive, recipient.Gone);
                 }
-                var ledger = lease.Value.State;
+                else
+                {
+                    recipient = lease.Recipient;
+                    ledger = lease.State;
+                }
                 var failure = operation == NativeHeldModifiers.Hold ? ledger.Acquire(requested!, current) : ledger.ReleaseOwned(requested, current);
-                _heldModifierLease = ledger.HasOwnedKeys ? lease : null;
+                var next = ledger.HasOwnedKeys ? lease ?? new HeldModifierLease(scope, ledger, recipient) : null;
+                if (!ReferenceEquals(lease, next)) Volatile.Write(ref _heldModifierLease, next);
                 return failure is null ? LegacyResponse(ledger.Snapshot(operation), state) : HeldModifierFailure(failure, state);
             }
         }
