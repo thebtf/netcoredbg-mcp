@@ -311,6 +311,70 @@ def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     assert not target.exists()
 
 
+@pytest.mark.parametrize("samples", [(1,), (2, 1), (2,)])
+def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypatch, tmp_path, samples):
+    from tests import native_expression_family as family
+
+    work = tmp_path.resolve()
+    peer = work / "reference/env/Scripts/netcoredbg-mcp.exe"
+    peer.parent.mkdir(parents=True)
+    peer.touch()
+    monkeypatch.setattr(negotiation, "hosted_work", lambda: ("windows-x64", work))
+    monkeypatch.setattr(negotiation.psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 123.0))
+    ticks = iter((0.0, 0.0, 0.1, 5.1))
+    monkeypatch.setattr(family, "monotonic", lambda: next(ticks), raising=False)
+    reaped = set()
+    opened = []
+    refusal = {"code": -32602, "data": "", "message": "Invalid request parameters"}
+
+    async def start(*args, **kwargs):
+        pid = 40 + len(opened)
+        opened.append(pid)
+        stdout = asyncio.StreamReader()
+        if pid == 40:
+            stdout.feed_data(wire_frame("received", 1, error=refusal)["text"].encode())
+        stdout.feed_eof()
+
+        async def drain():
+            pass
+
+        async def wait():
+            reaped.add(pid)
+            return 0
+
+        stdin = SimpleNamespace(write=lambda _: None, drain=drain, close=lambda: None)
+        return SimpleNamespace(pid=pid, stdin=stdin, stdout=stdout, wait=wait)
+
+    async def observe_legacy(wire, markers):
+        return {"scope": "known-good control"}
+
+    monkeypatch.setattr(negotiation.asyncio, "create_subprocess_exec", start)
+    monkeypatch.setattr(negotiation, "legacy", observe_legacy)
+    current = iter(samples)
+
+    def observe():
+        assert opened[-1] in reaped
+        return {"kind": "private-self-job", "observerPid": 24, "activeProcesses": next(current, samples[-1]),
+                "totalProcesses": 5}
+
+    records = asyncio.run(capture(peer, [], work / "reference-negotiation", {}, observe_family=observe))
+    modern = records["modern"]
+    assert modern["observation"] == {"outcome": "discovery_error", "error": refusal}
+    negotiation.require_clean_pagination_eof(modern)
+    if samples[0] == 2:
+        assert modern["processFamilyBeforeDrain"]["activeProcesses"] == 2
+    else:
+        assert "processFamilyBeforeDrain" not in modern
+    if samples[-1] == 2:
+        assert list(records) == ["modern"] and opened == [40]
+        with pytest.raises(ValueError, match="original owned lifetime drained"):
+            negotiation.require_owned_lifetime(modern, "reference", "windows-x64")
+    else:
+        assert list(records) == ["modern", "legacy"]
+        negotiation.require_owned_lifetime(modern, "reference", "windows-x64",
+                                           profile=negotiation.NEGOTIATION, dialect="modern")
+
+
 @pytest.mark.parametrize("outcome", ("clean", "late-child", "startup-error", "foreign-workspace"))
 def test_hosted_worker_preserves_terminal_failure_but_not_transport_failure(monkeypatch, tmp_path, outcome):
     env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",

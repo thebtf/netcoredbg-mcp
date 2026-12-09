@@ -1,15 +1,15 @@
 """Headless hosted control for the negotiation observer's process family."""
 
 import argparse
+import asyncio
 import json
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 from . import native_installed_pair as pair
-from . import native_protocol_negotiation as negotiation
+from .native_expression_family import consumer_family, family_empty, wait_for_family
 from .native_protocol_qualification_job import hosted
 from .native_replacement_verify import require
 
@@ -34,7 +34,7 @@ subprocess.Popen([sys.executable, '-B', '-c', sys.argv[1], sys.argv[2]],
 
 
 def observe(platform, release):
-    with negotiation.consumer_family() as family:
+    with consumer_family() as family:
         subprocess.run([sys.executable, "-B", "-c", SPAWN_AFTER_EOF, WAIT_FOR_RELEASE, str(release)],
                        input=b"", check=True, timeout=8)
         try:
@@ -45,10 +45,8 @@ def observe(platform, release):
                     f"The descendant created after EOF escaped the observer: {live}")
         finally:
             release.touch()
-        until = time.monotonic() + 5
-        while not negotiation.family_empty(platform, drained := family()) and time.monotonic() < until:
-            time.sleep(.025)
-        require(negotiation.family_empty(platform, drained), f"The controlled family did not drain: {drained}")
+        _, drained = asyncio.run(wait_for_family(platform, family))
+        require(family_empty(platform, drained), f"The controlled family did not drain: {drained}")
         print(json.dumps({"lateChild": live, "drained": drained}))
 
 

@@ -15,7 +15,7 @@ import psutil
 from . import native_installed_pair as pair
 from .installed_python_reference import REFERENCE, TESTS
 from .installed_reference_consumer import PROTOCOL, require
-from .native_expression_family import consumer_family, family_empty
+from .native_expression_family import consumer_family, family_empty, wait_for_family
 from .native_replacement_verify import digest, encoded
 from .native_protocol_subscriptions import NotificationWire
 
@@ -623,7 +623,10 @@ async def capture(peer, arguments, workspace, env, *, observe_family, profile=NE
                 else:
                     # The peer was reaped. A separate kernel witness can still find an EOF-time orphan.
                     try:
-                        result["processFamily"] = observe_family()
+                        initial, terminal = await wait_for_family(platform, observe_family)
+                        if not family_empty(platform, initial):
+                            result["processFamilyBeforeDrain"] = initial
+                        result["processFamily"] = terminal
                     except OSError as exc:
                         result["ownershipError"] = f"{type(exc).__name__}: {exc}"
                 result["forced"] = forced
