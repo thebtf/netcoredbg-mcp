@@ -566,6 +566,27 @@ class HostedRasterAdmissionTests(unittest.TestCase):
             trace = docs[case["source"]]
             self.assertEqual({key: trace[key] for key in header}, header)
             self.assertEqual(trace["records"][0]["id"], case["id"])
+        from . import native_raster_continuation as continuation
+        from .native_raster_receipt import CANDIDATE_CORE
+
+        core = continuation.original_source()
+        prior = {stage: dict(row, archive=continuation.ORIGINAL) for stage, row in paired.items()}
+        current = {stage: dict(row, archive=continuation.ORIGINAL) if stage in CANDIDATE_CORE else row
+                   for stage, row in candidate.items()}
+        docs, receipt = _documents(header, stamp, {"candidate": current, "reference": prior}, "candidate.zip")
+        self.assertEqual(receipt["sources"]["core"], core)
+        self.assertEqual(receipt["sources"]["continuation"]["sourceSha"], stamp["sourceSha"])
+        core_trace = docs["traces/AC-036-1.json"]
+        self.assertEqual(core_trace["sourceSha"], core["sourceSha"])
+        self.assertEqual(core_trace["runId"], core["runId"])
+        self.assertEqual(core_trace["sources"], ["core"])
+        mixed_trace = docs["traces/AC-036-2.json"]
+        self.assertNotIn("sourceSha", mixed_trace)
+        self.assertEqual(mixed_trace["sources"], ["continuation", "core"])
+        actual = mixed_trace["records"][0]["actual"]
+        self.assertEqual(actual["wrong-hwnd"]["evidenceSource"], "core")
+        self.assertEqual(actual["unknown-affinity"]["evidenceSource"], "continuation")
+        self.assertNotIn("archive", actual["unknown-affinity"])
         for stage in PROFILE_CALLS[CLICK]:
             paired[stage] = observation(stage, {"element_id"})
         with self.assertRaisesRegex((AssertionError, ValueError), "missing observed frozen option ui_click_annotated/generation"):

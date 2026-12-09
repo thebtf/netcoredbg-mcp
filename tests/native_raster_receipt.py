@@ -759,8 +759,6 @@ def assemble(output, package, *, source, run, attempt, job, store):
         display, display_receipt = _display_evidence(output, stamp)
         peers = _replay_journeys(output, header, stamp, bridge_hash, display)
     pending, receipt = _documents(header, stamp, peers, package.name)
-    if original.is_file():
-        receipt["originalCore"] = continuation.original_source()
     receipt["displayTopology"] = display_receipt
     receipt["packageMembers"] = {"bridge/FlaUIBridge.exe": bridge_hash}
     if store:
@@ -776,10 +774,29 @@ def assemble(output, package, *, source, run, attempt, job, store):
 def _documents(header, stamp, peers, package_name):
     catalog = json.loads((REFERENCE / "catalog.json").read_bytes())["catalog"]["tools"]
     pending = {}
+    identity_keys = ("sourceSha", "runId", "attempt", "jobId")
+    sources = None
+    if any("archive" in row for observations in peers.values() for row in observations.values()):
+        sources = {"core": continuation.original_source(), "continuation": {key: stamp[key] for key in identity_keys}}
 
     def emit(id, stages, reference_stages):
         actual = {stage: peers["candidate"][stage] for stage in stages}
         reference = {stage: peers["reference"][stage] for stage in reference_stages}
+        trace_header = header
+        if sources is not None:
+            used = set()
+            for records in (actual, reference):
+                for stage, row in records.items():
+                    owner = "core" if row.get("archive") == continuation.ORIGINAL else "continuation"
+                    require(owner == ("core" if stage in CANDIDATE_CORE else "continuation"),
+                            "raster observation is attributed to the wrong source")
+                    records[stage] = dict(row, evidenceSource=owner)
+                    used.add(owner)
+            trace_header = {key: value for key, value in header.items() if key != "sourceSha"}
+            trace_header["sources"] = sorted(used)
+            if len(used) == 1:
+                origin = sources[next(iter(used))]
+                trace_header.update((key, origin[key]) for key in identity_keys)
         if id == "AC-036-2":
             reference["intentionalSafetyDifference"] = {
                 "source": "0532ba3b77daf7b1604d86d54c91b7a05a0d7e50:src/netcoredbg_mcp/tools/ui.py:2505-2542",
@@ -787,7 +804,7 @@ def _documents(header, stamp, peers, package_name):
             }
         source_name = f"traces/{id.replace(':', '-').replace('/', '-')}.json"
         observed = ", ".join(stages)
-        pending[source_name] = {**header, "records": [{"id": id, "observed": observed, "actual": actual,
+        pending[source_name] = {**trace_header, "records": [{"id": id, "observed": observed, "actual": actual,
                                                      "request": {s: row["request"] for s, row in actual.items()},
                                                      "reference": reference}]}
         return {"id": id, "observed": observed, "source": source_name, "status": "PRODUCT_WORKS"}
@@ -806,6 +823,8 @@ def _documents(header, stamp, peers, package_name):
     receipt = {**stamp, "coverage": {"tools": list(PROFILE_CALLS), "prompts": [], "resources": []},
                "ownedCleanup": True, "artifact": artifact, "packageArtifact": f"package-{artifact}",
                "packageFile": package_name, "cases": cases}
+    if sources is not None:
+        receipt["sources"] = sources
     pending["qualification.json"] = receipt
     return pending, receipt
 
