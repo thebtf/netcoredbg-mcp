@@ -27,7 +27,11 @@ ALL_TOOLS = (*SOURCE_TOOLS, "get_build_diagnostics", "apply_code_change")
 
 async def capture(platform):
     root, inputs = prepare(platform, fixture=None)
-    evidence = root / "evidence"
+    await capture_phases(root, inputs, root / "evidence")
+
+
+async def capture_phases(root, inputs, evidence):
+    platform = inputs["platform"]
     for key, profile in (("source", "qualification"), ("build", "diagnostics"), ("enc", None)):
         scratch = root / key
         output = evidence / key
@@ -240,6 +244,27 @@ def success_rows(output, inputs, side):
     return calls, diagnostics, managed
 
 
+def profile_pairs(peers):
+    properties = frozen("catalog")["catalog"]["tools"]
+    for tool in ALL_TOOLS:
+        fields = properties[tool]["inputSchema"]["properties"]
+        for field in (None, *fields):
+            pair = []
+            for sources, build, live in peers.values():
+                if tool == "apply_code_change" and "calls" not in live:
+                    pair.append(live)
+                    continue
+                wire = live["calls"].values() if tool == "apply_code_change" else (*sources, *build)
+                matches = [
+                    row
+                    for row in wire
+                    if tool_name(row) == tool and (field is None or field in arguments(row))
+                ]
+                require(bool(matches), f"Missing explicit observed input {tool}/{field}")
+                pair.append({"calls": matches})
+            yield f"tool:{tool}" + (f"/{field}" if field else ""), pair
+
+
 def assemble(output, *, store, run, attempt, job):
     inputs = load(output / "inputs.json")
     require(inputs["wheelSha256"] == DIGEST, "Wrong frozen release wheel")
@@ -272,25 +297,7 @@ def assemble(output, *, store, run, attempt, job):
 
     if store:
         (output / "traces").mkdir()
-    properties = frozen("catalog")["catalog"]["tools"]
-    profiles = []
-    for tool in ALL_TOOLS:
-        fields = properties[tool]["inputSchema"]["properties"]
-        for field in (None, *fields):
-            pair = []
-            for sources, build, live in peers.values():
-                if tool == "apply_code_change" and "calls" not in live:
-                    pair.append(live)
-                    continue
-                wire = live["calls"].values() if tool == "apply_code_change" else (*sources, *build)
-                matches = [
-                    row
-                    for row in wire
-                    if tool_name(row) == tool and (field is None or field in arguments(row))
-                ]
-                require(bool(matches), f"Missing explicit observed input {tool}/{field}")
-                pair.append({"calls": matches})
-            profiles.append(emit(f"tool:{tool}" + (f"/{field}" if field else ""), pair))
+    profiles = [emit(key, pair) for key, pair in profile_pairs(peers)]
     retain("profiles.json", {**header, "rows": profiles})
     cases = [
         emit("AC-041-1", [{"source": q, "diagnostics": b} for q, b, _ in peers.values()]),
