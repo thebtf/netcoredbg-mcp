@@ -942,9 +942,9 @@ async def capture_stages(output, work, stamp, inputs, profiles, parked, stages):
 
 
 MAINTAINED_DELTAS = {
-    text.TARGETED: 'Native requires selector agreement and can refuse without input. Wheel bridge tests exact ID; it does not establish selector agreement. Native fallback ^S and ^s invoke different commands; both wheel bridge chords invoke plain Ctrl+S.',
-    text.FOCUSED: 'Native wrong-window refusal and recovery are separate from ordinary focused delivery on the released wheel.',
-    text.BATCH: 'Native rejects an unrepresentable delay before dispatch and stops after an owned focus-changing prefix. The pinned wheel is observed with a bounded batch, not credited with these checks or the long native cadence.',
+    text.TARGETED: 'Native requires selector agreement and verifies the receiver effect. The wheel bridge tests exact ID. The bridge-less wheel focuses the editor but rejects NUMPADENTER before input. Native fallback ^S and ^s invoke different commands; both wheel bridge chords invoke plain Ctrl+S.',
+    text.FOCUSED: 'The wheel bridge delivers focused input. The bridge-less wheel acknowledges F7 without delivering it. Native tests also require wrong-window refusal and recovery.',
+    text.BATCH: 'The wheel bridge delivers the bounded batch. The bridge-less wheel refuses the keypad entry without delivering the ordinary Enter prefix. Native also rejects an unrepresentable delay and stops after an owned focus-changing prefix.',
     scoped.TOOL: 'Both peers verify keypad Enter and real popup invocation with the bridge, and refuse without it. Cancellation and same-owner reverse release after focus loss are native observations only.',
     held.HOLD: 'Native refuses an already-down foreign Ctrl without claiming it. The released wheel is used for ordinary owned hold and the bridge-less refusal.',
     held.GET: 'Native reads its owned ledger through the foreign-key refusal. The wheel is observed for the ordinary owned ledger and bridge-less empty state.',

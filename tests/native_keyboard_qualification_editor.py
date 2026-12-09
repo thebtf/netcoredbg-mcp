@@ -1,5 +1,7 @@
 """Exercise and replay the installed editor's original-window keyboard boundary."""
 
+import re
+
 from . import native_held_modifier_consumer as held
 from . import native_scoped_keys_consumer as scoped
 from . import native_text_keys_consumer as text
@@ -212,14 +214,20 @@ def wheel_group(label, tool):
     return tool
 
 
+def check_legacy_keypad_failure(reply, before, after, *, recipient):
+    error = rf'Cannot send keys to {recipient}: SendInput failed for NUMPADENTER down: Win32 error [0-9]+'
+    require(re.fullmatch(error, reply.error or '') is not None and after == before,
+            'legacy keypad failure must match the frozen wheel and deliver no input')
+
+
 def check_wheel_step(label, reply, before, after, primary):
     require(after['hwnd'] == after['foreground'] == before['hwnd'], 'released keys left the original foreground')
     if label == 'wheel-targeted' and primary:
         text.check_targeted(reply, before, after, primary)
     elif label == 'wheel-targeted':
-        require(not reply.error and reply.body == {'sent': '{NUMPADENTER}', 'method': 'element_search'} and
-                after['text'].replace('\r\n', '\n') == '\n' and after['nextText'] == '', 'released keypad target did not edit')
-        text.received(before, after, scoped.EDITOR, scoped.pair(13, 0x1C, True))
+        check_legacy_keypad_failure(reply, {**before, 'focus': scoped.EDITOR}, after, recipient='element')
+    elif label == 'wheel-batch' and not primary:
+        check_legacy_keypad_failure(reply, before, after, recipient='focused element')
     elif label == 'wheel-scoped':
         scoped.check_keypad(reply, before, after)
         require(reply.body['final_held_modifiers'] == [] and reply.body['release_result'] == {'released': True, 'modifiers': []},
@@ -247,13 +255,11 @@ def check_wheel_step(label, reply, before, after, primary):
                 after['nextText'] == text.FOCUSED_TEXT and after['text'] == before['text'], 'released focused text missed its recipient')
         text.received(before, after, text.NEXT, text.unicode_pairs(text.FOCUSED_TEXT))
     elif label == 'wheel-focused':
-        require(not reply.error and reply.body == {'sent': '{F7}', 'target': 'focused'} and
-                all(after[field] == before[field] for field in ('text', 'nextText')), 'released focused F7 changed text')
-        text.received(before, after, text.NEXT, scoped.pair(0x76, 0x41))
+        require(not reply.error and reply.body == {'sent': '{F7}', 'target': 'focused'} and after == before,
+                'released focused F7 must acknowledge without delivering input on the bridge-less wheel')
     else:
         delay = reply.arguments.get('delay_ms', 50)
-        expected = {'sent': True, 'count': 2, 'method': 'bridge_batch', 'delay_ms': delay} if primary else {
-            'sent': True, 'count': 3, 'method': 'pywinauto_sequential'}
+        expected = {'sent': True, 'count': 2, 'method': 'bridge_batch', 'delay_ms': delay}
         require(label == 'wheel-batch' and not reply.error and reply.body == expected and after['nextText'] == before['nextText'] and
                 after['text'].replace('\r\n', '\n') == before['text'].replace('\r\n', '\n') + '\n\n',
                 'released batch did not produce both line breaks on the original editor')

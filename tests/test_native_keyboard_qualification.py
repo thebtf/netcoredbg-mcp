@@ -224,8 +224,8 @@ def test_released_fallback_receipt_rejects_effect_even_with_matching_index(tmp_p
             qualification.stage_origin(tmp_path, stamp, 'editor-released')
 
 
-@pytest.mark.parametrize('changed', [None, 'order', 'cadence', 'foreign', 'forced', 'wrong-entry', 'stop'])
-def test_paired_fallback_wheel_proves_live_input_and_refusals(tmp_path, changed):
+@pytest.mark.parametrize('changed', [None, 'wrong-error', 'batch-input', 'focused-input', 'foreign', 'forced', 'wrong-entry', 'stop'])
+def test_paired_fallback_wheel_proves_legacy_input_failure_and_refusals(tmp_path, changed):
     from .native_scoped_keys_consumer import pair
 
     root = tmp_path / 'keyboard'
@@ -252,19 +252,20 @@ def test_paired_fallback_wheel_proves_live_input_and_refusals(tmp_path, changed)
         keyboard['packets'] += [dict(hwnd='510', foreground='510', vk=vk, scan=scan, extended=extended, down=down,
                                      focus=focus, signature=SIGNATURE, observedMs=tick) for vk, scan, extended, down in edges]
 
+    keyboard['focus'] = 'DiscoveryMainWindow'
     observe('reference-before', ident=2)
-    keyboard['text'] = '\n'
-    packets(pair(13, 28, True), first, 10)
+    keyboard['focus'] = first
+    error = 'SendInput failed for NUMPADENTER down: Win32 error 0'
     operation('wheel-targeted', 'ui_send_keys', {'automation_id': first, 'control_type': 'Edit', 'keys': '{NUMPADENTER}'},
-              {'sent': '{NUMPADENTER}', 'method': 'element_search'})
-    keyboard['text'] += '\n\n'
-    packets(pair(13, 28, changed == 'order'), first, 100)
-    packets(pair(13, 28, changed != 'order'), first, 101 if changed == 'cadence' else 240)
+              {'error': 'generic failure' if changed == 'wrong-error' else f'Cannot send keys to element: {error}'})
+    if changed == 'batch-input':
+        packets(pair(13, 28), first, 100)
     operation('wheel-batch', 'ui_send_keys_batch', {'automation_id': first, 'keys': ['{ENTER}', '', '{NUMPADENTER}'], 'delay_ms': 70},
-              {'sent': True, 'count': 3, 'method': 'pywinauto_sequential'})
+              {'error': f'Cannot send keys to focused element: {error}'})
     keyboard['focus'] = second
     operation('wheel-focus', 'ui_set_focus', {'automation_id': second}, {'focused': True}, group='ui_send_keys_focused')
-    packets(pair(118, 65), second, 300)
+    if changed == 'focused-input':
+        packets(pair(118, 65), second, 300)
     operation('wheel-focused', 'ui_send_keys_focused', {'keys': '{F7}'}, {'sent': '{F7}', 'target': 'focused'})
     for tool, args in editor.FALLBACK_CALLS:
         body = {'modifiers': []} if tool == 'ui_get_held_modifiers' else {
@@ -298,7 +299,7 @@ def test_paired_fallback_wheel_proves_live_input_and_refusals(tmp_path, changed)
         assert item['files']['wire'] == 'keyboard/raw/editor-wheel-fallback/fallback-wpf-reference-wire.json'
         assert (tmp_path / item['files']['wire']).is_file()
     else:
-        reason = 'transitions|ignored its delay|decoy received input|cleanup not proven|different executable|receiver did not stop'
+        reason = 'legacy keypad failure|released focused F7|decoy received input|cleanup not proven|different executable|receiver did not stop'
         with pytest.raises(ValueError, match=reason):
             qualification.stage_origin(root, stamp, stage, relative_to=tmp_path)
 
