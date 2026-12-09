@@ -101,6 +101,13 @@ def tool_request(call, name):
     return call.request["params"]["arguments"]
 
 
+def frame_in_source(frame, source):
+    path = frame.get("source")
+    if isinstance(path, dict):
+        path = path.get("path")
+    return isinstance(path, str) and type(source)(path) == source
+
+
 def bound_stop(continued, stack, observed, source, line, *, location_required=False):
     tool_request(continued, "continue_execution")
     tool_request(stack, "get_call_stack")
@@ -115,7 +122,7 @@ def bound_stop(continued, stack, observed, source, line, *, location_required=Fa
         and (located is None or (isinstance(located, dict)
             and type(located.get("line")) is int and located["line"] == line
             and isinstance(located.get("file"), str) and path_type(located["file"]) == source))
-        and frame["line"] == line and path_type(frame["source"]) == source
+        and frame["line"] == line and frame_in_source(frame, source)
         and continued.received < stack.sent and stack.body.get("state") == "stopped"
         and isinstance(frames, list) and bool(frames) and frames[0] == frame,
         "The continued call and bound stack did not establish the witnessed stop",

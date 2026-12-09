@@ -45,12 +45,15 @@ class Trial:
         self.frames.extend([request(ident, tool, **(arguments or {})), result(ident, **body)])
 
     def stack(self, phase, site, file, line, function, *, continued=False):
-        frame = {"id": len(self.stops), "line": line, "source": str(file), "name": function}
+        where = {"path": str(file)} if self.mutation == "source-object" else str(file)
+        frame = {"id": len(self.stops), "line": line, "source": where, "name": function}
         if continued:
+            timed_out = (self.mutation, phase, site) == ("first-continue-timeout", "first", "before-checkpoint")
             self.call(
                 "continue_execution",
                 label=f"continue-{site}",
-                state="stopped",
+                state="running" if timed_out else "stopped",
+                timed_out=timed_out,
                 location={"file": str(file), "line": line},
             )
         self.stops.append(
@@ -173,11 +176,22 @@ class Trial:
                 {"tracepoint_id": ident, "since": None},
                 data={"entries": entries, "truncated": False},
             )
+        after_first = {**filtered, "after_timestamp": traces[0][0]["timestamp"]}
+        if self.mutation == "stalled-page":
+            after_first = filtered
         self.call(
             "get_trace_delta",
             {"cursor": filtered, "limit": 1},
             label="filtered-limit-one",
-            data={"entries": traces[0][:1], "stale": False, "limited": True, "cursor": filtered},
+            data={"entries": traces[0][:1], "stale": False, "limited": True,
+                  "cursor": filtered, "next_cursor": after_first},
+        )
+        self.call(
+            "get_trace_delta",
+            {"cursor": after_first, "limit": 1},
+            label="filtered-next-page",
+            data={"entries": traces[0][:1] if self.mutation == "repeat-page" else traces[0][1:2],
+                  "stale": False, "limited": True, "cursor": after_first},
         )
         self.call(
             "instrumentation_group_clear",
@@ -442,12 +456,21 @@ def test_original_calls_keep_scope_cursor_and_stock_refusal(tmp_path, platform):
         ("adapter", "did not observe the prepared adapter"),
         ("stop-owner", "did not come from the original stopped owner"),
         ("survivor", "did not drain the prepared installed peer"),
+        ("stalled-page", "first direct trace entry"),
+        ("repeat-page", "second direct trace entry"),
+        ("first-continue-timeout", "did not establish the witnessed stop"),
     ],
 )
 def test_replay_rejects_substituted_effect_or_cleanup(tmp_path, mutation, reason):
     origin = evidence(tmp_path, "windows-x64", mutation)
     with pytest.raises(ValueError, match=reason):
         instrumentation.replay(tmp_path, origin)
+
+
+def test_actual_stack_frame_sources_can_be_objects(tmp_path):
+    origin = evidence(tmp_path, "windows-x64", "source-object")
+    result = instrumentation.replay(tmp_path, origin)
+    assert sum(map(len, result["profiles"].values())) == 42
 
 
 def test_earlier_attempt_cannot_supply_current_instrumentation_evidence(tmp_path):

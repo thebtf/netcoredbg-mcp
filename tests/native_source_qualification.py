@@ -8,7 +8,8 @@ import json
 import os
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import unquote, urlsplit
 
 from .installed_python_reference import DIGEST
 from .installed_reference_consumer import PROTOCOL
@@ -17,7 +18,7 @@ from .native_install_runner import admit, archive_member, prepare, sha256
 from .native_live_edit_runner import capture as capture_live_edit
 from .native_live_edit_runner import require_progress
 from .native_replacement_verify import frozen, load, require, save
-from .native_source_roots_runner import observe_project_profile
+from .native_source_roots_runner import SYMBOL, expect_rows, locations, observe_project_profile
 
 CARD = "NCD-041"
 SIDES = ("candidate", "reference")
@@ -115,6 +116,38 @@ def arguments(call):
     return call["request"]["params"]["arguments"]
 
 
+def verify_symbol_rows(calls, fixtures, platform):
+    windows = platform == "windows-x64"
+    path_type = PureWindowsPath if windows else PurePosixPath
+    declarations = {path_type(root): locations(files) for root, files in fixtures.items()}
+    require(len(declarations) == 2 and all(len(rows) == 2 for rows in declarations.values()),
+            "Missing original source declaration fixtures")
+    observed = set()
+    for call in calls:
+        if tool_name(call) != "find_code_symbol":
+            continue
+        (grant,) = call["rootsReply"]["result"]["roots"]
+        uri = urlsplit(grant["uri"])
+        require(uri.scheme == "file" and not (uri.netloc or uri.query or uri.fragment),
+                "Symbol lookup did not receive a local fixture root")
+        path = unquote(uri.path)
+        root = path_type(path.lstrip("/") if windows else path)
+        args = arguments(call)
+        kind = args.get("kind")
+        require(root in declarations and args.get("name") == SYMBOL and kind in (None, "class", "method"),
+                "Symbol lookup did not use the expected fixture and selector")
+        body = tool_body(call["response"])
+        data = body.get("data")
+        require(body.get("state") == "idle" and "error" not in body and isinstance(data, dict)
+                and path_type(data.get("project_root", "")) == root,
+                "Symbol lookup did not return a result for its granted root")
+        expected = [] if kind == "method" else [dict(row, name=SYMBOL, kind="class") for row in declarations[root]]
+        expect_rows(data, expected)
+        observed.add((root, kind))
+    require(observed == {(root, kind) for root in declarations for kind in (None, "class", "method")},
+            "Missing symbol lookup results for a granted root or selector")
+
+
 def success_rows(output, inputs, side):
     source_path, build_path = (output / kind / side for kind in ("source", "build"))
     expected_entry = inputs["host" if side == "candidate" else "reference"]
@@ -142,6 +175,7 @@ def success_rows(output, inputs, side):
         {tool_name(call) for call in calls} == set(SOURCE_TOOLS),
         "Missing requested source functions",
     )
+    verify_symbol_rows(calls, load(source_path.parent / "fixtures.json"), inputs["platform"])
     context = [call for call in calls if tool_name(call) == "get_source_context"]
     require(
         len(context) >= 5

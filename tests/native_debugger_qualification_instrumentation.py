@@ -15,6 +15,7 @@ from .native_instrumentation_qualification import (
     SIDES,
     TOOLS,
     bound_stop,
+    frame_in_source,
     replay_trial,
     tool_request,
 )
@@ -200,7 +201,7 @@ def _prove_stock(directory, source, calls, effect):
         initial["phase"] == "first"
         and initial["site"] == "after-function"
         and initial["target"] == effect["generations"][0]
-        and type(source)(initial["frame"]["source"]) == other
+        and frame_in_source(initial["frame"], other)
         and initial["frame"]["line"] == runner.marker(directory / other.name, "OTHER_FILE")
         and _data(initial_stack, "get_call_stack", {"levels": 1})["frames"][0] == initial["frame"],
         "Scoped clear did not follow the original secondary file stop",
@@ -230,7 +231,7 @@ def _prove_stock(directory, source, calls, effect):
     deltas, logs = _named(calls, "get_trace_delta"), _named(calls, "get_trace_log")
     require(len(deltas) == len(logs) == 2, "Expected the original direct and grouped trace streams")
     first_journal = next(iter(effect["journal"].values()))
-    limited = one("filtered-limit-one")
+    limited, second_page = one("filtered-limit-one"), one("filtered-next-page")
     for index, (ident, location) in enumerate(((direct_id, direct_site), (group_id, grouped_site))):
         delta = _data(deltas[index], "get_trace_delta", {"cursor": cursor, "tracepoint_id": ident})
         log = _data(logs[index], "get_trace_log", {"tracepoint_id": ident, "since": None})
@@ -254,12 +255,21 @@ def _prove_stock(directory, source, calls, effect):
         )
         if index == 0:
             page = _data(limited, "get_trace_delta", {"cursor": filtered_cursor, "limit": 1})
+            next_cursor = page.get("next_cursor")
             require(
                 page["cursor"] == filtered_cursor
                 and page["entries"] == entries[:1]
                 and page["stale"] is False
-                and page["limited"] is True,
-                "The filtered cursor did not return the first direct trace entry",
+                and page["limited"] is True
+                and isinstance(next_cursor, dict) and next_cursor != filtered_cursor
+                and next_cursor.get("tracepoint_id") == direct_id,
+                "The filtered cursor did not return the first direct trace entry and advance",
+            )
+            next_page = _data(second_page, "get_trace_delta", {"cursor": next_cursor, "limit": 1})
+            require(
+                len(entries) >= 2 and next_page["entries"] == entries[1:2]
+                and next_page["cursor"] == next_cursor and next_page["stale"] is False,
+                "The advanced cursor did not return the second direct trace entry",
             )
         else:
             require(
@@ -284,6 +294,9 @@ def _prove_stock(directory, source, calls, effect):
         "Group, direct tracepoint, or original cursor did not retire",
     )
     first_pass, second_pass = _named(calls, "continue-before-checkpoint")
+    checkpoints = _named(calls, "before-checkpoint-stack")
+    first_stop = next(stop for stop in effect["stops"] if stop["site"] == "before-checkpoint")
+    bound_stop(first_pass, checkpoints[0], first_stop, source, site("CHECKPOINT")["line"])
     _ordered(
         inspect,
         deltas[0],
@@ -291,8 +304,10 @@ def _prove_stock(directory, source, calls, effect):
         deltas[1],
         logs[1],
         limited,
+        second_page,
         group_clear,
         first_pass,
+        checkpoints[0],
         remove,
         log_clear,
         expired,
@@ -302,7 +317,6 @@ def _prove_stock(directory, source, calls, effect):
         after_pass = one("removed-traces-before-restart")
         restart, retired = one("restart_debug"), one("retired-cursor")
         (remaining,) = global_clear
-        checkpoints = _named(calls, "before-checkpoint-stack")
         original_stop = effect["stops"][-2]
         bound_stop(second_pass, checkpoints[1], original_stop, source, site("CHECKPOINT")["line"])
         _ordered(
@@ -371,7 +385,7 @@ def _prove_programmable(directory, source, side, calls, effect):
         and function_stack.body.get("state") == "stopped"
         and function_stack.body["data"]["frames"][0] == first["frame"]
         and first["frame"]["line"] in (function_line - 1, function_line)
-        and type(source)(first["frame"]["source"]) == source
+        and frame_in_source(first["frame"], source)
         and first["frame"]["name"].endswith(".FunctionSite()")
         and first["target"] == second["target"] == effect["generations"][0],
         "Function breakpoint and condition were not observed on the owned fixture",

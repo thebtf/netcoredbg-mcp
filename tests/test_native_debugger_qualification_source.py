@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -234,6 +235,35 @@ def test_linux_live_edit_rejects_incomplete_or_different_reference(
     write_linux_edit_side(output, inputs, "reference", without=missing)
     with pytest.raises(ValueError, match=error):
         source.replay(output, inputs)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_symbol_replay_requires_the_granted_roots_actual_declarations(tmp_path, broken):
+    from .native_source_roots_runner import SYMBOL, locations, stage
+
+    calls, fixtures = [], {}
+    for tag in ("alpha", "beta"):
+        root = tmp_path / f"root-{tag}"
+        files = stage(root, tag)
+        fixtures[str(root)] = files
+        for kind in (None, "class", "method"):
+            args = {"name": SYMBOL} if kind is None else {"name": SYMBOL, "kind": kind}
+            expected = [dict(row, name=SYMBOL, kind="class") for row in locations(files)]
+            if kind == "method" or (broken and tag == "beta" and kind == "class"):
+                expected = []
+            body = {"state": "idle", "data": {"project_root": str(root),
+                    "count": len(expected), "results": expected}}
+            calls.append({
+                "request": {"params": {"name": "find_code_symbol", "arguments": args}},
+                "rootsReply": {"result": {"roots": [{"uri": root.as_uri(), "name": root.name}]}},
+                "response": {"result": {"content": [{"type": "text", "text": json.dumps(body)}]}},
+            })
+    platform = "windows-x64" if os.name == "nt" else "linux-x64"
+    if broken:
+        with pytest.raises(ValueError, match="Missing, changed or reordered source locations"):
+            source.source.verify_symbol_rows(calls, fixtures, platform)
+    else:
+        source.source.verify_symbol_rows(calls, fixtures, platform)
 
 
 def test_code_search_does_not_read_evidence_from_another_installed_pair(tmp_path):

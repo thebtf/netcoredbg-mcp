@@ -634,14 +634,13 @@ class Journey:
         first_only = await self.call(
             "get_trace_delta", "filtered-limit-one", cursor=filtered_cursor, limit=1
         )
-        check_entries(
-            first_only["entries"],
-            trace_id,
-            src,
-            trace_line,
-            "counter",
-            trace_values(rows, "first", group_trace=False)[:1],
-        )
+        direct_values = trace_values(rows, "first", group_trace=False)
+        check_entries(first_only["entries"], trace_id, src, trace_line, "counter", direct_values[:1])
+        next_cursor = first_only.get("next_cursor")
+        require(isinstance(next_cursor, dict) and next_cursor != filtered_cursor
+                and next_cursor.get("tracepoint_id") == trace_id, "The direct trace cursor did not advance")
+        next_page = await self.call("get_trace_delta", "filtered-next-page", cursor=next_cursor, limit=1)
+        check_entries(next_page["entries"], trace_id, src, trace_line, "counter", direct_values[1:2])
         cleared = await self.call("instrumentation_group_clear", name=GROUP)
         require(cleared["status"] == "PASS", "Group clear did not settle")
         await self.continue_to(*primary("first"))
