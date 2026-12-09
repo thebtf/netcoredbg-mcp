@@ -1,3 +1,5 @@
+import hashlib
+
 import pytest
 
 from . import native_debugger_qualification_evidence as proof
@@ -32,7 +34,20 @@ def test_planned_observers_cover_all_released_non_ui_non_smoke_tools_once():
 def test_duplicate_tool_owners_are_refused_before_a_receipt_is_possible():
     rows = {"get_debug_state": [{"id": "tool:get_debug_state"}]}
     with pytest.raises(ValueError, match="same tool"):
-        job.build_groups((rows, rows), {}, {})
+        job.build_groups((rows, rows), {}, {}, {})
+
+
+def test_retained_controlled_evidence_requires_each_original_member_byte(tmp_path):
+    (tmp_path / "controlled-restart").mkdir()
+    for name in job.CONTROLLED_ORIGINALS:
+        (tmp_path / name).write_bytes(name.encode())
+    assert job.controlled_originals(tmp_path) == {
+        name: hashlib.sha256(name.encode()).hexdigest() for name in job.CONTROLLED_ORIGINALS
+    }
+    timeline = tmp_path / "controlled-restart/timeline.json"
+    timeline.unlink()
+    with pytest.raises(ValueError, match="Missing.*timeline"):
+        job.controlled_originals(tmp_path)
 
 
 def test_matching_resource_render_cannot_replace_active_receiver_replay():

@@ -12,6 +12,23 @@ from .native_qualification_evidence import link_upload
 from .native_replacement_verify import load, require
 
 RECEIPT = "qualification.json"
+CONTROLLED_ORIGINALS = (
+    "controlled-restart/identity.json",
+    "controlled-restart/result.json",
+    "controlled-restart/wires.json",
+    "controlled-restart/controlled-dap.jsonl",
+    "controlled-restart/timeline.json",
+)
+
+
+def controlled_originals(output: Path) -> dict:
+    originals = {}
+    for name in CONTROLLED_ORIGINALS:
+        path = output / name
+        require(path.is_file() and path.resolve() == path, f"Missing or linked original: {name}")
+        require(path.stat().st_size > 0, f"Empty controlled original: {name}")
+        originals[name] = pair.sha256(path)
+    return originals
 
 
 def protocol_profiles(protocol):
@@ -48,7 +65,7 @@ def protocol_profiles(protocol):
     return rows
 
 
-def build_groups(tool_phases, protocol, race):
+def build_groups(tool_phases, protocol, race, originals):
     groups = {}
     for phase in tool_phases:
         for tool, originals in phase.items():
@@ -102,8 +119,7 @@ def build_groups(tool_phases, protocol, race):
                 "evaluation": race["evaluation"]["kind"],
                 "stop": race["stop"]["kind"],
                 "sequences": race["sequences"],
-                "wire": "controlled-restart/wires.json",
-                "adapterJournal": "controlled-restart/controlled-dap.jsonl",
+                "controlledOriginals": originals,
             },
         },
     ]
@@ -137,7 +153,10 @@ def capture(platform: str, checkout: Path) -> None:
         source.capture(prepared),
         output.capture(prepared, checkout),
     )
-    groups = build_groups((phase["profiles"] for phase in phases), protocol_result, race_result)
+    groups = build_groups(
+        (phase["profiles"] for phase in phases), protocol_result, race_result,
+        controlled_originals(prepared.evidence),
+    )
     result = evidence.receipt(prepared.evidence, prepared.origin, groups, owned_cleanup=True)
     pair.save(prepared.scratch / RECEIPT, result)
 
