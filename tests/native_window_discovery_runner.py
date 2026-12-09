@@ -10,7 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 
 import psutil
@@ -472,7 +472,7 @@ def _tool_error(result):
     raise ValueError("No stop_debug response envelope")
 
 
-def capture(args, stamp):
+def capture(args, stamp, *, prepared=None):
     require_runner(args.source_sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     scratch = args.scratch_parent.resolve(strict=True)
@@ -484,17 +484,29 @@ def capture(args, stamp):
     args.output.mkdir()
     raw = args.output / "raw"
     raw.mkdir()
-    dotnet = Path(shutil.which("dotnet") or "").resolve(strict=True)
-    require(dotnet.is_file(), "fixture runtime not found")
-    with tempfile.TemporaryDirectory(dir=scratch, prefix="installed-windows-") as staging:
+    if prepared is None:
+        stage = tempfile.TemporaryDirectory(dir=scratch, prefix="installed-windows-")
+    else:
+        work = prepared.work / "discovery"
+        work.mkdir()
+        stage = nullcontext(work)
+    with stage as staging:
         root = Path(staging)
-        wheel = fetch_wheel(root)
-        captured = install_and_capture(
-            root / "released", wheel, release_dependencies(root), args.debugger
-        )
-        compare(REFERENCE, captured)
-        reference = root / "released" / "env" / "Scripts" / "netcoredbg-mcp.exe"
-        candidate = unpack(args.package, root / "candidate")
+        if prepared is None:
+            dotnet = Path(shutil.which("dotnet") or "").resolve(strict=True)
+            require(dotnet.is_file(), "fixture runtime not found")
+            wheel = fetch_wheel(root)
+            captured = install_and_capture(
+                root / "released", wheel, release_dependencies(root), args.debugger
+            )
+            compare(REFERENCE, captured)
+            reference = root / "released" / "env" / "Scripts" / "netcoredbg-mcp.exe"
+            candidate = unpack(args.package, root / "candidate")
+            runtime = fixture_runtime(dotnet, root / "runtime")
+        else:
+            reference = Path(prepared.wheel["entry"])
+            candidate = prepared.primary.host
+            runtime = prepared.fixture_runtime
         native_bridge = candidate.parent / "bridge" / "FlaUIBridge.exe"
         require(sha256(candidate) == stamp["hostSha256"], "extracted native host digest mismatch")
         require(
@@ -511,7 +523,6 @@ def capture(args, stamp):
                 "fixtureSha256": {f: sha256(getattr(args, f)) for f in FRAMEWORKS},
             },
         )
-        runtime = fixture_runtime(dotnet, root / "runtime")
         keys = [*CASES, *profiles()]
         observations = {key: [] for key in keys}
         cleanup = {framework: {} for framework in FRAMEWORKS}
@@ -573,11 +584,17 @@ def capture(args, stamp):
             )
             primaries[framework] = run(framework, "candidate", candidate, native_bridge, "primary")
             collect(references[framework], primaries[framework], keys, "primary", "primary")
-        alternate = unpack(args.package, root / "alternate")
-        require(sha256(alternate) == stamp["hostSha256"], "wrong alternate host")
-        original = alternate.parent / "bridge" / "FlaUIBridge.exe"
-        parked = root / "optional-bridge.exe"
-        original.rename(parked)
+        if prepared is None:
+            alternate = unpack(args.package, root / "alternate")
+            require(sha256(alternate) == stamp["hostSha256"], "wrong alternate host")
+            original = alternate.parent / "bridge" / "FlaUIBridge.exe"
+            parked = root / "optional-bridge.exe"
+            original.rename(parked)
+        else:
+            alternate = prepared.fallback.host
+            original = alternate.parent / "bridge" / "FlaUIBridge.exe"
+            parked = prepared.fallback.parked
+            require(parked is not None and not original.exists(), "expected the prepared bridge-less profile")
         try:
             for framework in sorted(FRAMEWORKS):
                 left = run(framework, "reference", reference, None, "fallback")
@@ -589,12 +606,43 @@ def capture(args, stamp):
                         compare_backends(left, primaries[framework], require_equal=False),
                     )
         finally:
+            if prepared is None:
+                parked.rename(original)
+        if prepared is not None:
+            require(not original.exists(), "unexpected bridge blocks discovery restoration")
             parked.rename(original)
-        require(sha256(original) == sha256(native_bridge), "restored bridge differs from package")
-        restored = run("wpf", "candidate", alternate, original, "restored")
-        collect(references["wpf"], restored, keys, "primary", "restored")
+        try:
+            require(sha256(original) == sha256(native_bridge), "restored bridge differs from package")
+            restored = run("wpf", "candidate", alternate, original, "restored")
+            collect(references["wpf"], restored, keys, "primary", "restored")
+        finally:
+            if prepared is not None:
+                require(not parked.exists(), "parked bridge was replaced during restoration")
+                original.rename(parked)
         require(not failures, "Failed installed comparisons: " + ", ".join(failures))
-    write_evidence(args.output, stamp, observations, cleanup)
+    return write_evidence(args.output, stamp, observations, cleanup)
+
+
+def capture_prepared_discovery(prepared, debugger: Path, output: Path):
+    """Capture and replay discovery using the integrated job's installed peers."""
+    from .native_ui_qualification_pair import attachment_identity
+
+    members = prepared.identity["members"]
+    primary = attachment_identity(prepared.primary.root, members)
+    attachment_identity(prepared.fallback.root, members, parked_bridge=prepared.fallback.parked)
+    stamp = {key: prepared.boundary[key] for key in ("sourceSha", "runnerImage", "runId", "attempt", "jobId", "platform")}
+    stamp.update(card=CARD, packageSha256=prepared.identity["packageSha256"], hostSha256=primary["hostSha256"])
+    args = argparse.Namespace(source_sha=stamp["sourceSha"], scratch_parent=prepared.scratch, output=output,
+        package=prepared.package, debugger=debugger, reference_bridge=Path(prepared.reference_bridge["path"]),
+        **{framework: Path(prepared.fixtures[framework]["dll"]) for framework in FRAMEWORKS})
+    summary = capture(args, stamp, prepared=prepared)
+    require(summary["ownedCleanup"] is True, "discovery did not prove owned cleanup")
+    groups = {}
+    for row in load(output / "profiles.json")["rows"]:
+        record, = load(output / row["source"])["records"]
+        tool = record["id"].removeprefix("tool:").partition("/")[0]
+        groups.setdefault(tool, []).append({**record, "status": row["status"]})
+    return groups
 
 
 def main():

@@ -9,9 +9,8 @@ archive is uploaded::
 
 The archive indexes one row per frozen ``tool:<name>`` and ``tool:<name>/<property>`` of
 the 55 released UI tools, and one row per acceptance case in its own group. Records
-arrive already replayed: this unit checks them against the frozen catalog and the exact
-group locators, and it never creates an observation or turns a record into accepted
-coverage. The receipt echoes the manifest, whose NCD-006 coverage lists no tools, prompts
+arrive with the caller's replay verdict. This unit refuses any record not proved
+and checks the exact frozen row and group identities. The receipt echoes the manifest, whose NCD-006 coverage lists no tools, prompts
 or resources, so those three arrays stay empty while the 273 catalog rows live in
 ``profiles.json``.
 """
@@ -96,6 +95,7 @@ def write_evidence(
                 f"catalog row inside an acceptance group: {ident}",
             )
             require(ident not in owner, f"duplicate evidence ID: {ident}")
+            require(record.get("status") == "PRODUCT_WORKS", f"replay did not prove {ident}")
             require(
                 isinstance(record.get("observed"), str) and bool(record["observed"].strip()),
                 f"missing observation: {ident}",

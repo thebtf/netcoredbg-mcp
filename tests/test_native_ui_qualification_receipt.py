@@ -50,6 +50,7 @@ def record(ident: str) -> dict:
     return {
         "id": ident,
         "observed": f"the installed host exercised {ident}",
+        "status": "PRODUCT_WORKS",
         "request": {"tool": ident.partition("/")[2] or ident.removeprefix("tool:")},
         "reference": {"reply": {"ok": True}},
         "actual": {"reply": {"ok": True}},
@@ -151,6 +152,14 @@ def test_a_record_without_its_original_evidence_is_refused(tmp_path):
     recorded["ui_click"][1]["actual"] = {}
     with pytest.raises(ValueError, match="missing actual for tool:ui_click"):
         write(tmp_path, recorded)
+
+
+def test_a_partially_replayed_record_is_not_promoted(tmp_path):
+    recorded = groups()
+    recorded["ui_click"][0]["status"] = "PARTIALLY_WORKS"
+    with pytest.raises(ValueError, match="replay did not prove tool:ui_click"):
+        write(tmp_path, recorded)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_a_record_without_an_observation_is_refused(tmp_path):

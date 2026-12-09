@@ -16,6 +16,59 @@ from .native_window_discovery_runner import (
 )
 
 
+def test_prepared_discovery_reparks_real_bridge_after_a_failed_restored_cell(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from . import native_ui_qualification_pair as pair
+    from . import native_window_fallback_consumer as fallback
+    from .test_native_ui_qualification_pair import qualification_inputs
+
+    frozen_profiles = runner.profiles()
+    scratch, package, wheel, ref_bridge, fixtures, _ = qualification_inputs(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner, "profiles", lambda: frozen_profiles)
+    for framework in runner.FRAMEWORKS - fixtures.keys():
+        dll = scratch / f"{framework}.dll"
+        dll.write_bytes(b"owned fixture")
+        dll.with_suffix(".exe").write_bytes(b"owned apphost")
+        fixtures[framework] = dll
+    debugger = scratch / "netcoredbg.exe"
+    debugger.write_bytes(b"owned adapter")
+    seen = set()
+    monkeypatch.setattr(runner, "require_runner", lambda _: None)
+    monkeypatch.setattr(fallback, "compare", lambda *_args, **_kwargs: {})
+
+    with pair.prepared_pair("a" * 40, package, wheel, ref_bridge, fixtures) as prepared:
+        bridge = prepared.fallback.root / pair.BRIDGE
+        parked = prepared.fallback.parked
+        primary_bridge = prepared.primary.bridge
+        assert parked is not None and primary_bridge is not None
+        expected = primary_bridge.read_bytes()
+
+        async def observe(side, framework, paths, _work, _raw, _cleanup, cell):
+            _, host, supplied, _, _ = paths
+            assert os.environ["PARITY_CARD"] == "NCD-006"
+            seen.add((side, framework, cell))
+            if side == "reference":
+                assert str(host) == prepared.wheel["entry"]
+                assert supplied == (ref_bridge if cell == "primary" else None)
+            elif cell == "primary":
+                assert host == prepared.primary.host and supplied == prepared.primary.bridge
+            elif cell == "fallback":
+                assert host == prepared.fallback.host and supplied is None and not bridge.exists()
+            else:
+                assert host == prepared.fallback.host and supplied == bridge
+                assert bridge.read_bytes() == expected and not parked.exists()
+                raise ValueError("controlled failure while bridge was restored")
+            return SimpleNamespace(framework=framework, merge=lambda *_: {})
+
+        monkeypatch.setattr(runner, "capture_side", observe)
+        with pytest.raises(ValueError, match="controlled failure while bridge was restored"):
+            runner.capture_prepared_discovery(prepared, debugger, scratch / "discovery-evidence")
+        assert len(seen) == 2 * len(runner.FRAMEWORKS) * 2 + 1
+        assert not bridge.exists() and parked.read_bytes() == expected
+    assert bridge.read_bytes() == expected and not parked.exists()
+
+
 @pytest.mark.parametrize("major, selected", [(8, "8.0.34"), (10, "10.0.14")])
 def test_fixture_runtime_copies_the_requested_release(tmp_path, monkeypatch, major, selected):
     installed = tmp_path / "installed"
