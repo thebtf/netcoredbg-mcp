@@ -2,18 +2,42 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import sys
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from . import native_installed_pair as pair
 from .installed_python_reference import DIGEST
+from .native_debugger_qualification_pair import CARD as PAIR_CARD
+from .native_debugger_qualification_pair import PreparedDebuggerPair
 from .native_inspection_wire_replay import bind_calls
+from .native_install_journey import private_env
 from .native_install_runner import admit, archive_member, sha256
 from .native_replacement_verify import frozen, load, require, save
-from .native_value_memory import AFTER_PARTIAL, BEFORE, encoded, exact_effects, require_current_after_step, require_explicit_evaluation
-from .native_value_runner import fixture_rows, only, require_collection, require_object_depth, require_snapshot_effect, running_evaluation_outcome
+from .native_value_memory import (
+    AFTER_PARTIAL,
+    BEFORE,
+    capture_buffer,
+    encoded,
+    exact_effects,
+    require_current_after_step,
+    require_explicit_evaluation,
+)
+from .native_value_runner import (
+    FIXTURE,
+    PLATFORMS,
+    fixture_rows,
+    observe,
+    only,
+    require_collection,
+    require_object_depth,
+    require_snapshot_effect,
+    running_evaluation_outcome,
+)
 
 CARD = "NCD-040"
 SIDES = ("candidate", "reference")
@@ -50,15 +74,21 @@ def refused(call):
             and "data" not in call.body and "protocolError" not in call.body, "Missing stopped adapter refusal")
 
 
-def load_trial(root, inputs, side, adapter):
+def load_trial(root, inputs, side, adapter, *, expected_adapter=None):
     observation = load(root / "observation.json")
     cleanup = observation["cleanup"]
     peer = inputs["host" if side == "candidate" else "reference"]
-    require(observation["side"] == side and observation["peer"] == peer and observation["failure"] is None
-            and observation["eof"] is True and observation["forced"] is False and observation["peerExit"] == 0
-            and cleanup["complete"] is True and cleanup["windowComplete"] is True and cleanup["remaining"] == []
-            and cleanup["unidentifiedPids"] == [], "Original installed peer did not exit naturally")
     path = PureWindowsPath if inputs["platform"] == "windows-x64" else PurePosixPath
+    flags = ["--legacy-compat"] if side == "candidate" else []
+    require(
+        observation["side"] == side and observation["peer"] == peer
+        and observation["arguments"] == [*flags, "--project", str(path(inputs["project"]).parent)]
+        and observation["failure"] is None and observation["eof"] is True
+        and observation["forced"] is False and type(observation["peerExit"]) is int
+        and observation["peerExit"] == 0 and cleanup["complete"] is True
+        and cleanup["windowComplete"] is True and cleanup["remaining"] == []
+        and cleanup["unidentifiedPids"] == [], "Original installed peer did not exit naturally",
+    )
     rows = cleanup["observed"]
     images = [(row, path(row["image"])) for row in rows if row["image"]]
     python = any(image.name.lower().startswith(("python", "pypy")) for _, image in images)
@@ -66,15 +96,29 @@ def load_trial(root, inputs, side, adapter):
     if side == "candidate" or inputs["platform"] == "windows-x64":
         require(any(image == path(peer) for _, image in images), "Original physical installed executable was not observed")
     require(python is (side == "reference"), "Wrong original installed peer or delegated interpreter")
-    workers = [row for row, image in images if image.stem.lower() == adapter]
+    workers = [(row, image) for row, image in images if image.stem.lower() == adapter]
     require(len(workers) == 1, "Missing or ambiguous original adapter birth")
+    worker, image = workers[0]
+    if expected_adapter is not None:
+        require(image == path(expected_adapter), "Original peer did not use the designated adapter image")
     targets = [[r["pid"], r["birth"]] for r in rows if r["target"]]
     calls = bind_calls(load(root / "frames.json"), observation["calls"])
-    return observation, calls, workers[0], targets
+    return observation, calls, worker, targets
 
 
-def stock_witness(root, inputs, side, identity):
-    observation, calls, adapter, targets = load_trial(root, inputs, side, "netcoredbg")
+def _require_launch(call, inputs):
+    path_type = PureWindowsPath if inputs["platform"] == "windows-x64" else PurePosixPath
+    program = path_type(inputs["project"]).parent / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
+    require(call.request["params"]["name"] == "start_debug"
+            and path_type(args(call)["program"]) == program and args(call)["pre_build"] is False,
+            "The original request launched a different value fixture")
+
+
+def stock_witness(root, inputs, side, identity, *, expected_adapter=None):
+    observation, calls, adapter, targets = load_trial(
+        root, inputs, side, "netcoredbg", expected_adapter=expected_adapter,
+    )
+    _require_launch(calls["launch"], inputs)
     require(len(targets) == 1 and targets[0] == observation["target"], "MCP stock target did not match the observed birth")
     journal = fixture_rows((root / "fixture.jsonl").read_bytes(), observation["nonce"], targets[0], closed=True)
     phases = [(row["phase"], row["value"]) for row in journal]
@@ -132,8 +176,11 @@ def stock_witness(root, inputs, side, identity):
                    "actualPhases": [[phase, value] for phase, value in phases], "runningEvaluation": outcome}
 
 
-def buffer_witness(root, inputs, side):
-    observation, calls, adapter, targets = load_trial(root, inputs, side, "controlleddapadapter")
+def buffer_witness(root, inputs, side, *, expected_adapter=None):
+    observation, calls, adapter, targets = load_trial(
+        root, inputs, side, "controlleddapadapter", expected_adapter=expected_adapter,
+    )
+    _require_launch(calls["controlled-start"], inputs)
     rows = [json.loads(row) for row in (root / "controlled.jsonl").read_bytes().splitlines()]
     birth, = (row for row in rows if row.get("kind") == "startup")
     require(observation["target"] is None and targets == [] and not any(row.get("kind") == "descendant" for row in rows)
@@ -181,23 +228,166 @@ def buffer_witness(root, inputs, side):
                    "referenceOrigin": "fixture-defined opaque names, not public process-reference discovery"}
 
 
+def _source_marker(source):
+    marker, = (i for i, line in enumerate(source.read_text(encoding="utf-8-sig").splitlines(), 1)
+               if line.endswith("// NCD040_VALUE_STOP"))
+    return marker
+
+
+def _paired_witness(output, inputs, *, stock_adapter=None, controlled_adapter=None):
+    stock_identity = load(output / "stock" / "identity.json")
+    buffer_identity = load(output / "buffer" / "identity.json")
+    require(all(all(trial.get(k) == v for k, v in inputs.items())
+                for trial in (stock_identity, buffer_identity)), "Trials used different installed bytes")
+    source = output / "stock" / "fixture-source.cs"
+    require(sha256(source) == stock_identity["sourceSha256"]
+            and _source_marker(source) == stock_identity["sourceMarker"],
+            "Wrong fixture source marker or digest")
+    if stock_adapter is not None:
+        require(stock_identity["stockSha256"] == stock_adapter["sha256"],
+                "Stock value trial used different adapter bytes")
+    if controlled_adapter is not None:
+        require(buffer_identity["controlledAdapterSha256"] == controlled_adapter["sha256"],
+                "Buffer value trial used different adapter bytes")
+    peers, witnesses = {}, {}
+    for side in SIDES:
+        stock, first = stock_witness(
+            output / "stock" / side, inputs, side, stock_identity,
+            expected_adapter=stock_adapter["path"] if stock_adapter is not None else None,
+        )
+        buffer, second = buffer_witness(
+            output / "buffer" / side, inputs, side,
+            expected_adapter=controlled_adapter["path"] if controlled_adapter is not None else None,
+        )
+        require(not stock.keys() & buffer.keys(), "Ambiguous cross-trial tool labels")
+        peers[side] = {**stock, **buffer}
+        witnesses[side] = {"stock": first, "buffer": second}
+    return peers, witnesses
+
+
+def _profile_anchors(peers):
+    tools = frozen("catalog")["catalog"]["tools"]
+    for name, labels in ANCHORS.items():
+        require(all(peers[side][label].request["params"]["name"] == name
+                    for label in labels for side in SIDES), "Wrong tool for profile anchor")
+        yield name, f"tool:{name}", labels
+        for field in tools[name]["inputSchema"]["properties"]:
+            matching = tuple(label for label in labels
+                             if all(field in args(peers[side][label]) for side in SIDES))
+            require(bool(matching), f"Missing explicit input {name}/{field}")
+            yield name, f"tool:{name}/{field}", matching
+
+
+def _exchange(call):
+    return {"request": call.request, "response": call.response}
+
+
+def _record(key, details, peers, labels):
+    candidate, reference = ({label: _exchange(peers[side][label]) for label in labels}
+                            for side in SIDES)
+    return {"id": key, "observed": details,
+            "request": {label: row["request"] for label, row in candidate.items()},
+            "actual": candidate, "reference": reference}
+
+
+def _pair_platform(origin):
+    require(origin.get("card") == PAIR_CARD and origin.get("scope") == "qualification"
+            and origin.get("platform") in PLATFORMS, "Expected the NCD-007 value origin")
+    return origin["platform"]
+
+
+def replay(output: Path, *, origin: dict, controlled_adapter: dict) -> dict:
+    """Return verified profile rows and original witnesses without issuing a receipt."""
+    platform = _pair_platform(origin)
+    inputs = load(output / "inputs.json")
+    require(inputs.get("origin") == origin and inputs["platform"] == platform
+            and inputs["host"] == origin["candidateEntry"]
+            and inputs["reference"] == origin["referenceEntry"]
+            and inputs["controlledAdapter"] == controlled_adapter
+            and origin["wheelSha256"] == DIGEST, "Value capture used a different installed pair")
+    peers, witnesses = _paired_witness(
+        output, inputs, stock_adapter=origin["stockAdapter"], controlled_adapter=controlled_adapter,
+    )
+    profiles = {}
+    for name, key, labels in _profile_anchors(peers):
+        row = _record(key, f"{platform}: " + ", ".join(labels), peers, labels)
+        profiles.setdefault(name, []).append(row)
+    for side in SIDES:
+        witnesses[side]["stock"]["runningEvaluationWire"] = _exchange(
+            peers[side]["running-evaluation"],
+        )
+    return {"profiles": profiles, "witness": witnesses}
+
+
+async def _observe_pair(prepared, work, output, inputs, program, controlled):
+    stock = output / "stock"
+    stock.mkdir()
+    source = Path(inputs["project"]).with_name("Program.cs")
+    shutil.copyfile(source, stock / "fixture-source.cs")
+    marker = _source_marker(source)
+    save(stock / "identity.json", {**inputs, "stockSha256": inputs["origin"]["stockAdapter"]["sha256"],
+         "fixtureSha256": sha256(program), "pdbSha256": sha256(program.with_suffix(".pdb")),
+         "sourceSha256": sha256(source), "sourceMarker": marker})
+    entries = (prepared.candidate, prepared.reference.executable)
+    for side, entry in zip(SIDES, entries, strict=True):
+        directory = work / "stock" / side
+        directory.mkdir(parents=True)
+        environment = private_env(directory, inputs["platform"], Path(inputs["buildSdk"]), entry,
+                                  side == "candidate")
+        await observe(side, entry, prepared.adapter, environment, directory, stock / side,
+                      program, source, marker)
+    buffer = output / "buffer"
+    buffer.mkdir()
+    (work / "buffer").mkdir()
+    await capture_buffer(work / "buffer", inputs, buffer, adapter=controlled)
+
+
+def capture(prepared: PreparedDebuggerPair, checkout: Path, *, controlled_adapter: Path) -> dict:
+    """Observe the hosted value fixture on the prepared installs and their designated adapters."""
+    origin = prepared.origin
+    platform = _pair_platform(origin)
+    require(str(prepared.candidate) == origin["candidateEntry"]
+            and sha256(prepared.candidate) == origin["hostSha256"]
+            and str(prepared.reference.executable) == origin["referenceEntry"]
+            and prepared.reference.entry_digest() == origin["referenceEntrySha256"]
+            and origin["wheelSha256"] == DIGEST
+            and origin["stockAdapter"] == {"path": str(prepared.adapter),
+                                           "sha256": sha256(prepared.adapter)},
+            "Value inputs differ from the prepared installed pair")
+    controlled = controlled_adapter.resolve(strict=True)
+    require(controlled.is_relative_to(prepared.scratch), "Expected the owned lifecycle adapter")
+    controlled_identity = {"path": str(controlled), "sha256": sha256(controlled)}
+    sdk = pair.dotnet_host()
+    require(sdk is not None, "Value capture needs the hosted .NET SDK")
+
+    work = prepared.scratch / "values"
+    fixture = work / "fixture"
+    fixture.mkdir(parents=True)
+    project = fixture / f"{FIXTURE}.csproj"
+    for path in (project, project.with_name("Program.cs")):
+        shutil.copyfile(checkout / "tests" / "fixtures" / FIXTURE / path.name, path)
+    pair.command([str(sdk), "build", str(project), "-c", "Debug", "--disable-build-servers"],
+                 fixture, 120)
+    program = fixture / "bin/Debug/net8.0" / f"{FIXTURE}.dll"
+    require(all(path.is_file() for path in (program, program.with_suffix(".pdb"),
+                                           program.with_suffix(".runtimeconfig.json"))),
+            "The owned value fixture did not produce a runnable symbol-bearing assembly")
+    output = prepared.evidence / "values"
+    output.mkdir()
+    inputs = {"origin": origin, "platform": platform, "host": str(prepared.candidate),
+              "reference": str(prepared.reference.executable), "buildSdk": str(sdk),
+              "project": str(project), "controlledAdapter": controlled_identity}
+    save(output / "inputs.json", inputs)
+    asyncio.run(_observe_pair(prepared, work, output, inputs, program, controlled))
+    return replay(output, origin=origin, controlled_adapter=controlled_identity)
+
+
 def assemble(output, *, store, run, attempt, job):
     inputs = load(output / "inputs.json")
     header = {"card": CARD, **{k: inputs[k] for k in ("sourceSha", "platform", "packageSha256")}}
     require(inputs["wheelSha256"] == DIGEST and all(re.fullmatch(r"[0-9a-f]{64}", inputs[k])
             for k in ("packageSha256", "hostSha256", "serverSha256")), "Unexpected installed input identity")
-    peers, witnesses = {}, {}
-    identities = {tag: load(output / tag / "identity.json") for tag in ("stock", "buffer")}
-    require(all(all(trial.get(k) == v for k, v in inputs.items()) for trial in identities.values()), "Trials used different installed bytes")
-    source = output / "stock" / "fixture-source.cs"
-    marker, = (i for i, line in enumerate(source.read_text(encoding="utf-8-sig").splitlines(), 1) if line.endswith("// NCD040_VALUE_STOP"))
-    require(sha256(source) == identities["stock"]["sourceSha256"] and marker == identities["stock"]["sourceMarker"], "Wrong fixture source marker or digest")
-    for side in SIDES:
-        stock, first = stock_witness(output / "stock" / side, inputs, side, identities["stock"])
-        buffer, second = buffer_witness(output / "buffer" / side, inputs, side)
-        require(not stock.keys() & buffer.keys(), "Ambiguous cross-trial tool labels")
-        peers[side] = {**stock, **buffer}
-        witnesses[side] = {"stock": first, "buffer": second}
+    peers, witnesses = _paired_witness(output, inputs)
 
     def retain(path, value):
         dest = output / path
@@ -216,24 +406,14 @@ def assemble(output, *, store, run, attempt, job):
         if key == "AC-040-2":
             details += "; artificial fixture tokens only, no real process memory or reference discovery"
         source = "traces/" + key.replace(":", "-").replace("/", "-") + ".json"
-        candidate, reference = ({label: {"request": peers[side][label].request, "response": peers[side][label].response} for label in labels} for side in SIDES)
-        record = {"id": key, "observed": details, "request": {label: row["request"] for label, row in candidate.items()},
-                  "actual": candidate, "reference": reference}
+        record = _record(key, details, peers, labels)
         if case:
             record["actual"]["ownedWitness"] = witnesses["candidate"]
             record["reference"]["ownedWitness"] = witnesses["reference"]
         retain(source, {**header, "records": [record]})
         return {"id": key, "observed": details, "source": source, "status": "PRODUCT_WORKS"}
 
-    tools = frozen("catalog")["catalog"]["tools"]
-    profiles = []
-    for name, labels in ANCHORS.items():
-        require(all(peers[side][label].request["params"]["name"] == name for label in labels for side in SIDES), "Wrong tool for profile anchor")
-        profiles.append(emit(f"tool:{name}", labels))
-        for field in tools[name]["inputSchema"]["properties"]:
-            matching = tuple(label for label in labels if all(field in args(peers[side][label]) for side in SIDES))
-            require(bool(matching), f"Missing explicit input {name}/{field}")
-            profiles.append(emit(f"tool:{name}/{field}", matching))
+    profiles = [emit(key, labels) for _, key, labels in _profile_anchors(peers)]
     retain("profiles.json", {**header, "rows": profiles})
     names = ("read_memory", "write_memory", "disassemble")
     cases = [emit("AC-040-1", (*(label for key, group in ANCHORS.items() if key not in names for label in group),
