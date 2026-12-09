@@ -1,8 +1,28 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from . import native_debugger_qualification_controlled as controlled
+
+
+def test_process_sample_queries_original_pid_and_birth_separately():
+    def alive(pid, birth):
+        return (pid, birth) == (24, 101.5)
+
+    recorded = controlled.process_sample(((23, 100.5), (24, 101.5)), live_now=alive)
+    assert recorded["adapterAlive"] is False and recorded["childAlive"] is True
+
+
+def test_cached_evaluate_reply_uses_its_own_received_frame_not_the_latest_state():
+    evaluation = {"jsonrpc": "2.0", "id": 3, "result": {"structuredContent": {"error": "uncertain"}}}
+    state = {"jsonrpc": "2.0", "id": 4, "result": {"structuredContent": {"state": "unknown"}}}
+    wire = SimpleNamespace(frames=[dict(direction="received", text=json.dumps(value))
+                                   for value in (evaluation, state)])
+    assert controlled.reply_frame(wire, evaluation) == 0
+    wire.frames.append(wire.frames[0])
+    with pytest.raises(ValueError, match="one original received frame"):
+        controlled.reply_frame(wire, evaluation)
 
 
 def request(command, sequence, arguments=None):

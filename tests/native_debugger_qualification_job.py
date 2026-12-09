@@ -68,16 +68,16 @@ def protocol_profiles(protocol):
 def build_groups(tool_phases, protocol, race, originals):
     groups = {}
     for phase in tool_phases:
-        for tool, originals in phase.items():
+        for tool, rows in phase.items():
             require(tool not in groups, f"Two observers claimed the same tool: {tool}")
             require(
                 all(
                     row["id"] == f"tool:{tool}" or row["id"].startswith(f"tool:{tool}/")
-                    for row in originals
+                    for row in rows
                 ),
                 f"An observer claimed a profile outside {tool}",
             )
-            groups[tool] = [{"status": "PRODUCT_WORKS", **row} for row in originals]
+            groups[tool] = [{"status": "PRODUCT_WORKS", **row} for row in rows]
     tools = sorted(groups)
     groups["mcp"] = protocol_profiles(protocol)
     negotiation = protocol["protocol"]["negotiation"]

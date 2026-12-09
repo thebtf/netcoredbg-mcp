@@ -50,6 +50,18 @@ def test_retained_controlled_evidence_requires_each_original_member_byte(tmp_pat
         job.controlled_originals(tmp_path)
 
 
+def test_controlled_original_digests_survive_nonempty_tool_group_assembly():
+    original = dict.fromkeys(job.CONTROLLED_ORIGINALS, "a" * 64)
+    tool_rows = {"get_debug_state": [{"id": "tool:get_debug_state"}]}
+    sides = {"request": {"id": 10}, "reference": {"r": 1}, "actual": {"r": 2}}
+    protocol = {"renders": {}, "protocol": {"negotiation": sides},
+                "stockOwnership": {**sides, "originals": {"raw/stock.json": "b" * 64}}}
+    race = {"evaluation": {"requestId": 2, "kind": "uncertain"}, "restart": {"requestId": 3},
+            "stop": {"requestId": 4, "kind": "cancelled"}, "subscriptionId": 1, "sequences": {}}
+    records = job.build_groups((tool_rows,), protocol, race, original)
+    assert records["acceptance"][1]["actual"]["controlledOriginals"] == original
+
+
 def test_matching_resource_render_cannot_replace_active_receiver_replay():
     anchor = "resource:debug://state"
     render = {"7": {"request": {"id": 7}, "response": {"id": 7}}}

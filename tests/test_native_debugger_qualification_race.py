@@ -30,7 +30,7 @@ def received(ident, **body):
 
 
 def sample(processes, alive=True):
-    return controlled.process_sample(processes, live_now=lambda _: alive)
+    return controlled.process_sample(processes, live_now=lambda _pid, _birth: alive)
 
 
 def seeded(value):
@@ -39,7 +39,7 @@ def seeded(value):
     return {"sha256": hashlib.sha256(data.encode()).hexdigest(), "events": value["events"]}
 
 
-def evidence_fixture(stop="eof"):
+def evidence_fixture(stop="eof", *, early=False, early_value=False):
     journal = fixture_transcript()
     old = [[101, 1000.5], [102, 1010.5]]
     fresh = [[201, 2000.5], [202, 2010.5]]
@@ -80,6 +80,11 @@ def evidence_fixture(stop="eof"):
         sent(8, "stop_debug", {}),
         recorded("sent", method="notifications/cancelled", params={"requestId": 8}),
     ]
+    if early:
+        a[10], a[11] = a[11], a[10]
+        release_frame += 1
+        if early_value:
+            a[10] = received(4, data={"result": controlled.VALUE})
     release = len(a)
     if stop == "refusal":
         a.append(received(8, error="Stop failed", state="stopped"))
@@ -128,7 +133,7 @@ def evidence_fixture(stop="eof"):
         controlled.event("evaluate-held", wire={"client": "a", "frame": 7},
                          journal=anchor(0, generations[0], generations[0][4])),
         controlled.event("b-during", wire={"client": "b", "frame": 7}),
-        controlled.event("restart-transition", wire={"client": "a", "frame": 10},
+        controlled.event("restart-transition", wire={"client": "a", "frame": 11 if early else 10},
                          requestId=5, state="unknown"),
         controlled.event("evaluate-release", wire={"client": "a", "frame": release_frame}),
         controlled.event("evaluate-written", wire={"client": "a", "frame": release_frame},
@@ -136,7 +141,7 @@ def evidence_fixture(stop="eof"):
         controlled.event("restart-disconnect-held", wire={"client": "a", "frame": release_frame},
                          journal=anchor(0, generations[0], generations[0][7])),
         controlled.event("restart-release", wire={"client": "a", "frame": release_frame}),
-        controlled.event("evaluate-reply", wire={"client": "a", "frame": 11}),
+        controlled.event("evaluate-reply", wire={"client": "a", "frame": 10 if early else 11}),
         controlled.event("restart-reply", wire={"client": "a", "frame": 12}),
         controlled.event(
             "fresh-generation-born",
@@ -177,6 +182,10 @@ def evidence_fixture(stop="eof"):
             controlled.event("b-after", wire={"client": "b", "frame": 11}),
         ]
     )
+    if early:
+        reply_at = next(index for index, row in enumerate(events) if row["event"] == "evaluate-reply")
+        transition_at = next(index for index, row in enumerate(events) if row["event"] == "restart-transition")
+        events.insert(transition_at, events.pop(reply_at))
     timeline = controlled.timeline_value(controlled.ordered(events))
     report = {
         "endpoint": "/mux/control.sock",
@@ -258,6 +267,13 @@ def evidence_fixture(stop="eof"):
         origin,
         timeline,
     )
+
+
+def test_cached_early_uncertainty_is_accepted_but_an_early_value_is_not():
+    result = race.replay_originals(*evidence_fixture(early=True))
+    assert result["evaluation"]["kind"] == "uncertain"
+    with pytest.raises(ValueError, match="value before release"):
+        race.replay_originals(*evidence_fixture(early=True, early_value=True))
 
 
 def test_original_cancellation_and_eof_without_reply_remain_unknown():

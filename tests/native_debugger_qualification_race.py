@@ -174,8 +174,8 @@ def verify_timeline(stored, report, streams, journal):
         by[row["event"]] = row
     for name in REQUIRED_EVENTS:
         require(name in by, f"The controlled timeline omits {name}")
-    require([row["event"] for row in events]
-            == [name for name in EVENTS if name in by],
+    fixed_order = [name for name in EVENTS if name in by and name != "evaluate-reply"]
+    require([row["event"] for row in events if row["event"] != "evaluate-reply"] == fixed_order,
             "The controlled timeline events are not in causal order")
 
     def at(name, direction):
@@ -282,9 +282,21 @@ def verify_timeline(stored, report, streams, journal):
             "The restart release preceded the held disconnect")
 
     reply_index, evaluate_reply = at("evaluate-reply", "received")
-    require(evaluate_reply.get("id") == evaluation["requestId"]
-            and reply_index >= evaluation["releaseFrameCount"],
-            "The evaluation reply was not received after its release")
+    require(by["evaluate-reply"]["wire"]["client"] == "a"
+            and evaluate_reply.get("id") == evaluation["requestId"]
+            and reply_index == _reply(streams["a"], evaluate_index, evaluation["requestId"]),
+            "The evaluation reply does not match the original receiving frame")
+    early = reply_index < evaluation["releaseFrameCount"]
+    require(control.evaluation_outcome(evaluate_reply, before_release=early) == evaluation["kind"],
+            "The evaluation reply did not match its reported outcome")
+    order = by["evaluate-reply"]["order"]
+    if early:
+        require(by["b-during"]["order"] < order < by["evaluate-release"]["order"]
+                and (order < by["restart-transition"]["order"]) == (reply_index < transition_index),
+                "The early uncertain reply was not recorded before release at its original position")
+    else:
+        require(by["restart-release"]["order"] < order < by["restart-reply"]["order"],
+                "The evaluation reply was not collected during restart")
     restart_index, restart_reply = at("restart-reply", "received")
     require(restart_reply.get("id") == restart["requestId"]
             and _structured(restart_reply).get("data", {}).get("success") is True

@@ -212,6 +212,13 @@ def evaluation_outcome(reply, *, before_release):
     return "confirmed-value"
 
 
+def reply_frame(wire, reply) -> int:
+    located = [index for index, frame in enumerate(wire.frames)
+               if frame["direction"] == "received" and json.loads(frame["text"]) == reply]
+    require(len(located) == 1, "Expected one original received frame for the correlated reply")
+    return located[0]
+
+
 def wire_mark(wire) -> int:
     """The frame count a later event is anchored at on the receiver's own wire."""
     return len(wire.frames)
@@ -250,8 +257,8 @@ def process_sample(incarnations, *, live_now=None):
     return {
         "adapter": {"pid": incarnations[0][0], "birth": incarnations[0][1]},
         "child": {"pid": incarnations[1][0], "birth": incarnations[1][1]},
-        "adapterAlive": bool(live_now(incarnations[0])) if live_now else True,
-        "childAlive": bool(live_now(incarnations[1])) if live_now else True,
+        "adapterAlive": bool(live_now(*incarnations[0])) if live_now else True,
+        "childAlive": bool(live_now(*incarnations[1])) if live_now else True,
     }
 
 
@@ -567,15 +574,20 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         event("restart-release", wire={"client": "a", "frame": evaluate_release_at})
     )
     evaluated = await a.response(evaluate_id)
-    evaluate_kind = evaluation_outcome(evaluated, before_release=evaluate_id in before_release)
-    timeline.append(
-        event("evaluate-reply", wire={"client": "a", "frame": len(a.frames) - 1})
-    )
-    restarted = require_tool_reply(await a.response(restart_id))
+    evaluate_at = reply_frame(a, evaluated)
+    early = evaluate_at < evaluate_release_at
+    evaluate_kind = evaluation_outcome(evaluated, before_release=early)
+    evaluated_event = event("evaluate-reply", wire={"client": "a", "frame": evaluate_at})
+    if early:
+        transition_at = next(i for i, row in enumerate(timeline) if row["event"] == "restart-transition")
+        timeline.insert(transition_at + int(evaluate_at > timeline[transition_at]["wire"]["frame"]),
+                        evaluated_event)
+    else:
+        timeline.append(evaluated_event)
+    restart_reply = await a.response(restart_id)
+    restarted = require_tool_reply(restart_reply)
     require(restarted.get("data", {}).get("success") is True, "A did not complete its restart")
-    timeline.append(
-        event("restart-reply", wire={"client": "a", "frame": len(a.frames) - 1})
-    )
+    timeline.append(event("restart-reply", wire={"client": "a", "frame": reply_frame(a, restart_reply)}))
     await _gone(old)
     fresh, fresh_state = await stopped(1)
     require(
