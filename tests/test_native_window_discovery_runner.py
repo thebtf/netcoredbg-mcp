@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from . import native_window_discovery_runner as runner
+from .native_replacement_verify import load
 from .native_window_discovery_runner import (
     _confirm_windows_wait,
     fixture_runtime,
@@ -64,6 +65,10 @@ def test_prepared_discovery_reparks_real_bridge_after_a_failed_restored_cell(tmp
         monkeypatch.setattr(runner, "capture_side", observe)
         with pytest.raises(ValueError, match="controlled failure while bridge was restored"):
             runner.capture_prepared_discovery(prepared, debugger, scratch / "discovery-evidence")
+        origin = load(scratch / "discovery-evidence/raw/identity.json")
+        assert (origin["card"], origin["sourceSha"], origin["jobId"]) == (
+            "NCD-006", prepared.boundary["sourceSha"], prepared.boundary["jobId"]
+        )
         assert len(seen) == 2 * len(runner.FRAMEWORKS) * 2 + 1
         assert not bridge.exists() and parked.read_bytes() == expected
     assert bridge.read_bytes() == expected and not parked.exists()

@@ -631,7 +631,7 @@ def capture_prepared_discovery(prepared, debugger: Path, output: Path):
     primary = attachment_identity(prepared.primary.root, members)
     attachment_identity(prepared.fallback.root, members, parked_bridge=prepared.fallback.parked)
     stamp = {key: prepared.boundary[key] for key in ("sourceSha", "runnerImage", "runId", "attempt", "jobId", "platform")}
-    stamp.update(card=CARD, packageSha256=prepared.identity["packageSha256"], hostSha256=primary["hostSha256"])
+    stamp.update(card=prepared.boundary["card"], packageSha256=prepared.identity["packageSha256"], hostSha256=primary["hostSha256"])
     args = argparse.Namespace(source_sha=stamp["sourceSha"], scratch_parent=prepared.scratch, output=output,
         package=prepared.package, debugger=debugger, reference_bridge=Path(prepared.reference_bridge["path"]),
         **{framework: Path(prepared.fixtures[framework]["dll"]) for framework in FRAMEWORKS})
