@@ -178,18 +178,109 @@ async def editor(wire, fixture, directory, decoy_directory, framework, side, *, 
     return await text.journey(wire, fixture, directory, decoy_directory, framework, side, profile=profile, qualification=complete)
 
 
+def wheel_steps(primary):
+    targeted = text.TARGET_TEXT if primary else '{NUMPADENTER}'
+    batch = {'automation_id': scoped.EDITOR, 'keys': ['{ENTER}', '', '{NUMPADENTER}']}
+    if not primary:
+        batch['delay_ms'] = 70
+    selector = {'automation_id': scoped.EDITOR} if primary else {'automation_id': scoped.EDITOR, 'control_type': 'Edit'}
+    steps = [('wheel-targeted', text.TARGETED, {**selector, 'keys': targeted})]
+    if primary:
+        steps.append(('wheel-scoped', scoped.TOOL, scoped.arguments({'automation_id': scoped.EDITOR}, ['{numpadenter}'])))
+        steps.extend((f'wheel-shortcut-{chord}', text.TARGETED, {'automation_id': scoped.EDITOR, 'keys': chord})
+                     for chord in ('^S', '^s'))
+    steps.extend((
+        ('wheel-batch', text.BATCH, batch),
+        ('wheel-focus', 'ui_set_focus', {'automation_id': text.NEXT}),
+        ('wheel-focused', text.FOCUSED, {'keys': text.FOCUSED_TEXT if primary else '{F7}'}),
+    ))
+    if primary:
+        steps.extend((
+            ('wheel-menu-closed', 'ui_find_element', scoped.CHILD_SELECTOR),
+            ('wheel-menu-open', scoped.TOOL, scoped.arguments(scoped.MENU_SELECTOR, ['ENTER'])),
+            ('wheel-menu-child', 'ui_find_element', scoped.CHILD_SELECTOR),
+            ('wheel-menu-invoked', 'ui_invoke', scoped.CHILD_SELECTOR),
+        ))
+    return steps
+
+
+def wheel_group(label, tool):
+    if label == 'wheel-focus':
+        return text.FOCUSED
+    if label.startswith('wheel-menu-'):
+        return scoped.TOOL
+    return tool
+
+
+def check_wheel_step(label, reply, before, after, primary):
+    require(after['hwnd'] == after['foreground'] == before['hwnd'], 'released keys left the original foreground')
+    if label == 'wheel-targeted' and primary:
+        text.check_targeted(reply, before, after, primary)
+    elif label == 'wheel-targeted':
+        require(not reply.error and reply.body == {'sent': '{NUMPADENTER}', 'method': 'element_search'} and
+                after['text'].replace('\r\n', '\n') == '\n' and after['nextText'] == '', 'released keypad target did not edit')
+        text.received(before, after, scoped.EDITOR, scoped.pair(13, 0x1C, True))
+    elif label == 'wheel-scoped':
+        scoped.check_keypad(reply, before, after)
+        require(reply.body['final_held_modifiers'] == [] and reply.body['release_result'] == {'released': True, 'modifiers': []},
+                'released scoped keypad did not confirm cleanup')
+    elif label.startswith('wheel-shortcut-'):
+        chord = reply.arguments['keys']
+        require(not reply.error and reply.body == {'sent': True, 'keys': 'Ctrl+' + chord[1:], 'method': 'bridge'} and
+                after['shortcutCommands'] == [before['shortcutCommands'][0] + 1, 0] and
+                all(after[field] == before[field] for field in ('text', 'nextText')), 'released bridge did not deliver plain Ctrl+S')
+        text.received(before, after, scoped.EDITOR, [held.CTRL_DOWN, *scoped.pair(0x53, None), held.CTRL_UP])
+    elif label == 'wheel-menu-closed':
+        scoped.check_menu_closed(reply, before)
+        require(after == before, 'closed popup lookup changed the released receiver')
+    elif label == 'wheel-menu-open':
+        scoped.check_menu_enter(reply, before, after)
+    elif label == 'wheel-menu-child':
+        scoped.check_menu_child(reply)
+        require(after == before, 'open popup lookup changed the released receiver')
+    elif label == 'wheel-menu-invoked':
+        scoped.check_menu_invoke(reply, before, after)
+    elif label == 'wheel-focus':
+        text.check_focus(reply, before, after)
+    elif label == 'wheel-focused' and primary:
+        require(not reply.error and reply.body == {'sent': text.FOCUSED_TEXT, 'target': 'focused', 'method': 'bridge'} and
+                after['nextText'] == text.FOCUSED_TEXT and after['text'] == before['text'], 'released focused text missed its recipient')
+        text.received(before, after, text.NEXT, text.unicode_pairs(text.FOCUSED_TEXT))
+    elif label == 'wheel-focused':
+        require(not reply.error and reply.body == {'sent': '{F7}', 'target': 'focused'} and
+                all(after[field] == before[field] for field in ('text', 'nextText')), 'released focused F7 changed text')
+        text.received(before, after, text.NEXT, scoped.pair(0x76, 0x41))
+    else:
+        delay = reply.arguments.get('delay_ms', 50)
+        expected = {'sent': True, 'count': 2, 'method': 'bridge_batch', 'delay_ms': delay} if primary else {
+            'sent': True, 'count': 3, 'method': 'pywinauto_sequential'}
+        require(label == 'wheel-batch' and not reply.error and reply.body == expected and after['nextText'] == before['nextText'] and
+                after['text'].replace('\r\n', '\n') == before['text'].replace('\r\n', '\n') + '\n\n',
+                'released batch did not produce both line breaks on the original editor')
+        packets = text.received(before, after, scoped.EDITOR, scoped.pair(13, 0x1C) + scoped.pair(13, 0x1C, True))
+        require(packets[2]['observedMs'] - packets[0]['observedMs'] >= delay - 5, 'released batch ignored its delay')
+
+
 async def released_fallback(wire, fixture, directory, decoy_directory, framework, side):
+    return await released_editor(wire, fixture, directory, decoy_directory, framework, side, profile='fallback', paired=False)
+
+
+async def released_editor(wire, fixture, directory, decoy_directory, framework, side, *, profile, paired=True):
     from .native_window_discovery_consumer import DecoyOracle
 
-    require(side == 'reference', 'the fallback reference must be the separately installed wheel')
+    require(side == 'reference' and framework == 'wpf' and directory != decoy_directory, 'wrong released editor cell')
+    primary = profile == 'primary'
     start = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                       'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False,
-                      'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1'}})
+                      'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1',
+                              **({'NATIVE_DISCOVERY_SHORTCUT_COMMANDS': '1'} if primary else {})}})
     require(not start.error and start.body.get('success') is True, 'released fallback fixture did not start')
     oracle = text.KeyboardSnapshotOracle(directory)
     decoy = DecoyOracle(decoy_directory)
+    identity = None
 
     async def sample(label):
+        nonlocal identity
         import asyncio
 
         number = oracle.send('snapshot-sample')
@@ -197,6 +288,10 @@ async def released_fallback(wire, fixture, directory, decoy_directory, framework
             while not (row := read_observation(directory)) or row.get('seq') != number:
                 await asyncio.sleep(.025)
         require(row['appliedActions'][-1:] == ['snapshot-sample'] and not row['rejections'], 'reference sample was not acknowledged')
+        observed = row['pid'], row['processStartTicks'], row['keyboard']['hwnd']
+        if identity is None:
+            identity = observed
+        require(observed == identity, 'released editor substituted the receiver lifetime')
         witness_log(directory, label, row, next_request=wire.next_id)
         return row
 
@@ -206,14 +301,28 @@ async def released_fallback(wire, fixture, directory, decoy_directory, framework
     _, other = await decoy.bracket()
     require(other['pid'] != before['pid'], 'released fallback decoy is not independent')
     witness_log(decoy_directory, 'reference-before', other, next_request=wire.next_id)
-    record = Recorder(framework, side, 'fallback')
-    for tool, args in FALLBACK_CALLS:
-        reply = await call(wire, tool, args)
-        after = await sample('reference-' + tool)
-        require((after['pid'], after['processStartTicks']) == (before['pid'], before['processStartTicks']),
-                'released fallback substituted the receiver lifetime')
-        check_fallback_effect(reply, side, before['keyboard'], after['keyboard'])
-        record.record('tool:' + tool, 'Released backend limitation without receiver input', {}, [reply])
+    record = Recorder(framework, side, profile)
+    current = before['keyboard']
+    if paired:
+        require(current['foreground'] == current['hwnd'] and not current['packets'], 'released editor did not start clean in foreground')
+        grouped = {}
+        for label, tool, args in wheel_steps(primary):
+            reply = await call(wire, tool, args)
+            after = (await sample(label))['keyboard']
+            check_wheel_step(label, reply, current, after, primary)
+            grouped.setdefault(wheel_group(label, tool), []).append(reply)
+            current = after
+        for tool, replies in grouped.items():
+            record.record('tool:' + tool, 'Original wheel reply and owned editor effect', {}, replies)
+    if not primary:
+        for tool, args in FALLBACK_CALLS:
+            reply = await call(wire, tool, args)
+            after = await sample('reference-' + tool)
+            check_fallback_effect(reply, side, current, after['keyboard'])
+            record.record('tool:' + tool, 'Released backend limitation without receiver input', {}, [reply])
+    if paired:
+        settled = await sample('wheel-editor-settled')
+        require(settled['keyboard'] == current, 'released editor received input after the final call')
     _, last = await decoy.bracket()
     text.unchanged_decoy(other, last)
     witness_log(decoy_directory, 'reference-after', last, next_request=wire.next_id)

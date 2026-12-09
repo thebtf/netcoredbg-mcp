@@ -124,7 +124,7 @@ def recorded_stage(root, stage, pairs, groups, samples, decoys, final, foreign):
     bridge = r'D:\work\primary\FlaUIBridge.exe'
     stamp = {'stockDebugger': debugger, 'releasedEntry': entry, 'hostSha256': 'host', 'packageMembers': {},
              'installations': {'primary': {'host': host, 'bridge': bridge}, 'fallback': {'host': host}}}
-    released, fallback = stage.endswith('released'), stage.endswith(('fallback', 'released'))
+    released, fallback = stage.endswith('released') or '-wheel-' in stage, stage.endswith(('fallback', 'released'))
     prefix = ('fallback-' if fallback else '') + 'wpf-' + ('reference' if released else 'candidate')
 
     def write(name, value):
@@ -209,6 +209,85 @@ def test_released_fallback_receipt_rejects_effect_even_with_matching_index(tmp_p
     else:
         with pytest.raises(ValueError, match='fallback changed the receiver|substituted original receiver|final'):
             qualification.stage_origin(tmp_path, stamp, 'editor-released')
+
+
+@pytest.mark.parametrize('changed', [None, 'order', 'cadence', 'foreign', 'forced', 'wrong-entry', 'stop'])
+def test_paired_fallback_wheel_proves_live_input_and_refusals(tmp_path, changed):
+    from .native_scoped_keys_consumer import pair
+
+    root = tmp_path / 'keyboard'
+    stage = 'editor-wheel-fallback'
+    owned, foreign = neutral_receivers()
+    first, second = 'ScopedKeysEditor', 'ScopedKeysNext'
+    keyboard = owned['keyboard'] | {'foreground': '510', 'focus': first}
+    fixture = r'D:\scratch\ProviderAttachFixture.dll'
+    pairs = [frame_pair(1, 'start_debug', {'program': fixture, 'cwd': r'D:\scratch',
+                         'stealth_mode': False, 'pre_build': False, 'stop_at_entry': False}, {'success': True}),
+             frame_pair(2, 'get_debug_state', {}, {'debuggeePid': 42})]
+    samples, groups = [], {}
+
+    def observe(label, *, ident=None):
+        samples.append(bracket(label, ident or len(pairs) + 1, owned | {'seq': len(samples) + 1,
+            'appliedActions': ['snapshot-sample'], 'rejections': [], 'keyboard': deepcopy(keyboard)}))
+
+    def operation(label, tool, args, body, *, group=None):
+        pairs.append(frame_pair(len(pairs) + 1, tool, args, body))
+        groups.setdefault('tool:' + (group or tool), []).append(pairs[-1])
+        observe(label)
+
+    def packets(edges, focus, tick):
+        keyboard['packets'] += [dict(hwnd='510', foreground='510', vk=vk, scan=scan, extended=extended, down=down,
+                                     focus=focus, signature=SIGNATURE, observedMs=tick) for vk, scan, extended, down in edges]
+
+    observe('reference-before', ident=2)
+    keyboard['text'] = '\n'
+    packets(pair(13, 28, True), first, 10)
+    operation('wheel-targeted', 'ui_send_keys', {'automation_id': first, 'control_type': 'Edit', 'keys': '{NUMPADENTER}'},
+              {'sent': '{NUMPADENTER}', 'method': 'element_search'})
+    keyboard['text'] += '\n\n'
+    packets(pair(13, 28, changed == 'order'), first, 100)
+    packets(pair(13, 28, changed != 'order'), first, 101 if changed == 'cadence' else 240)
+    operation('wheel-batch', 'ui_send_keys_batch', {'automation_id': first, 'keys': ['{ENTER}', '', '{NUMPADENTER}'], 'delay_ms': 70},
+              {'sent': True, 'count': 3, 'method': 'pywinauto_sequential'})
+    keyboard['focus'] = second
+    operation('wheel-focus', 'ui_set_focus', {'automation_id': second}, {'focused': True}, group='ui_send_keys_focused')
+    packets(pair(118, 65), second, 300)
+    operation('wheel-focused', 'ui_send_keys_focused', {'keys': '{F7}'}, {'sent': '{F7}', 'target': 'focused'})
+    for tool, args in editor.FALLBACK_CALLS:
+        body = {'modifiers': []} if tool == 'ui_get_held_modifiers' else {
+            'status': 'BLOCKED', 'unsupported': True, 'backend': 'pywinauto', 'reason': editor.FALLBACK_REASON,
+        } if tool == 'ui_key_sequence' else {
+            'error': f'FlaUI bridge required for {tool[3:]}. The pywinauto backend does not track persistent modifier state.',
+        }
+        operation('reference-' + tool, tool, args, body)
+    observe('wheel-editor-settled')
+    stop = len(pairs) + 1
+    pairs.append(frame_pair(stop, 'stop_debug', {}, {'success': changed != 'stop'}))
+    final_foreign = deepcopy(foreign)
+    if changed == 'foreign':
+        final_foreign['events']['key'] += 1
+    decoys = [bracket('reference-before', 3, foreign), bracket('reference-after', stop, final_foreign)]
+    stamp = recorded_stage(root, stage, pairs, groups, samples, decoys, owned | {'keyboard': keyboard}, final_foreign)
+    stamp['fixture'] = fixture
+    folder = root / 'raw' / stage
+    (folder / 'identity.json').write_text(json.dumps(stamp), encoding='utf-8')
+    process_path = folder / 'fallback-wpf-reference-processes.json'
+    processes = qualification.load(process_path)
+    if changed == 'forced':
+        processes['peer']['forced'] = True
+    if changed == 'wrong-entry':
+        processes['peer']['images'][-1] = r'D:\other\netcoredbg-mcp.exe'
+    process_path.write_text(json.dumps(processes), encoding='utf-8')
+    if changed is None:
+        item = qualification.stage_origin(root, stamp, stage, relative_to=tmp_path)
+        assert item['calls']['tool:ui_send_keys_batch'] == [4]
+        assert item['calls']['tool:ui_key_sequence'] == [7]
+        assert item['files']['wire'] == 'keyboard/raw/editor-wheel-fallback/fallback-wpf-reference-wire.json'
+        assert (tmp_path / item['files']['wire']).is_file()
+    else:
+        reason = 'transitions|ignored its delay|decoy received input|cleanup not proven|different executable|receiver did not stop'
+        with pytest.raises(ValueError, match=reason):
+            qualification.stage_origin(root, stamp, stage, relative_to=tmp_path)
 
 
 @pytest.mark.parametrize('changed', [None, 'refusal', 'transient-registry', 'registry', 'visual', 'final-notification'])

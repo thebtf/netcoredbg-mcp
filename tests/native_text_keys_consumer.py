@@ -168,28 +168,35 @@ def unchanged_decoy(before, after):
             'the independent decoy received input or changed identity')
 
 
-async def long_batch(wire, observe, foreign, before, other, identity, recorder, primary):
-    args = {'automation_id': EDITOR, 'keys': ['a', '{ENTER}', 'b']}
-    refused = await call(wire, BATCH, {**args, 'delay_ms': 2147483647})
-    require(refused.error == 'The keyboard batch delay exceeds the supported operation timer range.',
-            f'an unrepresentable batch was not refused before delivery: {refused.envelope}')
-    require(await observe('long-batch-refused', fresh=True) == before, 'the unrepresentable batch changed the fixture')
+LONG_BATCH_ARGS = {'automation_id': EDITOR, 'keys': ['a', '{ENTER}', 'b']}
+LONG_BATCH_DELAY = 8000
 
-    delay = 8000
-    batch = await call(wire, BATCH, {**args, 'delay_ms': delay})
+
+def check_long_refusal(reply, before, after):
+    check_refusal(reply, before, after, error='The keyboard batch delay exceeds the supported operation timer range.')
+
+
+def check_long_batch(reply, before, after, primary):
+    delay = LONG_BATCH_DELAY
     expected = {'sent': True, 'count': 3, 'delay_ms': delay, 'method': 'bridge_batch'} if primary else {
         'sent': True, 'count': 3, 'method': 'pywinauto_sequential'
     }
-    if batch.error or batch.body != expected:
-        await observe('long-batch-unconfirmed', fresh=True)
-        raise ValueError(f'long batch reply changed: {batch.envelope}')
-    after = await observe('long-batch-complete', fresh=True)
+    require(not reply.error and reply.body == expected, f'long batch reply changed: {reply.envelope}')
     packets = received(before, after, EDITOR, unicode_pairs('a') + pair(13, 0x1C) + unicode_pairs('b'))
     require(after['text'].replace('\r\n', '\n') == 'a\nb' and after['nextText'] == before['nextText'],
             'the long batch did not deliver all three entries to one editor')
     gaps = [packets[i + 2]['observedMs'] - packets[i]['observedMs'] for i in (0, 2)]
     require(all(gap >= delay - 50 for gap in gaps) and sum(gaps) > 15000,
             f'long batch did not cross both former deadlines at the requested cadence: {gaps}')
+    return packets, gaps
+
+
+async def long_batch(wire, observe, foreign, before, other, identity, recorder, primary):
+    refused = await call(wire, BATCH, {**LONG_BATCH_ARGS, 'delay_ms': 2147483647})
+    check_long_refusal(refused, before, await observe('long-batch-refused', fresh=True))
+    batch = await call(wire, BATCH, {**LONG_BATCH_ARGS, 'delay_ms': LONG_BATCH_DELAY})
+    after = await observe('long-batch-complete', fresh=True)
+    packets, gaps = check_long_batch(batch, before, after, primary)
     unchanged_decoy(other, await foreign('long-batch-after'))
     require(await observe('long-batch-settled', fresh=True) == after, 'the completed batch was replayed')
     recorder.record('tool:' + BATCH, 'one long batch delivered three signed pairs past both former deadlines',
@@ -197,22 +204,35 @@ async def long_batch(wire, observe, foreign, before, other, identity, recorder, 
     return recorder
 
 
-async def fallback_shortcut_probe(wire, observe, before):
-    require(before['shortcutCommands'] == [0, 0], 'shortcut commands fired before delivery')
+def shortcut_arguments(keys):
+    return {'automation_id': EDITOR, 'control_type': 'Edit', 'keys': keys}
+
+
+def check_fallback_shortcut(reply, before, after):
+    keys = reply.arguments['keys']
     ctrl, shift, key = pair(0x11, 0x1D), pair(0x10, 0x2A), pair(0x53, None)
+    if keys == '^S':
+        expected = ctrl[:1] + shift[:1] + key + shift[1:] + ctrl[1:]
+        counts = ([0, 0], [0, 1])
+    else:
+        require(keys == '^s', f'unexpected fallback shortcut {keys}')
+        expected = ctrl[:1] + key + ctrl[1:]
+        counts = ([0, 1], [1, 1])
+    require(not reply.error and reply.body == {'sent': keys, 'method': 'element_search'},
+            f'fallback shortcut {keys} failed: {reply.envelope}')
+    require((before['shortcutCommands'], after['shortcutCommands']) == counts and
+            after['foreground'] == before['hwnd'] and after['focus'] == EDITOR and
+            all(after[field] == before[field] for field in ('text', 'nextText')),
+            f'fallback shortcut {keys} invoked the wrong command or changed the receiver')
+    return received(before, after, EDITOR, expected)
+
+
+async def fallback_shortcut_probe(wire, observe, before):
     calls, deliveries = [], []
-    for keys, commands, expected in (('^S', [0, 1], ctrl[:1] + shift[:1] + key + shift[1:] + ctrl[1:]),
-                                     ('^s', [1, 1], ctrl[:1] + key + ctrl[1:])):
-        sent = await call(wire, TARGETED, {'automation_id': EDITOR, 'control_type': 'Edit', 'keys': keys})
+    for keys in ('^S', '^s'):
+        sent = await call(wire, TARGETED, shortcut_arguments(keys))
         after = await observe('shortcut-' + keys, fresh=True)
-        require(not sent.error and sent.body == {'sent': keys, 'method': 'element_search'},
-                f'fallback shortcut {keys} failed: {sent.envelope}')
-        require(after['shortcutCommands'] == commands,
-                f'fallback shortcut {keys} invoked the wrong command: {after["shortcutCommands"]}')
-        require(after['foreground'] == before['hwnd'] and after['focus'] == EDITOR and
-                all(after[field] == before[field] for field in ('text', 'nextText')),
-                f'fallback shortcut {keys} changed the receiver or text')
-        deliveries.append(received(before, after, EDITOR, expected))
+        deliveries.append(check_fallback_shortcut(sent, before, after))
         calls.append(sent)
         before = after
     return before, deliveries, calls
