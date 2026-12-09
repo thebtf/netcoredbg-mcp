@@ -1,0 +1,172 @@
+"""Run and index the formal NCD-007 installed Windows or Linux qualification."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from . import native_debugger_qualification_evidence as evidence
+from . import native_installed_pair as pair
+from .native_debugger_qualification_pair import LABEL, PLATFORMS, admit, prepare
+from .native_qualification_evidence import link_upload
+from .native_replacement_verify import load, require
+
+RECEIPT = "qualification.json"
+
+
+def protocol_profiles(protocol):
+    rows = []
+    for anchor, sides in protocol["renders"].items():
+        semantic = (
+            protocol["protocol"].get(anchor)
+            if anchor.startswith("resource:")
+            else protocol["runtimePrompts"].get(anchor)
+        )
+        if anchor.startswith("resource:"):
+            require(semantic is not None, f"Missing active resource replay for {anchor}")
+        request = {
+            side: [sample["request"] for sample in exchanges.values()]
+            for side, exchanges in sides.items()
+        }
+        observations = {
+            side: {"renders": exchanges, "originals": protocol["renderOriginals"]}
+            for side, exchanges in sides.items()
+        }
+        if semantic is not None:
+            observations["reference"]["runtime"] = semantic["reference"]
+            observations["candidate"]["runtime"] = semantic["actual"]
+        rows.append(
+            {
+                "id": anchor,
+                "status": "PRODUCT_WORKS",
+                "observed": "Paired installed MCP result and applicable runtime observations",
+                "request": request,
+                "reference": observations["reference"],
+                "actual": observations["candidate"],
+            }
+        )
+    return rows
+
+
+def build_groups(tool_phases, protocol, race):
+    groups = {}
+    for phase in tool_phases:
+        for tool, originals in phase.items():
+            require(tool not in groups, f"Two observers claimed the same tool: {tool}")
+            require(
+                all(
+                    row["id"] == f"tool:{tool}" or row["id"].startswith(f"tool:{tool}/")
+                    for row in originals
+                ),
+                f"An observer claimed a profile outside {tool}",
+            )
+            groups[tool] = [{"status": "PRODUCT_WORKS", **row} for row in originals]
+    tools = sorted(groups)
+    groups["mcp"] = protocol_profiles(protocol)
+    negotiation = protocol["protocol"]["negotiation"]
+    stock = protocol["stockOwnership"]
+    groups["acceptance"] = [
+        {
+            "id": evidence.CASES[0],
+            "status": "PRODUCT_WORKS",
+            "observed": "The exact installed peers completed the debugger and MCP contract",
+            "request": {"tools": tools, "negotiation": negotiation["request"]},
+            "reference": {"negotiation": negotiation["reference"], "profiles": "profiles.json"},
+            "actual": {
+                "negotiation": negotiation["actual"],
+                "profiles": "profiles.json",
+                "sourceEffects": "source-edit/enc/summary.json",
+            },
+        },
+        {
+            "id": evidence.CASES[1],
+            "status": "PRODUCT_WORKS",
+            "observed": "Separate mux owners saw one dispatch and both generations retired",
+            "request": {
+                "stock": stock["request"],
+                "heldEvaluation": race["evaluation"]["requestId"],
+                "restart": race["restart"]["requestId"],
+                "stop": race["stop"]["requestId"],
+                "stateSubscription": race["subscriptionId"],
+            },
+            "reference": {
+                "stock": stock["reference"],
+                "originals": stock["originals"],
+                "ownershipComparison": "lifecycle/scopes",
+            },
+            "actual": {
+                "stock": stock["actual"],
+                "originals": stock["originals"],
+                "evaluation": race["evaluation"]["kind"],
+                "stop": race["stop"]["kind"],
+                "sequences": race["sequences"],
+                "wire": "controlled-restart/wires.json",
+                "adapterJournal": "controlled-restart/controlled-dap.jsonl",
+            },
+        },
+    ]
+    return groups
+
+
+def capture(platform: str, checkout: Path) -> None:
+    from . import native_debugger_qualification_inspection as inspection
+    from . import native_debugger_qualification_instrumentation as instrumentation
+    from . import native_debugger_qualification_lifecycle as lifecycle
+    from . import native_debugger_qualification_output as output
+    from . import native_debugger_qualification_protocol as protocol
+    from . import native_debugger_qualification_race as controlled
+    from . import native_debugger_qualification_source as source
+    from . import native_protocol_mux as mux
+    from . import native_protocol_mux_active as mux_active
+    from . import native_value_qualification as values
+
+    prepared = prepare(platform, checkout)
+    lifecycle_result = lifecycle.capture(prepared, checkout)
+    protocol_result = protocol.capture(prepared, checkout)
+    mux_engine = prepared.scratch / mux_active.JOURNEY / "mux-bin" / mux.download(platform)[0]
+    race_result = controlled.capture(prepared, lifecycle_result, mux_engine)
+    phases = (
+        lifecycle_result.observations,
+        inspection.capture(
+            prepared, checkout, controlled_adapter=lifecycle_result.controlled_adapter
+        ),
+        instrumentation.capture(prepared, checkout),
+        values.capture(prepared, checkout, controlled_adapter=lifecycle_result.controlled_adapter),
+        source.capture(prepared),
+        output.capture(prepared, checkout),
+    )
+    groups = build_groups((phase["profiles"] for phase in phases), protocol_result, race_result)
+    result = evidence.receipt(prepared.evidence, prepared.origin, groups, owned_cleanup=True)
+    pair.save(prepared.scratch / RECEIPT, result)
+
+
+def emit(platform: str, checkout: Path) -> None:
+    stamp = admit(platform, checkout)
+    scratch = pair.owned_scratch(LABEL, platform, stamp["runId"], stamp["attempt"])
+    pending = load(scratch / RECEIPT)
+    require(
+        all(
+            pending.get(key) == stamp[key]
+            for key in ("card", "sourceSha", "platform", "runId", "attempt", "jobId")
+        ),
+        "The qualification receipt belongs to a different job",
+    )
+    result = link_upload(
+        pending,
+        os.environ.get("NCD007_EVIDENCE_DIGEST", "").removeprefix("sha256:"),
+        os.environ.get("NCD007_PACKAGE_DIGEST", "").removeprefix("sha256:"),
+    )
+    print("NATIVE_REPLACEMENT_EVIDENCE " + json.dumps(result, separators=(",", ":")))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("platform", choices=PLATFORMS)
+    parser.add_argument("--receipt", action="store_true")
+    args = parser.parse_args()
+    checkout = Path(__file__).resolve().parents[1]
+    (emit if args.receipt else capture)(args.platform, checkout)
+
+
+if __name__ == "__main__":
+    main()

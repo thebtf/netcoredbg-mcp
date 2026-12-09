@@ -1,0 +1,47 @@
+import pytest
+
+from . import native_debugger_qualification_evidence as proof
+from . import native_debugger_qualification_job as job
+from . import native_inspection_qualification as inspection
+from . import native_instrumentation_qualification as instrumentation
+from . import native_lifecycle_qualification as lifecycle
+from . import native_output_qualification as output
+from . import native_source_qualification as source
+from . import native_value_qualification as values
+
+
+def test_planned_observers_cover_all_released_non_ui_non_smoke_tools_once():
+    families = (
+        lifecycle.TOOL_SCOPES,
+        inspection.ANCHORS,
+        instrumentation.TOOLS,
+        values.ANCHORS,
+        source.ALL_TOOLS,
+        output.PROFILES,
+    )
+    owned = [tool for family in families for tool in family]
+    required = {
+        anchor.removeprefix("tool:").partition("/")[0]
+        for anchor in proof.required_profiles()
+        if anchor.startswith("tool:")
+    }
+    assert len(owned) == len(set(owned)) == 66
+    assert set(owned) == required
+
+
+def test_duplicate_tool_owners_are_refused_before_a_receipt_is_possible():
+    rows = {"get_debug_state": [{"id": "tool:get_debug_state"}]}
+    with pytest.raises(ValueError, match="same tool"):
+        job.build_groups((rows, rows), {}, {})
+
+
+def test_matching_resource_render_cannot_replace_active_receiver_replay():
+    anchor = "resource:debug://state"
+    render = {"7": {"request": {"id": 7}, "response": {"id": 7}}}
+    protocol = {
+        "renders": {anchor: {"candidate": render, "reference": render}},
+        "protocol": {},
+        "runtimePrompts": {},
+    }
+    with pytest.raises(ValueError, match="Missing active resource replay"):
+        job.protocol_profiles(protocol)

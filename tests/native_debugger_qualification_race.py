@@ -119,6 +119,10 @@ def replay_originals(report, wires, journal, origin):
     restart = result["restart"]
     stop = result["stop"]
     stale = result["stale"]
+    subscribed, subscription_reply = _exchange(
+        a, result["subscriptionId"], "resources/subscribe", {"uri": STATE}
+    )
+    require(subscription_reply[1].get("result") == {}, "A state subscription was not acknowledged")
     eval_sent, eval_reply = _exchange(
         a,
         evaluation["requestId"],
@@ -157,7 +161,9 @@ def replay_originals(report, wires, journal, origin):
         allow_unknown=True,
     )
     require(
-        eval_sent
+        subscribed
+        < subscription_reply[0]
+        < eval_sent
         < restart_sent
         < evaluation["releaseFrameCount"]
         <= restart_reply[0]
@@ -208,6 +214,23 @@ def replay_originals(report, wires, journal, origin):
     require(
         control.stop_outcome(recovered, stop_id, sample)["kind"] == stop["kind"],
         "The stop outcome did not replay",
+    )
+    updates = {
+        client: [
+            idx
+            for idx, (direction, frame) in enumerate(rows)
+            if direction == "received" and frame.get("method") == "notifications/resources/updated"
+        ]
+        for client, rows in (("a", a), ("b", b))
+    }
+    require(
+        any(
+            subscription_reply[0] < idx < stop["releaseFrameCount"]
+            and a[idx][1].get("params") == {"uri": STATE}
+            for idx in updates["a"]
+        )
+        and not updates["b"],
+        "A state notifications were not observed on their own receiver",
     )
     prior_reply = -1
     for phase in ("before", "during", "after"):

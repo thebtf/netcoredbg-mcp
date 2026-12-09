@@ -380,6 +380,8 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         )
         await wire.send(method="notifications/initialized", params={})
 
+    subscription = await exchange(a, "resources/subscribe", {"uri": STATE})
+    require(subscription.get("result") == {}, "A did not open its own state subscription")
     b_before = await b_live()
     upstreams = []
     for pid, born in sorted(descendants(daemon)):
@@ -557,4 +559,5 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         "b": {"process": b_identity, "before": b_before, "during": b_during, "after": b_after},
         "sequences": sequences,
         "upstreams": upstreams,
+        "subscriptionId": subscription["id"],
     }
