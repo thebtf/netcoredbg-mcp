@@ -9,6 +9,19 @@ internal static class SignedKeyboardInput
 
     internal enum Encoding { VirtualKey, KeypadEnter, Unicode, LayoutVirtualKey }
     internal readonly record struct Key(ushort Value, Encoding Encoding = Encoding.VirtualKey);
+    internal readonly record struct ScanStroke(ushort Scan, bool Extended);
+
+    internal static ScanStroke CaptureStroke(ushort virtualKey, bool keypadEnter)
+    {
+        var packet = Packet(new(virtualKey, keypadEnter ? Encoding.KeypadEnter : Encoding.VirtualKey), false).Union.Keyboard;
+        return new(packet.Scan, (packet.Flags & ExtendedKey) != 0);
+    }
+
+    internal static void SendStroke(ScanStroke stroke, bool up, string name) => Insert(
+        [new Input { Type = InputKeyboard, Union = new Payload { Keyboard = new KeyboardPacket {
+            Scan = stroke.Scan, Flags = ScanCode | (stroke.Extended ? ExtendedKey : 0) | (up ? KeyUp : 0),
+            ExtraInfo = InputSignature.RunnerInputSignatureIntPtr,
+        } } }], name + (up ? " up" : " down"));
 
     [StructLayout(LayoutKind.Sequential)]
     private struct Input

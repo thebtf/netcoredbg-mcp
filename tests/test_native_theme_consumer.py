@@ -37,8 +37,10 @@ def test_theme_restores_only_after_completion_or_proven_drain(
     def observe(_):
         apps, system = (state[name][0] for name in theme.VALUES)
         marker = 'Light' if apps else 'Dark'
+        white, black = '#FFFFFFFF', '#FF000000'
+        background, foreground = (white, black) if apps else (black, white)
         return {'pid': 11, 'processStartTicks': 12, 'theme': {
-            'marker': marker, 'notifications': notifications, 'background': apps, 'foreground': 1 - apps,
+            'marker': marker, 'notifications': notifications, 'background': background, 'foreground': foreground,
             'appsUseLightTheme': apps, 'systemUsesLightTheme': system,
         }}
 

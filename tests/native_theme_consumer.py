@@ -3,7 +3,6 @@
 import asyncio
 import ctypes
 import os
-import winreg
 from contextlib import contextmanager
 from ctypes import wintypes
 from functools import partial
@@ -15,10 +14,72 @@ from .native_window_read_pair import drained
 TOOL = 'ui_send_system_event'
 VALUES = ('AppsUseLightTheme', 'SystemUsesLightTheme')
 PERSONALIZE = r'SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize'
+REG_DWORD_KIND = 4
 NO_BRIDGE = 'FlaUI bridge required for send_system_event. The pywinauto backend cannot broadcast system events.'
 
 
+def registry_values(values):
+    return None if values is None else {
+        name: None if item is None else {'kind': item[1], 'data': item[0].hex() if isinstance(item[0], bytes) else item[0]}
+        for name, item in values.items()
+    }
+
+
+def receiver_id(observation):
+    return observation['pid'], observation['processStartTicks']
+
+
+def check_theme_refusal(reply, original_registry, registry):
+    require(reply.error == NO_BRIDGE and registry == original_registry, 'bridge-less theme did not refuse without writing')
+
+
+def check_theme_unchanged(initial, after, original_registry, registry):
+    require(after['appliedActions'][-1:] == ['snapshot-sample'] and not after['rejections'] and
+            receiver_id(after) == receiver_id(initial) and after['theme'] == initial['theme'] and registry == original_registry,
+            'fallback changed the original registry or theme')
+
+
+def theme_modes(initial):
+    mode = initial['theme']['marker'].lower()
+    require(mode in ('light', 'dark'), 'unexpected original theme marker')
+    opposite = 'dark' if mode == 'light' else 'light'
+    return ((opposite, opposite), (None, mode), (mode, mode))
+
+
+def theme_arguments(requested):
+    return {'event': 'theme_change'} if requested is None else {'event': 'theme_change', 'mode': requested}
+
+
+def check_theme_reply(reply, before, target):
+    require(not reply.error and reply.body == {'event': 'theme_change', 'from': before['theme']['marker'].lower(), 'to': target},
+            f'wrong theme result: {reply.envelope}')
+
+
+def check_theme_application(before, after, registry, target):
+    value = 0 if target == 'dark' else 1
+    previous, state = before['theme'], after['theme']
+    colors = ('#FF000000', '#FFFFFFFF') if value else ('#FFFFFFFF', '#FF000000')
+    require(receiver_id(after) == receiver_id(before) and state['notifications'] > previous['notifications'] and
+            state['appsUseLightTheme'] == state['systemUsesLightTheme'] == value and
+            state['marker'].lower() == target and (state['foreground'], state['background']) == colors and
+            registry == dict.fromkeys(VALUES, {'kind': REG_DWORD_KIND, 'data': value}),
+            'the account registry and the receiver do not agree on the committed theme')
+    if previous['marker'].lower() != target:
+        require(state['background'] != previous['background'], 'receiver did not apply the new visual state')
+
+
+def check_theme_restoration(initial, before, restored, original_registry, registry):
+    require(registry == original_registry and receiver_id(initial) == receiver_id(before) == receiver_id(restored) and
+            restored['theme']['notifications'] > before['theme']['notifications'] and
+            restored['theme']['marker'] == initial['theme']['marker'] and
+            restored['theme']['background'] == initial['theme']['background'] and
+            all(restored['theme'][field] == initial['theme'][field] for field in ('foreground', 'appsUseLightTheme', 'systemUsesLightTheme')),
+            'theme cleanup could not be proven')
+
+
 def theme_settings():
+    import winreg
+
     try:
         key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, PERSONALIZE)
     except FileNotFoundError:
@@ -34,6 +95,8 @@ def theme_settings():
 
 
 def restore_settings(original):
+    import winreg
+
     current = theme_settings()
     if current == original:
         return
@@ -122,7 +185,7 @@ def theme_capture(journey, cleanup):
             require(theme_settings() == mutation.original, 'could not restore the original settings after theme drain')
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, mutation, fallback=False):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, mutation, fallback=False, qualification=False):
     require(framework == 'wpf' and oracle_dir != decoy_dir, 'expected a separate owned WPF receiver')
     recorder = Recorder(framework, side, 'fallback' if fallback else 'primary')
     start = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
@@ -134,44 +197,64 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     require(debug.error is None and debug.body.get('debuggeePid') == initial['pid'], 'theme receiver is not this client’s target')
     witness_log(oracle_dir, 'theme-before', initial, next_request=wire.next_id)
     original = mutation.original = theme_settings()
+    if qualification:
+        from .native_text_keys_consumer import KeyboardSnapshotOracle, unchanged_decoy
+        from .native_window_discovery_consumer import DecoyOracle
+
+        decoy = DecoyOracle(decoy_dir)
+        _, other = await decoy.bracket()
+        require(other['pid'] != initial['pid'], 'theme receiver and passive decoy must be distinct')
+        witness_log(decoy_dir, 'theme-decoy-before', other, next_request=wire.next_id)
+
+        def registry(label, values):
+            witness_log(oracle_dir, label, {'values': values}, next_request=wire.next_id)
+
+        async def decoy_after():
+            _, after = await decoy.bracket()
+            unchanged_decoy(other, after)
+            witness_log(decoy_dir, 'theme-decoy-after', after, next_request=wire.next_id)
+
+        registry('registry-before', registry_values(original))
     requests = []
     facts = {}
     if fallback:
         try:
-            reply = await mutation.dispatch(wire, {'event': 'theme_change'})
-            require(reply.error == NO_BRIDGE and theme_settings() == original, 'bridge-less theme did not refuse without writing')
+            reply = await mutation.dispatch(wire, theme_arguments(None))
+            refused_registry = theme_settings()
+            check_theme_refusal(reply, original, refused_registry)
+            if qualification:
+                registry('registry-refusal-reply', registry_values(refused_registry))
         finally:
             if mutation.pending_request is None and theme_settings() != original:
                 restore_settings(original)
                 broadcast_restoration()
                 require(theme_settings() == original, 'could not undo an unexpected bridge-less theme change')
+        if qualification:
+            expected_seq = KeyboardSnapshotOracle(oracle_dir).send('snapshot-sample')
+            async with asyncio.timeout(12):
+                while (after := read_observation(oracle_dir)) is None or after.get('seq') != expected_seq:
+                    await asyncio.sleep(.025)
+            settled_registry = registry_values(theme_settings())
+            check_theme_unchanged(initial, after, registry_values(original), settled_registry)
+            witness_log(oracle_dir, 'theme-refused-settled', after, next_request=wire.next_id)
+            registry('registry-after-refusal', settled_registry)
+            await decoy_after()
         recorder.record(f'tool:{TOOL}', 'no registry change in the bridge-less route', {'refusal': reply.error}, [reply])
         return recorder
 
-    mode = initial['theme']['marker'].lower()
-    opposite = 'dark' if mode == 'light' else 'light'
     current = initial
     attempted = False
     try:
-        for requested, target in ((opposite, opposite), (None, mode), (mode, mode)):
-            params = {'event': 'theme_change'} if requested is None else {'event': 'theme_change', 'mode': requested}
+        for requested, target in theme_modes(initial):
             attempted = True
-            reply = await mutation.dispatch(wire, params)
-            unexpected = reply.error or reply.body
-            expected_from = current['theme']['marker'].lower()
-            require(reply.error is None and reply.body == {'event': 'theme_change', 'from': expected_from, 'to': target},
-                    f'wrong theme result: {unexpected}')
-            value = 0 if target == 'dark' else 1
+            reply = await mutation.dispatch(wire, theme_arguments(requested))
+            check_theme_reply(reply, current, target)
             observed = await own_sample(oracle_dir, lambda row: row['notifications'] > current['theme']['notifications'])
-            state = observed['theme']
-            require(observed['pid'] == initial['pid'] and observed['processStartTicks'] == initial['processStartTicks']
-                    and state['appsUseLightTheme'] == state['systemUsesLightTheme'] == value
-                    and state['marker'].lower() == target and state['foreground'] != state['background']
-                    and theme_settings() == dict.fromkeys(VALUES, (value, winreg.REG_DWORD)),
-                    'the account registry and the receiver do not agree on the committed theme')
-            if expected_from != target:
-                require(state['background'] != current['theme']['background'], 'receiver did not apply the new visual state')
+            applied_registry = registry_values(theme_settings())
+            check_theme_application(current, observed, applied_registry, target)
             witness_log(oracle_dir, 'theme-applied-' + target, observed, next_request=wire.next_id)
+            if qualification:
+                registry(f'registry-applied-{reply.request["id"]}', applied_registry)
             requests.append(reply)
             current = observed
     finally:
@@ -183,11 +266,15 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
                 broadcast_restoration()
             restored = await own_sample(oracle_dir, lambda row: row['notifications'] > before_restore['theme']['notifications']
                                         and row['marker'] == initial['theme']['marker'])
-            require(theme_settings() == original and restored['pid'] == initial['pid']
-                    and restored['processStartTicks'] == initial['processStartTicks']
-                    and restored['theme']['background'] == initial['theme']['background'], 'theme cleanup could not be proven')
+            restored_registry = registry_values(theme_settings())
+            check_theme_restoration(initial, before_restore, restored, registry_values(original), restored_registry)
+            if qualification:
+                witness_log(oracle_dir, 'theme-before-restore', before_restore, next_request=wire.next_id)
+                registry('registry-restored', restored_registry)
             witness_log(oracle_dir, 'theme-restored', restored, next_request=wire.next_id)
             facts['originalSettingsRestored'] = True
+    if qualification:
+        await decoy_after()
     facts['modesObserved'] = sorted({result.body['to'] for result in requests})
     recorder.record(f'tool:{TOOL}', 'real scoped test account, both registry values and owned visual state', facts, requests)
     return recorder

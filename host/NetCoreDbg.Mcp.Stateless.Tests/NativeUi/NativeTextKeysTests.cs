@@ -27,6 +27,73 @@ public sealed class NativeTextKeysTests
     }
 
     [Theory]
+    [InlineData(42, 100L, "ScopedKeysEditor", "Confirmed", "Ambiguous", "root,selector,exact", true)]
+    [InlineData(42, 200L, "ScopedKeysEditor", "Rejected", "Unique", "root", false)]
+    [InlineData(42, 0L, "ScopedKeysEditor", "Rejected", "Unique", "root,selector,exact", true)]
+    [InlineData(42, 0L, "ScopedKeysEditor", "Unconfirmed", "Unobservable", "root,selector,exact", true)]
+    [InlineData(42, 100L, "ScopedKeysEditor", "Unconfirmed", "Unobservable", "root,selector,exact", true)]
+    [InlineData(42, 0L, "ScopedKeysNext", "Unconfirmed", "Unique", "root,selector", true)]
+    [InlineData(99, 0L, "ScopedKeysEditor", "Unconfirmed", "Unique", "", false)]
+    [InlineData(0, 0L, "ScopedKeysEditor", "Unconfirmed", "Unobservable", "", false)]
+    public void Batch_RequiresExactlyOneSelectorMatchInThePinnedNativeWindow(int otherPid, long otherNativeRoot,
+        string otherId, string otherExactRoot, string expected, string otherReads, bool mayDescend)
+    {
+        const int selectedPid = 42;
+        const long selectedRoot = 100;
+        const string editorId = "ScopedKeysEditor";
+        const string original = "original editor";
+        const string other = "other control";
+        var selection = Contract.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiFallbackSelection", true)!;
+        var factsType = selection.GetNestedType("MatchFacts", BindingFlags.NonPublic)!;
+        var judge = selection.GetMethod("Judge", Static)!;
+        var observe = selection.GetMethod("ObserveBatchCandidate", Static)!.MakeGenericMethod(typeof(string));
+        var decide = selection.GetMethod("Decide", Static)!;
+        List<string> reads = [];
+        List<string> confirmed = [];
+        var unconfirmed = 0;
+
+        int ReadPid(string element) => element == original ? selectedPid : otherPid;
+        long ReadNativeRoot(string element) => element == original ? 0 : ReadOther("root", otherNativeRoot);
+        object ReadSelector(string element)
+        {
+            var id = element == original ? editorId : ReadOther("selector", otherId);
+            var facts = Activator.CreateInstance(factsType, true, true, true, id, false, "", false, "")!;
+            return judge.Invoke(null, [editorId, null, null, facts, false])!;
+        }
+        object ReadExactRoot(string element) => Enum.Parse(judge.ReturnType,
+            element == original ? "Confirmed" : ReadOther("exact", otherExactRoot));
+        T ReadOther<T>(string field, T value)
+        {
+            reads.Add(field);
+            return value;
+        }
+        Delegate MatchReader(Func<string, object> read)
+        {
+            var element = Expression.Parameter(typeof(string));
+            var match = Expression.Convert(Expression.Invoke(Expression.Constant(read), element), judge.ReturnType);
+            return Expression.Lambda(typeof(Func<,>).MakeGenericType(typeof(string), judge.ReturnType), match, element).Compile();
+        }
+
+        var selectorReader = MatchReader(ReadSelector);
+        var rootReader = MatchReader(ReadExactRoot);
+        foreach (var element in new[] { other, original })
+        {
+            var observed = (System.Runtime.CompilerServices.ITuple)observe.Invoke(null,
+                [element, selectedPid, selectedRoot, (Func<string, int>)ReadPid, (Func<string, long>)ReadNativeRoot,
+                    selectorReader, rootReader])!;
+            Assert.Equal(element == original || mayDescend, (bool)observed[1]!);
+            switch (observed[0]!.ToString())
+            {
+                case "Confirmed": confirmed.Add(element); break;
+                case "Unconfirmed": unconfirmed++; break;
+            }
+        }
+        var outcome = decide.Invoke(null, [confirmed.Count, unconfirmed])!.ToString();
+        Assert.Equal((expected, expected == "Unique" ? original : null, otherReads),
+            (outcome, outcome == "Unique" ? Assert.Single(confirmed) : null, string.Join(",", reads)));
+    }
+
+    [Theory]
     [InlineData("""{"keys":["","a","","b",""]}""", 50L)]
     [InlineData("""{"keys":["a","","\u0020","b"],"delay_ms":8000}""", 16000L)]
     [InlineData("""{"keys":["",""],"delay_ms":2147483647}""", 0L)]

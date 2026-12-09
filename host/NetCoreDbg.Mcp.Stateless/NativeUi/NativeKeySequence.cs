@@ -91,6 +91,90 @@ internal static class NativeKeySequence
         },
     };
 
+    internal readonly record struct OwedKey(string Name, SignedKeyboardInput.ScanStroke Stroke);
+
+    internal sealed class Release(List<OwedKey>? known)
+    {
+        internal bool Clean => known is { Count: 0 };
+        internal bool Known => known is not null;
+        internal JsonObject Report() => new()
+        {
+            ["released"] = Clean,
+            ["unreleased_keys"] = new JsonArray(known!.Select(key => (JsonNode?)JsonValue.Create(key.Name)).ToArray()),
+        };
+        internal string Pending => known switch
+        {
+            null => "Scoped key cleanup is unknown; no release was guessed.",
+            { Count: 0 } => "The scoped key helper cleanup could not be confirmed.",
+            _ => "Scoped key release remains unconfirmed for " + string.Join(", ", known.Select(key => key.Name)) + ".",
+        };
+
+        internal string RecoveryGuidance => Known
+            ? "Restore the original window with ui_bring_to_front before sending more input."
+            : "Scoped keys can only be retired after the helper has settled and the original receiver is proven gone. Do not guess a key up or retry input.";
+
+        internal async Task RecoverAsync(bool authorized, bool settled, Func<Task<bool>> pinCurrent, Func<bool> foreground,
+            Action<string, ushort, bool> sendUp)
+        {
+            if (!authorized || !settled || known is null) return;
+            for (var index = known.Count - 1; index >= 0; index--)
+            {
+                var key = known[index];
+                if (!foreground() || !await pinCurrent().ConfigureAwait(false) || !foreground()) return;
+                try { sendUp(key.Name, key.Stroke.Scan, key.Stroke.Extended); }
+                catch (InvalidOperationException) { return; }
+                known.RemoveAt(index);
+            }
+        }
+
+        internal NativeHeldModifiers.Retirement Retire(bool settled, bool terminal)
+        {
+            if (settled && Clean) return default;
+            if (!settled || !terminal)
+                return new(new(Pending + " " + (Known
+                    ? "Restore the original foreground window before changing the session. Do not automatically retry input."
+                    : RecoveryGuidance), true), null);
+            return new(null, Pending + " The original receiver is gone. No compensating key up was sent to another window.");
+        }
+    }
+
+    internal static Release ReadDebt(JsonObject sequence, JsonObject window, uint thread, JsonObject reply)
+    {
+        if (reply["releaseDebt"] is not JsonObject { Count: 3 } debt || !JsonNode.DeepEquals(window, debt["window"]) ||
+            debt["threadId"] is not JsonValue threadValue || !threadValue.TryGetValue<long>(out var actualThread) || actualThread != thread ||
+            debt["keys"] is not JsonArray { Count: <= 5 } entries || reply["data"] is not JsonObject body ||
+            body["unreleased_keys"] is not JsonArray remaining || entries.Count != remaining.Count ||
+            body["final_held_modifiers"] is not JsonArray held || sequence["modifiers"] is not JsonArray modifiers ||
+            body["sent_keys"] is not JsonArray accepted || held.Count > entries.Count || entries.Count - held.Count > 1)
+            return new(null);
+
+        var known = new List<OwedKey>(entries.Count);
+        var modifierIndex = 0;
+        for (var index = 0; index < entries.Count; index++)
+        {
+            if (entries[index] is not JsonObject { Count: 3 } item || item["name"] is not JsonValue nameValue ||
+                !nameValue.TryGetValue<string>(out var name) || !JsonNode.DeepEquals(nameValue, remaining[index]) ||
+                item["scan"] is not JsonValue scan || !scan.TryGetValue<ushort>(out var value) || value == 0 ||
+                item["extended"] is not JsonValue extended || !extended.TryGetValue<bool>(out var isExtended)) return new(null);
+            ushort? virtualKey;
+            if (index < held.Count)
+            {
+                while (modifierIndex < modifiers.Count && !JsonNode.DeepEquals(nameValue, modifiers[modifierIndex])) modifierIndex++;
+                if (modifierIndex++ >= modifiers.Count || !JsonNode.DeepEquals(nameValue, held[index])) return new(null);
+                virtualKey = ScopedKeyGrammar.ModifierCode(name);
+            }
+            else
+            {
+                if (accepted.Count == 0 || !JsonNode.DeepEquals(nameValue, accepted[^1])) return new(null);
+                virtualKey = ScopedKeyGrammar.KeyCode(name);
+            }
+            var stroke = new SignedKeyboardInput.ScanStroke(value, isExtended);
+            if (virtualKey is null || stroke != SignedKeyboardInput.CaptureStroke(virtualKey.Value, name == "NUMPADENTER")) return new(null);
+            known.Add(new(name, stroke));
+        }
+        return new(known);
+    }
+
     internal static bool IsReport(JsonObject request, JsonObject body)
     {
         static string Canonical(JsonNode? node) => ScopedKeyGrammar.Token((string)node!).ToUpperInvariant();
