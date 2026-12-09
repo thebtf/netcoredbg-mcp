@@ -56,7 +56,7 @@ run-name: >-
       inputs.card == 'NCD-041' && inputs.scope == 'source-boundary' && 'Installed source access boundary / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'qualification' && 'Native replacement / NCD-041' ||
-      inputs.card == 'NCD-036' && inputs.scope != 'qualification' && 'Unsupported raster scope / NCD-036' ||
+      inputs.card == 'NCD-036' && inputs.scope != 'qualification' && inputs.scope != 'raster-remaining' && 'Unsupported raster scope / NCD-036' ||
       inputs.card == 'NCD-045' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-045' ||
       inputs.card == 'NCD-045' && inputs.scope == 'qualification' && 'Native diagnostic / NCD-045 / qualification' ||
       inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors' && 'Live smoke cursors / NCD-045' ||
@@ -149,6 +149,7 @@ on:
           [
             qualification,
             preflight,
+            raster-remaining,
             console-qualification,
             console-qualification-continue,
             console-stock-guardian,
@@ -812,9 +813,11 @@ jobs:
 
   raster-qualification:
     name: NCD-036 / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-036' && inputs.scope == 'qualification'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-036' && (inputs.scope == 'qualification' || inputs.scope == 'raster-remaining')
     runs-on: windows-latest
     timeout-minutes: 35
+    env:
+      RASTER_SCOPE: ${{ inputs.scope }}
     steps:
       - name: Reject unsupported raster platform
         shell: pwsh
@@ -857,13 +860,16 @@ jobs:
       - name: Install observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2 Pillow==12.2.0
       - name: Verify hosted display admission without changing the desktop
+        if: inputs.scope == 'qualification'
         shell: pwsh
         run: ./tests/Test-HostedDisplayJobBinding.ps1
       - name: Prepare both packages and desktop fixtures
+        if: inputs.scope == 'qualification'
         id: raster-prepare
         shell: pwsh
         run: python -m tests.native_raster_qualification prepare $env:RASTER_ROOT $env:RASTER_JOB_ID
       - name: Observe both installed peers and restore the guest display
+        if: inputs.scope == 'qualification'
         shell: pwsh
         env:
           PARITY_CARD: NCD-036
@@ -883,6 +889,16 @@ jobs:
               Copy-Item -LiteralPath $trace -Destination $evidence
             }
           }
+      - name: Authenticate the original core archives
+        if: inputs.scope == 'raster-remaining'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tests.native_raster_qualification fetch-originals $env:RASTER_ROOT $env:RASTER_JOB_ID
+      - name: Observe only the remaining routes on the original package
+        if: inputs.scope == 'raster-remaining'
+        shell: pwsh
+        run: python -m tests.native_raster_qualification capture-remaining $env:RASTER_ROOT $env:RASTER_JOB_ID
       - name: Replay original raster observations before publication
         shell: pwsh
         run: python -m tests.native_raster_receipt capture "$env:RASTER_ROOT/evidence" "$env:RASTER_ROOT/packages/netcoredbg-mcp-native-windows-x64.zip" $env:RASTER_JOB_ID

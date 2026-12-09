@@ -68,6 +68,28 @@ class OriginalRasterReplayTests(unittest.TestCase):
                     self.assertEqual([(p["screenX"], p["screenY"]) for p in click["packets"]], [button_point] * 2)
                 self.assertEqual(replay.cleanup()["request"]["params"]["name"], "stop_debug")
 
+    def test_original_core_reuse_binds_the_package_and_preserves_each_run(self):
+        from . import native_raster_continuation as continuation
+        from .native_raster_receipt import CANDIDATE_CORE, REFERENCE_CORE, _original_core
+
+        assert ARCHIVES is not None
+        path = ARCHIVES / "48206071455-1/16237632945.zip"
+        with ZipFile(path) as original:
+            stamp = continuation.original_stamp(original)
+        current = dict(stamp, runId=782, jobId=183)
+        bridge = stamp["bridgeSha256"]
+        peers, topology = _original_core(path, current, bridge)
+        self.assertEqual(set(peers["candidate"]), set(CANDIDATE_CORE))
+        self.assertEqual(set(peers["reference"]), set(REFERENCE_CORE))
+        self.assertEqual(peers["candidate"]["click-explicit-generation"]["directory"], "evidence/candidate/core")
+        self.assertEqual(topology["archive"], continuation.ORIGINAL)
+        for changed in (dict(current, packageSha256="a" * 64), dict(current, hostSha256="a" * 64),
+                        dict(current, runId=stamp["runId"]), dict(current, jobId=stamp["jobId"])):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                _original_core(path, changed, bridge)
+        with self.assertRaises(ValueError):
+            _original_core(path, current, "a" * 64)
+
     def test_original_plain_formats_include_independently_decoded_jpeg_and_png(self):
         replay = self.original("47770633279", "16038680528", "d570397b97a104e7661e08cccebf306010c50e80525a3b0de3c76b325cd8fe98")
         for stage, codec, size in (("default", "WEBP", [640, 420]), ("narrow", "WEBP", [113, 74]),
@@ -181,6 +203,17 @@ def display_receipt(stamp) -> dict[str, Any]:
 
 
 class HostedRasterAdmissionTests(unittest.TestCase):
+    def test_continuation_rejects_overlapping_and_incomplete_journeys_before_replay(self):
+        from .native_raster_receipt import REMAINING, _replay_locations
+
+        plan = {key: list(stages) for key, stages in REMAINING.items()}
+        prior = {"candidate": {}, "reference": {}}
+        variants = (dict(plan, core=["omitted-width"]), {key: value for key, value in plan.items() if key != "affinity"},
+                    dict(plan, affinity=["protected-affinity"]))
+        for invalid in variants:
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "wrong remaining-only raster journeys"):
+                _replay_locations(None, {}, {}, "", None, {"candidate": invalid, "reference": {}}, prior=prior)
+
     def test_wrong_window_refusal_requires_the_actual_foreign_identity(self):
         from .native_raster_receipt import _check_stage
 

@@ -24,6 +24,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
+from . import native_raster_continuation as continuation
 from .installed_python_reference import DIGEST, REFERENCE
 from .installed_reference_consumer import require
 from .native_installed_pair import HOSTS, save, sha256, stream_sha256
@@ -50,6 +51,15 @@ CASES = {
                  "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark"),
 }
 PAIRED_NEGATIVES = ("wrong-hwnd", "size-only-mismatch-outside-crop", "missing-number")
+REFERENCE_CORE = CASES["AC-036-1"] + PAIRED_NEGATIVES
+CANDIDATE_CORE = (*REFERENCE_CORE, "opt-in-printwindow", "failed-cohort-publication", "no-marks",
+                  "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark", "stale-root")
+REMAINING = {
+    "affinity": ("unknown-affinity",),
+    "protected": ("protected-affinity",),
+    "stock-compositor": ("stock-compositor-frame",),
+    "typed-bitblt": ("prior-observation-typed-bitblt", "opt-in-compositor-never-bitblt"),
+}
 
 
 def _digest(data):
@@ -609,10 +619,15 @@ def _package_absent(stages, package):
 def _display_evidence(output, stamp):
     path = output / "ncd-031-display-topology.json"
     require(path.is_file(), "missing final display receipt")
-    raw = path.read_bytes()
+    active_path = output / "active-topology.json"
+    require(active_path.is_file(), "missing active display attestation")
+    return _display_samples(path.read_bytes(), active_path.read_bytes(), stamp)
+
+
+def _display_samples(raw, active_raw, stamp, *, completed=True):
     info = json.loads(raw)
-    require(isinstance(info, dict) and info.get("status") == "INSTALLED_RASTER_OBSERVED"
-            and info.get("mode") == "guest-publisher", "missing completed installed raster observation")
+    require(isinstance(info, dict) and info.get("status") == ("INSTALLED_RASTER_OBSERVED" if completed else "TOPOLOGY_ADMITTED")
+            and info.get("mode") == "guest-publisher", "missing installed raster display observation")
     runner = info.get("runner")
     require(isinstance(runner, dict) and runner.get("sha") == stamp["sourceSha"]
             and all(runner.get(key) == str(stamp[key]) for key in ("runId", "attempt", "jobId"))
@@ -621,9 +636,7 @@ def _display_evidence(output, stamp):
     edid = info.get("edid")
     require(isinstance(edid, dict) and edid.get("hardwareId") == "NCDD031" and edid.get("admission") == "ADMITTED",
             "guest display was not admitted")
-    active_path = output / "active-topology.json"
-    require(active_path.is_file(), "missing active display attestation")
-    pair = json.loads(active_path.read_bytes())
+    pair = json.loads(active_raw)
     display = _secondary(pair)
     primary, secondary = pair
     active = _display_layout(pair)
@@ -632,7 +645,8 @@ def _display_evidence(output, stamp):
             and interfaces[0] not in active[primary["Name"]][-1],
             "active attestation has no admitted secondary device")
     require(_display_layout(info.get("during")) == active, "active attestation differs from the provisioner layout")
-    require(_display_layout(info.get("afterRaster")) == active, "live display layout changed during raster capture")
+    if completed:
+        require(_display_layout(info.get("afterRaster")) == active, "live display layout changed during raster capture")
     baseline = {primary["Name"]: active[primary["Name"]]}
     require(_display_layout(info.get("before")) == baseline and _display_layout(info.get("after")) == baseline,
             "original display baseline was not restored")
@@ -645,27 +659,31 @@ def _display_evidence(output, stamp):
     selected = [(stage.get("name"), stage.get("state"), stage.get("detail")) for stage in stages
                 if stage.get("name") in (capture, "device.verify-absent", "publisher.restore", "driver.delete", *inventories)
                 and not (stage.get("state") == "start" and stage.get("name") in ("publisher.restore", *inventories))]
-    require(selected[:3] == [(capture, "start", None), (capture, "completed", None),
-                             ("device.verify-absent", "absent", instance)]
+    terminal = selected[1] if len(selected) > 1 else ()
+    require((terminal == (capture, "completed", None) if completed else terminal[:2] == (capture, "failed"))
+            and selected[:1] == [(capture, "start", None)]
+            and selected[2:3] == [("device.verify-absent", "absent", instance)]
             and selected[-1:] == [("publisher.restore", "completed", publisher)],
             "raster capture and subsequent exact display cleanup were not observed in order")
     _package_absent(selected[3:-1], package)
-    return display, {"path": path.name, "sha256": _digest(raw)}
+    return display, {"path": "ncd-031-display-topology.json", "sha256": _digest(raw)}
 
 
-def _replay_journeys(output, header, stamp, bridge_hash, display):
-    label_map = json.loads((output / "journeys.json").read_bytes())
-    peers = {}
-    for side in ("candidate", "reference"):
-        observed = {}
-        plans = label_map[side]
-        require(isinstance(plans, dict) and bool(plans), f"missing {side} journey locators")
-        for journey, stages in plans.items():
+def _replay_locations(read_member, header, stamp, bridge_hash, display, plans, *, prior=None):
+    peers = {side: {} if prior is None else dict(prior[side]) for side in ("candidate", "reference")}
+    continuation_mode = prior is not None
+    for side, observed in peers.items():
+        journeys = plans[side]
+        if continuation_mode:
+            expected = REMAINING if side == "candidate" else {}
+            require(journeys == {key: list(value) for key, value in expected.items()}, "wrong remaining-only raster journeys")
+        else:
+            require(isinstance(journeys, dict) and bool(journeys), f"missing {side} journey locators")
+        for journey, stages in journeys.items():
             require(re.fullmatch(r"[a-z][a-z0-9-]*", journey) is not None and isinstance(stages, list) and bool(stages),
                     "invalid journey locator")
             prefix = f"{side}/{journey}"
-            directory = output / prefix
-            replay = RasterReplay(lambda name: (directory / name).read_bytes(), reference=side == "reference")
+            replay = RasterReplay(lambda name: read_member(f"{prefix}/{name}"), reference=side == "reference")
             summary = replay.load("summary.json")
             require(all(summary.get(key) == stamp[key] for key in ("runId", "attempt", "jobId"))
                     and summary["sha"] == header["sourceSha"], f"{prefix}: unrelated or historical capture")
@@ -687,9 +705,37 @@ def _replay_journeys(output, header, stamp, bridge_hash, display):
             for stage in stages:
                 require(stage not in observed, f"duplicate {side} case: {stage}")
                 observed[stage] = {"directory": prefix, **_check_stage(replay, stage), "cleanup": cleanup}
+    return peers
+
+
+def _original_core(path, stamp, bridge_hash):
+    with ZipFile(continuation.original_artifact(path, "core")) as archive:
+        old = continuation.original_stamp(archive)
+        require(old["packageSha256"] == stamp["packageSha256"] and old["hostSha256"] == stamp["hostSha256"]
+                and old["bridgeSha256"] == bridge_hash and old["wheelSha256"] == DIGEST,
+                "remaining routes are not using the exact original installed artifacts")
+        require(old["runId"] != stamp["runId"] and old["jobId"] != stamp["jobId"],
+                "continuation must not relabel the original failing job")
+        def read(name):
+            return archive.read(f"evidence/{name}")
+        display, topology = _display_samples(read("ncd-031-display-topology.json"), read("active-topology.json"), old,
+                                             completed=False)
+        peers = _replay_locations(read, old, old, bridge_hash, display,
+                                  {"candidate": {"core": list(CANDIDATE_CORE)}, "reference": {"core": list(REFERENCE_CORE)}})
+    for rows in peers.values():
+        for row in rows.values():
+            row["archive"] = continuation.ORIGINAL
+            row["directory"] = "evidence/" + row["directory"]
+    return peers, {**topology, "path": "evidence/" + topology["path"], "archive": continuation.ORIGINAL}
+
+
+def _replay_journeys(output, header, stamp, bridge_hash, display, *, prior=None):
+    label_map = json.loads((output / "journeys.json").read_bytes())
+    peers = _replay_locations(lambda name: (output / name).read_bytes(), header, stamp, bridge_hash, display,
+                              label_map, prior=prior)
+    for side, observed in peers.items():
         required = set((*CASES["AC-036-1"], *(CASES["AC-036-2"] if side == "candidate" else PAIRED_NEGATIVES)))
         require(set(observed) == required, f"{side}: incomplete or extra observation stages")
-        peers[side] = observed
     for stage in (*CASES["AC-036-1"], *PAIRED_NEGATIVES):
         actual = peers["candidate"][stage]["request"]["params"]["arguments"]
         reference = peers["reference"][stage]["request"]["params"]["arguments"]
@@ -705,9 +751,16 @@ def _replay_journeys(output, header, stamp, bridge_hash, display):
 
 def assemble(output, package, *, source, run, attempt, job, store):
     header, stamp, bridge_hash = _receipt_inputs(output, package, source, run, attempt, job)
-    display, display_receipt = _display_evidence(output, stamp)
-    peers = _replay_journeys(output, header, stamp, bridge_hash, display)
+    original = output / continuation.ORIGINAL
+    if original.is_file():
+        prior, display_receipt = _original_core(original, stamp, bridge_hash)
+        peers = _replay_journeys(output, header, stamp, bridge_hash, None, prior=prior)
+    else:
+        display, display_receipt = _display_evidence(output, stamp)
+        peers = _replay_journeys(output, header, stamp, bridge_hash, display)
     pending, receipt = _documents(header, stamp, peers, package.name)
+    if original.is_file():
+        receipt["originalCore"] = continuation.original_source()
     receipt["displayTopology"] = display_receipt
     receipt["packageMembers"] = {"bridge/FlaUIBridge.exe": bridge_hash}
     if store:
@@ -768,6 +821,8 @@ def main():
             and os.environ.get("RUNNER_ARCH") == "X64" and args.package.name == "netcoredbg-mcp-native-windows-x64.zip",
             "official raster receipts require the isolated hosted Windows x64 package")
     store = args.mode == "capture"
+    if (args.output / continuation.ORIGINAL).is_file():
+        continuation.verify_harness(Path(__file__).resolve().parents[1], os.environ["GITHUB_SHA"])
     receipt = assemble(args.output, args.package, source=os.environ["GITHUB_SHA"], run=int(os.environ["GITHUB_RUN_ID"]),
                        attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]), job=args.job, store=store)
     if not store:

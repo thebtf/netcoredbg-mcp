@@ -12,12 +12,13 @@ from zipfile import ZipFile
 import psutil
 
 from . import native_installed_pair as pair
+from . import native_raster_continuation as continuation
 from .installed_python_reference import DIGEST, RELEASE, WHEEL, fetch_wheel, install_reference, release_dependencies
 from .installed_reference_consumer import CLIENT, PROTOCOL, Wire, require
 from .native_physical_click_consumer import DesktopWitness, require_delivery, require_no_delivery
 from .native_raster_receipt import (
-    ANNOTATION, CARD, CASES, CLICK, PAIRED_NEGATIVES, PLATFORM, SCREEN, RasterReplay, _check_stage,
-    PRIMARY_DISPLAY, core_display_key, live_secondary, placed_receiver,
+    ANNOTATION, CARD, CLICK, PLATFORM, SCREEN, RasterReplay, _check_stage,
+    CANDIDATE_CORE, PRIMARY_DISPLAY, REFERENCE_CORE, REMAINING, core_display_key, live_secondary, placed_receiver,
 )
 from .native_target_binding_consumer import ACTION, bundle_processes, observation, require_runner, unbound_witness
 from .native_wpf_journey_consumer import envelope, foreground_observer, next_report, tool_call, window_geometry
@@ -103,7 +104,7 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
     started = envelope(await tool_call(wire, "start_debug", program=str(fixture), cwd=str(fixture.parent),
         pre_build=False, stop_at_entry=False, stealth_mode=False, env={**settings,
         "PROVIDER_ATTACH_ORACLE_DIR": str(app), "NATIVE_WPF_JOURNEY_ROLE": "target",
-        "NATIVE_WPF_JOURNEY_WIDE": "0" if display is not None else "1"}))
+        "NATIVE_WPF_JOURNEY_WIDE": "0"}))
     require(started["data"]["success"] is True, "installed peer did not launch the fixture")
     first = await observation(app)
     target = psutil.Process(first["pid"])
@@ -387,23 +388,22 @@ def capture_journeys(work, output, files, identity, display):
             _check_stage(replay, stage)
         plans[side][journey] = list(stages)
 
-    both = CASES["AC-036-1"] + PAIRED_NEGATIVES
-    asyncio.run(observe(files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
-                        output / "reference/core", identity, reference=True, display=PRIMARY_DISPLAY))
-    confirm("reference", "core", both)
-    asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
-                        identity, display=display))
-    confirm("candidate", "core", (*both, "opt-in-printwindow", "failed-cohort-publication", "no-marks",
-                                   "explicit-stale-generation", "same-bounds-different-receiver", "moved-mark", "stale-root"))
+    if display is not None:
+        asyncio.run(observe(files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
+                            output / "reference/core", identity, reference=True, display=PRIMARY_DISPLAY))
+        confirm("reference", "core", REFERENCE_CORE)
+        asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
+                            identity, display=display))
+        confirm("candidate", "core", CANDIDATE_CORE)
 
     asyncio.run(observe(native, controlled, adapter, fixture, work / "candidate-affinity",
                         output / "candidate/affinity", identity, controlled=True))
-    confirm("candidate", "affinity", ("unknown-affinity",))
+    confirm("candidate", "affinity", REMAINING["affinity"])
 
-    for journey, supplied_bridge, compositor, stages in (
-        ("protected", bridge, "protected", ("protected-affinity",)),
-        ("stock-compositor", bridge, "stock", ("stock-compositor-frame",)),
-        ("typed-bitblt", controlled, None, ("prior-observation-typed-bitblt", "opt-in-compositor-never-bitblt")),
+    for journey, supplied_bridge, compositor in (
+        ("protected", bridge, "protected"),
+        ("stock-compositor", bridge, "stock"),
+        ("typed-bitblt", controlled, None),
     ):
         directory = output / "candidate" / journey
         args = argparse.Namespace(sha=identity["sourceSha"], host=native, bridge=supplied_bridge,
@@ -413,7 +413,7 @@ def capture_journeys(work, output, files, identity, display):
             raster_annotations=False, raster_annotated_click=False)
         summary = asyncio.run(stock_observer.qualify(args))
         pair.save(directory / "summary.json", {**identity, **summary, "controlledTransport": compositor is None})
-        confirm("candidate", journey, stages)
+        confirm("candidate", journey, REMAINING[journey])
     pair.save(output / "journeys.json", plans)
 
 
@@ -457,6 +457,17 @@ def prepared_inputs(root, digests):
     return files, observed
 
 
+def prepare_candidate_fixtures(checkout, work):
+    adapter = pair.stock_adapter(PLATFORM, work)
+    publish(checkout, "tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj", work / "fixture")
+    pair.command(["dotnet", "build", "tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj",
+                  "-c", "Release", "-p:BridgeTestHost=true", "-o", str(work / "controlled")], checkout, pair.BUILD_TIMEOUT)
+    publish(checkout, "tests/fixtures/WpfSmokeApp/WpfSmokeApp.csproj", work / "calibration")
+    return {"adapter": adapter, "fixture": work / "fixture/ProviderAttachFixture.dll",
+            "controlled": work / "controlled/TypedBitBltFallbackBridgeHost.exe",
+            "calibration": work / "calibration/WpfSmokeApp.dll"}
+
+
 def prepare(root, job):
     checkout, stamp = hosted_job(root, job)
     require(not os.environ.get("NCD031_LIVE_TOPOLOGY"), "prepare raster inputs before changing the display")
@@ -468,8 +479,7 @@ def prepare(root, job):
     built = pair.build(PLATFORM, checkout, work)
     package = built.rename(packages / built.name)
     pair.unpack(package, work / "installed-native", pair.HOSTS[PLATFORM])
-    pair.stock_adapter(PLATFORM, work)
-    publish(checkout, "tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj", work / "fixture")
+    prepare_candidate_fixtures(checkout, work)
     wheel = fetch_wheel(work)
     install_reference(work / "installed-reference", wheel, release_dependencies(work))
     archive = work / "frozen-bridge.zip"
@@ -477,9 +487,6 @@ def prepare(root, job):
     with ZipFile(archive) as exported:
         exported.extractall(work / "released-source")
     publish(checkout, work / "released-source/bridge/FlaUIBridge.csproj", work / "frozen-bridge", "Release")
-    pair.command(["dotnet", "build", "tests/fixtures/TypedBitBltFallbackBridgeHost/TypedBitBltFallbackBridgeHost.csproj",
-                  "-c", "Release", "-p:BridgeTestHost=true", "-o", str(work / "controlled")], checkout, pair.BUILD_TIMEOUT)
-    publish(checkout, "tests/fixtures/WpfSmokeApp/WpfSmokeApp.csproj", work / "calibration")
     _, digests = prepared_inputs(root, None)
     pair.save(work / "prepared.json", {"job": stamp, "sha256": digests})
 
@@ -504,10 +511,46 @@ def capture(root, job):
     capture_journeys(root / "work", output, files, identity, display)
 
 
+def remaining_job(root, job):
+    checkout, stamp = hosted_job(root, job)
+    require(os.environ.get("RASTER_SCOPE") == "raster-remaining" and stamp["attempt"] == 1
+            and not os.environ.get("NCD031_LIVE_TOPOLOGY"), "remaining-only route requires its isolated first attempt")
+    continuation.verify_harness(checkout, stamp["sourceSha"])
+    return checkout, stamp
+
+
+def fetch_originals(root, job):
+    remaining_job(root, job)
+    root.mkdir()
+    continuation.fetch_original(root / continuation.ORIGINAL, "core")
+    continuation.fetch_original(root / "original-package.zip", "package")
+
+
+def capture_remaining(root, job):
+    checkout, stamp = remaining_job(root, job)
+    packages, work, output = (root / name for name in ("packages", "work", "evidence"))
+    for directory in (packages, work, output):
+        directory.mkdir()
+    core = root / continuation.ORIGINAL
+    package = packages / continuation.PACKAGE
+    old = continuation.transfer_original_package(root / "original-package.zip", core, package)
+    host = pair.unpack(package, work / "installed-native", pair.HOSTS[PLATFORM])
+    bridge = host.parent / "bridge/FlaUIBridge.exe"
+    require(pair.sha256(host) == old["hostSha256"] and pair.sha256(bridge) == old["bridgeSha256"],
+            "installed host and stock bridge differ from the verified core package")
+    files = {"host": host, "bridge": bridge, **prepare_candidate_fixtures(checkout, work)}
+    identity = {**stamp, **{key: old[key] for key in ("packageSha256", "hostSha256", "bridgeSha256", "wheelSha256")}}
+    pair.save(output / "identity.json", identity)
+    core.rename(output / core.name)
+    capture_journeys(work, output, files, identity, None)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "capture"))
+    commands = {"prepare": prepare, "capture": capture, "fetch-originals": fetch_originals,
+                "capture-remaining": capture_remaining}
+    parser.add_argument("phase", choices=tuple(commands))
     parser.add_argument("root", type=Path)
     parser.add_argument("job", type=int)
     args = parser.parse_args()
-    (prepare if args.phase == "prepare" else capture)(args.root.resolve(), args.job)
+    commands[args.phase](args.root.resolve(), args.job)
