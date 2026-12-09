@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -70,7 +71,15 @@ function dotnet {
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses the Windows journey imports")
 def test_every_released_ui_tool_has_exactly_one_real_qualification_family():
-    owners = job.catalog_owners()
+    result = subprocess.run(
+        [sys.executable, "-B", "-c",
+         "import json, sys; sys.modules['netcoredbg_mcp'] = None; "
+         "from tests.native_ui_qualification_job import catalog_owners; "
+         "print(json.dumps(catalog_owners()))"],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    owners = json.loads(result.stdout)
     assert len(owners) == 55
     assert owners["ui_get_window_tree"] == "discovery"
     assert owners["ui_hold_modifiers"] == "keyboard"
