@@ -1,8 +1,71 @@
+import os
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+import yaml
 
 from . import native_ui_qualification_job as job
+
+
+@pytest.mark.parametrize(
+    ("card", "mode", "provider_slice", "fixture_names"),
+    [
+        (
+            "NCD-006", "qualification", "",
+            ["WinFormsSelectionTen", "ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp",
+             "WpfSmokeApp"],
+        ),
+        (
+            "NCD-028", "qualification", "",
+            ["ProviderAttachFixture", "SmokeTestApp", "AvaloniaSmokeApp"],
+        ),
+        ("NCD-030", "owned-reads", "selection-removal", ["SmokeTestApp"]),
+    ],
+)
+def test_hosted_fixture_preparation_publishes_each_owned_project(
+    tmp_path, card, mode, provider_slice, fixture_names,
+):
+    shell = shutil.which("pwsh")
+    if shell is None:
+        pytest.skip("PowerShell 7 is needed to run the hosted preparation step")
+    root = Path(__file__).resolve().parents[1]
+    workflow = root / ".github/workflows/native-replacement.yml"
+    steps = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["parity"]["steps"]
+    name = "Prepare the selected owned desktop fixtures and any required reference bridge"
+    (prepare,) = (step["run"] for step in steps if step.get("name") == name)
+    # Run preparation without its desktop prerequisite or any builds.
+    _, separator, prepare = prepare.partition("$scratch =")
+    assert separator
+    driver = tmp_path / "prepare.ps1"
+    driver.write_text(
+        """$ErrorActionPreference = 'Stop'
+function git {}
+function Expand-Archive {}
+function dotnet {
+    $project = if ($args[0] -eq 'run') { $args[2] } else { $args[1] }
+    if ($project -notlike 'tests/fixtures/*') { return }
+    if (-not (Test-Path -LiteralPath $project)) { throw "Missing fixture project: $project" }
+    if ($args[0] -eq 'publish') { Split-Path -Leaf $args[([Array]::IndexOf($args, '-o') + 1)] }
+}
+""" + separator + prepare,
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [str(shell), "-NoProfile", "-NonInteractive", "-File", str(driver)],
+        cwd=root,
+        env={
+            **os.environ,
+            "PARITY_CARD": card, "PARITY_MODE": mode, "PROVIDER_SLICE": provider_slice,
+            "PARITY_SNAPSHOT_CASE": "", "POINTER_CASE": "", "PARITY_SCRATCH": str(tmp_path),
+        },
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    assert (result.returncode, result.stdout.splitlines()) == (0, fixture_names), result.stderr
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses the Windows journey imports")
@@ -26,11 +89,15 @@ def test_index_keeps_equal_wire_names_bound_to_their_original_family(tmp_path):
         path = tmp_path / row["evidenceRoot"] / row["actual"]["wire"]
         assert path.read_text(encoding="utf-8") == tool
     with pytest.raises(ValueError, match="duplicate owner"):
-        job.add_family(groups, tmp_path / "monitor", tmp_path, {"ui_find_element": groups["ui_find_element"]})
+        job.add_family(
+            groups, tmp_path / "monitor", tmp_path, {"ui_find_element": groups["ui_find_element"]},
+        )
 
 
 def test_receipt_cannot_publish_evidence_from_a_different_attempt():
-    stamp = dict(card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7)
+    stamp = dict(
+        card="NCD-006", platform="windows-x64", sourceSha="a" * 40, runId=2, attempt=1, jobId=7,
+    )
     artifact = "NCD-006-windows-x64-2-1"
     pending = {**stamp, "artifact": artifact, "packageArtifact": f"package-{artifact}"}
     result = job.linked_receipt(stamp, pending, "sha256:" + "c" * 64, "d" * 64)
