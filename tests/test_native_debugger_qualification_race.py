@@ -39,7 +39,8 @@ def seeded(value):
     return {"sha256": hashlib.sha256(data.encode()).hexdigest(), "events": value["events"]}
 
 
-def evidence_fixture(stop="eof", *, early=False, early_value=False):
+def evidence_fixture(stop="eof", *, early=False, early_value=False,
+                     stop_early=False, stdin_notification=False):
     journal = fixture_transcript()
     old = [[101, 1000.5], [102, 1010.5]]
     fresh = [[201, 2000.5], [202, 2010.5]]
@@ -85,18 +86,23 @@ def evidence_fixture(stop="eof", *, early=False, early_value=False):
         release_frame += 1
         if early_value:
             a[10] = received(4, data={"result": controlled.VALUE})
-    release = len(a)
+    if stdin_notification:
+        a.append(recorded("received", method="notifications/resources/updated", params={"uri": race.STATE}))
+    close_frame = len(a)
+    response = None
     if stop == "refusal":
-        a.append(received(8, error="Stop failed", state="stopped"))
-        release = len(a)
+        response = received(8, error="Stop failed", state="stopped")
     elif stop == "success":
-        a.append(received(8, data={"success": True}, state="idle"))
-        release = len(a)
+        response = received(8, data={"success": True}, state="idle")
     elif stop == "cancelled":
-        a.append(recorded("received", id=8, error={"code": -32800, "message": "Request cancelled"}))
-        release = len(a)
-    stop_reply = stop in ("refusal", "success", "cancelled")
-    reply_frame = release - 1 if stop_reply else None
+        response = recorded("received", id=8, error={"code": -32800, "message": "Request cancelled"})
+    stop_reply = response is not None
+    reply_frame = len(a) if stop_reply else None
+    if stop_reply and stop_early:
+        a.append(response)
+    release = len(a)
+    if stop_reply and not stop_early:
+        a.append(response)
     b, b_checks = [], {}
     for index, phase in enumerate(("before", "during", "after")):
         read_id, ping_id = 2 * index + 1, 2 * index + 2
@@ -155,10 +161,10 @@ def evidence_fixture(stop="eof", *, early=False, early_value=False):
         controlled.event("stop-disconnect-held", wire={"client": "a", "frame": 17},
                          journal=anchor(1, generations[1], generations[1][5])),
         controlled.event("stop-cancelled", wire={"client": "a", "frame": 18}, requestId=8),
-        controlled.event("stdin-close", wire={"client": "a", "frame": 19}),
+        controlled.event("stdin-close", wire={"client": "a", "frame": close_frame}),
         controlled.event(
             "held-through-eof",
-            wire={"client": "a", "frame": 19},
+            wire={"client": "a", "frame": close_frame},
             processes=sample(fresh),
         ),
         controlled.event("stop-release", wire={"client": "a", "frame": release}),
@@ -167,12 +173,14 @@ def evidence_fixture(stop="eof", *, early=False, early_value=False):
         controlled.event("receiver-exit", exit_code=0),
     ]
     if stop_reply:
-        events.append(
-            controlled.event(
+        neighbor = "stop-release" if stop_early else "receiver-eof"
+        index = next(i for i, row in enumerate(events) if row["event"] == neighbor)
+        events.insert(
+            index, controlled.event(
                 "stop-reply",
                 wire={"client": "a", "frame": reply_frame},
                 requestId=8,
-                processes=sample(fresh, alive=False),
+                processes=sample(fresh, alive=stop_early),
                 kind=stop,
             )
         )
@@ -233,9 +241,9 @@ def evidence_fixture(stop="eof", *, early=False, early_value=False):
                 "replySample": (
                     {
                         "frame": reply_frame,
-                        "releaseSent": True,
-                        "adapterGone": True,
-                        "childGone": True,
+                        "releaseSent": not stop_early,
+                        "adapterGone": not stop_early,
+                        "childGone": not stop_early,
                     }
                     if stop_reply
                     else None
@@ -351,6 +359,54 @@ def test_a_recognized_cancellation_is_accepted():
     report, wires, journal, origin, timeline = evidence_fixture(stop="cancelled")
     result = race.replay_originals(report, wires, journal, origin, timeline)
     assert result["stop"]["kind"] == "cancelled"
+
+
+def test_stop_cancellation_before_release_keeps_its_original_timing():
+    result = race.replay_originals(*evidence_fixture(stop="cancelled", stop_early=True))
+    assert result["stop"]["kind"] == "cancelled"
+    assert result["stop"]["replySample"]["releaseSent"] is False
+
+
+def test_stop_success_before_release_is_rejected():
+    with pytest.raises(ValueError, match="Stop claimed success before release"):
+        race.replay_originals(*evidence_fixture(stop="success", stop_early=True))
+
+
+def test_a_notification_during_stdin_close_does_not_invalidate_eof():
+    result = race.replay_originals(*evidence_fixture(stdin_notification=True))
+    assert result["stop"]["kind"] == "eof-without-reply"
+
+
+@pytest.mark.parametrize("phase", ["during", "after"])
+def test_b_cannot_reuse_an_earlier_ping_as_a_later_observation(phase):
+    report, wires, journal, origin, timeline = evidence_fixture()
+    event = next(row for row in timeline["events"] if row["event"] == f"b-{phase}")
+    event["wire"]["frame"] = 3
+    forged = seeded(timeline)
+    report["journey"]["timeline"] = forged
+    with pytest.raises(ValueError, match="B ping"):
+        race.replay_originals(report, wires, journal, origin, forged)
+
+
+def test_evaluate_reply_cannot_contain_both_result_and_error():
+    report, wires, journal, origin, timeline = evidence_fixture()
+    a = wires["clients"]["a"]
+    message = json.loads(a[11]["text"])
+    a[11] = recorded("received", **message, error={"code": -32603, "message": "conflict"})
+    with pytest.raises(ValueError, match="exactly one outcome"):
+        race.replay_originals(report, wires, journal, origin, timeline)
+
+
+def test_stale_frame_must_be_refused_before_the_fresh_stack_request():
+    report, wires, journal, origin, timeline = evidence_fixture()
+    a = wires["clients"]["a"]
+    a[13:17] = a[15:17] + a[13:15]
+    event = next(row for row in timeline["events"] if row["event"] == "fresh-stack-request")
+    event["wire"]["frame"] = 13
+    forged = seeded(timeline)
+    report["journey"]["timeline"] = forged
+    with pytest.raises(ValueError, match="operations are out of order"):
+        race.replay_originals(report, wires, journal, origin, forged)
 
 
 def test_a_missing_timeline_is_rejected():

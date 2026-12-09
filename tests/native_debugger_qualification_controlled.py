@@ -653,17 +653,24 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
     )
     release_at = None
     reply_sample = None
+    reply_event = None
 
     def sample_reply(message):
-        nonlocal reply_sample
+        nonlocal reply_sample, reply_event
         if "method" not in message and message.get("id") == stop_id:
-            adapter_gone, child_gone = [live(*sample) is None for sample in fresh]
+            processes = process_sample(fresh, live_now=live)
+            frame = len(a.frames) - 1
             reply_sample = {
-                "frame": len(a.frames) - 1,
+                "frame": frame,
                 "releaseSent": release_at is not None,
-                "adapterGone": adapter_gone,
-                "childGone": child_gone,
+                "adapterGone": not processes["adapterAlive"],
+                "childGone": not processes["childAlive"],
             }
+            reply_event = event(
+                "stop-reply", wire={"client": "a", "frame": frame},
+                requestId=stop_id, processes=processes,
+            )
+            timeline.append(reply_event)
 
     reader = asyncio.create_task(a.through_eof(sample_reply))
     try:
@@ -725,19 +732,8 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         await asyncio.gather(reader, return_exceptions=True)
 
     stop = stop_outcome(tail, stop_id, reply_sample, cancelled=cancelled)
-    if reply_sample is not None:
-        at_reply = process_sample(fresh)
-        at_reply["adapterAlive"] = not reply_sample["adapterGone"]
-        at_reply["childAlive"] = not reply_sample["childGone"]
-        timeline.append(
-            event(
-                "stop-reply",
-                wire={"client": "a", "frame": reply_sample["frame"]},
-                requestId=stop_id,
-                processes=at_reply,
-                kind=stop["kind"],
-            )
-        )
+    if reply_event is not None:
+        reply_event["kind"] = stop["kind"]
     await _gone(fresh)
     require(
         all(live(*process) is None for process in (*old, *fresh)),

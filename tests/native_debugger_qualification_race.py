@@ -67,6 +67,10 @@ def _exchange(frames, key, method, params, *, allow_unknown=False):
         (allow_unknown and not received) or (len(received) == 1 and sent[0][0] < received[0][0]),
         f"Missing or repeated {method} reply {key}",
     )
+    if received:
+        _, reply = received[0]
+        require(("result" in reply) != ("error" in reply),
+                f"The original {method} reply must contain exactly one outcome")
     return sent[0][0], received[0] if received else None
 
 
@@ -167,8 +171,9 @@ def verify_timeline(stored, report, streams, journal):
         by[row["event"]] = row
     for name in REQUIRED_EVENTS:
         require(name in by, f"The controlled timeline omits {name}")
-    fixed_order = [name for name in EVENTS if name in by and name != "evaluate-reply"]
-    require([row["event"] for row in events if row["event"] != "evaluate-reply"] == fixed_order,
+    timed_replies = {"evaluate-reply", "stop-reply"}
+    fixed_order = [name for name in EVENTS if name in by and name not in timed_replies]
+    require([row["event"] for row in events if row["event"] not in timed_replies] == fixed_order,
             "The controlled timeline events are not in causal order")
 
     def at(name, direction):
@@ -322,9 +327,10 @@ def verify_timeline(stored, report, streams, journal):
     require(cancel.get("method") == "notifications/cancelled"
             and cancel.get("params", {}).get("requestId") == stop["requestId"]
             and cancel_index > stop_index, "The stop cancellation does not answer the stop request")
-    require(by["stdin-close"]["wire"]["frame"] >= cancel_index + 1
-            and by["stop-release"]["wire"]["frame"] >= by["stdin-close"]["wire"]["frame"],
-            "stdin closed before the cancellation was sent")
+    close_frame = by["stdin-close"]["wire"]["frame"]
+    release_frame = by["stop-release"]["wire"]["frame"]
+    stdin_closed = cancel_index + 1 <= close_frame <= release_frame
+    require(stdin_closed, "stdin did not close between stop cancellation and release")
     require(
         by["stop-cancelled"]["order"]
         < by["stdin-close"]["order"]
@@ -385,9 +391,15 @@ def verify_timeline(stored, report, streams, journal):
         require({(processes["adapter"]["pid"], processes["adapter"]["birth"]),
                  (processes["child"]["pid"], processes["child"]["birth"])}
                 == fresh_incarnations, "The stop reply sampled a foreign generation")
+        released = reply_at >= release_frame
+        require(
+            by["stop-cancelled"]["order"] < reply_event["order"] < by["receiver-eof"]["order"]
+            and (by["stop-release"]["order"] < reply_event["order"]) == released,
+            "The stop reply timeline does not match the observed release boundary",
+        )
         sample = {
             "frame": reply_at,
-            "releaseSent": by["stop-release"]["order"] < reply_event["order"],
+            "releaseSent": released,
             "adapterGone": processes["adapterAlive"] is False,
             "childGone": processes["childAlive"] is False,
         }
@@ -397,19 +409,14 @@ def verify_timeline(stored, report, streams, journal):
             and by["owner-retired"]["order"] < by["b-after"]["order"]
             and by["receiver-exit"]["order"] < by["owner-retired"]["order"],
             "A's owner retirement was not recorded while B remained connected")
-    for name in ("b-before", "b-after"):
-        index, message = at(name, "received")
-        require("method" not in message and message.get("result") == {}
-                and message.get("id") is not None,
-                f"{name} is not a successful B reply")
     return sample, {
         "cancelled": cancel_index,
-        "stdinClosed": by["stdin-close"]["wire"]["frame"] == cancel_index + 1,
-        "release": by["stop-release"]["wire"]["frame"],
+        "stdinClosed": stdin_closed,
+        "release": release_frame,
         "receiverEof": by["receiver-eof"]["wire"]["frame"] == len(streams["a"]),
-        "releasedBeforeReply": (
-            reply_event is not None and by["stop-release"]["order"] < reply_event["order"]
-        ),
+        "releasedBeforeReply": sample is not None and sample["releaseSent"],
+        "freshStackRequest": fresh_stack_index,
+        "bReplies": {phase: by[f"b-{phase}"]["wire"] for phase in ("before", "during", "after")},
     }
 
 
@@ -547,6 +554,7 @@ def replay_originals(report, wires, journal, origin, timeline):
         <= restart_reply[0]
         < stale_sent
         < stale_reply[0]
+        < facts["freshStackRequest"]
         < stop_sent,
         "Controlled MCP operations are out of order",
     )
@@ -635,6 +643,8 @@ def replay_originals(report, wires, journal, origin, timeline):
             "B reused an earlier receiving exchange",
         )
         prior_reply = ping[0]
+        require(facts["bReplies"][phase] == {"client": "b", "frame": ping[0]},
+                f"{phase} does not locate its own B ping reply")
         require(
             idle_state(json.loads(resource({"response": state[1]}, STATE)))
             and ping[1].get("result") == {},
