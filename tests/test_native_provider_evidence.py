@@ -1442,7 +1442,7 @@ def test_prepared_provider_matrix_stops_before_another_launch_when_cleanup_is_un
     from . import native_provider_qualification_matrix as matrix
     from . import native_ui_qualification_pair as pair
     from . import native_window_read_pair as read_pair
-    from .native_replacement_verify import save
+    from .native_replacement_verify import load, save
     from .test_native_ui_qualification_pair import qualification_inputs
 
     omitted = idle_probe.cases()
@@ -1473,6 +1473,9 @@ def test_prepared_provider_matrix_stops_before_another_launch_when_cleanup_is_un
         assert launched == [("reference", "wpf", "primary", (fixtures["wpf"], Path(prepared.wheel["entry"]),
                             reference_bridge, debugger, prepared.fixture_runtime))]
         assert (output / "wpf-reference-error.json").is_file()
+        identity = load(output / "identity.json")
+        for field in ("card", "sourceSha", "runId", "attempt", "jobId", "platform"):
+            assert identity[field] == prepared.boundary[field]
         assert not (output / "winforms10").exists()
 
 

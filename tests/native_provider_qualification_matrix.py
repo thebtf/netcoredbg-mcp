@@ -27,13 +27,14 @@ def label(cell, side):
     return ("fallback-" if profile == "fallback" else "") + framework + "-" + side
 
 
-def assembled_report(output, stamp):
-    require(stamp.get("card") == CARD and stamp.get("platform") == PLATFORM
+def assembled_report(output, stamp, *, card=CARD):
+    require(stamp.get("card") == card and stamp.get("platform") == PLATFORM
             and stamp.get("scope") == "qualification" and stamp.get("journey") == "assembled-provider-matrix"
             and stamp.get("requestedReferenceFrameworks") == list(FRAMEWORKS)
             and stamp.get("requestedProfiles") == list(PROFILES) and set(stamp.get("fixtureDigests", {})) == set(FRAMEWORKS)
             and re.fullmatch(r"[0-9a-f]{64}", stamp.get("winforms10FixtureSha256", "")),
             "not a complete provider qualification capture")
+    require(load(output / "identity.json") == stamp, "provider capture has a different run identity")
     report = review_capture(output, stamp["sourceSha"])
     idle = load(output / "idle-contract.json")
     require(set(idle) == set(SIDES), "missing initial installed protocol exchange")
@@ -201,6 +202,7 @@ def capture_prepared_provider_matrix(prepared, debugger: Path, output: Path, *, 
     """
     from .native_provider_reads_consumer import TOOLS, journey
     from .native_replacement_verify import sha256
+    from .native_ui_qualification_pair import CARD as INTEGRATED_CARD
     from .native_ui_qualification_pair import attachment_identity, staged_file
     from .native_window_read_pair import capture_provider_cells, capture_winforms10
 
@@ -232,8 +234,9 @@ def capture_prepared_provider_matrix(prepared, debugger: Path, output: Path, *, 
         fixtures[framework] = dll
         fixture_digests[framework] = fixture["dllSha256"]
     winforms10 = fixtures.pop("winforms10")
-    stamp = {key: prepared.boundary[key] for key in ("sourceSha", "runnerImage", "runId", "attempt", "jobId", "platform")}
-    stamp.update(card=CARD, scope="qualification", journey="assembled-provider-matrix", productStatus="NOT_QUALIFIED",
+    stamp = {key: prepared.boundary[key] for key in ("card", "sourceSha", "runnerImage", "runId", "attempt", "jobId", "platform")}
+    require(stamp["card"] == INTEGRATED_CARD, "provider matrix requires the integrated Windows run")
+    stamp.update(scope="qualification", journey="assembled-provider-matrix", productStatus="NOT_QUALIFIED",
                  packageSha256=prepared.identity["packageSha256"], hostSha256=primary["hostSha256"],
                  candidateBridgeSha256=primary["bridgeSha256"], referenceBridgeSha256=prepared.reference_bridge["sha256"],
                  stockDebuggerSha256=sha256(debugger), winforms10FixtureSha256=fixture_digests.pop("winforms10"),
@@ -250,7 +253,7 @@ def capture_prepared_provider_matrix(prepared, debugger: Path, output: Path, *, 
     errors = capture_provider_cells(profiles, fixtures, debugger, runtime, prepared.scratch, root, output, TOOLS)
     require(not errors, f"installed provider discrepancies: {errors}")
     asyncio.run(capture_winforms10(primary_peers, winforms10, debugger, runtime10, root, output / "winforms10", stamp))
-    report = assembled_report(output, stamp)
+    report = assembled_report(output, stamp, card=INTEGRATED_CARD)
     return _prepared_anchor_groups(output, report, _winforms10_evidence(output, stamp))
 
 
