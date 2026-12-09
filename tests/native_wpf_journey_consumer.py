@@ -261,7 +261,7 @@ async def next_report(root: Path, condition) -> dict:
 
 async def fixture_journey(
     wire: Wire, parent: psutil.Process, args: argparse.Namespace, root: Path, seen: set,
-    captures: list[dict],
+    captures: list[dict], *, prompt_linked=False,
 ) -> str:
     await wire.request(
         "initialize",
@@ -388,7 +388,8 @@ async def fixture_journey(
         if args.raster_geometry:
             return await raster_geometry_journey(wire, original, other, target, artifacts, size, args.evidence, captures)
         if args.raster_annotated_click:
-            return await raster_annotated_click_journey(wire, app, root / "cover", original, other, target, artifacts, args.evidence, captures)
+            return await raster_annotated_click_journey(wire, app, root / "cover", original, other, target, artifacts,
+                                                        args.evidence, captures, prompt_linked=prompt_linked)
         if args.raster_annotations:
             return await raster_annotations_journey(wire, app, original, other, target, artifacts, args.evidence, captures)
         raster_digests = {}
@@ -703,7 +704,8 @@ def verify_annotation_pixels(data, encoding, size, boxes, *, marked, numbered=Tr
                 require(matches, f"badge above {left, top} does not show element number {number}")
 
 
-async def raster_annotated_click_journey(wire, app, cover_root, original, cover, target, artifacts, evidence, captures):
+async def raster_annotated_click_journey(wire, app, cover_root, original, cover, target, artifacts, evidence, captures,
+                                         *, prompt_linked=False):
     tool = "ui_click_annotated"
     hwnd, cover_hwnd = int(original["hwnd"]), int(cover["hwnd"])
     files = {}
@@ -771,8 +773,35 @@ async def raster_annotated_click_journey(wire, app, cover_root, original, cover,
             else:
                 client, dpi = desktop.local(hwnd, point)
                 require(response["data"] == {"clicked": True, "element": "Record fixture action", "position": point}, str(response))
+                if prompt_linked:
+                    row.update(point=point, client=list(client), dpi=dpi, buttonReleased=not desktop.left_down())
                 row["signedPair"] = require_delivery(receipt(before), receipt(current), point, client=client, dpi=dpi)
                 require(current["invokeCount"] == before["invokeCount"] + 1, "the target action did not run exactly once")
+
+        if prompt_linked:
+            from .native_protocol_qualification_desktop import ANNOTATE_LITERAL, MARK_LITERAL, locate
+
+            render_id = wire.next_id
+            params = {"name": "debug-visual"}
+            rendered = await wire.request("prompts/get", params)
+            render = {"request": {"id": render_id, "params": params}, "response": {"result": rendered}}
+            locate(render, ANNOTATE_LITERAL)
+            locate(render, MARK_LITERAL)
+            full = await capture("button-index", max_depth=3, interactive_only=True)
+            matches = [row for row in full["elements"] if row["automationId"] == ACTION]
+            require(len(matches) == 1 and matches[0]["name"] == "Record fixture action", "Missing original annotation mark")
+            bounds = original["annotationGeometry"]["button"]
+            point = {axis: (int(bounds[near]) + int(bounds[far])) // 2
+                     for axis, near, far in (("x", "left", "right"), ("y", "top", "bottom"))}
+            cover_origin = desktop.location(cover_hwnd)
+            desktop.place(cover_hwnd, cover["pid"], max(point["x"] + 35, cover_origin[0]), cover_origin[1], -1)
+            require(desktop.hit(point) == (hwnd, original["pid"]), "The published mark is still covered")
+            await attempt("click-published-mark", {"element_id": matches[0]["id"]})
+            captures.append({"stage": "stop", "requestId": wire.next_id})
+            stopped = envelope(await tool_call(wire, "stop_debug"))
+            require(stopped["state"] == "idle" and not any(artifacts.rglob("*")), "stop left annotation files")
+            await asyncio.to_thread(target.wait, 10)
+            return full["sha256"]
 
         await attempt("no-published-annotation", {"element_id": 1}, "no annotation data")
         empty = await capture("empty-index", max_depth=0)
@@ -1331,7 +1360,7 @@ async def raster_bitblt_journey(wire, parent, args, root, seen, captures):
     return raw_sha
 
 
-async def qualify(args: argparse.Namespace) -> dict:
+async def qualify(args: argparse.Namespace, *, prompt_linked=False) -> dict:
     require_runner(args.sha)
     temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
     binaries = ("host", "bridge", "fixture", "debugger")
@@ -1370,12 +1399,13 @@ async def qualify(args: argparse.Namespace) -> dict:
             }
         require(not bundle_processes(watched), "bundle processes already present")
         with (root / "host.stderr").open("wb") as diagnostics:
+            launch_env = os.environ if not prompt_linked else args.launch_env
             host = await asyncio.create_subprocess_exec(
                 str(args.host),
                 "--legacy-compat",
                 cwd=root,
                 env={
-                    **os.environ,
+                    **launch_env,
                     "NETCOREDBG_PATH": str(args.debugger),
                     "FLAUI_BRIDGE_PATH": str(args.bridge),
                     "NETCOREDBG_MCP_ARTIFACT_ROOT": str(artifacts),
@@ -1393,7 +1423,8 @@ async def qualify(args: argparse.Namespace) -> dict:
         seen = {parent}
         try:
             async with asyncio.timeout(150):
-                sha = await fixture_journey(Wire(host, frames=frames), parent, args, root, seen, captures)
+                sha = await fixture_journey(Wire(host, frames=frames), parent, args, root, seen, captures,
+                                            prompt_linked=prompt_linked)
         finally:
             host.stdin.close()
             try:
@@ -1475,6 +1506,8 @@ async def qualify(args: argparse.Namespace) -> dict:
                    or args.raster_annotations or args.raster_annotated_click or args.raster_bitblt_diagnostic) else {}),
         "clean": True,
         "natural_eof": True,
+        **({"exitCode": host.returncode, "stdoutBytesAfterClose": len(tail), "remainingPids": [p.pid for p in alive],
+            "observedPids": sorted(p.pid for p in seen), "hostPid": host.pid} if prompt_linked else {}),
         "image_sha256": sha,
         **{
             key + "_sha256": digest(getattr(args, key))

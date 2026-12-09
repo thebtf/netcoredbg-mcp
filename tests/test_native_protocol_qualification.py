@@ -244,7 +244,7 @@ def test_prompt_use_requires_the_literal_receiver_selector(staged, index):
             qualification.bind_prompt_uses(archive, profile, fresh, runtime, catalog)
 
 
-@pytest.mark.parametrize("fault", (None, "wrong-occurrence", "stale-reported-success", "wrong-handle", "refused-origin"))
+@pytest.mark.parametrize("fault", (None, "wrong-occurrence", "omitted-stale", "stale-reported-success", "wrong-handle", "refused-origin"))
 def test_repeated_prompt_call_uses_original_context_and_real_handle(staged, fault):
     candidate, reference, output = staged
     literal = "get_variables(variables_reference=42)"
@@ -281,6 +281,8 @@ def test_repeated_prompt_call_uses_original_context_and_real_handle(staged, faul
     second = {**common, "callId": 5, "line": 2 if fault == "wrong-occurrence" else 4,
               "refusal": "Stale variables reference"}
     runtime = {"originals": {name: None}, "actual": {"promptUses": [first, second]}}
+    if fault == "omitted-stale":
+        runtime["actual"]["promptUses"].pop()
     fresh = {"1": {"response": {"result": render}}}
     catalog = {"tools": {"get_variables": {}}, "prompts": {}, "resources": {}}
     archive = qualification.Originals(output, candidate, reference)
@@ -289,9 +291,58 @@ def test_repeated_prompt_call_uses_original_context_and_real_handle(staged, faul
         assert [(use["line"], use["arguments"]["variables_reference"], use["refusal"]) for use in uses] == [
             (2, saved_handle, None), (4, saved_handle, "Stale variables reference"),
         ]
+    elif fault == "omitted-stale":
+        uses = qualification.bind_prompt_uses(archive, "prompt:debug-mistakes", fresh, runtime, catalog)
+        with pytest.raises(ValueError, match="current/stale pair"):
+            qualification.require_stale_uses(uses)
     else:
         expected = {"wrong-occurrence": "Repeated prompt occurrence", "stale-reported-success": "refusal differs",
                     "wrong-handle": "Wrong literal argument variables_reference",
                     "refused-origin": "operand source tool refused"}
         with pytest.raises(ValueError, match=expected[fault]):
             qualification.bind_prompt_uses(archive, "prompt:debug-mistakes", fresh, runtime, catalog)
+
+
+def test_inventory_distinguishes_two_identical_calls_on_one_line():
+    literal = "get_debug_state()"
+    text = f"{literal} and {literal}"
+    render = {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+    entry = {"request": {"id": 4}, "response": {"result": render}}
+    catalog = {"tools": {"get_debug_state": {}}, "prompts": {}, "resources": {}}
+    use = {"renderSha256": qualification.content.digest(render), "messageIndex": 0, "line": 1,
+           "column": len(literal) + 6, "literal": literal, "refusal": None, "member": "raw/runtime.json",
+           "renderId": 8, "callId": 9}
+    first, second = qualification.prompt_occurrences([entry], catalog, [use], platform="windows-x64")
+    assert first["column"] == 1 and first["disposition"] == "illustrative" and "uses" not in first
+    assert second["column"] == len(literal) + 6 and second["disposition"] == "runtime-use"
+    assert second["uses"] == [{"member": "raw/runtime.json", "renderId": 8, "callId": 9}]
+
+
+@pytest.mark.parametrize("success", (False, True))
+def test_linux_refusal_is_not_a_windows_effect(success):
+    from .native_protocol_qualification_desktop import WINDOWS_PROBES, platform_refusal
+
+    frames = []
+
+    def exchange(ident, method, params, result):
+        frames.extend([frame("sent", id=ident, method=method, params=params), frame("received", id=ident, result=result)])
+
+    tool = "ui_file_dialog"
+    exchange(1, "initialize", {}, {"protocolVersion": qualification.runner.PROTOCOL})
+    frames.append(frame("sent", method="notifications/initialized", params={}))
+    exchange(2, "tools/list", {}, {"tools": [{"name": tool}]})
+    state = {"name": "get_debug_state", "arguments": {}}
+    idle = {"structuredContent": {"state": "idle", "data": {"debuggeePid": None}}}
+    exchange(3, "tools/call", state, idle)
+    exchange(4, "tools/call", {"name": tool, "arguments": WINDOWS_PROBES[tool]}, {"structuredContent": {
+        "success": True} if success else {"error": "No active debug session"}})
+    exchange(5, "tools/call", state, idle)
+    record = {"frames": frames, "remainingChildren": [], "forced": False,
+              "afterClose": {"bytes": 0, "exitCode": 0, "stdoutEof": True}}
+    if success:
+        with pytest.raises(ValueError, match="did not explicitly refuse"):
+            platform_refusal(record)
+    else:
+        dispositions = platform_refusal(record)["dispositions"]
+        assert dispositions[tool] == {"outcome": "refused-without-target", "requestId": 4, "reason": "No active debug session"}
+        assert dispositions["ui_drag"] == {"outcome": "not-advertised"}

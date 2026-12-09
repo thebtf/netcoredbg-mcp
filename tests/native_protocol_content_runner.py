@@ -113,6 +113,7 @@ async def capture(
     prompt_snapshot_only: bool = False,
     prompt_function_only: bool = False,
     released_prompt: bool = False,
+    prompt_stale_example: bool = False,
 ) -> dict:
     """Record a whole content capture from one installed peer over its own frames.
 
@@ -208,7 +209,7 @@ async def capture(
                             "the installed peer started a debugger before the prompt console journey")
                     if prompt_exception_only:
                         prompt_record = await prompt_exception.observe(wire, active, owner, sample_children, workspace,
-                                                                       released=released_prompt)
+                                                                       released=released_prompt, stale_example=prompt_stale_example)
                     elif prompt_snapshot_only or prompt_function_only:
                         prompt_record = await prompt_examples.observe(wire, active, owner, sample_children,
                                                                      snapshot_only=prompt_snapshot_only, function_only=prompt_function_only)

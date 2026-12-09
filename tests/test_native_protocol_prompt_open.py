@@ -289,7 +289,7 @@ def test_open_retires_only_its_own_input_and_parent():
 
 @pytest.fixture
 def local_capture(monkeypatch, tmp_path):
-    monkeypatch.setattr(literal_open, "require_literal_runner", lambda _sha: None)
+    monkeypatch.setattr(literal_open, "require_literal_runner", lambda _sha: ROUTE)
     for name, value in {**ROUTE, "RUNNER_OS": "Windows", "GITHUB_SHA": "a" * 40,
                         "RUNNER_TEMP": str(tmp_path), "GITHUB_RUN_ID": "41", "GITHUB_RUN_ATTEMPT": "2"}.items():
         monkeypatch.setenv(name, value)

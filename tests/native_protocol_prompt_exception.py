@@ -255,14 +255,15 @@ def locals_reference(scopes):
     return refs[0]
 
 
-async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False, released=False):
+async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False, released=False, stale_example=False):
     source = Path(prepared["source"])
     fixture_source = Path(__file__).parent / "fixtures" / FIXTURE / "Program.cs"
     source_lines = fixture_source.read_text(encoding="utf-8-sig").splitlines()
     rendered = examples(await call("prompts/get", PROMPT))
     recovery = {label: rendered.pop(label) for label in ("configure", "restart")}
     plans = await render_console_plans(call, str(source), released=released)
-    mistakes = mistake_examples(await call("prompts/get", MISTAKES), released=released)
+    mistake_render = await call("prompts/get", MISTAKES)
+    mistakes = mistake_examples(mistake_render, released=released)
     requests = {}
 
     def bind_mistake(section, *request_ids):
@@ -362,6 +363,24 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
             and type(thrown.get("thread_id")) is int and thrown["thread_id"] == thread
             and checkpoint.get("thread_id") == thread and throw_at > entry_at,
             "continue did not reach a fresh owned exception stop on the checkpoint thread")
+    stale = {}
+    if stale_example:
+        from .native_protocol_qualification_desktop import tool_refusal
+
+        literal = f'get_variables({"ref" if released else "variables_reference"}=42)'
+        lines = mistake_render["response"]["result"]["messages"][0]["content"]["text"].splitlines()
+        begin = lines.index("## 3. Using stale variable references")
+        end = lines.index("CORRECT:", begin)
+        locations = [(i + 1, lines[i].index(literal) + 1) for i in range(begin, end) if literal in lines[i]]
+        require(len(locations) == 2, "The stale example did not name the same handle twice")
+        tried = await call("tools/call", {"name": "get_variables", "arguments": {"variables_reference": checkpoint_ref}})
+        refusal = tool_refusal(tried["response"])
+        require(released or refusal == "Call get_call_stack for the current stopped context first.",
+                "The native runtime did not explicitly refuse the old handle at the fresh stop")
+        stale = {"literal": literal, "promptRequestId": mistake_render["request"]["id"], "messageIndex": 0,
+                 "current": {"line": locations[0][0], "column": locations[0][1], "toolRequestId": vars_id},
+                 "stale": {"line": locations[1][0], "column": locations[1][1], "toolRequestId": tried["request"]["id"]},
+                 "scopesRequestId": scopes_id, "refusal": refusal, "originalReply": tried["response"]}
     journal = await witness("exception")
     rows = journal_rows(journal, nonce, identity)
     expected = PHASES["inspection-b"][:PHASES["inspection-b"].index(THROW) + 1]
@@ -464,7 +483,7 @@ async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, liv
             "a rendered console plan example did not resolve to an observed tool call")
     return {"examples": rendered, "consolePlans": plans, "debugMistakes": mistakes, "buildWarningCount": diagnostics["warningCount"],
             "frame": top, "threadId": thread, "exception": info, "outputPhases": phases,
-            "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE,
+            "stopTime": throw_at, "stopRequestId": stop_id, "episode": EPISODE, **({"staleExample": stale} if stale_example else {}),
             "recovery": {"examples": recovery, "entryStopTime": new_entry_at, "breakpointStopTime": fresh_at,
                          "entryTailRequestId": entry_tail_id, "breakpointRequestId": fresh_id,
                          "tailRequestId": fresh_tail_id, "outputPhases": fresh_phases}}
@@ -480,7 +499,7 @@ def require_exit(exit_record, identity, message):
             and exit_record.get("terminated") is True and exit_record.get("error") is None, message)
 
 
-async def observe(wire, prepared, peer, sample_children, workspace, *, released):
+async def observe(wire, prepared, peer, sample_children, workspace, *, released, stale_example=False):
     nonce = uuid4().hex
     journal = Path(workspace) / f"{nonce}.jsonl"
     retired_journal = journal.with_suffix(".retired.jsonl")
@@ -531,7 +550,8 @@ async def observe(wire, prepared, peer, sample_children, workspace, *, released)
         return text
 
     try:
-        record["observed"] = await exercise(call, bind, witness, prepared, str(workspace), nonce, live=True, released=released)
+        record["observed"] = await exercise(call, bind, witness, prepared, str(workspace), nonce, live=True, released=released,
+                                            stale_example=stale_example)
     except Exception as error:
         record["error"] = f"{type(error).__name__}: {error}"
         if needs_stop:
@@ -548,7 +568,7 @@ async def observe(wire, prepared, peer, sample_children, workspace, *, released)
     return record
 
 
-async def verify(side, prepared, workspace, *, released=False):
+async def verify(side, prepared, workspace, *, released=False, stale_example=False):
     record = side["promptException"]
     require(record["error"] is None, f"exception prompt stopped: {record['error']}")
     require(record["prepared"] == prepared and record["workspace"] == str(workspace)
@@ -585,7 +605,8 @@ async def verify(side, prepared, workspace, *, released=False):
             require_exit(record["retirement"], record["identity"], "original fixture survived restart")
         return record["journal"][phase]
 
-    observed = await exercise(call, bind, witness, prepared, str(workspace), record["nonce"], released=released)
+    observed = await exercise(call, bind, witness, prepared, str(workspace), record["nonce"], released=released,
+                              stale_example=stale_example)
     require(next(exchanges, None) is None, "extra request in the exception prompt wire")
     require(encoded(observed) == encoded(record["observed"]), "stored exception prompt evidence does not match the raw wire")
     cleanup, digest = record["cleanup"], record.get("builtProgramSha256")

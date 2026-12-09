@@ -484,7 +484,7 @@ def catalog_guidance_summary(record, *, modern, candidate):
 
 
 async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roots_only=False,
-                  prompt_pagination=False, catalog_guidance=False):
+                  prompt_pagination=False, catalog_guidance=False, legacy_probe=None):
     """Exercise independent first-wire clients only on the disposable project runner."""
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
             and os.environ.get("GITHUB_REPOSITORY") == "thebtf/netcoredbg-mcp", "hosted project runner required")
@@ -501,7 +501,10 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
             "only the two installed MCP registration entries may be observed")
     workspace.mkdir(parents=True)
     markers = []
-    if prompt_pagination or catalog_guidance:
+    if legacy_probe is not None:
+        require(not (prompt_pagination or catalog_guidance or roots_only or encoding_fixture), "Choose one installed probe")
+        dialects = (("legacy", legacy_probe),)
+    elif prompt_pagination or catalog_guidance:
         require(not roots_only and encoding_fixture is None and not (prompt_pagination and catalog_guidance),
                 "select one target-free pagination probe without a source fixture")
         requests = catalog_guidance_requests if catalog_guidance else prompt_pagination_requests

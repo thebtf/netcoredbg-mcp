@@ -241,10 +241,17 @@ def replay_original(path):
 
 def require_literal_runner(source_sha):
     require_runner(source_sha)
+    route = ROUTE
+    if os.environ.get("GITHUB_JOB") == "mcp-qualification":
+        from .native_protocol_qualification_job import ROUTE as qualification_route, hosted
+
+        require(hosted("windows-x64").source == source_sha, "Wrong formal Open source")
+        route = {**qualification_route, "NCD043_PLATFORM": "windows-x64"}
     require(re.fullmatch(r"[0-9a-f]{40}", source_sha) is not None and os.environ.get("RUNNER_OS") == "Windows"
             and os.environ.get("PARITY_POINTER_CASE") != "decoy-exit"
-            and all(os.environ.get(key) == value for key, value in ROUTE.items()),
+            and all(os.environ.get(key) == value for key, value in route.items()),
             "literal Open requires the exact public hosted primary Windows scope")
+    return route
 
 
 def path_status(path):
@@ -267,13 +274,23 @@ def require_cleanup(cleanup, facts):
 async def capture_open(source_sha, paths, workspace, output, proof):
     from .native_file_dialog_consumer import DialogOracle, PROFILE
 
-    require_literal_runner(source_sha)
+    route = require_literal_runner(source_sha)
     fixture, host, bridge, debugger, runtime = paths
     runner_env = {key: os.environ[key] for key in ("RUNNER_TEMP", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")}
     scratch = Path(runner_env["RUNNER_TEMP"]).resolve(strict=True) / (
         f"native-replacement-{int(runner_env['GITHUB_RUN_ID'])}-{int(runner_env['GITHUB_RUN_ATTEMPT'])}"
     )
-    require(all(path.resolve().is_relative_to(scratch) and path.resolve() != scratch for path in (*paths, workspace, output)),
+    if route is not ROUTE:
+        from .native_installed_pair import owned_evidence
+        from .native_protocol_content_runner import scratch_root
+
+        run, attempt = (int(runner_env[key]) for key in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"))
+        scratch = scratch_root("windows-x64", run, attempt).resolve(strict=True)
+        expected_output = owned_evidence("043-qualification-diagnostic", "windows-x64", run, attempt) / "windows" / "open"
+        require(workspace == scratch / "work/ui/open" and output == expected_output, "Wrong formal Open cell")
+    else:
+        require(output.resolve().is_relative_to(scratch), "Wrong diagnostic Open output")
+    require(all(path.resolve().is_relative_to(scratch) and path.resolve() != scratch for path in (*paths, workspace)),
             "literal Open capture paths must belong to the exact hosted run")
     require(bridge.is_file(), "literal Open requires the installed primary provider")
     target_path = Path(LITERAL_PATH)
@@ -284,7 +301,7 @@ async def capture_open(source_sha, paths, workspace, output, proof):
     program_hash = sha256(fixture)
     oracle = workspace / "fixture"
     launch = {"program": str(fixture), "cwd": str(fixture.parent), "pre_build": False, "stop_at_entry": False,
-              "env": {**PROFILE, **ROUTE, **runner_env, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}
+              "env": {**PROFILE, **route, **runner_env, NONCE: nonce, "NATIVE_DISCOVERY_ORACLE_DIR": str(oracle)}}
     label = "wpf-candidate"
     cleanup: dict[str, object] = {"pid": None, "stopResponseFrameCount": None, "parentBefore": parent_before}
 
@@ -345,11 +362,11 @@ async def capture_open(source_sha, paths, workspace, output, proof):
         main, opened, before, after = (json.loads(line) for line in stream)
     cleanup = load(output / "literal-open-cleanup.json")
     result = replay_capture(frames, (main, opened, before, after), processes, cleanup, launch,
-                            stamp, sha256(fixture), host, bridge, debugger, runtime)
+                            stamp, sha256(fixture), host, bridge, debugger, runtime, route=route)
     save(output / "literal-open-replay.json", result)
 
 
-def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_hash, host, bridge, debugger, runtime):
+def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_hash, host, bridge, debugger, runtime, *, route=ROUTE):
     main, opened, before, after = samples
     require([row["label"] for row in samples] == ["main", "prompt-open:picker", "prompt-open:before", "prompt-open:after"],
             "literal Open needs exactly one original picker and its two bracketing samples")
@@ -362,11 +379,12 @@ def replay_capture(frames, samples, processes, cleanup, launch, stamp, program_h
             "literal Open changed the original picker or used more than one acceptance")
     pairs = original_tool_pairs(frames)
     start, stop = [pair for pair in pairs.values() if pair["request"]["params"]["name"] in ("start_debug", "stop_debug")]
-    require(start["request"]["params"]["arguments"] == launch and launch["env"].items() >= ROUTE.items(),
+    require(start["request"]["params"]["arguments"] == launch and launch["env"].items() >= route.items(),
             "installed MCP did not launch the exact opted-in receiver")
-    require(stamp["scope"] == CELL and stamp["platform"] == "windows-x64" and stamp["card"] == "NCD-043"
+    formal = route is not ROUTE
+    require(stamp["scope"] == ("qualification" if formal else CELL) and stamp["platform"] == "windows-x64" and stamp["card"] == "NCD-043"
             and stamp["requestedProfiles"] == ["primary"] and stamp["requestedReferenceFrameworks"] == []
-            and stamp["productStatus"] == "NOT_QUALIFIED" and stamp["fixtureSha256"] == program_hash,
+            and (formal or stamp["productStatus"] == "NOT_QUALIFIED") and stamp["fixtureSha256"] == program_hash,
             "literal Open evidence describes a different installed cell")
     require(drained(processes), "the installed peer or decoy did not drain naturally")
     peer = processes["peer"]

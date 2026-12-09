@@ -4,6 +4,7 @@ run-name: >-
   ${{ inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
       inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
+      inputs.card == 'NCD-043' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all' && 'Native replacement / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && 'Installed WPF prompt Open diagnostic / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && 'Installed WPF prompt grid diagnostic / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian' && 'Installed Linux stock guardian / NCD-043' ||
@@ -466,6 +467,93 @@ jobs:
         with:
           name: NCD-050-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/clean-linux-transport/evidence/
+          if-no-files-found: warn
+
+  mcp-qualification:
+    name: NCD-043 / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'all'
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    env:
+      NCD043_CARD: ${{ inputs.card }}
+      NCD043_SCOPE: ${{ inputs.scope }}
+      NCD043_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Install Windows image observation dependencies
+        if: runner.os == 'Windows'
+        run: python -m pip install Pillow==12.2.0 pywin32==311
+      - name: Resolve the exact qualification job
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the hosted attempt' }
+          $exact = @($pages | ForEach-Object { $_.jobs } | Where-Object {
+            $_.name -ceq "NCD-043 / $env:NCD043_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT
+          })
+          if ($exact.Count -ne 1 -or $exact[0].id -le 0 -or $exact[0].status -cne 'in_progress') {
+            throw 'Expected exactly one matching running NCD-043 job'
+          }
+          "NCD043_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Observe one installed candidate and one released wheel
+        run: python -B -m tests.native_protocol_qualification_job ${{ matrix.platform }}
+      - name: Upload the exact installed candidate package
+        id: mcp-package
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-content-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/work/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload original and replayed qualification observations
+        id: mcp-evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-043-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-qualification-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Verify both uploaded ZIPs and print the receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NCD043_EVIDENCE_ID: ${{ steps.mcp-evidence.outputs.artifact-id }}
+          NCD043_EVIDENCE_DIGEST: ${{ steps.mcp-evidence.outputs.artifact-digest }}
+          NCD043_PACKAGE_ID: ${{ steps.mcp-package.outputs.artifact-id }}
+          NCD043_PACKAGE_DIGEST: ${{ steps.mcp-package.outputs.artifact-digest }}
+        run: python -B -m tests.native_protocol_qualification_job ${{ matrix.platform }} --receipt
+      - name: Retain separately captured diagnostic observations
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-043-qualification-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-qualification-diagnostic-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+      - name: Retain originals from an incomplete attempt
+        if: failure() && !cancelled() && steps.mcp-evidence.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-NCD-043-qualification-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-043-qualification-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
 
   console-qualification:

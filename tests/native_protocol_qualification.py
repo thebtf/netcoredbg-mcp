@@ -214,6 +214,13 @@ class Originals:
         require(bool(names) and len(set(names)) == len(names) and "origin.json" not in names,
                 "An observation needs distinct raw members")
         captures = [self.read(name) for name in names]
+        for name, capture in zip(names, captures, strict=True):
+            if "command" not in capture:
+                continue
+            side = "reference" if re.search(r"(?:^|/|-)reference(?:[.-])", name) else "candidate"
+            command = capture["command"]
+            require(isinstance(command, list) and bool(command) and command[0] == self.origin[f"{side}Entry"],
+                    f"Original {name} ran a different {side} install")
         request, reference, actual = observer(*captures)
         require(all(isinstance(value, dict) and value for value in (request, reference, actual)),
                 "The observer must return the request, reference and actual evidence")
@@ -248,8 +255,14 @@ def retain_original(directory, name, candidate, reference, capture):
     pair.save(directory / name, {"origin": origin, "capture": capture})
 
 
-def capture_console(output, candidate, reference, *, expected_source, adapter):
-    """Collect from an existing admitted pair for the staged assembler, without a receipt route."""
+def console_child_count():
+    mux_spawns = 2 * len(runner.SIDES) * sum(runner.mux.OWNED_PER_SIDE.values())
+    stdio_spawns = len(runner.SIDES) * (2 + 2 + 1 + 3) + 2 * sum(map(len, runner.PROMPT_PAGINATION_CONNECTIONS.values()))
+    return stdio_spawns + mux_spawns
+
+
+def capture_console(output, candidate, reference, *, expected_source, adapter, additional_children, diagnostics):
+    """Collect the fixed protocol observations from the admitted installed pair."""
     job = candidate.job
     work = pair.owned_scratch(runner.SCRATCH_LABEL, job.platform, job.run, job.attempt) / "work"
     host = pair.HOSTS[job.platform]
@@ -257,18 +270,16 @@ def capture_console(output, candidate, reference, *, expected_source, adapter):
     require(candidate.executable == work / "install" / host and reference.executable == work / "reference/env" / script
             and adapter.resolve(strict=True).is_relative_to(work) and adapter.is_file(),
             "Console capture requires the admitted private installs and debugger")
-    mux_spawns = 2 * len(runner.SIDES) * sum(runner.mux.OWNED_PER_SIDE.values())
-    stdio_spawns = len(runner.SIDES) * (2 + 2 + 1 + 3) + 2 * sum(map(len, runner.PROMPT_PAGINATION_CONNECTIONS.values()))
     begin_qualification(output, candidate, reference, expected_source=expected_source,
-                        owned_children=stdio_spawns + mux_spawns)
+                        owned_children=console_child_count() + additional_children)
     sides = {"reference": (reference.executable, [], work / "run/reference"),
              "candidate": (candidate.executable, ["--legacy-compat"], work / "run/candidate")}
 
     def retain(name, capture):
         retain_original(output, name, candidate, reference, capture)
 
-    runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, output, retain)
-    return replay_console(Originals(output, candidate, reference))
+    (diagnostics / "raw").mkdir(parents=True)
+    runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, diagnostics, retain)
 
 
 def prompt_sites(reply, catalog):
@@ -287,6 +298,15 @@ def literal_at(result, message_index, line, literal):
     return column >= 0 and "".join(lines[line - 1:])[column:].startswith(literal)
 
 
+def prompt_tool_payload(result):
+    blocks = result.get("content", [])
+    if [block.get("type") for block in blocks] == ["image", "text"] and not result.get("isError"):
+        body = json.loads(blocks[1]["text"])
+        require(isinstance(body, dict), "Invalid annotated screenshot data")
+        return False, body
+    return payload(result)
+
+
 def prior_operand(origin, frames, rendered_at, sent_at):
     reply_id, path = origin["replyId"], origin["path"]
     require(type(reply_id) is int and isinstance(path, list) and bool(path), "Invalid prompt operand source")
@@ -295,8 +315,10 @@ def prior_operand(origin, frames, rendered_at, sent_at):
             "Prompt operand did not come from an earlier successful reply on this connection")
     value = reply["result"]
     if frames["sent", reply_id][1]["method"] == "tools/call":
-        require(refusal_of(*payload(value)) is None, "Prompt operand source tool refused the request")
-    for key in path:
+        require(refusal_of(*prompt_tool_payload(value)) is None, "Prompt operand source tool refused the request")
+    for index, key in enumerate(path):
+        if isinstance(value, str) and path[:index] in (["content", 0, "text"], ["content", 1, "text"]):
+            value = json.loads(value)
         if isinstance(value, dict) and isinstance(key, str) and key in value:
             value = value[key]
         elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
@@ -308,9 +330,11 @@ def prior_operand(origin, frames, rendered_at, sent_at):
 
 def bind_prompt_uses(originals, profile, fresh, runtime, catalog):
     """Bind journey observations to actual render occurrences, not every illustrative mention."""
-    fresh_results = [entry["response"].get("result") for entry in fresh.values() if "result" in entry["response"]]
+    entries = [*fresh.values(), *runtime["actual"].get("pairedRuntimeRenders", [])]
+    fresh_results = [entry["response"].get("result") for entry in entries if "result" in entry["response"]]
     uses = runtime["actual"].get("promptUses", [])
-    require(uses or not any(prompt_sites(entry["response"], catalog) for entry in fresh.values()),
+    require(uses or runtime["actual"].get("platformOnly") is True
+            or not any(prompt_sites(entry["response"], catalog) for entry in fresh.values()),
             f"Missing original runtime calls for {profile}")
     seen = set()
     verified = []
@@ -342,7 +366,11 @@ def bind_prompt_uses(originals, profile, fresh, runtime, catalog):
             raise ValueError(f"Call does not follow an original prompt render: {literal}")
         require(literal_at(result, message_index, line, literal),
                 f"Call does not follow the original prompt occurrence: {literal}")
-        occurrence = (member, render_id, message_index, line, literal)
+        raw_line = result["messages"][message_index]["content"]["text"].splitlines()[line - 1]
+        columns = [match.start() + 1 for match in re.finditer(re.escape(literal.splitlines()[0]), raw_line)]
+        column = use.get("column", columns[0] if len(columns) == 1 else None)
+        require(column in columns, f"Ambiguous prompt occurrence: {literal}")
+        occurrence = (member, render_id, message_index, line, column, literal)
         require(occurrence not in seen, f"Repeated prompt occurrence: {literal}")
         seen.add(occurrence)
         kind = site["kind"]
@@ -377,11 +405,51 @@ def bind_prompt_uses(originals, profile, fresh, runtime, catalog):
             refusal = reply["error"].get("message")
             require(isinstance(refusal, str) and bool(refusal), "Prompt reply has an empty JSON-RPC error")
         else:
-            refusal = refusal_of(*payload(reply["result"])) if kind == "tool" else None
+            refusal = refusal_of(*prompt_tool_payload(reply["result"])) if kind == "tool" else None
         require(refusal == use.get("refusal"), f"Prompt refusal differs for {literal}: {refusal!r}")
-        verified.append({**use, "arguments": arguments, "refusal": refusal,
+        verified.append({**use, "arguments": arguments, "refusal": refusal, "column": column,
+                         "renderSha256": content.digest(result),
                          "renderResponseIndex": rendered_at, "callResponseIndex": received_at})
     return verified
+
+
+def prompt_occurrences(entries, catalog, uses, *, platform):
+    evidence = []
+    for entry in entries:
+        render = entry["response"].get("result")
+        if render is None:
+            continue
+        digest = content.digest(render)
+        for message_index, message in enumerate(render["messages"]):
+            text = message["content"]["text"]
+            positions = [match.start() for expression in (content.IDENTITY, content.URI) for match in expression.finditer(text)]
+            for offset, site in zip(positions, content.references(text, catalog), strict=True):
+                if site["kind"] == "unrecognised":
+                    continue
+                line, column = text.count("\n", 0, offset) + 1, offset - text.rfind("\n", 0, offset)
+                linked = [use for use in uses if (use["renderSha256"], use["messageIndex"], use["line"], use["column"], use["literal"])
+                          == (digest, message_index, line, column, site["call"])]
+                if linked:
+                    disposition = "expected-refusal" if linked[0]["refusal"] is not None else "runtime-use"
+                    reason = "Original request and outcome on the rendered connection"
+                elif platform == "linux-x64" and site["name"].startswith("ui_"):
+                    disposition, reason = "platform-inapplicable", "Windows desktop effect; see negotiated Linux UI disposition"
+                else:
+                    disposition, reason = "illustrative", "Reference resolved against the installed catalog; not a registered effect"
+                evidence.append({"renderId": entry["request"]["id"], "messageIndex": message_index, "line": line, "column": column,
+                                 "kind": site["kind"], "literal": site["call"], "disposition": disposition, "reason": reason,
+                                 **({"uses": [{key: row[key] for key in ("member", "renderId", "callId")} for row in linked]} if linked else {})})
+    return evidence
+
+
+def require_stale_uses(uses):
+    wrong = [row for row in uses if row["literal"] == "get_variables(variables_reference=42)"]
+    require(len(wrong) == 2 and wrong[0]["renderSha256"] == wrong[1]["renderSha256"]
+            and (wrong[0]["line"], wrong[0]["column"]) < (wrong[1]["line"], wrong[1]["column"])
+            and wrong[0]["callResponseIndex"] < wrong[1]["callResponseIndex"]
+            and wrong[0]["refusal"] is None and wrong[1]["refusal"] is not None
+            and wrong[0]["operandSources"] == wrong[1]["operandSources"],
+            "Missing original current/stale pair bound to the same handle")
 
 
 def renders(reference, candidate, expected_entries, profiles):
@@ -588,7 +656,31 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
         if key.startswith("prompt:"):
             observed = live[key]
             observed["actual"]["promptUses"] = bind_prompt_uses(originals, key, rows["candidate"], observed, catalog)
+    require_stale_uses(live["prompt:debug-mistakes"]["actual"]["promptUses"])
+    for key in sorted(required):
+        if key.startswith("debug-gui/"):
+            observed = live[key]
+            profile = observed["actual"]["promptProfile"]
+            observed["actual"]["promptUses"] = bind_prompt_uses(
+                originals, profile, render_rows[profile]["candidate"], observed, catalog
+            )
     documents = {}
+    left_catalog = content.catalog_view(content.catalog_of(left["capture"]))
+    for profile, rows in render_rows.items():
+        if not profile.startswith("prompt:") or "/" in profile:
+            continue
+        observations = [live[profile]["actual"], *(live[key]["actual"] for key in sorted(required)
+                        if key.startswith("debug-gui/") and live[key]["actual"].get("promptProfile") == profile)]
+        uses = [use for row in observations for use in row["promptUses"]]
+        name = profile.split(":", 1)[1]
+        path = f"occurrences/{name}.json"
+        dynamic = {row["request"]["id"]: row for observation in observations
+                   for row in observation.get("pairedRuntimeRenders", [])}
+        documents[path] = {**candidate.header,
+                           "reference": prompt_occurrences(rows["reference"].values(), left_catalog, (), platform=candidate.job.platform),
+                           "candidate": prompt_occurrences(rows["candidate"].values(), catalog, uses, platform=candidate.job.platform),
+                           "runtimeVariants": prompt_occurrences(dynamic.values(), catalog, uses, platform=candidate.job.platform)}
+        live[profile]["actual"]["occurrences"] = path
 
     def emit(key, checks):
         location = f"traces/{key.replace('://', '-').replace(':', '-').replace('/', '-')}.json"

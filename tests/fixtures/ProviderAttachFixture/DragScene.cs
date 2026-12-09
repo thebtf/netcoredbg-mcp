@@ -19,8 +19,9 @@ internal sealed class DragScene
 
     internal void AddControls(Panel panel)
     {
-        AutomationProperties.SetAutomationId(_source, "OwnedDragSource");
-        AutomationProperties.SetAutomationId(_target, "OwnedDragTarget");
+        var prompt = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PROMPT_DRAG") == "1";
+        AutomationProperties.SetAutomationId(_source, prompt ? "src" : "OwnedDragSource");
+        AutomationProperties.SetAutomationId(_target, prompt ? "dst" : "OwnedDragTarget");
         var row = new Grid { Height = 48 };
         row.Children.Add(_source);
         row.Children.Add(_target);
