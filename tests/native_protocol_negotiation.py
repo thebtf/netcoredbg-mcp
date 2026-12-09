@@ -8,6 +8,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import psutil
+
 from .installed_python_reference import REFERENCE
 from .installed_reference_consumer import PROTOCOL, require
 from .native_protocol_subscriptions import NotificationWire
@@ -122,7 +124,7 @@ def summary(frames, markers):
         lines = data.get("lines") if isinstance(data, dict) else None
         observed.append(delivery.get("resultType") == "complete" and not delivery.get("isError")
                         and isinstance(data, dict) and isinstance(data.get("project_root"), str)
-                        and Path(data["project_root"]) == root and isinstance(lines, list) and len(lines) == 1
+                        and type(root)(data["project_root"]) == root and isinstance(lines, list) and len(lines) == 1
                         and isinstance(lines[0], dict) and lines[0].get("text") == line)
     require(idx == len(pairs), "unexpected trailing requests")
     return {"outcome": "both_roots_read" if all(observed) else "root_result_differs",
@@ -533,17 +535,25 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                 limit=4 * 1024 * 1024, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             wire = NotificationWire(proc)
-            result: dict = {"frames": wire.frames}
-            if roots_only:
-                result["startupCwd"] = str(workspace)
-            if prompt_pagination or catalog_guidance:
-                result["peerPid"] = proc.pid
+            result: dict = {"frames": wire.frames, "command": [str(peer), *arguments],
+                            "startupCwd": str(workspace), "peerPid": proc.pid}
+            owner = None
+            observed = []
             try:
+                owner = psutil.Process(proc.pid)
+                result["peerBirth"] = owner.create_time()
                 async with asyncio.timeout(60):
                     result["observation"] = await observe(wire, markers)
-            except (ValueError, KeyError, OSError, TimeoutError) as exc:
+            except (ValueError, KeyError, OSError, TimeoutError, psutil.Error) as exc:
                 result["observationError"] = type(exc).__name__ + ": " + str(exc)
             finally:
+                if owner is not None:
+                    try:
+                        observed = owner.children(recursive=True)
+                    except psutil.NoSuchProcess:
+                        pass
+                    except psutil.Error as exc:
+                        result["ownershipError"] = str(exc)
                 stdin, stdout = proc.stdin, proc.stdout
                 assert stdin is not None and stdout is not None
                 stdin.close()
@@ -566,6 +576,8 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                     await asyncio.wait_for(proc.wait(), 10)
                     result["closeTimedOut"] = True
                 result["forced"] = forced
+                _, alive = await asyncio.to_thread(psutil.wait_procs, observed, timeout=5) if observed else ([], [])
+                result["remainingChildren"] = [child.pid for child in alive]
             outcomes[dialect] = result
     if roots_only:
         require(all((workspace / file).read_bytes() == (marker + "\n").encode("utf-8")

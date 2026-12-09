@@ -295,9 +295,9 @@ async def journey(wires, _markers, daemon, prepared, *, other_stop=None):
         finally:
             cleanup = await asyncio.gather(*(active.termination({"pid": pid, "createTime": born})
                                              for pid, born in sorted(launched)))
+            cleanup = [{**row, "birth": born} for (_, born), row in zip(sorted(launched), cleanup, strict=True)]
             if other_stop is not None:
-                other_stop["managedCleanup"] = [{**row, "birth": born}
-                                                for (_, born), row in zip(sorted(launched), cleanup)]
+                other_stop["managedCleanup"] = cleanup
             require(all(row["terminated"] is True for row in cleanup), f"new managed descendants survived stop: {cleanup}")
             remaining = descendants(daemon) - before
             if other_stop is not None:

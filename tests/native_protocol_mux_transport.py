@@ -465,6 +465,7 @@ async def drive(
     timeout: float = DRAIN_TIMEOUT,
     residue_wait: float = RESIDUE_WAIT,
     with_daemon: bool = False,
+    record_commands: bool = False,
 ) -> dict:
     """Start the owned lifetime, hand two open wires to ``journey``, then drain it."""
     out_dir = Path(out_dir)
@@ -508,14 +509,22 @@ async def drive(
         # Identities and owner bindings are read while everything is still
         # running: the daemon's upstream children do not survive its drain.
         processes = observe(daemon, shims, handle=handle)
-        owners = {
-            row["client"]: owner_binding(
-                admitted["platform"],
-                admitted["temp"],
-                text(row["env"].get("MCP_MUX_SHIM_LOG", "")),
-            )
-            for row in admitted["clients"]
-        }
+        if record_commands:
+            for row in processes:
+                if row["role"] != "upstream" or row["birth"] is None:
+                    continue
+                try:
+                    process = handle(row["pid"])
+                    if process.create_time() == row["birth"]:
+                        row["command"] = process.cmdline()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        shim_logs = {row["client"]: text(row["env"].get("MCP_MUX_SHIM_LOG", "")) for row in admitted["clients"]}
+        owners = {client: owner_binding(admitted["platform"], admitted["temp"], log)
+                  for client, log in shim_logs.items()}
+        if record_commands:
+            original_logs = {"control": admitted["control"], "temp": admitted["temp"],
+                             "daemon": text(admitted["debugLog"]), "shims": shim_logs}
         receiver_eof = (asyncio.gather(*(record_receiver_eof(wire) for wire in live.values()),
                                        return_exceptions=True)
                         if with_daemon and outcome is not None else None)
@@ -552,9 +561,11 @@ async def drive(
         "launched": started,
         "owners": owners,
         "cleanup": cleanup,
+        **({"originalLogs": original_logs} if record_commands else {}),
     }
 
 
-async def capture(side_plan: dict, executable, journey, out_dir, *, with_daemon: bool = False) -> dict:
+async def capture(side_plan: dict, executable, journey, out_dir, *, with_daemon=False, record_commands=False) -> dict:
     """Admit this side; active journeys also receive the retained daemon process."""
-    return await drive(admission(side_plan, executable), journey, Path(out_dir), with_daemon=with_daemon)
+    return await drive(admission(side_plan, executable), journey, Path(out_dir),
+                       with_daemon=with_daemon, record_commands=record_commands)
