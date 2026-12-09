@@ -23,6 +23,9 @@ internal sealed class DiscoveryScene
     private readonly List<DiscoveryRejection> _rejections = new();
     private readonly DiscoveryInputTracker _input = new();
     private readonly DecoySceneState? _decoy;
+    private ComposedCapture? _capture;
+    private Label? _captureMarker;
+    private TextBox? _captureEditor;
     private PatternScene? _patterns;
     private Form? _patternSibling;
     private PatternScene? _siblingControls;
@@ -109,6 +112,26 @@ internal sealed class DiscoveryScene
             height = 380;
         }
 
+        if (role == "main" && ComposedCapture.Enabled)
+        {
+            _capture = new ComposedCapture();
+            _captureEditor = new TextBox
+            {
+                Name = ComposedCapture.Editor, AccessibleName = ComposedCapture.EditorName,
+                TabStop = false, Left = 20, Top = 60, Width = 180,
+            };
+            _captureMarker = new Label
+            {
+                Left = 204, Top = 132, Width = 112, Height = 44,
+                BackColor = System.Drawing.Color.FromArgb(ComposedCapture.Red, ComposedCapture.Green, ComposedCapture.Blue),
+            };
+            root.Controls.Add(_captureEditor);
+            root.Controls.Add(_captureMarker);
+            var keys = new ComposedKeyFilter(window, _capture);
+            Application.AddMessageFilter(keys);
+            window.FormClosed += (_, _) => Application.RemoveMessageFilter(keys);
+        }
+
         window.Text = title;
         window.Name = DiscoveryContract.WindowAutomationId(role);
         window.Width = width;
@@ -118,6 +141,16 @@ internal sealed class DiscoveryScene
         window.Controls.Add(root);
         window.HandleCreated += (_, _) => CaptureHandle(role, window);
         return window;
+    }
+
+    private sealed class ComposedKeyFilter(Form window, ComposedCapture capture) : IMessageFilter
+    {
+        public bool PreFilterMessage(ref Message message)
+        {
+            if (window.IsHandleCreated)
+                capture.ObserveKey(window.Handle, message.HWnd, (uint)message.Msg, message.WParam, message.LParam);
+            return false;
+        }
     }
 
     private sealed class ScopedModalForm : Form
@@ -300,6 +333,11 @@ internal sealed class DiscoveryScene
 
         switch (command.Action)
         {
+            case DiscoveryContract.SnapshotSample when _capture is not null:
+                return true;
+            case ComposedCapture.Protect:
+                return _capture is not null && _main is { Visible: true } captureWindow &&
+                    ComposedCapture.ProtectWindow(captureWindow.Handle) || Refuse("capture protection failed");
             case DiscoveryContract.OpenModal:
                 if (_modal is not null)
                     return Refuse("a modal dialog is already open");
@@ -479,6 +517,11 @@ internal sealed class DiscoveryScene
                 ["automationId"] = _emptyReadMarker.Name,
                 ["text"] = _emptyReadMarker.Text,
             };
+        if (_capture is not null && _captureMarker is not null && _main is { Visible: true } captureWindow)
+        {
+            var center = _captureMarker.PointToScreen(new System.Drawing.Point(_captureMarker.Width / 2, _captureMarker.Height / 2));
+            observation["composedCapture"] = _capture.Snapshot(captureWindow.Handle, center.X, center.Y, _captureEditor!.Focused);
+        }
         if (_patternSibling is not null && _siblingControls is not null)
             observation["patternSibling"] = new System.Text.Json.Nodes.JsonObject
             {
