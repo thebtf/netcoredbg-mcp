@@ -189,7 +189,7 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     require(framework == 'wpf' and oracle_dir != decoy_dir, 'expected a separate owned WPF receiver')
     recorder = Recorder(framework, side, 'fallback' if fallback else 'primary')
     start = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
-        'pre_build': False, 'stop_at_entry': False,
+        'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False,
         'env': {'NATIVE_DISCOVERY_ORACLE_DIR': str(oracle_dir), 'NATIVE_DISCOVERY_OBSERVE_THEME': '1'}})
     require(start.error is None and start.body.get('success') is True, 'theme receiver did not start')
     initial = await own_sample(oracle_dir, lambda _: True)

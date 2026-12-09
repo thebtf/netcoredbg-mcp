@@ -249,6 +249,41 @@ class PreparedRasterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no paired original argument.*generation"):
             _prepared_groups(peers, advertised)
 
+    def test_prepared_replay_reads_media_from_the_same_directory_as_its_summary(self):
+        from unittest.mock import patch
+
+        from .native_raster_receipt import _replay_locations
+
+        stamp = {"runId": 31, "attempt": 1, "jobId": 92, "hostSha256": "host"}
+        header = {"sourceSha": "a" * 40, "packageSha256": "package"}
+        summary = {**stamp, "sha": header["sourceSha"], "packageSha256": "package",
+                   "host_sha256": "host", "bridge_sha256": "bridge"}
+        image = io.BytesIO()
+        Image.new("RGB", (17, 23)).save(image, format="PNG")
+        members = {
+            "candidate/diagnostic/summary.json": json.dumps(summary).encode(),
+            "reference/diagnostic/summary.json": json.dumps({**summary, "wheelSha256": DIGEST}).encode(),
+            **{f"{side}/diagnostic/{name}": content
+               for side in ("candidate", "reference")
+               for name, content in (("observed.png", image.getvalue()),
+                                     ("captures.json", b"[]"), ("frames.json", b"[]"))},
+        }
+
+        def check_stage(replay, _stage):
+            with Image.open(io.BytesIO(replay.read("observed.png"))) as observed:
+                return {"size": observed.size}
+
+        with patch.object(RasterReplay, "cleanup", return_value=True), patch.multiple(
+            "tests.native_raster_receipt", _prepared_process=lambda *_: None, _check_stage=check_stage,
+        ):
+            peers = _replay_locations(
+                members.__getitem__, header, stamp, "bridge", None,
+                {"candidate": {"diagnostic": ["sample"]}, "reference": {"diagnostic": ["sample"]}},
+                catalogues={},
+            )
+        self.assertEqual(peers["candidate"]["sample"],
+                         {"directory": "raw/candidate/diagnostic", "size": (17, 23), "cleanup": True})
+
     def test_prepared_replay_rejects_historical_core_and_substituted_display_observations(self):
         from .native_raster_receipt import REMAINING, replay_prepared_raster
 

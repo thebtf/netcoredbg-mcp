@@ -318,6 +318,7 @@ def hosted_run(monkeypatch, tmp_path, **overrides):
     (tmp_path / "elsewhere").mkdir(exist_ok=True)
     monkeypatch.setattr(hosted.subprocess, "check_output", lambda *args, **kwargs: "a" * 40 + "\n")
     monkeypatch.setattr(hosted.sys, "platform", "win32")
+    monkeypatch.setattr(hosted.platform, "machine", lambda: "AMD64")
     return pair.admitted_run("a" * 40)
 
 

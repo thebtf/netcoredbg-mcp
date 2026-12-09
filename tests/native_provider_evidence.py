@@ -1232,7 +1232,7 @@ def replay_held_invoke(output, label, saved, origin, wire, originals, lifetime, 
     return facts
 
 
-def review_capture(output, source):
+def review_capture(output, source, *, card="NCD-030"):
     """Report independently replayable cells and mismatches, even in a red diagnostic."""
     from .native_provider_coverage import definitions, replay_selected_xpath, request_coverage
     from .native_provider_reads_consumer import FRAMEWORKS, SIDES
@@ -1245,7 +1245,7 @@ def review_capture(output, source):
             and journey in ("assembled-provider-matrix", "assembled-wpf-diagnostic", "assembled-avalonia-diagnostic", "selection-removal"),
             "not the requested assembled source")
     if journey == "selection-removal":
-        require(stamp.get("card") == "NCD-030" and stamp.get("platform") == "windows-x64"
+        require(card == "NCD-030" and stamp.get("card") == card and stamp.get("platform") == "windows-x64"
                 and stamp.get("requestedProfiles") == ["primary"] and stamp.get("requestedReferenceFrameworks") == ["winforms"],
                 "wrong paired WinForms ten scope")
         return {"sourceSha": source, "productStatus": "NOT_QUALIFIED", "winforms10": replay_winforms10_replacement(output)}
@@ -1259,7 +1259,7 @@ def review_capture(output, source):
     tools = definitions()
     expected = {"tool:" + name + ("/" + field if field else "")
                 for name, fields in tools.items() for field in ("", *fields)}
-    input_coverage = request_coverage(output, stamp, tools)["cells"]
+    input_coverage = request_coverage(output, stamp, tools, card=card)["cells"]
     result = {}
     for framework in frameworks:
         for profile in ("primary", "fallback"):

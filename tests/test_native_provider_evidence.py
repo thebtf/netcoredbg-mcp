@@ -936,15 +936,17 @@ def test_winforms_selection_cannot_borrow_a_runtime_or_native_row_mask(gap, runt
             selection_controls((samples, bound), 10, winforms_major=runtime)
 
 
-def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path):
+@pytest.mark.parametrize("card", ["NCD-030", "NCD-006"])
+def test_empty_assembled_capture_is_a_named_six_cell_gap_not_a_qualified_result(tmp_path, card):
     from .native_provider_evidence import review_capture
     from .native_replacement_verify import save
 
     sha = "a" * 40
-    identity = {"card": "NCD-030", "platform": "windows-x64", "sourceSha": sha,
+    identity = {"card": card, "platform": "windows-x64", "sourceSha": sha,
                 "packageSha256": "b" * 64, "journey": "assembled-provider-matrix"}
     save(tmp_path / "identity.json", identity)
-    report = review_capture(tmp_path, sha)
+    scope = {} if card == "NCD-030" else {"card": card}
+    report = review_capture(tmp_path, sha, **scope)
     assert report["productStatus"] == "NOT_QUALIFIED"
     assert set(report["cells"]) == {f"{framework}/{profile}" for framework in ("wpf", "winforms", "avalonia")
                                     for profile in ("primary", "fallback")}

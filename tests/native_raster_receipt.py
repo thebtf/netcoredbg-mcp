@@ -798,10 +798,10 @@ def _replay_locations(read_member, header, stamp, bridge_hash, display, plans, *
                 _prepared_process(replay, summary, stamp, side, journey, stages)
                 if journey == "core":
                     catalogues[side] = _observed_catalogue(replay)
-                prefix = "raw/" + prefix
+            directory = f"raw/{prefix}" if catalogues is not None else prefix
             for stage in stages:
                 require(stage not in observed, f"duplicate {side} case: {stage}")
-                observed[stage] = {"directory": prefix, **_check_stage(replay, stage), "cleanup": cleanup}
+                observed[stage] = {"directory": directory, **_check_stage(replay, stage), "cleanup": cleanup}
     return peers
 
 

@@ -35,7 +35,7 @@ def assembled_report(output, stamp, *, card=CARD):
             and re.fullmatch(r"[0-9a-f]{64}", stamp.get("winforms10FixtureSha256", "")),
             "not a complete provider qualification capture")
     require(load(output / "identity.json") == stamp, "provider capture has a different run identity")
-    report = review_capture(output, stamp["sourceSha"])
+    report = review_capture(output, stamp["sourceSha"], card=card)
     idle = load(output / "idle-contract.json")
     require(set(idle) == set(SIDES), "missing initial installed protocol exchange")
     for side in SIDES:
