@@ -177,20 +177,20 @@ def verify_transcript(rows, old_frame, fresh_frame):
     }
 
 
-def _body(reply):
+def tool_reply(reply):
     result = reply.get("result")
     require(isinstance(result, dict), f"Expected a correlated tool result, got {reply}")
     return payload(result)
 
 
-def _accepted(reply):
-    is_error, body = _body(reply)
+def require_tool_reply(reply):
+    is_error, body = tool_reply(reply)
     require(not is_error and "error" not in body, f"Tool refused: {body}")
     return body
 
 
 def evaluation_outcome(reply, *, before_release):
-    is_error, body = _body(reply)
+    is_error, body = tool_reply(reply)
     error, data = body.get("error"), body.get("data")
     if is_error or error is not None:
         require(
@@ -287,7 +287,7 @@ async def _gone(samples):
             await asyncio.sleep(POLL)
 
 
-async def journey(wires, markers, daemon, *, control: Control, program: Path):
+async def journey(wires, markers, daemon, *, control: Control, program: Path, native: Path):
     """Pass to mux capture with ``with_daemon=True``; capture retains both original wires."""
     require(
         set(wires) == set(markers) == {"a", "b"} and wires["a"] is not wires["b"],
@@ -320,7 +320,7 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path):
         try:
             async with asyncio.timeout(WAIT):
                 while True:
-                    body = _accepted(await tool(a, "get_debug_state", {}))
+                    body = require_tool_reply(await tool(a, "get_debug_state", {}))
                     if predicate(body):
                         return body
                     await asyncio.sleep(POLL)
@@ -349,7 +349,7 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path):
         return owned, observed["data"]
 
     async def stack():
-        body = _accepted(await tool(a, "get_call_stack", {"levels": 1}))
+        body = require_tool_reply(await tool(a, "get_call_stack", {"levels": 1}))
         frames = body.get("data", {}).get("frames")
         require(
             body.get("state") == "stopped"
@@ -381,7 +381,16 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path):
         await wire.send(method="notifications/initialized", params={})
 
     b_before = await b_live()
-    launched = _accepted(
+    upstreams = []
+    for pid, born in sorted(descendants(daemon)):
+        try:
+            process = psutil.Process(pid)
+            if identity(process) == (pid, born) and same_path(process.exe(), native):
+                upstreams.append({"pid": pid, "birth": born, "command": process.cmdline()})
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+    require(len(upstreams) == 2, "The two original native MCP upstreams were not observed")
+    launched = require_tool_reply(
         await tool(
             a,
             "start_debug",
@@ -438,7 +447,7 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path):
     control.graceful_release.touch(exist_ok=False)
     evaluated = await a.response(evaluate_id)
     evaluate_kind = evaluation_outcome(evaluated, before_release=evaluate_id in before_release)
-    restarted = _accepted(await a.response(restart_id))
+    restarted = require_tool_reply(await a.response(restart_id))
     require(restarted.get("data", {}).get("success") is True, "A did not complete its restart")
     await _gone(old)
     fresh, fresh_state = await stopped(1)
@@ -451,14 +460,14 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path):
 
     # The fixture reuses raw DAP frame numbers. Probe the old handle before acquiring a new one.
     stale_reply = await tool(a, "get_scopes", {"frame_id": old_frame})
-    _, stale = _body(stale_reply)
+    _, stale = tool_reply(stale_reply)
     require(
         stale.get("error") == "Call get_call_stack for the current stopped context first."
         and stale.get("data") is None,
         "A did not reject the old frame without scope data",
     )
     fresh_frame = await stack()
-    scopes = _accepted(await tool(a, "get_scopes", {"frame_id": fresh_frame})).get("data")
+    scopes = require_tool_reply(await tool(a, "get_scopes", {"frame_id": fresh_frame})).get("data")
     require(
         isinstance(scopes, list)
         and any(
@@ -547,5 +556,5 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path):
         },
         "b": {"process": b_identity, "before": b_before, "during": b_during, "after": b_after},
         "sequences": sequences,
-        "journal": journal,
+        "upstreams": upstreams,
     }

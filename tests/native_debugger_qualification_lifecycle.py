@@ -1,5 +1,6 @@
 """Reuse the console lifecycle scenarios on the single NCD-007 installed pair."""
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import native_installed_pair as pair
@@ -11,6 +12,13 @@ from .native_lifecycle_acceptance_ownership import replay_ownership
 from .native_lifecycle_port_custody import verify_port_custody
 from .native_lifecycle_qualification import profile_records
 from .native_replacement_verify import load, require
+
+
+@dataclass(frozen=True)
+class InstalledLifecycle:
+    observations: dict
+    program: Path
+    controlled_adapter: Path
 
 
 def replay(output: Path, identity: dict) -> dict:
@@ -35,7 +43,7 @@ def replay(output: Path, identity: dict) -> dict:
     }
 
 
-def capture(prepared: PreparedDebuggerPair, checkout: Path) -> dict:
+def capture(prepared: PreparedDebuggerPair, checkout: Path) -> InstalledLifecycle:
     output = prepared.evidence / "lifecycle"
     output.mkdir()
     work = prepared.scratch / "lifecycle"
@@ -71,4 +79,11 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path) -> dict:
         console_only=True,
     )
     pair.save(output / "summary.json", summary)
-    return replay(output, summary["identity"])
+    identity = summary["identity"]
+    observations = replay(output, identity)
+    controlled = work / "controlled-adapter" / identity["controlledAdapter"]
+    require(
+        pair.sha256(controlled) == identity["controlledAdapterSha256"],
+        "Controlled adapter changed after capture",
+    )
+    return InstalledLifecycle(observations, program, controlled)
