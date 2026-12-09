@@ -61,6 +61,54 @@ async def test_avalonia_fallback_toggles_by_name_and_type_inside_its_scope(tmp_p
     assert after == {**selected, "checked": True, "checkedCount": 2, "uncheckedCount": 1}
 
 
+@pytest.mark.parametrize(("card", "mode", "dispatch", "layout", "owner", "accepted"), [
+    ("NCD-006", "qualification", "qualification", "integrated", "current", True),
+    ("NCD-030", "qualification", "qualification", "standalone", "current", True),
+    ("NCD-030", "owned-reads", "", "standalone", "current", True),
+    ("NCD-006", "qualification", "qualification", "standalone", "current", False),
+    ("NCD-030", "qualification", "qualification", "integrated", "current", False),
+    ("NCD-006", "qualification", "qualification", "integrated", "other-run", False),
+    ("NCD-006", "preflight", "qualification", "integrated", "current", False),
+    ("NCD-006", "qualification", "preflight", "integrated", "current", False),
+    ("NCD-029", "qualification", "qualification", "standalone", "current", False),
+])
+def test_fallback_witness_admits_only_its_routes_frozen_site(tmp_path, card, mode, dispatch, layout, owner, accepted):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from .native_ui_qualification_pair import WORK_NAME
+
+    scratch = tmp_path / "native-replacement-17-1"
+    base = scratch if owner == "current" else tmp_path / "native-replacement-18-1"
+    site = (base / (WORK_NAME if layout == "integrated" else "installed-read")
+            / "released/env/Lib/site-packages")
+    site.mkdir(parents=True)
+    scratch.mkdir(exist_ok=True)
+    witness = Path(__file__).with_name("native_pywinauto_invoke_witness.py")
+    env = dict(os.environ, GITHUB_ACTIONS="true", GITHUB_REPOSITORY="thebtf/netcoredbg-mcp",
+               GITHUB_SHA="c" * 40, GITHUB_RUN_ID="17", GITHUB_RUN_ATTEMPT="1",
+               RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Windows", RUNNER_ARCH="X64",
+               RUNNER_TEMP=str(tmp_path), PARITY_SCRATCH=str(scratch), PARITY_CARD=card, PARITY_MODE=mode,
+               PARITY_DISPATCH_MODE=dispatch)
+    probe = """
+import runpy, sys
+from pathlib import Path
+check = runpy.run_path(sys.argv[1])['require_reference_site']
+sys.platform = 'win32'
+try:
+    admitted = check(sys.argv[2])
+except ValueError as exc:
+    print(exc)
+    sys.exit(3)
+assert admitted == Path(sys.argv[2]).resolve(strict=True)
+"""
+    result = subprocess.run([sys._base_executable, "-I", "-S", "-c", probe, str(witness), str(site)],
+                            env=env, capture_output=True, text=True, timeout=5)
+    assert result.returncode == (0 if accepted else 3), result.stdout + result.stderr
+
+
 def test_fallback_witness_processes_reference_site_pth_before_uia_import(tmp_path):
     import subprocess
     import sys
