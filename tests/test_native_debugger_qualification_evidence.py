@@ -25,6 +25,7 @@ def origin(platform):
         "attempt": 1,
         "jobId": 17,
         "hostSha256": "b" * 64,
+        "referenceEntrySha256": "1" * 64,
         "packageSha256": "c" * 64,
         "wheelSha256": proof.WHEEL_DIGEST,
         "packageMembers": dict.fromkeys(names, "d" * 64),
@@ -68,6 +69,7 @@ def test_index_binds_the_complete_frozen_contract_to_registered_uploads(tmp_path
     assert load(tmp_path / "traces/cases.json")["records"] == current["cases"]
     assert receipt["coverage"] == {"tools": [], "prompts": [], "resources": []}
     assert receipt["packageMembers"] == stamp["packageMembers"]
+    assert receipt["referenceEntrySha256"] == stamp["referenceEntrySha256"]
     assert {case["id"] for case in receipt["cases"]} == set(proof.CASES)
     linked = link_upload(receipt, "e" * 64, "f" * 64)
     assert linked["artifact"] == f"NCD-007-{platform}-41-1"
@@ -85,6 +87,7 @@ def test_index_binds_the_complete_frozen_contract_to_registered_uploads(tmp_path
         ("cleanup", "cleanup"),
         ("member", "package members"),
         ("empty-original", "Missing reference"),
+        ("reference-entry", "installed entry"),
     ],
 )
 def test_partial_or_substituted_originals_do_not_get_a_complete_index(tmp_path, defect, message):
@@ -102,9 +105,26 @@ def test_partial_or_substituted_originals_do_not_get_a_complete_index(tmp_path, 
         del stamp["packageMembers"]["netcoredbg-mcp-linux-launch"]
     elif defect == "empty-original":
         records[0]["reference"] = {}
+    elif defect == "reference-entry":
+        del stamp["referenceEntrySha256"]
     with pytest.raises(ValueError, match=message):
         proof.receipt(tmp_path, stamp, current, owned_cleanup=defect != "cleanup")
     assert not (tmp_path / "profiles.json").exists()
+
+
+def test_original_json_and_index_share_the_uncompressed_archive_budget(tmp_path, monkeypatch):
+    (tmp_path / "raw.jsonl").write_bytes(b"a" * 13)
+    (tmp_path / "profiles.json").write_bytes(b"b" * 8)
+    monkeypatch.setattr(proof, "TRACE_LIMIT", 12)
+    monkeypatch.setattr(proof, "TRACE_BUDGET", 40)
+    with pytest.raises(ValueError, match="Oversized structured.*raw.jsonl"):
+        proof._structured_budget(tmp_path)
+    monkeypatch.setattr(proof, "TRACE_LIMIT", 16)
+    monkeypatch.setattr(proof, "TRACE_BUDGET", 20)
+    with pytest.raises(ValueError, match="aggregate budget"):
+        proof._structured_budget(tmp_path)
+    monkeypatch.setattr(proof, "TRACE_BUDGET", 21)
+    proof._structured_budget(tmp_path)
 
 
 def test_archive_registration_requires_both_exact_upload_digests():

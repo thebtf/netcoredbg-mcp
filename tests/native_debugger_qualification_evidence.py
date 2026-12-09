@@ -7,7 +7,7 @@ from pathlib import Path
 from .installed_python_reference import DIGEST as WHEEL_DIGEST
 from .native_debugger_qualification_pair import CARD, PLATFORMS
 from .native_installed_pair import LINUX_HELPERS
-from .native_qualification_evidence import DIGEST, write_index
+from .native_qualification_evidence import DIGEST, TRACE_BUDGET, TRACE_LIMIT, write_index
 from .native_replacement_verify import frozen, require
 
 CASES = ("AC-007-1", "AC-007-2")
@@ -26,6 +26,16 @@ def required_profiles() -> tuple[str, ...]:
         result.extend(f"prompt:{name}/{arg['name']}" for arg in definition["arguments"])
     result.extend(f"resource:{uri}" for uri in catalog["resources"])
     return tuple(result)
+
+
+def _structured_budget(output: Path) -> None:
+    left = TRACE_BUDGET
+    for member in output.rglob("*"):
+        if member.suffix.lower() in (".json", ".jsonl") and member.is_file():
+            size = member.stat().st_size
+            require(size <= TRACE_LIMIT, f"Oversized structured debugger original: {member.name}")
+            left -= size
+            require(left >= 0, "Structured debugger originals exceed the aggregate budget")
 
 
 def receipt(
@@ -50,13 +60,15 @@ def receipt(
         all(type(value) is int and value > 0 for value in ids.values()),
         "Missing hosted run identity",
     )
-    native = {label: origin.get(label) for label in ("hostSha256", "packageSha256")}
+    digests = {label: origin.get(label) for label in (
+        "hostSha256", "packageSha256", "referenceEntrySha256",
+    )}
     require(
         all(
             isinstance(value, str) and DIGEST.fullmatch(value) is not None
-            for value in native.values()
+            for value in digests.values()
         ),
-        "Missing exact native package digests",
+        "Missing exact installed entry or native package digest",
     )
     names = {"NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll"}
     names.update(("libcoreclr.so", *LINUX_HELPERS) if platform == "linux-x64" else ("coreclr.dll",))
@@ -74,14 +86,16 @@ def receipt(
         "card": CARD,
         "sourceSha": source,
         "platform": platform,
-        "packageSha256": native["packageSha256"],
+        "packageSha256": digests["packageSha256"],
     }
     cases = write_index(output, header, groups, profiles=required_profiles(), cases=CASES)
+    _structured_budget(output)
     artifact = f"{CARD}-{platform}-{ids['runId']}-{ids['attempt']}"
     return {
         **header,
         **ids,
-        "hostSha256": native["hostSha256"],
+        "hostSha256": digests["hostSha256"],
+        "referenceEntrySha256": digests["referenceEntrySha256"],
         "ownedCleanup": True,
         "coverage": {"tools": [], "prompts": [], "resources": []},
         "artifact": artifact,
