@@ -9,7 +9,7 @@ from .native_debugger_qualification_pair import CARD, PLATFORMS, PreparedDebugge
 from .native_inspection_adapter import ControlledInspection
 from .native_inspection_oracle import marker_lines
 from .native_inspection_qualification import ANCHORS, Trial, args
-from .native_inspection_runner import FIXTURE, observe, private_env
+from .native_inspection_runner import FIXTURE, data, observe, private_env
 from .native_inspection_wire_replay import bind_calls
 from .native_replacement_verify import frozen, load, require
 
@@ -68,6 +68,9 @@ def _bind_trial(raw: Path, side: str, entry: str, adapter: str, fixture: dict, p
         and path_type(args(calls[launch])["program"]) == path_type(fixture["program"]),
         f"{side} inspection launched a different fixture",
     )
+    launched = data(calls[launch].body)
+    require(isinstance(launched, dict) and launched.get("success") is True
+            and calls[launch].cancelled is None, f"{side} inspection did not confirm the fixture launch")
     return Trial(side, calls, observation, raw, path_type)
 
 
@@ -112,11 +115,13 @@ def _profile_records(platform: str, trials: dict) -> dict[str, list[dict]]:
     return records
 
 
-def replay(output: Path, origin: dict) -> dict:
+def replay(output: Path, origin: dict, *, controlled_adapter: dict[str, str]) -> dict:
     """Rebuild the inspection rows from the original frames and fixture effects."""
     platform = _platform(origin)
     identity = load(output / "identity.json")
     require(identity["origin"] == origin, "Inspection capture used a different installed pair")
+    require(identity["controlledAdapter"] == controlled_adapter,
+            "Inspection capture used a different lifecycle-controlled adapter")
     fixture = identity["fixture"]
     source = output / "fixture-source.cs"
     require(pair.sha256(source) == fixture["sourceSha256"]
@@ -128,7 +133,7 @@ def replay(output: Path, origin: dict) -> dict:
               "project": fixture["project"]}
     trials, witness = {}, {side: {} for side in SIDES}
     for scope in TRIALS:
-        adapter = origin["stockAdapter"] if scope == "stock" else identity["controlledAdapter"]
+        adapter = origin["stockAdapter"] if scope == "stock" else controlled_adapter
         trials[scope] = {}
         for side in SIDES:
             raw = output / scope / side
@@ -162,7 +167,8 @@ async def _observe_inspection(prepared, work, output, sdk, source, program, mark
                           program, source, markers, controlled=fixture)
 
 
-def capture(prepared: PreparedDebuggerPair, checkout: Path, *, controlled_adapter: Path) -> dict:
+def capture(prepared: PreparedDebuggerPair, checkout: Path, *,
+            controlled_adapter: Path, controlled_adapter_digest: str) -> dict:
     """Run both inspection trials on the hosted pair without provisioning another install."""
     origin = prepared.origin
     _platform(origin)
@@ -175,7 +181,9 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path, *, controlled_adapte
     if sdk is None:
         raise ValueError("The hosted runner has no .NET SDK for the inspection fixture")
     controlled = controlled_adapter.resolve(strict=True)
-    adapter_identity = {"path": str(controlled), "sha256": pair.sha256(controlled)}
+    adapter_identity = {"path": str(controlled), "sha256": controlled_adapter_digest}
+    require(pair.sha256(controlled) == controlled_adapter_digest,
+            "Inspection adapter differs from the verified lifecycle binary")
     work = prepared.scratch / "inspection"
     output = prepared.evidence / "inspection"
     output.mkdir()
@@ -198,4 +206,4 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path, *, controlled_adapte
     asyncio.run(
         _observe_inspection(prepared, work, output, sdk, source, program, markers, controlled)
     )
-    return replay(output, origin)
+    return replay(output, origin, controlled_adapter=adapter_identity)

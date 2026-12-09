@@ -19,6 +19,7 @@ class InstalledLifecycle:
     observations: dict
     program: Path
     controlled_adapter: Path
+    controlled_adapter_digest: str
 
 
 def _archive_profiles(output: Path, platform: str) -> dict:
@@ -92,8 +93,6 @@ def capture(prepared: PreparedDebuggerPair, checkout: Path) -> InstalledLifecycl
     identity = summary["identity"]
     observations = replay(output, identity)
     controlled = work / "controlled-adapter" / identity["controlledAdapter"]
-    require(
-        pair.sha256(controlled) == identity["controlledAdapterSha256"],
-        "Controlled adapter changed after capture",
-    )
-    return InstalledLifecycle(observations, program, controlled)
+    digest = identity["controlledAdapterSha256"]
+    require(pair.sha256(controlled) == digest, "Controlled adapter changed after capture")
+    return InstalledLifecycle(observations, program, controlled, digest)

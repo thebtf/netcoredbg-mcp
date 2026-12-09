@@ -75,6 +75,9 @@ def write_linux_edit_side(output, inputs, side, *, without=None):
     with (path / f"{nonce}.jsonl").open("w", encoding="utf-8") as journal:
         for phase in range(3):
             journal.write(f"{nonce} {pid} {birth * 10_000_000} {phase} 17\n")
+    (path / f"{nonce}.before-edit.jsonl").write_bytes(b"")
+    after_edit = f"{nonce} {pid} {birth * 10_000_000} 0 17\n" if without == "continued" else ""
+    (path / f"{nonce}.after-edit.jsonl").write_text(after_edit, encoding="utf-8")
     project = f"/owned/enc/{side}/project"
     file = f"{project}/Program.cs"
     lines = original.decode("utf-8-sig").splitlines()
@@ -128,7 +131,8 @@ def write_linux_edit_side(output, inputs, side, *, without=None):
         ("edit", "apply_code_change", arguments, edit_body),
         ("after-edit-state-1", "get_debug_state", {}, stopped),
         ("after-edit-stack", "get_call_stack", {"levels": 1}, stack),
-        ("finish", "continue_execution", {}, {"state": "terminated"}),
+        ("finish", "continue_execution", {},
+         {"state": "terminated", "exit_code": 3} if without == "exit-code" else {"state": "terminated"}),
     ]
     frames = []
 
@@ -218,6 +222,8 @@ def test_linux_live_edit_requires_both_installed_peers(linux_source_evidence):
         ("edit-input", "omitted an input"),
         ("refusal", "did not preserve the stock-adapter refusal"),
         ("source-integrity", "still changed the fixture"),
+        ("continued", "advanced the fixture while refusing live edit"),
+        ("exit-code", "no ordered stop, refusal and normal exit"),
     ],
 )
 def test_linux_live_edit_rejects_incomplete_or_different_reference(

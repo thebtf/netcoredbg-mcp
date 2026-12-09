@@ -97,20 +97,31 @@ def test_replay_refuses_evidence_from_a_different_attempt(tmp_path):
     origin = {"card": "NCD-007", "scope": "qualification", "platform": "windows-x64", "attempt": 2}
     save(tmp_path / "identity.json", {"origin": {**origin, "attempt": 1}})
     with pytest.raises(ValueError, match="Inspection capture used a different installed pair"):
-        inspection.replay(tmp_path, origin)
+        inspection.replay(tmp_path, origin, controlled_adapter={})
 
 
-@pytest.mark.parametrize(("changes", "images", "program_name", "message"), [
+def test_replay_rejects_an_inspection_adapter_not_verified_by_lifecycle(tmp_path):
+    origin = {"card": "NCD-007", "scope": "qualification", "platform": "linux-x64"}
+    expected = {"path": "/owned/controlled/netcoredbg", "sha256": "a" * 64}
+    save(tmp_path / "identity.json", {
+        "origin": origin, "controlledAdapter": {**expected, "sha256": "b" * 64},
+    })
+    with pytest.raises(ValueError, match="different lifecycle-controlled adapter"):
+        inspection.replay(tmp_path, origin, controlled_adapter=expected)
+
+
+@pytest.mark.parametrize(("changes", "images", "program_name", "success", "message"), [
     ({"peer": "C:/owned/other/NetCoreDbg.Mcp.Stateless.exe"}, ["C:/owned/stock/netcoredbg.exe"],
-     "NativeInspectApp.dll", "did not drain the expected installed peer"),
-    ({"forced": True}, ["C:/owned/stock/netcoredbg.exe"], "NativeInspectApp.dll",
+     "NativeInspectApp.dll", True, "did not drain the expected installed peer"),
+    ({"forced": True}, ["C:/owned/stock/netcoredbg.exe"], "NativeInspectApp.dll", True,
      "did not drain the expected installed peer"),
-    ({}, ["C:/owned/other/netcoredbg.exe"], "NativeInspectApp.dll", "designated adapter image"),
-    ({}, ["C:/owned/stock/netcoredbg.exe"], "OtherApp.dll", "launched a different fixture"),
-    ({}, ["C:/owned/stock/netcoredbg.exe"], "NativeInspectApp.dll", None),
+    ({}, ["C:/owned/other/netcoredbg.exe"], "NativeInspectApp.dll", True, "designated adapter image"),
+    ({}, ["C:/owned/stock/netcoredbg.exe"], "OtherApp.dll", True, "launched a different fixture"),
+    ({}, ["C:/owned/stock/netcoredbg.exe"], "NativeInspectApp.dll", False, "did not confirm the fixture launch"),
+    ({}, ["C:/owned/stock/netcoredbg.exe"], "NativeInspectApp.dll", True, None),
 ])
 def test_trial_binds_only_the_installed_processes_and_fixture(
-    tmp_path, changes, images, program_name, message
+    tmp_path, changes, images, program_name, success, message
 ):
     peer = r"C:\owned\installed\NetCoreDbg.Mcp.Stateless.exe"
     adapter = r"C:\owned\stock\netcoredbg.exe"
@@ -127,7 +138,7 @@ def test_trial_binds_only_the_installed_processes_and_fixture(
         **changes,
     })
     program_arg = f"C:/owned/fixture/bin/{program_name}"
-    reply = {"data": {"success": True}}
+    reply = {"data": {"success": success}}
     save(tmp_path / "frames.json", [*opening(), request(2, "start_debug", program=program_arg),
                                    result(2, **reply)])
     binding = (tmp_path, "candidate", peer, adapter, fixture, PureWindowsPath)

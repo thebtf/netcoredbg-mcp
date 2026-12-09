@@ -146,7 +146,8 @@ def capture(platform: str, checkout: Path) -> None:
     phases = (
         lifecycle_result.observations,
         inspection.capture(
-            prepared, checkout, controlled_adapter=lifecycle_result.controlled_adapter
+            prepared, checkout, controlled_adapter=lifecycle_result.controlled_adapter,
+            controlled_adapter_digest=lifecycle_result.controlled_adapter_digest,
         ),
         instrumentation.capture(prepared, checkout),
         values.capture(prepared, checkout, controlled_adapter=lifecycle_result.controlled_adapter),

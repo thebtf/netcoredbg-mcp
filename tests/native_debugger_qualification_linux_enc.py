@@ -74,9 +74,12 @@ async def exercise(journey):
     )
     require(launched.get("success") is True, "Cannot launch the Linux live-edit fixture")
     target = await stopped("before-edit")
+    journal = journey.directory / f"{journey.nonce}.jsonl"
+    (journey.directory / f"{journey.nonce}.before-edit.jsonl").write_bytes(journal.read_bytes())
     await wire.tool("edit", "apply_code_change", file=str(source), edits=edits)
     source_after_edit = sha256(source)
     require(await stopped("after-edit") == target, "Linux live edit replaced the original target")
+    (journey.directory / f"{journey.nonce}.after-edit.jsonl").write_bytes(journal.read_bytes())
     removed = data(
         await wire.tool("remove-breakpoint", "remove_breakpoint", file=str(source), line=breakpoint)
     )
@@ -238,6 +241,7 @@ def replay(output: Path, inputs: dict) -> dict:
                 stack.body, lambda line: line == breakpoint, source, lambda name: "Main" in name
             )
         finish = calls["finish"]
+        exit_code = finish.body.get("exit_code")
         require(
             calls["before-edit-stack"].received
             < edit.sent
@@ -245,7 +249,8 @@ def replay(output: Path, inputs: dict) -> dict:
             < calls["after-edit-stack"].sent
             and calls["after-edit-stack"].received < finish.sent
             and finish.request["params"]["name"] == "continue_execution"
-            and terminal_continue_reply(finish.body, released=side == "reference"),
+            and terminal_continue_reply(finish.body, released=side == "reference")
+            and (exit_code is None or (type(exit_code) is int and exit_code == 0)),
             f"Linux live edit had no ordered stop, refusal and normal exit: {side}",
         )
         error = edit.body.get("error")
@@ -266,7 +271,13 @@ def replay(output: Path, inputs: dict) -> dict:
             f"{side}: {edit.body}",
         )
         journal = path / f"{nonce}.jsonl"
-        require_progress(journal.read_text(encoding="utf-8"), nonce, tuple(target), (17, 17, 17))
+        before, after = (path / f"{nonce}.{label}.jsonl" for label in ("before-edit", "after-edit"))
+        require(before.is_file() and after.is_file(), "Missing original Linux edit progress samples")
+        before_bytes, after_bytes = before.read_bytes(), after.read_bytes()
+        final_bytes = journal.read_bytes()
+        require(before_bytes == after_bytes and final_bytes.startswith(before_bytes),
+                f"Linux MCP advanced the fixture while refusing live edit: {side}")
+        require_progress(final_bytes.decode("utf-8"), nonce, tuple(target), (17, 17, 17))
         require(
             scenario["sourceAfterEditSha256"] == sha256(path / "Final.cs") == digest,
             f"Refused Linux MCP live edit still changed the fixture: {side}",
