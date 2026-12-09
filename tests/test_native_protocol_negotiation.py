@@ -2,9 +2,12 @@
 import asyncio
 import copy
 import json
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 
+from tests import native_protocol_negotiation as negotiation
 from tests.native_protocol_negotiation import META, MODERN, capture, summary
 
 
@@ -306,3 +309,52 @@ def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="hosted project runner required"):
         asyncio.run(capture(tmp_path / "not-executed", [], target, {}, observe_family=lambda: None))
     assert not target.exists()
+
+
+@pytest.mark.parametrize("outcome", ("clean", "late-child", "startup-error", "foreign-workspace"))
+def test_hosted_worker_preserves_terminal_failure_but_not_transport_failure(monkeypatch, tmp_path, outcome):
+    env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+           "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_RUN_ID": "77",
+           "GITHUB_RUN_ATTEMPT": "1", "RUNNER_OS": "Linux", "RUNNER_TEMP": str(tmp_path),
+           "GH_TOKEN": "must-not-cross-the-boundary"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    work = tmp_path.resolve() / "ncd-043-content-linux-x64-77-1/work"
+    peer = work / "install/NetCoreDbg.Mcp.Stateless"
+    peer.parent.mkdir(parents=True)
+    peer.touch()
+    workspace = work / "run/candidate-roots-fallback"
+    adapter = work / "not-provisioned-debugger"
+    record = {"command": [str(peer), "--legacy-compat"], "startupCwd": str(workspace),
+              "peerPid": 25, "peerBirth": 112.5, "frames": [], "exchanges": [], "forced": False,
+              "afterClose": {"stdoutEof": True, "exitCode": 0, "bytes": 0}}
+    if outcome == "foreign-workspace":
+        record["startupCwd"] = str(work / "run/other")
+    record["processFamily"] = {
+        "kind": "child-subreaper", "observerPid": 24, "profile": negotiation.ROOTS_FALLBACK,
+        "dialect": "legacy", "waitStatus": "child-live" if outcome == "late-child" else "ECHILD",
+        "connectionSha256": negotiation.connection_digest(record),
+    }
+
+    def worker(command, *, env, **kwargs):
+        assert command[2:] == ["-m", negotiation.MODULE, negotiation.ROOTS_FALLBACK, str(workspace),
+                               str(peer), str(adapter), "--", "--legacy-compat"]
+        assert "GH_TOKEN" not in env
+        if outcome == "startup-error":
+            raise subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(stdout=json.dumps({"legacy": record}).encode())
+
+    monkeypatch.setattr(negotiation.subprocess, "run", worker)
+    retained = []
+    args = (negotiation.ROOTS_FALLBACK, peer, ["--legacy-compat"], workspace, adapter, retained.append)
+    if outcome in ("startup-error", "foreign-workspace"):
+        with pytest.raises(RuntimeError, match="Negotiation worker failed"):
+            negotiation.capture_installed(*args)
+        assert retained == []
+    elif outcome == "late-child":
+        with pytest.raises(ValueError, match="child-live"):
+            negotiation.capture_installed(*args)
+        assert retained == [{"legacy": record}]
+    else:
+        assert negotiation.capture_installed(*args) == {"legacy": record}
+        assert retained == [{"legacy": record}]

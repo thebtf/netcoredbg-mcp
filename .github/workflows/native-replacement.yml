@@ -528,6 +528,8 @@ jobs:
             throw 'Expected exactly one matching running NCD-043 job'
           }
           "NCD043_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Check negotiation worker ownership with a late child and a live sibling
+        run: python -B -m tests.native_protocol_negotiation_control ${{ matrix.platform }}
       - name: Observe one installed candidate and one released wheel
         run: python -B -m tests.native_protocol_qualification_job ${{ matrix.platform }}
       - name: Upload the exact installed candidate package

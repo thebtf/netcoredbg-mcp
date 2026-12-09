@@ -83,7 +83,7 @@ def test_formal_drag_launch_admits_a_separate_pointer_witness(tmp_path, monkeypa
     monkeypatch.setattr(desktop, "window_wire", lambda *_args: {})
     monkeypatch.setattr(desktop, "load", lambda _path: {})
     with pytest.raises(DecoyLaunchObserved):
-        desktop.capture(checkout, work, output, candidate, None, tmp_path / "adapter", lambda *_args: None, None)
+        desktop.capture(checkout, work, output, candidate, None, tmp_path / "adapter", lambda *_args: None)
 
 
 def test_receipt_rejects_missing_runtime_producers(staged):
@@ -236,7 +236,8 @@ def test_paired_render_extracts_original_default_and_omitted_arguments(staged):
     assert {"app_type" in (request.get("arguments") or {}) for request in requests} == {False, True}
 
 
-def roots_connection(*, released):
+def roots_connection(*, released, startup_cwd="/owned"):
+    root = qualification.replay.target_path(startup_cwd) / "First"
     init = qualification.negotiation.LEGACY_ROOTS_INIT
     lookup = qualification.negotiation.fallback_lookup("Marker.cs")
     frames = [frame("sent", id=1, method="initialize", params=init),
@@ -250,14 +251,14 @@ def roots_connection(*, released):
                 "requestId": 2, "reason": "owned roots lookup",
             }))
         if request in (3, 4):
-            roots = [{"uri": "file:///owned/First"}] if request == 3 else []
-            value = ({"data": {"project_root": "/owned/First", "lines": [{"text": "public class FirstOwnedRoot {}"}]}}
+            roots = [{"uri": root.as_uri()}] if request == 3 else []
+            value = ({"data": {"project_root": str(root), "lines": [{"text": "public class FirstOwnedRoot {}"}]}}
                      if request == 3 else {"error": "Source file basename is ambiguous: Marker.cs"})
             frames.append(frame("sent", id=callback, result={"roots": roots}))
             frames.append(frame("received", id=request, result={"structuredContent": value}))
     if released:
         frames.insert(7, frame("received", id=2, error={"code": 0, "message": "Request cancelled"}))
-    return {"frames": frames, "startupCwd": "/owned", "forced": False,
+    return {"frames": frames, "startupCwd": startup_cwd, "forced": False,
             "afterClose": {"exitCode": int(released), "bytes": 0, "text": "", "truncated": False, "stdoutEof": True}}
 
 
@@ -300,18 +301,25 @@ def test_native_roots_replay_keeps_only_a_correlated_cancellation_error(terminal
             qualification.replay.roots_eof({"legacy": released}, {"legacy": native})
 
 
-@pytest.mark.parametrize("family_defect", (None, "old-snapshot", "late-survivor", "wrong-platform", "unwitnessed-empty", "peer-as-observer"))
+@pytest.mark.parametrize("family_defect", (None, "old-snapshot", "late-survivor", "wrong-platform", "unwitnessed-empty",
+                                    "peer-as-observer", "other-peer", "other-profile", "other-dialect", "foreign-wire",
+                                    "foreign-workspace"))
 def test_console_replay_requires_terminal_family_even_when_peer_closes_cleanly(staged, family_defect):
     candidate, reference, output = staged
     origin = qualification.qualification_origin(candidate, reference)
     save(output / "origin.json", origin)
     for side, entry in (("reference", reference.executable), ("candidate", candidate.executable)):
         released = side == "reference"
-        capture = roots_connection(released=released)
+        work = candidate.executable.parents[1]
+        startup = (work / "negotiation" / side if not released and family_defect == "foreign-workspace"
+                   else work / "run" / f"{side}-negotiation")
+        capture = roots_connection(released=released, startup_cwd=str(startup))
         capture.update(command=[str(entry)] if released else [str(entry), "--legacy-compat"],
                        peerPid=81 if released else 82, peerBirth=100.1, remainingChildren=[])
         capture["processFamily"] = {"kind": "private-self-job", "observerPid": 80, "activeProcesses": 1,
-                                    "totalProcesses": 2 if released else 3}
+                                    "totalProcesses": 2 if released else 3,
+                                    "profile": "negotiation", "dialect": "legacy",
+                                    "connectionSha256": qualification.negotiation.connection_digest(capture)}
         if not released:
             if family_defect == "old-snapshot":
                 del capture["processFamily"]
@@ -323,12 +331,26 @@ def test_console_replay_requires_terminal_family_even_when_peer_closes_cleanly(s
                 capture["processFamily"] = {"empty": True, "observerPid": 80}
             elif family_defect == "peer-as-observer":
                 capture["processFamily"]["observerPid"] = capture["peerPid"]
+            elif family_defect == "other-peer":
+                capture["peerBirth"] = 90.5
+            elif family_defect == "other-profile":
+                capture["processFamily"]["profile"] = "encoding"
+            elif family_defect == "other-dialect":
+                capture["processFamily"]["dialect"] = "modern"
+            elif family_defect == "foreign-wire":
+                capture["frames"][0] = frame("sent", id=30, method="ping")
         qualification.retain_original(output, f"raw/{side}-negotiation.json", candidate, reference, {"legacy": capture})
 
     replayed = qualification.replay_console(qualification.Originals(output, candidate, reference))
     if family_defect:
         assert "roots-eof" not in replayed["observations"]
-        assert "original owned lifetime" in replayed["gaps"]["roots-eof"]
+        if family_defect == "foreign-workspace":
+            expected = "different installed registration or workspace"
+        elif family_defect in {"other-peer", "other-profile", "other-dialect", "foreign-wire"}:
+            expected = "different connection or profile"
+        else:
+            expected = "original owned lifetime"
+        assert expected in replayed["gaps"]["roots-eof"]
     else:
         assert replayed["observations"]["roots-eof"]["actual"]["pendingCallback"]["id"] == 14
     assert "negotiation" in replayed["gaps"]
@@ -567,7 +589,8 @@ def test_linux_prompt_capture_can_bind_actual_render_and_call(tmp_path, monkeypa
     owner = SimpleNamespace(create_time=lambda: 400.0)
     monkeypatch.setattr(qualification.negotiation.psutil, "Process", lambda _: owner)
     capture = asyncio.run(qualification.negotiation.capture(
-        peer, ["--legacy-compat"], work / "ui", {}, observe_family=observe_family, legacy_probe=desktop.linux_probe,
+        peer, ["--legacy-compat"], work / "ui", {}, observe_family=observe_family,
+        profile=qualification.negotiation.PLATFORM_REFUSAL,
     ))["legacy"]
     if shutdown == "stdout-timeout":
         assert capture["closeTimedOut"] is True and capture["forced"] is False

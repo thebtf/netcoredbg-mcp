@@ -216,13 +216,33 @@ class Originals:
         require(encoded(row["origin"]) == encoded(self.origin), f"Foreign original member: {name}")
         return row["capture"]
 
+    def check_negotiation(self, record, side, profile, dialect):
+        work = replay.target_path(self.origin["candidateEntry"]).parents[1]
+        command = [self.origin[f"{side}Entry"]]
+        if side == "candidate":
+            command.append("--legacy-compat")
+        if profile == negotiation.ENCODING:
+            command.extend(("--project", str(work / "fixture")))
+        workspace = (work / f"linux-ui-{side}" if profile == negotiation.PLATFORM_REFUSAL
+                     else work / "run" / f"{side}-{profile}")
+        require(record.get("command") == command and record.get("startupCwd") == str(workspace),
+                f"{side} {profile} used a different installed registration or workspace")
+        negotiation.require_owned_lifetime(record, f"{side} {profile}", self.origin["platform"],
+                                           profile=profile, dialect=dialect)
+
     def paired_protocol(self, names, observer):
         def verify(*captures):
-            for side, capture in zip(runner.SIDES * (len(names) // 2), captures, strict=True):
+            for side, name, capture in zip(runner.SIDES * (len(names) // 2), names, captures, strict=True):
                 expected = self.origin[f"{side}Entry"]
-                dialects = "command" not in capture
-                records = capture.values() if dialects else (capture,)
-                for record in records:
+                profile = next((profile for profile in negotiation.PROFILES
+                                if name == f"raw/{side}-{profile}.json"), None)
+                dialects = profile is not None or "command" not in capture
+                records = capture.items() if dialects else ((None, capture),)
+                for dialect, record in records:
+                    require(isinstance(record, dict), f"Invalid original connection for {name}")
+                    if profile is not None:
+                        self.check_negotiation(record, side, profile, dialect)
+                        continue
                     command = record.get("command")
                     require(isinstance(command, list) and bool(command) and command[0] == expected,
                             f"{side} protocol capture used a different install")
@@ -243,12 +263,14 @@ class Originals:
                 "An observation needs distinct raw members")
         captures = [self.read(name) for name in names]
         for name, capture in zip(names, captures, strict=True):
-            if "command" not in capture:
-                continue
             side = "reference" if re.search(r"(?:^|/|-)reference(?:[.-])", name) else "candidate"
+            if "command" not in capture and name != f"raw/linux-ui-{side}.json":
+                continue
             command = capture["command"]
             require(isinstance(command, list) and bool(command) and command[0] == self.origin[f"{side}Entry"],
                     f"Original {name} ran a different {side} install")
+            if name == f"raw/linux-ui-{side}.json":
+                self.check_negotiation(capture, side, negotiation.PLATFORM_REFUSAL, "legacy")
         request, reference, actual = observer(*captures)
         require(all(isinstance(value, dict) and value for value in (request, reference, actual)),
                 "The observer must return the request, reference and actual evidence")
@@ -292,8 +314,7 @@ def console_child_count():
     return stdio_spawns + mux_spawns
 
 
-def capture_console(output, candidate, reference, *, expected_source, adapter, additional_children, diagnostics,
-                    observe_family):
+def capture_console(output, candidate, reference, *, expected_source, adapter, additional_children, diagnostics):
     """Collect the fixed protocol observations from the admitted installed pair."""
     job = candidate.job
     work = pair.owned_scratch(runner.SCRATCH_LABEL, job.platform, job.run, job.attempt) / "work"
@@ -313,7 +334,7 @@ def capture_console(output, candidate, reference, *, expected_source, adapter, a
         retain_original(output, name, candidate, reference, capture)
 
     (diagnostics / "raw").mkdir(parents=True)
-    runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, diagnostics, retain, observe_family)
+    runner.capture_console_observers(job.platform, sides, adapter, TESTS.parent, work, diagnostics, retain)
 
 
 def prompt_sites(reply, catalog):

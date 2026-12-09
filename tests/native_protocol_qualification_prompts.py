@@ -28,7 +28,7 @@ def child_count(platform):
     return len(runner.SIDES) * len((DEBUG, EXCEPTION)) + desktop.child_count(platform)
 
 
-def capture(checkout, work, output, candidate, reference, adapter, diagnostics, observe_family):
+def capture(checkout, work, output, candidate, reference, adapter, diagnostics):
     from . import native_protocol_qualification_desktop as desktop
 
     retain = partial(qualification.retain_original, output)
@@ -53,7 +53,7 @@ def capture(checkout, work, output, candidate, reference, adapter, diagnostics, 
                 released_prompt=side == "reference", prompt_stale_example=journey == EXCEPTION,
             ))
             record(member(side, journey), original)
-    desktop.capture(checkout, work, diagnostics, candidate, reference, adapter, record, observe_family)
+    desktop.capture(checkout, work, diagnostics, candidate, reference, adapter, record)
 
 
 def binding(wire_member, anchor, **extra):

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import copy
 import json
-from contextlib import nullcontext
 
 import pytest
 
@@ -240,12 +239,14 @@ def test_full_job_reports_the_breakpoint_wire_alongside_existing_resources(
         work.mkdir(parents=True)
         return {"source": str(work / "Program.cs"), "breakpointLine": 19, "sources": {}}
 
-    def family():
-        return {"kind": "child-subreaper", "observerPid": 100, "waitStatus": "ECHILD"}
+    def forbid_parent_observer():
+        pytest.fail("the runner entered a kernel observer that would also own direct and mux peers")
 
-    async def negotiate(*args, observe_family):
-        assert observe_family is family
-        return [{}, {}]
+    def negotiate(profile, peer, argv, workspace, adapter, retain, **kwargs):
+        assert profile == "negotiation" and workspace == scratch / "work/negotiation" / peer.parent.name
+        records = {"legacy": {}, "modern": {}}
+        retain(records)
+        return records
 
     async def capture(peer, argv, project, workspace, env, stderr, evidence, prepared, *, breakpoints_only, **kwargs):
         label = peer.parent.name
@@ -311,8 +312,8 @@ def test_full_job_reports_the_breakpoint_wire_alongside_existing_resources(
     monkeypatch.setattr(runner, "install_reference", install)
     monkeypatch.setattr(runner.subprocess, "check_output", lambda *args, **kwargs: "3.12")
     monkeypatch.setattr(runner.active_stage, "prepare", prepare)
-    monkeypatch.setattr(runner, "consumer_family", lambda: nullcontext(family))
-    monkeypatch.setattr(runner.negotiation, "capture", negotiate)
+    monkeypatch.setattr(runner, "consumer_family", forbid_parent_observer, raising=False)
+    monkeypatch.setattr(runner.negotiation, "capture_installed", negotiate, raising=False)
     monkeypatch.setattr(runner, "capture", capture)
     monkeypatch.setattr(runner, "capture_mux", lambda *args: {"staged": {}, "sides": mux})
     monkeypatch.setattr(runner.content, "compare", lambda *args: report)
@@ -445,7 +446,7 @@ def test_formal_capture_reports_original_execution_start_failure(tmp_path, monke
     monkeypatch.setattr(runner.execution, "capture", execution)
     with pytest.raises(ValueError, match="candidate: OSError: could not spawn"):
         runner.capture_console_observers("linux-x64", sides, tmp_path / "adapter", tmp_path, work,
-                                         tmp_path / "diagnostics", lambda *args: None, lambda: {})
+                                         tmp_path / "diagnostics", lambda *args: None)
 
 
 def test_the_admitted_child_bound_is_the_number_of_peers_this_run_starts():
