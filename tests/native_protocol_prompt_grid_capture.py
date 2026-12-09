@@ -124,7 +124,8 @@ async def capture_grid(source_sha, paths, workspace, output, proof):
     await capture_side("candidate", "wpf", paths, workspace, output, proof, CELL, journey=journey,
                        tools=TOOLS, after_stop=after_stop, literal_prompt_grid=True)
     result = replay(load(output / f"{label}-wire.json"), [load(path) for path in sample_paths.values()],
-                    load(output / f"{label}-processes.json"), load(retirement_path), program, oracle)
+                    load(output / f"{label}-processes.json"), load(retirement_path),
+                    program, oracle, program_sha=sha256(program))
     save(output / f"{label}-replay.json", result)
     require(result["observedHit"] == "direct-provider-cell-text",
             "the literal grid did not exercise the passive text hit")

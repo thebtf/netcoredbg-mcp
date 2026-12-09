@@ -14,7 +14,7 @@ from .native_physical_click_consumer import SIGNATURE
 from .native_pointer_witness_check import delta
 from .native_protocol_prompt_exception import console_text
 from .native_provider_evidence import exact_json, original_tool_pairs
-from .native_replacement_verify import require, sha256
+from .native_replacement_verify import require
 from .native_window_discovery_consumer import Call, require_fresh_pair, state
 from .native_window_read_pair import drained
 
@@ -92,7 +92,7 @@ def _in_inventory(process, identity):
                for item in process["inventory"])
 
 
-def replay(frames, samples, processes, retirement, program, oracle_dir):
+def replay(frames, samples, processes, retirement, program, oracle_dir, *, program_sha):
     """Validate original artifacts only. This observer never starts a product or sends input."""
     raw = [(frame["direction"], json.loads(frame["text"])) for frame in frames]
     render, = [message for direction, message in raw if direction == "sent" and message.get("method") == "prompts/get"]
@@ -137,11 +137,10 @@ def replay(frames, samples, processes, retirement, program, oracle_dir):
     own = [sample["observation"] for sample in samples]
     bound = state(own[0], required=("main",))
     identity = bound["pid"], bound["started"], bound["windows"]["main"]["hwnd"]
-    digest = sha256(program)
     for sample, observation in zip(samples, own, strict=True):
         current = state(observation, required=("main",))
         require(all(current[key] == bound[key] for key in ("pid", "started", "windows")) and identity[1].isdigit()
-                and observation["rejections"] == [] and sample["programSha256"] == digest,
+                and observation["rejections"] == [] and sample["programSha256"] == program_sha,
                 "the original WPF receiver, its sampled command, or its bytes changed")
     foreign = [sample["decoy"] for sample in samples]
     for before, after in zip(foreign, foreign[1:]):

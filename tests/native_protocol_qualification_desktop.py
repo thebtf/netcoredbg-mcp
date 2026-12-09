@@ -17,6 +17,7 @@ from . import native_protocol_prompt_open as literal_open
 from . import native_protocol_qualification as qualification
 from .native_lifecycle_launch import payload, refusal_of
 from .native_protocol_prompt_examples import ordered_exchanges
+from .native_protocol_replay import target_path
 from .native_provider_evidence import original_tool_pairs
 from .native_replacement_verify import load, require
 from .native_window_discovery_consumer import Call
@@ -25,6 +26,8 @@ from .native_window_read_pair import drained
 GUI = "prompt:debug-gui"
 VISUAL = "prompt:debug-visual"
 LINUX = "negotiated-ui-absence-or-refusal"
+RECEIVER = "raw/windows-receiver.json"
+RECEIVER_LIMIT = 4 * 1024 * 1024
 GRID = "grid"
 OPEN = "file-picker"
 DRAG = "drag"
@@ -121,6 +124,11 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
     host = candidate.executable
     bridge = host.parent / "bridge/FlaUIBridge.exe"
     paths = fixture, host, bridge, adapter, runtime
+    with fixture.open("rb") as stream:
+        dll = stream.read(RECEIVER_LIMIT + 1)
+    require(0 < len(dll) <= RECEIVER_LIMIT, "Invalid shared Windows receiver size")
+    fixture_sha = hashlib.sha256(dll).hexdigest()
+    record(RECEIVER, {"program": str(fixture), "dllBase64": base64.b64encode(dll).decode("ascii")})
 
     base = output / "windows"
     base.mkdir()
@@ -139,7 +147,7 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
     dest = base / "open"
     dest.mkdir()
     stamp = {**candidate.header, "scope": "qualification", "requestedProfiles": ["primary"],
-             "requestedReferenceFrameworks": [], "fixtureSha256": pair.sha256(fixture)}
+             "requestedReferenceFrameworks": [], "fixtureSha256": fixture_sha}
     pair.save(dest / "identity.json", stamp)
     asyncio.run(literal_open.capture_open(candidate.job.source, paths, stage / "open", dest, {}))
     label = "wpf-candidate"
@@ -179,6 +187,8 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
                                    "frames": load(dest / "frames.json"), "exchanges": []})
     record(receiver_member(ANNOTATED), {"samples": load(dest / "captures.json"), "cleanup": cleanup,
                                        "hdPng": base64.b64encode((dest / "button-index-hd.png").read_bytes()).decode("ascii")})
+    require(pair.sha256(fixture) == fixture_sha,
+            "The shared Windows receiver changed after capture")
 
 
 def tool_refusal(reply):
@@ -196,8 +206,8 @@ def tool_refusal(reply):
 
 def platform_refusal(connection):
     negotiation.require_clean_pagination_eof(connection)
-    require("observationError" not in connection and connection["remainingChildren"] == [],
-            "Linux UI observation did not drain")
+    negotiation.require_owned_lifetime(connection, "Linux UI observation")
+    require("observationError" not in connection, "Linux UI observation did not finish")
     rows = list(ordered_exchanges(connection["frames"]))
     require(rows[0]["response"]["result"]["protocolVersion"] == runner.PROTOCOL,
             "The platform observation did not negotiate released stdio")
@@ -258,15 +268,28 @@ def linux_replay(reference, candidate, *, profile):
     }
 
 
-def replay_grid(wire, witness):
+def receiver_digest(original, program):
+    require(original["program"] == program and target_path(program).is_absolute(),
+            "The Windows replay launched a different receiver fixture")
+    encoded = original["dllBase64"]
+    require(isinstance(encoded, str) and len(encoded) <= 4 * ((RECEIVER_LIMIT + 2) // 3),
+            "Oversized shared Windows receiver original")
+    dll = base64.b64decode(encoded, validate=True)
+    require(0 < len(dll) <= RECEIVER_LIMIT, "Invalid shared Windows receiver original size")
+    return hashlib.sha256(dll).hexdigest()
+
+
+def replay_grid(wire, witness, fixture):
+    program = witness["program"]
     request, expected, actual = qualification.replay_grid(
-        wire, witness["samples"], witness["processes"], witness["retirement"], program=Path(witness["program"]),
-        oracle_dir=Path(witness["oracle"]), wire_member=wire_member(GRID),
+        wire, witness["samples"], witness["processes"], witness["retirement"],
+        program=target_path(program), oracle_dir=target_path(witness["oracle"]),
+        program_sha=receiver_digest(fixture, program), wire_member=wire_member(GRID),
     )
     return request, expected, {**actual, "promptProfile": GUI}
 
 
-def replay_open(wire, witness):
+def replay_open(wire, witness, fixture):
     from .native_protocol_qualification_job import ROUTE
 
     frames, images = wire["frames"], witness["images"]
@@ -275,7 +298,8 @@ def replay_open(wire, witness):
                if row["request"]["params"]["name"] == "start_debug"]
     result = literal_open.replay_capture(
         frames, witness["samples"], witness["processes"], witness["cleanup"], launch, witness["stamp"],
-        witness["stamp"]["fixtureSha256"], **images, route={**ROUTE, "NCD043_PLATFORM": "windows-x64"},
+        receiver_digest(fixture, launch["program"]), **images,
+        route={**ROUTE, "NCD043_PLATFORM": "windows-x64"},
     )
     from .native_protocol_qualification_prompts import binding
 
@@ -423,5 +447,8 @@ def observers(platform):
             (GUI, GUI), (VISUAL, VISUAL), (f"debug-gui/{LINUX}", GUI),
         )}
     effects = {GRID: replay_grid, OPEN: replay_open, DRAG: replay_drag, MODIFIERS: replay_modifiers, ANNOTATED: replay_annotated}
-    cells = {cell: ((wire_member(cell), receiver_member(cell)), observer) for cell, observer in effects.items()}
+    cells = {}
+    for cell, observer in effects.items():
+        names = (wire_member(cell), receiver_member(cell))
+        cells[cell] = ((*names, RECEIVER) if cell in (GRID, OPEN) else names, observer)
     return {GUI: cells[GRID], VISUAL: cells[ANNOTATED], **{f"debug-gui/{cell}": value for cell, value in cells.items()}}

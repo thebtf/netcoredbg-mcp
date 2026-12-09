@@ -319,6 +319,13 @@ def pagination_exchanges(frames, modern):
     return MODERN if modern else PROTOCOL, pages
 
 
+def require_owned_lifetime(record, label):
+    require(type(record.get("peerPid")) is int and record["peerPid"] > 0
+            and type(record.get("peerBirth")) in (int, float) and record["peerBirth"] > 0
+            and record.get("remainingChildren") == [] and "ownershipError" not in record,
+            f"{label} did not prove its original owned lifetime drained")
+
+
 def require_clean_pagination_eof(record):
     close = record.get("afterClose") or {}
     require(close.get("stdoutEof") is True and close.get("exitCode") == 0 and close.get("bytes") == 0
@@ -538,8 +545,11 @@ async def capture(peer, arguments, workspace, env, *, encoding_fixture=None, roo
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
                 limit=4 * 1024 * 1024, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             wire = NotificationWire(proc)
-            result: dict = {"frames": wire.frames, "command": [str(peer), *arguments],
-                            "startupCwd": str(workspace), "peerPid": proc.pid}
+            result: dict = {
+                "frames": wire.frames, "exchanges": wire.exchanges,
+                "command": [str(peer), *arguments], "startupCwd": str(workspace),
+                "peerPid": proc.pid,
+            }
             owner = None
             observed = []
             try:

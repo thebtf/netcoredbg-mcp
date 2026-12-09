@@ -13,7 +13,7 @@ from . import native_protocol_negotiation as negotiation
 from . import native_protocol_prompt_console as console
 from . import native_protocol_subscriptions as subscriptions
 from .native_inspection_oracle import read_journal
-from .native_replacement_verify import require
+from .native_replacement_verify import encoded, require
 
 
 def target_path(value):
@@ -247,7 +247,7 @@ def update_frames(frames, uri):
 
 
 def active_resource(reference, candidate, *, uri):
-    def observe(record, _):
+    def observe(record):
         frames, calls, original = live_stage(record)
         slug = uri.rsplit("/", 1)[1]
         subscribe, repeat, unsubscribe = [command(calls[label], method, {"uri": uri}) for label, method in (
@@ -299,9 +299,18 @@ def active_resource(reference, candidate, *, uri):
                 f"{uri} did not deliver a live update and remain quiet after the drain")
         observed = [quiet, subscribe, repeat, calls["start"], breakpoint, *live, moving, unsubscribe, drain, calls["stop"], retired]
         observed.sort(key=lambda row: active.window(frames, row)[0])
-        return evidence(observed, updates, record["eof"], target=original["identity"], retirement=original["cleanup"])
+        request, actual = evidence(observed, updates, record["eof"],
+                                   target=original["identity"], retirement=original["cleanup"])
+        acknowledgments = tuple(encoded(row["response"]["result"])
+                                for row in (subscribe, repeat, unsubscribe))
+        update_params = {encoded(update["params"]) for update in actual["notifications"]}
+        return request, actual, acknowledgments, update_params
 
-    return paired(observe, reference, candidate)
+    left_request, left, left_acks, left_params = observe(reference)
+    right_request, right, right_acks, right_params = observe(candidate)
+    require(left_acks == right_acks, f"{uri} subscriber acknowledgments diverged from the wheel")
+    require(left_params == right_params, f"{uri} update parameters diverged from the wheel")
+    return {"reference": left_request, "candidate": right_request}, left, right
 
 
 def breakpoints(reference, candidate, live_reference, live_candidate):

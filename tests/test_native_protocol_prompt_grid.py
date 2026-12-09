@@ -1,10 +1,11 @@
 import asyncio
+import base64
 import json
 from copy import deepcopy
 
 import pytest
 
-from .native_protocol_prompt_grid import replay
+from .native_protocol_prompt_grid import replay as replay_grid
 from .native_protocol_prompt_grid_capture import GridOracle
 from .native_replacement_verify import sha256
 from .native_window_discovery_consumer import MARKER_ID, MARKER_TYPE, MARKERS, ROOT_ID, TITLES
@@ -25,6 +26,11 @@ ui_click(automation_id="CueDataGrid_Row_150")
 ```
 '''
 EPOCH = 621355968000000000
+
+
+def replay(frames, samples, processes, retirement, program, oracle):
+    return replay_grid(frames, samples, processes, retirement, program, oracle,
+                       program_sha=sha256(program))
 
 
 @pytest.fixture
@@ -138,6 +144,33 @@ def recorded_text_leaf(recorded_grid):
 
 def test_accepts_direct_passive_text_of_the_clicked_cell(recorded_text_leaf):
     assert replay(*recorded_text_leaf)["observedHit"] == "direct-provider-cell-text"
+
+
+@pytest.mark.parametrize("replaced", (False, True))
+def test_qualification_grid_replays_shared_original_without_runner_dll(
+    recorded_text_leaf, replaced,
+):
+    from . import native_protocol_qualification_desktop as desktop
+
+    frames, samples, processes, retirement, program, oracle = recorded_text_leaf
+    retained = program.read_bytes()
+    fixture = {"program": str(program),
+               "dllBase64": base64.b64encode(b"other" if replaced else retained).decode("ascii")}
+    witness = {"program": str(program), "oracle": str(oracle), "samples": samples,
+               "processes": processes, "retirement": retirement}
+    names, observe = desktop.observers("windows-x64")[f"debug-gui/{desktop.GRID}"]
+    captures = {
+        desktop.wire_member(desktop.GRID): {"frames": frames},
+        desktop.receiver_member(desktop.GRID): witness,
+        "raw/windows-receiver.json": fixture,
+    }
+    if replaced:
+        with pytest.raises(ValueError, match="receiver.*bytes changed"):
+            observe(*(captures[name] for name in names))
+    else:
+        program.unlink()
+        _, _, actual = observe(*(captures[name] for name in names))
+        assert actual["receiver"]["observedHit"] == "direct-provider-cell-text"
 
 
 @pytest.fixture

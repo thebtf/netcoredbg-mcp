@@ -1,5 +1,8 @@
+import asyncio
 import hashlib
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zipfile import ZipFile
 
 import pytest
@@ -15,8 +18,9 @@ def staged(tmp_path):
     bundle = tmp_path / "netcoredbg-mcp-native-windows-x64.zip"
     install = tmp_path / "install"
     host = install / "NetCoreDbg.Mcp.Stateless.exe"
+    names = (host.name, *qualification.package_members(job.platform), "bridge/FlaUIBridge.dll")
     with ZipFile(bundle, "x") as archive:
-        for name in (host.name, *qualification.package_members(job.platform)):
+        for name in names:
             path = install / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
@@ -46,6 +50,37 @@ def test_receipt_rejects_changed_installed_managed_bytes(staged):
     candidate.executable.with_suffix(".dll").write_bytes(b"different managed host")
     with pytest.raises(ValueError, match="Installed member differs from package: NetCoreDbg.Mcp.Stateless.dll"):
         candidate.verify()
+
+
+@pytest.mark.parametrize("extra", (False, True))
+def test_receipt_binds_files_outside_the_public_package_subset(staged, extra):
+    candidate, _, _ = staged
+    published = qualification.package_members(candidate.job.platform)
+    assert set(candidate.header["packageMembers"]) == set(published)
+    member = "bridge/Unexpected.dll" if extra else "bridge/FlaUIBridge.dll"
+    (candidate.executable.parent / member).write_bytes(b"substituted runtime payload")
+    with pytest.raises(ValueError, match="Installed member differs|Unexpected installed member"):
+        candidate.verify()
+
+
+def test_receipt_rejects_reference_entry_changed_after_capture(staged, monkeypatch):
+    candidate, reference, output = staged
+    monkeypatch.setattr(qualification, "WHEEL", reference.wheel.name)
+    reference.wheel.write_bytes(b"pinned wheel")
+    monkeypatch.setattr(qualification, "DIGEST", hashlib.sha256(b"pinned wheel").hexdigest())
+    reference.executable.parent.mkdir()
+    reference.executable.write_bytes(b"original entry")
+    save(output / "origin.json", qualification.qualification_origin(candidate, reference))
+    qualification.retain_original(output, "raw/reference-install.json", candidate, reference,
+                                  {"entrySha256": hashlib.sha256(b"original entry").hexdigest()})
+    reference.executable.write_bytes(b"substituted entry")
+    fixed = qualification.console_observers()
+    _, profiles = qualification.profile_catalog()
+    observers = dict.fromkeys(
+        qualification.runtime_requirements(candidate.job.platform, profiles) - fixed.keys(),
+    )
+    with pytest.raises(ValueError, match="reference entry changed"):
+        qualification.prepare_receipt(output, candidate, reference, observers, store=False)
 
 
 def test_receipt_rejects_case_aliased_package_member(staged):
@@ -319,7 +354,8 @@ def test_inventory_distinguishes_two_identical_calls_on_one_line():
 
 
 @pytest.mark.parametrize("success", (False, True))
-def test_linux_refusal_is_not_a_windows_effect(success):
+@pytest.mark.parametrize("ownership_defect", (None, "peerPid", "peerBirth", "ownershipError"))
+def test_linux_refusal_is_not_a_windows_effect(success, ownership_defect):
     from .native_protocol_qualification_desktop import WINDOWS_PROBES, platform_refusal
 
     frames = []
@@ -338,11 +374,204 @@ def test_linux_refusal_is_not_a_windows_effect(success):
         "success": True} if success else {"error": "No active debug session"}})
     exchange(5, "tools/call", state, idle)
     record = {"frames": frames, "remainingChildren": [], "forced": False,
+              "peerPid": 19, "peerBirth": 400.0,
               "afterClose": {"bytes": 0, "exitCode": 0, "stdoutEof": True}}
-    if success:
+    if ownership_defect:
+        if ownership_defect == "ownershipError":
+            record[ownership_defect] = "AccessDenied"
+        else:
+            del record[ownership_defect]
+        with pytest.raises(ValueError, match="original owned lifetime"):
+            platform_refusal(record)
+    elif success:
         with pytest.raises(ValueError, match="did not explicitly refuse"):
             platform_refusal(record)
     else:
         dispositions = platform_refusal(record)["dispositions"]
         assert dispositions[tool] == {"outcome": "refused-without-target", "requestId": 4, "reason": "No active debug session"}
         assert dispositions["ui_drag"] == {"outcome": "not-advertised"}
+
+
+def test_linux_prompt_capture_can_bind_actual_render_and_call(tmp_path, monkeypatch):
+    from . import native_protocol_qualification_desktop as desktop
+
+    env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+           "GITHUB_REPOSITORY": "thebtf/netcoredbg-mcp", "GITHUB_RUN_ID": "77",
+           "GITHUB_RUN_ATTEMPT": "1", "RUNNER_OS": "Linux", "RUNNER_TEMP": str(tmp_path)}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    work = tmp_path.resolve() / "ncd-043-content-linux-x64-77-1/work"
+    peer = work / "install/NetCoreDbg.Mcp.Stateless"
+    peer.parent.mkdir(parents=True)
+    peer.touch()
+
+    async def spawn(*args, **kwargs):
+        stdout = asyncio.StreamReader()
+        text = {"type": "text", "text": "get_debug_state()"}
+        prompt = {"messages": [{"role": "user", "content": text}]}
+        state = {"structuredContent": {"state": "idle", "data": {}}}
+        results = ({"protocolVersion": qualification.runner.PROTOCOL},
+                   prompt, prompt, {"tools": []}, state, state)
+        for ident, result in enumerate(results, 1):
+            stdout.feed_data(frame("received", id=ident, result=result)["text"].encode())
+        stdout.feed_eof()
+        stdin = SimpleNamespace(write=lambda _: None, drain=AsyncMock(), close=lambda: None)
+        return SimpleNamespace(pid=19, stdout=stdout, stdin=stdin, wait=AsyncMock(return_value=0))
+
+    monkeypatch.setattr(qualification.negotiation.asyncio, "create_subprocess_exec", spawn)
+    owner = SimpleNamespace(create_time=lambda: 400.0, children=lambda **_: [])
+    monkeypatch.setattr(qualification.negotiation.psutil, "Process", lambda _: owner)
+    capture = asyncio.run(qualification.negotiation.capture(
+        peer, ["--legacy-compat"], work / "ui", {}, legacy_probe=desktop.linux_probe,
+    ))["legacy"]
+    _, _, evidence = desktop.linux_replay(capture, capture, profile=desktop.GUI)
+    qualification.runner.verify_frames(capture, desktop.GUI)
+    use, = evidence["promptUses"]
+    for key, ident in (("renderId", 2), ("callId", 5)):
+        assert use[key] == ident
+        exchange, = [row for row in capture["exchanges"] if row["request"]["id"] == ident]
+        assert exchange["response"]["result"]
+
+
+def active_resource_record(uri, defect):
+    from . import native_protocol_active as active
+
+    frames, calls = [], {}
+    prepared = {"program": "/fixture/bin/NativePauseApp.dll", "buildProject": "/fixture/App.csproj",
+                "source": "/fixture/Program.cs", "breakpointLine": 2}
+    pid = 501
+
+    def ask(label, method, params, outcome):
+        ident = len(calls) + 1
+        sent = frame("sent", id=ident, method=method, params=params)
+        reply = frame("received", id=ident, **outcome)
+        frames.extend((sent, reply))
+        calls[label] = {"request": json.loads(sent["text"]), "response": json.loads(reply["text"])}
+
+    def tool(label, name, arguments):
+        ask(label, "tools/call", {"name": name, "arguments": arguments},
+            {"result": {"structuredContent": {"success": True}}})
+
+    def read(label, resource, value):
+        if value is None:
+            outcome = {"error": qualification.replay.mux.IDLE_THREADS_ERROR}
+        else:
+            text = value if isinstance(value, str) else json.dumps(value)
+            outcome = {"result": {"contents": [{"uri": resource, "text": text}]}}
+        ask(label, "resources/read", {"uri": resource}, outcome)
+
+    idle = {"state": "idle", "debuggeePid": None}
+    read("state-idle", active.STATE, idle)
+    read("threads-idle", active.THREADS, None)
+    read("output-idle", active.OUTPUT, "")
+    slug = uri.split("//")[1]
+    ask(f"subscribe-{slug}", "resources/subscribe", {"uri": uri}, {"result": {}})
+    ask(f"subscribe-{slug}-again", "resources/subscribe", {"uri": uri},
+        {"result": {"differentAck": True} if defect == "ack" else {}})
+    tool("start", "start_debug", {"program": prepared["program"], "cwd": "/fixture",
+                                  "pre_build": True, "build_project": prepared["buildProject"],
+                                  "build_configuration": "Debug"})
+    params = {"uri": uri, **({"unexpected": True} if defect == "params" else {})}
+    notice = frame("received", method="notifications/resources/updated", params=params)
+    frames.extend([notice] * (2 if defect == "count" else 1))
+    read("state-running", active.STATE, {"state": "running", "debuggeePid": pid})
+    read("output-ready", active.OUTPUT, active.READY)
+    tool("breakpoint", "add_breakpoint",
+         {"file": prepared["source"], "line": prepared["breakpointLine"]})
+    read("state-breakpoint", active.STATE,
+         {"state": "stopped", "stopReason": "breakpoint", "debuggeePid": pid, "currentThreadId": 7})
+    threads = [{"id": 7, "name": "Main Thread"}]
+    read("threads-live", active.THREADS, threads)
+    read("output-live", active.OUTPUT, f"{active.HEARTBEAT}20")
+    tool("continue", "continue_execution", {})
+    read("output-heartbeat", active.OUTPUT, f"{active.HEARTBEAT}40")
+    read("threads-heartbeat", active.THREADS, threads)
+    ask(f"unsubscribe-{slug}", "resources/unsubscribe", {"uri": uri}, {"result": {}})
+    ask("drain", "ping", {}, {"result": {}})
+    tool("stop", "stop_debug", {})
+    read("state-idle-after", active.STATE, idle)
+    read("threads-idle-after", active.THREADS, None)
+    read("output-idle-after", active.OUTPUT, "")
+    ask("barrier", "ping", {}, {"result": {}})
+    eof = {"natural": True, "forced": False, "exit_code": 0,
+           "remaining_observed_processes": 0, "stdout_residue": ""}
+    settled = {label: label for label in ("state-running", "state-breakpoint", "state-idle-after",
+                                          "output-ready", "output-heartbeat")}
+    return {"frames": frames, "eof": eof, "children": {"unnamedPids": []},
+            "active": {"prepared": prepared, "settled": settled, "calls": calls,
+                       "identity": {"pid": pid, "createTime": 40.0},
+                       "cleanup": {"pid": pid, "terminated": True}}}
+
+
+@pytest.mark.parametrize("uri", ("debug://state", "debug://output", "debug://threads"))
+@pytest.mark.parametrize("defect", ("ack", "params", "count"))
+def test_subscribed_resource_requires_same_wire_contract_not_delivery_count(uri, defect):
+    reference, candidate = active_resource_record(uri, None), active_resource_record(uri, defect)
+    if defect == "count":
+        _, left, right = qualification.replay.active_resource(reference, candidate, uri=uri)
+        assert len(left["notifications"]) == 1 and len(right["notifications"]) == 2
+    else:
+        with pytest.raises(ValueError, match="diverged from the wheel"):
+            qualification.replay.active_resource(reference, candidate, uri=uri)
+
+
+@pytest.mark.parametrize("over_budget", (False, True))
+def test_receipt_budgets_total_referenced_trace_bytes_before_writing(
+    staged, monkeypatch, over_budget,
+):
+    candidate, reference, output = staged
+    payload = b"pinned wheel and entry fixture"
+    digest = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(qualification, "WHEEL", reference.wheel.name)
+    monkeypatch.setattr(qualification, "DIGEST", digest)
+    reference.wheel.write_bytes(payload)
+    reference.executable.parent.mkdir()
+    reference.executable.write_bytes(payload)
+    save(output / "origin.json", qualification.qualification_origin(candidate, reference))
+    rendered, _ = capture_now()
+    raw = {"reference-install": {"entrySha256": digest}, "reference": {"capture": rendered},
+           "candidate": {"capture": rendered},
+           "admission": {**candidate.header,
+                         "ownedChildren": qualification.console_child_count() + 1},
+           "stock-input": {"adapter": str(reference.wheel), "sha256": digest}}
+    for name, value in raw.items():
+        qualification.retain_original(output, f"raw/{name}.json", candidate, reference, value)
+
+    profile = "resource:debug://state"
+    required = {*qualification.PROTOCOL, "prompt:debug-mistakes", profile}
+    monkeypatch.setattr(qualification, "profile_catalog", lambda: ({}, {profile: None}))
+    monkeypatch.setattr(qualification, "runtime_requirements", lambda *_: required)
+    monkeypatch.setattr(qualification, "console_observers", lambda: {})
+    monkeypatch.setattr(qualification, "renders",
+                        lambda *_: {profile: {"reference": {}, "candidate": {}}})
+    monkeypatch.setattr(qualification, "require_stale_uses", lambda _: None)
+
+    def replay(*_):
+        return {"request": {"method": "ping"}, "reference": {"reply": {}},
+                "actual": {"reply": {}, "promptUses": []}, "originals": {}}
+
+    monkeypatch.setattr(qualification.Originals, "replay", replay)
+    observers = dict.fromkeys(required, ())
+    writes = {}
+
+    def save_derived(path, value):
+        writes[path.relative_to(output).as_posix()] = qualification.encoded(value) + b"\n"
+
+    monkeypatch.setattr(qualification.pair, "save", save_derived)
+    receipt, members = qualification.prepare_receipt(
+        output, candidate, reference, observers, store=True,
+    )
+    profiles = json.loads(writes["profiles.json"])["rows"]
+    trace_names = {row["source"] for row in (*profiles, *receipt["cases"])}
+    assert all(members[name] == hashlib.sha256(writes[name]).hexdigest() for name in trace_names)
+    trace_bytes = sum(len(writes[name]) for name in trace_names)
+    assert max(map(len, writes.values())) < trace_bytes < sum(map(len, writes.values()))
+    writes.clear()
+    monkeypatch.setattr(qualification, "TRACE_TOTAL_LIMIT", trace_bytes - int(over_budget))
+    if over_budget:
+        with pytest.raises(ValueError, match="Total qualification traces exceed verifier limit"):
+            qualification.prepare_receipt(output, candidate, reference, observers, store=True)
+        assert writes == {}
+    else:
+        qualification.prepare_receipt(output, candidate, reference, observers, store=True)
+        assert trace_names <= writes.keys()

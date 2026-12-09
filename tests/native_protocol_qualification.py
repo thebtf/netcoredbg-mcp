@@ -10,7 +10,7 @@ import re
 import stat
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from zipfile import ZipFile, ZipInfo
 
 from . import native_installed_pair as pair
@@ -34,6 +34,7 @@ PROTOCOL = (
 )
 GUI = ("grid", "file-picker", "persistent-modifiers", "annotated-click", "drag")
 TRACE_LIMIT = 4 * 1024 * 1024
+TRACE_TOTAL_LIMIT = 64 * 1024 * 1024
 
 
 def sha(value, length=64):
@@ -96,18 +97,43 @@ class CandidateInstall:
                 and package.is_absolute() and executable.is_absolute() and executable.parent != package.parent,
                 "Expected the package and its separate installed candidate")
         require(not executable.is_symlink() and not package.is_symlink(), "Candidate inputs cannot be links")
-        members = {}
+        reported = package_members(job.platform)
+        linux_exec = (host, *pair.LINUX_HELPERS) if job.platform == "linux-x64" else ()
+        required = {host, *reported, *linux_exec}
+        digests = {}
         with ZipFile(package) as bundle:
-            for name in (host, *package_members(job.platform)):
+            members = bundle.infolist()
+            require(len({info.filename.casefold() for info in members}) == len(members),
+                    "Duplicate or ambiguous archive member")
+            names = {info.filename for info in members}
+            require(required <= names,
+                    f"Missing required archive members: {sorted(required - names)}")
+            for info in members:
+                name, mode = info.filename, info.external_attr >> 16
+                path = PurePosixPath(name)
+                require(path.as_posix() == name and not path.is_absolute()
+                        and ".." not in path.parts and "\\" not in name and ":" not in name
+                        and not info.is_dir() and stat.S_IFMT(mode) in (0, stat.S_IFREG)
+                        and 0 <= info.file_size <= 256 * 1024 * 1024
+                        and (name not in required or info.file_size > 0)
+                        and (name not in linux_exec or mode & 0o111),
+                        f"Invalid archive member: {name}")
                 installed = executable.parent / name
                 require(installed.resolve() == installed and installed.is_file(), f"Missing installed member: {name}")
-                linux_exec = job.platform == "linux-x64" and name in (host, "netcoredbg-adapter-stdout")
-                info = read_member(bundle, name, 256 * 1024 * 1024, execute=linux_exec)
+                if job.platform == "linux-x64":
+                    require(installed.stat().st_mode & 0o111 == mode & 0o111,
+                            f"Installed execute bits differ from package: {name}")
                 with bundle.open(info) as stream:
                     digest = pair.stream_sha256(stream)
                 require(pair.sha256(installed) == digest, f"Installed member differs from package: {name}")
-                members[name] = digest
-        return cls(job, package, executable, pair.sha256(package), members.pop(host), tuple(members.items()))
+                if name in required:
+                    digests[name] = digest
+            for installed in executable.parent.rglob("*"):
+                name = installed.relative_to(executable.parent).as_posix()
+                require(installed.resolve() == installed and (installed.is_dir() or name in names),
+                        f"Unexpected installed member: {name}")
+        return cls(job, package, executable, pair.sha256(package), digests[host],
+                   tuple((name, digests[name]) for name in reported))
 
     @property
     def header(self):
@@ -126,7 +152,12 @@ class ReleasedWheel:
     def verify(self):
         require(self.wheel.name == WHEEL and pair.sha256(self.wheel) == DIGEST and self.executable.is_file(),
                 "Expected the separately installed pinned reference wheel")
-        require(self.executable.is_absolute(), "The reference entry point must be absolute")
+        require(self.executable.is_absolute()
+                and self.executable.resolve(strict=True) == self.executable,
+                "The reference entry point must be absolute and unlinked")
+
+    def entry_digest(self):
+        return pair.sha256(self.executable)
 
 
 def profile_catalog():
@@ -201,10 +232,7 @@ class Originals:
                         len(tail) == 2 and tail[0] == "--project" and replay.target_path(tail[1]).is_absolute())),
                         f"{side} used a different installed MCP entry mode")
                     if dialects:
-                        require(type(record.get("peerPid")) is int and record["peerPid"] > 0
-                                and type(record.get("peerBirth")) in (int, float) and record["peerBirth"] > 0
-                                and record.get("remainingChildren") == [] and "ownershipError" not in record,
-                                f"{side} negotiation did not prove its original owned lifetime drained")
+                        negotiation.require_owned_lifetime(record, f"{side} negotiation")
             return observer(*captures)
 
         return self.replay(names, verify)
@@ -246,6 +274,8 @@ def begin_qualification(directory, candidate, reference, *, expected_source, own
     reference.verify()
     pair.save(directory / "origin.json", qualification_origin(candidate, reference))
     retain_original(directory, "raw/admission.json", candidate, reference, admission)
+    retain_original(directory, "raw/reference-install.json", candidate, reference,
+                    {"entrySha256": reference.entry_digest()})
 
 
 def retain_original(directory, name, candidate, reference, capture):
@@ -579,9 +609,11 @@ def replay_roots_fallback(reference, candidate):
     return requests, evidence["reference"], evidence["candidate"]
 
 
-def replay_grid(candidate, samples, processes, retirement, *, program, oracle_dir, wire_member):
+def replay_grid(candidate, samples, processes, retirement, *,
+                program, oracle_dir, program_sha, wire_member):
     frames = candidate["frames"]
-    result = grid.replay(frames, samples, processes, retirement, program, oracle_dir)
+    result = grid.replay(frames, samples, processes, retirement, program, oracle_dir,
+                         program_sha=program_sha)
     require(result["observedHit"] == "direct-provider-cell-text", "Grid example missed the passive provider cell")
     pairs = original_tool_pairs(frames)
     exchanges = [pairs[step["toolRequestId"]] for step in result["bindings"]]
@@ -647,6 +679,9 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
     require(not reference.executable.is_relative_to(candidate.executable.parent),
             "The reference and candidate must use different installs")
     originals = Originals(output, candidate, reference)
+    reference_install = originals.read("raw/reference-install.json")
+    require(reference_install == {"entrySha256": reference.entry_digest()},
+            "The installed reference entry changed after capture")
     render_paths = ("raw/reference.json", "raw/candidate.json")
     expected_entries = {side: originals.origin[f"{side}Entry"] for side in ("reference", "candidate")}
     left, right = (originals.read(name) for name in render_paths)
@@ -709,20 +744,28 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
         documents[location] = {**candidate.header, "records": [record]}
         return {**row, "status": "PRODUCT_WORKS", "source": location}
 
-    documents["profiles.json"] = {**candidate.header, "rows": [emit(key, (key,)) for key in profiles]}
+    profile_rows = [emit(key, (key,)) for key in profiles]
+    documents["profiles.json"] = {**candidate.header, "rows": profile_rows}
     gui = tuple(key for key in sorted(required) if key.startswith("debug-gui/"))
     cases = [emit(CASES[0], PROTOCOL), emit(CASES[1], (*profiles, *gui))]
     receipt = {**candidate.header, "artifact": candidate.job.artifact, "coverage": coverage,
                "ownedCleanup": True, "cases": cases}
     documents["qualification.json"] = receipt
+    traces = {row["source"] for row in (*profile_rows, *cases)}
+    trace_bytes = 0
+    members = dict(originals.members)
     for name, value in documents.items():
-        require(len(encoded(value)) + 1 <= TRACE_LIMIT, f"Qualification member exceeds verifier limit: {name}")
+        payload = encoded(value) + b"\n"
+        size = len(payload)
+        require(size <= TRACE_LIMIT, f"Qualification member exceeds verifier limit: {name}")
+        if name in traces:
+            trace_bytes += size
+        members[name] = hashlib.sha256(payload).hexdigest()
+    require(trace_bytes <= TRACE_TOTAL_LIMIT, "Total qualification traces exceed verifier limit")
     if store:
         for name, value in documents.items():
             pair.save(output / name, value)
-    return receipt, {**originals.members, **{
-        name: hashlib.sha256(encoded(value) + b"\n").hexdigest() for name, value in documents.items()
-    }}
+    return receipt, members
 
 
 def check_uploaded_members(evidence, evidence_sha, members):
