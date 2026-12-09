@@ -197,6 +197,96 @@ public sealed class NativeHeldModifiersTests
         finally { foreground = true; }
     }
 
+    [Fact]
+    public async Task BoundWindow_RefusesAcquisitionUntilRetainedHelperRetires()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var packets = new List<(ushort, bool)>();
+        var owner = Start(() => true, _ => false, (key, up) => packets.Add((key, up)));
+        Assert.Null(Acquire(owner, [LeftCtrl], () => true));
+        await using var registry = SeedRegistry(owner, out var scope);
+        var assembly = Contract.Assembly;
+        var bindingType = assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", true)!;
+        var identityType = assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneTargetIdentity", true)!;
+        var adapter = TestOutputPathResolver.ResolveProcess(RepositoryLayout.ControlledAdapterDirectory, "ControlledDapAdapter");
+        Assert.Empty(adapter.Arguments);
+        var target = Activator.CreateInstance(identityType, [1, "controlled-target", adapter.Command, new string('0', 64), null, null])!;
+        await using var binding = (IAsyncDisposable)bindingType.GetConstructor(Instance, [typeof(string), typeof(string), typeof(string), typeof(bool)])!
+            .Invoke(["held-session", adapter.Command, null, false]);
+        const long hwnd = 123;
+        var window = JsonNode.Parse("""{"hwnd":"123","runtimeId":[42,123]}""")!.AsObject();
+        var initial = scope.GetType().GetField("InitialStateWindow", Instance)!;
+        initial.SetValue(scope, Activator.CreateInstance(initial.FieldType, [target, window, true]));
+        scope.GetType().GetField("Window", Instance)!.SetValue(scope, window);
+        scope.GetType().GetField("WindowExplicitlySelected", Instance)!.SetValue(scope, true);
+
+        var releaseDrain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task HoldDrain(Task drained)
+        {
+            await drained;
+            await releaseDrain.Task;
+        }
+        var ui = bindingType.GetField("_uiInvoke", Instance)!.GetValue(binding)!;
+        var uiType = ui.GetType();
+        uiType.GetField("_drainCompletion", Instance)!.SetValue(ui, (Func<Task, Task>)HoldDrain);
+        var retainedField = uiType.GetField("_pendingCleanup", Instance)!;
+        var drainsField = uiType.GetField("_pendingDrains", Instance)!;
+        var route = registry.GetType().GetMethod("CallHeldModifiersAsync", Instance)!;
+        async Task<JsonElement> Call(string tool, ushort[]? keys)
+        {
+            var reply = await (Task<CallToolResult>)route.Invoke(registry,
+                [tool, keys, "running", scope, binding, false, (Func<bool>)(() => true), CancellationToken.None])!;
+            return reply.StructuredContent!.Value;
+        }
+        static string[] Modifiers(JsonElement reply) => reply.GetProperty("data").GetProperty("modifiers").EnumerateArray()
+            .Select(modifier => modifier.GetString()!).ToArray();
+
+        using var cancel = new CancellationTokenSource();
+        var observation = (Task<JsonObject>)uiType.GetMethod("ObserveAsync", Instance)!.Invoke(ui,
+            [adapter.Command, target, hwnd, 1, 1, (Func<bool>)(() => { cancel.Cancel(); return true; }), cancel.Token])!;
+        try
+        {
+            var observed = await observation.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal("UI_DISCOVERY_CLEANUP_UNCONFIRMED", (string?)observed["code"]);
+            var retained = retainedField.GetValue(ui)!;
+            var helper = (Process)retained.GetType().GetProperty("Process")!.GetValue(retained)!;
+            var handle = helper.SafeHandle;
+            var drains = (Task)drainsField.GetValue(ui)!;
+            Assert.True(helper.HasExited);
+            Assert.False(drains.IsCompleted);
+
+            Assert.Equal(new[] { "ctrl" }, Modifiers(await Call("ui_get_held_modifiers", null)));
+            Assert.Equal(new[] { "ctrl" }, Modifiers(await Call("ui_hold_modifiers", [])));
+            Assert.Equal(new[] { "ctrl" }, Modifiers(await Call("ui_release_modifiers", [])));
+            Assert.True((await Call("ui_release_modifiers", null)).TryGetProperty("error", out _));
+            Assert.Equal(new[] { (LeftCtrl, false) }, packets);
+
+            var refused = await Call("ui_hold_modifiers", [LeftShift]);
+            Assert.Equal(new[] { (LeftCtrl, false) }, packets);
+            Assert.Equal(new[] { "ctrl" }, Modifiers(await Call("ui_get_held_modifiers", null)));
+            Assert.True(refused.TryGetProperty("error", out _));
+
+            releaseDrain.SetResult();
+            await drains.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(new[] { "ctrl" }, Modifiers(await Call("ui_get_held_modifiers", null)));
+            Assert.Equal(new[] { "ctrl" }, Modifiers(await Call("ui_hold_modifiers", [])));
+            Assert.Equal(new[] { "ctrl" }, Modifiers(await Call("ui_release_modifiers", [])));
+            Assert.False(handle.IsClosed);
+
+            Assert.Equal(new[] { "ctrl", "shift" }, Modifiers(await Call("ui_hold_modifiers", [LeftShift])));
+            Assert.True(handle.IsClosed);
+            Assert.Empty(Modifiers(await Call("ui_release_modifiers", null)));
+            Assert.Equal(new[] { (LeftCtrl, false), (LeftShift, false), (LeftShift, true), (LeftCtrl, true) }, packets);
+        }
+        finally
+        {
+            releaseDrain.TrySetResult();
+            await observation.WaitAsync(TimeSpan.FromSeconds(15));
+            await ((Task)drainsField.GetValue(ui)!).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     [Theory]
     [InlineData(false, false, true)]
     [InlineData(true, true, true)]
