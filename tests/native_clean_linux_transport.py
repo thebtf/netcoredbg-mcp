@@ -40,10 +40,10 @@ printf '%s\n' "$packages"
 if printf '%s\n' "$packages" | grep -E '^installed[[:space:]]+(python[0-9]|libpython|pypy)'; then
     exit 1
 fi
-paths=$(find /usr /opt/installed /home -xdev \( -type f -o -type l \) \
+paths=$(find /opt/installed /tmp -xdev \( -type f -o -type l \) \
     \( -name python -o -name 'python[0-9]*' -o -name 'libpython*.so*' -o -name 'pypy*' \) -print)
 if test -n "$paths"; then printf '%s\n' "$paths"; exit 1; fi
-printf '\nGuest runtime inventory: no Python package, executable, or shared library found.\n'
+printf '\nNo Python on PATH, in the package database, or in the guest mounts.\n'
 '''
 
 
@@ -169,6 +169,41 @@ def evidence(container, remote, local):
     return result.stdout
 
 
+def inventory_archive(source):
+    entries = 0
+    candidates = []
+    with tarfile.open(fileobj=source, mode="r|", bufsize=65536) as filesystem:
+        for entry in filesystem:
+            entries += 1
+            if not (entry.isfile() or entry.issym() or entry.islnk()):
+                continue
+            name = PurePosixPath(entry.name).name
+            if INTERPRETER.fullmatch(name) or re.fullmatch(r"libpython.*\.so(?:\..*)?", name):
+                candidates.append(entry.name)
+    if not entries:
+        raise ValueError("Guest filesystem export was empty")
+    return {"entries": entries, "pythonCandidates": candidates}
+
+
+def inventory_filesystem(container, output):
+    # The daemon can enumerate private home directories without changing the guest user's rights.
+    # Docker excludes mounted content here; the running guest scans its mounts separately.
+    with subprocess.Popen(["docker", "export", container], stdout=subprocess.PIPE) as export:
+        try:
+            with export.stdout as source:
+                found = inventory_archive(source)
+                while source.read(65536):
+                    pass  # Drain tar padding before checking the export process status.
+            if export.wait(timeout=15) != 0:
+                raise ValueError("Guest filesystem export failed")
+        finally:
+            if export.poll() is None:
+                export.kill()
+    (output / "rootfs-inventory.json").write_text(json.dumps(found, indent=2), encoding="utf-8")
+    if found["pythonCandidates"]:
+        raise ValueError("The guest root filesystem contains a Python candidate")
+
+
 def run(archive, image, base_image, output):
     output.mkdir(parents=True, exist_ok=True)
     label = f"netcoredbg-mcp.ncd-050.run={os.environ.get('GITHUB_RUN_ID', uuid.uuid4().hex)}"
@@ -209,6 +244,7 @@ def run(archive, image, base_image, output):
                 inventory.stdout + inventory.stderr, encoding="utf-8",
             )
             inventory.check_returncode()
+            inventory_filesystem(container, output)
             control = docker("exec", container, *traced(
                 "/bin/sh", "/tmp/python.exec", "-c", 'exec "$1" --version',
                 "control", PYTHON_CONTROL,

@@ -1,3 +1,5 @@
+import io
+import tarfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -6,6 +8,7 @@ from tests.native_clean_linux_transport import (
     GUEST_HOST,
     InterpreterAttemptError,
     install,
+    inventory_archive,
     verify_exec,
 )
 
@@ -22,6 +25,21 @@ class CleanLinuxTransportTests(TestCase):
             with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
                 install(package, root)
             self.assertEqual(list(root.iterdir()), [package])
+
+    def test_root_inventory_includes_an_interpreter_in_a_private_home(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w') as tar:
+            home = tarfile.TarInfo('home/app')
+            home.type = tarfile.DIRTYPE
+            home.mode = 0o700
+            home.uid = 1654
+            tar.addfile(home)
+            interpreter = tarfile.TarInfo('home/app/python3.12')
+            interpreter.mode = 0o700
+            tar.addfile(interpreter)
+            tar.addfile(tarfile.TarInfo('home/app/python-config.txt'))
+        archive.seek(0)
+        self.assertEqual(inventory_archive(archive)['pythonCandidates'], ['home/app/python3.12'])
 
     def test_native_exit_in_its_traced_process_is_accepted(self):
         verify_exec(START + EXIT, GUEST_HOST)
