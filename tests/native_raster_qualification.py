@@ -384,7 +384,12 @@ def publish(checkout, project, target, config="Debug", *properties):
                  checkout, pair.BUILD_TIMEOUT)
 
 
-def capture_journeys(work, output, files, identity, display):
+def capture_journeys(work, output, files, identity, display, *, lease=None):
+    def run(operation, *args, **kwargs):
+        if lease is None:
+            return asyncio.run(operation(*args, **kwargs))
+        return asyncio.run(lease.capture(operation, *args, **kwargs))
+
     plans = {"candidate": {}, "reference": {}}
     native, bridge, adapter, fixture = (files[name] for name in ("host", "bridge", "adapter", "fixture"))
     controlled = files["controlled"]
@@ -403,15 +408,15 @@ def capture_journeys(work, output, files, identity, display):
 
     if display is not None:
         # The wheel virtualizes coordinates at non-unit DPI; compare on the measured 96-DPI primary.
-        asyncio.run(observe(files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
-                            output / "reference/core", identity, reference=True, display=PRIMARY_DISPLAY, runtime=runtime))
+        run(observe, files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
+            output / "reference/core", identity, reference=True, display=PRIMARY_DISPLAY, runtime=runtime)
         confirm("reference", "core", REFERENCE_CORE)
-        asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
-                            identity, display=display, runtime=runtime))
+        run(observe, native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
+            identity, display=display, runtime=runtime)
         confirm("candidate", "core", CANDIDATE_CORE)
 
-    asyncio.run(observe(native, controlled, adapter, fixture, work / "candidate-affinity",
-                        output / "candidate/affinity", identity, controlled=True, runtime=runtime))
+    run(observe, native, controlled, adapter, fixture, work / "candidate-affinity",
+        output / "candidate/affinity", identity, controlled=True, runtime=runtime)
     confirm("candidate", "affinity", REMAINING["affinity"])
 
     for journey, supplied_bridge, compositor in (
@@ -429,19 +434,19 @@ def capture_journeys(work, output, files, identity, display):
         if runtime is not None:
             args.peer_environment = private_environment(args.root, native, adapter, None, runtime)
             pair.require_no_python(args.peer_environment)
-        summary = asyncio.run(stock_observer.qualify(args))
+        summary = run(stock_observer.qualify, args)
         pair.save(directory / "summary.json", {**identity, **summary, "controlledTransport": compositor is None})
         confirm("candidate", journey, REMAINING[journey])
     pair.save(output / "journeys.json", plans)
 
 
 def capture_prepared_raster(prepared: PreparedPair, debugger: Path, output: Path, *,
-                            controlled: Path, calibration: Path, displays) -> dict:
+                            controlled: Path, calibration: Path, lease) -> dict:
     """Replay one installed pair, with original frames and pixels under output/raw.
 
     Require prepared fixtures 'wpf' (ProviderAttachFixture) and 'calibration'
     (WpfSmokeApp), a staged stock debugger and TypedBitBltFallbackBridgeHost.exe
-    with its companion assemblies. `displays` is the live controller's native pair.
+    with its companion assemblies. `lease` holds the live controller's native pair.
     """
     stamp = {key: prepared.boundary[key] for key in (
         "card", "platform", "sourceSha", "runnerImage", "runId", "attempt", "jobId",
@@ -456,6 +461,7 @@ def capture_prepared_raster(prepared: PreparedPair, debugger: Path, output: Path
     scratch = prepared.scratch
     output = output.resolve()
     require(output != scratch and output.is_relative_to(scratch), "raster evidence outside run scratch")
+    displays = lease.pair
     display = prepared_display(displays)
     primary, members = prepared.primary, prepared.identity["members"]
     attached = attachment_identity(primary.root, members)
@@ -518,7 +524,7 @@ def capture_prepared_raster(prepared: PreparedPair, debugger: Path, output: Path
     work.mkdir()
     pair.save(raw / "identity.json", identity)
     pair.save(raw / "displays.json", list(displays))
-    capture_journeys(work, raw, files, identity, display)
+    capture_journeys(work, raw, files, identity, display, lease=lease)
     return replay_prepared_raster(output, identity, displays)
 
 

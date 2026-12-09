@@ -1,7 +1,9 @@
 """Exercise the display handoff and retirement with data only, without starting PowerShell."""
 
+import asyncio
 import json
 import subprocess
+import time
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -120,7 +122,8 @@ class DataController:
 
     def start(self, *_args, **_kwargs):
         write_json(
-            self.root / "ready.json", {"identity": self.ready_identity, "pair": observed_pair()}
+            self.root / "ready.json",
+            {"identity": self.ready_identity, "pair": observed_pair(), "deadline": time.monotonic() + 500},
         )
         return self
 
@@ -192,13 +195,14 @@ def test_foreign_readiness_is_never_yielded(hosted_data):
 
 
 @pytest.mark.parametrize(
-    "corruption", ["layout", "live-layout", "publisher", "device", "identity", "process", "timeout"]
+    "corruption", ["layout", "live-layout", "monitor", "publisher", "device", "identity", "process", "timeout"]
 )
 def test_context_cannot_complete_without_owned_restoration(hosted_data, corruption):
     prepared, output, controller = hosted_data
     mutations = {
         "layout": lambda trace: trace["after"].extend(observed_pair()[1:]),
         "live-layout": lambda trace: trace["lifetime"]["afterRelease"][1].update(Dpi=144),
+        "monitor": lambda trace: trace["lifetime"]["afterRelease"][1].update(Monitor=77),
         "publisher": lambda trace: trace["publisher"].update(presentAfter=True),
         "device": lambda trace: trace["pnp"].update(instanceId=r"ROOT\MttVDD\foreign"),
         "identity": lambda trace: trace["lifetime"]["identity"].update(controllerPid="999"),
@@ -213,6 +217,40 @@ def test_context_cannot_complete_without_owned_restoration(hosted_data, corrupti
         with display.live_display(prepared, output) as active:
             assert active.pair == tuple(observed_pair())
     assert active.trace.read_bytes() == (controller.root / active.trace.name).read_bytes()
+
+
+def test_expiring_display_cancels_capture_before_aborting_the_lease(hosted_data, monkeypatch):
+    prepared, output, controller = hosted_data
+    entered = []
+
+    async def cell():
+        entered.append("capture")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            assert not (controller.root / "release.json").exists()
+            entered.append("cleanup")
+
+    with pytest.raises(TimeoutError):
+        with display.live_display(prepared, output) as active:
+            start = active.deadline - display._CLEANUP_RESERVE_SECONDS - 0.02
+            monkeypatch.setattr(display, "time", SimpleNamespace(monotonic=lambda: start))
+            asyncio.run(active.capture(cell))
+    assert entered == ["capture", "cleanup"]
+    assert controller.release == {"identity": IDENTITY, "state": "aborted"}
+
+
+def test_display_never_starts_a_cell_without_its_cleanup_budget(hosted_data, monkeypatch):
+    prepared, output, controller = hosted_data
+    monkeypatch.setattr(display, "_CLEANUP_RESERVE_SECONDS", 501)
+
+    async def cell():
+        pytest.fail("capture started without time for its cleanup")
+
+    with pytest.raises(TimeoutError, match="no time for another capture"):
+        with display.live_display(prepared, output) as active:
+            asyncio.run(active.capture(cell))
+    assert controller.release == {"identity": IDENTITY, "state": "aborted"}
 
 
 def test_foreign_output_and_reused_session_do_not_overwrite_evidence(hosted_data, tmp_path):

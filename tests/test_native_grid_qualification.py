@@ -95,7 +95,7 @@ def test_column_profile_cannot_be_covered_by_a_row_only_action():
 
 @pytest.mark.parametrize("kind", ["open", "save"])
 @pytest.mark.parametrize("outcome", ["preserved", "wrong-prefilled-path", "refused-without-effect",
-                                     "wrong-recipient", "wrong-file", "unknown"])
+                                     "wrong-recipient", "closed-decoy", "wrong-file", "unknown"])
 def test_released_dialog_requires_current_observed_effect(kind, outcome):
     from .native_file_dialog_consumer import FILES, released_submission
 
@@ -121,9 +121,11 @@ def test_released_dialog_requires_current_observed_effect(kind, outcome):
         body = {"error": error}
     elif outcome == "wrong-recipient":
         foreign_after["fileOkCount"] = 1
+    elif outcome == "closed-decoy":
+        foreign_after.update(phase="closed", dialogVisible=False, dialogDestroyed=True)
     args = {"path": path, **({"accept_button": "Save"} if kind == "save" else {})}
     answer = Call("ui_file_dialog", args, {"id": 6}, {"result": {"structuredContent": body}})
-    if outcome in ("wrong-recipient", "wrong-file", "unknown"):
+    if outcome in ("wrong-recipient", "closed-decoy", "wrong-file", "unknown"):
         with pytest.raises(ValueError):
             released_submission(kind, answer, before, after, foreign, foreign_after)
     else:
@@ -168,7 +170,10 @@ def test_same_action_for_a_different_logical_row_is_not_a_counterpart():
 
 
 @pytest.mark.parametrize("cleanup", [None, "forced"])
-def test_prepared_capture_does_not_launch_another_cell_without_natural_cleanup(tmp_path, monkeypatch, cleanup):
+@pytest.mark.parametrize("startup_failed", [False, True])
+def test_prepared_capture_does_not_launch_another_cell_without_natural_cleanup(
+    tmp_path, monkeypatch, cleanup, startup_failed,
+):
     import asyncio
 
     from . import native_grid_qualification as grid
@@ -180,10 +185,16 @@ def test_prepared_capture_does_not_launch_another_cell_without_natural_cleanup(t
         if cleanup:
             retired = {"pid": 1, "exit_code": 0, "forced": False, "remaining_observed_processes": 0}
             save(output / f"{framework}-{side}-processes.json", {"peer": retired, "decoy": {**retired, "forced": True}})
+        if startup_failed:
+            raise RuntimeError("fixture launch failed")
 
     monkeypatch.setattr(grid, "capture_side", failed_cleanup)
-    with pytest.raises(ValueError, match="cleanup unconfirmed"):
+    error = (pytest.raises(RuntimeError, match="fixture launch failed") if startup_failed
+             else pytest.raises(ValueError, match="cleanup unconfirmed"))
+    with error as failure:
         asyncio.run(grid.capture(tmp_path / "evidence", tmp_path / "work", {}, (), (), prepared=True))
+    if startup_failed:
+        assert "cleanup unconfirmed" in "\n".join(failure.value.__notes__)
     assert launched == ["reference"]
 
 

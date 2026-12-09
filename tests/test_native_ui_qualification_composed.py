@@ -23,7 +23,7 @@ def fixture():
                      'automationId': 'DiscoveryMainWindow', 'root': {'automationId': 'ScopedRoot'},
                      'marker': {'automationId': 'ScopedMarker', 'name': MARKERS['main'], 'controlType': 'Text'}}],
         'markers': [{'windowRole': 'main', 'automationId': 'ScopedMarker', 'name': MARKERS['main'], 'controlType': 'Text'}],
-        'composedCapture': {'hwnd': '333', 'marker': [200, 250], 'focused': True, 'packets': []},
+        'composedCapture': {'hwnd': '333', 'marker': [200, 250], 'focused': True, 'text': '', 'packets': []},
         'exitRequested': False, 'rejections': [], 'appliedActions': [composed.held.SAMPLE],
     }
 
@@ -162,7 +162,14 @@ def test_signed_release_rejects_a_different_hwnd_with_the_same_pid():
     with pytest.raises(ValueError, match='wrong receiving HWND'):
         composed.check_packets(before, after, [composed.held.CTRL_UP])
     packet['hwnd'] = '333'
+    packet['editorRecipient'] = False
+    with pytest.raises(ValueError, match='exact original editor'):
+        composed.check_packets(before, after, [composed.held.CTRL_UP])
+    packet['editorRecipient'] = True
     composed.check_packets(before, after, [composed.held.CTRL_UP])
+    after['fixture']['composedCapture']['text'] = 'unexpected text'
+    with pytest.raises(ValueError, match='changed application state'):
+        composed.check_packets(before, after, [composed.held.CTRL_UP])
 
 
 def test_decoy_child_focus_cannot_be_claimed_as_owned_focus():
@@ -244,9 +251,10 @@ def test_fallback_cell_replays_a_single_owned_lifetime_without_unsafe_capture(tm
     respond('get_debug_state', {}, {'data': {'debuggeePid': 55}})
     respond('ui_switch_window', {'name': TITLES['main']}, {'error': composed.SWITCH_REASON})
     observe('selected')
-    respond(composed.FIND, {**composed.EDITOR, 'control_type': 'Edit'},
-            {'data': {'name': 'Owned keyboard editor', 'automationId': composed.keys.EDITOR}})
-    respond(composed.FOCUS, {**composed.EDITOR, 'name': 'Owned keyboard editor', 'control_type': 'Edit'}, {'data': {'focused': True}})
+    editor_name = {'name': 'Owned keyboard editor', 'control_type': 'Edit'}
+    respond(composed.FIND, {**composed.EDITOR, **editor_name},
+            {'data': {'name': editor_name['name'], 'automationId': composed.keys.EDITOR}})
+    respond(composed.FOCUS, editor_name, {'data': {'focused': True}})
     observe('editor-focus')
     respond(composed.held.HOLD, composed.CHORD, {'error': modifier_refusal(composed.held.HOLD)})
     observe('ctrl-held')

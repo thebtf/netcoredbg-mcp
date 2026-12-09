@@ -145,7 +145,7 @@ internal sealed class DiscoveryScene
 
     private IntPtr ObserveComposedKey(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        _capture?.ObserveKey(hwnd, hwnd, message, wParam, lParam);
+        _capture?.ObserveKey(hwnd, hwnd, message, wParam, lParam, _captureEditor?.IsFocused is true);
         return IntPtr.Zero;
     }
 
@@ -475,7 +475,8 @@ internal sealed class DiscoveryScene
         {
             var bounds = _captureMarker.Bounds;
             var center = _captureMarker.PointToScreen(new Point(bounds.Width / 2, bounds.Height / 2));
-            observation["composedCapture"] = _capture.Snapshot(captureWindow.Handle, center.X, center.Y, _captureEditor!.IsFocused);
+            observation["composedCapture"] = _capture.Snapshot(captureWindow.Handle, center.X, center.Y,
+                _captureEditor!.IsFocused, _captureEditor.Text ?? string.Empty);
         }
         if (_patterns is not null) observation["patternControls"] = _patterns.Observe();
         if (_main is not null && _emptyReadMarker is not null)

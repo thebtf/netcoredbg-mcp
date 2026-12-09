@@ -52,20 +52,21 @@ def test_replay_binds_fallback_refusal_to_actual_request_receiver_and_cleanup(tm
                                    "PROVIDER_TEXT_FIELD_PROOF": "clipboard", "GITHUB_RUN_ID": "50",
                                    "GITHUB_RUN_ATTEMPT": "1", "PROVIDER_CLIPBOARD_SESSION": "2",
                                    "PROVIDER_CLIPBOARD_STATION": "WinSta0"}}
-    receiver = {"pid": 320, "processStartTicks": "63800", "hwnd": "4000", "sequence": 1,
+    receiver = {"pid": 320, "processStartTicks": "621355968100000000", "hwnd": "4000", "sequence": 1,
                 "target": "initial target", "sibling": "initial sibling", "keyEvents": 0,
                 "textInputEvents": 0, "siblingChanges": 0, "exiting": False}
     facts["receiver"] = {"session": 2, "sample": receiver, "image": stamp["runtime"]["path"]}
     rows.insert(2, {"ownedReceiver": facts["receiver"]})
     rows[:0] = [{"initialize": {"protocolVersion": "2025-11-25"}},
                 {"schemas": list(provider_schemas("native", True).items())}]
-    rows.append({"exitedReceiver": {"pid": 320, "birth": "63800"}})
+    rows.append({"exitedReceiver": {"pid": 320, "birth": "621355968100000000"}})
     identifier = 3
     for i, row in enumerate(rows):
         if row.get("method") == "tools/call":
             row["requestId"] = rows[i + 1]["requestId"] = identifier
             identifier += 1
         if "clipboard_witness" in row:
+            row["birth"] = receiver["processStartTicks"]
             row["receiver"] = {**receiver, "sequence": row["sequence"], "clipboard": row["clipboard_witness"]}
     processes = {"newDirectChildren": [], "waits": [], "observed": [
         {"pid": 320, "image": stamp["runtime"]["path"], "birth": 10},
@@ -99,9 +100,43 @@ def test_replay_binds_fallback_refusal_to_actual_request_receiver_and_cleanup(tm
         replay()
     sample["keyEvents"] = 0
 
+    processes["observed"][0]["birth"] = 20
+    inventory = stage / f"{key}-processes.json"
+    inventory.write_text(json.dumps(processes), encoding="utf-8")
+    with pytest.raises(ValueError, match="launch receiver not owned"):
+        replay()
+    processes["observed"][0]["birth"] = 10
+    inventory.write_text(json.dumps(processes), encoding="utf-8")
+
     rows[-1]["exitedReceiver"]["pid"] += 1
     with pytest.raises(ValueError, match="missing launched receiver exit"):
         replay()
+
+
+@pytest.mark.parametrize("defect", [None, "missing", "foreign", "alternate-operation"])
+def test_maintained_attach_replays_confirmed_retirement_with_the_original_write_refusal(defect):
+    from .native_provider_fields import FIELD, MODE
+    from .native_ui_text_clipboard_qualification import _require_passive_detach
+
+    lifetime = {"retired": {"pid": 320, "exiting": False},
+                "closed": {"pid": 320, "exiting": False}}
+    tail = [
+        {"method": "tools/call", "name": "ui_text", "requestId": 11,
+         "arguments": {**FIELD, **MODE, "text": "after stop"}},
+        {"name": "ui_text", "requestId": 11},
+        {"retiredReceiver": lifetime["retired"]}, {"postCloseReceiver": lifetime["closed"]},
+    ]
+    if defect == "missing":
+        tail = tail[2:]
+    elif defect == "foreign":
+        tail[-1] = {"postCloseReceiver": {"pid": 321, "exiting": False}}
+    elif defect == "alternate-operation":
+        tail[0]["name"] = tail[1]["name"] = "ui_read_text"
+    if defect:
+        with pytest.raises(ValueError, match="missing original passive detach"):
+            _require_passive_detach(tail, "writes", "maintained-primary-attach", lifetime)
+    else:
+        _require_passive_detach(tail, "writes", "maintained-primary-attach", lifetime)
 
 
 def test_staged_maintained_modules_match_the_pinned_write_effect(tmp_path):

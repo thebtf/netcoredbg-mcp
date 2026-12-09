@@ -127,7 +127,7 @@ internal sealed class DiscoveryScene
             };
             root.Controls.Add(_captureEditor);
             root.Controls.Add(_captureMarker);
-            var keys = new ComposedKeyFilter(window, _capture);
+            var keys = new ComposedKeyFilter(window, _captureEditor, _capture);
             Application.AddMessageFilter(keys);
             window.FormClosed += (_, _) => Application.RemoveMessageFilter(keys);
         }
@@ -143,12 +143,13 @@ internal sealed class DiscoveryScene
         return window;
     }
 
-    private sealed class ComposedKeyFilter(Form window, ComposedCapture capture) : IMessageFilter
+    private sealed class ComposedKeyFilter(Form window, TextBox editor, ComposedCapture capture) : IMessageFilter
     {
         public bool PreFilterMessage(ref Message message)
         {
             if (window.IsHandleCreated)
-                capture.ObserveKey(window.Handle, message.HWnd, (uint)message.Msg, message.WParam, message.LParam);
+                capture.ObserveKey(window.Handle, message.HWnd, (uint)message.Msg, message.WParam, message.LParam,
+                    editor.IsHandleCreated && message.HWnd == editor.Handle);
             return false;
         }
     }
@@ -520,7 +521,8 @@ internal sealed class DiscoveryScene
         if (_capture is not null && _captureMarker is not null && _main is { Visible: true } captureWindow)
         {
             var center = _captureMarker.PointToScreen(new System.Drawing.Point(_captureMarker.Width / 2, _captureMarker.Height / 2));
-            observation["composedCapture"] = _capture.Snapshot(captureWindow.Handle, center.X, center.Y, _captureEditor!.Focused);
+            observation["composedCapture"] = _capture.Snapshot(captureWindow.Handle, center.X, center.Y,
+                _captureEditor!.Focused, _captureEditor.Text);
         }
         if (_patternSibling is not null && _siblingControls is not null)
             observation["patternSibling"] = new System.Text.Json.Nodes.JsonObject

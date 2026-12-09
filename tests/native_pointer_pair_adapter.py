@@ -110,7 +110,8 @@ def cell_name(stage, side):
     return f'released-{stage}' if side == 'reference' else stage
 
 
-async def capture(prepared, output, identity, stages, *, displays=None):
+async def capture(prepared, output, identity, stages, *, displays=None, lease=None):
+    run = capture_stage if lease is None else partial(lease.capture, capture_stage)
     for stage in stages:
         profile = 'fallback' if stage == 'fallback' else 'primary'
         for side in sides(stage):
@@ -119,8 +120,8 @@ async def capture(prepared, output, identity, stages, *, displays=None):
             paths = (Path(identity['fixture']), Path(current['entry']), bridge, Path(identity['stockDebugger']),
                      Path(identity['fixtureRuntime']))
             case, journey = stage_journey(stage, side, displays)
-            await capture_stage(output / 'pointer', prepared.work / 'pointer', identity, cell_name(stage, side),
-                                paths, journey, case, side=side, profile=profile)
+            await run(output / 'pointer', prepared.work / 'pointer', identity, cell_name(stage, side),
+                      paths, journey, case, side=side, profile=profile)
 
 
 def verified_display(output, stamp, info):

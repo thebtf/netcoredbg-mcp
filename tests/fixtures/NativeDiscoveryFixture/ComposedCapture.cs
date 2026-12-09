@@ -16,7 +16,7 @@ public sealed class ComposedCapture
 
     public static bool ProtectWindow(nint hwnd) => hwnd != 0 && SetWindowDisplayAffinity(hwnd, 0x11);
 
-    public void ObserveKey(nint root, nint recipient, uint message, nint key, nint flags)
+    public void ObserveKey(nint root, nint recipient, uint message, nint key, nint flags, bool editorRecipient)
     {
         if (message is not (0x100 or 0x101 or 0x104 or 0x105) || root == 0 || GetAncestor(recipient, 2) != root)
             return;
@@ -25,6 +25,7 @@ public sealed class ComposedCapture
         {
             ["hwnd"] = DiscoveryContract.HandleText(root),
             ["recipient"] = DiscoveryContract.HandleText(recipient),
+            ["editorRecipient"] = editorRecipient,
             ["vk"] = key.ToInt64(),
             ["scan"] = (bits >> 16) & 0xff,
             ["extended"] = (bits & (1L << 24)) != 0,
@@ -33,11 +34,12 @@ public sealed class ComposedCapture
         });
     }
 
-    public JsonObject Snapshot(nint hwnd, int x, int y, bool focused) => new()
+    public JsonObject Snapshot(nint hwnd, int x, int y, bool focused, string text) => new()
     {
         ["hwnd"] = DiscoveryContract.HandleText(hwnd),
         ["marker"] = new JsonArray(x, y),
         ["focused"] = focused,
+        ["text"] = text,
         ["packets"] = _packets.DeepClone(),
     };
 

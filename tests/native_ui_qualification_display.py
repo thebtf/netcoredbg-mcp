@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -19,6 +20,9 @@ from .native_ui_qualification_pair import PreparedPair, admitted_run
 _CONTROLLER = Path(__file__).resolve().with_name("Invoke-HostedDisplayTopology.ps1")
 _STARTUP_SECONDS = 150
 _RETIRE_SECONDS = 150
+_LEASE_SECONDS = 720
+# Pointer cleanup can spend 40 seconds each on the peer and decoy before restoration can begin.
+_CLEANUP_RESERVE_SECONDS = 100
 
 
 @dataclass(frozen=True)
@@ -27,9 +31,19 @@ class LiveDisplay:
 
     pair: tuple[dict, dict]
     trace: Path
+    controller: subprocess.Popen
+    deadline: float
+
+    async def capture(self, operation, *args, **kwargs):
+        require(self.controller.poll() is None, "display controller exited before capture")
+        remaining = self.deadline - time.monotonic() - _CLEANUP_RESERVE_SECONDS
+        if remaining <= 0:
+            raise TimeoutError("display lease has no time for another capture and its cleanup")
+        async with asyncio.timeout(remaining):
+            return await operation(*args, **kwargs)
 
 
-def _wait_for_pair(controller, ready: Path, identity: dict) -> list[dict]:
+def _wait_for_pair(controller, ready: Path, identity: dict) -> tuple[list[dict], float]:
     deadline = time.monotonic() + _STARTUP_SECONDS
     while time.monotonic() < deadline:
         require(controller.poll() is None, "display controller exited before readiness")
@@ -41,12 +55,15 @@ def _wait_for_pair(controller, ready: Path, identity: dict) -> list[dict]:
             message = json.loads(ready.read_bytes())
             require(
                 isinstance(message, dict)
-                and message.keys() == {"identity", "pair"}
+                and message.keys() == {"identity", "pair", "deadline"}
                 and message["identity"] == identity,
                 "foreign or malformed display readiness",
             )
+            expires = message["deadline"]
+            require(type(expires) in (int, float) and 0 < expires - time.monotonic() <= _LEASE_SECONDS,
+                    "invalid monotonic display deadline")
             pair = message["pair"]
-            _display_layout(pair)
+            _live_layout(pair)
             require(
                 len(pair) == 2 and pair[0]["Primary"] and not pair[1]["Primary"],
                 "expected one observed primary and one observed secondary display",
@@ -66,9 +83,17 @@ def _wait_for_pair(controller, ready: Path, identity: dict) -> list[dict]:
             require(
                 controller.poll() is None, "display controller exited before acquiring the pair"
             )
-            return pair
+            return pair, expires
         time.sleep(0.1)
     raise TimeoutError("display controller did not publish readiness before its deadline")
+
+
+def _live_layout(rows):
+    layout = _display_layout(rows)
+    require(all(type(row.get("Monitor")) is int and row["Monitor"] > 0 for row in rows),
+            "missing observed monitor handles")
+    require(len({row["Monitor"] for row in rows}) == len(rows), "duplicate observed monitor handles")
+    return {row["Name"]: (*layout[row["Name"]], row["Monitor"]) for row in rows}
 
 
 def _verify_retirement(trace: dict, identity: dict, active: dict, state: str) -> None:
@@ -101,12 +126,12 @@ def _verify_retirement(trace: dict, identity: dict, active: dict, state: str) ->
         "final display trace lost its descriptor admission",
     )
     require(
-        _display_layout(lifetime.get("pair")) == active
-        and _display_layout(trace.get("during")) == active
-        and _display_layout(lifetime.get("afterRelease")) == active,
+        _live_layout(lifetime.get("pair")) == active
+        and _live_layout(trace.get("during")) == active
+        and _live_layout(lifetime.get("afterRelease")) == active,
         "the live layout changed before release",
     )
-    baseline = {name: row for name, row in active.items() if row[0]}
+    baseline = {name: row[:-1] for name, row in active.items() if row[0]}
     require(
         _display_layout(trace.get("before")) == baseline
         and _display_layout(trace.get("after")) == baseline,
@@ -206,9 +231,9 @@ def live_display(prepared: PreparedPair, output: Path):
     identity.update(leaseId=lease, controllerPid=str(controller.pid), sha=boundary["sourceSha"])
     active = None
     try:
-        pair = _wait_for_pair(controller, root / "ready.json", identity)
-        active = _display_layout(pair)
-        yield LiveDisplay((pair[0], pair[1]), trace)
+        pair, expires = _wait_for_pair(controller, root / "ready.json", identity)
+        active = _live_layout(pair)
+        yield LiveDisplay((pair[0], pair[1]), trace, controller, expires)
     except BaseException as error:
         try:
             _retire(controller, root, trace, identity, "aborted", active)

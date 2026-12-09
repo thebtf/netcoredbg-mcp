@@ -156,11 +156,11 @@ def capture_families(prepared, debugger: Path, output: Path) -> dict:
     pointer_identity = pointer.capture_prepared_pointer_base(prepared, debugger, pointer_root)
     with display_controller.live_display(prepared, pointer_root) as display:
         pointer.capture_prepared_pointer_offset(
-            prepared, debugger, pointer_root, pointer_identity, display.pair
+            prepared, debugger, pointer_root, pointer_identity, display
         )
         raster_capture = raster.capture_prepared_raster(
             prepared, debugger, raster_root, controlled=scratch / CONTROLLED,
-            calibration=Path(prepared.fixtures["calibration"]["dll"]), displays=display.pair
+            calibration=Path(prepared.fixtures["calibration"]["dll"]), lease=display
         )
     restored = load(display.trace)
     pointer.capture_prepared_pointer_restored(prepared, debugger, pointer_root, pointer_identity)

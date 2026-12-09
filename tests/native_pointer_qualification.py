@@ -308,15 +308,15 @@ def capture_prepared_pointer_base(prepared, debugger, output):
     return identity
 
 
-def capture_prepared_pointer_offset(prepared, debugger, output, identity, monitor_rows):
+def capture_prepared_pointer_offset(prepared, debugger, output, identity, lease):
     """Capture the two offset clicks while PreparedPair and the display lease are open."""
     from .native_pointer_pair_adapter import OFFSET, capture, display_pair, inputs
 
     output, current = inputs(prepared, debugger, output)
     require(current == identity, 'prepared pointer inputs changed before the offset phase')
-    displays = display_pair(monitor_rows)
-    asyncio.run(capture(prepared, output, identity, OFFSET, displays=displays))
-    save(output / 'pointer' / 'offset-displays.json', list(monitor_rows))
+    displays = display_pair(lease.pair)
+    asyncio.run(capture(prepared, output, identity, OFFSET, displays=displays, lease=lease))
+    save(output / 'pointer' / 'offset-displays.json', list(lease.pair))
 
 
 def capture_prepared_pointer_restored(prepared, debugger, output, identity):

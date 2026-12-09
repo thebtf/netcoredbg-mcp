@@ -121,10 +121,9 @@ function Read-LiveDisplayRelease([string] $Json, $Identity)
     return $message.state
 }
 
-function Wait-LiveDisplayRelease
+function Wait-LiveDisplayRelease([long] $Deadline)
 {
-    $deadline = [Diagnostics.Stopwatch]::StartNew()
-    while ($deadline.Elapsed.TotalMinutes -lt 12)
+    while ([Diagnostics.Stopwatch]::GetTimestamp() -lt $Deadline)
     {
         if (Test-Path -LiteralPath $releasePath)
         {
@@ -644,9 +643,10 @@ function Find-ExtendedPair([object[]] $Inventory)
     }
 }
 
-function Get-LayoutKey([object[]] $Inventory)
+function Get-LayoutKey([object[]] $Inventory, [switch] $IncludeMonitor)
 {
     $fields = @('Name', 'Primary', 'Left', 'Top', 'Right', 'Bottom')
+    if ($IncludeMonitor) { $fields += 'Monitor' }
     if ($null -ne $evidence.before[0].Dpi)
     { $fields += 'Dpi'
     }
@@ -991,15 +991,17 @@ try
         $probeStatus = 'TOPOLOGY_ADMITTED'
         $evidence.lifetime.pair = $pair
         Invoke-Stage 'display.live' {
-            $ready = [ordered]@{ identity = $evidence.lifetime.identity; pair = $pair }
+            $frequency = [Diagnostics.Stopwatch]::Frequency
+            $leaseEnd = [Diagnostics.Stopwatch]::GetTimestamp() + 720L * $frequency
+            $ready = [ordered]@{ identity = $evidence.lifetime.identity; pair = $pair; deadline = $leaseEnd / $frequency }
             $ready | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$readyPath.pending" -Encoding utf8
             [IO.File]::Move("$readyPath.pending", $readyPath)
-            $evidence.lifetime.release = Wait-LiveDisplayRelease
+            $evidence.lifetime.release = Wait-LiveDisplayRelease $leaseEnd
             $afterRelease = @(Observe-Layout)
             $evidence.lifetime.afterRelease = $afterRelease
             $observedPair = @(Find-ExtendedPair $afterRelease)
             if ((Test-ObservedHiDpi $evidence.before[0] $observedPair $afterRelease.Count) -cne 'ADMITTED' -or
-                (Get-LayoutKey $afterRelease) -cne (Get-LayoutKey $evidence.during))
+                (Get-LayoutKey $afterRelease -IncludeMonitor) -cne (Get-LayoutKey $evidence.during -IncludeMonitor))
             { throw 'The owned live topology changed before the caller released it.' }
         }
         if ($evidence.lifetime.release -ceq 'aborted')

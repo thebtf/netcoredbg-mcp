@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ from .installed_python_reference import DIGEST, RELEASE
 from .installed_reference_consumer import PROTOCOL
 from .native_provider_clipboard import observation as observe_clipboard
 from .native_provider_clipboard import require_host_admission
-from .native_provider_fields import MAINTAINED, provider_schemas, run_cell
+from .native_provider_fields import FIELD, MAINTAINED, MODE, provider_schemas, run_cell
 from .native_provider_qualification import calls, clipboard, load, result_body, text
 from .native_provider_reads import compare_cell
 from .native_provider_reads import observation as observe_text
@@ -256,12 +257,28 @@ def _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, processe
     image = PureWindowsPath(owner["image"])
     fixture = PureWindowsPath(stamp["fixture"]["exe"])
     if lifecycle == "launch":
+        observed = [row for row in inventory
+                    if row["pid"] == pid and PureWindowsPath(row["image"]) == image]
+        birth = observed[0].get("birth") if len(observed) == 1 else None
+        ticks = int(owner["sample"]["processStartTicks"]) - 621355968000000000
         require(outcome["attached"] is None and image in (fixture, PureWindowsPath(stamp["runtime"]["path"]))
-                and any(row["pid"] == pid and PureWindowsPath(row["image"]) == image for row in inventory),
+                and type(birth) in (int, float) and math.isfinite(birth) and birth > 0
+                and abs(round(birth * 10_000_000) - ticks) <= math.ceil(2 * math.ulp(birth) * 10_000_000),
                 f"launch receiver not owned by installed peer: {key}")
     else:
         require(image == fixture and outcome["attached"] == {"pid": pid, "exitCode": 0}
                 and not any(row["pid"] == pid for row in inventory), f"external receiver did not exit cleanly after EOF: {key}")
+
+
+def _require_passive_detach(tail, stage, key, lifetime):
+    message = f"missing original passive detach and EOF witness: {key}"
+    if stage == "writes":
+        require(len(tail) == 4, message)
+        request, reply, *tail = tail
+        require(request.get("method") == "tools/call" and request.get("name") == "ui_text"
+                and request.get("arguments") == {**FIELD, **MODE, "text": "after stop"}
+                and reply.get("name") == "ui_text" and reply.get("requestId") == request.get("requestId"), message)
+    require(tail == [{"retiredReceiver": lifetime["retired"]}, {"postCloseReceiver": lifetime["closed"]}], message)
 
 
 def _replay_cell(raw, stage, key, lifecycle, side, profile, stamp, session):
@@ -280,8 +297,7 @@ def _replay_cell(raw, stage, key, lifecycle, side, profile, stamp, session):
     owner, first, stop = _replay_receiver(rows, facts, events, key, stage, lifecycle, stamp, session)
     _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, lifetime["processes"])
     if lifecycle == "attach":
-        require(rows[stop + 2:] == [{"retiredReceiver": lifetime["retired"]}, {"postCloseReceiver": lifetime["closed"]}],
-                f"missing original passive detach and EOF witness: {key}")
+        _require_passive_detach(rows[stop + 2:], stage, key, lifetime)
     else:
         tail = rows[-1].get("exitedReceiver")
         last = lifetime["clipboardFinal"] if stage == "clipboard" else next(reversed(events.values()))["after"]

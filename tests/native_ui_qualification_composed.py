@@ -103,6 +103,11 @@ def check_packets(before, after, expected):
                 'the signed Ctrl edge missed the exact original WPF editor')
         require(all(late[field] == early[field] for field in ('text', 'nextText', 'submenuInvocations', 'submenuOpen')),
                 'the held or refused action changed application state')
+    else:
+        require(all(packet.get('editorRecipient') is True for packet in packets),
+                'the signed Ctrl edge missed the exact original editor')
+        require(isinstance(early.get('text'), str) and late.get('text') == early['text'],
+                'the held or refused action changed application state')
 
 
 def check_decoy(owner, before, after):
@@ -218,7 +223,7 @@ class Live:
         tools, _, _ = await self.wire.catalog('tools/list', 'tools', 'name')
         return tools
 
-    async def observe(self, label, *, protect=False):
+    async def observe(self, label, *, protect=False, at_least=0):
         action = PROTECT if protect else held.SAMPLE
         seq = self.oracle.send(action)
         async with asyncio.timeout(8):
@@ -227,7 +232,9 @@ class Live:
                 if raw is not None and raw['seq'] == seq:
                     require(not raw['rejections'] and raw['appliedActions'][-1] == action, 'fixture command was refused')
                     key_state = raw.get('keyboard')
-                    if raw.get('composedCapture') and (key_state is None or key_state['sibling']['topology'] is not None):
+                    capture = raw.get('composedCapture')
+                    if (capture and (key_state is None or key_state['sibling']['topology'] is not None)
+                            and len((key_state if key_state is not None else capture)['packets']) >= at_least):
                         break
                 await asyncio.sleep(.025)
         _, other = await self.decoy.bracket()
@@ -308,7 +315,7 @@ class Replay:
             cursors.add(cursor)
             params = {'cursor': cursor}
 
-    async def observe(self, label, *, protect=False):
+    async def observe(self, label, *, protect=False, at_least=0):
         if self.next is None:
             raise ValueError(f'{label}: no next original request')
         next_id = self.next[0]['id']
@@ -320,7 +327,8 @@ class Replay:
         action = PROTECT if protect else held.SAMPLE
         report = target['fixture']
         require(report['seq'] == decoy['seq'] == decoy['sampledSeq'] == self.sequence and not report['rejections']
-                and report['appliedActions'][-1:] == [action], f'{label}: stale or refused independent sample')
+                and report['appliedActions'][-1:] == [action] and len(keyboard(target)['packets']) >= at_least,
+                f'{label}: stale or refused independent sample')
         return target, decoy
 
     def raster(self, _reply):
@@ -348,8 +356,8 @@ async def journey(channel, fixture, directory, framework, profile, side):
     bound = await channel.call('get_debug_state')
     require(not bound.error and bound.body.get('debuggeePid') == owner[0], 'the selected session does not own the fixture')
 
-    async def sample(label, *, physical=(), protected=False, protect=False):
-        receiver, decoy = await channel.observe(label, protect=protect)
+    async def sample(label, *, physical=(), protected=False, protect=False, at_least=0):
+        receiver, decoy = await channel.observe(label, protect=protect, at_least=at_least)
         sample_contract(initial, receiver, physical=physical, affinity=0x11 if protected else 0)
         check_decoy(owner, initial_decoy, decoy)
         return receiver
@@ -382,12 +390,13 @@ async def journey(channel, fixture, directory, framework, profile, side):
             require(keyboard(opened) == keyboard(before), 'bridge-less Enter changed the owned popup or effect history')
             current = opened
 
-    lookup = await channel.call(FIND, {**EDITOR, 'control_type': 'Edit'})
+    editor_name = {'name': 'Owned keyboard editor', 'control_type': 'Edit'}
+    lookup = await channel.call(FIND, {**EDITOR, **editor_name})
     require(not lookup.error and lookup.body.get('found', not primary) is True and
-            lookup.body.get('name') == 'Owned keyboard editor'
+            lookup.body.get('name') == editor_name['name']
             and lookup.body.get('automationId') == keys.EDITOR,
             'the selected window did not resolve the exact named editor')
-    focused = await channel.call(FOCUS, {**EDITOR, 'name': 'Owned keyboard editor', 'control_type': 'Edit'})
+    focused = await channel.call(FOCUS, editor_name)
     require(not focused.error and focused.body.get('focused') is True, 'the installed tool did not accept editor focus')
     focus = await sample('editor-focus')
     expect_focus(focus)
@@ -395,7 +404,8 @@ async def journey(channel, fixture, directory, framework, profile, side):
 
     hold = await channel.call(held.HOLD, CHORD)
     owed = held.CTRL if primary else ()
-    pressed = await sample('ctrl-held', physical=owed)
+    pressed = await sample('ctrl-held', physical=owed,
+                           at_least=len(keyboard(focus)['packets']) + int(primary))
     expect_focus(pressed)
     check_packets(focus, pressed, [held.CTRL_DOWN] if primary else [])
     if primary:
@@ -413,7 +423,7 @@ async def journey(channel, fixture, directory, framework, profile, side):
     ledger = await channel.call(held.GET)
     require(not ledger.error and ledger.body == {'modifiers': ['ctrl'] if primary else []}, 'refusal changed the owned modifier ledger')
     release = await channel.call(held.RELEASE, CHORD)
-    released = await sample('ctrl-released')
+    released = await sample('ctrl-released', at_least=len(keyboard(refused)['packets']) + int(primary))
     expect_focus(released)
     check_packets(refused, released, [held.CTRL_UP] if primary else [])
     if primary:
@@ -512,6 +522,7 @@ async def capture_cell(prepared, debugger, root, *, framework, profile, side, fi
             and (decoy_tail['pid'], decoy_tail['processStartTicks'], decoy_tail['handle']) ==
                 (other['pid'], other['processStartTicks'], other['handle'])
             and all(decoy_tail['events'][key] == other['events'][key] for key in ('key', 'mouse', 'invoke'))
+            and decoy_tail['childEvents'] == other['childEvents']
             and decoy_tail.get('keyboard', {}).get('packets') == other.get('keyboard', {}).get('packets'),
             'a foreign lifetime or input effect appeared during retirement')
     require(retired == {'receiverOwner': 0, 'decoyOwner': 0, 'pressed': [], 'files': {}},

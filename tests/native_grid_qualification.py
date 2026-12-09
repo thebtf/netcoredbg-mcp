@@ -437,6 +437,8 @@ def released_gestures(stage, frames, receiver, trace):
                 and len(downs) == 1 and downs[0]["row"] == target and downs[0]["cell"] is None
                 and downs[0]["button"] == "Left" and downs[0]["clickCount"] == 1,
                 "the released click did not prove the known row-only hit without a cell")
+        gesture.require_reply(reply, {"point": [packets[0]["screenX"], packets[0]["screenY"]],
+                                      "column": None}, native=False)
         gesture.require_selection_same(before, after)
         outcomes[action] = "row-only-hit-without-selection"
     return outcomes
@@ -772,12 +774,17 @@ async def capture(root, workspace, stamp, paths, reference_paths, *, prepared=Fa
                     elif stage in ("dialog", "closed"):
                         handler = partial(dialog.released_journey, closed=stage == "closed")
                 cleanup = output / f"wpf-{side}-processes.json"
+                message = f"{stage}/{side}: cleanup unconfirmed; no further fixture may start"
                 try:
                     await capture_side(side, "wpf", cell, workspace / f"{stage}-{side}", output, {}, journey=handler,
                                        tools=TOOLS, decoy_environment=decoy)
-                finally:
-                    require(cleanup.is_file() and drained(load(cleanup)),
-                            f"{stage}/{side}: cleanup unconfirmed; no further fixture may start")
+                except BaseException as error:
+                    try:
+                        require(cleanup.is_file() and drained(load(cleanup)), message)
+                    except (ValueError, OSError, KeyError, TypeError) as failure:
+                        error.add_note(f"{message}: {failure}")
+                    raise
+                require(cleanup.is_file() and drained(load(cleanup)), message)
         finally:
             if trace is not None:
                 save(output / "stale-range-evidence.json", trace)
