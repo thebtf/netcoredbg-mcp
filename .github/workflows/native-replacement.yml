@@ -76,6 +76,7 @@ run-name: >-
       inputs.card == 'NCD-040' && inputs.scope == 'values-buffer' && 'Native installed synthetic buffer / NCD-040' ||
       inputs.card == 'NCD-010' && inputs.scope == 'reference-attach' && 'Frozen POSIX reference attach / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'linux-arm64-attach' && 'Installed Linux ARM64 attach / NCD-010' ||
+      inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach' && 'Installed Darwin stock attach / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'darwin-clr-custody' && 'Darwin CLR endpoint custody / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-provision-choice' && 'POSIX debugger provisioning / NCD-010' ||
       inputs.card == 'NCD-010' && inputs.scope == 'posix-native-path' && 'Native POSIX setup PATH / NCD-010' ||
@@ -263,6 +264,7 @@ on:
             reference-attach,
             linux-arm64-attach,
             darwin-clr-custody,
+            darwin-stock-attach,
             posix-provision-choice,
             posix-native-path,
           ]
@@ -1541,6 +1543,52 @@ jobs:
         with:
           name: diagnostic-NCD-010-${{ inputs.scope }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ncd-010-${{ inputs.scope }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+  installed-darwin-stock-attach:
+    name: NCD-010 installed stock attach / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-010' && inputs.scope == 'darwin-stock-attach'
+    runs-on: ${{ fromJSON('{"macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-x64, macos-arm64]
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      ATTACH_PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Check Darwin process arguments without an adapter
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter FullyQualifiedName~DarwinClrAttachTargetTests
+      - name: Observe only the installed original-target Darwin attach and detach
+        run: python -m tests.native_darwin_stock_attach "$ATTACH_PLATFORM"
+      - name: Retain original MCP and receiver evidence without a qualification receipt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-010-darwin-stock-attach-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
           overwrite: false
 

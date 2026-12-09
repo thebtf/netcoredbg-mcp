@@ -871,7 +871,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
     }
 
     internal bool AttachMayHaveDispatched { get { lock (_cleanupGate) return _attachMayHaveDispatched; } }
-    internal bool AttachTargetExited => _linuxAttachTarget is { } linux
+    internal bool AttachTargetExited => _darwinAttachTarget is { } darwin ? darwin.IsExited : _linuxAttachTarget is { } linux
         ? linux.IsExited : _attachTarget is { } target && WindowsNativeSceneProcess.IsExited(target);
     internal Task? AttachOperation { get { lock (_cleanupGate) return _attachHandshake; } }
 
@@ -882,10 +882,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
 
     private async Task WaitForAttachTargetExitAsync(CancellationToken cancellationToken = default)
     {
-        if (_linuxAttachTarget is { } linux)
+        if (IsPosixPassiveAttach)
         {
             using var observation = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
-            while (!linux.IsExited)
+            while (!AttachTargetExited)
                 await observation.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -929,8 +929,9 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         }
         _ = await SendRequestAsync("setExceptionBreakpoints", new { filters = Array.Empty<string>() }, _requestTimeout, CancellationToken.None).ConfigureAwait(false);
         var stagedLinux = _linuxAttachTarget is not null;
-        if (stagedLinux && !_supportsConfigurationDone)
-            throw new InvalidDataException("The qualified Linux adapter did not advertise configurationDone.");
+        var stagedDarwin = _darwinAttachTarget is not null;
+        if (IsPosixPassiveAttach && !_supportsConfigurationDone)
+            throw new InvalidDataException($"The qualified {(stagedLinux ? "Linux" : "Darwin")} adapter did not advertise configurationDone.");
         var attach = await BeginRequestAsync("attach", new { processId = _attachProcessId, justMyCode = false },
             _requestTimeout, CancellationToken.None, onWriteStarted: () => AdmitFrame(canAttach: !stagedLinux)).ConfigureAwait(false);
         _attachFrameWritten = true;
@@ -938,12 +939,14 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         var replyLifetime = _attachReplyLifetime?.Token ?? CancellationToken.None;
         try
         {
+            if (stagedDarwin && !(await attach.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false)).Success)
+                throw new DapLaunchRefusedException();
             if (_supportsConfigurationDone)
             {
-                // Only configurationDone can connect the qualified Linux adapter to the target.
-                // On Windows attach already committed, so configuration settles that same exchange.
+                // Only configurationDone establishes target access on qualified Linux. Darwin requires fresh
+                // original-lifetime and FIFO observations at both writes, even after attach acknowledgement.
                 var configuration = await BeginRequestAsync("configurationDone", null, _requestTimeout,
-                    CancellationToken.None, onWriteStarted: stagedLinux ? () => AdmitFrame(canAttach: true) :
+                    CancellationToken.None, onWriteStarted: IsPosixPassiveAttach ? () => AdmitFrame(canAttach: true) :
                         () => _attachStreamUncertain = true).ConfigureAwait(false);
                 _attachStreamUncertain = false;
                 try
@@ -953,8 +956,8 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 }
                 finally { RemovePending(configuration); }
             }
-            var attachResponse = await attach.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false);
-            if (!attachResponse.Success) throw new DapLaunchRefusedException();
+            if (!stagedDarwin && !(await attach.Completion.Task.WaitAsync(replyLifetime).ConfigureAwait(false)).Success)
+                throw new DapLaunchRefusedException();
             if (!AttachTargetCurrent()) throw new InvalidOperationException("The requested process or its endpoints changed during attach.");
             lock (_stateGate)
             {
@@ -5364,7 +5367,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                 retainOwnership = true;
                 throw new LinuxLaunchCleanupUnconfirmedException(exception);
             }
-            catch (Exception exception) when (_linuxAttachTarget is not null)
+            catch (Exception exception) when (IsPosixPassiveAttach)
             {
                 retainOwnership = true;
                 throw new AttachResourceCleanupUnconfirmedException(exception);
@@ -5389,10 +5392,10 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     _processTreeOwnership?.Terminate();
                 }
             }
-            if (_passiveAdapterStage is not null || _linuxAttachPipes is not null)
+            if (_passiveAdapterStage is not null || _linuxAttachPipes is not null || _darwinAttachPipes is not null)
             {
                 var failure = HasExited()
-                    ? ReleaseExitedAttachResources(ref _passiveAdapterStage, ref _linuxAttachPipes)
+                    ? ReleaseExitedAttachResources(ref _passiveAdapterStage, ref _linuxAttachPipes, ref _darwinAttachPipes)
                     : new InvalidOperationException("The passive adapter exit is unconfirmed.");
                 if (failure is not null)
                 {
@@ -5612,7 +5615,7 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
                     var forcedRoot = WindowsProcessTreeOwnership.TryTerminateRoot(_process.SafeHandle);
                     return forcedRoot && _resourceEventObserver is not null;
                 }
-                _process.Kill(entireProcessTree: _linuxAttachTarget is null);
+                _process.Kill(entireProcessTree: !IsPosixPassiveAttach);
                 return false;
             }
         }

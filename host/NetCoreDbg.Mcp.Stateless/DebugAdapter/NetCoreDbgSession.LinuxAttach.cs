@@ -23,9 +23,13 @@ internal sealed partial class NetCoreDbgSession
 
     internal bool PassiveAdapterStopped => _passiveAdapterStopped;
 
-    private bool HasAttachTarget => _attachTarget is not null || _linuxAttachTarget is not null;
+    private bool IsPosixPassiveAttach => _linuxAttachTarget is not null || _darwinAttachTarget is not null;
 
-    private bool AttachTargetCurrent() => _linuxAttachTarget is { } linux
+    private bool HasAttachTarget => _attachTarget is not null || IsPosixPassiveAttach;
+
+    private bool AttachTargetCurrent() => _darwinAttachTarget is { } darwin
+        ? darwin.IsCurrent() && _darwinAttachPipes!.OriginalsAndLinksMatch() && darwin.IsCurrent()
+        : _linuxAttachTarget is { } linux
         ? linux.IsCurrent() && _linuxAttachPipes!.OriginalsAndLinksMatch() && linux.IsCurrent()
         : _attachTarget is { } windows && WindowsNativeSceneProcess.IsAlive(windows);
 
@@ -106,7 +110,7 @@ internal sealed partial class NetCoreDbgSession
     }
 
     private static async Task RollBackUnadoptedAttachAsync(Process? adapter, WindowsProcessTreeLaunch? windows,
-        LinuxClrAttachPipeLease? pipes, PassiveStockAdapterStage? stage, TimeSpan timeout)
+        LinuxClrAttachPipeLease? pipes, PassiveStockAdapterStage? stage, TimeSpan timeout, DarwinClrAttachPipeLease? darwinPipes = null)
     {
         try { await CleanupAsync().ConfigureAwait(false); }
         catch (Exception failure) { throw new UnadoptedAttachCleanupException(CleanupAsync, failure); }
@@ -135,22 +139,29 @@ internal sealed partial class NetCoreDbgSession
                 adapter.Dispose();
                 adapter = null;
             }
-            if (ReleaseExitedAttachResources(ref stage, ref pipes) is { } failure)
+            if (ReleaseExitedAttachResources(ref stage, ref pipes, ref darwinPipes) is { } failure)
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
         }
     }
 
-    private static Exception? ReleaseExitedAttachResources(ref PassiveStockAdapterStage? stage, ref LinuxClrAttachPipeLease? pipes)
+    private static Exception? ReleaseExitedAttachResources(ref PassiveStockAdapterStage? stage, ref LinuxClrAttachPipeLease? pipes,
+        ref DarwinClrAttachPipeLease? darwinPipes)
     {
-        Exception? stageError = null;
-        try { stage?.Dispose(); stage = null; }
-        catch (Exception failure) { stageError = failure; }
-        try { pipes?.Dispose(); pipes = null; }
-        catch (Exception failure) { return stageError is null ? failure : new AggregateException(stageError, failure); }
-        return stageError;
+        Exception? error = null;
+        Release(ref stage, ref error);
+        Release(ref pipes, ref error);
+        Release(ref darwinPipes, ref error);
+        return error;
+
+        static void Release<T>(ref T? resource, ref Exception? error) where T : class, IDisposable
+        {
+            try { resource?.Dispose(); resource = null; }
+            catch (Exception failure) { error = error is null ? failure : new AggregateException(error, failure); }
+        }
     }
 
-    private bool LivePassiveTargetRemainsUnowned() => _linuxAttachTarget is { } linux
+    private bool LivePassiveTargetRemainsUnowned() => _darwinAttachTarget is { } darwin ? darwin.IsCurrent() :
+        _linuxAttachTarget is { } linux
         ? !linux.IsExited
         : _attachTarget is { } windows && WindowsNativeSceneProcess.IsAlive(windows) &&
             _processTreeOwnership is WindowsProcessTreeOwnership job && job.ConfirmsOutside(windows);
