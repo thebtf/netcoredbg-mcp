@@ -97,8 +97,9 @@ def top_fixture_frame(reply, marker, source, method):
     location = top.get("source")
     if isinstance(location, dict):
         location = location.get("path")
-    require(isinstance(location, str) and Path(location).resolve() == source.resolve()
-            and marker(top["line"]) and method(top["name"]),
+    matches = isinstance(location, str) and (Path(location).resolve() == source.resolve()
+              if isinstance(source, Path) else source.is_absolute() and type(source)(location) == source)
+    require(matches and marker(top["line"]) and method(top["name"]),
             f"Unexpected source or frame for the actual stop: {top}")
     return top
 

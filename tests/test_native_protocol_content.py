@@ -415,6 +415,50 @@ def test_a_released_argument_defect_is_reported_apart_from_the_candidate():
     assert repaired["candidate_state"]["missing_arguments"] == []
 
 
+@pytest.mark.parametrize("defect", (None, "wrong", "missing", "cross-prompt", "outside-branch"))
+def test_only_the_scoped_frozen_null_example_can_be_superseded(defect):
+    from .native_protocol_content import INVESTIGATE_NULL_HEADING, INVESTIGATE_NULL_NEW, INVESTIGATE_NULL_OLD
+
+    catalog = catalog_view(server_catalog(tools={
+        "set_variable": {"inputSchema": {"properties": {"name": {}, "value": {}, "variables_reference": {}}}},
+        "restart_debug": {"inputSchema": {"properties": {"rebuild": {}}}},
+        "continue_execution": {"inputSchema": {"properties": {}}},
+    }))
+
+    def face(variant, example, name="investigate"):
+        return {"label": f"{name}/{variant}", "key": f"prompt:{name}?{variant}", "name": name,
+                "error": None, "messages": [{"body": f"# Targeted Investigation\n\n{INVESTIGATE_NULL_HEADING}\n"
+                                                     f"{example}\n\n## Other checks\n"}]}
+
+    variants = ("required-only", "supplied:app_type")
+    released_example = INVESTIGATE_NULL_OLD.replace("variables_reference=", "ref=")
+    before = [face(variant, released_example) for variant in variants]
+    after = [face(variant, INVESTIGATE_NULL_NEW) for variant in variants]
+    if defect == "wrong":
+        after[1]["messages"][0]["body"] = after[1]["messages"][0]["body"].replace("rebuild=True", "rebuild=False")
+    elif defect == "missing":
+        after[1] = face(variants[1], "")
+    elif defect == "cross-prompt":
+        after[1] = face(variants[1], INVESTIGATE_NULL_NEW, name="debug")
+    elif defect == "outside-branch":
+        for row in (before[1], after[1]):
+            row["messages"][0]["body"] += 'set_variable(ref=..., name="suspect", value="new object()")\n'
+
+    result = compare_references({"prompts": before}, {"prompts": after}, catalog, catalog)
+    key = "tool:set_variable(name,ref,value)"
+    original = result["released_unresolved"][key]
+    assert original["released_state"]["missing_arguments"] == ["ref"]
+    assert original["sources"] == [f"investigate/{variant}#0" for variant in variants]
+    assert original["correctedReference"] is None
+    if defect is None:
+        assert original["supersededBy"] == "investigate-null-source-repair"
+        assert not result["blocking"]
+    else:
+        assert original["blocks"] is True
+        assert "supersededBy" not in original
+        assert f"released_unresolved:{key}" in result["blocking"]
+
+
 def test_an_identical_candidate_agrees_and_withholds_nothing():
     reference, _ = capture_now()
     candidate, _ = capture_now()

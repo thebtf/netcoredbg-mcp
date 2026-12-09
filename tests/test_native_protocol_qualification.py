@@ -31,6 +31,61 @@ def staged(tmp_path):
     return candidate, reference, output
 
 
+def test_formal_drag_launch_admits_a_separate_pointer_witness(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from . import native_protocol_prompt_grid_capture as grid_capture
+    from . import native_protocol_qualification_desktop as desktop
+    from . import native_window_discovery_runner as discovery
+
+    class DecoyLaunchObserved(Exception):
+        pass
+
+    checkout = tmp_path / "source"
+    work = tmp_path / "work"
+    output = tmp_path / "output"
+    work.mkdir()
+    output.mkdir()
+    candidate = SimpleNamespace(job=SimpleNamespace(platform="windows-x64", source="a" * 40),
+                                executable=tmp_path / "install" / "NetCoreDbg.Mcp.Stateless.exe", header={})
+
+    def build_fixture(command, **_kwargs):
+        dest = command[command.index("-o") + 1]
+        dest.mkdir()
+        (dest / "ProviderAttachFixture.dll").write_bytes(b"fixture")
+
+    @asynccontextmanager
+    async def managed(command, workspace, env, *_args, **_kwargs):
+        if command[0] == candidate.executable:
+            raise DecoyLaunchObserved
+        assert workspace == work / "ui" / desktop.DRAG
+        assert command[0].name == "ProviderAttachFixture.exe"
+        assert env["NATIVE_DISCOVERY_ROLE"] == "decoy"
+        assert env["NATIVE_DISCOVERY_ORACLE_DIR"] == str(workspace / "decoy")
+        assert env["NATIVE_DISCOVERY_PROMPT_DRAG"] == "1"
+        assert env.get("NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS") == "1"
+        yield None, None
+
+    monkeypatch.delenv("PARITY_POINTER_CASE", raising=False)
+    monkeypatch.setattr(desktop.pair, "dotnet_host", lambda: "dotnet")
+    monkeypatch.setattr(desktop.subprocess, "run", build_fixture)
+    monkeypatch.setattr(discovery, "fixture_runtime", lambda _dotnet, root: root)
+    monkeypatch.setattr(discovery, "private_environment", lambda *_args: {"PATH": ""})
+    monkeypatch.setattr(discovery.shutil, "which", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(discovery, "installed_entry", lambda host, env, *_args: ([host], env))
+    monkeypatch.setattr(discovery, "managed", managed)
+    monkeypatch.setattr(grid_capture, "capture_grid", AsyncMock())
+
+    async def capture_open(_source, _paths, _work, dest, _proof):
+        (dest / "wpf-candidate-fixture-witnesses.jsonl").write_bytes(b"")
+
+    monkeypatch.setattr(desktop.literal_open, "capture_open", capture_open)
+    monkeypatch.setattr(desktop, "window_wire", lambda *_args: {})
+    monkeypatch.setattr(desktop, "load", lambda _path: {})
+    with pytest.raises(DecoyLaunchObserved):
+        desktop.capture(checkout, work, output, candidate, None, tmp_path / "adapter", lambda *_args: None)
+
+
 def test_receipt_rejects_missing_runtime_producers(staged):
     candidate, reference, output = staged
     with pytest.raises(ValueError, match="debug-gui/file-picker.*debug-gui/persistent-modifiers"):
@@ -227,6 +282,23 @@ def test_roots_eof_requires_the_original_pending_lookup_and_natural_exit(defect)
     assert (baseline["close"]["exitCode"], actual["close"]["exitCode"]) == (1, 0)
 
 
+@pytest.mark.parametrize("terminal", ("cancelled", "success", "duplicate"))
+def test_native_roots_replay_keeps_only_a_correlated_cancellation_error(terminal):
+    released = roots_connection(released=True)
+    native = roots_connection(released=False)
+    reply = (frame("received", id=2, result={}) if terminal == "success" else
+             frame("received", id=2, error={"code": 0, "message": "Request cancelled"}))
+    native["frames"][7:7] = [frame("received", method="notifications/cancelled", params={"requestId": 11}), reply]
+    if terminal == "duplicate":
+        native["frames"].insert(9, reply)
+    if terminal == "cancelled":
+        _, _, actual = qualification.replay.roots_eof({"legacy": released}, {"legacy": native})
+        assert json.loads(reply["text"]) in actual["received"]
+    else:
+        with pytest.raises(ValueError):
+            qualification.replay.roots_eof({"legacy": released}, {"legacy": native})
+
+
 def test_console_replay_keeps_verified_eof_when_other_originals_are_unavailable(staged):
     candidate, reference, output = staged
     origin = qualification.qualification_origin(candidate, reference)
@@ -353,9 +425,16 @@ def test_inventory_distinguishes_two_identical_calls_on_one_line():
     assert second["uses"] == [{"member": "raw/runtime.json", "renderId": 8, "callId": 9}]
 
 
-@pytest.mark.parametrize("success", (False, True))
+@pytest.mark.parametrize("tool, reply, refused", (
+    ("ui_file_dialog", {"error": "No active debug session"}, True),
+    ("ui_file_dialog", {"success": True}, False),
+    ("ui_take_annotated_screenshot", {"error": "No debug process."}, True),
+    ("ui_take_annotated_screenshot", {"error": "An owned local launch is required."}, True),
+    ("ui_drag", {"error": "Element 'src' not in cache. Call ui_get_window_tree first."}, True),
+    ("ui_drag", {"error": "Element 'other' not in cache. Call ui_get_window_tree first."}, False),
+))
 @pytest.mark.parametrize("ownership_defect", (None, "peerPid", "peerBirth", "ownershipError"))
-def test_linux_refusal_is_not_a_windows_effect(success, ownership_defect):
+def test_linux_refusal_is_not_a_windows_effect(tool, reply, refused, ownership_defect):
     from .native_protocol_qualification_desktop import WINDOWS_PROBES, platform_refusal
 
     frames = []
@@ -363,15 +442,13 @@ def test_linux_refusal_is_not_a_windows_effect(success, ownership_defect):
     def exchange(ident, method, params, result):
         frames.extend([frame("sent", id=ident, method=method, params=params), frame("received", id=ident, result=result)])
 
-    tool = "ui_file_dialog"
     exchange(1, "initialize", {}, {"protocolVersion": qualification.runner.PROTOCOL})
     frames.append(frame("sent", method="notifications/initialized", params={}))
     exchange(2, "tools/list", {}, {"tools": [{"name": tool}]})
     state = {"name": "get_debug_state", "arguments": {}}
     idle = {"structuredContent": {"state": "idle", "data": {"debuggeePid": None}}}
     exchange(3, "tools/call", state, idle)
-    exchange(4, "tools/call", {"name": tool, "arguments": WINDOWS_PROBES[tool]}, {"structuredContent": {
-        "success": True} if success else {"error": "No active debug session"}})
+    exchange(4, "tools/call", {"name": tool, "arguments": WINDOWS_PROBES[tool]}, {"structuredContent": reply})
     exchange(5, "tools/call", state, idle)
     record = {"frames": frames, "remainingChildren": [], "forced": False,
               "peerPid": 19, "peerBirth": 400.0,
@@ -383,13 +460,13 @@ def test_linux_refusal_is_not_a_windows_effect(success, ownership_defect):
             del record[ownership_defect]
         with pytest.raises(ValueError, match="original owned lifetime"):
             platform_refusal(record)
-    elif success:
+    elif not refused:
         with pytest.raises(ValueError, match="did not explicitly refuse"):
             platform_refusal(record)
     else:
         dispositions = platform_refusal(record)["dispositions"]
-        assert dispositions[tool] == {"outcome": "refused-without-target", "requestId": 4, "reason": "No active debug session"}
-        assert dispositions["ui_drag"] == {"outcome": "not-advertised"}
+        assert dispositions[tool] == {"outcome": "refused-without-target", "requestId": 4, "reason": reply["error"]}
+        assert dispositions["ui_hold_modifiers"] == {"outcome": "not-advertised"}
 
 
 def test_linux_prompt_capture_can_bind_actual_render_and_call(tmp_path, monkeypatch):

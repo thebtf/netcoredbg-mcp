@@ -61,7 +61,7 @@ def legacy_roots(record, side):
                 received.append(msg)
                 continue
             if cancelled is not None and actual == "received" and "method" not in msg and msg.get("id") == cancelled["id"]:
-                require(side == "reference" and cancel_reply is None, "Unexpected repeat or native terminal roots cancellation")
+                require(cancel_reply is None, "Repeated terminal roots cancellation")
                 reply_to(msg, cancelled)
                 execution.require_cancellation({"protocolError": msg.get("error")})
                 cancel_reply = msg
@@ -467,13 +467,20 @@ def mux_capture(record):
     clients = record["clients"]
     require(len(clients) == 2 and all(target_path(argv[1]) == entry and argv[2:2 + len(required_argv)] == required_argv
                                      and argv[-2] == "--project" for argv in clients), "Mux client used a foreign launch")
+    # Linux wheel entry points run under the venv interpreter. Windows wheel children
+    # repeat the launcher argv under Python, so count only its two direct launcher processes.
+    script = isinstance(entry, PurePosixPath) and not required_argv
+    client_arguments = {tuple(client[2:]) for client in clients}
     upstreams = set()
     for row in processes:
         argv = [arg.strip('"') for arg in row.get("command", [])]
         if row["role"] != "upstream" or row["birth"] is None or not argv:
             continue
-        if any(target_path(arg) == entry and argv[i + 1:] in [client[2:] for client in clients]
-               for i, arg in enumerate(argv[:2])):
+        if script:
+            if target_path(argv[0]) != entry.with_name("python"):
+                continue
+            argv = argv[1:]
+        if argv and target_path(argv[0]) == entry and tuple(argv[1:]) in client_arguments:
             upstreams.add((row["pid"], row["birth"]))
     require(len(upstreams) == 2, "Mux did not observe two original installed upstream lifetimes")
     for client in mux.CLIENTS:

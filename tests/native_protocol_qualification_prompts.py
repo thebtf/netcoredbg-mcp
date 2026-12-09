@@ -11,6 +11,7 @@ from . import native_protocol_prompt_exception as exception
 from . import native_protocol_prompt_examples as examples
 from . import native_protocol_qualification as qualification
 from .native_protocol_prompt_examples import ordered_exchanges
+from .native_protocol_replay import target_path
 from .native_replacement_verify import require
 
 DEBUG = "promptExamples"
@@ -98,7 +99,7 @@ def replay_console_prompt(reference, candidate, *, journey, profile):
         if journey == DEBUG:
             verdict = examples.verify(original, prepared)
         else:
-            verdict = exception.verify(original, prepared, Path(original[journey]["workspace"]), released=side == "reference",
+            verdict = exception.verify(original, prepared, target_path(original[journey]["workspace"]), released=side == "reference",
                                        stale_example=True)
         observations[side] = asyncio.run(verdict)
     left, right = (observations[side] for side in runner.SIDES)

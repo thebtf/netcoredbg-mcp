@@ -113,9 +113,37 @@ RETAINED_READS = frozenset(('get_debug_state', 'get_output_tail', 'get_modules',
                             'disassemble', 'get_locations', 'get_call_stack', 'get_scopes', 'get_step_in_targets'))
 
 
+_ANNOTATION_DEFAULTS = {'readOnlyHint': False, 'openWorldHint': True, 'destructiveHint': True, 'idempotentHint': False}
+_NO_REPLAY = {'idempotentHint': (True, False)}
+_OPEN_WORLD = {'openWorldHint': (False, True)}
+_MUTATING = {'readOnlyHint': (True, False), 'destructiveHint': (None, True), 'idempotentHint': (None, False)}
+_VALUE_FETCH = {**_OPEN_WORLD, **_MUTATING}
+_ANNOTATION_CHANGES = {
+    'add_breakpoint': _NO_REPLAY,
+    'add_function_breakpoint': _NO_REPLAY,
+    'analyze_collection': _VALUE_FETCH,
+    'attach_debug': _OPEN_WORLD,
+    'configure_exceptions': _NO_REPLAY,
+    'create_snapshot': _OPEN_WORLD,
+    'evaluate_expression': _OPEN_WORLD,
+    'get_exception_context': _VALUE_FETCH,
+    'get_output': {'destructiveHint': (False, True)},
+    'get_stop_context': _VALUE_FETCH,
+    'get_variables': _VALUE_FETCH,
+    'pause_execution': _NO_REPLAY,
+    'quick_evaluate': {**_OPEN_WORLD, **_NO_REPLAY},
+    'restart_debug': _OPEN_WORLD,
+    'set_variable': _OPEN_WORLD,
+    'start_debug': _OPEN_WORLD,
+    'summarize_object': _VALUE_FETCH,
+    # NCD-036 accepts retained HD/evidence/crop files, so this tool can write a caller-visible artifact.
+    'ui_take_screenshot': _MUTATING,
+}
+
+
 def effective_annotations(raw):
     """MCP 2025-11-25 ToolAnnotations: effect hints apply only to non-read-only tools."""
-    result = {'readOnlyHint': False, 'openWorldHint': True, 'destructiveHint': True, 'idempotentHint': False}
+    result = _ANNOTATION_DEFAULTS.copy()
     if raw:
         result.update(raw)
     if result['readOnlyHint']:
@@ -155,8 +183,12 @@ def listed_annotations(messages, modern):
         for tool in page['tools']:
             name = tool['name']
             require(isinstance(name, str) and name != '' and name not in tools, 'invalid or duplicate tool name')
-            require('annotations' not in tool or isinstance(tool['annotations'], dict), 'invalid tool annotations')
-            tools[name] = tool.get('annotations')
+            raw = tool.get('annotations')
+            if 'annotations' in tool:
+                require(isinstance(raw, dict), 'invalid tool annotations')
+                require(all(type(raw[flag]) is bool for flag in _ANNOTATION_DEFAULTS.keys() & raw.keys()),
+                        'invalid annotation flag value')
+            tools[name] = raw
         cursor = page.get('nextCursor')
         if cursor is not None:
             require(isinstance(cursor, str) and cursor != '' and cursor not in seen, 'unusable catalog cursor')
@@ -164,6 +196,27 @@ def listed_annotations(messages, modern):
         expected = None if cursor is None else {**meta, 'cursor': cursor}
     require(expected is None, 'incomplete catalog pagination')
     return tools
+
+
+def annotation_findings(released, native):
+    raw_delta, effective_delta, contract_delta = {}, [], {}
+    for name in sorted(released.keys() & native.keys()):
+        reference, candidate = released[name], native[name]
+        if reference != candidate:
+            raw_delta[name] = {'reference': reference, 'candidate': candidate}
+        left, right = effective_annotations(reference), effective_annotations(candidate)
+        observed = {flag: (left.get(flag), right.get(flag)) for flag in sorted(left.keys() | right.keys())
+                    if flag not in left or flag not in right or left[flag] != right[flag]}
+        if observed:
+            effective_delta.append(name)
+        expected = _ANNOTATION_CHANGES.get(name, {})
+        if observed != expected:
+            contract_delta[name] = {'expected': expected, 'observed': observed}
+    return {
+        'annotationDifferences': raw_delta,
+        'effectiveAnnotationDifferences': effective_delta,
+        'annotationContractDifferences': contract_delta,
+    }
 
 
 def compare(peers):
@@ -195,8 +248,7 @@ def compare(peers):
     require(native == annotations['candidate', 'modern'], 'native annotation catalogs differ between dialects')
     candidate = facts['candidate']['tools']
     require(set(native) == set(candidate), 'descriptor and annotation inventories differ')
-    hint_delta = {name: {'reference': released[name], 'candidate': native[name]}
-                  for name in sorted(released.keys() & native.keys()) if native[name] != released[name]}
+    annotation_report = annotation_findings(released, native)
     schema_delta = sorted(n for n in set(candidate) | set(expected) if candidate.get(n) != expected.get(n))
     require('error' in peers['reference']['modern']['observation'].get('discovery', {}), 'unexpected wheel modern negotiation')
     modern = peers['candidate']['modern']['observation']
@@ -240,8 +292,8 @@ def compare(peers):
     return {'schemaDifferences': schema_delta, 'encodingDifferences': differences, 'calls': rows,
             'promptArgumentErrors': prompt_errors,
             **({'promptArgumentContainerErrors': container_errors} if container_errors else {}),
-            'missingTools': sorted(set(frozen) - set(candidate)), 'typedDescriptors': sorted(expected),
-            'annotationDifferences': hint_delta, 'stateChangeDifferences': state_change_differences(native),
-            'effectiveAnnotationDifferences': [name for name, pair in hint_delta.items()
-                                               if effective_annotations(pair['reference']) != effective_annotations(pair['candidate'])],
-            'retainedReadDifferences': sorted((RETAINED_READS - native.keys()) | (RETAINED_READS & hint_delta.keys()))}
+            'missingTools': sorted(set(frozen) - set(candidate)), 'extraTools': sorted(set(candidate) - set(frozen)),
+            'typedDescriptors': sorted(expected), **annotation_report,
+            'stateChangeDifferences': state_change_differences(native),
+            'retainedReadDifferences': sorted((RETAINED_READS - native.keys()) |
+                                             (RETAINED_READS & annotation_report['annotationDifferences'].keys()))}

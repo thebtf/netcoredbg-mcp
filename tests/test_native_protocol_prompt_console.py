@@ -508,6 +508,20 @@ def test_literal_query_requires_the_same_sql_and_retains_a_stock_refusal():
         query_local(local_reply, sql.replace("42", "43"))
 
 
+@pytest.mark.parametrize("path", ("/hosted/fixture/Program.cs", r"D:\hosted\fixture\Program.cs"))
+def test_archived_exception_stack_must_name_its_original_source(path):
+    from .native_inspection_runner import top_fixture_frame
+    from .native_protocol_replay import target_path
+
+    frame = {"source": {"path": path}, "line": 76, "name": "NativeInspectApp.Program.Throw()"}
+    reply = {"state": "stopped", "data": {"frames": [frame]}}
+    source = target_path(path)
+    assert top_fixture_frame(reply, lambda line: line == 76, source, lambda name: "Throw" in name) == frame
+    frame["source"]["path"] = path.replace("fixture", "other")
+    with pytest.raises(ValueError, match="Unexpected source or frame"):
+        top_fixture_frame(reply, lambda line: line == 76, source, lambda name: "Throw" in name)
+
+
 def test_query_guide_binds_the_sql_local_and_rejects_a_retained_method_call():
     from .native_protocol_content import INVESTIGATE_QUERY_NEW, INVESTIGATE_QUERY_OLD, explained_body_changes
     from .native_protocol_prompt_query import HEADING, PROMPT, prompt_binding

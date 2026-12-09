@@ -575,14 +575,10 @@ def replay_encoding(reference, candidate):
                 replay.matches(observed["calls"][label]["request"], "tools/call", {**meta, "name": name, "arguments": args})
             replay.matches(observed["calls"]["unknown-method"]["request"], "encoding_unknown_method", meta)
     result = encoding.compare(peers)
-    differences = {field: result[field] for field in ("schemaDifferences", "encodingDifferences", "stateChangeDifferences",
-                   "effectiveAnnotationDifferences", "retainedReadDifferences") if result[field]}
-    if "effectiveAnnotationDifferences" in differences:
-        differences["effectiveAnnotationDifferences"] = {
-            tool: {side: encoding.effective_annotations(hints)
-                   for side, hints in result["annotationDifferences"][tool].items()}
-            for tool in differences["effectiveAnnotationDifferences"]
-        }
+    differences = {field: result[field] for field in (
+        "schemaDifferences", "encodingDifferences", "missingTools", "extraTools", "annotationContractDifferences",
+        "stateChangeDifferences", "retainedReadDifferences",
+    ) if result[field]}
     require(not differences and result.get("promptArgumentContainerErrors", {}).keys() == peers.keys(),
             f"Exact installed wire encoding or tool annotation evidence differs: {differences}")
     calls = {side: {dialect: row["observation"]["calls"] for dialect, row in records.items()

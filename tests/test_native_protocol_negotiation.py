@@ -269,6 +269,37 @@ def test_breakpoint_configuration_is_bounded_but_not_promised_repeatable():
     assert names.isdisjoint(state_change_differences(dict.fromkeys(names, {'openWorldHint': False})))
 
 
+@pytest.mark.parametrize('change', (None, 'missing-screenshot-change', 'unexpected-open-world', 'unreviewed-tool'))
+def test_effective_annotation_contract_retains_only_reviewed_tool_differences(change):
+    from tests.native_protocol_encoding import annotation_findings
+
+    reference = {
+        'ui_take_screenshot': {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False},
+        'add_breakpoint': {'idempotentHint': True, 'openWorldHint': False},
+        'get_progress': {'readOnlyHint': True},
+    }
+    candidate = {**reference, 'ui_take_screenshot': {'readOnlyHint': False, 'openWorldHint': False},
+                 'add_breakpoint': {'openWorldHint': False}}
+    defect = None
+    if change == 'missing-screenshot-change':
+        defect = 'ui_take_screenshot'
+        candidate[defect] = reference[defect]
+    elif change == 'unexpected-open-world':
+        defect = 'ui_take_screenshot'
+        candidate[defect]['openWorldHint'] = True
+    elif change == 'unreviewed-tool':
+        defect = 'get_progress'
+        candidate[defect] = {'readOnlyHint': False}
+
+    findings = annotation_findings(reference, candidate)
+    assert set(findings['annotationContractDifferences']) == ({defect} if defect else set())
+    if not defect:
+        assert findings['effectiveAnnotationDifferences'] == ['add_breakpoint', 'ui_take_screenshot']
+        assert findings['annotationDifferences']['ui_take_screenshot'] == {
+            'reference': reference['ui_take_screenshot'], 'candidate': candidate['ui_take_screenshot'],
+        }
+
+
 def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     target = tmp_path / "never-created"

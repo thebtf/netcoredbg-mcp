@@ -16,6 +16,7 @@ from .native_inspection_oracle import (PHASES, frame_coordinates, marker_lines, 
                                        matches_source_window, read_journal, require_exception_info, require_exception_profile)
 from .native_inspection_runner import FIXTURE, data, top_fixture_frame
 from .native_protocol_content import NOTICE, encoded
+from .native_protocol_replay import target_path
 
 JOURNEY = "prompt-exception-console"
 PROMPT = {"name": "debug-exception"}
@@ -256,7 +257,7 @@ def locals_reference(scopes):
 
 
 async def exercise(call, bind_owner, witness, prepared, workspace, nonce, *, live=False, released=False, stale_example=False):
-    source = Path(prepared["source"])
+    source = Path(prepared["source"]) if live else target_path(prepared["source"])
     fixture_source = Path(__file__).parent / "fixtures" / FIXTURE / "Program.cs"
     source_lines = fixture_source.read_text(encoding="utf-8-sig").splitlines()
     rendered = examples(await call("prompts/get", PROMPT))

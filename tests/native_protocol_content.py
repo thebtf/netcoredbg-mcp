@@ -894,6 +894,7 @@ continue_execution()
 If the crash needs GUI input, reproduce it after resuming.'''
 
 
+_INVESTIGATE_NULL_REPAIR = "investigate-null-source-repair"
 INVESTIGATE_NULL_HEADING = "## NullReferenceException Investigation\n"
 INVESTIGATE_NULL_OLD = '''### Step 5: Verify fix
 ```
@@ -952,7 +953,7 @@ def explained_body_changes(released, candidate, *, prompt_name=None, message_ind
         branch, separator, suffix = rest.partition("\n## ")
         if branch.count(INVESTIGATE_NULL_OLD) == 1:
             released = prefix + heading + branch.replace(INVESTIGATE_NULL_OLD, INVESTIGATE_NULL_NEW) + separator + suffix
-            applied.append("investigate-null-source-repair")
+            applied.append(_INVESTIGATE_NULL_REPAIR)
     return applied if released == candidate else None
 
 
@@ -1206,6 +1207,26 @@ def compare_templates(expected, actual, findings):
     return row
 
 
+def _null_repair_sources(left, right, catalog, key):
+    paired = {prompt["key"]: prompt for prompt in right["prompts"]
+              if prompt["name"] == "investigate" and not prompt["error"] and prompt["messages"]}
+    repaired = set()
+    for prompt in left["prompts"]:
+        if prompt["name"] != "investigate" or prompt["error"] or not prompt["messages"]:
+            continue
+        candidate = paired.get(prompt["key"])
+        if candidate is None:
+            continue
+        before, after = (row["messages"][0]["body"] for row in (prompt, candidate))
+        matches = [entry for entry in references(before, catalog) if reference_key(entry) == key]
+        if len(matches) != 1 or matches[0]["call"] != 'set_variable(ref=..., name="suspect", value="new object()")':
+            continue
+        changes = explained_body_changes(before, after, prompt_name="investigate", message_index=0)
+        if changes and _INVESTIGATE_NULL_REPAIR in changes:
+            repaired.add(f"{prompt['label']}#0")
+    return repaired
+
+
 def compare_references(left, right, reference_catalog, candidate_catalog):
     """Resolve prompt references against the released and the installed catalogs.
 
@@ -1217,7 +1238,7 @@ def compare_references(left, right, reference_catalog, candidate_catalog):
     * ``resolved``: the candidate name exists and declares every named argument.
     * ``released_unresolved``: the released text names an argument the released
       schema itself lacks. A defect in the reference, reported apart from the
-      candidate; it blocks only while the candidate inherits it.
+      candidate. It blocks until resolved or explicitly superseded.
     * ``candidate_regressions``: a released reference the candidate either no
       longer renders, or renders with no such name in its installed catalog.
     * ``candidate_new_references``: a reference only the candidate text makes,
@@ -1264,10 +1285,14 @@ def compare_references(left, right, reference_catalog, candidate_catalog):
                         target_state = resolve(target, candidate_catalog)
                         if not target_state["name_missing"] and not target_state["missing_arguments"]:
                             corrected = corrected_key
+                superseded = (key == "tool:set_variable(name,ref,value)" and on_candidate is None
+                              and on_released["missing_arguments"] == ["ref"]
+                              and set(entry["sources"]) <= _null_repair_sources(left, right, reference_catalog, key))
                 report["released_unresolved"][key] = {
                     **row,
                     "correctedReference": corrected,
-                    "blocks": corrected is None and not (
+                    **({"supersededBy": _INVESTIGATE_NULL_REPAIR} if superseded else {}),
+                    "blocks": corrected is None and not superseded and not (
                         candidate_state is not None
                         and not candidate_state["name_missing"]
                         and not candidate_state["missing_arguments"]

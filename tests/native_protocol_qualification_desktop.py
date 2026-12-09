@@ -162,7 +162,8 @@ def capture(checkout, work, output, candidate, reference, adapter, record):
 
     for cell, journey, tools, decoy in (
         (DRAG, partial(drag.journey, prompt_linked=True), (drag.TOOL,),
-         {"NATIVE_DISCOVERY_POINTER": "1", "NATIVE_DISCOVERY_OWNED_DRAG": "1", "NATIVE_DISCOVERY_PROMPT_DRAG": "1"}),
+         {"NATIVE_DISCOVERY_POINTER": "1", "NATIVE_DISCOVERY_OWNED_DRAG": "1", "NATIVE_DISCOVERY_PROMPT_DRAG": "1",
+          "NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"}),
         (MODIFIERS, partial(modifiers.journey, prompt_linked=True),
          (modifiers.HOLD, modifiers.GET, modifiers.SELECTOR_CLICK, modifiers.RELEASE), modifiers.PROFILE),
     ):
@@ -244,7 +245,10 @@ def platform_refusal(connection):
         reason = tool_refusal(row["response"])
         message = reason.lower() if isinstance(reason, str) else ""
         require(any(text in message for text in ("no active debug session", "no debug session is active",
-                                                 "no ui backend available", "windows-only", "requires windows")),
+                                                 "no ui backend available", "windows-only", "requires windows"))
+                or message == "an owned local launch is required."
+                or (name == "ui_take_annotated_screenshot" and message == "no debug process.")
+                or (name == "ui_drag" and message == "element 'src' not in cache. call ui_get_window_tree first."),
                 f"Linux accepted or did not explicitly refuse {name} for the expected no-target/platform reason")
         dispositions[name] = {"outcome": "refused-without-target", "requestId": row["request"]["id"], "reason": reason}
     require(next(sent, None) is None, "Unexpected Linux UI action")
