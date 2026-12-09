@@ -11,6 +11,7 @@ run-name: >-
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
       inputs.card == 'NCD-031' && inputs.scope == 'qualification' && 'Native replacement / NCD-031' ||
       inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-032' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both' && 'Native replacement / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight' && 'Held modifier lifecycle without a desktop / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers-retire' && 'Installed Ctrl owner retirement / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'owned-held-modifiers' && 'Installed Ctrl hold across separate MCP calls / NCD-032' ||
@@ -1831,6 +1832,7 @@ jobs:
       ((contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) &&
       !(inputs.card == 'NCD-032' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary')) ||
       (inputs.pointer_case == 'click-foreground-control' && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'primary')) ||
+      (inputs.card == 'NCD-032' && inputs.scope == 'qualification' && !(inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both')) ||
       (inputs.card == 'NCD-031' && inputs.scope == 'qualification' && !(inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1')) || (inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary' || inputs.pointer_case == 'decoy-exit')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
@@ -2879,6 +2881,8 @@ jobs:
       UseSharedCompilation: "false"
       PARITY_CARD: ${{ inputs.card || (github.ref_name == 'task/NCD-028' && 'NCD-028' || 'NCD-027') }}
       PARITY_SNAPSHOT_CASE: ${{ inputs.snapshot_case || 'normal' }}
+      PARITY_INSTALL_PLATFORM: ${{ inputs.install_platform }}
+      PARITY_DISPATCH_MODE: ${{ inputs.mode }}
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' &&
@@ -2896,6 +2900,7 @@ jobs:
          (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
          (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
          (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && contains(fromJSON('["owned-held-modifiers","owned-held-modifiers-retire"]'), inputs.scope) && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && !(inputs.scope == 'owned-held-modifiers-retire' && inputs.mode == 'preflight')) ||
+         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-032' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'both') ||
          (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
          (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
          (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
@@ -2941,8 +2946,10 @@ jobs:
               ($env:PARITY_MODE -eq 'owned-window-states' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035'))) {
             throw 'Invalid scope for window qualification.'
           }
-          if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch','fallback-text-shortcut','owned-held-modifiers','owned-held-modifiers-retire'))) {
-            throw 'Use the dedicated NCD-032 theme or key scope.'
+          $keyboardDiagnostic = $env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch','fallback-text-shortcut','owned-held-modifiers','owned-held-modifiers-retire')
+          if (($keyboardDiagnostic -and $env:PARITY_CARD -ne 'NCD-032') -or
+              ($env:PARITY_CARD -eq 'NCD-032' -and !$keyboardDiagnostic -and $env:PARITY_MODE -ne 'qualification')) {
+            throw 'Use the dedicated NCD-032 qualification or diagnosis scope.'
           }
           if ($env:PARITY_CARD -eq 'NCD-029' -and $env:PARITY_MODE -notin @('qualification','owned-reads','owned-window-states')) {
             throw 'Invalid scope for window qualification.'
@@ -3637,6 +3644,23 @@ jobs:
             gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > (Join-Path $originals "$id.zip")
           }
 
+      - name: Prepare the owned keyboard fixture and retained reference originals
+        if: env.PARITY_CARD == 'NCD-032' && env.PARITY_MODE == 'qualification'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::UserInteractive) { throw 'Keyboard qualification requires an isolated interactive desktop.' }
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
+          $originals = Join-Path $env:PARITY_SCRATCH 'keyboard-originals'
+          New-Item -ItemType Directory -Path $originals | Out-Null
+          foreach ($id in (python -m tests.native_keyboard_qualification originals)) {
+            if ($id -cnotmatch '^[0-9]+$') { throw 'Invalid retained keyboard artifact ID.' }
+            gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > (Join-Path $originals "$id.zip")
+          }
+
       - name: Fetch the retained original pointer counterparts
         if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
         env:
@@ -3676,6 +3700,8 @@ jobs:
           } elseif ($env:PARITY_CARD -eq 'NCD-034') {
             $env:PROVIDER_SLICE = 'all'
             python -m tests.native_grid_qualification capture
+          } elseif ($env:PARITY_CARD -eq 'NCD-032') {
+            python -m tests.native_keyboard_qualification capture
           } elseif ($env:PARITY_CARD -eq 'NCD-031') {
             & ./tests/Test-HostedDisplayJobBinding.ps1
             python -m tests.native_pointer_qualification capture
@@ -3760,6 +3786,10 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-034') {
             $env:PROVIDER_SLICE = 'all'
             python -m tests.native_grid_qualification receipt
+            exit $LASTEXITCODE
+          }
+          if ($env:PARITY_CARD -eq 'NCD-032') {
+            python -m tests.native_keyboard_qualification receipt
             exit $LASTEXITCODE
           }
           if ($env:PARITY_CARD -eq 'NCD-031') {

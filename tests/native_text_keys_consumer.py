@@ -15,7 +15,7 @@ EDITOR_LABEL = 'Owned keyboard editor'
 
 
 class KeyboardSnapshotOracle(Oracle):
-    commands = ('snapshot-sample',)
+    commands = ('snapshot-sample', 'keyboard-sibling-foreground')
 
 
 async def fallback_title_probe(wire, observe, before):
@@ -112,7 +112,8 @@ async def fallback_shortcut_probe(wire, observe, before):
     return before, deliveries, calls
 
 
-async def journey(wire, fixture, directory, decoy_directory, framework, side, *, profile='primary', long_only=False, shortcut_only=False):
+async def journey(wire, fixture, directory, decoy_directory, framework, side, *, profile='primary', long_only=False,
+                  shortcut_only=False, qualification=None):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_directory, 'wrong text keys fixture cell')
     primary = profile == 'primary'
     require(not shortcut_only or not primary, 'shortcut proof requires the fallback route')
@@ -122,9 +123,9 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     birth = None
     hwnd = None
 
-    async def observe(label, complete=lambda _: True, *, fresh=False):
+    async def observe(label, complete=lambda _: True, *, fresh=False, action='snapshot-sample'):
         nonlocal birth, hwnd
-        sample = snapshot.send('snapshot-sample') if fresh else None
+        sample = snapshot.send(action) if fresh else None
         async with asyncio.timeout(8):
             while True:
                 row = read_observation(directory)
@@ -133,7 +134,7 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
                         await asyncio.sleep(0.025)
                         continue
                     if sample is not None:
-                        require(row['appliedActions'][-1:] == ['snapshot-sample'] and
+                        require(row['appliedActions'][-1:] == [action] and
                                 all(r['seq'] != sample for r in row['rejections']), 'keyboard snapshot was not acknowledged')
                     identity = (row['pid'], row['processStartTicks'])
                     if birth is None:
@@ -152,7 +153,8 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     start = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
                        'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False, 'env': {
                            'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1',
-                           **({'NATIVE_DISCOVERY_SHORTCUT_COMMANDS': '1'} if shortcut_only else {})}})
+                           **({'NATIVE_DISCOVERY_SHORTCUT_COMMANDS': '1'} if shortcut_only else {}),
+                           **({'NATIVE_DISCOVERY_SCOPED_KEYS_SCOPE_LOSS': '1'} if qualification and primary else {})}})
     require(not start.error and start.body.get('success') is True, 'the owned text fixture did not start')
     before = await observe('text-before')
     state = await call(wire, 'get_debug_state')
@@ -184,6 +186,15 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
         require(not found.error and (found.body.get('automationId'), found.body.get('name'), found.body.get('controlType'))
                 == (EDITOR, EDITOR_LABEL, 'Edit'), f'wrong fallback editor identity: {found.envelope}')
         selector_calls.append(found)
+    if qualification:
+        selector.update(root_id='ScopedRoot', xpath=f"//*[@AutomationId='{EDITOR}']")
+        if primary:
+            selector.pop('automation_id')
+            selector.update(name=EDITOR_LABEL, control_type='Edit')
+        contradict = await call(wire, TARGETED, {**selector, 'xpath': "//*[@AutomationId='ScopedKeysNext']", 'keys': 'wrong'})
+        require(contradict.error and await observe('contradictory-selector', fresh=True) == before,
+                'contradictory target selector changed focus or delivered input')
+        selector_calls.append(contradict)
     text = 'Café'
     typed = await call(wire, TARGETED, {**selector, 'keys': text})
     if not primary and typed.error:
@@ -216,7 +227,10 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     require(focused_state['text'] == text, 'focused input reached the previous editor')
 
     batch_keys = ['{END}a', '', '{ENTER}', '{NUMPADENTER}', 'b']
-    batch = await call(wire, BATCH, {'automation_id': EDITOR, 'keys': batch_keys})
+    batch_args = {'automation_id': EDITOR, 'keys': batch_keys}
+    if qualification and not primary:
+        batch_args['delay_ms'] = 70
+    batch = await call(wire, BATCH, batch_args)
     expected = {'sent': True, 'count': 4, 'delay_ms': 50, 'method': 'bridge_batch'} if primary else {
         'sent': True, 'count': 5, 'method': 'pywinauto_sequential'}
     if batch.error or batch.body != expected:
@@ -227,7 +241,8 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
                              pair(0x23, 0x4F, True) + unicode_pairs('a') + pair(13, 0x1C) +
                              pair(13, 0x1C, True) + unicode_pairs('b'))
     first_downs = [batch_packets[i]['observedMs'] for i in (2, 4, 6, 8)]
-    require(all(b - a >= 45 for a, b in zip(first_downs, first_downs[1:])), 'the default batch delay was not observed')
+    minimum_delay = batch_args.get('delay_ms', 50) - 5
+    require(all(b - a >= minimum_delay for a, b in zip(first_downs, first_downs[1:])), 'batch delay was not observed')
     require(batch_state['nextText'] == focused_text, 'the batch leaked to the previous focus')
 
     missing = await call(wire, TARGETED, {'automation_id': 'MissingKeyboardEditor', 'keys': 'wrong'})
@@ -254,6 +269,8 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
                     {**identity, 'text': focused_text, 'packets': focused_packets}, [focus, sent])
     recorder.record('tool:' + BATCH, 'ordered batch and both Enter encodings; focus drift stopped the remaining input',
                     {**identity, 'text': batch_state['text'], 'packets': batch_packets, 'prefix': drift_packets}, [batch, malformed, drift])
+    if qualification:
+        await qualification(recorder, observe, foreign, birth, hwnd, moved)
     return recorder
 
 

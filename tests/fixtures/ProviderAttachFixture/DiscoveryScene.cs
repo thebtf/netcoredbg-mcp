@@ -127,8 +127,9 @@ internal sealed class DiscoveryScene
             _main.Show();
             _main.UpdateLayout();
             _virtualGrid?.SeedGestureSelection();
-            if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY") == "1")
-                _keyboard?.ShowOwnedSibling(_main);
+            var scopeLoss = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS_SCOPE_LOSS") == "1";
+            if (scopeLoss || Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY") == "1")
+                _keyboard?.ShowOwnedSibling(_main, scopeLoss);
             _focus?.Start(_main);
             _theme?.Start(_main);
         }
@@ -601,8 +602,10 @@ internal sealed class DiscoveryScene
             case DiscoveryContract.ReplaceVirtualGridScope:
                 return _virtualGrid?.ReplaceScope(command.Sequence) == true
                     || Refuse("no original virtual grid scope");
+            case DiscoveryContract.KeyboardSiblingForeground:
+                return _keyboard?.FocusSibling() == true || Refuse("the keyboard qualification sibling could not take foreground");
             case DiscoveryContract.SnapshotSample:
-                return _snapshotScene is not null || _keyboard is not null || Refuse("snapshot scene not enabled");
+                return _snapshotScene is not null || _keyboard is not null || _theme is not null || Refuse("snapshot scene not enabled");
             case DiscoveryContract.SnapshotChange:
                 return _snapshotScene?.Change() == true || Refuse("no unchanged snapshot scene");
             case DiscoveryContract.SnapshotRestore:

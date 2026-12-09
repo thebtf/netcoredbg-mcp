@@ -42,7 +42,7 @@ def cancel_prefix(packets, hwnd, keys):
     return len(prefix) // 2
 
 
-async def journey(wire, fixture, directory, decoy_directory, framework, side):
+async def journey(wire, fixture, directory, decoy_directory, framework, side, *, editor=None):
     require(framework == 'wpf' and side == 'candidate' and directory != decoy_directory, 'wrong keyboard fixture cell')
     recorder = Recorder(framework, side, 'primary')
     decoy = DecoyOracle(decoy_directory)
@@ -83,16 +83,19 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
         return reply
 
     boundary = os.environ['PARITY_MODE'] == BOUNDARY_SCOPE
-    fixture_env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1'}
-    if boundary:
-        fixture_env['NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY'] = '1'
-    started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
-                         'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False,
-                         'env': fixture_env})
-    require(not started.error and started.body.get('success') is True, 'keyboard receiver did not start')
-    before = await target('before', lambda k: not boundary or (k.get('sibling') or {}).get('topology') is not None)
-    state = await call(wire, 'get_debug_state')
-    require(state.body.get('debuggeePid') == birth[0], 'not the installed session’s owned receiver')
+    if editor is None:
+        fixture_env = {'NATIVE_DISCOVERY_ORACLE_DIR': str(directory), 'NATIVE_DISCOVERY_SCOPED_KEYS': '1'}
+        if boundary:
+            fixture_env['NATIVE_DISCOVERY_SCOPED_KEYS_BOUNDARY'] = '1'
+        started = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent),
+                             'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False,
+                             'env': fixture_env})
+        require(not started.error and started.body.get('success') is True, 'keyboard receiver did not start')
+        before = await target('before', lambda k: not boundary or (k.get('sibling') or {}).get('topology') is not None)
+        state = await call(wire, 'get_debug_state')
+        require(state.body.get('debuggeePid') == birth[0], 'not the installed session’s owned receiver')
+    else:
+        recorder, target, foreign, birth, hwnd, before, physical_sample = editor
     other = await foreign('before')
     async_key = ctypes.WinDLL('user32', use_last_error=True).GetAsyncKeyState
     async_key.argtypes, async_key.restype = (ctypes.c_int,), ctypes.c_short
@@ -134,7 +137,8 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
     remaining = os.environ['PARITY_MODE'] == 'scoped-keys-remaining'
     menu_baseline = before
     if not remaining:
-        keypad = await keys({'automation_id': EDITOR, 'root_id': 'ScopedRoot', 'control_type': 'Edit'}, ['{numpadenter}'])
+        selector = {'name': 'Owned keyboard editor'} if editor else {'automation_id': EDITOR}
+        keypad = await keys({**selector, 'root_id': 'ScopedRoot', 'control_type': 'Edit'}, ['{numpadenter}'])
         require(not keypad.error and keypad.body.get('status') == 'PASS' and keypad.body.get('sent_keys') == ['NUMPADENTER'],
                 f'keypad request did not complete: {keypad.envelope}')
         typed = await target('keypad', lambda k: len(k['packets']) >= len(before['packets']) + 2)
@@ -153,11 +157,21 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
         no_focus = await target('focus-refused')
         require(no_focus['packets'] == typed['packets'] and no_focus['text'] == typed['text'], 'a focus refusal sent input')
 
-        changed = await keys({'xpath': "//*[@AutomationId='ScopedKeysEditor']"}, ['TAB', 'F8'])
-        require(not changed.error and changed.body.get('status') == 'FAIL' and changed.body.get('sent_keys') == ['TAB'] and
+        stroke = 'F2' if editor else 'TAB'
+        modifiers = ('ctrl', 'shift') if editor else ()
+        changed = await keys({'xpath': "//*[@AutomationId='ScopedKeysEditor']"}, [stroke, 'F8'], modifiers)
+        require(not changed.error and changed.body.get('status') == 'FAIL' and changed.body.get('sent_keys') == [stroke] and
                 changed.body.get('release_result', {}).get('released') is True, 'focus change did not stop the next requested down')
         tabbed = await target('focus-changed', lambda k: k['focus'] == 'ScopedKeysNext')
-        require(transitions(suffix(unaffected['packets'], tabbed['packets']), hwnd) == pair(9, 0x0F), 'focus drift sent more than the accepted Tab pair')
+        expected = ([(0x11, 0x1D, False, True), (0x10, 0x2A, False, True)] + pair(0x71, 0x3C) +
+                    [(0x10, 0x2A, False, False), (0x11, 0x1D, False, False)]) if editor else pair(9, 0x0F)
+        require(transitions(suffix(unaffected['packets'], tabbed['packets']), hwnd) == expected and
+                tabbed['foreground'] == hwnd and all(async_key(vk) >= 0 for vk in (0x10, 0x11, 0x71)),
+                'same-window focus failure did not stop the suffix and release only its modifiers')
+        if editor:
+            physical = await physical_sample('same-window-failure-physical')
+            require(physical['pressed'] == [] and physical['foreground'] == int(hwnd) and physical['keyboard'] == tabbed,
+                    'same-window failure did not settle on the original receiver without held keys')
         menu_baseline = tabbed
 
     before_menu = await call(wire, 'ui_find_element', {'automation_id': CHILD, 'control_type': 'MenuItem'})
@@ -200,6 +214,10 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
     final = await target('settled')
     require(final['packets'] == released['packets'], 'input replayed after cancellation')
     require(final['submenuInvocations'] == 1 and not final['submenuOpen'], 'the provider action did not remain a single invocation')
+    if editor:
+        physical = await physical_sample('cancel-physical-clear')
+        require(physical['pressed'] == [] and physical['foreground'] == int(hwnd) and physical['keyboard'] == final,
+                'cancelled input did not settle on the original receiver without held keys')
     recorder.record(f'tool:{TOOL}', 'signed submenu Enter, exact child invocation, physical prefix and reverse release' if remaining else
                     'signed keypad and submenu Enter, exact focus refusal, exact child invocation, physical prefix and reverse release',
                     {'pid': birth[0], 'birth': birth[1], 'hwnd': hwnd, 'cancelId': request_id, 'cancelPrefix': accepted}, calls)

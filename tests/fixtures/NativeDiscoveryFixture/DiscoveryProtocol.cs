@@ -70,6 +70,7 @@ public static class DiscoveryContract
     public const string HidePatternRoot = "hide-pattern-root";
     public const string ShowPatternSibling = "show-pattern-sibling";
     public const string SnapshotSample = "snapshot-sample";
+    public const string KeyboardSiblingForeground = "keyboard-sibling-foreground";
     public const string SnapshotChange = "snapshot-change";
     public const string SnapshotRestore = "snapshot-restore";
     public const string VirtualGridVariable = "NATIVE_DISCOVERY_VIRTUAL_GRID";
@@ -614,6 +615,7 @@ public static class DiscoveryCommands
         DiscoveryContract.HidePatternRoot,
         DiscoveryContract.ShowPatternSibling,
         DiscoveryContract.SnapshotSample,
+        DiscoveryContract.KeyboardSiblingForeground,
         DiscoveryContract.SnapshotChange,
         DiscoveryContract.SnapshotRestore,
         DiscoveryContract.VirtualGridSample,

@@ -184,8 +184,8 @@ def check_setup(lookup):
             'the original list was not resolved on the installed session')
 
 
-async def journey(wire, fixture, directory, decoy_directory, framework, side):
-    hosted()
+async def journey(wire, fixture, directory, decoy_directory, framework, side, *, qualification=False):
+    hosted('qualification' if qualification else SCOPE)
     require(framework == 'wpf' and side in ('reference', 'candidate') and directory != decoy_directory,
             'wrong installed held-modifier cell')
     oracle, decoy = SelectionOracle(directory), DecoyOracle(decoy_directory)
@@ -235,13 +235,92 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side):
             check_step(stage, before, after, identity, seq)
             replies.append(reply)
             before = after
-        check_decoy(other, await foreign('after'), before['fixture'])
+        after_clicks = await foreign('after')
+        check_decoy(other, after_clicks, before['fixture'])
         settled = await sample('settled')
         check_step(STAGES[-1], before, settled, identity, len(STAGES) + 2)
+        extra = []
+        if qualification:
+            extra = await ownership_edges(wire, desktop, sample, settled, identity)
+            check_decoy(after_clicks, await foreign('ownership-after'), settled['fixture'])
     record = Recorder(framework, side, 'primary')
     record.record('held-modifier-sequence', 'Signed Ctrl persisted across two original list row clicks, then cleared',
-                  {'selected': before['fixture']['heldSelection']['selected']}, replies)
+                  {'selected': before['fixture']['heldSelection']['selected']}, replies + extra)
+    if qualification:
+        for tool in (HOLD, GET, RELEASE):
+            record.record(f'tool:{tool}', 'Owned list selection, signed modifier transitions and independent physical state',
+                          {'identity': identity}, [reply for reply in replies + extra if reply.name == tool])
     return record
+
+
+async def ownership_edges(wire, desktop, sample, before, identity):
+    from ctypes import c_size_t, c_ubyte, c_uint32
+
+    from .native_owned_drag_consumer import EXTERNAL_SIGNATURE, RIGHT_CTRL
+
+    ctrl_down = (0x11, 0x1D, False, True)
+    shift_down = (0x10, 0x2A, False, True)
+    ctrl_up = (*ctrl_down[:3], False)
+    shift_up = (*shift_down[:3], False)
+    both = (0x10, 0x11, 0xA0, 0xA2)
+    calls = []
+
+    async def step(label, tool, args, body, expected, physical, *, error=None):
+        nonlocal before
+        reply = await call(wire, tool, args)
+        after = await sample(label)
+        require((reply.error, reply.body) == (None, body) if error is None else reply.error == error,
+                f'{label}: wrong ownership response: {reply.envelope}')
+        raw = after['fixture']
+        require(receiver_id(raw) == identity and raw['seq'] == before['fixture']['seq'] + 1 and
+                after['desktop']['foreground'] == int(identity[2]) and after['desktop']['owner'] == identity[0] and
+                raw['keyboard']['foreground'] == identity[2] and raw['heldSelection']['focusWithin'] and
+                raw['heldSelection'] == before['fixture']['heldSelection'] and after['desktop']['pressed'] == list(physical),
+                f'{label}: changed ownership, selection, or physical state')
+        packets = suffix(before['fixture']['keyboard']['packets'], raw['keyboard']['packets'])
+        require(transitions(packets, identity[2]) == expected, f'{label}: unexpected product input')
+        calls.append(reply)
+        before = after
+        return after
+
+    for label, tool, args, body, edges, physical in (
+        ('fresh-hold', HOLD, {'modifiers': ['ctrl']}, {'held': True, 'modifiers': ['ctrl']}, [ctrl_down], CTRL),
+        ('repeat-hold', HOLD, {'modifiers': ['ctrl']}, {'held': True, 'modifiers': ['ctrl']}, [], CTRL),
+        ('hold-shift', HOLD, {'modifiers': ['shift']}, {'held': True, 'modifiers': ['ctrl', 'shift']}, [shift_down], both),
+        ('get-both', GET, {}, {'modifiers': ['ctrl', 'shift']}, [], both),
+        ('release-shift', RELEASE, {'modifiers': ['shift']}, {'released': True, 'modifiers': ['ctrl']}, [shift_up], CTRL),
+        ('get-subset', GET, {}, {'modifiers': ['ctrl']}, [], CTRL),
+        ('release-remaining', RELEASE, {'modifiers': 'all'}, {'released': True, 'modifiers': []}, [ctrl_up], ()),
+    ):
+        await step(label, tool, args, body, edges, physical)
+
+    def foreign_edge(early, late, down):
+        packets = suffix(early['fixture']['keyboard']['packets'], late['fixture']['keyboard']['packets'])
+        require(len(packets) == 1 and packets[0]['vk'] in (0x11, RIGHT_CTRL) and
+                (packets[0]['hwnd'], packets[0]['signature'], packets[0]['scan'],
+                 packets[0]['extended'], packets[0]['down']) == (identity[2], EXTERNAL_SIGNATURE, 0x1D, True, down) and
+                late['desktop']['foreground'] == int(identity[2]) and late['desktop']['owner'] == identity[0] and
+                late['desktop']['pressed'] == ([0x11, RIGHT_CTRL] if down else []),
+                'external right Ctrl edge or independent sided state was not observed at the original receiver')
+
+    key_event = desktop.user.keybd_event
+    key_event.argtypes, key_event.restype = (c_ubyte, c_ubyte, c_uint32, c_size_t), None
+    key_event(RIGHT_CTRL, 0x1D, 0x01, EXTERNAL_SIGNATURE)
+    try:
+        external = await sample('foreign-ctrl-down')
+        foreign_edge(before, external, True)
+        before = external
+        await step('refuse-foreign-ctrl', HOLD, {'modifiers': ['ctrl']}, None, [], (0x11, RIGHT_CTRL),
+                   error="Modifier 'ctrl' is already down outside this session.")
+        await step('get-no-foreign-debt', GET, {}, {'modifiers': []}, [], (0x11, RIGHT_CTRL))
+        await step('release-no-foreign-debt', RELEASE, {'modifiers': 'all'}, {'released': True, 'modifiers': []}, [], (0x11, RIGHT_CTRL))
+    finally:
+        key_event(RIGHT_CTRL, 0x1D, 0x03, EXTERNAL_SIGNATURE)
+    clear = await sample('external-released-own-key')
+    foreign_edge(before, clear, False)
+    before = clear
+    await step('get-after-foreign-release', GET, {}, {'modifiers': []}, [], ())
+    return calls
 
 
 def replay(frames, fixture_journal, decoy_journal, processes):

@@ -22,11 +22,15 @@ internal sealed class KeyboardScene
     private nint _sibling;
     private readonly List<Packet> _siblingPackets = [];
     private Task<JsonObject>? _siblingTopology;
+    private Func<bool>? _focusSibling;
+    private Action? _activateSibling;
+    private JsonObject? _scopeLoss;
 
     private const string EditorId = "ScopedKeysEditor";
     private const string SiblingOnlyId = "ScopedKeysSiblingOnly";
 
-    private readonly record struct Packet(string Hwnd, long Vk, long Scan, bool Extended, bool Down, long Signature, string Focus, long ObservedMs);
+    private readonly record struct Packet(string Hwnd, long Vk, long Scan, bool Extended, bool Down, long Signature,
+        string Focus, long ObservedMs, string Foreground);
 
     internal void AddControls(Panel panel)
     {
@@ -67,7 +71,7 @@ internal sealed class KeyboardScene
         window.Closed += (_, _) => ComponentDispatcher.ThreadFilterMessage -= Observe;
     }
 
-    internal void ShowOwnedSibling(Window owner)
+    internal void ShowOwnedSibling(Window owner, bool scopeLoss)
     {
         var duplicate = new TextBox { Text = "Owned sibling", Height = 24 };
         var siblingOnly = new TextBox { Height = 24 };
@@ -84,10 +88,39 @@ internal sealed class KeyboardScene
         };
         sibling.Show();
         _sibling = new WindowInteropHelper(sibling).Handle;
+        if (scopeLoss)
+        {
+            _focusSibling = () =>
+            {
+                sibling.Activate();
+                siblingOnly.Focus();
+                return GetForegroundWindow() == _sibling;
+            };
+            _activateSibling = () =>
+            {
+                var packet = _packets[^1];
+                var before = GetForegroundWindow();
+                FocusSibling();
+                var after = GetForegroundWindow();
+                GetWindowThreadProcessId(_main, out var originalPid);
+                GetWindowThreadProcessId(_sibling, out var siblingPid);
+                _scopeLoss = new JsonObject
+                {
+                    ["ordinal"] = _packets.Count, ["packetTick"] = packet.ObservedMs,
+                    ["transitionTick"] = Environment.TickCount64,
+                    ["before"] = DiscoveryContract.HandleText(before), ["after"] = DiscoveryContract.HandleText(after),
+                    ["originalRoot"] = DiscoveryContract.HandleText(GetAncestor(_main, 2)),
+                    ["siblingRoot"] = DiscoveryContract.HandleText(GetAncestor(_sibling, 2)),
+                    ["originalPid"] = originalPid, ["siblingPid"] = siblingPid, ["focus"] = FocusId(),
+                };
+            };
+        }
         var main = _main;
         var other = _sibling;
         _siblingTopology = Task.Run(() => ObserveTopology(main, other));
     }
+
+    internal bool FocusSibling() => _focusSibling?.Invoke() == true;
 
     private static JsonObject ObserveTopology(nint main, nint other)
     {
@@ -122,7 +155,18 @@ internal sealed class KeyboardScene
         if (recipient == _packets && message.hwnd != _main && GetAncestor(message.hwnd, 3) != _main) return;
         var bits = message.lParam.ToInt64();
         recipient.Add(new Packet(DiscoveryContract.HandleText(message.hwnd), message.wParam.ToInt64(), (bits >> 16) & 0xFF,
-            (bits & (1L << 24)) != 0, message.message is 0x0100 or 0x0104, GetMessageExtraInfo().ToInt64(), FocusId(), Environment.TickCount64));
+            (bits & (1L << 24)) != 0, message.message is 0x0100 or 0x0104, GetMessageExtraInfo().ToInt64(), FocusId(),
+            Environment.TickCount64, DiscoveryContract.HandleText(GetForegroundWindow())));
+        var packet = recipient[^1];
+        if (_activateSibling is { } activate && recipient == _packets && message.hwnd == _main &&
+            packet is { Vk: 0x77, Scan: 0x42, Extended: false, Down: false, Signature: 0x4E434442, Focus: "ScopedKeysNext" })
+        {
+            _activateSibling = null;
+            activate();
+        }
+        if (_focusSibling is not null && recipient == _packets && message.hwnd == _main &&
+            packet is { Vk: 0x71, Scan: 0x3C, Extended: false, Down: false, Signature: 0x4E434442, Focus: EditorId })
+            _next.Focus();
     }
 
     private static string FocusId() => Keyboard.FocusedElement is DependencyObject target ? AutomationProperties.GetAutomationId(target) : "";
@@ -138,6 +182,7 @@ internal sealed class KeyboardScene
         ["submenuInvocations"] = _submenuInvocations,
         ["shortcutCommands"] = new JsonArray(_plainSave, _shiftedSave),
         ["packets"] = JsonSerializer.SerializeToNode(_packets, PacketJson),
+        ["scopeLoss"] = _scopeLoss?.DeepClone(),
         ["sibling"] = _sibling == 0 ? null : new JsonObject
         {
             ["hwnd"] = DiscoveryContract.HandleText(_sibling),
@@ -148,5 +193,6 @@ internal sealed class KeyboardScene
 
     [DllImport("user32.dll")] private static extern nint GetAncestor(nint hwnd, uint flags);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint processId);
     [DllImport("user32.dll")] private static extern nint GetMessageExtraInfo();
 }

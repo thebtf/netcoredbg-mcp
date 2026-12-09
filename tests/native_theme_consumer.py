@@ -122,7 +122,7 @@ def theme_capture(journey, cleanup):
             require(theme_settings() == mutation.original, 'could not restore the original settings after theme drain')
 
 
-async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, mutation, fallback=False):
+async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, mutation, fallback=False, qualification=False):
     require(framework == 'wpf' and oracle_dir != decoy_dir, 'expected a separate owned WPF receiver')
     recorder = Recorder(framework, side, 'fallback' if fallback else 'primary')
     start = await call(wire, 'start_debug', {'program': str(fixture_dll), 'cwd': str(fixture_dll.parent),
@@ -134,6 +134,28 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
     require(debug.error is None and debug.body.get('debuggeePid') == initial['pid'], 'theme receiver is not this client’s target')
     witness_log(oracle_dir, 'theme-before', initial, next_request=wire.next_id)
     original = mutation.original = theme_settings()
+    if qualification:
+        from .native_text_keys_consumer import KeyboardSnapshotOracle, unchanged_decoy
+        from .native_window_discovery_consumer import DecoyOracle
+
+        decoy = DecoyOracle(decoy_dir)
+        _, other = await decoy.bracket()
+        require(other['pid'] != initial['pid'], 'theme receiver and passive decoy must be distinct')
+        witness_log(decoy_dir, 'theme-decoy-before', other, next_request=wire.next_id)
+
+        def registry(label, value):
+            values = None if value is None else {
+                name: None if item is None else {'kind': item[1], 'data': item[0].hex() if isinstance(item[0], bytes) else item[0]}
+                for name, item in value.items()
+            }
+            witness_log(oracle_dir, label, {'values': values}, next_request=wire.next_id)
+
+        async def decoy_after():
+            _, after = await decoy.bracket()
+            unchanged_decoy(other, after)
+            witness_log(decoy_dir, 'theme-decoy-after', after, next_request=wire.next_id)
+
+        registry('registry-before', original)
     requests = []
     facts = {}
     if fallback:
@@ -145,6 +167,18 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
                 restore_settings(original)
                 broadcast_restoration()
                 require(theme_settings() == original, 'could not undo an unexpected bridge-less theme change')
+        if qualification:
+            expected_seq = KeyboardSnapshotOracle(oracle_dir).send('snapshot-sample')
+            async with asyncio.timeout(12):
+                while (after := read_observation(oracle_dir)) is None or after.get('seq') != expected_seq:
+                    await asyncio.sleep(.025)
+            require(after['appliedActions'][-1:] == ['snapshot-sample'] and not after['rejections'] and
+                    (after['pid'], after['processStartTicks'], after['theme']) ==
+                    (initial['pid'], initial['processStartTicks'], initial['theme']) and theme_settings() == original,
+                    'bridge-less refusal was not followed by the same visual, registry and notification state')
+            witness_log(oracle_dir, 'theme-refused-settled', after, next_request=wire.next_id)
+            registry('registry-after-refusal', theme_settings())
+            await decoy_after()
         recorder.record(f'tool:{TOOL}', 'no registry change in the bridge-less route', {'refusal': reply.error}, [reply])
         return recorder
 
@@ -172,6 +206,8 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
             if expected_from != target:
                 require(state['background'] != current['theme']['background'], 'receiver did not apply the new visual state')
             witness_log(oracle_dir, 'theme-applied-' + target, observed, next_request=wire.next_id)
+            if qualification:
+                registry(f'registry-applied-{reply.request["id"]}', theme_settings())
             requests.append(reply)
             current = observed
     finally:
@@ -188,6 +224,9 @@ async def journey(wire, fixture_dll, oracle_dir, decoy_dir, framework, side, *, 
                     and restored['theme']['background'] == initial['theme']['background'], 'theme cleanup could not be proven')
             witness_log(oracle_dir, 'theme-restored', restored, next_request=wire.next_id)
             facts['originalSettingsRestored'] = True
+    if qualification:
+        registry('registry-restored', theme_settings())
+        await decoy_after()
     facts['modesObserved'] = sorted({result.body['to'] for result in requests})
     recorder.record(f'tool:{TOOL}', 'real scoped test account, both registry values and owned visual state', facts, requests)
     return recorder
