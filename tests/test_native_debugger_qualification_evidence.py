@@ -26,6 +26,8 @@ def origin(platform):
         "jobId": 17,
         "hostSha256": "b" * 64,
         "referenceEntrySha256": "1" * 64,
+        "candidateEntry": "/qualification/install/native",
+        "referenceEntry": "/qualification/reference/env/mcp",
         "packageSha256": "c" * 64,
         "wheelSha256": proof.WHEEL_DIGEST,
         "packageMembers": dict.fromkeys(names, "d" * 64),
@@ -70,6 +72,9 @@ def test_index_binds_the_complete_frozen_contract_to_registered_uploads(tmp_path
     assert receipt["coverage"] == {"tools": [], "prompts": [], "resources": []}
     assert receipt["packageMembers"] == stamp["packageMembers"]
     assert receipt["referenceEntrySha256"] == stamp["referenceEntrySha256"]
+    assert (receipt["candidateEntry"], receipt["referenceEntry"]) == (
+        stamp["candidateEntry"], stamp["referenceEntry"],
+    )
     assert {case["id"] for case in receipt["cases"]} == set(proof.CASES)
     linked = link_upload(receipt, "e" * 64, "f" * 64)
     assert linked["artifact"] == f"NCD-007-{platform}-41-1"
@@ -88,6 +93,7 @@ def test_index_binds_the_complete_frozen_contract_to_registered_uploads(tmp_path
         ("member", "package members"),
         ("empty-original", "Missing reference"),
         ("reference-entry", "installed entry"),
+        ("same-entry-path", "distinct installed debugger entry paths"),
     ],
 )
 def test_partial_or_substituted_originals_do_not_get_a_complete_index(tmp_path, defect, message):
@@ -107,6 +113,8 @@ def test_partial_or_substituted_originals_do_not_get_a_complete_index(tmp_path, 
         records[0]["reference"] = {}
     elif defect == "reference-entry":
         del stamp["referenceEntrySha256"]
+    elif defect == "same-entry-path":
+        stamp["candidateEntry"] = stamp["referenceEntry"]
     with pytest.raises(ValueError, match=message):
         proof.receipt(tmp_path, stamp, current, owned_cleanup=defect != "cleanup")
     assert not (tmp_path / "profiles.json").exists()

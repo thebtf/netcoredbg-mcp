@@ -70,6 +70,12 @@ def receipt(
         ),
         "Missing exact installed entry or native package digest",
     )
+    entries = {label: origin.get(label) for label in ("candidateEntry", "referenceEntry")}
+    require(
+        all(isinstance(value, str) and value.strip() for value in entries.values())
+        and len(set(entries.values())) == 2,
+        "Missing distinct installed debugger entry paths",
+    )
     names = {"NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll"}
     names.update(("libcoreclr.so", *LINUX_HELPERS) if platform == "linux-x64" else ("coreclr.dll",))
     members = origin.get("packageMembers")
@@ -94,6 +100,7 @@ def receipt(
     return {
         **header,
         **ids,
+        **entries,
         "hostSha256": digests["hostSha256"],
         "referenceEntrySha256": digests["referenceEntrySha256"],
         "ownedCleanup": True,
