@@ -978,7 +978,7 @@ internal sealed class DiscoveryScene
         {
             var center = raster.PointToScreen(new Point(raster.ActualWidth / 2, raster.ActualHeight / 2));
             observation["composedCapture"] = _capture.Snapshot(new WindowInteropHelper(captureWindow).Handle,
-                (int)center.X, (int)center.Y, false);
+                (int)center.X, (int)center.Y, focused: false, text: string.Empty);
         }
         if (_theme is not null) observation["theme"] = _theme.Observation();
         if (_keyboard is not null) observation["keyboard"] = _keyboard.Snapshot();
