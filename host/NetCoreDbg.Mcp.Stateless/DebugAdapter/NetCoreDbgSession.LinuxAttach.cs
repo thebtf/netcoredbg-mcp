@@ -19,7 +19,7 @@ internal sealed partial class NetCoreDbgSession
     private PassiveStockAdapterStage? _passiveAdapterStage;
     private volatile bool _passiveAdapterStopped;
 
-    internal static bool SupportsProcessBoundAttach => OperatingSystem.IsWindows() || LinuxClrAttachTarget.Supported;
+    internal static bool SupportsAttach => OperatingSystem.IsWindows() || LinuxClrAttachTarget.Supported || DarwinClrAttachTarget.Supported;
 
     internal bool PassiveAdapterStopped => _passiveAdapterStopped;
 

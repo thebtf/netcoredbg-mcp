@@ -801,12 +801,15 @@ internal sealed partial class NetCoreDbgSession : IAsyncDisposable
         TimeSpan stopTimeout, CancellationToken cancellationToken, Action<string>? resourceEventObserver = null,
         Action<object>? jobObservationForTest = null, Action<object>? beforeAttachInitializeForTest = null)
     {
-        if (!SupportsProcessBoundAttach) throw new PlatformNotSupportedException("Process-bound attach is unavailable on this platform.");
+        if (!SupportsAttach) throw new PlatformNotSupportedException("Process-bound attach is unavailable on this platform.");
         ArgumentException.ThrowIfNullOrWhiteSpace(debuggerPath);
         if (processId <= 0) throw new ArgumentOutOfRangeException(nameof(processId));
         RequirePositiveTimeout(initializeTimeout, nameof(initializeTimeout));
         RequirePositiveTimeout(requestTimeout, nameof(requestTimeout));
         RequirePositiveTimeout(stopTimeout, nameof(stopTimeout));
+        if (OperatingSystem.IsMacOS())
+            return await PrepareDarwinAttachAsync(debuggerPath, processId, initializeTimeout, requestTimeout, stopTimeout,
+                cancellationToken, resourceEventObserver, beforeAttachInitializeForTest).ConfigureAwait(false);
         if (OperatingSystem.IsLinux())
             return await PrepareLinuxAttachAsync(debuggerPath, processId, initializeTimeout, requestTimeout, stopTimeout,
                 cancellationToken, resourceEventObserver, beforeAttachInitializeForTest).ConfigureAwait(false);
