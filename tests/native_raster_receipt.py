@@ -19,7 +19,7 @@ import io
 import json
 import os
 import re
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from zipfile import ZipFile
 
 from PIL import Image
@@ -563,6 +563,13 @@ def _display_layout(rows):
     return layout
 
 
+def prepared_display(displays):
+    require(isinstance(displays, (list, tuple)), "missing independently observed raster displays")
+    rows = list(displays)
+    _display_layout(rows)
+    return _secondary(rows)
+
+
 def _display_cleanup(info):
     cleanup = info.get("cleanup")
     require(isinstance(cleanup, dict) and cleanup.get("status") == "completed" and cleanup.get("errors") == []
@@ -669,7 +676,92 @@ def _display_samples(raw, active_raw, stamp, *, completed=True):
     return display, {"path": "ncd-031-display-topology.json", "sha256": _digest(raw)}
 
 
-def _replay_locations(read_member, header, stamp, bridge_hash, display, plans, *, prior=None):
+def _prepared_process(replay, summary, stamp, side, journey, stages):
+    require(all(summary.get(key) == value for key, value in stamp.items()),
+            f"{side}/{journey}: unrelated or historical prepared capture")
+    inputs = stamp["inputs"]
+    controlled = journey in ("affinity", "typed-bitblt")
+    calibration = journey in ("protected", "stock-compositor")
+    peer = "reference" if side == "reference" else "host"
+    bridge = "frozenBridge" if side == "reference" else "controlled" if controlled else "bridge"
+    fixture = inputs["calibration" if calibration else "fixture"]
+    require(summary["host_sha256"] == inputs[peer]["sha256"]
+            and summary["bridge_sha256"] == inputs[bridge]["sha256"]
+            and summary["controlledTransport"] is controlled, f"{side}/{journey}: wrong prepared executable")
+    if journey not in ("core", "affinity"):
+        require(summary["debugger_sha256"] == inputs["adapter"]["sha256"]
+                and summary["fixture_sha256"] == inputs["fixture"]["sha256"]
+                and (not calibration or summary["calibration_fixture_sha256"] == fixture["sha256"]),
+                f"{journey}: wrong debugger or fixture bytes")
+    if controlled:
+        trace = replay.load(f"controlled-{'affinity' if journey == 'affinity' else 'primary'}.log.identity.json")
+        require(trace["source_identity"] == stamp["controlledSourceSha256"], f"{journey}: wrong controlled source")
+        for assembly, name in (("bridge_assembly", "controlledBridgeAssembly"), ("host_assembly", "controlledHostAssembly")):
+            require(trace[assembly]["sha256"] == inputs[name]["sha256"], f"{journey}: wrong controlled assembly")
+
+    process = summary["processExit"]
+    require(type(process["pid"]) is int and process["pid"] > 0 and type(process["exitCode"]) is int
+            and process["exitCode"] == process["tailBytes"] == 0 and process["survivors"] == [],
+            f"{side}/{journey}: no clean original peer exit")
+    (start,) = (call for call in replay.frames["sent"].values() if call.get("method") == "tools/call"
+                and call["params"]["name"] == "start_debug")
+    args = start["params"]["arguments"]
+    started = envelope(replay.frames["received"][start["id"]]["result"])
+    require(args["program"] == fixture["path"] and args["pre_build"] is False and args["stop_at_entry"] is False
+            and started["data"]["success"] is True and all(
+                start["id"] < replay.rows[stage]["requestId"] < replay.rows["stop"]["requestId"] for stage in stages),
+            f"{side}/{journey}: capture outside the exact launched session")
+    if journey == "protected":
+        require(args["env"]["NETCOREDBG_TEST_CAPTURE_CALIBRATION"] == "compositor-protected",
+                "wrong protected calibration fixture mode")
+        _prepared_protection(replay, process["pid"], inputs)
+
+
+def _prepared_protection(replay, host_pid, inputs):
+    row, request, reply = replay.call("protected-affinity", SCREEN)
+    args = request["params"]["arguments"]
+    target, cover = row["window"], row["cover"]
+    before = row["before"]
+    session = before["session"]
+    require(type(session) is int and session > 0 and before == row["after"] and before["hostPid"] == host_pid
+            and row["covered"] is True and before["affinity"] == row["affinity"] == 0x11
+            and target["pid"] != cover["pid"] and target["hwnd"] != cover["hwnd"],
+            "protected capture did not retain an independent same-session receiver and cover")
+    for key, owner in (("target", target), ("cover", cover)):
+        sample = before[key]
+        require(sample["session"] == session and type(sample["pid"]) is int and sample["pid"] == owner["pid"] > 0
+                and type(sample["hwnd"]) is int and sample["hwnd"] == owner["hwnd"] > 0
+                and type(sample["birth"]) in (int, float) and sample["birth"] > 0,
+                f"protected capture lost the original {key}")
+    require(PureWindowsPath(before["target"]["image"]) in (
+                PureWindowsPath(inputs["calibrationHost"]["path"]), PureWindowsPath(inputs["runtime"]["path"]))
+            and PureWindowsPath(before["cover"]["image"]) == PureWindowsPath(inputs["fixtureHost"]["path"]),
+            "protected window and cover do not belong to the prepared fixtures")
+    require(args["compositor_fallback"] is True and args["expected_hwnd"] == target["hwnd"],
+            "protected request did not name the original HWND")
+    _strict_request(row, args, wrong=False)
+    error = envelope(reply["result"], refused=True)
+    require(error == row["refusal"] and set(error) <= {"error", "state", "code", "next_actions", "message"}
+            and error.get("code") == "PHYSICAL_CAPTURE_PROVENANCE_UNAVAILABLE" and "policy forbids" in error["error"]
+            and row["filesBefore"] == row["filesAfter"] == [] and "media" not in row
+            and replay.rows["stop"]["pid"] == target["pid"],
+            "protected capture did not refuse without pixels or retained files on the original receiver")
+
+
+def _observed_catalogue(replay):
+    tools = {}
+    for ident, frame in replay.frames["sent"].items():
+        if frame.get("method") == "tools/list":
+            for schema in replay.frames["received"][ident]["result"]["tools"]:
+                name = schema["name"]
+                if name in PROFILE_CALLS:
+                    require(name not in tools, f"duplicate raster tool catalogue entry: {name}")
+                    tools[name] = (ident, schema["inputSchema"]["properties"])
+    require(tools.keys() == PROFILE_CALLS.keys(), "missing original raster tool catalogue")
+    return tools
+
+
+def _replay_locations(read_member, header, stamp, bridge_hash, display, plans, *, prior=None, catalogues=None):
     peers = {side: {} if prior is None else dict(prior[side]) for side in ("candidate", "reference")}
     continuation_mode = prior is not None
     for side, observed in peers.items():
@@ -702,6 +794,11 @@ def _replay_locations(read_member, header, stamp, bridge_hash, display, plans, *
                 expected_display = PRIMARY_DISPLAY if side == "reference" else display
                 require(replay.core_display() == expected_display, f"{prefix}: placement differs from the active attestation")
             cleanup = replay.cleanup(expect_retained=any(stage not in ("unknown-affinity", "protected-affinity") for stage in stages))
+            if catalogues is not None:
+                _prepared_process(replay, summary, stamp, side, journey, stages)
+                if journey == "core":
+                    catalogues[side] = _observed_catalogue(replay)
+                prefix = "raw/" + prefix
             for stage in stages:
                 require(stage not in observed, f"duplicate {side} case: {stage}")
                 observed[stage] = {"directory": prefix, **_check_stage(replay, stage), "cleanup": cleanup}
@@ -729,10 +826,14 @@ def _original_core(path, stamp, bridge_hash):
     return peers, {**topology, "path": "evidence/" + topology["path"], "archive": continuation.ORIGINAL}
 
 
-def _replay_journeys(output, header, stamp, bridge_hash, display, *, prior=None):
+def _replay_journeys(output, header, stamp, bridge_hash, display, *, prior=None, catalogues=None):
     label_map = json.loads((output / "journeys.json").read_bytes())
+    if catalogues is not None:
+        expected = {"candidate": {"core": list(CANDIDATE_CORE), **{k: list(v) for k, v in REMAINING.items()}},
+                    "reference": {"core": list(REFERENCE_CORE)}}
+        require(prior is None and label_map == expected, "prepared raster needs every current journey and no historical rows")
     peers = _replay_locations(lambda name: (output / name).read_bytes(), header, stamp, bridge_hash, display,
-                              label_map, prior=prior)
+                              label_map, prior=prior, catalogues=catalogues)
     for side, observed in peers.items():
         required = set((*CASES["AC-036-1"], *(CASES["AC-036-2"] if side == "candidate" else PAIRED_NEGATIVES)))
         require(set(observed) == required, f"{side}: incomplete or extra observation stages")
@@ -747,6 +848,52 @@ def _replay_journeys(output, header, stamp, bridge_hash, display, *, prior=None)
         require(actual.keys() == reference.keys() and all(actual[k] == reference[k] for k in actual.keys() - local_fields),
                 f"{stage}: compared different public options")
     return peers
+
+
+def replay_prepared_raster(output, stamp, displays):
+    """Replay raw originals of this prepared NCD-006 pair, not NCD-036 archives."""
+    from .native_ui_qualification_pair import CARD as PREPARED_CARD
+
+    raw = output / "raw"
+    require(stamp["card"] == PREPARED_CARD and stamp["platform"] == PLATFORM and stamp["wheelSha256"] == DIGEST
+            and json.loads((raw / "identity.json").read_bytes()) == stamp, "wrong prepared raster identity")
+    display = prepared_display(displays)
+    require(json.loads((raw / "displays.json").read_bytes()) == list(displays), "prepared raster displays changed")
+    advertised = {}
+    peers = _replay_journeys(raw, stamp, stamp, stamp["bridgeSha256"], display, catalogues=advertised)
+    return _prepared_groups(peers, advertised)
+
+
+def _prepared_groups(peers, advertised):
+    catalog = json.loads((REFERENCE / "catalog.json").read_bytes())["catalog"]["tools"]
+    groups = {}
+    for tool, paired_stages in PROFILE_CALLS.items():
+        properties = catalog[tool]["inputSchema"]["properties"]
+        received_id, wheel_properties = advertised["reference"][tool]
+        require(set(wheel_properties) == set(properties) <= set(advertised["candidate"][tool][1]),
+                f"prepared pair did not advertise the frozen options for {tool}")
+        group = groups[tool] = []
+        for field in (None, *properties):
+            ident = f"tool:{tool}" if field is None else f"tool:{tool}/{field}"
+            if field is None:
+                actual, reference = ({stage: row for stage, row in peers[side].items()
+                                      if row["request"]["params"]["name"] == tool} for side in ("candidate", "reference"))
+                if tool == SCREEN:
+                    # Do not substitute an ordinary capture of a protected window for an unsupported guarded call.
+                    reference["protected-affinity"] = {
+                        "directory": "raw/reference/core", "member": "frames.json", "catalogReplyId": received_id,
+                        "limitation": "The frozen wheel does not advertise the guarded compositor_fallback option.",
+                    }
+            else:
+                stages = [stage for stage in paired_stages if all(
+                    field in rows[stage]["request"]["params"]["arguments"] for rows in peers.values())]
+                require(bool(stages), f"no paired original argument for {ident}")
+                actual, reference = ({stage: peers[side][stage] for stage in stages} for side in ("candidate", "reference"))
+            group.append({"id": ident, "request": {stage: row["request"] for stage, row in actual.items()},
+                          "reference": reference, "actual": actual,
+                          "observed": "Original installed MCP exchanges, independent raster or input witnesses, and clean exits",
+                          "status": "PRODUCT_WORKS"})
+    return groups
 
 
 def assemble(output, package, *, source, run, attempt, job, store):
