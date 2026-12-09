@@ -74,10 +74,14 @@ __all__ = [
     "unpack",
 ]
 
-HOSTS = {"windows-x64": "NetCoreDbg.Mcp.Stateless.exe", "linux-x64": "NetCoreDbg.Mcp.Stateless"}
-RIDS = {"windows-x64": "win-x64", "linux-x64": "linux-x64"}
-RUNNERS = {"windows-x64": ("Windows", "win32"), "linux-x64": ("Linux", "linux")}
+HOSTS = {"windows-x64": "NetCoreDbg.Mcp.Stateless.exe", "linux-x64": "NetCoreDbg.Mcp.Stateless",
+         "linux-arm64": "NetCoreDbg.Mcp.Stateless"}
+RIDS = {"windows-x64": "win-x64", "linux-x64": "linux-x64", "linux-arm64": "linux-arm64"}
+RUNNERS = {"windows-x64": ("Windows", "win32"), "linux-x64": ("Linux", "linux"), "linux-arm64": ("Linux", "linux")}
 MACHINES = frozenset({"amd64", "x86_64"})
+ARM64_MACHINES = frozenset({"arm64", "aarch64"})
+LINUX_LAUNCH_HELPER = "netcoredbg-mcp-linux-launch"
+LINUX_HELPERS = (LINUX_LAUNCH_HELPER, "netcoredbg-adapter-stdout")
 SHA_PATTERN = re.compile("[0-9a-f]{40}")
 
 STOCK_RELEASE = "3.2.0-1092"
@@ -90,6 +94,11 @@ STOCK = {
     "linux-x64": (
         "netcoredbg-linux-amd64.tar.gz",
         "080eb3b2d2152465f599d3b33d1ee6e747794e11cc0a3773ec689f5e5f2c5afa",
+        "netcoredbg",
+    ),
+    "linux-arm64": (
+        "netcoredbg-linux-arm64.tar.gz",
+        "065ff49badec8a695dbea2de6ab6a330c774a191e426a217ab8cc05250627ccb",
         "netcoredbg",
     ),
 }
@@ -178,7 +187,7 @@ def admission(
     """Refuse unless this is the disposable hosted run at the exact source it claims."""
     require(
         platform_key in RUNNERS,
-        f"only windows-x64 and linux-x64 are supported, not {platform_key!r}",
+        f"unsupported native platform {platform_key!r}",
     )
     require(run_id > 0 and attempt > 0, "missing run identity")
     require(
@@ -199,9 +208,11 @@ def admission(
         "the runner does not belong to this repository",
     )
     require(os.environ.get("RUNNER_OS") == runner_os, f"the runner is not {runner_os}")
-    require(os.environ.get("RUNNER_ARCH", "").upper() == "X64", "the runner is not x64")
+    arch = "ARM64" if platform_key == "linux-arm64" else "X64"
+    require(os.environ.get("RUNNER_ARCH", "").upper() == arch, f"the runner is not {arch.lower()}")
     require(sys.platform == sys_platform, f"this platform is not {platform_key}")
-    require(platform.machine().lower() in MACHINES, "the machine is not x86-64")
+    machines = ARM64_MACHINES if arch == "ARM64" else MACHINES
+    require(platform.machine().lower() in machines, f"the machine is not {arch}")
     head = subprocess.check_output(
         ["git", "rev-parse", "--verify", "HEAD"], cwd=checkout, text=True, encoding="utf-8"
     ).strip()
@@ -279,7 +290,10 @@ def build(platform_key: str, checkout: Path, scratch: Path) -> Path:
             info = zipfile.ZipInfo(name)
             info.create_system = 3
             info.compress_type = zipfile.ZIP_DEFLATED
-            published_mode = path.stat().st_mode if platform_key == "linux-x64" else (0o755 if path == host else 0o644)
+            published_mode = path.stat().st_mode if platform_key.startswith("linux-") else (0o755 if path == host else 0o644)
+            if platform_key.startswith("linux-") and PurePosixPath(name).name in LINUX_HELPERS:
+                require(name in LINUX_HELPERS and path.lstat().st_mode == 0o100755,
+                        f"the published Linux helper {name} must be one regular mode-755 member")
             mode = published_mode & 0o755 if published_mode & 0o111 else 0o644
             info.external_attr = (0o100000 | mode) << 16
             with path.open("rb") as source, archive.open(info, "w") as member:
@@ -311,7 +325,7 @@ def stock_adapter(platform_key: str, work: Path) -> Path:
     return found[0]
 
 
-def unpack(package: Path, root: Path, host: str) -> Path:
+def unpack(package: Path, root: Path, host: str, *, require_linux_helpers: bool = False) -> Path:
     """Extract the hashed package into a fresh install and return its executable."""
     require(not root.exists(), f"the private install already exists: {root}")
     root.mkdir()
@@ -326,6 +340,16 @@ def unpack(package: Path, root: Path, host: str) -> Path:
                 (member.external_attr >> 16) & 0o170000 != 0o120000,
                 "unexpected link in the native package",
             )
+        has_linux_helpers = False
+        for name in LINUX_HELPERS:
+            helpers = [member for member in archive.infolist()
+                       if PurePosixPath(member.filename).name.casefold() == name.casefold()]
+            if helpers or require_linux_helpers:
+                require(len(helpers) == 1 and helpers[0].filename == name and helpers[0].create_system == 3
+                        and helpers[0].external_attr >> 16 == 0o100755,
+                        f"the archived Linux helper {name} must be one regular mode-755 member")
+                has_linux_helpers = True
+        require(not has_linux_helpers or os.name != "nt", "Linux helpers require a POSIX install")
         archive.extractall(root)
         if os.name != "nt":
             for member in archive.infolist():
@@ -335,6 +359,29 @@ def unpack(package: Path, root: Path, host: str) -> Path:
     executable = root / host
     require(executable.is_file(), f"the extracted install has no {host}")
     return executable
+
+
+def qualification_package_members(package: Path, installed: Path, platform_key: str) -> dict[str, str]:
+    names = ("NetCoreDbg.Mcp.Stateless.dll", "YamlDotNet.dll")
+    names += ("libcoreclr.so", *LINUX_HELPERS) if platform_key.startswith("linux-") else ("coreclr.dll",)
+    result = {}
+    with zipfile.ZipFile(package) as archive:
+        for name in names:
+            members = [entry for entry in archive.infolist()
+                       if PurePosixPath(entry.filename).name.casefold() == name.casefold()]
+            require(len(members) == 1 and members[0].filename == name and members[0].create_system == 3
+                    and (members[0].external_attr >> 16) & 0o170000 == 0o100000,
+                    f"the qualification ZIP must carry one regular root member named {name}")
+            with archive.open(members[0]) as member:
+                archived = stream_sha256(member)
+            path = installed / name
+            require(path.is_file() and not path.is_symlink() and sha256(path) == archived,
+                    f"the installed {name} differs from the qualification ZIP")
+            if name in LINUX_HELPERS:
+                require(path.stat().st_mode & 0o7777 == 0o755,
+                        f"the installed Linux helper {name} is not mode 755")
+            result[name] = archived
+    return result
 
 
 def packaged_host_sha(package: Path, host: str) -> str:

@@ -25,7 +25,15 @@ internal sealed class PointerScene
     };
     private readonly DragScene? _drag = Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_OWNED_DRAG") == "1" ? new() : null;
     private long _last;
+    private (long Sequence, int Timestamp)? _leftDown;
     private int _clicks;
+    private int _nonInvokeClicks;
+    private TextBox? _nonInvoke;
+    private TextBox? _independentChild;
+    private GroupBox? _childParent;
+    private int _independentChildClicks;
+    private string? _providerForegroundHwnd;
+    private uint? _providerActivationTick;
     private int _menusOpened;
     private int _doubleClicks;
     private ContextMenu? _menu;
@@ -58,7 +66,36 @@ internal sealed class PointerScene
             AutomationProperties.SetAutomationId(_hoverFocus, "PointerHoverFocus");
             panel.Children.Add(_hoverFocus);
         }
-        panel.Children.Add(_button);
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_SELECTOR_CLICK") == "1")
+        {
+            var scope = new GroupBox { Header = "Pointer click scope" };
+            AutomationProperties.SetAutomationId(scope, "PointerClickScope");
+            _nonInvoke = new TextBox { Text = "Pointer receiver", Width = 132, Height = 24 };
+            AutomationProperties.SetAutomationId(_nonInvoke, "PointerNonInvoke");
+            AutomationProperties.SetName(_nonInvoke, "Pointer receiver");
+            _nonInvoke.AddHandler(System.Windows.Input.Mouse.PreviewMouseUpEvent,
+                new System.Windows.Input.MouseButtonEventHandler((_, e) =>
+                {
+                    if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_nonInvokeClicks;
+                }), handledEventsToo: true);
+            var receivers = new StackPanel();
+            receivers.Children.Add(_button);
+            receivers.Children.Add(_nonInvoke);
+            scope.Content = receivers;
+            panel.Children.Add(scope);
+
+            _independentChild = new TextBox { Text = "Independent receiver", Focusable = false, Width = 180, Height = 30 };
+            AutomationProperties.SetAutomationId(_independentChild, "PointerIndependentChild");
+            _independentChild.AddHandler(System.Windows.Input.Mouse.PreviewMouseUpEvent,
+                new System.Windows.Input.MouseButtonEventHandler((_, e) =>
+                {
+                    if (e.ChangedButton == System.Windows.Input.MouseButton.Left) ++_independentChildClicks;
+                }), handledEventsToo: true);
+            _childParent = new GroupBox { Content = _independentChild, Width = 200, HorizontalContentAlignment = HorizontalAlignment.Center };
+            AutomationProperties.SetAutomationId(_childParent, "PointerChildParent");
+            panel.Children.Add(_childParent);
+        }
+        else panel.Children.Add(_button);
         panel.Children.Add(_scroll);
         for (var index = 0; index < 2; index++)
         {
@@ -72,6 +109,15 @@ internal sealed class PointerScene
     internal void Bind(Window window, Button? observedButton = null)
     {
         if (observedButton is not null) observedButton.Click += (_, _) => ++_clicks;
+        if (_nonInvoke is not null && Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_PHYSICAL_CLICK_BACKGROUND") == "1" &&
+            Environment.GetEnvironmentVariable("NCD031_DISABLE_PROVIDER_SELF_ACTIVATION") != "1")
+            _button.Click += (_, _) =>
+            {
+                _ = window.Activate();
+                _providerForegroundHwnd = DiscoveryContract.HandleText(GetForegroundWindow());
+                if (Environment.GetEnvironmentVariable("NCD031_FOREGROUND_ORDER") == "1")
+                    _providerActivationTick = unchecked((uint)Environment.TickCount64);
+            };
         _hwnd = new WindowInteropHelper(window).Handle;
         var source = HwndSource.FromHwnd(_hwnd) ?? throw new InvalidOperationException("Missing fixture window source.");
         source.AddHook(Receive);
@@ -118,10 +164,31 @@ internal sealed class PointerScene
         _packets.Enqueue(new Packet(++_last, kind, client.X, client.Y, screen.X, screen.Y, mapped,
             GetDpiForWindow(hwnd), (flags & 1) != 0, (flags & 2) != 0, wheel ? unchecked((short)(flags >> 16)) : 0,
             GetMessageExtraInfo().ToInt64(), (flags & 8) != 0));
+        _leftDown = message == 0x0201 ? (_last, GetMessageTime()) : null;
         return IntPtr.Zero;
     }
 
-    internal JsonObject Snapshot()
+    internal bool RenameReceiver()
+    {
+        if (_nonInvoke is null) return false;
+        AutomationProperties.SetName(_nonInvoke, "Renamed pointer receiver");
+        _nonInvoke.Margin = new Thickness(32, 0, 0, 0);
+        _nonInvoke.UpdateLayout();
+        return true;
+    }
+
+    // The HwndSource hook precedes WPF's input filter, which uses this same message time.
+    internal long? LeftDownSequence(int timestamp) =>
+        _leftDown is { } down && down.Timestamp == timestamp ? down.Sequence : null;
+
+    internal bool CloseMenu()
+    {
+        if (_menu is not { IsOpen: true }) return false;
+        _menu.IsOpen = false;
+        return true;
+    }
+
+    internal JsonObject Snapshot(bool includeOrigin = false)
     {
         var rows = new JsonArray();
         foreach (var p in _packets)
@@ -141,7 +208,7 @@ internal sealed class PointerScene
                 ["signature"] = p.Signature,
                 ["control"] = p.Control
             });
-        return new JsonObject
+        var snapshot = new JsonObject
         {
             ["pid"] = Environment.ProcessId,
             ["processStartTicks"] = DiscoveryContract.ProcessStartTicks(),
@@ -150,6 +217,17 @@ internal sealed class PointerScene
             ["dropped"] = _last - rows.Count,
             ["packets"] = rows,
             ["buttonClicks"] = _clicks,
+            ["nonInvokeClicks"] = _nonInvokeClicks,
+            ["independentChildClicks"] = _independentChildClicks,
+            ["childParentPoint"] = _childParent is { IsLoaded: true } parentControl ? ControlPoint(parentControl) : null,
+            ["independentChildInterceptsParent"] = _childParent is { IsLoaded: true } parent &&
+                _independentChild is { Focusable: false } child &&
+                parent.InputHitTest(new Point(parent.ActualWidth / 2, parent.ActualHeight / 2)) is DependencyObject hit &&
+                (hit == child || child.IsAncestorOf(hit)),
+            ["providerForegroundHwnd"] = _providerForegroundHwnd,
+            ["providerActivationTick"] = _providerActivationTick,
+            ["nonInvokeName"] = _nonInvoke is null ? null : AutomationProperties.GetName(_nonInvoke),
+            ["nonInvokePoint"] = _nonInvoke is { IsLoaded: true } receiver ? ControlPoint(receiver) : null,
             ["drag"] = _drag?.Snapshot(),
             ["menuOpens"] = _menusOpened,
             ["menuOpen"] = _menu?.IsOpen == true,
@@ -162,6 +240,8 @@ internal sealed class PointerScene
             ["focusChanges"] = _focusChanges,
             ["mouseOverTarget"] = _button.IsMouseOver,
             ["buttonPoint"] = _button.IsLoaded && PresentationSource.FromVisual(_button) is not null ? ButtonPoint() : null,
+            ["buttonBounds"] = _nonInvoke is not null && _button.IsLoaded && PresentationSource.FromVisual(_button) is not null
+                ? ButtonBounds() : null,
             ["scrollOffset"] = _scroll.VerticalOffset,
             ["scrollExtent"] = _scroll.ScrollableHeight,
             ["scrollViewport"] = _scroll.ViewportHeight,
@@ -169,11 +249,31 @@ internal sealed class PointerScene
             ["horizontalExtent"] = _scroll.ScrollableWidth,
             ["horizontalViewport"] = _scroll.ViewportWidth
         };
+        if (includeOrigin)
+        {
+            var origin = new PixelPoint();
+            snapshot["clientOrigin"] = ClientToScreen(_hwnd, ref origin)
+                ? new JsonObject { ["x"] = origin.X, ["y"] = origin.Y } : null;
+        }
+        return snapshot;
     }
 
-    private JsonObject ButtonPoint()
+    private JsonObject ButtonPoint() => ControlPoint(_button);
+
+    private JsonObject ButtonBounds()
     {
-        var point = _button.PointToScreen(new Point(_button.ActualWidth / 2, _button.ActualHeight / 2));
+        var start = _button.PointToScreen(new Point(0, 0));
+        var end = _button.PointToScreen(new Point(_button.ActualWidth, _button.ActualHeight));
+        return new JsonObject
+        {
+            ["left"] = (int)Math.Round(start.X), ["top"] = (int)Math.Round(start.Y),
+            ["right"] = (int)Math.Round(end.X), ["bottom"] = (int)Math.Round(end.Y),
+        };
+    }
+
+    private static JsonObject ControlPoint(FrameworkElement control)
+    {
+        var point = control.PointToScreen(new Point(control.ActualWidth / 2, control.ActualHeight / 2));
         return new JsonObject { ["x"] = (int)Math.Round(point.X), ["y"] = (int)Math.Round(point.Y) };
     }
 
@@ -184,8 +284,12 @@ internal sealed class PointerScene
     [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hwnd, ref PixelPoint point);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetMessageExtraInfo();
+    [DllImport("user32.dll")] private static extern int GetMessageTime();
     [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint processId);
+
+    internal bool IsMinimized() => IsIconic(_hwnd);
 
     // The disposable receiver grants the next helper ordinary activation only while it owns foreground.
     internal bool AllowFlashActivation() => GetForegroundWindow() == _hwnd && AllowSetForegroundWindow(uint.MaxValue);

@@ -106,6 +106,8 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
 
     internal void RetireUiInvoke() => _uiInvoke.Retire();
 
+    internal bool TryClearRetainedUiHelper() => _uiInvoke.TryClearRetainedHelper();
+
     private void OnUiInvokeAuthorityRevoked(NetCoreDbgSession _) => _uiInvoke.Retire();
 
     internal Task<JsonObject> InvokeAsync(string automationId, Func<bool> isSessionCurrent, CancellationToken cancellationToken,
@@ -191,6 +193,23 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             ["runtimeId"] = JsonSerializer.SerializeToNode(frame.RootRuntimeId),
         };
         return ChangeControlAsync(NativePhysicalClick.AnnotatedTool, permit.ToWire(stealth), selected, null, AnnotationCurrent, handoff, token);
+    }
+
+    internal Task<JsonObject> ClickSelectorAsync(JsonObject selector, JsonObject? selected, InitialStateRoot? initial, bool stealth,
+        Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+    {
+        if (_bridgePath is null || !TryGetBridgePath(out var bridge) || !OperatingSystem.IsWindows() ||
+            Volatile.Read(ref _disposed) != 0 || !current() || _session is not { } session ||
+            !session.TryGetNativeUiInvokeTargetIdentity(out var target) || !TryGetBoundWindowHandle(out var hwnd) ||
+            initial is null || !target.Equals(initial.Target))
+            return Task.FromResult(new JsonObject { ["message"] = "The primary click provider or original window is unavailable." });
+        var window = selected ?? initial.Window;
+        if (!NativeUiFallbackDiscovery.TryReadWindowIdentity(window, out var selectedHwnd, out _))
+            return Task.FromResult(new JsonObject { ["message"] = "The selected click window identity is unavailable." });
+        return _uiInvoke.ClickSelectorAsync(bridge, target, hwnd, window, selector, stealth,
+            () => Volatile.Read(ref _disposed) == 0 && current() && session.TryGetNativeUiInvokeTargetIdentity(out var live) && target.Equals(live) &&
+                TryGetBoundWindowHandle(out var now) && (now == hwnd || now == selectedHwnd &&
+                    GetWindowThreadProcessId(new IntPtr(hwnd), out var owner) != 0 && owner == (uint)target.ProcessId), handoff, token);
     }
 
     internal Task<JsonObject> ChangeControlAsync(string tool, JsonObject selector, JsonObject? selected, InitialStateRoot? initial,
@@ -320,15 +339,19 @@ internal sealed partial class NativeSceneSessionBinding : IAsyncDisposable
             !TryGetBoundWindowHandle(out var hwnd))
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_UNAVAILABLE");
 
-        bool Current() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
-            session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current) &&
-            TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+        bool SameTarget() => Volatile.Read(ref _disposed) == 0 && isSessionCurrent() &&
+            session.TryGetNativeUiInvokeTargetIdentity(out var current) && target.Equals(current);
+        bool Current() => SameTarget() && TryGetBoundWindowHandle(out var currentHwnd) && currentHwnd == hwnd;
+        if (!SameTarget()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
         var result = await observe(bridgePath, target, hwnd, Current).ConfigureAwait(false);
         if (NativeUiDiscoveryContract.Text(result, "kind") == "tool_error")
             return result;
         if (cancellationToken.IsCancellationRequested)
             return NativeUiDiscoveryResult.Error("UI_DISCOVERY_CANCELLED");
-        return Current() ? result : NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
+        if (!Current()) return NativeUiDiscoveryResult.Error("UI_DISCOVERY_TARGET_CHANGED");
+        if (!string.IsNullOrEmpty(bridgePath) && !cancellationToken.IsCancellationRequested)
+            PublishFileDialogOwner(ref _originalFileDialogOwner, target, hwnd, result);
+        return result;
     }
 
     internal bool TryGetCandidate(out JsonElement candidate)

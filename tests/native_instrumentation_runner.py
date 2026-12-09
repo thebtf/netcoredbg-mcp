@@ -287,6 +287,287 @@ class Journey:
         )
         await self.finish()
 
+    async def exercise_smoke_tracepoint(self, *, nested=False):
+        src = self.source
+        trace_line, checkpoint = marker(src, "GROUP_POINT"), marker(src, "CHECKPOINT")
+        require(trace_line < checkpoint, "The tracepoint must precede a distinct user stop")
+        expression = "sum"
+        probe = {
+            "kind": "debug.tracepoint",
+            "name": "fixture-sum",
+            "file": str(src),
+            "line": trace_line,
+            "expression": expression,
+        }
+        before = {**probe, "expected_hit_count": 0}
+        after = {**probe, "expected_hit_count": 1, "expected_route": "before-group-point"}
+
+        pack_id = "fixture-tracepoint-pack"
+        schema = "netcoredbg.runtime_smoke.diagnostics.v1"
+
+        def request_for(leaf):
+            if not nested:
+                return leaf
+            return {
+                "kind": "oracle_pack",
+                "name": pack_id,
+                "id": pack_id,
+                "schema": schema,
+                "status": "PASS",
+                "checks": [],
+                "limits": {"max_text_length": 240, "max_list_items": 8, "max_json_bytes": 32_768},
+                "sources": [{"id": probe["name"], "probe": leaf}],
+            }
+
+        async def sample(label, phase, leaf, status):
+            requested = request_for(leaf)
+            started = await self.call("runtime_smoke_run_probe", label, probe=requested, phase=phase)
+            run_id = started.get("run_id")
+            require(
+                started.get("run_created") is True and isinstance(run_id, str) and run_id,
+                f"{label}: durable probe did not start: {started}",
+            )
+            waited = await self.call(
+                "runtime_smoke_wait_for_result", f"{label}-wait", run_id=run_id, timeout_ms=8000
+            )
+            require(
+                waited.get("run_id") == run_id and waited.get("final") is True,
+                f"{label}: the original probe did not settle: {waited}",
+            )
+            # The wait bundle can omit full cases; the durable result retains the actual sample.
+            result = await self.call("runtime_smoke_get_result", f"{label}-result", run_id=run_id)
+            require(
+                result.get("run_id") == run_id and result.get("final") is True
+                and result.get("status") == status and result["cleanup"]["status"] == "PASS",
+                f"{label}: unexpected durable probe outcome: {result}",
+            )
+            (case,) = result["cases"]
+            (transition,) = case["transitions"]
+            samples = transition["probes"]
+            (observed,) = samples[phase]
+            require(
+                samples["after" if phase == "before" else "before"] == []
+                and observed.get("kind") == requested["kind"]
+                and observed.get("name") == requested["name"]
+                and observed.get("status") == status,
+                f"{label}: wrong phase or probe observation: {transition}",
+            )
+            if not nested:
+                return observed
+            pack = observed["value"]
+            (source,) = pack["sources"]
+            (manifest,) = pack["manifest"]["sources"]
+            require(
+                observed.get("evidence_ref") == f"diagnostic:oracle_pack:{pack_id}"
+                and pack.get("id") == pack_id and pack.get("schema") == schema
+                and pack.get("status") == status and pack.get("source_count") == 1
+                and source.get("id") == probe["name"] and source.get("kind") == probe["kind"]
+                and source.get("status") == status
+                and manifest == {
+                    "id": source["id"], "kind": source["kind"], "status": source["status"],
+                    "classification": "ORACLE_SOURCE_PASS", "evidence_ref": source.get("evidence_ref"),
+                },
+                f"{label}: wrong nested source or provenance: {observed}",
+            )
+            return source
+
+        for phase, leaf in (("before", before), ("after", after)):
+            validation = await self.call(
+                "runtime_smoke_validate_probe", f"validate-{phase}", probe=request_for(leaf), phase=phase
+            )
+            require(
+                validation.get("status") == "PASS" and validation.get("can_run") is True
+                and validation.get("run_created") is False and validation.get("run_id") is None
+                and validation["generated_plan"]["probe_phase"] == phase,
+                f"Validation did not admit {phase} without running it: {validation}",
+            )
+        point = await self.call("add_breakpoint", "add-user-checkpoint", file=str(src), line=checkpoint)
+        require(
+            point.get("line") == checkpoint and Path(point["file"]).resolve() == src.resolve(),
+            "The user checkpoint was not accepted at the requested source location",
+        )
+        await self.start()
+        armed = await sample("arm-before-release", "before", before, "PASS")
+        evidence_ref = armed.get("evidence_ref")
+        require(isinstance(evidence_ref, str), "Arming did not identify its tracepoint")
+        prefix, _, trace_id = evidence_ref.partition(":")
+        require(prefix == "tracepoint" and trace_id, f"Invalid arming evidence: {armed}")
+        require(
+            armed.get("value") == {"hit_count": 0, "logs": []}, f"Unexpected arming sample: {armed}"
+        )
+
+        cursor = (await self.call("mark_trace_cursor", tracepoint_id=trace_id))["cursor"]
+        require(
+            cursor.get("tracepoint_id") == trace_id and cursor.get("buffer_size") == 0,
+            "Pre-release cursor was not empty and bound to the armed ID",
+        )
+        if nested:
+            require(self.rows()[-1]["phase"] == "ready", "The nested before probe advanced the fixture")
+        else:
+            no_hit = await sample("observe-unreleased-route", "after", after, "BLOCKED")
+            require(
+                no_hit.get("classification") == "NO_ROUTE_HIT"
+                and no_hit.get("evidence_ref") == evidence_ref
+                and no_hit.get("value") == armed["value"]
+                and self.rows()[-1]["phase"] == "ready",
+                f"The armed route reported a hit before release: {no_hit}",
+            )
+
+        self.release("first")
+        rows = await self.stop_at("first", "before-checkpoint", src, checkpoint, "RunPass")
+        (site,) = [
+            row for row in rows if (row["phase"], row["site"]) == ("first", "before-group-point")
+        ]
+        delta = await self.call("get_trace_delta", "released-route-delta", cursor=cursor)
+        require(
+            delta.get("stale") is False and delta.get("truncated") is False,
+            f"The pre-release cursor lost trace evidence: {delta}",
+        )
+        check_entries(delta["entries"], trace_id, src, trace_line, expression, [site["value"]])
+        observed = await sample("observe-one-hit", "after", after, "PASS")
+        value = observed["value"]
+        require(
+            observed.get("evidence_ref") == evidence_ref
+            and type(value.get("hit_count")) is int and value["hit_count"] == 1
+            and value.get("logs") == delta["entries"],
+            f"After probe did not observe exactly one hit for the armed ID: {observed}",
+        )
+        if not nested:
+            mismatch = await sample(
+                "observe-wrong-count", "after", {**after, "expected_hit_count": 2}, "FAIL"
+            )
+            require(
+                mismatch.get("evidence_ref") == evidence_ref and mismatch.get("value") == value
+                and mismatch.get("reason") == "tracepoint hit count did not match"
+                and mismatch.get("expected") == {"hit_count": 2, "route": after["expected_route"]},
+                f"The incorrect count did not preserve the actual observed hit: {mismatch}",
+            )
+        retained = await self.call("get_trace_delta", "unchanged-route-delta", cursor=cursor)
+        require(
+            retained == delta and self.rows() == rows,
+            "The after probes changed the stopped fixture or its retained trace evidence",
+        )
+        require(
+            (await self.call("remove_tracepoint", tracepoint_id=trace_id)).get("removed") == trace_id,
+            "Could not remove the tracepoint armed by the probe",
+        )
+        if nested:
+            self.release("second")
+            await self.continue_to("second", "before-checkpoint", src, checkpoint, "RunPass")
+            retired = await self.call("get_trace_log", "retired-trace-after-second-pass")
+            require(
+                retired.get("entries") == delta["entries"] and retired.get("truncated") is False,
+                "The second pass changed the retained trace log at the preserved checkpoint",
+            )
+            await self.finish()
+            return
+        require(
+            (await self.call("remove_breakpoint", file=str(src), line=checkpoint)).get("removed") is True,
+            "Could not remove the user checkpoint",
+        )
+        self.release("second")
+        await self.finish(retained_checkpoint=checkpoint, cleared_trace=(cursor, delta))
+
+    async def exercise_smoke_process_metric(self, output):
+        checkpoint = marker(self.source, "CHECKPOINT")
+        point = await self.call("add_breakpoint", file=str(self.source), line=checkpoint)
+        require(point.get("line") == checkpoint, "Could not set the natural-exit checkpoint")
+        await self.start()
+        identity, _ = self.generations[-1]
+        pid, birth = identity
+        ready = self.rows()
+        require(len(ready) == 1 and ready[0]["phase"] == "ready", "Fixture is not ready-held")
+
+        def sample():
+            process = self.family.process(pid)
+            require(process.create_time() == birth, "Process birth changed before memory read")
+            info = process.memory_info()
+            require(self.live(identity), "Process birth changed during memory read")
+            return {"pid": pid, "birth": birth, "rssBytes": info.rss, "privateBytes": info.private}
+
+        idle_ms = 200
+        name = "ready-fixture-memory"
+        kind = "process.metric"
+
+        def plan_for(requested_pid):
+            return {
+                "schema": "netcoredbg.runtime_smoke.v2",
+                "name": name,
+                "cases": [{"id": name, "transitions": [{
+                    "action": {"kind": "wait", "idle_ms": idle_ms},
+                    "settle": {"idle_ms": 0},
+                    "probes": [{"kind": kind, "name": name, "phase": "both", "pid": requested_pid}],
+                }]}],
+            }
+
+        bracket_start = sample()
+        started = self.family.now()
+        result = await self.call("run_runtime_smoke", name, plan=plan_for(pid))
+        elapsed_ms = (self.family.now() - started) * 1000
+        bracket_end = sample()
+        # Allow modest working-set changes between OS reads and both peers' 0.001 MiB rounding.
+        slack_mb = 1
+        save(output / "process-metric.json", {
+            "requestBracket": [bracket_start, bracket_end],
+            "requestElapsedMs": elapsed_ms,
+            "waitMs": idle_ms,
+            "memorySlackMiB": slack_mb,
+            "ready": ready[0],
+        })
+        require(
+            result.get("status") == "PASS" and result["cleanup"]["status"] == "PASS",
+            f"Metric plan did not pass with clean smoke state: {result}",
+        )
+        (case,) = result["cases"]
+        (transition,) = case["transitions"]
+        (baseline,) = transition["probes"]["before"]
+        (difference,) = transition["probes"]["after"]
+        for observation in (baseline, difference):
+            require(
+                observation.get("kind") == kind and observation.get("name") == name
+                and observation.get("status") == "PASS"
+                and type(observation.get("pid")) is int and observation["pid"] == pid,
+                f"Metric sample was not for the original fixture: {observation}",
+            )
+        before, after = baseline["value"], difference["value"]
+        require(
+            set(before) == {"working_set_mb", "private_bytes_mb"}
+            and set(after) == {"working_set_delta_mb", "private_bytes_delta_mb", "action_latency_ms"},
+            f"Incorrect metric value fields: {before}, {after}",
+        )
+        latency = after["action_latency_ms"]
+        require(
+            type(latency) is int and idle_ms - 32 <= latency <= elapsed_ms + 32,
+            f"Metric elapsed time {latency} ms does not span the wait inside the {elapsed_ms} ms call",
+        )
+        for field, counter in (("working_set", "rssBytes"), ("private_bytes", "privateBytes")):
+            measured = [bracket_start[counter], bracket_end[counter]]
+            require(all(type(value) is int and value > 0 for value in measured),
+                    f"No positive independent {counter} measurements: {measured}")
+            base, delta = before[f"{field}_mb"], after[f"{field}_delta_mb"]
+            require(type(base) in (int, float) and type(delta) in (int, float),
+                    f"Non-numeric Windows {field} metric: {base}, {delta}")
+            lower = min(measured) / (1024 * 1024) - slack_mb
+            upper = max(measured) / (1024 * 1024) + slack_mb
+            require(
+                all(value > 0 and lower <= value <= upper for value in (base, base + delta)),
+                f"{field} baseline {base} and delta {delta} do not fit OS samples {measured}",
+            )
+
+        if self.side == "candidate":
+            invalid = await self.call("runtime_smoke_validate_plan", "reject-zero-pid", plan=plan_for(0))
+            require(
+                invalid.get("can_run") is False and invalid.get("status") == "BLOCKED"
+                and "positive PID" in invalid.get("reason", "") and invalid.get("run_id") is None,
+                f"Native validation did not refuse an invalid supplied PID: {invalid}",
+            )
+        require(self.rows() == ready, "Metric calls advanced or retired the original ready fixture")
+        self.release("first")
+        await self.stop_at("first", "before-checkpoint", self.source, checkpoint, "RunPass")
+        self.release("second")
+        await self.continue_to("second", "before-checkpoint", self.source, checkpoint, "RunPass")
+        await self.finish()
+
     async def exercise(self, *, candidate_prefix=False):
         src = self.source
         other = src.with_name("ControlSites.cs")
@@ -407,12 +688,34 @@ class Journey:
         self.release("second")
         await self.finish()
 
-    async def finish(self):
+    async def finish(self, *, retained_checkpoint=None, cleared_trace=None):
         self.release("exit")
         async with self.family.monitor_shutdown():
             reply = await self.wire.tool(
                 f"{next(self.ordinal)}:continue-through-natural-exit", "continue_execution"
             )
+            location = reply.get("location") or {}
+            if (
+                self.side == "reference" and os.name == "nt" and retained_checkpoint is not None
+                and reply.get("state") == "stopped" and not reply.get("timed_out")
+                and "error" not in reply and "protocolError" not in reply
+                and location.get("line") == retained_checkpoint
+                and isinstance(location.get("file"), str)
+                and Path(location["file"]).resolve() == self.source.resolve()
+            ):
+                await self.stop_at("second", "before-checkpoint", self.source, retained_checkpoint, "RunPass")
+                cursor, delta = cleared_trace
+                require(
+                    await self.call("get_trace_delta", "retired-trace-after-wheel-stop", cursor=cursor) == delta,
+                    "A retired tracepoint produced another evaluation on the second pass",
+                )
+                self.reference_difference = {
+                    "kind": "stopped-after-acknowledged-checkpoint-removal",
+                    "location": self.stops[-1],
+                }
+                reply = await self.wire.tool(
+                    f"{next(self.ordinal)}:continue-retained-user-breakpoint", "continue_execution"
+                )
             require(
                 terminal_continue_reply(reply, released=self.side == "reference"),
                 f"The fixture did not run through to its terminal event: {reply}",
@@ -465,6 +768,10 @@ async def observe(side, entry, adapter, environment, directory, output, program,
                 scenario = await exercise(journey)
             elif profile == "programmable":
                 await journey.exercise_programmable()
+            elif profile in ("smoke-tracepoint", "smoke-nested-tracepoint"):
+                await journey.exercise_smoke_tracepoint(nested=profile == "smoke-nested-tracepoint")
+            elif profile == "smoke-process-metric":
+                await journey.exercise_smoke_process_metric(output)
             else:
                 await journey.exercise(candidate_prefix=profile == "candidate-prefix")
         except (ValueError, KeyError, TypeError, TimeoutError, OSError, psutil.Error) as exc:
@@ -497,6 +804,7 @@ async def observe(side, entry, adapter, environment, directory, output, program,
                     "arguments": arguments,
                     "adapter": {"path": str(adapter.resolve()), "sha256": sha256(adapter)},
                     "calls": wire.calls,
+                    "connection": {"pid": process.pid, "observerPid": family.owner},
                     "stops": journey.stops,
                     "generations": [identity for identity, _ in journey.generations],
                     "nonce": journey.nonce,
@@ -609,6 +917,8 @@ async def stock_capabilities(adapter, environment, cwd, evidence):
 
 
 async def capture(platform, *, profile, prepared=None):
+    if profile == "smoke-process-metric":
+        require(platform == "windows-x64" and os.name == "nt", "The process metric profile requires Windows x64")
     if prepared is None:
         root, inputs = prepare(platform, FIXTURE)
         evidence = root / "evidence"
@@ -674,7 +984,13 @@ async def capture(platform, *, profile, prepared=None):
             failures.append(str(exc))
     save(
         evidence / "summary.json",
-        {"card": "NCD-039", "diagnostic": profile, "failures": failures},
+        {
+            "card": "NCD-044" if profile in (
+                "smoke-tracepoint", "smoke-nested-tracepoint", "smoke-process-metric"
+            ) else "NCD-039",
+            "diagnostic": profile,
+            "failures": failures,
+        },
     )
     require(not failures, "; ".join(failures))
 
@@ -683,7 +999,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=PLATFORMS)
     parser.add_argument(
-        "--profile", choices=("stock", "programmable", "candidate-prefix"), default="stock"
+        "--profile",
+        choices=(
+            "stock", "programmable", "candidate-prefix", "smoke-tracepoint",
+            "smoke-nested-tracepoint", "smoke-process-metric",
+        ),
+        default="stock",
     )
     args = parser.parse_args()
     asyncio.run(capture(args.platform, profile=args.profile))

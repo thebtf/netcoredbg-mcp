@@ -264,7 +264,6 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
             cover_origin = desktop.location(cover_hwnd)
             desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
             await click("click-explicit-generation", dict(element_id=fresh_mark["id"], generation=refreshed["generation"]), "explicit-index")
-            # Capture a fresh mark again for the separate omitted generation call.
             desktop.place(cover_hwnd, cover["pid"], *cover_origin, -1)
             require(window_geometry(hwnd, cover_hwnd) == (geometry, True), "cover was not restored")
             _, published = await record.image("published-index", ANNOTATION, options, **actual)

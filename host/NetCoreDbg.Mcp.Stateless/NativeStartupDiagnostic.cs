@@ -13,6 +13,43 @@ internal static class NativeStartupDiagnostic
     internal static readonly object CategoryKey = new();
     private static readonly object HResultKey = new();
     private static readonly object ConfigurationWindowKey = new();
+    private static readonly object LinuxLaunchKey = new();
+
+    internal enum LinuxLaunchStage
+    {
+        NotEligible, UnsupportedArchitecture, MissingHelperDigest, UnsupportedLaunchPath, CheckProcScope,
+        PinGuardian, PinAdapter, CheckStockAdapter, SelectRecipe, OpenRendezvous, CheckHelper,
+        ArmRendezvous, AwaitPeer, CheckPeerCredentials, ReceivePidfd, ValidatePidfd,
+        PinTarget, CheckHelperPeer, SendManifest, AwaitManifestReceipt, CommitExec, AwaitExecReceipt,
+        ExecRejected, ExecChannelClosed, ConfirmProcessEvent,
+    }
+
+    internal sealed class LinuxLaunchTrace
+    {
+        private LinuxLaunchStage _stage;
+        private string? _outcome;
+        private bool _declined;
+
+        internal void Advance(LinuxLaunchStage stage) => _stage = stage;
+        internal void Decline() => _declined = true;
+        internal void InterruptedByCleanup() => _outcome = "startup-cleanup-cancelled";
+        internal void Fault(Exception error) => _outcome = error switch
+        {
+            OperationCanceledException => "cancelled",
+            InvalidDataException => "invalid-data",
+            System.Net.Sockets.SocketException => "socket",
+            IOException => "io",
+            UnauthorizedAccessException => "access",
+            TypeLoadException or PlatformNotSupportedException => "platform",
+            _ => "host-error",
+        };
+
+        internal void Record(Exception failure)
+        {
+            string? outcome = _declined ? (_outcome is null ? "declined" : $"declined: {_outcome}") : _outcome;
+            failure.Data[LinuxLaunchKey] = outcome is null ? _stage.ToString() : $"{_stage} ({outcome})";
+        }
+    }
 
     internal const string PhaseProcessStartup = "process-startup";
     internal const string PhaseInitializeRequest = "initialize-request";
@@ -94,7 +131,8 @@ internal static class NativeStartupDiagnostic
         var window = root.Data[ConfigurationWindowKey] is ConfigurationWindow sample
             ? FormattableString.Invariant($"; configuration round trip: {sample.RoundTrip.TotalMilliseconds:F3} ms; DAP process event observed: {sample.ProcessEventSeen switch { true => "yes", false => "no", _ => "not recorded" }}; launch reply before configuration send / at refusal: {LaunchReply(sample.LaunchBefore)} / {LaunchReply(sample.LaunchAfter)}")
             : "";
-        return $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {root.GetType().Name}{code}{window}).";
+        var linuxLaunch = root.Data[LinuxLaunchKey] is string trace ? $"; Linux launch: {trace}" : "";
+        return $"Debugger startup failed (phase: {Phase(failure)}; category: {Category(failure)}; error: {root.GetType().Name}{code}{window}{linuxLaunch}).";
     }
 
     // The legacy route reported an adapter refusal as "Launch failed: …" or

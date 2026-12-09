@@ -258,7 +258,8 @@ class Family:
         note['asked'] = program
         observed = self._probe(process, program)
         if observed is GONE:
-            del self.seen[key], self.state[key]
+            if row['image'] is None:
+                del self.seen[key], self.state[key]
             return
         if observed is None:
             note['unread'] += 1
@@ -296,6 +297,8 @@ class Family:
             if process.status() == psutil.STATUS_ZOMBIE:
                 return GONE
             image = process.exe()
+            if not image:
+                return None
             if program is None:
                 return image, False
             return image, any(

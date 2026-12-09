@@ -1,10 +1,15 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian' && 'Installed Linux stock guardian / NCD-043' ||
+  ${{ inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
+      inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
+      inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && 'Installed WPF prompt Open diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && 'Installed WPF prompt grid diagnostic / NCD-043' ||
+      inputs.card == 'NCD-043' && inputs.scope == 'console-stock-guardian' && 'Installed Linux stock guardian / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification-continue' && 'Console MCP qualification continuation / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'console-qualification' && 'Console MCP qualification / NCD-043' ||
-      inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || 'Pointer fixture contract / NCD-031') ||
+      inputs.card == 'NCD-031' && inputs.scope == 'qualification' && 'Native replacement / NCD-031' ||
+      inputs.card == 'NCD-031' && (inputs.scope == 'owned-reads' && format('Installed provider {0} / NCD-031', inputs.pointer_case || 'scroll') || (inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / NCD-031') || 'Pointer fixture contract / NCD-031') ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-remaining' && 'Installed WPF submenu invoke and cancellation / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys-boundary' && 'Installed WPF keyboard HWND boundary / NCD-032' ||
       inputs.card == 'NCD-032' && inputs.scope == 'scoped-keys' && 'Installed scoped WPF keys / NCD-032' ||
@@ -52,6 +57,14 @@ run-name: >-
       inputs.card == 'NCD-041' && inputs.scope == 'source-wheel-compiler' && 'Frozen wheel compiler / NCD-041' ||
       inputs.card == 'NCD-041' && inputs.scope == 'qualification' && 'Native replacement / NCD-041' ||
       inputs.card == 'NCD-036' && inputs.scope != 'qualification' && 'Unsupported raster scope / NCD-036' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'qualification' && 'Native diagnostic / NCD-045 / qualification' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors' && 'Live smoke cursors / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-cursor-ownership' && 'Cursor ownership / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-wait-contract' && 'Held wait contract / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-output-cursor' && 'Output cursor / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-diagnostic-cursor' && 'Diagnostic cursor / NCD-045' ||
+      inputs.card == 'NCD-045' && inputs.scope == 'smoke-stop-timeout' && 'Stop timeout / NCD-045' ||
       inputs.card == 'NCD-042' && inputs.scope == 'preflight' && 'Output contracts without a desktop / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'output-stock' && 'Installed stock output / NCD-042' ||
       inputs.card == 'NCD-042' && inputs.scope == 'qualification' && 'Native replacement / NCD-042' ||
@@ -74,6 +87,18 @@ run-name: >-
       inputs.card == 'NCD-037' && inputs.lifecycle_journey == 'compound' && 'Single-install lifecycle evidence / NCD-037' ||
       inputs.card == 'NCD-037' && (inputs.lifecycle_journey == 'qualification' && 'Native replacement / NCD-037' || inputs.lifecycle_journey == 'attach' && 'Native attach diagnostic / NCD-037' || inputs.lifecycle_journey == 'stop-overlap' && 'Controlled stop cancellation and EOF / NCD-037' || 'Native launch diagnostic / NCD-037') ||
       inputs.card == 'NCD-035' && inputs.scope == 'preflight' && 'Monitor contracts without a desktop' || inputs.scope == 'monitor-lifetime' && 'Installed monitor session retirement' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'selection' && 'Installed snapshot selection and bridge compatibility / NCD-035' || inputs.card == 'NCD-035' && inputs.snapshot_case == 'large' && 'Installed large snapshot acquisition / NCD-035' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'preflight' && 'Grid contracts without a desktop / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-row-gestures' && 'Installed physical Grid gestures / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-row-actions' && 'Installed owned row selection and visibility / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-write-fences' && 'Installed Grid write fences / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-detached-review' && 'Installed detached selection / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport' && 'Installed offscreen Grid viewport / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && inputs.provider_slice == 'grid-visibility-review' && 'Installed retained row and viewport evidence / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && inputs.provider_slice == 'grid-range-review' && 'Installed stale range receiver samples / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-stale' && 'Authenticated stale grid refusals / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-selection' && 'Installed owned grid selection / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'grid-reads' && 'Installed read-only grid actions / NCD-034' ||
+      inputs.card == 'NCD-034' && inputs.scope == 'owned-reads' && 'Installed virtualized item / NCD-034' ||
       inputs.scope == 'owned-window-states' && 'Installed window state transitions / NCD-029' ||
       inputs.scope == 'owned-reads' && format('Installed window reads / {0}', inputs.card) ||
       inputs.card == 'NCD-027' && inputs.mode == 'preflight' && 'Bootstrap preflight / NCD-027' ||
@@ -104,6 +129,7 @@ on:
             NCD-031,
             NCD-037,
             NCD-033,
+            NCD-034,
             NCD-038,
             NCD-039,
             NCD-040,
@@ -111,6 +137,7 @@ on:
             NCD-042,
             NCD-043,
             NCD-044,
+            NCD-045,
             NCD-046,
           ]
         default: NCD-027
@@ -125,8 +152,17 @@ on:
             console-qualification,
             console-qualification-continue,
             console-stock-guardian,
+            literal-prompt-grid,
+            literal-prompt-open,
             winforms-modal,
             owned-reads,
+            grid-reads,
+            grid-selection,
+            grid-row-actions,
+            grid-row-gestures,
+            file-dialog-bindings,
+            grid-offscreen-viewport,
+            grid-stale,
             monitor-lifetime,
             owned-window-states,
             theme-effects,
@@ -156,10 +192,70 @@ on:
             source-boundary,
             source-wheel-compiler,
             output-stock,
-            smoke-plan-files,
             values-stock,
             values-buffer,
             values-controls,
+            smoke-plan-files,
+            smoke-compatibility-controls,
+            smoke-lifecycle-freshness,
+            smoke-baseline-deadline,
+            smoke-owner-runner-review,
+            smoke-file-assertions,
+            smoke-tracepoint-evidence,
+            smoke-package-profiles,
+            smoke-package-operations,
+            smoke-evidence-guidance,
+            smoke-live-cursors,
+            smoke-cursor-ownership,
+            smoke-wait-contract,
+            smoke-output-cursor,
+            smoke-diagnostic-cursor,
+            smoke-stop-timeout,
+            smoke-probe-guard,
+            smoke-package-assembled,
+            smoke-package-file-effects,
+            smoke-file-open-clock,
+            smoke-fixture-restore,
+            smoke-fixture-restore-v2,
+            smoke-state-matrix,
+            smoke-settle-contract,
+            smoke-owned-settle-hit,
+            smoke-root-trace-cleanup,
+            smoke-case-trace-cleanup,
+            smoke-relative-probe,
+            smoke-evaluation,
+            smoke-evaluation-stock,
+            smoke-nested-oracles,
+            smoke-running-evaluation-stock,
+            smoke-action-threshold,
+            smoke-case-memory,
+            smoke-linux-owned-memory,
+            smoke-linux-owned-memory-remaining,
+            smoke-linux-launch-startup,
+            smoke-transitions,
+            smoke-file-oracle,
+            smoke-output-oracle,
+            smoke-output-phases,
+            smoke-headless-input-policy,
+            smoke-no-operator-confidence,
+            smoke-app-diagnostics,
+            smoke-app-diagnostics-poll,
+            smoke-launch-diagnostics,
+            smoke-owned-cleanup,
+            smoke-baseline-launch,
+            smoke-baseline-build,
+            smoke-v1-output,
+            smoke-v1-named-input-monitor,
+            smoke-v1-named-input-monitor-refusal,
+            smoke-v1-launch,
+            smoke-v1-scope,
+            smoke-v2-preflight,
+            smoke-file-phases,
+            linux-exec-bootstrap,
+            smoke-cancel,
+            smoke-tracepoint,
+            smoke-nested-tracepoint,
+            smoke-process-metric,
             intel-shim-diagnostic,
             reference-attach,
             linux-arm64-attach,
@@ -182,18 +278,27 @@ on:
         options: [both, primary, fallback]
       pointer_case:
         type: choice
-        description: One NCD-031 pointer scenario (decoy-exit requires preflight; click and gesture cases require the primary profile)
+        description: One NCD-031 pointer scenario (fallback-pointer-comparison and fallback-scoped-click require fallback and owned-reads; decoy-exit and wpf-row-hit-policy require preflight)
         default: scroll
         options:
           [
             scroll,
             click,
+            click-remaining,
+            click-window-name,
+            click-foreground-order,
+            click-foreground-control,
             physical-click,
+            minimized-click,
+            minimized-click-corrective,
             element-gestures,
             owned-drag,
             drag-modifier-drift,
             owned-hover,
+            fallback-pointer-comparison,
+            fallback-scoped-click,
             decoy-exit,
+            wpf-row-hit-policy,
           ]
       state_case:
         type: choice
@@ -246,6 +351,10 @@ on:
             avalonia-selection,
             avalonia-reference-empty,
             duplicate-ids,
+            grid-visibility-review,
+            grid-detached-review,
+            grid-write-fences,
+            grid-range-review,
           ]
       snapshot_case:
         description: Run the normal monitor diagnostic, large capture, or late selection compatibility
@@ -254,9 +363,9 @@ on:
         default: normal
       mode:
         type: choice
-        description: Expression check mode (auto checks without starting installed peers)
+        description: Check mode for qualification, scoped diagnostics, or the reviewed disposable guest display setup
         default: auto
-        options: [auto, preflight, qualification]
+        options: [auto, preflight, qualification, diagnostic, guest-publisher]
       lifecycle_journey:
         description: Lifecycle diagnostic scope (attach addresses only the owned console fixture)
         type: choice
@@ -389,8 +498,8 @@ jobs:
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'ignore' }}
 
   pointer-witness:
-    name: Pointer fixture contract / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-031' && inputs.scope == 'preflight'
+    name: ${{ inputs.pointer_case == 'wpf-row-hit-policy' && 'WPF row hit policy / windows-x64' || 'Pointer fixture contract / windows-x64' }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-031' && inputs.scope == 'preflight' && inputs.pointer_case != 'click-foreground-control'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -401,13 +510,25 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
+      - name: Check WPF row hit admission and revalidation
+        if: inputs.pointer_case == 'wpf-row-hit-policy'
+        run: >-
+          dotnet test tests/dotnet/NetCoreDbg.Mcp.Bridge.Tests/NetCoreDbg.Mcp.Bridge.Tests.csproj
+          --filter 'FullyQualifiedName~NetCoreDbg.Mcp.Bridge.Tests.WpfRowHitPolicyTests.'
+      - name: Check authenticated selector replies without a desktop
+        if: inputs.pointer_case == 'click-foreground-order'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~OwnedSelectorClick'
       - uses: actions/setup-python@v6
+        if: inputs.pointer_case != 'wpf-row-hit-policy' && inputs.pointer_case != 'click-foreground-order'
         with:
           python-version: "3.12"
       - name: Install the owned-process observer
         if: inputs.pointer_case == 'decoy-exit'
         run: python -m pip install psutil==7.2.2
       - name: Run the selected pointer fixture check
+        if: inputs.pointer_case != 'wpf-row-hit-policy' && inputs.pointer_case != 'click-foreground-order'
         env:
           POINTER_CASE: ${{ inputs.pointer_case }}
         shell: pwsh
@@ -454,14 +575,14 @@ jobs:
           --filter 'FullyQualifiedName~LegacyCompat_BreakpointClear_RejectsForeignOwnerAndRetainsIntentOnRefusal|FullyQualifiedName~LegacyCompat_BreakpointClear_MultiFileRefusalRetainsIntentWithoutRetry|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearRetainsGroupForRecovery|FullyQualifiedName~LegacyCompat_InstrumentationGroups_RefusedClearQuarantinesDirectSourceMutations|FullyQualifiedName~LegacyCompat_InstrumentationGroups_IncompatibleOwnerAdmissionPreservesFirst|FullyQualifiedName~LegacyCompat_InstrumentationGroups_SharedConditionalBreakpointIsPreservedOrRefused|FullyQualifiedName~LegacyCompat_SourceBreakpointOptions_PersistAndRequireAdapterCapabilities|FullyQualifiedName~LegacyCompat_FunctionBreakpoints_CancelledStartupRemainsCancelled'
 
   instrumentation-stock:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')
+    name: ${{ inputs.scope == 'smoke-process-metric' && 'Installed owned process metrics' || inputs.scope == 'smoke-tracepoint' && inputs.mode == 'preflight' && 'Controlled smoke tracepoint' || inputs.scope == 'smoke-nested-tracepoint' && 'Installed nested smoke tracepoint' || inputs.scope == 'smoke-tracepoint' && 'Installed smoke tracepoint' || inputs.scope == 'qualification' && 'NCD-039' || inputs.scope == 'instrumentation-programmable' && 'Installed programmable breakpoints' || 'Installed stock instrumentation' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-039' && (inputs.scope == 'instrumentation-stock' || inputs.scope == 'instrumentation-programmable' || inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-nested-tracepoint' || inputs.scope == 'smoke-process-metric')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
-    timeout-minutes: 18
+    timeout-minutes: ${{ inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64' && 60 || 18 }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.scope == 'instrumentation-stop-diagnostic' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
+        platform: ${{ fromJSON((inputs.scope == 'smoke-process-metric' && inputs.install_platform == 'linux-x64') && '["linux-x64"]' || (inputs.scope == 'instrumentation-stop-diagnostic' || inputs.scope == 'smoke-process-metric' || (inputs.scope == 'smoke-tracepoint' && inputs.install_platform == 'windows-x64')) && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -474,13 +595,36 @@ jobs:
             8.0.x
             10.0.x
       - uses: actions/setup-python@v6
+        if: inputs.scope != 'smoke-tracepoint' || inputs.mode != 'preflight'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
+        if: inputs.scope != 'smoke-tracepoint' || inputs.mode != 'preflight'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe only the selected real stock instrumentation profile
-        if: inputs.scope != 'qualification'
-        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+        if: inputs.scope != 'qualification' && (inputs.scope != 'smoke-tracepoint' || inputs.mode != 'preflight') && (inputs.scope != 'smoke-process-metric' || matrix.platform == 'windows-x64')
+        run: python -m tests.native_instrumentation_runner ${{ matrix.platform }} --profile ${{ inputs.scope == 'smoke-process-metric' && 'smoke-process-metric' || inputs.scope == 'smoke-nested-tracepoint' && 'smoke-nested-tracepoint' || inputs.scope == 'smoke-tracepoint' && 'smoke-tracepoint' || inputs.scope == 'instrumentation-stop-diagnostic' && 'candidate-prefix' || inputs.scope == 'instrumentation-programmable' && 'programmable' || 'stock' }}
+      - name: Observe installed metrics during and after an independent Linux attach
+        if: inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64'
+        run: >-
+          python -m tests.native_lifecycle_driver --journey attach-metric --platform linux-x64
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Check controlled tracepoint retirement after stop
+        if: (inputs.scope == 'smoke-tracepoint' || inputs.scope == 'smoke-nested-tracepoint') && always() && !cancelled()
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard${{ inputs.scope == 'smoke-nested-tracepoint' && '|FullyQualifiedName~LegacyRuntimeSmoke_OraclePack' || '' }}'
+          --results-directory "${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/managed"
+          --logger 'trx;LogFileName=tracepoint-stop.trx'
+      - name: Check metric projection and target birth guards
+        if: inputs.scope == 'smoke-process-metric' && matrix.platform == 'windows-x64' && always() && !cancelled()
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~ProcessMetricDeltaRequiresTheSameProcessBirth'
+          --results-directory "${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence/managed"
+          --logger 'trx;LogFileName=process-metric.trx'
       - name: Observe stock traces and programmable breakpoints on one exact installed version
         if: inputs.scope == 'qualification'
         run: python -m tests.native_instrumentation_qualification exercise ${{ matrix.platform }}
@@ -523,10 +667,19 @@ jobs:
           INSTRUMENTATION_PLATFORM: ${{ matrix.platform }}
           INSTRUMENTATION_ARCHIVE_DIGEST: ${{ steps.instrumentation-archive.outputs.artifact-digest }}
         run: python -m tests.native_instrumentation_qualification receipt $env:INSTRUMENTATION_PLATFORM $env:INSTRUMENTATION_JOB_ID
-      - uses: actions/upload-artifact@v7
-        if: always() && (inputs.scope != 'qualification' || steps.instrumentation-archive.outcome != 'success')
+      - name: Retain exact attached-process observations and MCP frames
+        if: always() && inputs.scope == 'smoke-process-metric' && matrix.platform == 'linux-x64'
+        uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-039-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-NCD-044-attach-metric-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-044-metric-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-044-metric-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always() && (inputs.scope != 'qualification' || steps.instrumentation-archive.outcome != 'success') && (inputs.scope != 'smoke-process-metric' || matrix.platform == 'windows-x64')
+        with:
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
@@ -683,8 +836,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) {
-            throw 'NCD-036 requires an interactive GitHub-hosted Windows x64 VM.'
+          if ($env:GITHUB_RUN_ATTEMPT -cne '1' -or $env:RUNNER_ARCH -ne 'X64' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not [Environment]::UserInteractive) {
+            throw 'NCD-036 requires the first attempt on an interactive GitHub-hosted Windows x64 VM.'
           }
           $jobs = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
           if ($jobs.total_count -ne $jobs.jobs.Count) { throw 'Incomplete job listing.' }
@@ -694,12 +848,32 @@ jobs:
           "RASTER_ROOT=$env:RUNNER_TEMP/ncd-036-raster-windows-x64-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_ENV
       - name: Install observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2 Pillow==12.2.0
+      - name: Verify hosted display admission without changing the desktop
+        shell: pwsh
+        run: ./tests/Test-HostedDisplayJobBinding.ps1
       - name: Prepare both packages and desktop fixtures
         shell: pwsh
         run: python -m tests.native_raster_qualification prepare $env:RASTER_ROOT $env:RASTER_JOB_ID
-      - name: Observe the exact installed native and frozen peers
+      - name: Observe both installed peers and restore the guest display
         shell: pwsh
-        run: python -m tests.native_raster_qualification capture $env:RASTER_ROOT $env:RASTER_JOB_ID
+        env:
+          PARITY_CARD: NCD-036
+          PARITY_MODE: qualification
+          NCD031_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NCD031_DISPLAY_MODE: guest-publisher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          try {
+            ./tests/Invoke-HostedDisplayTopology.ps1 -Mode guest-publisher
+          } finally {
+            $trace = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
+            if (Test-Path -LiteralPath $trace -PathType Leaf) {
+              $evidence = Join-Path $env:RASTER_ROOT 'evidence'
+              $null = New-Item -ItemType Directory -Path $evidence -Force
+              Copy-Item -LiteralPath $trace -Destination $evidence
+            }
+          }
       - name: Replay original raster observations before publication
         shell: pwsh
         run: python -m tests.native_raster_receipt capture "$env:RASTER_ROOT/evidence" "$env:RASTER_ROOT/packages/netcoredbg-mcp-native-windows-x64.zip" $env:RASTER_JOB_ID
@@ -744,11 +918,11 @@ jobs:
             Remove-Item -LiteralPath $env:RASTER_ROOT -Recurse -Force -ErrorAction Stop
           }
 
-  output-stock:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')
+  smoke-cursor-qualification:
+    name: NCD-045 / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all')
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
-    timeout-minutes: 14
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -769,8 +943,193 @@ jobs:
           python-version: "3.12"
       - name: Install external observation dependencies
         run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Resolve the running exact-head platform job
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NCD045_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the hosted attempt' }
+          $exact = @($pages | ForEach-Object { $_.jobs } | Where-Object {
+            $_.name -ceq "NCD-045 / $env:NCD045_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT
+          })
+          if ($exact.Count -ne 1 -or $exact[0].id -le 0 -or $exact[0].status -cne 'in_progress') {
+            throw 'Expected exactly one matching running NCD-045 job'
+          }
+          "NCD045_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Observe only the installed durable smoke calls and cleanup
+        run: python -B -m tests.native_smoke_cursor_qualification ${{ matrix.platform }}
+      - name: Retain the exact installed package
+        if: always()
+        id: cursor-package
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-045-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Retain the original observed frames and fixture values
+        if: always()
+        id: cursor-evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-045-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+      - name: Emit the receipt only after both complete uploads
+        env:
+          NCD045_EVIDENCE_DIGEST: ${{ steps.cursor-evidence.outputs.artifact-digest }}
+          NCD045_PACKAGE_DIGEST: ${{ steps.cursor-package.outputs.artifact-digest }}
+        run: python -B -m tests.native_smoke_cursor_qualification ${{ matrix.platform }} --receipt
+
+  smoke-wait-contract:
+    name: ${{ inputs.scope == 'smoke-output-cursor' && 'Owned output cursor / Linux' || inputs.scope == 'smoke-diagnostic-cursor' && 'Live diagnostic cursor / Linux' || inputs.scope == 'smoke-stop-timeout' && 'Stop timeout / Linux' || 'Held smoke wait / Linux' }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && (inputs.scope == 'smoke-wait-contract' || inputs.scope == 'smoke-output-cursor' || inputs.scope == 'smoke-diagnostic-cursor' || inputs.scope == 'smoke-stop-timeout') && inputs.mode == 'diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Run only the gated wait contract
+        if: inputs.scope == 'smoke-wait-contract'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_ZeroWaitKeepsHeldRunAndReturnsOriginalFinalBundle|FullyQualifiedName~LegacyRuntimeSmokeWaitTests'
+          --results-directory "${{ runner.temp }}/wait-contract" --logger 'trx;LogFileName=held-wait.trx'
+      - name: Run only the owned output cursor controls
+        if: inputs.scope == 'smoke-output-cursor'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~DapOutputCursorTests'
+          --results-directory "${{ runner.temp }}/wait-contract" --logger 'trx;LogFileName=output-cursor.trx'
+      - name: Run only the live diagnostic cursor contract
+        if: inputs.scope == 'smoke-diagnostic-cursor'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~DiagnosticCursorReadsOriginalPublicationWhileTheNextCaseIsHeld'
+          --results-directory "${{ runner.temp }}/wait-contract" --logger 'trx;LogFileName=diagnostic-cursor.trx'
+      - name: Run only stop deadlines and late cleanup
+        if: inputs.scope == 'smoke-stop-timeout'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmokeStopTimeoutTests'
+          --results-directory "${{ runner.temp }}/wait-contract" --logger 'trx;LogFileName=stop-timeout.trx'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-NCD-045-${{ inputs.scope == 'smoke-output-cursor' && 'output-cursor' || inputs.scope == 'smoke-diagnostic-cursor' && 'diagnostic-cursor' || inputs.scope == 'smoke-stop-timeout' && 'stop-timeout' || 'held-wait' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wait-contract
+          if-no-files-found: warn
+
+  output-stock:
+    name: ${{ inputs.scope == 'smoke-cursor-ownership' && 'Installed cursor ownership' || inputs.scope == 'smoke-live-cursors' && 'Installed live cursors' || inputs.scope == 'smoke-v2-preflight' && 'Installed v2 preflight' || inputs.scope == 'smoke-v1-scope' && 'Installed legacy scope and hygiene' || inputs.scope == 'smoke-v1-launch' && 'Installed legacy smoke launch' || inputs.scope == 'smoke-v1-output' && 'Installed legacy smoke output' || inputs.scope == 'smoke-baseline-launch' && 'Installed smoke baseline launch' || inputs.scope == 'smoke-baseline-build' && 'Installed smoke-owned build' || inputs.scope == 'smoke-owned-cleanup' && 'Installed plan-owned cleanup' || inputs.scope == 'smoke-launch-diagnostics' && 'Installed launch diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' && 'Diagnostic directory poll' || inputs.scope == 'smoke-app-diagnostics' && 'App diagnostics' || inputs.scope == 'smoke-output-oracle' && 'Mixed output oracle' || inputs.scope == 'qualification' && 'NCD-042' || 'Installed stock output' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-045' && (inputs.scope == 'smoke-live-cursors' || inputs.scope == 'smoke-cursor-ownership') && inputs.mode == 'diagnostic') || (inputs.card == 'NCD-042' && (inputs.scope == 'output-stock' || inputs.scope == 'qualification')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-output-oracle' || (inputs.scope == 'smoke-output-phases' && inputs.mode != 'preflight') || inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-owned-cleanup' || inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || ((inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-launch-diagnostics') && inputs.mode != 'preflight'))))
+    runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && '["windows-x64"]' || inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic' && '["linux-x64"]' || (inputs.scope == 'smoke-app-diagnostics-poll' || inputs.scope == 'smoke-v1-output' || inputs.scope == 'smoke-v1-launch' || inputs.scope == 'smoke-v1-scope' || inputs.scope == 'smoke-v2-preflight' || inputs.scope == 'smoke-baseline-build' || inputs.scope == 'smoke-launch-diagnostics') && contains(fromJSON('["windows-x64","linux-x64"]'), inputs.install_platform) && format('["{0}"]', inputs.install_platform) || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Observe live cursor paging on both installed peers without GUI
+        if: inputs.card == 'NCD-045' && inputs.scope == 'smoke-live-cursors'
+        run: python -B -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-live-cursors
+      - name: Observe the original owner, retired run, and replacement cleanup
+        if: inputs.card == 'NCD-045' && inputs.scope == 'smoke-cursor-ownership'
+        run: python -B -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-cursor-ownership
+      - name: Retain the package used by the installed owner control
+        if: always() && inputs.card == 'NCD-045' && inputs.scope == 'smoke-cursor-ownership'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-045-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          compression-level: 0
+          if-no-files-found: error
       - name: Observe stock output and checkpoint boundaries
+        if: inputs.card == 'NCD-042'
         run: python -m tests.native_output_parity ${{ matrix.platform }}
+      - name: Compare file and owned debugger output through the installed MCP peers
+        if: inputs.scope == 'smoke-output-oracle'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey mixed-output-oracle
+      - name: Compare owned output in both phases through installed MCP peers
+        if: inputs.scope == 'smoke-output-phases'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey output-phases
+      - name: Acquire a scoped diagnostic and verify its PID through installed MCP peers
+        if: inputs.scope == 'smoke-app-diagnostics'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey app-diagnostics
+      - name: Compare selection from an actual diagnostic directory
+        if: inputs.scope == 'smoke-app-diagnostics-poll'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey app-diagnostics-poll
+      - name: Observe the real launch diagnostics publisher in both installed peers
+        if: inputs.scope == 'smoke-launch-diagnostics'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-launch-diagnostics
+      - name: Cancel a pending plan and observe only its owned debugger family exit
+        if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-owned-cleanup'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-owned-cleanup
+      - name: Run and stop the baseline-owned console through installed MCP peers
+        if: inputs.card == 'NCD-044' && (inputs.scope == 'smoke-baseline-launch' || inputs.scope == 'smoke-baseline-build')
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey ${{ inputs.scope }} ${{ inputs.scope == 'smoke-baseline-launch' && inputs.mode == 'diagnostic' && '--diagnostic' || '' }}
+      - name: Compare legacy inline and durable file plans on real output through installed MCP peers
+        if: inputs.card == 'NCD-044' && inputs.scope == 'smoke-v1-output'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-output
+      - name: Compare owned breakpoint cleanup and freshness in one installed fixture lifetime
+        if: inputs.scope == 'smoke-v1-scope'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-scope
+      - name: Compare generated v2 preflight against original installed breakpoint and output
+        if: inputs.scope == 'smoke-v2-preflight'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v2-preflight
+      - name: Compare plan-owned legacy launches through installed MCP peers
+        if: inputs.scope == 'smoke-v1-launch' && inputs.mode != 'diagnostic'
+        run: python -m tests.native_output_parity ${{ matrix.platform }} --journey smoke-v1-launch
+      - name: Observe the original durable launch and its stop without retrying cleanup
+        if: inputs.scope == 'smoke-v1-launch' && inputs.mode == 'diagnostic'
+        run: python -m tests.native_output_parity linux-x64 --journey smoke-v1-launch --diagnostic
+      - name: Check the shared explicit diagnostic file caller
+        if: always() && (inputs.scope == 'smoke-app-diagnostics' || inputs.scope == 'smoke-app-diagnostics-poll')
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
+          --logger 'trx;LogFileName=app-diagnostics.trx'
+      - name: Check mixed oracle and owned output under controlled DAP
+        if: always() && inputs.scope == 'smoke-output-oracle'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_OraclePack|FullyQualifiedName~LegacyRuntimeSmoke_Output'
+          --results-directory "$env:RUNNER_TEMP/install-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/evidence/managed"
+          --logger 'trx;LogFileName=mixed-oracle.trx'
       - name: Check controlled diagnostic categories and owner interruption
         if: inputs.scope == 'qualification'
         shell: pwsh
@@ -813,7 +1172,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && (inputs.scope != 'qualification' || steps.output-archive.outcome != 'success')
         with:
-          name: diagnostic-NCD-042-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}${{ (inputs.scope == 'smoke-output-phases' || inputs.scope == 'smoke-launch-diagnostics') && '-output-stock' || '' }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
@@ -845,14 +1204,14 @@ jobs:
         run: dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyCompat_MemoryInspection_UnsupportedCapabilitiesDoNotWrite|FullyQualifiedName~LegacyCompat_MemoryInspection_ChangedStoppedEpochRejectsReply|FullyQualifiedName~LegacyCompat_WriteMemory_UnsupportedCapabilityDoesNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_InvalidInputAndForeignOwnerDoNotWrite|FullyQualifiedName~LegacyCompat_WriteMemory_ChangedStoppedEpochIsNotReportedOrReplayed|FullyQualifiedName~LegacyCompat_InspectionUtilities_InvalidatedSnapshotIsNotStored'
 
   value-installed:
-    name: ${{ inputs.scope == 'qualification' && 'NCD-040' || inputs.scope == 'values-buffer' && 'Installed synthetic buffer' || 'Installed stock values' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-040' && (inputs.scope == 'qualification' || inputs.scope == 'values-stock' || inputs.scope == 'values-buffer')
+    name: ${{ inputs.scope == 'qualification' && 'NCD-040' || inputs.scope == 'values-buffer' && 'Installed synthetic buffer' || inputs.scope == 'smoke-evaluation-stock' && 'Installed smoke evaluation' || inputs.scope == 'smoke-running-evaluation-stock' && 'Installed running smoke evaluation' || inputs.scope == 'smoke-nested-oracles' && 'Nested smoke oracles' || 'Installed stock values' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && ((inputs.card == 'NCD-040' && (inputs.scope == 'qualification' || inputs.scope == 'values-stock' || inputs.scope == 'values-buffer')) || (inputs.card == 'NCD-044' && (inputs.scope == 'smoke-evaluation-stock' || inputs.scope == 'smoke-running-evaluation-stock' || inputs.scope == 'smoke-nested-oracles')))
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-x64, linux-x64]
+        platform: ${{ fromJSON(inputs.scope == 'smoke-nested-oracles' && inputs.mode == 'diagnostic' && '["windows-x64"]' || '["windows-x64","linux-x64"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -864,14 +1223,48 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+      - name: Check nested source effects and affected smoke callers
+        if: inputs.scope == 'smoke-nested-oracles' && inputs.mode != 'diagnostic'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_OraclePack|FullyQualifiedName~ProcessMetricDeltaRequiresTheSameProcessBirth|FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhasesAssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluationPreservesOrderAndStopsOnUnknownOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --logger 'trx;LogFileName=nested-oracles.trx'
+          --results-directory "${{ runner.temp }}/nested-oracle-managed"
+      - name: Check scoped app diagnostic artifact limits
+        if: inputs.scope == 'smoke-nested-oracles' && inputs.mode == 'diagnostic'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --logger 'trx;LogFileName=nested-diagnostic.trx'
+          --results-directory "${{ runner.temp }}/nested-oracle-managed"
+      - name: Retain original focused nested source tests
+        if: always() && inputs.scope == 'smoke-nested-oracles'
+        uses: actions/upload-artifact@v7
+        with:
+          name: managed-NCD-044-nested-oracles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nested-oracle-managed
+          if-no-files-found: warn
       - uses: actions/setup-python@v6
+        if: inputs.scope != 'smoke-nested-oracles' || matrix.platform == 'windows-x64'
         with:
           python-version: "3.12"
       - name: Install external observation dependencies
+        if: inputs.scope != 'smoke-nested-oracles' || matrix.platform == 'windows-x64'
         run: python -m pip install uv==0.13.5 psutil==7.2.2
       - name: Observe stock values and target effects through the installed peers
         if: inputs.scope == 'values-stock'
         run: python -m tests.native_value_runner ${{ matrix.platform }}
+      - name: Compare stopped smoke probes through both installed peers
+        if: inputs.scope == 'smoke-evaluation-stock'
+        run: python -m tests.native_value_runner ${{ matrix.platform }} --smoke-evaluation
+      - name: Compare three nested smoke sources on one stopped target per installed peer
+        if: inputs.scope == 'smoke-nested-oracles' && matrix.platform == 'windows-x64'
+        run: python -m tests.native_value_runner windows-x64 ${{ inputs.mode == 'diagnostic' && '--smoke-nested-diagnostic' || '--smoke-nested-oracles' }}
+      - name: Compare a running smoke probe through both installed peers
+        if: inputs.scope == 'smoke-running-evaluation-stock'
+        run: python -m tests.native_value_runner ${{ matrix.platform }} --smoke-running-evaluation
       - name: Observe guarded bytes on both installed peers using a synthetic console adapter
         if: inputs.scope == 'values-buffer'
         run: python -m tests.native_value_memory ${{ matrix.platform }}
@@ -912,13 +1305,13 @@ jobs:
         if: always() && (inputs.scope != 'qualification' || steps.value-archive.outcome != 'success')
         uses: actions/upload-artifact@v7
         with:
-          name: diagnostic-NCD-040-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: diagnostic-${{ inputs.card }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
   console-inspection:
     name: ${{ inputs.scope == 'qualification' && 'NCD-038' || 'NCD-038 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-038' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-x64":"macos-15-intel","macos-arm64":"macos-15"}')[matrix.platform] }}
     timeout-minutes: 18
     strategy:
@@ -1145,7 +1538,7 @@ jobs:
 
   verify-stock-metadata:
     name: Verify publisher metadata
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046'
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-046' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1295,11 +1688,583 @@ jobs:
           path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
           if-no-files-found: warn
 
+  grid-preflight:
+    name: Grid contracts without a desktop / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-034' && inputs.scope == 'preflight'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Verify the changed Grid and File Dialog contracts
+        shell: pwsh
+        run: |
+          $tests = @(
+            'NativeUiGridContractTests',
+            'LegacyGridRange_ExpiredLeaseTransfersOnlyAfterWriteReturns',
+            'LegacyUiHelperDrain_ExpiredLeaseTransfersOnlyAfterRetirement',
+            'ActionPipe_StaleFileDialogKeepsCorrelatedInvocationWithoutPath',
+            'ActionCompletion_StaleFileDialogRefusalDoesNotClaimInvocation',
+            'ActionCompletion_StaleGridKeepsOnlyEffectReceipts',
+            'FileDialogRefusesAnOversizedSerializedFrameBeforeAuthorizingDispatch',
+            'FileDialogOwnerPublishesOnlyTheFirstCorroboratedTuple',
+            'GridGestureReturnsReleasedClickFlagsWithoutClaimingDelivery',
+            'GridRevealAcceptsAnOrdinalChangeOnlyForTheSameBoundRow',
+            'PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation'
+          ) | ForEach-Object { "FullyQualifiedName~$_" }
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter ($tests -join '|')
+
   invalid-window-scope:
-    if: github.event_name == 'workflow_dispatch' && ((inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-035"]'), inputs.card)) || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (inputs.pointer_case == 'decoy-exit' && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      ((inputs.pointer_case == 'click-foreground-control' && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'primary')) ||
+      (inputs.card == 'NCD-031' && inputs.scope == 'qualification' && !(inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1')) || (inputs.scope == 'literal-prompt-open' && (inputs.card != 'NCD-043' || inputs.install_platform != 'windows-x64' || inputs.read_profile != 'primary' || inputs.pointer_case == 'decoy-exit')) || (inputs.scope == 'literal-prompt-grid' && inputs.card != 'NCD-043') || (inputs.card == 'NCD-034' && (!contains(fromJSON('["qualification","preflight","owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice != 'all'))) || (inputs.scope == 'owned-reads' && !contains(fromJSON('["NCD-029","NCD-030","NCD-031","NCD-034","NCD-035"]'), inputs.card)) || (contains(fromJSON('["grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) && inputs.card != 'NCD-034') || (inputs.scope == 'owned-window-states' && inputs.card != 'NCD-029') || (inputs.scope == 'monitor-lifetime' && inputs.card != 'NCD-035') || (inputs.scope == 'intel-shim-diagnostic' && inputs.card != 'NCD-046') || (inputs.scope == 'winforms-modal' && inputs.card != 'NCD-028') || (contains(fromJSON('["decoy-exit","wpf-row-hit-policy"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'preflight')) || (contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) && !(inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) || (contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) || (contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) && !(inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) || ((inputs.snapshot_case || 'normal') != 'normal' && !(inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')))
     runs-on: ubuntu-latest
     steps:
       - run: echo 'This card does not provide the selected Windows scenario.' >&2; exit 1
+
+  smoke-compatibility-controls:
+    name: ${{ inputs.scope == 'smoke-probe-guard' && 'Installed smoke guard' || inputs.scope == 'smoke-package-operations' && 'Installed smoke operations' || inputs.scope == 'smoke-package-profiles' && 'Installed smoke profile diagnostic' || inputs.scope == 'smoke-evidence-guidance' && 'Installed smoke evidence guidance' || 'Smoke compatibility controls' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
+    timeout-minutes: ${{ (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls') && 8 || 20 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.install_platform == 'windows-x64' && '["windows-x64"]' || inputs.install_platform == 'linux-x64' && '["linux-x64"]' || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls') && '1' || '0' }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Verify the changed v1 and v2 plan behavior and shared consumers
+        if: inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-compatibility-controls'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter '${{ inputs.scope == 'smoke-owner-runner-review' && 'FullyQualifiedName~LegacyRuntimeSmoke_V1OwnerStopWaitsForDeclaredTeardown|FullyQualifiedName~LegacyRuntimeSmoke_V1NamedStopAllowsFreshIdleOutputCheckpoint|FullyQualifiedName~LegacyRuntimeSmoke_V2UnknownCaseStopDoesNotReplayCleanupDuringOwnerDrain|FullyQualifiedName~BaselineInterruptionRollsBackOnlyAcknowledgedRestores|FullyQualifiedName~UnknownEvaluationOverrulesOtherFailuresWithoutLosingPartialEvidence|FullyQualifiedName~OraclePackRedactsObservedValuesAfterSelectingAndComparing|FullyQualifiedName~LegacyRuntimeSmokeV1InputMonitorTests|FullyQualifiedName~LegacyRuntimeSmoke_InvalidStepArgumentsReturnValidationErrors|FullyQualifiedName~LegacyRuntimeSmoke_V2CaseRegistryRefusalRecoversOnlyWithoutOtherFailures|FullyQualifiedName~LegacyRuntimeSmoke_HostCloseWaitsForActualDrain|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke' || inputs.scope == 'smoke-baseline-deadline' && 'FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_BaselineDeadlineStopsNewEffectsAndRetainsCleanup|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_BaselineRestorePrecedesCaseActionBudget|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.RegistryShutdownContractTests.LegacyRuntimeSmoke_DurableBaselineStopCancelsTheUnpublishedLaunch' || inputs.scope == 'smoke-lifecycle-freshness' && 'FullyQualifiedName~LegacyRuntimeSmoke_V2CaseRegistryRefusalRecoversOnlyWithoutOtherFailures|FullyQualifiedName=NetCoreDbg.Mcp.Stateless.Tests.ModernMcp.LegacySmokeHeadlessAppDiagnosticsTests.DeclaredOwnedLaunch_UsesOnlyFreshDiagnosticEvidence' || inputs.scope == 'smoke-file-assertions' && 'FullyQualifiedName~LegacySmokeFileOperandTests.FileJson_AssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges' || 'FullyQualifiedName~LegacySmokeFileOperandTests|FullyQualifiedName~LegacySmokeHeadlessAppDiagnosticsTests|FullyQualifiedName~LegacyRuntimeSmoke_V1NamedOperationsObserveAndStopOriginalDebugger|FullyQualifiedName~LegacyCompat_QuickEvaluate_|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1PublicStopPreservesNextSessionSmoke|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateUsesCurrentFrameAndReportsCancelledOutcomeUnknown|FullyQualifiedName~LegacyRuntimeSmoke_EvaluateBudgetExpiryDoesNotClaimCleanOutcome|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LinuxFileObservationWorkerTests' }}'
+          --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
+          --logger 'trx;LogFileName=smoke-compatibility-controls.trx'
+      - name: Verify recorded tracepoint evidence and owned cleanup
+        if: inputs.scope == 'smoke-tracepoint-evidence'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter '${{ inputs.mode == 'diagnostic' && 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody&DisplayName~abandoned' || 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceRequiresRecordedCurrentHit|FullyQualifiedName~LegacyRuntimeSmoke_TracepointEvidenceKeepsOriginalHitCustody|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsCleanupAfterNoSend|FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRetainsUnacknowledgedArmOnStop|FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition|FullyQualifiedName~LegacyRuntimeSmoke_CaseMemoryThresholdRejectsAnObservationThatReturnsAfterDeadline' }}'
+          --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
+          --logger 'trx;LogFileName=smoke-tracepoint-evidence.trx'
+      - name: Retain the exact scoped test result
+        if: always() && (inputs.scope == 'smoke-owner-runner-review' || inputs.scope == 'smoke-baseline-deadline' || inputs.scope == 'smoke-lifecycle-freshness' || inputs.scope == 'smoke-file-assertions' || inputs.scope == 'smoke-tracepoint-evidence' || inputs.scope == 'smoke-compatibility-controls')
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-compatibility-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-compatibility-controls/
+          if-no-files-found: warn
+      - name: Verify the selected smoke behavior controls
+        id: package-controls
+        if: inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
+        continue-on-error: true
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --disable-build-servers
+          --filter '${{ inputs.scope == 'smoke-evidence-guidance' && 'FullyQualifiedName~LegacyRuntimeSmoke_V1AgentModeAdmitsDataOnlyRunAndReturnsEvidenceRequest' || inputs.scope == 'smoke-package-operations' && 'FullyQualifiedName~LegacyRuntimeSmoke_V1AgentModeAdmitsDataOnlyRunAndReturnsEvidenceRequest|FullyQualifiedName~LegacyRuntimeSmoke_V1AgentModeValidatesProbeWithoutRunningIt' || 'FullyQualifiedName~LegacyRuntimeSmoke_V1TraceOperationsPreserveForeignPointsAndLogs' }}'
+          --results-directory "${{ runner.temp }}/smoke-compatibility-controls"
+          --logger 'trx;LogFileName=smoke-package-profiles-controls.trx'
+      - name: Retain only the affected managed controls
+        if: always() && (inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-package-profiles-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-compatibility-controls/
+          if-no-files-found: warn
+      - uses: actions/setup-python@v6
+        if: inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        if: inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 ${{ inputs.scope == 'smoke-probe-guard' && 'pytest==9.0.2' || '' }}
+      - name: Resolve the exact running guard diagnostic job
+        if: inputs.scope == 'smoke-probe-guard'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NCD044_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the hosted attempt' }
+          $exact = @($pages | ForEach-Object { $_.jobs } | Where-Object {
+            $_.name -ceq "Installed smoke guard / $env:NCD044_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT
+          })
+          if ($exact.Count -ne 1 -or $exact[0].id -le 0 -or $exact[0].status -cne 'in_progress') {
+            throw 'Expected exactly one matching running NCD-044 guard diagnostic job'
+          }
+          "NCD044_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Capture only the selected installed smoke scenarios
+        if: inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance'
+        run: python -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'smoke-probe-guard' && '--probe-guard' || inputs.scope == 'smoke-package-operations' && '--operations' || inputs.scope == 'smoke-evidence-guidance' && '--evidence-guidance' || '' }}
+      - name: Replay guard controls on copies of the two original cells
+        if: inputs.scope == 'smoke-probe-guard'
+        env:
+          NCD044_GUARD_EVIDENCE: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+        run: python -m pytest -q tests/test_native_smoke_qualification_receipt.py -k current_guard_original
+      - name: Retain profile observations without a qualification receipt
+        if: always() && (inputs.scope == 'smoke-probe-guard' || inputs.scope == 'smoke-package-profiles' || inputs.scope == 'smoke-package-operations' || inputs.scope == 'smoke-evidence-guidance')
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-profiles-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: warn
+      - name: Fail the diagnostic if the managed controls failed
+        if: ${{ !cancelled() && steps.package-controls.outcome == 'failure' }}
+        shell: bash
+        run: exit 1
+
+  smoke-file-open-clock:
+    name: Owned file-open clock / Windows
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && inputs.scope == 'smoke-file-open-clock' && inputs.mode == 'diagnostic'
+    runs-on: windows-2025
+    timeout-minutes: 8
+    env:
+      NCD044_FILE_OPEN_CLOCK: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Calibrate exact owned file-create events without running the product
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Expected a disposable hosted worker.' }
+          $bin = Join-Path $env:RUNNER_TEMP "ncd044-clock-bin-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          dotnet publish tests/fixtures/HostedFileOpenClock/HostedFileOpenClock.csproj -c Release -o $bin
+          python -m tests.native_file_open_clock (Join-Path $bin 'HostedFileOpenClock.exe')
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-NCD-044-file-open-clock-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd044-open-clock-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+  smoke-assembled-diagnostic:
+    name: ${{ inputs.scope == 'qualification' && 'NCD-044' || inputs.scope == 'smoke-package-file-effects' && 'Installed file-plan effects' || 'Assembled installed smoke diagnostic' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-package-assembled' || inputs.scope == 'smoke-package-file-effects' || (inputs.scope == 'qualification' && inputs.mode == 'qualification' && (inputs.install_platform == 'all' || !inputs.install_platform)))
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install external observation dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2
+      - name: Resolve the exact running qualification job
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NCD044_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $pages = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT/jobs?per_page=100" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the hosted attempt' }
+          $jobs = @($pages | ForEach-Object { $_.jobs })
+          $exact = @($jobs | Where-Object {
+            $_.name -ceq "NCD-044 / $env:NCD044_PLATFORM" -and $_.head_sha -ceq $env:GITHUB_SHA -and
+            $_.run_id -eq [long]$env:GITHUB_RUN_ID -and $_.run_attempt -eq [int]$env:GITHUB_RUN_ATTEMPT
+          })
+          if ($exact.Count -ne 1 -or $exact[0].id -le 0 -or $exact[0].status -cne 'in_progress') {
+            throw 'Expected exactly one matching running NCD-044 job'
+          }
+          "NCD044_JOB_ID=$($exact[0].id)" >> $env:GITHUB_ENV
+      - name: Download the pinned historical wheel observations
+        if: inputs.scope == 'qualification'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NCD044_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $archiveRoot = Join-Path $env:RUNNER_TEMP "ncd044-frozen-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          @'
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+          from tests.native_installed_pair import sha256
+          from tests.native_smoke_qualification_capture import HISTORICAL_SCENARIOS, historical_reference
+
+          root = Path(sys.argv[1])
+          root.mkdir()
+          repo = os.environ['GITHUB_REPOSITORY']
+          for scenario in HISTORICAL_SCENARIOS:
+              pin = historical_reference(sys.argv[2], scenario)
+              if pin is None:
+                  continue
+              artifact = pin['artifactId']
+              target = root / f'{artifact}.zip'
+              with target.open('xb') as archive:
+                  subprocess.run(['gh', 'api', f'repos/{repo}/actions/artifacts/{artifact}/zip'],
+                                 stdout=archive, check=True, timeout=45)
+              if sha256(target) != pin['artifactSha256']:
+                  raise ValueError(f'Historical observation upload digest changed: {artifact}')
+          '@ | python -B - $archiveRoot $env:NCD044_PLATFORM
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the pinned historical wheel observations' }
+          "NCD044_FROZEN_REFERENCE_DIR=$archiveRoot" >> $env:GITHUB_ENV
+      - name: Observe the installed smoke journeys from one package
+        run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} ${{ inputs.scope == 'qualification' && '--qualification' || inputs.scope == 'smoke-package-file-effects' && '--file-effects' || '--assembled' }}
+      - name: Upload the qualification package
+        id: smoke-package
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload the verified qualification observations
+        id: smoke-evidence
+        if: inputs.scope == 'qualification'
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+      - name: Emit the receipt for both exact uploads
+        if: inputs.scope == 'qualification'
+        env:
+          NCD044_EVIDENCE_DIGEST: ${{ steps.smoke-evidence.outputs.artifact-digest }}
+          NCD044_PACKAGE_DIGEST: ${{ steps.smoke-package.outputs.artifact-digest }}
+        run: python -B -m tests.native_smoke_qualification_capture ${{ matrix.platform }} --receipt
+      - name: Retain the failed attempt package for diagnosis
+        if: failure() && inputs.scope == 'qualification' && steps.smoke-package.outcome != 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: incomplete-package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: warn
+      - name: Retain the exact package installed by the observer
+        if: always() && inputs.scope == 'smoke-package-assembled'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-package-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/netcoredbg-mcp-native-${{ matrix.platform }}.zip
+          if-no-files-found: warn
+      - name: Retain raw diagnostic observations without a qualification receipt
+        if: always() && (inputs.scope != 'qualification' || steps.smoke-evidence.outcome != 'success')
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-assembled-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/install-${{ github.run_id }}-${{ github.run_attempt }}/evidence
+          if-no-files-found: error
+
+  smoke-v1-named-input-monitor:
+    name: ${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && 'Installed v1 named input monitor refusal' || 'Installed v1 named input monitor' }} / windows-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && (inputs.scope == 'smoke-v1-named-input-monitor' || inputs.scope == 'smoke-v1-named-input-monitor-refusal') && inputs.mode == 'diagnostic' && inputs.install_platform == 'windows-x64'
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install isolated comparison dependencies
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
+      - name: Reject substituted requests and receipts
+        run: python -B -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_named_input_monitor.py
+      - name: Observe the selected installed named v1 input monitor route
+        run: >-
+          python -B -m tests.native_smoke_state_matrix --platform windows-x64 --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+          --journey ${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && 'v1-named-input-monitor-refusal' || 'v1-named-input-monitor' }}
+      - name: Retain package identities, original MCP frames, desktop and canary observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-named-input-monitor${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && '-refusal' || '' }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-v1-named-input-monitor${{ inputs.scope == 'smoke-v1-named-input-monitor-refusal' && '-refusal' || '' }}-evidence-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+  smoke-compatibility-plans:
+    name: ${{ inputs.scope == 'smoke-case-trace-cleanup' && 'Native case trace guard' || inputs.scope == 'smoke-root-trace-cleanup' && 'Exact-ID root trace cleanup' || inputs.scope == 'smoke-owned-settle-hit' && 'Owned settle hit' || inputs.scope == 'smoke-settle-contract' && 'Headless settle contract' || inputs.scope == 'smoke-launch-diagnostics' && 'Owned launch diagnostics' || inputs.scope == 'smoke-no-operator-confidence' && 'No-operator confidence' || inputs.scope == 'smoke-evaluation' && 'Smoke evaluation' || inputs.scope == 'smoke-file-oracle' && 'File oracle pack' || inputs.scope == 'smoke-transitions' && 'Ordered smoke transitions' || inputs.scope == 'smoke-relative-probe' && 'Relative file.json probe' || inputs.scope == 'smoke-state-matrix' && 'Headless smoke matrix' || inputs.scope == 'smoke-file-phases' && 'Smoke file phases' || inputs.scope == 'smoke-cancel' && 'Owned smoke cancellation' || inputs.scope == 'smoke-fixture-restore-v2' && 'V2 baseline restore' || inputs.scope == 'smoke-fixture-restore' && 'Fixture restore' || 'Smoke plan file paths' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-044' && (inputs.scope == 'preflight' || inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-evaluation' || inputs.scope == 'smoke-launch-diagnostics' || inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory' || inputs.scope == 'smoke-output-phases' || inputs.scope == 'smoke-headless-input-policy' || inputs.scope == 'smoke-no-operator-confidence' || ((inputs.scope == 'smoke-settle-contract' || inputs.scope == 'smoke-owned-settle-hit' || inputs.scope == 'smoke-root-trace-cleanup' || inputs.scope == 'smoke-case-trace-cleanup') && inputs.mode == 'diagnostic' && (inputs.install_platform == 'all' || (inputs.scope == 'smoke-owned-settle-hit' && inputs.install_platform == 'windows-x64'))) || (inputs.scope == 'smoke-v1-launch' && inputs.mode == 'preflight'))
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-24.04"}')[matrix.platform] }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.install_platform == 'windows-x64' && '["windows-x64"]' || (inputs.scope == 'smoke-cancel' || inputs.install_platform == 'linux-x64') && '["linux-x64"]' || '["windows-x64","linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Exercise native smoke plan and result contracts without a desktop
+        if: inputs.scope == 'preflight' || inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.scope == 'smoke-file-phases' && 'FullyQualifiedName~LegacySmokeFileOperandTests.FileJson_AssertExpectedOnlyAfter|FullyQualifiedName~LegacyRuntimeSmoke_FileJsonPhasesRetainBothValuesAndChanges' || 'FullyQualifiedName~LegacyRuntimeSmoke_|FullyQualifiedName~LegacyRuntimeSmokeValidation_|FullyQualifiedName~LegacyRuntimeSmokeV2_|FullyQualifiedName~LegacyRuntimeSmokeProbe_|FullyQualifiedName~LegacyRuntimeSmokeEffectBookkeepingTests|FullyQualifiedName~LinuxClrAttachTargetTests|FullyQualifiedName~LegacySmokeSelectionFailureTests|FullyQualifiedName~FileJsonResponseBudgetTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LinuxFileJson|FullyQualifiedName~FileJsonSelectsTheReleasedDialectThroughTheClient|FullyQualifiedName~LegacyCompat_FrameSource_' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check baseline ordering and affected file restore callers
+        if: inputs.scope == 'smoke-fixture-restore-v2'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LinuxFileObservationWorkerTests|FullyQualifiedName~LegacyRuntimeSmoke_Baseline|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanup|FullyQualifiedName~LegacyRuntimeSmoke_V2CaseCleanupStopsOriginalOwnerBeforeAssertingEmptyRegistry|FullyQualifiedName~LegacyRuntimeSmoke_TraceLogCleanup|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuard|FullyQualifiedName~LegacyCompat_TraceCursor_EmptyMarkPaginationFilterOverrideAndClear|FullyQualifiedName~LegacyCompat_Tracepoint_RecordsEvaluationResumesAndRemoves|FullyQualifiedName~LegacyRuntimeSmoke_V1ConfirmedFixtureRefusal|FullyQualifiedName~LegacyRuntimeSmoke_V1StopBeforeFirstStep|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopLeavesOwnedCleanupToPendingPlan'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise only the fixture file handle boundary
+        if: inputs.scope == 'smoke-fixture-restore' && inputs.mode == 'preflight'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise fixture writing, plan admission and affected legacy cleanup callers
+        if: inputs.scope == 'smoke-fixture-restore' && inputs.mode != 'preflight'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyFixtureWriteScopeTests|FullyQualifiedName~LegacyRuntimeSmoke_PlanPath|FullyQualifiedName~LegacyRuntimeSmoke_V1|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1|FullyQualifiedName~LegacyRuntimeSmoke_DurableV1|FullyQualifiedName~LegacyCompat_InstrumentationGroups_|FullyQualifiedName~LinuxFileObservationWorkerTests'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise legacy launch and the affected launch and stop callers
+        if: inputs.scope == 'smoke-v1-launch'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_V1|FullyQualifiedName~LegacyRuntimeSmoke_DirectV1|FullyQualifiedName~LegacyRuntimeSmoke_DurableV1|FullyQualifiedName~LegacyRuntimeSmoke_BaselineLaunch|FullyQualifiedName~LegacyRuntimeSmoke_V2Preflight|FullyQualifiedName~LegacyCompat_Freshness_|FullyQualifiedName~LegacyCompat_Hygiene_|FullyQualifiedName~LegacyCompat_InstrumentationGroups_'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check phase-aware evaluation and unknown-outcome callers
+        if: inputs.scope == 'smoke-evaluation'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause' || inputs.mode == 'diagnostic' && 'FullyQualifiedName~LegacyCompat_QuickEvaluate_PreHeaderVeto' || 'FullyQualifiedName~LegacyRuntimeSmoke_RunningEvaluationUsesOwnedPause|FullyQualifiedName~LegacyCompat_QuickEvaluate|FullyQualifiedName~LegacyRuntimeSmoke_EvaluationPhases|FullyQualifiedName~LegacyRuntimeSmoke_MixedEvaluation|FullyQualifiedName~LegacyRuntimeSmoke_Evaluate|FullyQualifiedName~LegacyRuntimeSmoke_CancelledEvaluation' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check stale and fresh original launch diagnostics
+        if: inputs.scope == 'smoke-launch-diagnostics'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_LaunchDiagnosticsUsesFreshArtifactFromOwnedLaunch|FullyQualifiedName~LegacyRuntimeSmoke_BaselineLaunchOwnsTheOriginalDebugSession|FullyQualifiedName~LegacyRuntimeSmoke_AppDiagnosticsObservesScopedFileCondition'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check case latency thresholds and adjacent transition outcomes
+        if: inputs.scope == 'smoke-action-threshold'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase' || 'FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThreshold|FullyQualifiedName~LegacyRuntimeSmoke_OrderedTransitionsKeepCompletedCaseEvidence|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget|FullyQualifiedName~LegacyRuntimeSmoke_V2FixtureRestoreCleanupRetainsRefusalAndHonorsCaseStopPolicy' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check case memory limits on the original target
+        if: inputs.scope == 'smoke-case-memory'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_CaseMemoryThreshold' || 'FullyQualifiedName~LegacyRuntimeSmoke_CaseMemoryThreshold|FullyQualifiedName~ProcessMetricDeltaRequiresTheSameProcessBirth|FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThreshold' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Exercise output before and after its transition
+        if: inputs.scope == 'smoke-output-phases'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_OutputProbePhasesPreserve' || 'FullyQualifiedName~LegacyRuntimeSmoke_OutputProbePhasesPreserve|FullyQualifiedName~LegacyRuntimeSmoke_OutputSinceUsesOwnedCheckpointAndPreservesAssertionResults|FullyQualifiedName~LegacyRuntimeSmoke_OutputFieldReadsTheFirstMatchingOwnedOutputValue|FullyQualifiedName~LegacyRuntimeSmoke_OraclePackComparesOwnedOutputWithFileValue' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check headless input policy and adjacent actions without a desktop
+        if: inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter '${{ inputs.mode == 'preflight' && 'FullyQualifiedName~LegacyRuntimeSmoke_HeadlessInputPolicy' || 'FullyQualifiedName~LegacyRuntimeSmoke_HeadlessInputPolicy|FullyQualifiedName~LegacyRuntimeSmoke_ActionLatencyThresholdRetainsMeasuredCase|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget' }}'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Check the confidence window and affected headless action paths
+        if: inputs.scope == 'smoke-no-operator-confidence'
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_HeadlessInputPolicy|FullyQualifiedName~LegacyRuntimeSmoke_V2BaselineWaitAndSettleRespectCaseBudget'
+          --logger 'trx;LogFileName=plan-path.trx'
+          --results-directory "${{ runner.temp }}/smoke-plan-path"
+      - name: Retain the original focused results
+        if: always() && inputs.scope != 'smoke-relative-probe' && inputs.scope != 'smoke-settle-contract' && inputs.scope != 'smoke-owned-settle-hit' && inputs.scope != 'smoke-root-trace-cleanup' && inputs.scope != 'smoke-case-trace-cleanup'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-controls-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/smoke-plan-path
+          if-no-files-found: warn
+      - uses: actions/setup-python@v6
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && !(inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic') && !((inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory') && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        with:
+          python-version: "3.12"
+      - name: Install isolated comparison dependencies
+        if: inputs.scope != 'preflight' && inputs.scope != 'smoke-v1-launch' && inputs.scope != 'smoke-evaluation' && inputs.scope != 'smoke-launch-diagnostics' && inputs.scope != 'smoke-output-phases' && !(inputs.scope == 'smoke-headless-input-policy' && inputs.mode != 'diagnostic') && !((inputs.scope == 'smoke-action-threshold' || inputs.scope == 'smoke-case-memory') && inputs.mode == 'preflight') && !((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode == 'preflight')
+        run: python -m pip install uv==0.13.5 psutil==7.2.2 pytest==9.0.2
+      - name: Observe the installed memory limit on the original attached target
+        if: inputs.scope == 'smoke-case-memory' && inputs.mode != 'preflight'
+        run: >-
+          python -m tests.native_lifecycle_driver --journey attach-case-memory --platform ${{ matrix.platform }}
+          --source-sha ${{ github.sha }} --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+      - name: Retain the original allocation, measured result and cleanup
+        if: always() && inputs.scope == 'smoke-case-memory' && inputs.mode != 'preflight'
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-case-memory-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/ncd-044-case-memory-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+            !${{ runner.temp }}/ncd-044-case-memory-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}/packages/**
+          if-no-files-found: warn
+      - name: Check the diagnostic failure controls
+        if: ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_plan_files.py
+      - name: Validate and run plan files through the two installed MCP peers
+        if: ((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight')
+        run: >-
+          python -m tests.native_smoke_plan_files --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+          ${{ inputs.scope == 'smoke-fixture-restore-v2' && '--fixture-restore-v2' || inputs.scope == 'smoke-fixture-restore' && '--fixture-restore' || '' }}
+      - name: Retain original plan sources, MCP frames and cleanup observations
+        if: always() && (((inputs.scope == 'smoke-fixture-restore' || inputs.scope == 'smoke-fixture-restore-v2') && inputs.mode != 'preflight'))
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-plans${{ inputs.scope == 'smoke-fixture-restore-v2' && '-fixture-restore-v2' || inputs.scope == 'smoke-fixture-restore' && '-fixture-restore' || '' }}-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+      - name: Check the matrix evidence failure controls
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py ${{ inputs.scope == 'smoke-file-phases' && '-k phase' || '' }}
+      - name: Check the action threshold evidence failure controls
+        if: inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k action_threshold
+      - name: Compare action thresholds through the installed MCP peers
+        if: inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey action-threshold
+      - name: Compare smoke execution through the installed MCP peers
+        if: inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }}
+          --journey ${{ inputs.scope == 'smoke-file-phases' && 'phases' || inputs.scope == 'smoke-cancel' && 'cancel' || inputs.scope == 'smoke-transitions' && 'transitions' || inputs.scope == 'smoke-file-oracle' && 'file-oracle' || inputs.scope == 'smoke-relative-probe' && 'relative-probe' || 'matrix' }}
+      - name: Compare headless input policy through the installed MCP peers
+        if: inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey headless-input-policy
+      - name: Check the no-operator confidence controls
+        if: inputs.scope == 'smoke-no-operator-confidence'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k no_operator_confidence
+      - name: Observe no-operator confidence through the installed MCP peers
+        if: inputs.scope == 'smoke-no-operator-confidence'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey no-operator-confidence
+      - name: Compare installed unarmed settle and prove the native owned tracepoint hit
+        if: (inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all')
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey settle-contract
+      - name: Check owned settle observation ordering
+        if: inputs.scope == 'smoke-owned-settle-hit' || inputs.scope == 'smoke-settle-contract'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k 'owned_settle_requires_after_open_interval or owned_settle_windows_samples_the_stopwatch_clock'
+      - name: Verify only the installed native owned settle hit
+        if: inputs.scope == 'smoke-owned-settle-hit'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey owned-settle-hit
+      - name: Check exact-ID root trace cleanup evidence controls
+        if: inputs.scope == 'smoke-root-trace-cleanup'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k root_trace_cleanup
+      - name: Compare exact-ID root trace cleanup through both installed MCP peers
+        if: inputs.scope == 'smoke-root-trace-cleanup'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey root-trace-cleanup
+      - name: Check native case trace guard evidence controls
+        if: inputs.scope == 'smoke-case-trace-cleanup'
+        run: python -m pytest -q -o addopts= -p no:cacheprovider tests/test_native_smoke_state_matrix.py -k case_trace_cleanup
+      - name: Observe the installed native case trace guard on cancellation
+        if: inputs.scope == 'smoke-case-trace-cleanup'
+        run: >-
+          python -m tests.native_smoke_state_matrix --platform ${{ matrix.platform }} --source-sha ${{ github.sha }}
+          --run-id ${{ github.run_id }} --attempt ${{ github.run_attempt }} --journey case-trace-cleanup
+      - name: Retain original matrix plans, public frames and file witness values
+        if: always() && (inputs.scope == 'smoke-state-matrix' || inputs.scope == 'smoke-file-phases' || inputs.scope == 'smoke-cancel' || inputs.scope == 'smoke-transitions' || inputs.scope == 'smoke-file-oracle' || inputs.scope == 'smoke-relative-probe' || inputs.scope == 'smoke-no-operator-confidence' || ((inputs.scope == 'smoke-settle-contract' || inputs.scope == 'smoke-owned-settle-hit' || inputs.scope == 'smoke-root-trace-cleanup' || inputs.scope == 'smoke-case-trace-cleanup') && inputs.mode == 'diagnostic' && (inputs.install_platform == 'all' || (inputs.scope == 'smoke-owned-settle-hit' && inputs.install_platform == 'windows-x64'))) || (inputs.scope == 'smoke-action-threshold' && inputs.mode != 'preflight') || (inputs.scope == 'smoke-headless-input-policy' && inputs.mode == 'diagnostic'))
+        uses: actions/upload-artifact@v7
+        with:
+          name: installed-NCD-044-state-matrix-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-smoke-state-matrix-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+
+      - name: Verify current tracepoint ownership, settle budget and stop
+        if: ${{ !cancelled() && inputs.scope == 'smoke-settle-contract' && inputs.mode == 'diagnostic' && inputs.install_platform == 'all' }}
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_TracepointSettleUsesCurrentOwnerEvidence'
+
+      - name: Verify exact-ID cleanup without changing other instrumentation
+        if: ${{ !cancelled() && inputs.scope == 'smoke-root-trace-cleanup' }}
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          -p:EnableWindowsTargeting=true
+          --filter 'FullyQualifiedName~LegacyRuntimeSmoke_PlanCleanupRemovesOnlyExactOwnedTracepoint|FullyQualifiedName~LegacyRuntimeSmoke_TracepointGuardRemovesOnlyItsOwnVerifiedPoint|FullyQualifiedName~LegacyRuntimeSmoke_PublicStopRetiresAcknowledgedArmBeforeDisconnect'
 
   smoke-plan-files:
     name: ${{ inputs.mode == 'preflight' && 'Smoke plan guidance' || 'Installed smoke plan files' }} / ${{ matrix.platform }}
@@ -1425,7 +2390,7 @@ jobs:
   # green build run can never be mistaken for an installed proof of NCD-008.
   expressions:
     name: ${{ (inputs.card == 'NCD-008' && inputs.mode == 'qualification') && format('NCD-008 / {0}', matrix.platform) || format('Expression preflight / {0}', matrix.platform) }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
+    if: github.repository == 'thebtf/netcoredbg-mcp' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && (inputs.card == 'NCD-008' || (!inputs.card && github.ref_name == 'task/NCD-008'))
     strategy:
       fail-fast: false
       matrix:
@@ -1716,7 +2681,7 @@ jobs:
 
   bootstrap-preflight:
     name: Bootstrap preflight / windows-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && inputs.card == 'NCD-027' && inputs.mode == 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal","literal-prompt-grid","literal-prompt-open"]'), inputs.scope)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
@@ -1797,16 +2762,26 @@ jobs:
       PARITY_MODE: ${{ inputs.scope || (github.ref_name == 'task/NCD-028' && (contains(github.event.head_commit.message, '[diagnose-winforms]') && 'winforms-modal' || (contains(github.event.head_commit.message, '[qualify-windows]') && 'qualification' || 'preflight')) || 'qualification') }}
     if: >-
       github.repository == 'thebtf/netcoredbg-mcp' &&
+      inputs.pointer_case != 'wpf-row-hit-policy' &&
+      (inputs.pointer_case != 'click-foreground-control' || (inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'primary')) &&
+      (!contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case) || (inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.read_profile == 'fallback')) &&
+      (!contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice) || (inputs.card == 'NCD-034' && inputs.scope == 'grid-stale')) &&
+      (!contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice) || (inputs.card == 'NCD-034' && inputs.scope == 'grid-offscreen-viewport')) &&
       ((inputs.snapshot_case || 'normal') == 'normal' || (inputs.card == 'NCD-035' && inputs.scope == 'owned-reads')) &&
-      ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
-      (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
-      (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
-      (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
-      (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
-      (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
-      (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
-      (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))
-    runs-on: ${{ inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope) && 'windows-2025' || 'windows-latest' }}
+      ((github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && inputs.pointer_case != 'decoy-exit') ||
+       (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && inputs.install_platform == 'windows-x64' && inputs.read_profile == 'primary' && inputs.pointer_case != 'decoy-exit') ||
+       (!contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) &&
+        ((inputs.card == 'NCD-031' && inputs.scope == 'owned-reads' && inputs.pointer_case != 'decoy-exit') ||
+         (github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.scope == 'qualification' && inputs.mode == 'guest-publisher' && inputs.read_profile == 'primary' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64' && github.run_attempt == '1') ||
+         (inputs.card == 'NCD-030' && inputs.scope != 'preflight' && (inputs.provider_slice != 'expanded-root' || inputs.scope != 'owned-reads')) ||
+         (inputs.card == 'NCD-033' && inputs.scope != 'clipboard-preflight') || inputs.card == 'NCD-029' ||
+         (inputs.card == 'NCD-032' && contains(fromJSON('["theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), inputs.scope)) ||
+         (inputs.card == 'NCD-034' && inputs.pointer_case != 'decoy-exit' && (contains(fromJSON('["owned-reads","grid-reads","grid-selection","grid-row-actions","grid-row-gestures","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), inputs.scope) || (inputs.scope == 'qualification' && inputs.provider_slice == 'all'))) ||
+         (inputs.card == 'NCD-035' && contains(fromJSON('["qualification","owned-reads","monitor-lifetime"]'), inputs.scope)) ||
+         (inputs.card == 'NCD-028' && !contains(fromJSON('["owned-reads","monitor-lifetime"]'), inputs.scope)) ||
+         (inputs.card == 'NCD-027' && inputs.mode != 'preflight' && !contains(fromJSON('["owned-reads","monitor-lifetime","winforms-modal"]'), inputs.scope)) ||
+         (!inputs.card && (github.ref_name == 'task/NCD-027' || github.ref_name == 'task/NCD-028')))))
+    runs-on: ${{ (inputs.mode == 'guest-publisher' || (inputs.card == 'NCD-033' && contains(fromJSON('["qualification","provider-clipboard"]'), inputs.scope))) && 'windows-2025' || 'windows-latest' }}
     timeout-minutes: ${{ inputs.snapshot_case == 'large' && 15 || (inputs.card == 'NCD-028' || github.ref_name == 'task/NCD-028') && 75 || 40 }}
     steps:
       - name: Check out the exact run source
@@ -1819,9 +2794,14 @@ jobs:
       - name: Create the isolated runner scratch for this run
         env:
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
+          WRONG_GUEST_SCOPE: ${{ inputs.mode == 'guest-publisher' && !(github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-031' && inputs.read_profile == 'primary' && github.run_attempt == '1' && ((inputs.scope == 'owned-reads' && inputs.pointer_case == 'physical-click' && (inputs.install_platform == 'windows-x64' || inputs.install_platform == 'all')) || (inputs.scope == 'qualification' && inputs.pointer_case == 'scroll' && inputs.install_platform == 'windows-x64'))) }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'An isolated GitHub-hosted Windows x64 runner is required.'
+          }
+          if ($env:WRONG_GUEST_SCOPE -eq 'true') { throw 'Use the first-attempt primary mixed-DPI physical click scope.' }
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -eq 'qualification' -and $env:PROVIDER_SLICE -ne 'all') {
             throw 'NCD-030 qualification requires all provider profiles.'
           }
@@ -1836,7 +2816,8 @@ jobs:
           if ($env:PARITY_CARD -eq 'NCD-030' -and $env:PARITY_MODE -notin @('owned-reads','qualification')) {
             throw 'Invalid provider qualification scope.'
           }
-          if ($env:PARITY_MODE -in @('owned-reads','owned-window-states') -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035')) {
+          if (($env:PARITY_MODE -eq 'owned-reads' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-034','NCD-035')) -or
+              ($env:PARITY_MODE -eq 'owned-window-states' -and $env:PARITY_CARD -notin @('NCD-029','NCD-030','NCD-031','NCD-035'))) {
             throw 'Invalid scope for window qualification.'
           }
           if (($env:PARITY_CARD -eq 'NCD-032') -xor ($env:PARITY_MODE -in @('theme-effects','scoped-keys','scoped-keys-remaining','scoped-keys-boundary','owned-text-keys','owned-text-long-batch','fallback-text-shortcut'))) {
@@ -1860,13 +2841,10 @@ jobs:
           "PARITY_SCRATCH=$scratch" >> $env:GITHUB_ENV
           Write-Host "Isolated scratch for this run is $scratch"
 
-      - name: Admit the disposable Windows x64 runner
+      - name: Record the exact runner image and source
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
-            throw 'An isolated GitHub-hosted Windows x64 runner is required.'
-          }
           foreach ($name in 'ImageOS', 'ImageVersion') {
             if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
               throw "The runner image does not report $name."
@@ -2012,10 +2990,11 @@ jobs:
           path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic
           if-no-files-found: warn
 
-      - name: Prepare the released reference bridge and owned desktop fixtures
+      - name: Prepare the selected owned desktop fixtures and any required reference bridge
         env:
+          POINTER_CASE: ${{ inputs.card == 'NCD-031' && inputs.pointer_case || '' }}
           PROVIDER_SLICE: ${{ inputs.provider_slice || 'all' }}
-        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects'
+        if: (contains(fromJSON('["NCD-028","NCD-029","NCD-030","NCD-031","NCD-034"]'), env.PARITY_CARD) && env.PARITY_MODE == 'qualification') || env.PARITY_CARD == 'NCD-035' || (env.PARITY_MODE == 'owned-reads' && (env.PARITY_CARD != 'NCD-030' || inputs.provider_slice != 'required-fields')) || env.PARITY_MODE == 'owned-window-states' || env.PARITY_MODE == 'theme-effects' || contains(fromJSON('["grid-reads","grid-selection","grid-row-gestures","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE) || contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), env.PARITY_MODE)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -2026,7 +3005,11 @@ jobs:
             dotnet publish tests/fixtures/AvaloniaSmokeApp/AvaloniaSmokeApp.csproj -c Debug -o (Join-Path $scratch 'AvaloniaSmokeApp')
             return
           }
-          if ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named')) {
+          if ($env:PARITY_CARD -eq 'NCD-031' -and $env:POINTER_CASE -eq 'minimized-click-corrective') {
+            dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $scratch 'ProviderAttachFixture')
+            return
+          }
+          if ($env:POINTER_CASE -notin @('click-window-name','click-foreground-order','click-foreground-control','physical-click') -and $env:PARITY_MODE -notin @('grid-row-gestures','grid-offscreen-viewport','grid-stale','literal-prompt-grid','literal-prompt-open') -and ($env:PARITY_CARD -ne 'NCD-030' -or $env:PROVIDER_SLICE -notin @('invoke-pins','named-no-id','named-scope','selected-read','duplicate-ids','invoke-reply-loss','invoke-cancel','action-repair','avalonia-selection','first-named'))) {
             $archive = Join-Path $scratch 'reference-bridge-source.zip'
             git archive --format=zip "--output=$archive" 0532ba3b77daf7b1604d86d54c91b7a05a0d7e50 bridge
             $source = Join-Path $scratch 'reference-source'
@@ -2181,7 +3164,7 @@ jobs:
         run: python -m tests.native_window_focus_consumer
 
       - name: Check physical click admission, partial results and lost replies without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["physical-click", "element-gestures"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode != 'guest-publisher' && contains(fromJSON('["physical-click", "minimized-click-corrective", "element-gestures"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~PhysicalClick'
@@ -2193,19 +3176,77 @@ jobs:
           --filter 'FullyQualifiedName~NativePhysicalDragContractTests'
 
       - name: Check owned hover evidence without a desktop
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'owned-hover'
+        if: env.PARITY_CARD == 'NCD-031' && (env.PARITY_MODE == 'qualification' || (env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'owned-hover'))
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~NativePhysicalHoverContractTests'
 
+      - name: Check selector click authorization without a desktop
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["click", "click-remaining"]'), inputs.pointer_case)
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --filter 'FullyQualifiedName~${{ inputs.pointer_case == 'click-remaining' && 'OwnedSelectorClick_OnlyAdmittedButton' || 'OwnedSelectorClick' }}'
+
       - name: Check provider commit, selection, and window identity
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover"]'), inputs.pointer_case)
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && !contains(fromJSON('["click", "click-remaining", "click-window-name", "click-foreground-order", "click-foreground-control", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover", "fallback-pointer-comparison", "fallback-scoped-click"]'), inputs.pointer_case)
         run: >-
           dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
           --filter 'FullyQualifiedName~LegacyWindowStateContractTests|FullyQualifiedName~LegacyDiscoveryFocusTests'
 
+      - name: Retain the original minimized-click wheel evidence without launching the wheel
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'minimized-click-corrective'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh api repos/thebtf/netcoredbg-mcp/actions/artifacts/16091914244/zip > (Join-Path $env:PARITY_SCRATCH 'minimized-click-original.zip')
+
+      - name: Retain the original fallback wheel evidence without launching the wheel
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'fallback-scoped-click'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          gh api repos/thebtf/netcoredbg-mcp/actions/artifacts/16102280653/zip > (Join-Path $env:PARITY_SCRATCH 'fallback-pointer-original.zip')
+
+      - name: Check the selected installed fallback pointer route
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case)
+        env:
+          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case }}
+        run: python -m tests.native_fallback_pointer_consumer
+
+      - name: Exercise only the physical click on the live mixed-DPI guest
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.pointer_case == 'physical-click' && inputs.read_profile == 'primary' && inputs.mode == 'guest-publisher' && github.run_attempt == '1'
+        timeout-minutes: 7
+        env:
+          PARITY_READ_PROFILE: primary
+          PARITY_POINTER_CASE: physical-click
+          NCD031_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NCD031_DISPLAY_MODE: guest-publisher
+        shell: pwsh
+        run: ./tests/Invoke-HostedDisplayTopology.ps1 -Mode guest-publisher
+
+      - uses: actions/upload-artifact@v7
+        if: always() && env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode == 'guest-publisher'
+        with:
+          name: diagnostic-NCD-031-live-topology-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-031-display-topology.json
+          if-no-files-found: warn
+
+      - uses: actions/upload-artifact@v7
+        if: always() && env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode == 'guest-publisher'
+        with:
+          name: diagnostic-NCD-031-native-bundle-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.PARITY_PACKAGE }}
+          if-no-files-found: warn
+
       - name: Compare the selected installed provider action against the WPF receiver
-        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads'
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && inputs.mode != 'guest-publisher' && !contains(fromJSON('["fallback-pointer-comparison","fallback-scoped-click"]'), inputs.pointer_case)
         env:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
           PARITY_POINTER_CASE: ${{ inputs.pointer_case || 'scroll' }}
@@ -2260,8 +3301,129 @@ jobs:
           PARITY_READ_PROFILE: ${{ inputs.read_profile || 'both' }}
         run: python -m tests.native_snapshot_consumer
 
+      - name: Verify and observe virtualization on both installed WPF peers
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'owned-reads'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~ActionPipe_'
+          python -m tests.native_virtualized_item_consumer
+
+      - name: Compare owned grid reads, aliases and viewport through installed peers
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-reads'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeUiGridContractTests'
+          python -m tests.native_grid_reads_consumer --viewport
+
+      - name: Verify actual range selection on the owned receiver
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-selection'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~NativeUiGridContractTests|FullyQualifiedName~ActionPipe_'
+          python -m tests.native_grid_range_consumer
+
+      - name: Verify replacement when the requested grid row is already primary
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-actions'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
+          python -m tests.native_grid_row_actions_consumer --primary-replacement
+
+      - name: Witness native Grid reveal and remaining bounded refusals
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-gestures'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~GridViewportStopsAtTheFirstStaleScopeOrDisconnectedEffect|FullyQualifiedName~DoubleClickWithoutAColumnStillRequiresAnExactCellInterior|FullyQualifiedName~GridGestureReturnsReleasedClickFlagsWithoutClaimingDelivery'
+          python -m tests.native_grid_gesture_consumer --remaining
+
+      - name: Retain original Grid gesture observations and wires
+        if: always() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-row-gestures'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-034-grid-row-gestures-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/grid-row-gestures-raw
+          if-no-files-found: warn
+          overwrite: false
+
+      - name: Verify installed native Open and Save
+        id: dialog-live
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings'
+        env:
+          DOTNET_GENERATE_ASPNET_CERTIFICATE: "false"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not [Environment]::UserInteractive) { throw 'An isolated interactive desktop is required.' }
+          uvx --from pytest==9.0.2 --with pytest-asyncio==1.3.0 --with psutil==7.2.2 pytest -q -o addopts= -p no:cacheprovider tests/test_native_file_dialog_consumer.py
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj --filter 'FullyQualifiedName~FileDialog'
+          dotnet publish tests/fixtures/ProviderAttachFixture/ProviderAttachFixture.csproj -c Debug -o (Join-Path $env:PARITY_SCRATCH 'ProviderAttachFixture')
+          python -m tests.native_file_dialog_consumer
+
+      - name: Fetch and replay pinned dialog evidence
+        id: dialog-replay
+        if: ${{ !cancelled() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $originals = Join-Path $env:PARITY_SCRATCH 'dialog-originals'
+          New-Item -ItemType Directory -Path $originals | Out-Null
+          foreach ($artifact in '15952909784','15984085118','15984195933','15974176997') {
+            gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$artifact/zip" > (Join-Path $originals "$artifact.zip")
+          }
+          python -m tests.native_file_dialog_consumer --originals $originals --replay-only
+
+      - name: Record independent dialog results
+        if: always() && env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'file-dialog-bindings'
+        env:
+          LIVE_OUTCOME: ${{ steps.dialog-live.outcome }}
+          REPLAY_OUTCOME: ${{ steps.dialog-replay.outcome }}
+        shell: pwsh
+        run: |
+          "Installed Open and Save: $env:LIVE_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+          "Pinned archive replay: $env:REPLAY_OUTCOME" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify offscreen and mixed selection in the installed native viewport
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && !contains(fromJSON('["grid-detached-review","grid-write-fences"]'), inputs.provider_slice)
+        run: python -m tests.native_grid_offscreen_viewport_consumer
+
+      - name: Verify configured identity and replacement of detached owned selection
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-detached-review'
+        run: python -m tests.native_grid_offscreen_viewport_consumer --detached-selection
+
+      - name: Verify the refreshed viewport and stop a range after its first write
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-offscreen-viewport' && inputs.provider_slice == 'grid-write-fences'
+        env:
+          PROVIDER_SLICE: ${{ inputs.provider_slice }}
+        run: python -m tests.native_grid_write_fences_consumer
+
+      - name: Reject a replaced grid through the authenticated packaged action pipe
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-stale' && !contains(fromJSON('["grid-visibility-review","grid-range-review"]'), inputs.provider_slice)
+        run: python -m tests.native_grid_stale_consumer --mcp-positive --scope-replacement
+
+      - name: Verify retained offscreen row binding and public viewport evidence
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-stale' && inputs.provider_slice == 'grid-visibility-review'
+        run: python -m tests.native_grid_stale_consumer --visibility-review
+
+      - name: Verify the stale range response against immediate and settled receiver samples
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'grid-stale' && inputs.provider_slice == 'grid-range-review'
+        run: python -m tests.native_grid_stale_consumer --range-only
+
       - name: Retain the read diagnostic and original client frames
-        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut"]'), env.PARITY_MODE)
+        if: always() && contains(fromJSON('["owned-reads","monitor-lifetime","owned-window-states","theme-effects","scoped-keys","scoped-keys-remaining","scoped-keys-boundary","owned-text-keys","owned-text-long-batch","fallback-text-shortcut","grid-reads","grid-selection","grid-row-actions","file-dialog-bindings","grid-offscreen-viewport","grid-stale"]'), env.PARITY_MODE)
         uses: actions/upload-artifact@v7
         with:
           name: diagnostic-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -2269,8 +3431,105 @@ jobs:
           if-no-files-found: warn
           overwrite: false
 
+      - name: Capture only the installed WPF prompt grid example
+        id: literal-grid
+        if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-grid'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          try {
+            Add-Type -AssemblyName System.Windows.Forms
+            $monitors = @([System.Windows.Forms.Screen]::AllScreens | ForEach-Object {
+              @{ primary = $_.Primary; x = $_.Bounds.X; y = $_.Bounds.Y; width = $_.Bounds.Width; height = $_.Bounds.Height }
+            })
+            @{ coordinateContext = 'PowerShell Screen.Bounds'; monitors = $monitors } | ConvertTo-Json -Depth 4 |
+              Out-File -LiteralPath (Join-Path $env:PARITY_SCRATCH 'desktop-inventory.json') -Encoding utf8
+          } catch {
+            Write-Warning "Could not record the optional runner monitor inventory: $_"
+          }
+          python -m tests.native_protocol_prompt_grid_capture
+
+      - name: Retain the original grid diagnostic and fixture bytes even after capture failure
+        if: always() && env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-grid'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-literal-prompt-grid-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/read-diagnostic
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/desktop-inventory.json
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/ProviderAttachFixture/ProviderAttachFixture.dll
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          overwrite: false
+
+      - name: Verify the changed Windows file dialog contract
+        if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        shell: pwsh
+        run: >-
+          dotnet test host/NetCoreDbg.Mcp.Stateless.Tests/NetCoreDbg.Mcp.Stateless.Tests.csproj
+          --disable-build-servers
+          --filter 'FullyQualifiedName~FileDialog&(FullyQualifiedName~NativeUiActionContractTests|FullyQualifiedName~NativeSceneBridgeLifecycleTests)'
+          --results-directory (Join-Path $env:PARITY_SCRATCH 'dialog-contract')
+          --logger 'trx;LogFileName=file-dialog-contract.trx'
+
+      - name: Capture only the installed WPF prompt Open example
+        id: literal-open
+        if: env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        env:
+          PARITY_INSTALL_PLATFORM: ${{ inputs.install_platform }}
+          PARITY_READ_PROFILE: ${{ inputs.read_profile }}
+          PARITY_POINTER_CASE: ${{ inputs.pointer_case }}
+        run: python -m tests.native_protocol_prompt_open
+
+      - name: Retain the original Open diagnostic and fixture bytes
+        id: upload-literal-open
+        if: always() && env.PARITY_CARD == 'NCD-043' && env.PARITY_MODE == 'literal-prompt-open'
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-literal-prompt-open-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/dialog-contract
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/read-diagnostic
+            ${{ runner.temp }}/native-replacement-${{ github.run_id }}-${{ github.run_attempt }}/ProviderAttachFixture/ProviderAttachFixture.dll
+            ${{ env.PARITY_DEBUGGER }}
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+          overwrite: false
+
+      - name: Fetch the retained released Grid and dialog counterparts
+        if: env.PARITY_CARD == 'NCD-034' && env.PARITY_MODE == 'qualification'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $originals = Join-Path $env:PARITY_SCRATCH 'grid-originals'
+          New-Item -ItemType Directory -Path $originals | Out-Null
+          foreach ($id in (python -m tests.native_grid_qualification originals)) {
+            if ($id -cnotmatch '^[0-9]+$') { throw 'Invalid retained Grid artifact ID.' }
+            gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > (Join-Path $originals "$id.zip")
+          }
+
+      - name: Fetch the retained original pointer counterparts
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $originals = Join-Path $env:PARITY_SCRATCH 'pointer-originals'
+          New-Item -ItemType Directory -Path $originals | Out-Null
+          $ids = @(python -m tests.native_pointer_qualification originals)
+          foreach ($id in $ids) {
+            if ($id -cnotmatch '^[0-9]+$') { throw 'Invalid retained pointer artifact ID.' }
+            gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id/zip" > (Join-Path $originals "$id.zip")
+          }
+
       - name: Capture the two-sided installed evidence
         id: capture
+        env:
+          PARITY_READ_PROFILE: ${{ env.PARITY_CARD == 'NCD-031' && 'primary' || 'both' }}
         if: env.PARITY_MODE == 'qualification'
         shell: pwsh
         run: |
@@ -2287,6 +3546,12 @@ jobs:
             python -m tests.native_provider_reads_consumer
           } elseif ($env:PARITY_CARD -eq 'NCD-035') {
             python -m tests.native_snapshot_consumer
+          } elseif ($env:PARITY_CARD -eq 'NCD-034') {
+            $env:PROVIDER_SLICE = 'all'
+            python -m tests.native_grid_qualification capture
+          } elseif ($env:PARITY_CARD -eq 'NCD-031') {
+            & ./tests/Test-HostedDisplayJobBinding.ps1
+            python -m tests.native_pointer_qualification capture
           } elseif ($env:PARITY_CARD -eq 'NCD-028') {
             python -m tests.native_window_discovery_runner @capture --reference-bridge (Join-Path $scratch 'reference-bridge/FlaUIBridge.exe') --wpf (Join-Path $scratch 'ProviderAttachFixture/ProviderAttachFixture.dll') --winforms (Join-Path $scratch 'SmokeTestApp/SmokeTestApp.dll') --avalonia (Join-Path $scratch 'AvaloniaSmokeApp/AvaloniaSmokeApp.dll')
           } elseif ($env:PARITY_CARD -eq 'NCD-029') {
@@ -2296,8 +3561,40 @@ jobs:
             python -m tests.native_replacement_bootstrap @capture
           }
 
-      - name: Retain the exact native ZIP used in the comparison
-        if: ${{ !cancelled() && env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped' }}
+      - name: Capture the installed offset click and restore the guest display
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        timeout-minutes: 7
+        env:
+          PARITY_READ_PROFILE: primary
+          PARITY_POINTER_CASE: physical-click
+          NCD031_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          NCD031_DISPLAY_MODE: guest-publisher
+        shell: pwsh
+        run: |
+          try {
+            ./tests/Invoke-HostedDisplayTopology.ps1 -Mode guest-publisher
+          } finally {
+            $trace = Join-Path $env:RUNNER_TEMP 'ncd-031-display-topology.json'
+            if (Test-Path -LiteralPath $trace) {
+              Copy-Item -LiteralPath $trace -Destination (Join-Path $env:PARITY_SCRATCH 'evidence/raw/display-topology.json')
+            }
+          }
+
+      - name: Capture the installed selector click after restoring the guest display
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        env:
+          PARITY_READ_PROFILE: primary
+        run: python -m tests.native_pointer_qualification capture-click
+
+      - name: Replay and index all original pointer observations
+        if: env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'qualification'
+        env:
+          PARITY_READ_PROFILE: primary
+        run: python -m tests.native_pointer_qualification index
+
+      - name: Retain the exact native ZIP used in the installed observation
+        id: native-package
+        if: ${{ !cancelled() && ((env.PARITY_MODE == 'qualification' && steps.capture.outcome != 'skipped') || (env.PARITY_CARD == 'NCD-031' && env.PARITY_MODE == 'owned-reads' && contains(fromJSON('["minimized-click","minimized-click-corrective","fallback-pointer-comparison","fallback-scoped-click","click-foreground-order","click-foreground-control"]'), inputs.pointer_case) && env.PARITY_PACKAGE != '') || (env.PARITY_MODE == 'literal-prompt-grid' && steps.literal-grid.outcome != 'skipped') || (env.PARITY_MODE == 'literal-prompt-open' && steps.literal-open.outcome != 'skipped')) }}
         uses: actions/upload-artifact@v7
         with:
           name: package-${{ env.PARITY_CARD }}-windows-x64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -2320,6 +3617,8 @@ jobs:
         shell: pwsh
         env:
           PARITY_ARCHIVE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+          PARITY_PACKAGE_ARCHIVE_DIGEST: ${{ steps.native-package.outputs.artifact-digest }}
+          PARITY_READ_PROFILE: ${{ env.PARITY_CARD == 'NCD-031' && 'primary' || 'both' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -2329,6 +3628,15 @@ jobs:
           }
           if ($env:PARITY_CARD -eq 'NCD-030') {
             python -m tests.native_provider_qualification_matrix receipt
+            exit $LASTEXITCODE
+          }
+          if ($env:PARITY_CARD -eq 'NCD-034') {
+            $env:PROVIDER_SLICE = 'all'
+            python -m tests.native_grid_qualification receipt
+            exit $LASTEXITCODE
+          }
+          if ($env:PARITY_CARD -eq 'NCD-031') {
+            python -m tests.native_pointer_qualification receipt
             exit $LASTEXITCODE
           }
           if ($env:PARITY_CARD -eq 'NCD-035') {
@@ -2373,9 +3681,78 @@ jobs:
           Remove-Item -LiteralPath $owned -Recurse -Force -ErrorAction Stop
           Write-Host "Removed $owned"
 
+  linux-owned-memory:
+    name: Installed Linux ${{ inputs.scope == 'smoke-linux-launch-startup' && 'startup diagnostic' || inputs.scope == 'smoke-linux-owned-memory-remaining' && 'implicit and nested memory' || 'owned memory' }} / ${{ matrix.platform }}
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && contains(fromJSON('["smoke-linux-owned-memory","smoke-linux-owned-memory-remaining","smoke-linux-launch-startup"]'), inputs.scope) && inputs.mode == 'diagnostic'
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm"}')[matrix.platform] }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.scope == 'smoke-linux-owned-memory' && '["linux-x64","linux-arm64"]' || '["linux-x64"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.428
+            10.0.x
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Run the selected installed Linux observation
+        run: >-
+          python -m tests.native_linux_owned_memory --platform ${{ matrix.platform }}
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          ${{ inputs.scope == 'smoke-linux-launch-startup' && '--startup-only' || inputs.scope == 'smoke-linux-owned-memory-remaining' && '--remaining-only' || '' }}
+      - name: Retain original observations and the package for qualification only
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-${{ inputs.scope == 'smoke-linux-owned-memory-remaining' && 'owned-rss-remaining' || 'owned-rss' }}-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-owned-rss-evidence-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
+  linux-exec-bootstrap:
+    name: NCD-044 stock exec launch discriminator / linux-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-044' && inputs.scope == 'linux-exec-bootstrap' && inputs.mode == 'diagnostic'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: "8.0.428"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the pinned observer dependency
+        run: python -m pip install psutil==7.2.2
+      - name: Compare the direct and same-process exec launches
+        run: >-
+          python -m tests.native_linux_exec_launch
+          --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Retain both original DAP wires and the fixture observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostic-NCD-044-exec-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ncd-044-exec-evidence-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: warn
+          overwrite: false
+
   lifecycle-linux-clr-transport:
     name: NCD-037 stock CLR ${{ inputs.lifecycle_journey == 'linux-clr-detach' && 'passive detach' || 'transport' }} / linux-x64
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2415,7 +3792,7 @@ jobs:
 
   lifecycle:
     name: ${{ inputs.lifecycle_journey == 'qualification' && 'NCD-037' || inputs.lifecycle_journey == 'compound' && 'NCD-037 compound' || 'NCD-037 diagnostic' }} / ${{ matrix.platform }}
-    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && github.event.inputs.card == 'NCD-037' && !contains(fromJSON('["literal-prompt-grid","literal-prompt-open"]'), inputs.scope) && !contains(fromJSON('["linux-clr-transport","linux-clr-detach"]'), inputs.lifecycle_journey)
     runs-on: ${{ matrix.platform == 'windows-x64' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: ${{ (inputs.lifecycle_journey == 'compound' || inputs.lifecycle_journey == 'qualification') && 180 || 60 }}
     env:

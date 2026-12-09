@@ -70,6 +70,14 @@ public sealed class PythonRegexExecutionTests
     }
 
     [Theory]
+    [InlineData("fatal", "startup complete\nFATAL [x]", PythonRegexOptions.IgnoreCase, "FATAL")]
+    [InlineData("fatal", "startup complete\nFAT@L [x]", PythonRegexOptions.IgnoreCase, null)]
+    [InlineData("skii", "start ſKİı", PythonRegexOptions.IgnoreCase, "ſKİı")]
+    [InlineData("skii", "start ſKİı", PythonRegexOptions.IgnoreCase | PythonRegexOptions.Ascii, null)]
+    public void LiteralSearchKeepsAsciiAndUnicodeCaseRules(string pattern, string subject, PythonRegexOptions options, string? expected) =>
+        Assert.Equal(expected, PythonRegex.Compile(pattern, options).Search(subject)?.Value);
+
+    [Theory]
     [InlineData("(?i)^[A-Z]+$", "K", true)]
     [InlineData("(?ai)^[A-Z]+$", "k", true)]
     [InlineData("(?ai)^[A-Z]+$", "K", false)]

@@ -1,3 +1,6 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows;
 using NativeDiscoveryFixture;
 
@@ -5,6 +8,18 @@ namespace ProviderAttachFixture;
 
 public partial class App : Application
 {
+    [DllImport("user32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetProcessDpiAwarenessContext(nint value);
+
+    [ModuleInitializer]
+    internal static void InitializeMixedDpiWitness()
+    {
+        // The managed app can be launched through dotnet.exe, without its apphost manifest.
+        if (Environment.GetEnvironmentVariable("NATIVE_DISCOVERY_MIXED_DPI") == "1" && !SetProcessDpiAwarenessContext(-4))
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+    }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         if (e.Args is ["--provider-proof-child"])

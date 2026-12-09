@@ -157,6 +157,19 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         return RunAsync(string.Empty, target, hwnd, request, false, current, token, fallback: launch, handoff: handoff);
     }
 
+    internal Task<JsonObject> ClickSelectorAsync(string bridge, NativeSceneTargetIdentity target, long hwnd, JsonObject window,
+        JsonObject selector, bool stealth, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token)
+    {
+        var request = TargetRequest(NativeSelectorClickWire.Prepare, target, hwnd);
+        request["tool"] = NativeSelectorClickWire.Tool;
+        request["selectedWindow"] = window.DeepClone();
+        request["selector"] = selector;
+        request["stealth"] = stealth;
+        return NativeUiInvokeBridgeClient.IsRequestWithinBounds(request)
+            ? RunAsync(bridge, target, hwnd, request, false, current, token, handoff: handoff)
+            : Task.FromResult(new JsonObject { ["message"] = "The click selector exceeds the private frame limit." });
+    }
+
     internal Task<JsonObject> ChangeControlAsync(NativeUiHelperLaunch launch, NativeSceneTargetIdentity target, long hwnd, string tool, JsonObject selector,
         bool primary, JsonObject? window, Func<bool> current, StealthRestoreHandoff? handoff, CancellationToken token, TimeSpan scheduledWait = default)
     {
@@ -178,11 +191,11 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         string bridgePath, INativeUiProcessIdentity target, long hwnd, JsonObject request, bool observation,
         Func<bool> authorizeDispatch, CancellationToken cancellationToken, bool observedInvoke = false,
         NativeUiHelperLaunch? fallback = null, bool action = false, bool snapshot = false,
-        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, TimeSpan scheduledWait = default)
+        bool packagedObserver = false, StealthRestoreHandoff? handoff = null, bool callerOwnsDeadline = false, TimeSpan scheduledWait = default)
     {
         var foreground = NativeUiDiscoveryContract.Text(request, "operation") == NativeForeground.Prepare;
         var keys = NativeUiDiscoveryContract.Text(request, "operation") == "prepare_scoped_keys";
-        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") == "prepare_window_state";
+        var windowState = foreground || keys || NativeUiDiscoveryContract.Text(request, "operation") is "prepare_window_state" or NativeSelectorClickWire.Prepare;
         var bindPrimary = NativeUiDiscoveryContract.Text(request, "operation") == "bind_window_state_primary";
         var tool = NativeUiDiscoveryContract.Text(request, "tool");
         var physical = NativePhysicalClick.IsTool(tool);
@@ -197,8 +210,15 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         bool ApproveWindow(JsonObject window) => authorizeDispatch() && (foreground
             ? NativeForeground.MatchesPin(request, window) && IsOwnedTopLevel(new IntPtr(hwnd), target.ProcessId)
             : OwnedWindow(window) && MatchesWindowStateRequest(request, window)) && authorizeDispatch();
-        Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token) => handoff is null
-            ? Task.FromResult(ApproveWindow(window)) : handoff(() => ApproveWindow(window), token);
+        var selectorStealth = (string?)request["operation"] == NativeSelectorClickWire.Prepare && (bool?)request["stealth"] == true;
+        NativeForeground.PinnedForeground? selectorPrior = null;
+        async Task<bool> ApprovePreparedWindowAsync(JsonObject window, CancellationToken token)
+        {
+            if (!(handoff is null ? ApproveWindow(window) : await handoff(() => ApproveWindow(window), token).ConfigureAwait(false)))
+                return false;
+            if (selectorStealth) selectorPrior = NativeForeground.PinnedForeground.TryCapture();
+            return true;
+        }
         JsonObject Refused(string suffix) => windowState ? new JsonObject
         {
             ["message"] = suffix switch
@@ -228,7 +248,7 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             if (!TryFinishRetainedCleanup())
                 return Refused("CLEANUP_UNCONFIRMED");
             operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            operation.CancelAfter(operationTimeout);
+            if (!callerOwnsDeadline) operation.CancelAfter(operationTimeout);
             completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _activeCancellation = operation;
             _activeCompletion = completion;
@@ -273,7 +293,9 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
                     drains = CompleteDrainsAsync(drains, drainCompletion);
                 launch.Input.Dispose();
                 await using var client = new NativeUiInvokeBridgeClient(pipeName, operationTimeout);
-                result = bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
+                result = action && NativeUiActionContract.IsGridGestureRequest(request)
+                    ? await client.SendGridGestureAsync(nonce, request, authorizeDispatch, launch.Process, operation.Token).ConfigureAwait(false)
+                    : bindPrimary ? await client.ObserveInitialStateWindowAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                     : observation ? snapshot ? await client.ObserveSnapshotAsync(nonce, request, launch.Process, operation.Token).ConfigureAwait(false)
                         : await client.ObserveAsync(nonce, request, operation.Token).ConfigureAwait(false)
                     : windowState ? await client.ChangeWindowStateAsync(nonce, request, ApprovePreparedWindowAsync, launch.Process, operation.Token).ConfigureAwait(false)
@@ -319,7 +341,8 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         }
 
         bool? dragExitedNaturally = null;
-        if ((physical || keys || textKeys) && launch is not null)
+        if ((physical || keys || textKeys || tool == NativeSelectorClickWire.Tool ||
+            action && NativeUiActionContract.IsGridGestureRequest(request)) && launch is not null)
         {
             // A canceled pipe ends admission, but a live helper may still owe an up or foreground restoration.
             using var grace = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
@@ -334,18 +357,38 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             }
         }
         var cleaned = launch is null || await CleanupHelperAsync(launch, drains).ConfigureAwait(false);
-        lock (_gate)
+        try
         {
-            if (!cleaned)
+            if (cleaned && selectorStealth && (string?)result["status"] == "complete" &&
+                (string?)result["data"]?["method"] == "InvokePattern" &&
+                (selectorPrior is null || request["selectedWindow"] is not JsonObject selected ||
+                 !NativeUiFallbackDiscovery.TryReadWindowIdentity(selected, out var selectedHwnd, out _) ||
+                 !selectorPrior.ConfirmSelectorClick(selectedHwnd, target.ProcessId,
+                     NativeUiFallbackDiscovery.StartTicks(target.ProcessIdentity, target.ProcessId),
+                     result[NativeSelectorClickWire.ForegroundTrace] as JsonObject,
+                     () => !operation.IsCancellationRequested && ApproveWindow(selected))))
             {
-                _pendingCleanup = launch;
-                _pendingDrains = drains;
+                result["status"] = "unknown";
+                result.Remove("data");
+                result["message"] = "InvokePattern was dispatched, but the previous foreground could not be confirmed; do not automatically retry.";
             }
-            _activeCancellation = null;
-            _activeCompletion = null;
         }
-        operation.Dispose();
-        completion.TrySetResult(cleaned);
+        finally
+        {
+            selectorPrior?.Dispose();
+            lock (_gate)
+            {
+                if (!cleaned)
+                {
+                    _pendingCleanup = launch;
+                    _pendingDrains = drains;
+                }
+                _activeCancellation = null;
+                _activeCompletion = null;
+            }
+            operation.Dispose();
+            completion.TrySetResult(cleaned);
+        }
         if (!cleaned && tool == NativePhysicalClick.HoverTool && (string?)result["status"] is "complete" or "unknown")
             return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.HoverUncertain + " Window helper cleanup was not confirmed." };
         if (!cleaned && physical && (string?)result["status"] is "complete" or "unknown")
@@ -354,6 +397,13 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
             return new JsonObject { ["status"] = "unknown", ["message"] = NativePhysicalClick.DragUnknown + " The helper did not exit cleanly after dispatch." };
         if (!cleaned && keys) return NativeKeySequence.Unknown("The scoped key helper cleanup could not be confirmed.");
         if (!cleaned && textKeys) return new JsonObject { ["status"] = "unknown", ["message"] = NativeTextKeys.Uncertain + " Keyboard helper cleanup was not confirmed." };
+        if (!cleaned && selectorStealth && (string?)result["status"] is "complete" or "unknown")
+        {
+            result["status"] = "unknown";
+            result.Remove("data");
+            result["message"] = "The click may have executed, but window helper cleanup was not confirmed; do not automatically retry.";
+            return result;
+        }
         if (!cleaned && windowState)
             return new JsonObject { ["message"] = $"{(result["data"] is JsonObject body ? "Confirmed provider reply: " + body.ToJsonString() + "." : (string?)result["message"] ?? "The window action outcome is unknown.")} Window helper cleanup was not confirmed; do not automatically retry." };
         if (!cleaned)
@@ -391,6 +441,12 @@ internal sealed partial class NativeUiInvokeSession : IAsyncDisposable
         lock (_gate)
             if (_activeCompletion is not null || !TryFinishRetainedCleanup())
                 throw new InvalidOperationException("Owned UI helper cleanup is unconfirmed.");
+    }
+
+    internal bool TryClearRetainedHelper()
+    {
+        lock (_gate)
+            return _pendingCleanup is null || (_pendingDrains.IsCompletedSuccessfully && TryFinishRetainedCleanup());
     }
 
     private bool IsRetired()

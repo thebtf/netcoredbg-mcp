@@ -21,6 +21,29 @@ def test_first_named_action_keeps_all_three_primary_fixtures_and_never_uses_the_
                                        "first-named", ("wpf",))
 
 
+@pytest.mark.parametrize(("card", "tools", "profiles", "frameworks", "reference", "selected"), [
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf",), None, ()),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf",), ("wpf",), None),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary", "fallback"), ("wpf",), None, None),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf", "winforms"), None, None),
+    ("NCD-031", ("start_debug", "ui_realize_virtualized_item", "ui_click", "stop_debug"),
+     ("primary",), ("wpf",), None, None),
+    ("NCD-043", ("start_debug", "ui_realize_virtualized_item", "ui_click_at", "stop_debug"),
+     ("primary",), ("wpf",), None, None),
+])
+def test_literal_grid_dispatch_admits_only_the_candidate_wpf_prompt(card, tools, profiles, frameworks, reference, selected):
+    arguments = card, tools, profiles, frameworks, "literal-prompt-grid", reference
+    if selected is None:
+        with pytest.raises(ValueError):
+            candidate_reference_frameworks(*arguments)
+    else:
+        assert candidate_reference_frameworks(*arguments) == selected
+
+
 @pytest.mark.parametrize("profiles", [("primary",), ("fallback",), ("primary", "fallback")])
 def test_long_batch_scope_only_admits_the_requested_wpf_batch_profiles(profiles):
     tools = ("ui_send_keys_batch",)
@@ -47,6 +70,17 @@ def test_hover_scope_admits_only_native_primary_wpf_hover():
             candidate_reference_frameworks(card, selected_tools, selected_profiles, selected_frameworks, "owned-hover", None)
     with pytest.raises(ValueError, match="wrong reference fixture set"):
         candidate_reference_frameworks("NCD-031", tools, profiles, frameworks, "owned-hover", frameworks)
+
+
+def test_fallback_scoped_click_replays_only_the_installed_native_wpf_clicks():
+    scope = "fallback-scoped-click"
+    args = ("NCD-031", ("ui_click",), ("fallback",), ("wpf",), scope)
+    assert candidate_reference_frameworks(*args, None) == ()
+    with pytest.raises(ValueError, match="wrong reference fixture set"):
+        candidate_reference_frameworks(*args, ("wpf",))
+    for tools, profiles in ((args[1], ("primary",)), (("ui_click", "ui_right_click"), args[2])):
+        with pytest.raises(ValueError, match="only the installed native fallback WPF route"):
+            candidate_reference_frameworks(args[0], tools, profiles, *args[3:], None)
 
 
 def test_only_the_requested_backend_runs_in_a_diagnostic():

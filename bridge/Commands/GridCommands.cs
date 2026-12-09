@@ -25,13 +25,7 @@ public static partial class GridCommands
 
         var rows = GridRows(grid, automation);
         var columns = ReadColumns(@params);
-        return new JsonObject
-        {
-            ["status"] = "PASS",
-            ["row_count"] = gridPattern.RowCount.Value,
-            ["grid_bounds"] = SafeRect(grid),
-            ["visible_rows"] = BuildRows(grid, rows, columns)
-        };
+        return VisibleRowsResult(grid, gridPattern.RowCount.Value, rows, columns);
     }
 
     public static JsonNode SelectedRows(JsonNode? @params, UIA3Automation automation, AutomationElement? mainWindow)
@@ -70,12 +64,12 @@ public static partial class GridCommands
     }
 
     /// <summary>
-    /// Effort and ownership accounting for one <c>grid_selected_rows</c> read over an
+    /// Effort and ownership accounting for one read over an
     /// already resolved grid. Every element the read hands out, and every element a
     /// provider pattern returns into the read, is checked against the bound process and
     /// the selected root before any property of it is read. One fixed node budget bounds
-    /// the whole read: a grid whose subtree does not fit refuses instead of publishing a
-    /// partial selection.
+    /// the whole read: a grid whose subtree does not fit refuses instead of publishing
+    /// partial evidence.
     /// </summary>
     internal sealed class GridReadScope
     {
@@ -84,19 +78,33 @@ public static partial class GridCommands
         private readonly NativeRootBoundary _boundary;
         private readonly int _pid;
         private readonly int _excludedLimit;
+        private readonly bool _boundActionEvidence;
         private int _excluded;
         private int _inspections;
+        private int _projectedBytes;
 
         /// <summary>
         /// A read of one grid. <paramref name="rootCount"/> is the already enumerated live
         /// top-level window count of the bound process: at most that many direct children
         /// can be another root's content and be left out of this grid.
         /// </summary>
-        internal GridReadScope(int pid, NativeRootBoundary boundary, int rootCount)
+        internal GridReadScope(int pid, NativeRootBoundary boundary, int rootCount, bool boundActionEvidence = false)
         {
             _pid = pid;
             _boundary = boundary;
             _excludedLimit = Math.Clamp(rootCount, 0, MaximumNodes);
+            _boundActionEvidence = boundActionEvidence;
+        }
+
+        internal GridReadScope Fresh() => new(_pid, _boundary, _excludedLimit, _boundActionEvidence);
+
+        internal void AdmitProjectedRow(JsonObject row)
+        {
+            if (!_boundActionEvidence) return;
+            var bytes = GridEvidenceBytes(row);
+            if (bytes > NativeUiGridContract.MaximumProjectedViewBytes - _projectedBytes)
+                throw new OwnedGridEvidenceLimitException();
+            _projectedBytes += bytes;
         }
 
         /// <summary>
@@ -528,7 +536,17 @@ public static partial class GridCommands
             return Unsupported("SelectionPattern");
 
         var (start, end) = ReadRange(@params);
-        var rows = GridRows(grid, automation);
+        return AssertRangeOf(grid, GridRows(grid, automation), start, end, @params);
+    }
+
+    private static JsonObject AssertRangeOf(
+        AutomationElement grid,
+        AutomationElement[] rows,
+        int start,
+        int end,
+        JsonNode? columnRequest,
+        GridReadScope? scope = null)
+    {
         if (start < 0 || end < start || end >= rows.Length)
             return new JsonObject
             {
@@ -547,7 +565,7 @@ public static partial class GridCommands
             ["asserted"] = passed,
             ["expected_range"] = new JsonObject { ["start"] = start, ["end"] = end },
             ["selected_indices"] = ToJsonArray(selectedRows),
-            ["selected_rows"] = BuildSelectedRows(grid, rows, ReadColumns(@params))
+            ["selected_rows"] = BuildSelectedRows(grid, rows, ReadColumns(columnRequest), scope)
         };
     }
 
@@ -726,14 +744,15 @@ public static partial class GridCommands
     private static JsonArray BuildRows(
         AutomationElement grid,
         AutomationElement[] gridRows,
-        List<string> columns)
+        List<string> columns,
+        GridReadScope? scope = null)
     {
-        var headers = ColumnHeaders(grid);
+        var headers = ColumnHeaders(grid, scope);
         var rows = new JsonArray();
         var index = 0;
         foreach (var row in gridRows)
         {
-            rows.Add(BuildRow(row, index, columns, headers));
+            rows.Add(BuildRow(row, index, columns, headers, scope));
             index++;
         }
         return rows;
@@ -744,13 +763,14 @@ public static partial class GridCommands
         int index,
         List<string> columns,
         List<string> headers,
-        GridReadScope? scope = null)
+        GridReadScope? scope = null,
+        bool requireLogicalIndex = false)
     {
         var cells = BuildCells(row, columns, headers, scope);
-        return new JsonObject
+        var projected = new JsonObject
         {
             ["index"] = index,
-            ["row_index"] = RowIndex(row, index, scope),
+            ["row_index"] = RowIndex(row, requireLogicalIndex ? null : index, scope),
             ["automation_id"] = SafeString(() => row.AutomationId),
             ["name"] = SafeString(() => row.Name),
             ["control_type"] = SafeString(() => row.ControlType.ToString()),
@@ -759,7 +779,13 @@ public static partial class GridCommands
             ["cells"] = cells.Object,
             ["cell_values"] = cells.Array
         };
+        scope?.AdmitProjectedRow(projected);
+        return projected;
     }
+
+    private static int GridEvidenceBytes(JsonObject value) => System.Text.Encoding.UTF8.GetByteCount(value.ToJsonString()) + 1;
+
+    private sealed class OwnedGridEvidenceLimitException : Exception;
 
     private static JsonArray BuildSelectedRows(
         AutomationElement grid,
@@ -1262,12 +1288,12 @@ public static partial class GridCommands
         return fallback;
     }
 
-    private static int RowIndex(AutomationElement row, int fallback, GridReadScope? scope = null)
+    private static int? RowIndex(AutomationElement row, int? fallback, GridReadScope? scope = null)
     {
         try
         {
-            if (row.Patterns.GridItem.TryGetPattern(out var pattern))
-                return pattern.Row.Value;
+            if (row.Patterns.GridItem.TryGetPattern(out var pattern) && TryReadIndex(pattern, out var index))
+                return index;
         }
         catch { /* fallback */ }
 
@@ -1277,14 +1303,22 @@ public static partial class GridCommands
             foreach (var cell in gridRow.Cells)
             {
                 scope?.Admit(cell);
-                if (cell.Patterns.GridItem.TryGetPattern(out var pattern))
-                    return pattern.Row.Value;
+                if (cell.Patterns.GridItem.TryGetPattern(out var pattern) && TryReadIndex(pattern, out var index))
+                    return index;
             }
         }
         catch (NativeWindowReadException) { throw; }
         catch { /* fallback */ }
 
         return fallback;
+
+        bool TryReadIndex(IGridItemPattern item, out int index)
+        {
+            if (fallback is null)
+                return item.Row.TryGetValue(out index) && index >= 0;
+            index = item.Row.Value;
+            return true;
+        }
     }
 
     private static string ReadCellText(AutomationElement element, GridReadScope? scope = null)

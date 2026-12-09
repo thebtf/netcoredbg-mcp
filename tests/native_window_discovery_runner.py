@@ -69,15 +69,26 @@ def fixture_runtime(installed_dotnet, directory, *, major=8):
 
 
 def installed_entry(host, env, fixture, expected_bridge, output):
-    setup = subprocess.run(
-        [host, "--legacy-compat", "--setup"],
-        cwd=fixture.parent,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-    )
+    retain_exit = os.environ.get("PARITY_MODE") == "grid-row-gestures"
+    exit_path = output.with_name(output.stem + "-exit.json")
+    try:
+        setup = subprocess.run(
+            [host, "--legacy-compat", "--setup"],
+            cwd=fixture.parent,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if retain_exit:
+            save(exit_path, {"exitCode": None, "timeout": True,
+                "stdoutHex": (exc.stdout or b"").hex(), "stderrHex": (exc.stderr or b"").hex()})
+        raise
+    if retain_exit:
+        save(exit_path, {"exitCode": setup.returncode, "timeout": False,
+            "stdoutHex": setup.stdout.hex(), "stderrHex": setup.stderr.hex()})
     require(
         setup.returncode == 0,
         f"native setup failed: {setup.stderr.decode(errors='replace')[-800:]}",
@@ -205,13 +216,9 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
             await asyncio.sleep(0.08)
 
     monitor = asyncio.create_task(watch())
-    forced = False
-    try:
-        yield proc, seen
-    except BaseException as failure:
-        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
-        raise
-    finally:
+
+    async def retire():
+        forced = False
         try:
             observe()
             if not is_peer and proc.returncode is None:
@@ -260,10 +267,25 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                     pid=owner.pid,
                 )
 
+    failed = False
+    try:
+        yield proc, seen
+    except BaseException as failure:
+        failed = True
+        proof["journeyFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+        raise
+    finally:
+        try:
+            await retire()
+        except Exception as failure:
+            proof["retirementFailure"] = f"{type(failure).__name__}: {failure}"[:2048]
+            if not failed:
+                raise
+
 
 async def capture_side(side, framework, paths, workspace, output, proof, cell="primary", *,
                        journey=None, tools=TOOLS, at_idle=None, after_stop=None, reopen=None, configured_bridge=False,
-                      archive_held_invoke=False, reference_command=None):
+                      archive_held_invoke=False, reference_command=None, decoy_environment=None, literal_prompt_grid=False):
     require(reference_command is None or side == "reference", "diagnostic launchers cannot replace the native candidate")
     if journey is None:
         if cell == "fallback":
@@ -282,7 +304,10 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
     if side == "candidate":
         require(shutil.which("python", path=env["PATH"]) is None, "candidate PATH resolves Python")
         command, env = installed_entry(host, env, fixture, bridge, output / f"{label}-setup.json")
-        if os.environ.get("PARITY_MODE") == "owned-reads" or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial"):
+        pointer_qualification_click = (os.environ.get("PARITY_CARD"), os.environ.get("PARITY_MODE"),
+                                       os.environ.get("PARITY_POINTER_CASE")) == ("NCD-031", "qualification", "click")
+        if (pointer_qualification_click or os.environ.get("PARITY_MODE") in ("owned-reads", "grid-row-actions", "literal-prompt-open")
+            or os.environ.get("PARITY_STATE_CASE") in ("reads", "controls", "control-focus", "foreground", "foreground-denial")):
             env["NETCOREDBG_MCP_WINDOW_TRACE"] = "1"
     else:
         command = [*(reference_command or (host,)), "--project", fixture.parent]
@@ -300,9 +325,11 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
                 workspace,
                 {
                     **env,
+                    **(decoy_environment or {}),
                     "NATIVE_DISCOVERY_ROLE": "decoy",
+                    **({"NATIVE_DISCOVERY_PROMPT_GRID": "1"} if literal_prompt_grid else {}),
                     **({"NATIVE_DISCOVERY_SCOPED_KEYS": "1"} if mode in ("scoped-keys", "scoped-keys-remaining", "scoped-keys-boundary", "owned-text-keys", "owned-text-long-batch", "fallback-text-shortcut") else {}),
-                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("physical-click", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
+                    **({"NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS": "1"} if literal_prompt_grid or os.environ.get("PARITY_POINTER_CASE") in ("click", "click-remaining", "click-window-name", "click-foreground-order", "click-foreground-control", "physical-click", "minimized-click", "minimized-click-corrective", "element-gestures", "owned-drag", "drag-modifier-drift", "owned-hover") else {}),
                     **({"NATIVE_DISCOVERY_ELEMENT_GESTURES": "1"} if os.environ.get("PARITY_POINTER_CASE") == "element-gestures" else {}),
                     **({"NATIVE_DISCOVERY_OWNED_DRAG": "1"} if os.environ.get("PARITY_POINTER_CASE") in ("owned-drag", "drag-modifier-drift") else {}),
                     **({"NATIVE_DISCOVERY_FOREGROUND_GUARD": "owner"} if os.environ.get("PARITY_STATE_CASE") == "foreground-denial" else {}),
@@ -387,6 +414,14 @@ async def capture_side(side, framework, paths, workspace, output, proof, cell="p
             receipts = verify_executions(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"),
                                          witnesses, target["pid"], cell)
             save(output / f"{label}-focus-execution.json", receipts)
+        if side == "candidate" and os.environ.get("PARITY_POINTER_CASE") == "click-foreground-order":
+            from .native_pointer_scroll_consumer import bridge_foreground_order
+
+            cases = observations.rows["tool:ui_click"]["facts"]["cases"]
+            fact = next(row["foregroundOrder"] for row in cases if row["case"] == "stealth-provider")
+            stderr = (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace")
+            execution = bridge_foreground_order(stderr, fact, target["pid"])
+            save(output / f"{label}-selector-foreground-execution.json", execution)
         if side == "candidate" and os.environ.get("PARITY_STATE_CASE") in ("foreground", "foreground-denial"):
             from .native_foreground_consumer import native_receipt
             receipt = native_receipt(frames, (workspace / "peer.stderr").read_text(encoding="utf-8", errors="replace"), observations.rows['tool:ui_bring_to_front']['facts'])

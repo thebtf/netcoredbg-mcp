@@ -5,6 +5,7 @@
     <TargetFramework Condition="'$(NativeBundleRuntime)' == 'true'">net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <DefineConstants>$(DefineConstants);NETCOREDBG_MODERN_MCP</DefineConstants>
   </PropertyGroup>
@@ -38,8 +39,12 @@
     <Compile Include="../../bridge/Commands/NativeUiActionContract.cs" Link="NativeUi/NativeUiActionContract.cs" />
     <Compile Include="../../bridge/Commands/NativeUiReadContract.cs" Link="NativeUi/NativeUiReadContract.cs" />
     <Compile Include="../../bridge/Commands/NativeUiSelectionContract.cs" Link="NativeUi/NativeUiSelectionContract.cs" />
+    <Compile Include="../../bridge/Commands/NativeUiGridContract.cs" Link="NativeUi/NativeUiGridContract.cs" />
     <Compile Include="../../bridge/Commands/ActivationWindowPair.cs" Link="NativeUi/ActivationWindowPair.cs" />
+    <Compile Include="../../bridge/Commands/OwnedPointerInput.cs" Link="NativeUi/OwnedPointerInput.cs" />
     <Compile Include="../../bridge/Commands/InputSignature.cs" Link="NativeUi/InputSignature.cs" />
+    <Compile Include="../../bridge/Commands/NativeSelectorClickWire.cs" Link="NativeUi/NativeSelectorClickWire.cs" />
+    <Compile Include="../../bridge/Commands/NativeOwnedPointer.cs" Link="NativeUi/NativeOwnedPointer.cs" />
     <Compile Include="../../bridge/Commands/SignedKeyboardInput.cs" Link="NativeUi/SignedKeyboardInput.cs" />
     <Compile Include="../../bridge/Commands/ScopedKeyGrammar.cs" Link="NativeUi/ScopedKeyGrammar.cs" />
     <Compile Include="../../bridge/Commands/ScopedExactAttributeTraversal.cs" Link="NativeUi/ScopedExactAttributeTraversal.cs" />
@@ -65,6 +70,35 @@
     <EmbeddedResource Include="../../specs/004-native-scene-probe/contracts/parity-corpus-v2.json" Link="NativeScene/parity-corpus-v2.json" LogicalName="NetCoreDbg.Mcp.Stateless.NativeScene.parity-corpus-v2.json" />
     <EmbeddedResource Include="IntelNet8Debugger.json" LogicalName="NetCoreDbg.Mcp.Stateless.IntelNet8Debugger.json" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(NativeBundleRuntime)' == 'true' and ('$(RuntimeIdentifier)' == 'linux-x64' or '$(RuntimeIdentifier)' == 'linux-arm64')">
+    <LinuxLaunchHelperEnabled>true</LinuxLaunchHelperEnabled>
+    <LinuxLaunchHelperName>netcoredbg-mcp-linux-launch</LinuxLaunchHelperName>
+  </PropertyGroup>
+  <Target Name="CompileLinuxLaunchHelper" BeforeTargets="GetAssemblyAttributes"
+          Condition="'$(LinuxLaunchHelperEnabled)' == 'true'">
+    <PropertyGroup>
+      <LinuxLaunchHelperPath>$(IntermediateOutputPath)$(LinuxLaunchHelperName)</LinuxLaunchHelperPath>
+    </PropertyGroup>
+    <Error Condition="!$([MSBuild]::IsOSPlatform('Linux'))" Text="Package the Linux launch helper on a native Linux build worker." />
+    <MakeDir Directories="$(IntermediateOutputPath)" />
+    <Exec Condition="'$(RuntimeIdentifier)' == 'linux-x64'" Command="test &quot;`uname -m`&quot; = x86_64" />
+    <Exec Condition="'$(RuntimeIdentifier)' == 'linux-arm64'" Command="test &quot;`uname -m`&quot; = aarch64" />
+    <Exec Command="cc -static -O2 -Wall -Wextra -Werror -o &quot;$(LinuxLaunchHelperPath)&quot; &quot;$(MSBuildProjectDirectory)/DebugAdapter/linux_launch_helper.c&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <GetFileHash Files="$(LinuxLaunchHelperPath)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="LinuxLaunchHelperHash" />
+    </GetFileHash>
+    <ItemGroup>
+      <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+        <_Parameter1>LinuxLaunchHelperSha256</_Parameter1>
+        <_Parameter2>@(LinuxLaunchHelperHash->'%(FileHash)')</_Parameter2>
+      </AssemblyAttribute>
+    </ItemGroup>
+  </Target>
+  <Target Name="PublishLinuxLaunchHelper" AfterTargets="Publish"
+          Condition="'$(LinuxLaunchHelperEnabled)' == 'true'" DependsOnTargets="CompileLinuxLaunchHelper">
+    <Copy SourceFiles="$(LinuxLaunchHelperPath)" DestinationFolder="$(PublishDir)" />
+    <Exec Command="chmod 755 &quot;$(PublishDir)/$(LinuxLaunchHelperName)&quot;" WorkingDirectory="$(MSBuildProjectDirectory)" />
+  </Target>
   <PropertyGroup Condition="'$(NativeBundleRuntime)' == 'true' and '$(RuntimeIdentifier)' == 'osx-x64'">
     <DefineConstants>$(DefineConstants);NETCOREDBG_INTEL_NET8_BUNDLE</DefineConstants>
   </PropertyGroup>

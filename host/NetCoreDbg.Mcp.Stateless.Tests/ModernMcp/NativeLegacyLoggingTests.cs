@@ -157,6 +157,27 @@ public sealed class NativeLegacyLoggingTests
     }
 
     [Fact]
+    public void StartupDiagnostic_PreservesStockRefusalAndRedactsLinuxHandoffFailure()
+    {
+        var failure = Refusal("configurationDone", 0x80004005);
+        var type = DiagnosticType().GetNestedType("LinuxLaunchTrace", BindingFlags.NonPublic)!;
+        var trace = Activator.CreateInstance(type, nonPublic: true)!;
+        var advance = type.GetMethod("Advance", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var stage = Enum.Parse(advance.GetParameters()[0].ParameterType, "PinTarget");
+        advance.Invoke(trace, [stage]);
+        type.GetMethod("Fault", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(trace, [new IOException("private input /home/fixture/secret", new Exception("wire content"))]);
+        type.GetMethod("Record", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(trace, [failure]);
+
+        var message = Describe(failure);
+        Assert.Contains("HRESULT: 0x80004005; Linux launch: PinTarget (io)", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("wire content", message, StringComparison.Ordinal);
+        Assert.Equal("Configuration failed: Failed command 'configurationDone' : 0x80004005",
+            LegacyRefusal(failure, cleanupConfirmed: true));
+    }
+
+    [Fact]
     public void StartupDiagnostic_SeparatesChannelFailureFromProcessStartup()
     {
         var duringHandshake = WithPhase(new IOException("stream closed"), "launch-request");

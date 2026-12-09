@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
+using MousePacket = FlaUIBridge.Commands.OwnedPointerInput.MousePacket;
 
 namespace NetCoreDbg.Mcp.Stateless.NativeUi;
 

@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlaUIBridge.Commands;
@@ -200,6 +202,21 @@ public static class Program
                 return;
             }
 
+            if ((string?)request["operation"] == NativeSelectorClickWire.Prepare)
+            {
+                async Task<JsonObject?> ReadClickDecisionAsync()
+                {
+                    var frame = await ReadFrameAsync(pipe, maximumInvokeFrameBytes);
+                    return frame is not null && DiscoveryResponseJson.Parse(frame) is JsonObject decision && decision.Count == 3 &&
+                        (string?)decision["nonce"] == nonce && (string?)decision["correlationId"] == correlationId
+                        ? decision["request"] as JsonObject : null;
+                }
+                await NativeOwnedSelectorClick.ExchangeAsync(request, processId, JsonRpcHandler.Automation,
+                    result => WriteInvokeResponseAsync(pipe, nonce, correlationId, result), ReadClickDecisionAsync,
+                    () => NativeOwnedPointer.Connected(pipe.SafePipeHandle));
+                return;
+            }
+
             if ((string?)request["operation"] == "prepare_window_state")
             {
                 var first = NativeWindowStateCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var window);
@@ -244,11 +261,10 @@ public static class Program
         }
     }
 
-    /// <summary>
-    /// The action exchange: one prepare frame, then — only for a prepared command — one
-    /// commit frame. The commit names the action again and must match the prepared one, so
-    /// neither pipe frame alone can dispatch. A read-only exchange can never reach this path.
-    /// </summary>
+    [DllImport("kernel32.dll")]
+    private static extern bool PeekNamedPipe(SafePipeHandle pipe, nint buffer, uint size, nint read, out uint available, nint message);
+
+    // An opt-in Grid reveal has its own permit. It cannot authorize the later pointer batch.
     private static async Task RunNativeUiActionPipeAsync(string pipeName, string nonce, int processId)
     {
         const int maximumActionFrameBytes = 8_192;
@@ -268,12 +284,28 @@ public static class Program
             }
 
             var correlationId = envelope["correlationId"]!.GetValue<string>();
+            var grid = NativeUiActionContract.IsGridActionRequest(request);
             var prepared = NativeUiActionCommand.Prepare(request, processId, JsonRpcHandler.Automation, out var command);
             using (command)
             {
-                await WriteInvokeResponseAsync(pipe, nonce, correlationId, prepared);
+                await WriteInvokeResponseAsync(pipe, nonce, correlationId, prepared, grid);
                 if (command is null)
                     return;
+
+                if (NativeUiActionContract.IsGridGestureRequest(request))
+                {
+                    var ready = prepared;
+                    if (NativeUiActionContract.ReadStatus(ready) == NativeUiGridContract.RevealReady)
+                    {
+                        if (!await HoldsPermitAsync(NativeUiGridContract.RevealCommit, NativeUiGridContract.RevealWitness, ready)) return;
+                        ready = command.RevealGridGesture(ConnectedAndIdle);
+                        await WriteInvokeResponseAsync(pipe, nonce, correlationId, ready, grid: true);
+                    }
+                    if (NativeUiActionContract.ReadStatus(ready) != "ready" ||
+                        !await HoldsPermitAsync(NativeUiActionContract.OperationCommit, NativeUiGridContract.RowWitness, ready)) return;
+                    await WriteInvokeResponseAsync(pipe, nonce, correlationId, command.CommitGridGesture(ConnectedAndIdle), grid: true);
+                    return;
+                }
 
                 payload = await ReadFrameAsync(pipe, maximumActionFrameBytes);
                 if (payload is null || JsonNode.Parse(payload) is not JsonObject commit || commit.Count != 3 ||
@@ -287,7 +319,19 @@ public static class Program
                     return;
                 }
 
-                await WriteInvokeResponseAsync(pipe, nonce, correlationId, command.Execute());
+                await WriteInvokeResponseAsync(pipe, nonce, correlationId, command.Execute(), grid);
+            }
+
+            bool ConnectedAndIdle() => PeekNamedPipe(pipe.SafePipeHandle, 0, 0, 0, out var available, 0) && available == 0;
+
+            async Task<bool> HoldsPermitAsync(string operation, string key, JsonObject ready)
+            {
+                var frame = await ReadFrameAsync(pipe, maximumActionFrameBytes);
+                return frame is not null && JsonNode.Parse(frame) is JsonObject commit && commit.Count == 3 &&
+                    NativeUiActionContract.ReadText(commit, "nonce") == nonce && NativeUiActionContract.ReadText(commit, "correlationId") == correlationId &&
+                    commit["request"] is JsonObject action && action.Count == 2 &&
+                    NativeUiActionContract.ReadText(action, "operation") == operation && ready[key] is JsonObject permit &&
+                    JsonNode.DeepEquals(permit, action[key]);
             }
         }
         catch (Exception)
@@ -296,8 +340,13 @@ public static class Program
         }
     }
 
-    private static Task WriteInvokeResponseAsync(Stream pipe, string nonce, string correlationId, JsonObject response) =>
-        WriteFrameAsync(pipe, JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId, response }));
+    private static Task WriteInvokeResponseAsync(Stream pipe, string nonce, string correlationId, JsonObject response, bool grid = false)
+    {
+        var payload = JsonSerializer.SerializeToUtf8Bytes(new { nonce, correlationId, response });
+        if (grid && payload.Length > NativeUiGridContract.MaximumActionResponseBytes)
+            throw new InvalidDataException("Owned grid evidence exceeded its authenticated frame bound.");
+        return WriteFrameAsync(pipe, payload);
+    }
 
     private static async Task<byte[]?> ReadFrameAsync(Stream stream, int maximumPayloadBytes)
     {

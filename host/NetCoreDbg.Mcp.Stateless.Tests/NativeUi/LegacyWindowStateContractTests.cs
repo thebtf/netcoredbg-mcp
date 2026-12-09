@@ -268,6 +268,73 @@ public sealed class LegacyWindowStateContractTests
     }
 
     [Theory]
+    [InlineData(101, 101, true, false)]
+    [InlineData(101, 202, false, false)]
+    [InlineData(202, 202, true, true)]
+    [InlineData(202, 303, false, false)]
+    [InlineData(null, 202, true, true)]
+    public void PhysicalClick_ActivatesOnlyFromTheStealthRestorationSource(int? pinned, int observed, bool admitted, bool activates)
+    {
+        var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
+        var prepare = type.GetMethod("PrepareForeground", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<nint, nint?, Func<bool>, Func<nint>, Func<nint, bool>, Func<bool>?, bool>>();
+        List<nint> activations = [];
+
+        var result = prepare(101, pinned is int hwnd ? (nint)hwnd : null, () => true, () => observed, previous =>
+        {
+            activations.Add(previous);
+            return true;
+        }, null);
+
+        Assert.Equal(admitted, result);
+        if (activates)
+            Assert.Equal((nint)observed, Assert.Single(activations));
+        else
+            Assert.Empty(activations);
+    }
+
+    [Theory]
+    [InlineData(true, 101, 101, true, true, false)]
+    [InlineData(true, 202, 202, true, true, true)]
+    [InlineData(true, 202, 202, false, false, false)]
+    [InlineData(true, 303, 303, true, false, false)]
+    [InlineData(true, 101, 202, true, false, false)]
+    [InlineData(true, 202, 101, true, false, false)]
+    [InlineData(true, 202, 303, true, false, false)]
+    [InlineData(false, 101, 101, true, false, false)]
+    public void PhysicalClick_RestoredForegroundIsAdmittedAfterRecipientValidation(
+        bool validRecipient, int afterValidation, int afterSnapshot, bool restoredCurrent, bool admitted, bool activates)
+    {
+        var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
+        var prepare = type.GetMethod("PrepareForeground", BindingFlags.Static | BindingFlags.NonPublic)!
+            .CreateDelegate<Func<nint, nint?, Func<bool>, Func<nint>, Func<nint, bool>, Func<bool>?, bool>>();
+        const nint target = 101;
+        const nint previous = 202;
+        nint foreground = previous;
+        List<nint> activations = [];
+
+        var result = prepare(target, null, () =>
+        {
+            foreground = afterValidation;
+            return validRecipient && (foreground == target || foreground == previous);
+        }, () => foreground, source =>
+        {
+            activations.Add(source);
+            return true;
+        }, () =>
+        {
+            foreground = afterSnapshot;
+            return restoredCurrent && (foreground == target || foreground == previous);
+        });
+
+        Assert.Equal(admitted, result);
+        if (activates)
+            Assert.Equal(previous, Assert.Single(activations));
+        else
+            Assert.Empty(activations);
+    }
+
+    [Theory]
     [InlineData(2U, false, 2U, true, "failed", 0, 0)]
     [InlineData(2U, true, 0U, true, "failed", 1, 0)]
     [InlineData(2U, true, 2U, true, "complete", 1, 0)]
@@ -282,7 +349,7 @@ public sealed class LegacyWindowStateContractTests
     [InlineData(4U, true, 4U, true, "complete", 1, 0)]
     public void PhysicalClick_OnlyAcceptedDownOwnsASingleRelease(uint size, bool admit, uint accepted, bool released, string outcome, int batches, int releases)
     {
-        var type = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativePhysicalClick", true)!;
+        var type = Client.Assembly.GetType("FlaUIBridge.Commands.OwnedPointerInput", true)!;
         var expected = JsonNode.Parse(size == 2 ? """{"clicked":true,"position":{"x":-2048,"y":56}}""" :
             """{"double_clicked":true,"method":"element_search"}""")!.AsObject();
         Func<JsonObject> complete = () => expected;
@@ -320,6 +387,98 @@ public sealed class LegacyWindowStateContractTests
         }
         Assert.Equal(expected, (bool)type.GetMethod("MatchesPrepared", BindingFlags.Static | BindingFlags.NonPublic)!
             .Invoke(null, [request, ready])!);
+    }
+
+    [WindowsPipeTheory]
+    [InlineData("wrong-point")]
+    [InlineData("wrong-root")]
+    [InlineData("nonprimary")]
+    [InlineData("stale-before-restore")]
+    [InlineData("stale-after-restore")]
+    [InlineData("wrong-final-root")]
+    [InlineData("wrong-final-point")]
+    [InlineData("cancel-before-click")]
+    [InlineData("restore-reply-lost")]
+    [InlineData("click-reply-lost")]
+    [InlineData("foreground-unconfirmed")]
+    [InlineData("complete")]
+    public async Task PhysicalClick_MinimizedRestoreAndClickRequireIndependentPermission(string scenario)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [key, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        using var canceled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var click = new JsonObject { ["x"] = -300, ["y"] = 29, ["stealth"] = true };
+        var request = new JsonObject { ["tool"] = "ui_click_at", ["primary"] = scenario != "nonprimary",
+            ["operation"] = "prepare_window_state", ["selectedWindow"] = Window(7), ["physicalClick"] = click.DeepClone() };
+        var admissions = 0;
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (_, _) =>
+        {
+            if (++admissions == 1) return Task.FromResult(scenario != "stale-before-restore");
+            if (scenario == "cancel-before-click") canceled.Cancel();
+            return Task.FromResult(scenario != "stale-after-restore");
+        };
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["minimized-click-nonce", request, authorize, helper, canceled.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var frame = await ReadFrameAsync(server, deadline.Token);
+        var prepare = new JsonObject { ["status"] = "click_restore_required", ["window"] = Window(scenario == "wrong-root" ? 8 : 7),
+            ["physicalClick"] = click.DeepClone() };
+        if (scenario == "wrong-point") prepare["physicalClick"]!["x"] = 300;
+        await SendFrameAsync(server, frame, prepare, deadline.Token);
+        if (scenario is "wrong-point" or "wrong-root" or "nonprimary" or "stale-before-restore")
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.Equal(scenario == "stale-before-restore" ? 1 : 0, admissions);
+            Assert.DoesNotContain("may already", (string?)(await exchange)["message"]);
+            return;
+        }
+        var restore = await ReadFrameAsync(server, deadline.Token);
+        Assert.True(JsonNode.DeepEquals(restore["request"], new JsonObject { ["operation"] = "prepare_click_restore",
+            ["window"] = Window(7), ["physicalClick"] = click.DeepClone() }));
+        if (scenario != "restore-reply-lost")
+        {
+            var ready = new JsonObject { ["status"] = "ready",
+                ["window"] = Window(scenario == "wrong-final-root" ? 8 : 7), ["physicalClick"] = click.DeepClone() };
+            if (scenario == "wrong-final-point") ready["physicalClick"]!["x"] = 300;
+            await SendFrameAsync(server, frame, ready, deadline.Token);
+            if (scenario is "stale-after-restore" or "wrong-final-root" or "wrong-final-point" or "cancel-before-click")
+                Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            else
+            {
+                var commit = await ReadFrameAsync(server, deadline.Token);
+                Assert.True(JsonNode.DeepEquals(commit["request"], new JsonObject { ["operation"] = "commit_window_state",
+                    ["window"] = Window(7), ["physicalClick"] = click.DeepClone() }));
+                if (scenario is "complete" or "foreground-unconfirmed")
+                {
+                    var result = scenario == "complete"
+                        ? (JsonObject)JsonNode.Parse("""{"status":"complete","data":{"clicked":true,"position":{"x":-300,"y":29}}}""")!
+                        : new JsonObject { ["status"] = "unknown", ["message"] = "The click was submitted, but return to the prior foreground was not confirmed; do not automatically retry." };
+                    await SendFrameAsync(server, commit, result, deadline.Token);
+                    Assert.True(JsonNode.DeepEquals(result, await exchange));
+                    return;
+                }
+            }
+        }
+        server.Dispose();
+        var reply = await exchange;
+        Assert.Equal(scenario is "restore-reply-lost" or "wrong-final-root" or "wrong-final-point" ? 1 : 2, admissions);
+        var message = (string?)reply["message"];
+        Assert.Contains("may already have been restored", message);
+        if (scenario == "click-reply-lost")
+        {
+            Assert.Equal("unknown", (string?)reply["status"]);
+            Assert.Contains("click outcome is unknown", message);
+        }
+        else
+        {
+            Assert.Equal("failed", (string?)reply["status"]);
+            Assert.Contains("No click was authorized", message);
+        }
+        Assert.Contains("do not automatically retry", message, StringComparison.OrdinalIgnoreCase);
     }
 
     [WindowsPipeTheory]
@@ -386,6 +545,267 @@ public sealed class LegacyWindowStateContractTests
             Assert.Equal("failed", (string?)refused["status"]);
             Assert.Contains("before dispatch", (string?)refused["message"]);
         }
+    }
+
+    [Theory]
+    [InlineData("absent", "Absent")]
+    [InlineData("present", "Present")]
+    [InlineData("wrong-pattern", "Disallowed")]
+    [InlineData("provider-refusal", "Disallowed")]
+    [InlineData("stale", "Disallowed")]
+    public void OwnedSelectorClick_OnlySuccessfulMissingInvokeAllowsPhysicalClick(string observation, string expected)
+    {
+        var policy = Client.Assembly.GetType("FlaUIBridge.Commands.NativeOwnedPointer")!;
+        var query = policy.GetMethod("ReadInvokeCapability", BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(typeof(string));
+        const string nativePattern = "original pattern";
+        var reads = 0;
+        object? ReadCurrent()
+        {
+            reads++;
+            return observation switch
+            {
+                "absent" => null,
+                "present" => nativePattern,
+                "wrong-pattern" => new object(),
+                "provider-refusal" => throw new System.Runtime.InteropServices.COMException("unsupported", unchecked((int)0x80040204)),
+                _ => throw new System.Runtime.InteropServices.COMException("stale", unchecked((int)0x80040201)),
+            };
+        }
+        object?[] args = [(Func<object?>)ReadCurrent, null];
+        Assert.Equal(expected, query.Invoke(null, args)!.ToString());
+        Assert.Equal(expected == "Present" ? nativePattern : null, args[1]);
+        Assert.Equal(1, reads);
+    }
+
+    [Theory]
+    [InlineData(true, true, true, true)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, false)]
+    public void OwnedSelectorClick_OnlyAdmittedButtonCanPinAnExactInteriorHit(bool button, bool centerMiss, bool exactHit, bool accepted)
+    {
+        var policy = Client.Assembly.GetType("FlaUIBridge.Commands.NativeOwnedPointer")!;
+        var select = policy.GetMethod("PinSelectorPoint", BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(typeof(string));
+        var bounds = new System.Drawing.Rectangle(-120, 300, 120, 32);
+        var center = new System.Drawing.Point(-60, 316);
+        (string?, bool) Observe(System.Drawing.Point point)
+        {
+            Assert.True(bounds.Contains(point));
+            if (point == center) return (null, centerMiss);
+            return (point.X <= -100 && exactHit ? $"{point.X},{point.Y}" : null, true);
+        }
+        var selected = (string?)select.Invoke(null, [bounds, center, button,
+            (Func<System.Drawing.Point, (string?, bool)>)Observe]);
+        if (accepted) Assert.Equal("-105,316", selected);
+        else Assert.Null(selected);
+    }
+
+    [Theory]
+    [InlineData(70, 21)]
+    [InlineData(71, 20)]
+    public void OwnedSelectorClick_CommitRefusesReceiverDriftAtTheSamePoint(int liveWindow, int liveId)
+    {
+        var owner = Client.Assembly.GetType("FlaUIBridge.Commands.NativeOwnedPointer")!;
+        var point = Activator.CreateInstance(owner.GetNestedType("PhysicalClick", BindingFlags.NonPublic)!, -30, 20);
+        var bounds = Activator.CreateInstance(owner.GetNestedType("WindowRect", BindingFlags.NonPublic)!, -50, 10, -10, 40);
+        var pin = owner.GetNestedType("Pin", BindingFlags.NonPublic)!;
+        var rect = new System.Drawing.Rectangle(-45, 12, 20, 15);
+        object Target(int receiver, int id) => Activator.CreateInstance(pin,
+            (nint)60, 12, point, rect, new[] { id }, bounds, 96u, (nint)receiver)!;
+        var prepared = Target(70, 20);
+        var current = Target(liveWindow, liveId);
+        var matches = pin.GetMethod("Matches", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        Assert.True((bool)matches.Invoke(prepared, [Target(70, 20)])!);
+        bool StillResolves() => (bool)matches.Invoke(prepared, [current])!;
+        var dispatch = pin.GetMethod("Dispatch", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var outcome = (JsonObject)dispatch.Invoke(prepared, [false, false, (Func<bool>)StillResolves, (Func<bool>)(() => true),
+            (Func<bool>)(() => true), (Action)(() => throw new InvalidOperationException("A changed receiver was dispatched."))])!;
+        Assert.Equal("failed", (string?)outcome["status"]);
+    }
+
+    [Theory]
+    [InlineData("11,0,22", 2, 22, 2)]
+    [InlineData("0,0,22", 1, 0, 1)]
+    [InlineData("0,33,22", 2, 33, 1)]
+    [InlineData("33,22", 1, 33, 0)]
+    [InlineData("0,22", 0, 0, 0)]
+    [InlineData("22,0", 1, 22, 0)]
+    public void OwnedSelectorClick_ForegroundWaitAllowsAnUnownedGapButNeverWaitsThroughAnotherWindow(
+        string timeline, int remainingPolls, int expected, int expectedPolls)
+    {
+        var policy = Client.Assembly.GetType("FlaUIBridge.Commands.NativeOwnedPointer")!;
+        var wait = policy.GetMethod("WaitForForegroundChange", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var samples = Array.ConvertAll(timeline.Split(','), int.Parse);
+        var poll = 0;
+        var observed = (nint)wait.Invoke(null, [(nint)11, (Func<nint>)(() => samples[poll]),
+            (Func<bool>)(() => poll < remainingPolls), (Action)(() => poll++)])!;
+        Assert.Equal((nint)expected, observed);
+        Assert.Equal(expectedPolls, poll);
+    }
+
+    [Theory]
+    [InlineData(11, true, true, true, 0)]
+    [InlineData(22, true, true, true, 1)]
+    [InlineData(22, true, false, false, 1)]
+    [InlineData(33, true, true, false, 0)]
+    [InlineData(22, false, true, false, 0)]
+    public void OwnedSelectorClick_RestoresOnlyFromAnOwnedForegroundAndConfirmsReadback(
+        int initial, bool destinationCurrent, bool acceptsRestore, bool expected, int expectedRequests)
+    {
+        var policy = Client.Assembly.GetType("FlaUIBridge.Commands.NativeOwnedPointer")!;
+        var restore = policy.GetMethod("RestoreForeground", BindingFlags.NonPublic | BindingFlags.Static)!;
+        nint foreground = initial;
+        var requests = 0;
+        bool Activate(nint source, Func<bool> current)
+        {
+            Assert.Equal((nint)22, source);
+            if (!current()) return false;
+            requests++;
+            if (acceptsRestore) foreground = 11;
+            return true;
+        }
+        Assert.Equal(expected, restore.Invoke(null, [(nint)11, (Func<nint>)(() => foreground),
+            (Func<bool>)(() => destinationCurrent), (Func<nint, bool>)(source => source == 22),
+            (Func<nint, Func<bool>, bool>)Activate, (Action<nint>)(_ => { })]));
+        Assert.Equal(expectedRequests, requests);
+        Assert.Equal(expected ? (nint)11 : (nint)initial, foreground);
+    }
+
+    [Theory]
+    [InlineData(11, 0, true, false, true, true, 0)]
+    [InlineData(22, 11, true, false, true, true, 1)]
+    [InlineData(22, 11, true, false, false, false, 1)]
+    [InlineData(22, 0, true, false, true, false, 0)]
+    [InlineData(22, 99, true, false, true, false, 0)]
+    [InlineData(22, 11, false, false, true, false, 0)]
+    [InlineData(22, 11, true, true, true, false, 0)]
+    [InlineData(33, 11, true, false, true, false, 0)]
+    [InlineData(0, 11, true, false, true, false, 0)]
+    public void OwnedSelectorClick_FinalRestoreOnlyUsesTheAttestedOwnedWindow(
+        int initial, int bridgePin, bool sourceCurrent, bool foreignAtDispatch, bool acceptsRestore, bool expected, int expectedRequests)
+    {
+        var policy = Client.Assembly.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeForeground")!;
+        var confirm = policy.GetMethod("ConfirmSelectorRestore", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var receipt = bridgePin == 0 ? null : new JsonObject
+        {
+            ["pinnedHwnd"] = (long)bridgePin,
+            ["dispatch"] = new JsonObject { ["hwnd"] = (long)bridgePin },
+            ["restored"] = new JsonObject { ["hwnd"] = (long)bridgePin },
+            ["restorationConfirmed"] = true,
+        };
+        nint foreground = initial;
+        var requests = 0;
+        bool Activate(nint source, Func<bool> current)
+        {
+            Assert.Equal((nint)22, source);
+            if (foreignAtDispatch) foreground = 33;
+            if (!current()) return false;
+            requests++;
+            if (acceptsRestore) foreground = 11;
+            return true;
+        }
+        Assert.Equal(expected, confirm.Invoke(null, [(nint)11, (nint)22, receipt, (Func<nint>)(() => foreground),
+            (Func<bool>)(() => true), (Func<bool>)(() => sourceCurrent), (Func<nint, Func<bool>, bool>)Activate,
+            (Action<nint>)(_ => { })]));
+        Assert.Equal(expectedRequests, requests);
+        Assert.Equal(expected ? (nint)11 : foreignAtDispatch ? (nint)33 : (nint)initial, foreground);
+    }
+
+    [WindowsPipeTheory]
+    [InlineData("lost-reply")]
+    [InlineData("altered-selector")]
+    [InlineData("switched-route")]
+    public async Task OwnedSelectorClick_DroppedInvokeReplyCannotFallBackToPointer(string scenario)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var key = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(key, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [key, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var selector = new JsonObject { ["automation_id"] = "OwnedButton" };
+        var request = new JsonObject { ["tool"] = "ui_click", ["operation"] = "prepare_owned_selector_click",
+            ["selectedWindow"] = Window(7), ["selector"] = selector.DeepClone(), ["stealth"] = false };
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) => Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["owned-click-nonce", request, authorize, helper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var prepared = await ReadFrameAsync(server, deadline.Token);
+        var permit = new JsonObject { ["selector"] = selector, ["scopeRuntimeId"] = new JsonArray(7),
+            ["elementRuntimeId"] = new JsonArray(20), ["route"] = "invoke", ["point"] = null };
+        if (scenario == "altered-selector") selector["automation_id"] = "OtherButton";
+        await SendFrameAsync(server, prepared, new JsonObject { ["status"] = "ready", ["window"] = Window(7),
+            ["ownedClick"] = permit.DeepClone() }, deadline.Token);
+        if (scenario == "altered-selector")
+        {
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+            Assert.NotEqual("complete", (string?)(await exchange)["status"]);
+            return;
+        }
+        var commit = await ReadFrameAsync(server, deadline.Token);
+        Assert.True(JsonNode.DeepEquals(prepared["correlationId"], commit["correlationId"]));
+        Assert.True(JsonNode.DeepEquals(commit["request"], new JsonObject { ["operation"] = "commit_window_state",
+            ["window"] = Window(7), ["ownedClick"] = permit }));
+        if (scenario == "switched-route")
+        {
+            await SendFrameAsync(server, prepared, JsonNode.Parse("""{"status":"complete","data":{"clicked":true,"automationId":"OwnedButton","method":"MouseClick","x":-30,"y":20}}""")!.AsObject(), deadline.Token);
+            Assert.Equal(0, await server.ReadAsync(new byte[1], deadline.Token));
+        }
+        else server.Dispose();
+        var outcome = await exchange.WaitAsync(deadline.Token);
+        Assert.Equal("unknown", (string?)outcome["status"]);
+        Assert.Contains("do not automatically retry", (string?)outcome["message"]);
+        Assert.Null(outcome["data"]);
+    }
+
+    [Theory]
+    [InlineData(false, "MouseClick", null)]
+    [InlineData(true, "flash-focus", "flash-focus")]
+    public void OwnedSelectorClick_ReportsTheReleasedPhysicalMode(bool stealth, string method, string? mode)
+    {
+        var project = Client.Assembly.GetType("FlaUIBridge.Commands.NativeSelectorClickWire", true)!
+            .GetMethod("PhysicalResult", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var result = (JsonObject)project.Invoke(null, ["OwnedEdit", stealth, -30, 20, 15])!;
+        var expected = new JsonObject { ["clicked"] = true, ["automationId"] = "OwnedEdit", ["method"] = method, ["x"] = -30, ["y"] = 20 };
+        if (mode is not null) { expected["mode"] = mode; expected["flash_ms"] = 15; }
+        Assert.True(JsonNode.DeepEquals(expected, result), result.ToJsonString());
+    }
+
+    [WindowsPipeTheory]
+    [InlineData("complete", 31, true)]
+    [InlineData("unknown", 31, true)]
+    [InlineData("complete", 32, false)]
+    public async Task OwnedSelectorClick_RetainsOnlyTheCommittedWindowTrace(string status, int targetHwnd, bool retainTrace)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var pipe = Guid.NewGuid().ToString("N");
+        using var server = new NamedPipeServerStream(pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        await using var client = (IAsyncDisposable)Activator.CreateInstance(Client, BindingFlags.NonPublic | BindingFlags.Instance,
+            null, [pipe, TimeSpan.FromSeconds(4)], null)!;
+        using var helper = System.Diagnostics.Process.GetCurrentProcess();
+        var selector = new JsonObject { ["automation_id"] = "OwnedButton" };
+        var request = new JsonObject { ["tool"] = "ui_click", ["operation"] = "prepare_owned_selector_click", ["processId"] = helper.Id,
+            ["selectedWindow"] = Window(7), ["selector"] = selector.DeepClone(), ["stealth"] = true };
+        Func<JsonObject, CancellationToken, Task<bool>> authorize = (window, _) => Task.FromResult(JsonNode.DeepEquals(window, Window(7)));
+        var exchange = (Task<JsonObject>)Client.GetMethod("ChangeWindowStateAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, ["selector-trace-nonce", request, authorize, helper, deadline.Token])!;
+        await server.WaitForConnectionAsync(deadline.Token);
+        var prepare = await ReadFrameAsync(server, deadline.Token);
+        await SendFrameAsync(server, prepare, new JsonObject { ["status"] = "ready", ["window"] = Window(7),
+            ["ownedClick"] = new JsonObject { ["selector"] = selector, ["scopeRuntimeId"] = new JsonArray(7),
+                ["elementRuntimeId"] = new JsonArray(20), ["route"] = "invoke", ["point"] = null } }, deadline.Token);
+        var commit = await ReadFrameAsync(server, deadline.Token);
+        var trace = JsonSerializer.SerializeToNode(new { targetHwnd, targetPid = helper.Id, pinnedHwnd = 19,
+            dispatch = new { tick = 100, hwnd = 19 }, returned = new { tick = 101, hwnd = 31 },
+            restored = new { tick = 115, hwnd = status == "complete" ? 19 : 31 }, restorationConfirmed = status == "complete" });
+        var report = new JsonObject { ["status"] = status, ["selectorForeground"] = trace!.DeepClone() };
+        if (status == "complete") report["data"] = JsonNode.Parse("""{"clicked":true,"automationId":"OwnedButton","method":"InvokePattern","mode":"stealth"}""");
+        await SendFrameAsync(server, commit, report, deadline.Token);
+        var result = await exchange.WaitAsync(deadline.Token);
+        Assert.Equal(status, (string?)result["status"]);
+        Assert.True(JsonNode.DeepEquals(retainTrace ? trace : null, result["selectorForeground"]));
+        if (status == "unknown") Assert.Contains("do not automatically retry", (string?)result["message"]);
+        else Assert.Equal("InvokePattern", (string?)result["data"]?["method"]);
     }
 
     [WindowsPipeTheory]

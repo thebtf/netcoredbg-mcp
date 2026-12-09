@@ -16,6 +16,56 @@ namespace NetCoreDbg.Mcp.Stateless.Tests.NativeUi;
 /// </summary>
 public sealed class NativeUiActionContractTests
 {
+    [Fact]
+    public void FileDialogOnlyAdmitsAnExplicitFileAndPreservesTheOpenDefault()
+    {
+        var parsePublic = Method("TryReadPublicSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType());
+        const string file = "C:/fixture/file (1).txt";
+        var (accepted, request) = CallOut(parsePublic, 1, Kind("FileDialog"), Arguments(("path", file)));
+        Assert.True(accepted);
+        var wire = Assert.IsType<JsonObject>(Method("BridgeSelector", RequestType).Invoke(null, request));
+        Assert.Equal("Open", (string?)wire["accept_button"]);
+        Assert.Equal(file, (string?)wire["path"]);
+        Assert.True(Accepts("FileDialog", wire));
+        wire["path"] = "file (1).txt";
+        Assert.False(Accepts("FileDialog", wire));
+        wire["path"] = file;
+        wire["accept_button"] = "";
+        Assert.False(Accepts("FileDialog", wire));
+        wire["accept_button"] = "Save";
+        wire["hwnd"] = "1234";
+        Assert.False(Accepts("FileDialog", wire));
+    }
+
+    [Theory]
+    [InlineData(@"C:/fixture/notes (+)[1].txt", true)]
+    [InlineData(@"\\server\share\file.txt", true)]
+    [InlineData(@"\\?\UNC\server\share\file.txt", true)]
+    [InlineData(@"\\?\C:\fixture\file.txt", true)]
+    [InlineData(@"\\.\pipe\other", false)]
+    [InlineData(@"\\?\GLOBALROOT\Device\Other\file.txt", false)]
+    [InlineData(@"C:\fixture\NUL.txt", false)]
+    [InlineData(@"C:\fixture\COM¹", false)]
+    [InlineData(@"C:\fixture\*.txt", false)]
+    [InlineData(@"C:\fixture\", false)]
+    [InlineData(@"\\server\share", false)]
+    public void FileDialogDoesNotPassDeviceAndAmbiguousPathsToTheProvider(string path, bool valid)
+    {
+        Assert.Equal(valid, Accepts("FileDialog", Arguments(("path", path), ("accept_button", "Save"))));
+    }
+
+    [Theory]
+    [InlineData("C:/Data/../Data/notes (+)[1].txt", @"C:\Data\..\Data\notes (+)[1].txt")]
+    [InlineData("//server/share/CASE.txt", @"\\server\share\CASE.txt")]
+    [InlineData(@"\\?\C:\Data\CASE.txt", @"\\?\C:\Data\CASE.txt")]
+    public void FileDialogAdmitsShellSpellingWithoutChangingPathComponents(string path, string fileName)
+    {
+        var wire = Arguments(("path", path), ("accept_button", "Open"));
+        Assert.True(Accepts("FileDialog", wire));
+        Assert.Equal(fileName, Method("FormatDialogFileName", typeof(string)).Invoke(null, [path]));
+        Assert.Equal(path, (string?)wire["path"]);
+    }
+
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static;
 
     internal static readonly Assembly Bridge = Assembly.LoadFrom(
@@ -83,6 +133,7 @@ public sealed class NativeUiActionContractTests
                      ("ui_expand", "SchemaExpand", "DescriptionExpand"),
                      ("ui_collapse", "SchemaCollapse", "DescriptionCollapse"),
                      ("ui_set_value", "SchemaSetValue", "DescriptionSetValue"),
+                     ("ui_realize_virtualized_item", "SchemaRealize", "DescriptionRealize"),
                  })
         {
             var released = Released(name);
@@ -110,7 +161,7 @@ public sealed class NativeUiActionContractTests
             tool => (string)tool.GetType().GetProperty("Name")!.GetValue(tool)!,
             tool => tool);
 
-        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse", "ui_set_value" })
+        foreach (var name in new[] { "ui_toggle", "ui_expand", "ui_collapse", "ui_set_value", "ui_realize_virtualized_item", "ui_file_dialog" })
         {
             Assert.True(byName.ContainsKey(name), $"{name} is not registered in the legacy catalog");
             var schema = byName[name].GetType().GetProperty("InputSchema")!.GetValue(byName[name])!;
@@ -118,7 +169,8 @@ public sealed class NativeUiActionContractTests
             Assert.True(JsonNode.DeepEquals(JsonNode.Parse(raw!), Released(name)["inputSchema"]!), $"{name} schema");
 
             var description = (string)byName[name].GetType().GetProperty("Description")!.GetValue(byName[name])!;
-            Assert.Equal(Released(name)["description"]!.GetValue<string>(), description);
+            Assert.Equal(name == "ui_file_dialog" ? Constant("DescriptionFileDialog") :
+                Released(name)["description"]!.GetValue<string>(), description);
 
             var annotations = byName[name].GetType().GetProperty("Annotations")!.GetValue(byName[name])!;
             var openWorld = (bool?)annotations.GetType().GetProperty("OpenWorldHint")!.GetValue(annotations);
@@ -134,6 +186,105 @@ public sealed class NativeUiActionContractTests
             ("control_type", "CheckBox"), ("root_id", "Root"), ("xpath", "//Button"))));
         Assert.False(Accepts("Toggle", Arguments(("automationId", "Cue"))));
         Assert.False(Accepts("Toggle", Arguments(("automation_id", 42))));
+    }
+
+    [Fact]
+    public void RealizationDoesNotConfuseThePublicPropertyWithWireAuthority()
+    {
+        var publicSelector = Arguments(("container_automation_id", "Orders"), ("prop_name", "Name"), ("value", "Order 160"));
+        var parsePublic = Method("TryReadPublicSelector", KindType, typeof(JsonObject), RequestType.MakeByRefType());
+        var parsed = CallOut(parsePublic, 1, Kind("Realize"), publicSelector);
+        Assert.True(parsed.Result);
+        Assert.False(Accepts("Realize", publicSelector));
+        var wire = Assert.IsType<JsonObject>(Method("BridgeSelector", RequestType).Invoke(null, parsed.Out));
+        Assert.False(CallOut(parsePublic, 1, Kind("Realize"), wire).Result);
+        Assert.True(Accepts("Realize", wire));
+        var request = Parse("Realize", wire);
+        Assert.Equal("Orders", Read(request, "AutomationId"));
+        Assert.Equal("Name", Read(request, "ItemProperty"));
+        Assert.Equal("Order 160", Read(request, "ItemValue"));
+        wire["property"] = "name";
+        Assert.False(Accepts("Realize", wire));
+        wire.Remove("property");
+        Assert.False(Accepts("Realize", wire));
+        wire["property"] = "AutomationId";
+        wire["value"] = "";
+        Assert.False(Accepts("Realize", wire));
+    }
+
+    [Fact]
+    public async Task FileDialogRefusesAnOversizedSerializedFrameBeforeAuthorizingDispatch()
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var sessionType = host.GetType("NetCoreDbg.Mcp.Stateless.NativeUi.NativeUiInvokeSession", true)!;
+        var targetType = host.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneTargetIdentity", true)!;
+        var target = Activator.CreateInstance(targetType, instance, null, [42, "original", "fixture.exe", new string('0', 64), null, null], null);
+        await using var session = (IAsyncDisposable)Activator.CreateInstance(sessionType, nonPublic: true)!;
+        var act = sessionType.GetMethod("ActAsync", instance)!;
+        var parameters = act.GetParameters();
+        var contract = host.GetType("FlaUIBridge.Commands.NativeUiActionContract", true)!;
+        var kind = Enum.Parse(parameters[4].ParameterType, "FileDialog");
+        // The path passes syntax admission and has fewer than 8,192 characters, but JSON escaping exceeds the frame.
+        var path = @"C:\" + string.Concat(Enumerable.Repeat(new string('é', 200) + @"\", 9)) + "file.txt";
+        var selector = Arguments(("path", path), ("accept_button", "Save"));
+        var (accepted, request) = CallOut(contract.GetMethod("TryReadPublicSelector", Flags)!, 1, kind, selector);
+        Assert.True(accepted);
+        var selected = new JsonObject { ["hwnd"] = "202", ["runtimeId"] = new JsonArray(3, 11) };
+        var result = await (Task<JsonObject>)act.Invoke(session,
+            ["not-launched.exe", target, 101L, new[] { 3, 10 }, kind, request[0],
+             (Func<bool>)(() => throw new InvalidOperationException("Oversized request reached dispatch authorization.")),
+             CancellationToken.None, 0L, null, selected])!;
+
+        Assert.Equal("refused", (string?)result["status"]);
+        var code = (string?)result["code"];
+        Assert.Equal("UI_ACTION_REQUEST_TOO_LARGE", code);
+        var refusals = host.GetType("NetCoreDbg.Mcp.Stateless.NativeUiActionRefusals", true)!;
+        var diagnostic = (string)refusals.GetMethod("Describe", Flags)!.Invoke(null, [code])!;
+        Assert.Contains("8192-byte", diagnostic);
+        Assert.Contains("refused before dispatch", diagnostic);
+    }
+
+    [Fact]
+    public void FileDialogOwnerPublishesOnlyTheFirstCorroboratedTuple()
+    {
+        var host = Assembly.LoadFrom(TestOutputPathResolver.ResolveManagedAssembly(RepositoryLayout.Root,
+            Path.Combine("host", "NetCoreDbg.Mcp.Stateless"), "NetCoreDbg.Mcp.Stateless"));
+        var binding = host.GetType("NetCoreDbg.Mcp.Stateless.NativeScene.NativeSceneSessionBinding", true)!;
+        var publish = binding.GetMethod("PublishFileDialogOwner", Flags)!;
+        var target = Activator.CreateInstance(publish.GetParameters()[1].ParameterType,
+            [42, "original", "fixture.exe", new string('0', 64), null, null]);
+        object?[] first = [null, target, 101L, new JsonObject { ["kind"] = "tool_error" }];
+        publish.Invoke(null, first);
+        Assert.Null(first[0]);
+
+        first[3] = Window(101, new JsonArray());
+        publish.Invoke(null, first);
+        Assert.Null(first[0]);
+        first[3] = Window(202, new JsonArray(3, 12));
+        publish.Invoke(null, first);
+        Assert.Null(first[0]);
+        first[2] = 202L;
+        publish.Invoke(null, first);
+        Assert.NotNull(first[0]);
+        var owner = first[0]!;
+        Assert.Same(target, owner.GetType().GetProperty("Target")!.GetValue(owner));
+        Assert.Equal(202L, Assert.IsType<long>(owner.GetType().GetProperty("Handle")!.GetValue(owner)));
+        Assert.Equal(new[] { 3, 12 }, Assert.IsType<int[]>(owner.GetType().GetProperty("RuntimeId")!.GetValue(owner)));
+
+        first[3] = Window(202, new JsonArray(3, 13));
+        publish.Invoke(null, first);
+        Assert.Same(owner, first[0]);
+        first[2] = 303L;
+        first[3] = Window(303, new JsonArray(3, 14));
+        publish.Invoke(null, first);
+        Assert.Same(owner, first[0]);
+
+        static JsonObject Window(int handle, JsonArray runtimeId) => new()
+        {
+            ["kind"] = "window_state_primary", ["window"] = new JsonObject { ["hwnd"] = handle.ToString(), ["runtimeId"] = runtimeId },
+        };
     }
 
     [Fact]

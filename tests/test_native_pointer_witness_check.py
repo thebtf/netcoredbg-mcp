@@ -1,3 +1,5 @@
+import asyncio
+
 import pytest
 
 from .native_element_gesture_consumer import TOOLS, require_catalog, require_element_delivery
@@ -43,6 +45,24 @@ def physical_interval():
     return before, after
 
 
+@pytest.mark.parametrize('window, accepted', [
+    ((22, 288, (1360, 200, 2920, 1160)), True),
+    ((22, 96, (1360, 200, 2920, 1160)), False),
+    ((21, 288, (1360, 200, 2920, 1160)), False),
+    ((22, 288, (1023, 200, 2920, 1160)), False),
+    ((22, 288, (1360, 200, 4865, 1160)), False),
+])
+def test_click_window_must_fit_the_admitted_live_monitor(window, accepted):
+    from .native_physical_click_consumer import Display, require_display
+
+    secondary = Display(22, 288, (1024, 0, 4864, 2160))
+    if accepted:
+        require_display(Display(*window), secondary)
+    else:
+        with pytest.raises(ValueError, match='entirely within'):
+            require_display(Display(*window), secondary)
+
+
 def test_real_delivery_oracle_accepts_one_signed_pair_at_the_requested_physical_point():
     before, after = physical_interval()
     assert len(require_delivery(before, after, {'x': -2080, 'y': 152}, client=(15, 30), dpi=144)) == 2
@@ -65,13 +85,41 @@ def test_refusal_oracle_detects_even_a_lone_release_at_the_wrong_receiver():
         require_no_delivery(before, after)
 
 
-@pytest.mark.parametrize('changed', [None, 'focus', 'transient-focus', 'unsigned', 'wrong-pixel', 'button', 'no-movement'])
+@pytest.mark.parametrize('loss', [None, 'cursor', 'foregroundHwnd', 'focus'])
+def test_hover_parking_waits_for_wpf_to_observe_departure_but_not_for_lost_authority(loss):
+    from .native_owned_hover_consumer import FOCUS, wait_for_hover_origin
+
+    origin = {'x': 570, 'y': 341}
+    first = {'seq': 6, 'cursor': origin, 'foregroundHwnd': '98', 'focus': FOCUS, 'mouseOverTarget': True}
+    second = {**first, 'seq': 7, 'mouseOverTarget': False}
+    if loss is not None:
+        first[loss] = None
+    readings = iter((first, second))
+    unsettled = []
+
+    async def read():
+        return next(readings)
+
+    def parked():
+        return asyncio.run(wait_for_hover_origin(read, origin=origin, hwnd='98', unsettled=unsettled.append))
+
+    if loss is None:
+        assert parked() == second
+        assert unsettled == [first]
+    else:
+        with pytest.raises(ValueError, match='parked cursor or original hover focus changed'):
+            parked()
+        assert next(readings) == second
+
+
+@pytest.mark.parametrize('changed', [None, 'focus', 'transient-focus', 'unsigned', 'wrong-pixel', 'button',
+                                     'no-movement', 'stale-hover'])
 def test_hover_requires_observed_motion_without_focus_or_click(changed):
     from .native_owned_hover_consumer import require_hover
 
     before, after = physical_interval()
     point = {'x': -2080, 'y': 152}
-    before.update(cursor={'x': 0, 'y': 0}, focus='Input', focusChanges=2, foregroundHwnd='98')
+    before.update(cursor={'x': 0, 'y': 0}, focus='Input', focusChanges=2, foregroundHwnd='98', mouseOverTarget=False)
     move = {**after['packets'][0], 'kind': 'move', 'left': False}
     after.update(cursor=point, focus='Input', focusChanges=2, foregroundHwnd='98', mouseOverTarget=True,
                  lastSequence=1, packets=[move], buttonClicks=0)
@@ -87,6 +135,8 @@ def test_hover_requires_observed_motion_without_focus_or_click(changed):
         move.update(kind='left-down', left=True)
     elif changed == 'no-movement':
         before['cursor'] = point
+    elif changed == 'stale-hover':
+        before['mouseOverTarget'] = True
     if changed is None:
         require_hover(before, after, point, client=(15, 30), dpi=144)
     else:
@@ -194,6 +244,36 @@ def test_drag_oracle_rejects_incomplete_actual_delivery(changed):
         after['hwnd'] = '99'
     with pytest.raises(ValueError):
         require_drag(before, after, control=True, route=route, local=local_drag_point)
+
+
+@pytest.mark.parametrize('changed', ['valid', 'missing-endpoint', 'off-path', 'backwards', 'unsigned-up', 'no-drop'])
+def test_released_drag_observes_ordered_motion_without_claiming_signed_waypoints(changed):
+    before, after, route = drag_interval()
+    down, first, end, up = after['packets']
+    route.insert(2, {'x': 240, 'y': 20})
+    first['signature'] = 0
+    repeated = {**first, 'signature': 0x4E434442}
+    end['signature'] = 0
+    held = [first, repeated, end]
+    if changed == 'missing-endpoint':
+        held.pop()
+    elif changed == 'off-path':
+        held[0].update(screenX=231, clientX=31)
+    elif changed == 'backwards':
+        held = [end, first, end.copy()]
+    elif changed == 'unsigned-up':
+        up['signature'] = 0
+    elif changed == 'no-drop':
+        after['drag'] = {**after['drag'], 'drops': 0}
+    after['packets'] = [{**row, 'seq': index} for index, row in enumerate([down, *held, up], 1)]
+    after['lastSequence'] = len(after['packets'])
+    if changed == 'valid':
+        require_drag(before, after, control=True, route=route, local=local_drag_point, reference=True)
+        with pytest.raises(ValueError, match='wrong drag attribution'):
+            require_drag(before, after, control=True, route=route, local=local_drag_point)
+    else:
+        with pytest.raises(ValueError):
+            require_drag(before, after, control=True, route=route, local=local_drag_point, reference=True)
 
 
 def test_cancelled_drag_oracle_rejects_any_later_signed_motion():

@@ -28,30 +28,8 @@ internal static class NativeForeground
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int show);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
 
-    [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint source, uint target, bool attach);
-    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
-
-    internal static bool Activate(nint hwnd, nint foreground, bool attach, Func<bool> current)
-    {
-        bool Request()
-        {
-            if (!current()) return false;
-            _ = SetForegroundWindow(hwnd);
-            return true;
-        }
-        if (!attach) return Request();
-        var caller = GetCurrentThreadId();
-        var from = GetWindowThreadProcessId(foreground, out _);
-        var to = GetWindowThreadProcessId(hwnd, out _);
-        var attachedFrom = from != 0 && from != caller && AttachThreadInput(caller, from, true);
-        var attachedTo = to != 0 && to != caller && to != from && AttachThreadInput(caller, to, true);
-        try { return Request(); }
-        finally
-        {
-            if (attachedTo) _ = AttachThreadInput(caller, to, false);
-            if (attachedFrom) _ = AttachThreadInput(caller, from, false);
-        }
-    }
+    internal static bool Activate(nint hwnd, nint foreground, bool attach, Func<bool> current) =>
+        FlaUIBridge.Commands.OwnedPointerInput.Activate(hwnd, foreground, attach, current);
 
     private static int? Owner(IntPtr hwnd) => hwnd != IntPtr.Zero && IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, out var pid) != 0 && pid is > 0 and <= int.MaxValue ? (int)pid : null;
 
@@ -240,9 +218,32 @@ internal static class NativeForeground
             while (GetForegroundWindow() == target && settling.ElapsedMilliseconds < 250) Thread.Sleep(10);
         }
 
+        internal bool ConfirmSelectorClick(long target, int pid, long birth, JsonObject? receipt, Func<bool> current)
+        {
+            var destination = new IntPtr(_window.Hwnd);
+            bool TargetCurrent()
+            {
+                var front = ReadForeground();
+                return front.Hwnd == target && MatchesLaunchTarget(front, pid, birth);
+            }
+            return ConfirmSelectorRestore(destination, new IntPtr(target), receipt, GetForegroundWindow,
+                () => current() && DestinationCurrent(), TargetCurrent,
+                (source, permitted) => FlaUIBridge.Commands.NativeOwnedPointer.Activate(destination, source, attach: true, permitted),
+                FlaUIBridge.Commands.NativeOwnedPointer.WaitWhileForeground);
+        }
+
         private bool DestinationCurrent() => TryReadWindow(new IntPtr(_window.Hwnd), _window.Pid, _window.ThreadId, _process, out var live) && live == _window;
 
         private void Restore() => _ = SetForegroundWindow(new IntPtr(_window.Hwnd));
+    }
+
+    internal static bool ConfirmSelectorRestore(nint original, nint target, JsonObject? receipt, Func<nint> foreground,
+        Func<bool> originalCurrent, Func<bool> targetCurrent, Func<nint, Func<bool>, bool> activate, Action<nint> settle)
+    {
+        var priorConfirmed = (bool?)receipt?["restorationConfirmed"] == true && (long?)receipt["pinnedHwnd"] == original &&
+            (long?)receipt["dispatch"]?["hwnd"] == original && (long?)receipt["restored"]?["hwnd"] == original;
+        return FlaUIBridge.Commands.NativeOwnedPointer.RestoreForeground(original, foreground, originalCurrent,
+            source => priorConfirmed && source == target && targetCurrent(), activate, settle);
     }
 
     internal static async Task<string?> RunLaunchRestoreScheduleAsync(

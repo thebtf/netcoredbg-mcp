@@ -268,7 +268,6 @@ class HostedRasterAdmissionTests(unittest.TestCase):
             with self.subTest(topology=invalid), self.assertRaises((AssertionError, ValueError)):
                 live_secondary(invalid)
 
-        # A signed origin is data, not a normalization to primary-screen coordinates.
         display = live_secondary(json.dumps([primary, dict(secondary, Left=-3840, Right=0)]))
         origin = dict(hwnd="24", pid=300, processStartTicks="400")
         original = {**origin, "pointer": {**origin, "dpi": 96}}
