@@ -15,11 +15,14 @@ internal sealed partial class NetCoreDbgSession
         DarwinClrAttachPipeLease? pipes = null;
         PassiveStockAdapterStage? stage = null;
         NetCoreDbgSession? session = null;
+        var phase = "darwin-original-process";
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             var target = DarwinClrAttachTarget.Open(processId);
+            phase = "darwin-clr-endpoints";
             pipes = DarwinClrAttachPipeLease.Open(target);
+            phase = "darwin-stock-stage";
             stage = PassiveStockAdapterStage.TryCreate(debuggerPath, cancellationToken)
                 ?? throw new InvalidOperationException("Darwin attach requires the verified stock debugger package.");
             var startInfo = new ProcessStartInfo(stage.ExecutablePath)
@@ -35,9 +38,11 @@ internal sealed partial class NetCoreDbgSession
             startInfo.Environment["TMPDIR"] = pipes.TemporaryDirectory;
             startInfo.Environment["TMP"] = pipes.TemporaryDirectory;
             startInfo.Environment["TEMP"] = pipes.TemporaryDirectory;
+            phase = "darwin-target-recheck";
             if (!target.IsCurrent() || !pipes.OriginalsAndLinksMatch())
                 throw new InvalidOperationException("The original Darwin target or CLR endpoints changed during preparation.");
             cancellationToken.ThrowIfCancellationRequested();
+            phase = NativeStartupDiagnostic.PhaseProcessStartup;
             adapter = Process.Start(startInfo) ?? throw new InvalidOperationException("Could not start the qualified Darwin attach adapter.");
             session = new NetCoreDbgSession(adapter, adapter.StandardInput.BaseStream, adapter.StandardOutput.BaseStream,
                 adapter.StandardError.BaseStream, requestTimeout, stopTimeout, null, resourceEventObserver: resourceEventObserver)
@@ -59,7 +64,7 @@ internal sealed partial class NetCoreDbgSession
         catch (Exception startupFailure)
         {
             if (!startupFailure.Data.Contains(NativeStartupDiagnostic.PhaseKey))
-                startupFailure.Data[NativeStartupDiagnostic.PhaseKey] = session?._startupPhase ?? NativeStartupDiagnostic.PhaseProcessStartup;
+                startupFailure.Data[NativeStartupDiagnostic.PhaseKey] = session?._startupPhase ?? phase;
             try
             {
                 if (session is not null)
