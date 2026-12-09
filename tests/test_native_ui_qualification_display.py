@@ -123,7 +123,7 @@ class DataController:
     def start(self, *_args, **_kwargs):
         write_json(
             self.root / "ready.json",
-            {"identity": self.ready_identity, "pair": observed_pair(), "deadline": time.monotonic() + 500},
+            {"identity": self.ready_identity, "pair": observed_pair(), "deadline": time.perf_counter() + 500},
         )
         return self
 
@@ -219,6 +219,22 @@ def test_context_cannot_complete_without_owned_restoration(hosted_data, corrupti
     assert active.trace.read_bytes() == (controller.root / active.trace.name).read_bytes()
 
 
+def test_display_uses_the_controller_counter_not_the_uptime_clock(tmp_path, monkeypatch):
+    controller = DataController(tmp_path)
+    monkeypatch.setattr(display, "time", SimpleNamespace(
+        monotonic=lambda: 90_000.0, perf_counter=lambda: 1_000.0,
+    ))
+    ready = tmp_path / "ready.json"
+    write_json(ready, {"identity": IDENTITY, "pair": observed_pair(), "deadline": 1200.0})
+    pair, deadline = display._wait_for_pair(controller, ready, IDENTITY)
+    active = display.LiveDisplay(tuple(pair), tmp_path / "trace", controller, deadline)
+
+    async def capture():
+        return "captured"
+
+    assert asyncio.run(active.capture(capture)) == "captured"
+
+
 def test_expiring_display_cancels_capture_before_aborting_the_lease(hosted_data, monkeypatch):
     prepared, output, controller = hosted_data
     entered = []
@@ -234,7 +250,7 @@ def test_expiring_display_cancels_capture_before_aborting_the_lease(hosted_data,
     with pytest.raises(TimeoutError):
         with display.live_display(prepared, output) as active:
             start = active.deadline - display._CLEANUP_RESERVE_SECONDS - 0.02
-            monkeypatch.setattr(display, "time", SimpleNamespace(monotonic=lambda: start))
+            monkeypatch.setattr(display, "time", SimpleNamespace(perf_counter=lambda: start))
             asyncio.run(active.capture(cell))
     assert entered == ["capture", "cleanup"]
     assert controller.release == {"identity": IDENTITY, "state": "aborted"}

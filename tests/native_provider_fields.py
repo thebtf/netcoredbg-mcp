@@ -19,12 +19,12 @@ from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import require, save, sha256
 from .native_target_binding_consumer import require_runner
 from .native_window_discovery_runner import (
-    _confirm_windows_wait,
     exited_cleanly,
     fixture_runtime,
     installed_entry,
     managed,
     private_environment,
+    wait_windows_processes,
 )
 from .provider_attach_consumer import provider_transition, read_app_report
 
@@ -256,8 +256,7 @@ async def finish_cell(watcher, driver, existing, inventory, facts, output, label
         except Exception as error:
             observer_error = error
     try:
-        _, pending = await asyncio.to_thread(psutil.wait_procs, list(inventory), timeout=5)
-        remaining, waits = _confirm_windows_wait(pending, inventory)
+        remaining, waits = await wait_windows_processes(inventory, inventory)
         unknown = [p.pid for p in driver.children() if p not in existing and p.is_running()]
         save(output / f"{label}-processes.json", {"observed": list(inventory.values()), "waits": waits, "newDirectChildren": unknown})
         save(output / f"{label}-fields.json", facts)

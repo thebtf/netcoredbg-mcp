@@ -36,7 +36,7 @@ class LiveDisplay:
 
     async def capture(self, operation, *args, **kwargs):
         require(self.controller.poll() is None, "display controller exited before capture")
-        remaining = self.deadline - time.monotonic() - _CLEANUP_RESERVE_SECONDS
+        remaining = self.deadline - time.perf_counter() - _CLEANUP_RESERVE_SECONDS
         if remaining <= 0:
             raise TimeoutError("display lease has no time for another capture and its cleanup")
         async with asyncio.timeout(remaining):
@@ -60,7 +60,8 @@ def _wait_for_pair(controller, ready: Path, identity: dict) -> tuple[list[dict],
                 "foreign or malformed display readiness",
             )
             expires = message["deadline"]
-            require(type(expires) in (int, float) and 0 < expires - time.monotonic() <= _LEASE_SECONDS,
+            # On Windows, CPython 3.12 perf_counter and the controller both use QPC.
+            require(type(expires) in (int, float) and 0 < expires - time.perf_counter() <= _LEASE_SECONDS,
                     "invalid monotonic display deadline")
             pair = message["pair"]
             _live_layout(pair)

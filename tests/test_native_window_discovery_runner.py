@@ -104,7 +104,11 @@ def test_fixture_runtime_copies_the_requested_release(tmp_path, monkeypatch, maj
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows hosted process manager")
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit_code):
+def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit_code, monkeypatch):
+    def denied(processes, **_kwargs):
+        raise runner.psutil.AccessDenied(processes[0].pid)
+
+    monkeypatch.setattr(runner.psutil, "wait_procs", denied)
     async def run():
         proof = {}
         with (tmp_path / "stderr").open("wb") as stream:
@@ -142,6 +146,22 @@ def test_exit_status_and_descendant_cleanup_come_from_the_process(tmp_path, exit
         )
 
     asyncio.run(run())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows process rights")
+def test_inaccessible_original_process_stays_unconfirmed(monkeypatch):
+    import _winapi
+
+    process = runner.psutil.Process()
+    inventory = {process: {"pid": process.pid, "birth": process.create_time()}}
+
+    def denied(*_args):
+        raise runner.psutil.AccessDenied(process.pid)
+
+    monkeypatch.setattr(_winapi, "OpenProcess", denied)
+    remaining, evidence = asyncio.run(runner.wait_windows_processes([process], inventory, timeout=0))
+    assert remaining == [process]
+    assert evidence == [{**inventory[process], "state": "unknown", "error": "AccessDenied"}]
 
 
 @pytest.mark.parametrize("lifetime", ["original", "missing", "replacement"])

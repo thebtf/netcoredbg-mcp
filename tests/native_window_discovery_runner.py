@@ -134,7 +134,7 @@ def private_environment(workspace, host, debugger, bridge, dotnet):
 
 
 def _confirm_windows_wait(processes, inventory):
-    """Resolve psutil's PID-based timeout against the original process incarnation."""
+    """Classify each observed incarnation independently; inaccessible is not gone."""
     import _winapi
 
     remaining, evidence = [], []
@@ -144,12 +144,14 @@ def _confirm_windows_wait(processes, inventory):
         try:
             handle = _winapi.OpenProcess(0x00100000 | 0x1000, False, process.pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
             status = _winapi.WaitForSingleObject(handle, 0)
-            if status == _winapi.WAIT_OBJECT_0:
+            birth = psutil.Process(process.pid).create_time()
+            record["current_birth"] = birth
+            if record.get("birth") not in (None, birth):
+                record["state"] = "pid_reused"
+            elif status == _winapi.WAIT_OBJECT_0:
                 record.update(state="exited", exit_code=_winapi.GetExitCodeProcess(handle))
             elif status == _winapi.WAIT_TIMEOUT:
-                current = psutil.Process(process.pid)
-                birth = current.create_time()
-                record.update(current_birth=birth, state="pid_reused" if record.get("birth") not in (None, birth) else "running")
+                record["state"] = "running"
             else:
                 record.update(state="unknown", wait_result=status)
         except psutil.NoSuchProcess:
@@ -165,6 +167,21 @@ def _confirm_windows_wait(processes, inventory):
             remaining.append(process)
         evidence.append(record)
     return remaining, evidence
+
+
+async def wait_windows_processes(processes, inventory, *, timeout=5):
+    pending, evidence = list(processes), {}
+    clock = asyncio.get_running_loop()
+    deadline = clock.time() + timeout
+    while pending:
+        sampled = pending
+        pending, rows = _confirm_windows_wait(sampled, inventory)
+        evidence.update(zip(sampled, rows, strict=True))
+        remaining = deadline - clock.time()
+        if not pending or remaining <= 0:
+            break
+        await asyncio.sleep(min(0.08, remaining))
+    return pending, list(evidence.values())
 
 
 def exited_cleanly(row):
@@ -219,6 +236,8 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
 
     async def retire():
         forced = False
+        remaining = None
+        proof.update(pid=owner.pid, wait_outcomes=waits)
         try:
             observe()
             if not is_peer and proc.returncode is None:
@@ -237,8 +256,7 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
                 except Exception:
                     proof["unexpectedEofOutput"] = {"bytes": len(tail), "prefix": tail[:4096].decode("utf-8", errors="replace")}
                     raise
-            _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
-            remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
+            remaining, waits["beforeForcedCleanup"] = await wait_windows_processes(seen, inventory)
             require(proc.returncode == 0 and not remaining, "owned process did not exit cleanly")
         finally:
             monitor.cancel()
@@ -247,25 +265,35 @@ async def managed(command, cwd, env, stderr, proof, *, decoy_dir=None, on_eof=No
             except asyncio.CancelledError:
                 pass
             finally:
-                for process in seen:
-                    if process.is_running():
+                try:
+                    if remaining is None:
+                        remaining, waits["beforeForcedCleanup"] = _confirm_windows_wait(seen, inventory)
+                    running = {row["pid"] for row in waits["beforeForcedCleanup"] if row["state"] == "running"}
+                    for process in remaining:
+                        if process.pid != owner.pid and process.pid in running and process in inventory:
+                            try:
+                                process.kill()
+                                forced = True
+                            except psutil.NoSuchProcess:
+                                pass
+                            except psutil.AccessDenied:
+                                continue
+                    if proc.returncode is None:
                         try:
-                            process.kill()
+                            proc.kill()
                             forced = True
-                        except psutil.NoSuchProcess:
+                        except ProcessLookupError:
                             pass
-                await asyncio.wait_for(proc.wait(), 10)
-                _, remaining = await asyncio.to_thread(psutil.wait_procs, list(seen), timeout=5)
-                remaining, waits["afterForcedCleanup"] = _confirm_windows_wait(remaining, inventory)
-                proof.update(
-                    inventory=list(inventory.values()),
-                    wait_outcomes=waits,
-                    exit_code=proc.returncode,
-                    forced=forced,
-                    remaining_observed_processes=len(remaining),
-                    images=sorted(images),
-                    pid=owner.pid,
-                )
+                        await asyncio.wait_for(proc.wait(), 10)
+                    remaining, waits["afterForcedCleanup"] = await wait_windows_processes(remaining, inventory)
+                finally:
+                    proof.update(
+                        inventory=list(inventory.values()),
+                        exit_code=proc.returncode,
+                        forced=forced,
+                        remaining_observed_processes=None if remaining is None else len(remaining),
+                        images=sorted(images),
+                    )
 
     failed = False
     try:
