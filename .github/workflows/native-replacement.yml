@@ -1,7 +1,8 @@
 name: Native replacement
 
 run-name: >-
-  ${{ inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
+  ${{ inputs.card == 'NCD-050' && 'Clean Linux MCP transport / NCD-050' ||
+      inputs.card == 'NCD-044' && inputs.scope == 'qualification' && inputs.mode == 'qualification' && (!inputs.install_platform || inputs.install_platform == 'all') && 'Native replacement / NCD-044' ||
       inputs.card == 'NCD-044' && inputs.scope != 'smoke-plan-files' && format('Native diagnostic / NCD-044 / {0}', inputs.scope || 'preflight') ||
       inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-open' && 'Installed WPF prompt Open diagnostic / NCD-043' ||
       inputs.card == 'NCD-043' && inputs.scope == 'literal-prompt-grid' && 'Installed WPF prompt grid diagnostic / NCD-043' ||
@@ -139,6 +140,7 @@ on:
             NCD-044,
             NCD-045,
             NCD-046,
+            NCD-050,
           ]
         default: NCD-027
         required: true
@@ -401,6 +403,71 @@ permissions:
   contents: read
 
 jobs:
+  clean-linux-transport:
+    name: NCD-050 / linux-x64
+    if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-050' && inputs.scope == 'preflight' && inputs.install_platform == 'linux-x64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install the external MCP client
+        run: python -m pip install mcp==1.25.0
+      - name: Authenticate the accepted Linux installation artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRANSPORT_ROOT="$RUNNER_TEMP/clean-linux-transport"
+          mkdir -m 700 "$TRANSPORT_ROOT"
+          mkdir -m 700 "$TRANSPORT_ROOT/evidence" "$TRANSPORT_ROOT/image"
+          printf 'TRANSPORT_ROOT=%s\n' "$TRANSPORT_ROOT" >> "$GITHUB_ENV"
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts/15859891126"
+          gh api "$api" > "$TRANSPORT_ROOT/evidence/source-package.json"
+          jq -e '
+            .id == 15859891126 and .expired == false and .size_in_bytes == 44089287 and
+            .name == "package-NCD-046-linux-x64-47370887181-1" and
+            .workflow_run.id == 47370887181 and .workflow_run.head_sha == "2f1b50d67b43bdb3588fd3692e1f753774531b4f" and
+            .digest == "sha256:386e92ef1339e3c2c6ad0781d3d5b0d9fc990aa92cae96698a88eb61ff26f2bc"
+          ' "$TRANSPORT_ROOT/evidence/source-package.json"
+          gh api "$api/zip" > "$TRANSPORT_ROOT/package.zip"
+      - name: Build the isolated runtime-dependencies guest with exec observation
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=mcr.microsoft.com/dotnet/runtime-deps@sha256:b1a0b1e8116082810ca5962a25a5fbbbc5c1254562305454f6747122dbf25545
+          tag="ncd-clean-linux:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --build-arg BASE="$base" --tag "$tag" -f - "$TRANSPORT_ROOT/image" <<'DOCKERFILE'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update && apt-get install -y --no-install-recommends strace && rm -rf /var/lib/apt/lists/*
+          DOCKERFILE
+          printf '%s\n' "$base" > "$TRANSPORT_ROOT/base-image.txt"
+          docker image inspect --format '{{.Id}}' "$tag" > "$TRANSPORT_ROOT/image-id.txt"
+      - name: Check installed stdio, interpreter absence, and observer controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest tests.test_native_clean_linux_transport
+          python -m tests.native_clean_linux_transport \
+            --archive "$TRANSPORT_ROOT/package.zip" \
+            --base-image "$(cat "$TRANSPORT_ROOT/base-image.txt")" \
+            --image "$(cat "$TRANSPORT_ROOT/image-id.txt")" \
+            --output "$TRANSPORT_ROOT/evidence"
+      - name: Retain original transport, environment, and control observations
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: NCD-050-linux-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/clean-linux-transport/evidence/
+          if-no-files-found: warn
+
   console-qualification:
     name: NCD-043 console ${{ inputs.scope == 'console-qualification' && 'qualification' || 'Linux EOF witness' }} / ${{ matrix.platform }}
     if: github.repository == 'thebtf/netcoredbg-mcp' && github.event_name == 'workflow_dispatch' && inputs.card == 'NCD-043' && (inputs.scope == 'console-qualification' || inputs.scope == 'console-qualification-continue')
