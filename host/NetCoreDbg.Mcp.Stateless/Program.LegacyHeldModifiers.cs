@@ -108,11 +108,12 @@ internal static partial class Program
                     return LegacyError("A prior input owner has unreleased modifiers.", state);
                 if (operation == NativeHeldModifiers.Read || requested is { Length: 0 })
                     return LegacyResponse(lease?.State.Snapshot(operation) ?? NativeHeldModifiers.Empty(operation), state);
-                if (operation == NativeHeldModifiers.Release)
+                if (operation == NativeHeldModifiers.Release && lease is null)
+                    return LegacyResponse(NativeHeldModifiers.Empty(operation), state);
+                if (!binding.TryClearRetainedUiHelper())
                 {
-                    if (lease is null) return LegacyResponse(NativeHeldModifiers.Empty(operation), state);
-                    if (!binding.TryClearRetainedUiHelper())
-                        return LegacyUncertainError("A previous window operation has unconfirmed cleanup; no modifier release was attempted. Do not automatically retry.", state);
+                    var action = operation == NativeHeldModifiers.Hold ? "acquisition" : "release";
+                    return LegacyUncertainError($"A previous window operation has unconfirmed cleanup; no modifier {action} was attempted. Do not automatically retry.", state);
                 }
                 NativeSceneSessionBinding.HeldModifierRecipient recipient;
                 NativeHeldModifiers ledger;
