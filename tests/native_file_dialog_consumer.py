@@ -33,6 +33,7 @@ class DialogOracle:
         self.basename = "file-dialog-decoy" if role == "decoy" else "file-dialog"
         self.sequence = 0
         self.birth = None
+        self.phase = None
 
     async def command(self, wire, action, phase, label, *, retain_receiver_error=False):
         self.sequence += 1
@@ -59,15 +60,19 @@ class DialogOracle:
                     birth = raw.get("processStartTicks")
                     require(isinstance(birth, str) and birth.isdigit() and self.birth in (None, birth), "receiver lifetime changed")
                     self.birth = birth
-                    if raw.get("phase") in phases or raw.get("commandError") or raw.get("error"):
+                    observed_phase = raw.get("phase")
+                    if observed_phase in phases or raw.get("commandError") or raw.get("error"):
                         witness_log(self.directory, label, raw, next_request=wire.next_id)
+                        if observed_phase == "closed" and raw.get("dialogDestroyed") is True and raw.get("dialogVisible") is False:
+                            self.phase = observed_phase
                         require(not raw.get("commandError") and (retain_receiver_error or not raw.get("error")),
                                 f"fixture {label}: {raw}")
-                        if raw.get("phase") == "open":
+                        if observed_phase == "open":
                             require(raw.get("dialogVisible") is True and isinstance(raw.get("dialogHandle"), str)
                                     and raw["dialogHandle"].isdigit() and raw["dialogHandle"] != owner,
                                     "fixture did not prove an owned live dialog")
                         self.owner = owner
+                        self.phase = observed_phase
                         return raw
                 await asyncio.sleep(0.08)
 
@@ -343,6 +348,18 @@ async def refuse_after_original_owner_closes(wire, fixture, directory, decoy, re
                     [debug, tree, selected, answer, stopped])
 
 
+async def release_decoy(wire, decoy, primary_error):
+    """Close the decoy only while its own last observation is open, keeping any earlier failure primary."""
+    if decoy.phase != "open":
+        return
+    try:
+        await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
+    except Exception as cleanup_error:
+        if primary_error is None:
+            raise
+        primary_error.add_note(f"Decoy cleanup failed: {cleanup_error}")
+
+
 async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, paths, output):
     require(side == "candidate" and framework == "wpf", "this diagnostic runs only the installed native WPF receiver")
     recorder = Recorder(framework, side)
@@ -351,6 +368,7 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
     decoy.birth = foreign["processStartTicks"]
     await decoy.command(wire, "open-file-dialog", "open", "decoy:live")
     decoy_owner = DecoyOracle(decoy_dir)
+    primary_error = None
     try:
         owner_change = oracle_dir / "owner-change"
         try:
@@ -423,8 +441,11 @@ async def journey(wire, fixture, oracle_dir, decoy_dir, framework, side, *, path
                             "marker": closed[FILES[kind][1]]}, [answer])
         await refusal_controls(wire, own, decoy, recorder)
         await stale_prepared_dialog(wire, own, decoy, paths, output)
+    except BaseException as error:
+        primary_error = error
+        raise
     finally:
-        await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
+        await release_decoy(wire, decoy, primary_error)
     return recorder
 
 
@@ -433,7 +454,7 @@ async def released_journey(wire, fixture, oracle_dir, decoy_dir, framework, side
     foreign = await decoy_observation(decoy_dir)
     decoy = DialogOracle(decoy_dir, "decoy", foreign["pid"], foreign["handle"])
     decoy.birth = foreign["processStartTicks"]
-    decoy_state = await decoy.command(wire, "open-file-dialog", "open", "decoy:live")
+    await decoy.command(wire, "open-file-dialog", "open", "decoy:live")
     primary_error = None
     try:
         started = await call(wire, "start_debug", {"program": str(fixture), "cwd": str(fixture.parent),
@@ -486,13 +507,7 @@ async def released_journey(wire, fixture, oracle_dir, decoy_dir, framework, side
         primary_error = error
         raise
     finally:
-        if decoy_state["phase"] == "open":
-            try:
-                await decoy.command(wire, "close-file-dialog", "closed", "decoy:cleanup")
-            except Exception as cleanup_error:
-                if primary_error is None:
-                    raise
-                primary_error.add_note(f"Released decoy cleanup failed: {cleanup_error}")
+        await release_decoy(wire, decoy, primary_error)
     return Recorder(framework, side)
 
 

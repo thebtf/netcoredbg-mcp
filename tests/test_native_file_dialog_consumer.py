@@ -80,6 +80,7 @@ async def test_released_dialog_preserves_the_primary_failure_and_does_not_reclos
     class Oracle:
         def __init__(self, directory, role=None, *_):
             self.directory = directory
+            self.phase = None
 
         async def command(self, _wire, action, _phase, label, *, retain_receiver_error=False):
             if label == "decoy:cleanup":
@@ -88,8 +89,11 @@ async def test_released_dialog_preserves_the_primary_failure_and_does_not_reclos
             if label == "closed:decoy-after" and failure == "closed-decoy":
                 if not retain_receiver_error:
                     raise ValueError("unexpected_returned_path")
-                return {"phase": "closed", "error": "unexpected_returned_path"}
-            return {"phase": "open", "expectedPath": str(own_path / "file-dialog-data" / dialog.FILES["open"][0])}
+                body = {"phase": "closed", "error": "unexpected_returned_path"}
+            else:
+                body = {"phase": "open", "expectedPath": str(own_path / "file-dialog-data" / dialog.FILES["open"][0])}
+            self.phase = body["phase"]
+            return body
 
     async def decoy(_):
         return {"pid": 31, "handle": "32", "processStartTicks": "33"}
@@ -116,4 +120,50 @@ async def test_released_dialog_preserves_the_primary_failure_and_does_not_reclos
         await dialog.released_journey(None, tmp_path / "fixture.dll", own_path, tmp_path / "decoy", "wpf", "reference", closed=True)
     assert cleanup == ([] if failure == "closed-decoy" else ["close-file-dialog"])
     if failure == "validation-and-cleanup":
+        assert any("cleanup refused" in note for note in result.value.__notes__)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decoy_phase", ["open", "closed"])
+async def test_candidate_dialog_preserves_the_primary_failure_through_decoy_cleanup(tmp_path, monkeypatch, decoy_phase):
+    import json
+    from types import SimpleNamespace
+
+    from . import native_file_dialog_consumer as dialog
+
+    decoy_path = tmp_path / "decoy"
+    decoy_path.mkdir()
+    actions = []
+
+    def publish(staging, _destination):
+        command = json.loads(staging.read_text(encoding="utf-8"))
+        action = command["action"]
+        actions.append(action)
+        closed = action == "sample-file-dialog" and decoy_phase == "closed"
+        raw = {"seq": command["seq"], "schemaVersion": 1, "pid": 31, "role": "decoy",
+               "ownerHandle": "32", "processStartTicks": "33", "title": dialog.TITLE,
+               "phase": "closed" if closed else "open", "dialogVisible": not closed,
+               "dialogHandle": "34", "dialogDestroyed": closed}
+        if closed:
+            raw["error"] = "unexpected_returned_path"
+        if action == "close-file-dialog":
+            raw["commandError"] = "cleanup refused"
+        (decoy_path / "file-dialog-decoy-observation.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    async def decoy(_):
+        return {"pid": 31, "handle": "32", "processStartTicks": "33"}
+
+    async def owner_change(wire, _fixture, _directory, oracle, _recorder):
+        await oracle.command(wire, "sample-file-dialog", "open", "owner-change:decoy-after")
+        raise ValueError("primary receiver refused")
+
+    monkeypatch.setattr(dialog, "publish_fixture_command", publish)
+    monkeypatch.setattr(dialog, "decoy_observation", decoy)
+    monkeypatch.setattr(dialog, "refuse_after_original_owner_closes", owner_change)
+    expected = "primary receiver refused" if decoy_phase == "open" else "unexpected_returned_path"
+    with pytest.raises(ValueError, match=expected) as result:
+        await dialog.journey(SimpleNamespace(next_id=5), tmp_path / "fixture.dll", tmp_path / "own", decoy_path,
+                             "wpf", "candidate", paths={}, output=tmp_path)
+    assert actions == ["open-file-dialog", "sample-file-dialog"] + (["close-file-dialog"] if decoy_phase == "open" else [])
+    if decoy_phase == "open":
         assert any("cleanup refused" in note for note in result.value.__notes__)
