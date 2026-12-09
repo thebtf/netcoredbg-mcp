@@ -58,6 +58,13 @@ def calls(rows, tool):
             yield index, row
 
 
+def acknowledged_reply(request, **result):
+    reply = {"name": request["name"], **result}
+    if "requestId" in request:
+        reply["requestId"] = request["requestId"]
+    return reply
+
+
 def cleanup(group, key, facts, last, rows, *, clipboard_session=None):
     processes = load(group / f"{key}-processes.json")
     require(
@@ -93,8 +100,8 @@ def cleanup(group, key, facts, last, rows, *, clipboard_session=None):
         status = "stopped" if launched or key.startswith("published-") else "detach-unconfirmed"
         begin, end = start[0][0], stop[0][0]
         require(bool(indices) and begin + 1 < indices[0] <= indices[-1] < end < len(rows) - 1
-                and rows[begin + 1] == {"name": start_name, "lifecycleReply": "started"}
-                and rows[end + 1] == {"name": "stop_debug", "lifecycleReply": status},
+                and rows[begin + 1] == acknowledged_reply(start[0][1], lifecycleReply="started")
+                and rows[end + 1] == acknowledged_reply(stop[0][1], lifecycleReply=status),
                 f"clipboard observations outside the acknowledged lifecycle: {key}")
     lifetime = {"processes": processes}
     if not launched:
@@ -311,7 +318,7 @@ def clipboard(group, key, rows, facts, run, attempt, clipboard_session):
         require(
             request["name"] == name
             and request["arguments"] == args
-            and reply == {"name": name, "reply": want}
+            and reply == acknowledged_reply(request, reply=want)
             and (first["clipboard_witness"]["state"], final["clipboard_witness"]["state"])
             == (before, after),
             f"clipboard effect differs: {key}/{label}",

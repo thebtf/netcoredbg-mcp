@@ -1,11 +1,20 @@
-param([switch]$HostedAdmission)
+[CmdletBinding(DefaultParameterSetName = 'Proof')]
+param(
+    [Parameter(ParameterSetName = 'Hosted')][switch]$HostedAdmission,
+    [Parameter(ParameterSetName = 'Integrated')][switch]$IntegratedAdmission
+)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$qualification = !$HostedAdmission -and $env:PARITY_CARD -ceq 'NCD-033' -and $env:PARITY_MODE -ceq 'qualification'
+$qualification = !$HostedAdmission -and !$IntegratedAdmission -and $env:PARITY_CARD -ceq 'NCD-033' -and $env:PARITY_MODE -ceq 'qualification'
+$integrated = $IntegratedAdmission -and $env:PARITY_CARD -ceq 'NCD-006' -and
+    $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:PARITY_MODE -ceq 'qualification' -and
+    $env:PARITY_DISPATCH_MODE -ceq 'qualification' -and $env:PARITY_INSTALL_PLATFORM -ceq 'windows-x64' -and
+    $env:PARITY_READ_PROFILE -ceq 'both' -and $env:PARITY_JOB_ID -cmatch '^[1-9][0-9]*$'
 
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_OS -cne 'Windows' -or
     $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_ARCH -cne 'X64' -or
-    $env:GITHUB_REPOSITORY -cne 'thebtf/netcoredbg-mcp' -or (!$qualification -and $env:PARITY_MODE -cne 'provider-clipboard') -or
+    $env:GITHUB_REPOSITORY -cne 'thebtf/netcoredbg-mcp' -or ($IntegratedAdmission -and !$integrated) -or
+    (!$integrated -and !$qualification -and $env:PARITY_MODE -cne 'provider-clipboard') -or
     $env:GITHUB_JOB -cne $(if ($HostedAdmission) { 'clipboard-preflight' } else { 'parity' }) -or
     $env:GITHUB_SHA -cnotmatch '^[a-f0-9]{40}$' -or $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
     $env:GITHUB_RUN_ATTEMPT -notmatch '^[1-9][0-9]*$' -or !$env:ImageVersion -or !$env:RUNNER_TEMP)
@@ -16,8 +25,11 @@ if ($source -cne $env:GITHUB_SHA) { throw 'The checked-out source does not match
 $scratch = Join-Path $env:RUNNER_TEMP "native-replacement-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
 if ([IO.Path]::GetFullPath($env:PARITY_SCRATCH) -ine [IO.Path]::GetFullPath($scratch))
 { throw 'Unexpected runner scratch.' }
-$out = Join-Path $scratch $(if ($qualification) { 'evidence/clipboard' } else { 'provider-fields' })
-New-Item -ItemType Directory -Path $out | Out-Null
+$destination = if ($integrated) { Join-Path $scratch 'clipboard-host-admission.json' } else {
+    $out = Join-Path $scratch $(if ($qualification) { 'evidence/clipboard' } else { 'provider-fields' })
+    New-Item -ItemType Directory -Path $out | Out-Null
+    Join-Path $out 'host-admission.json'
+}
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try { $groups = @($identity.Groups | ForEach-Object Value) } finally { $identity.Dispose() }
@@ -86,9 +98,15 @@ $admission = @{
     userInteractive = [Environment]::UserInteractive; station = $station; desktop = $desktop
     topologyEligible = $eligible; clipboardOpened = $false; accessorIdentitiesProven = $false
 }
-$admission | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'host-admission.json')
+if ($integrated) {
+    $admission.card = $env:PARITY_CARD
+    $admission.jobId = [long]$env:PARITY_JOB_ID
+    $admission.runnerImage = (@($env:ImageOS, $env:ImageVersion) | Where-Object { $_ }) -join ':'
+    New-Item -ItemType File -Path $destination | Out-Null
+}
+$admission | ConvertTo-Json | Set-Content -LiteralPath $destination
 if (!$eligible) { throw 'No existing hosted local interactive session was positively identified.' }
-if ($HostedAdmission)
+if ($HostedAdmission -or $integrated)
 {
     Write-Host 'Hosted console topology observed. Clipboard and actual accessors were not exercised.'
     return

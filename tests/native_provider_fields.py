@@ -14,11 +14,18 @@ import psutil
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from .installed_reference_consumer import provenance
+from .installed_reference_consumer import CLIENT, PROTOCOL, Wire, provenance
 from .native_replacement_bootstrap import unpack
 from .native_replacement_verify import require, save, sha256
 from .native_target_binding_consumer import require_runner
-from .native_window_discovery_runner import _confirm_windows_wait, fixture_runtime, installed_entry, private_environment
+from .native_window_discovery_runner import (
+    _confirm_windows_wait,
+    exited_cleanly,
+    fixture_runtime,
+    installed_entry,
+    managed,
+    private_environment,
+)
 from .provider_attach_consumer import provider_transition, read_app_report
 
 MAINTAINED = "67d1a515a6c2cee5b89f1798de95542d86b7558c"
@@ -112,17 +119,24 @@ async def restart_field(call, oracle, peer, target, old, record, facts):
 
 
 async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published, clipboard):
+    wire = session if isinstance(session, Wire) else None
+
     async def call(name, args):
-        record({"method": "tools/call", "name": name, "arguments": args})
+        ident = {"requestId": wire.next_id} if wire else {}
+        record({"method": "tools/call", "name": name, "arguments": args, **ident})
         try:
             async with asyncio.timeout(45):
-                response = await session.call_tool(name, args)
+                if wire:
+                    response = await wire.request("tools/call", {"name": name, "arguments": args})
+                else:
+                    reply = await session.call_tool(name, args)
+                    response = reply.model_dump(mode="json", by_alias=True, exclude_none=True)
             if not clipboard:
-                record({"name": name, "result": response.model_dump(mode="json", by_alias=True, exclude_none=True)})
-            require(response.isError is not True, f"{name} protocol refusal")
-            body = response.structuredContent
+                record({"name": name, "result": response, **ident})
+            require(response.get("isError") is not True, f"{name} protocol refusal")
+            body = response.get("structuredContent")
             if body is None:
-                body = json.loads(response.content[0].text)
+                body = json.loads(response["content"][0]["text"])
             return body.get("result", body)
         except Exception:
             if clipboard and name in ("ui_clipboard_read", "ui_clipboard_write"):
@@ -155,6 +169,13 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
     require((first["target"], first["sibling"]) == ("initial target", "initial sibling"), "fixture not fresh")
     target = psutil.Process(first["pid"])
     require((target in peer.children(recursive=True)) == launched, "wrong target ownership")
+    if wire:
+        facts["receiver"] = {"sample": first, "image": target.exe()}
+        if clipboard:
+            actual = process_session(target)
+            require(actual == int(env["PROVIDER_CLIPBOARD_SESSION"]), "clipboard receiver belongs to another session")
+            facts["receiver"]["session"] = actual
+        record({"ownedReceiver": facts["receiver"]})
     if read_fields is None:
         previous = first
         for label, arguments, expected in CASES:
@@ -183,12 +204,30 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
     if attached:
         after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])
         facts["retired"] = provider_transition(last, after, last["target"])
+        if wire:
+            record({"retiredReceiver": facts["retired"]})
     else:
         await asyncio.to_thread(target.wait, 10)
+        if wire:
+            require(not target.is_running(), "launched receiver still running after stop")
+            record({"exitedReceiver": {"pid": last["pid"], "birth": last["processStartTicks"]}})
 
 
 CLIPBOARD_ENV = ("GITHUB_ACTIONS", "GITHUB_JOB", "GITHUB_REPOSITORY", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
                  "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "PROVIDER_CLIPBOARD_SESSION", "PROVIDER_CLIPBOARD_STATION")
+
+
+def provider_schemas(side, clipboard):
+    from .installed_python_reference import REFERENCE
+
+    names = ("ui_clipboard_read", "ui_clipboard_write") if clipboard else ("ui_text",)
+    tools = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]["tools"]
+    wanted = {name: tools[name]["inputSchema"] for name in names}
+    if not clipboard and side in ("native", "maintained"):
+        wanted["ui_text"]["properties"]["replacement_mode"] = {
+            "anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Replacement Mode",
+        }
+    return wanted
 
 
 def process_session(process):
@@ -230,7 +269,19 @@ async def finish_cell(watcher, driver, existing, inventory, facts, output, label
         raise UnsafeToContinue(f"{label} process observation failed; inventory may be incomplete") from observer_error
 
 
-async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None, expect_ui_helper=True, clipboard=False):
+@asynccontextmanager
+async def provider_client(server, err, proof):
+    if proof is None:
+        async with stdio_client(server, errlog=err) as (reader, writer), ClientSession(reader, writer) as client:
+            yield client
+        return
+    async with managed([server.command, *server.args], server.cwd, server.env, err, proof) as (process, _):
+        # Keep only references and validated clipboard replies, never unrestricted clipboard bytes.
+        yield Wire(process, response_timeout=45)
+
+
+async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, root, output, *, read_fields=None,
+                   expect_ui_helper=True, clipboard=False, integrated=False, clipboard_admission=None):
     label = f"{side}-{lifecycle}"
     oracle = root / label
     oracle.mkdir()
@@ -238,18 +289,32 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
     child_env = {**env, "PROVIDER_ATTACH_ORACLE_DIR": str(oracle), "PROVIDER_TEXT_FIELD_PROOF": "read" if read_fields else "1"}
     if clipboard:
         require(read_fields is not None, "clipboard proof must not run provider replacement")
-        child_env.update({k: os.environ[k] for k in CLIPBOARD_ENV}, PROVIDER_TEXT_FIELD_PROOF="clipboard")
+        clipboard_env = {k: os.environ[k] for k in CLIPBOARD_ENV[:-2]}
+        if integrated:
+            require(clipboard_admission is not None, "missing integrated clipboard admission")
+            session = clipboard_admission["sessionId"]
+            require(process_session(psutil.Process()) == session, "clipboard driver left the admitted console session")
+            clipboard_env.update(PROVIDER_CLIPBOARD_SESSION=str(session),
+                                 PROVIDER_CLIPBOARD_STATION=clipboard_admission["station"])
+        else:
+            clipboard_env.update({k: os.environ[k] for k in CLIPBOARD_ENV[-2:]})
+        child_env.update(clipboard_env, PROVIDER_TEXT_FIELD_PROOF="clipboard")
     server = StdioServerParameters(command=str(command[0]), args=list(map(str, command[1:])), cwd=fixture.parent, env=env)
     launched = lifecycle == "launch"
+    peer_cleanup = {} if integrated else None
     async with attached_target(fixture, oracle, child_env, launched) as attached:
         with (output / f"{label}.jsonl").open("x", encoding="utf-8") as stream, (output / f"{label}.stderr").open("w", encoding="utf-8") as err:
+            client = None
+
             def record(row):
+                if integrated and ("reply" in row or "lifecycleReply" in row):
+                    row = {**row, "requestId": client.next_id - 1}
                 print(json.dumps(row, ensure_ascii=True), file=stream, flush=True)
 
             driver, peer, watcher = psutil.Process(), None, None
             existing = set(driver.children())
             try:
-                async with stdio_client(server, errlog=err) as (reader, writer), ClientSession(reader, writer) as client:
+                async with provider_client(server, err, peer_cleanup) as client:
                     roots = [p for p in driver.children() if p not in existing and Path(p.exe()).samefile(command[0])]
                     require(len(roots) == 1, f"failed to identify {label} stdio peer")
                     peer = roots[0]
@@ -279,23 +344,29 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                     inspect()
                     watcher = asyncio.create_task(watch())
                     async with asyncio.timeout(30):
-                        hello = await client.initialize()
-                    record({"initialize": hello.model_dump(mode="json", by_alias=True, exclude_none=True)})
-                    if read_fields is not None:
-                        from .installed_python_reference import REFERENCE
-                        frozen = json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]["tools"]["ui_text"]["inputSchema"]
-                        if not clipboard and side.split("-", 1)[0] == "native":
-                            frozen["properties"]["replacement_mode"] = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None, "title": "Replacement Mode"}
-                        wanted = {"ui_text": frozen} if not clipboard else {n: c["inputSchema"] for n, c in json.loads((REFERENCE / "catalog.json").read_text(encoding="utf-8"))["catalog"]["tools"].items() if n in ("ui_clipboard_read", "ui_clipboard_write")}
-                        cursor, matches, cursors = None, [], set()
-                        while True:
-                            page = await client.list_tools(cursor=cursor)
-                            matches.extend((tool.name, tool.inputSchema) for tool in page.tools if tool.name in wanted)
-                            cursor = page.nextCursor
-                            if not cursor:
-                                break
-                            require(cursor not in cursors, "repeated tool catalog cursor")
-                            cursors.add(cursor)
+                        if integrated:
+                            hello = await client.request("initialize", {"protocolVersion": PROTOCOL,
+                                "clientInfo": CLIENT, "capabilities": {}})
+                            require(hello.get("protocolVersion") == PROTOCOL, "MCP protocol negotiation failed")
+                            await client.send(method="notifications/initialized", params={})
+                        else:
+                            hello = (await client.initialize()).model_dump(mode="json", by_alias=True, exclude_none=True)
+                    record({"initialize": hello})
+                    if integrated or read_fields is not None:
+                        wanted = provider_schemas(side.split("-", 1)[0], clipboard)
+                        if integrated:
+                            catalog, _, _ = await client.catalog("tools/list", "tools", "name")
+                            matches = [(name, catalog[name]["inputSchema"]) for name in wanted if name in catalog]
+                        else:
+                            cursor, matches, cursors = None, [], set()
+                            while True:
+                                page = await client.list_tools(cursor=cursor)
+                                matches.extend((tool.name, tool.inputSchema) for tool in page.tools if tool.name in wanted)
+                                cursor = page.nextCursor
+                                if not cursor:
+                                    break
+                                require(cursor not in cursors, "repeated tool catalog cursor")
+                                cursors.add(cursor)
                         record({"schemas": matches})
                         require(len(matches) == len(wanted) and dict(matches) == wanted, "missing or incompatible advertised tool schema")
                     await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, side.split("-", 1)[0] == "published", clipboard)
@@ -304,11 +375,17 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                     after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])
                     require(after["lifecycle"] == "post-close" and attached.returncode is None, "attach target did not survive client close")
                     facts["postClose"] = provider_transition(facts["retired"]["after"], after, facts["retired"]["after"]["target"])
+                    if integrated:
+                        record({"postCloseReceiver": facts["postClose"]})
             except BaseException as error:
                 record({"failure": repr(error)})
                 raise
             finally:
                 await finish_cell(watcher, driver, existing, inventory, facts, output, label)
+    if integrated:
+        require(exited_cleanly(peer_cleanup), f"{label} did not drain on MCP input EOF")
+        save(output / f"{label}-exit.json", {"peer": peer_cleanup,
+            "attached": {"pid": attached.pid, "exitCode": attached.returncode} if attached else None})
     images = {Path(p["image"]) for p in inventory.values()}
     require(debugger in images, f"missing stock adapter in {label}")
     if bridge is None:
