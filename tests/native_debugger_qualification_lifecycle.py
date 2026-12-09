@@ -21,6 +21,16 @@ class InstalledLifecycle:
     controlled_adapter: Path
 
 
+def _archive_profiles(output: Path, platform: str) -> dict:
+    profiles = profile_records(output, platform, include_stealth=False)
+    for rows in profiles.values():
+        for row in rows:
+            for side in ("reference", "actual"):
+                for cell in row[side].values():
+                    cell["wire"] = (Path(output.name) / cell["wire"]).as_posix()
+    return profiles
+
+
 def replay(output: Path, identity: dict) -> dict:
     require(identity["card"] == CARD, "Expected the NCD-007 installed lifecycle origin")
     summary = load(output / "summary.json")
@@ -39,7 +49,7 @@ def replay(output: Path, identity: dict) -> dict:
     return {
         "launch": launch,
         "ownership": ownership,
-        "profiles": profile_records(output, identity["platform"], include_stealth=False),
+        "profiles": _archive_profiles(output, identity["platform"]),
     }
 
 

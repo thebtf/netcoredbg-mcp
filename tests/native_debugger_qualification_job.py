@@ -81,7 +81,9 @@ def build_groups(tool_phases, protocol, race):
         {
             "id": evidence.CASES[1],
             "status": "PRODUCT_WORKS",
-            "observed": "Separate mux owners saw one dispatch and both generations retired",
+            "observed": (
+                "A’s evaluation reached DAP once. B stayed responsive and both generations retired."
+            ),
             "request": {
                 "stock": stock["request"],
                 "heldEvaluation": race["evaluation"]["requestId"],
