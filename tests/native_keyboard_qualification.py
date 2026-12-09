@@ -150,7 +150,10 @@ def stage_origin(root, stamp, stage):
     operations = {ident: msg for ident, msg in req.items() if msg['method'] == 'tools/call'}
     require(operations, f'{stage}: missing original tool calls')
     fixture, decoy = (list(map(json.loads, originals[kind].read_text(encoding='utf-8').splitlines())) for kind in ('fixture', 'decoy'))
+    require(originals['final'].is_file(), f'{stage}: missing final receiver observation')
     final, foreign = load(originals['final']), load(originals['finalDecoy'])
+    fields = ('pid', 'processStartTicks', 'keyboard') if stage.startswith('editor-') else ('pid', 'processStartTicks')
+    require(all(field in final for field in fields), f'{stage}: missing final receiver identity or keyboard observation')
     require(fixture and decoy and final['pid'] != foreign['pid'] == processes['decoy']['pid'] and
             final['processStartTicks'] != foreign['processStartTicks'] and
             all((row['observation']['pid'], row['observation']['processStartTicks']) == (foreign['pid'], foreign['processStartTicks'])
@@ -168,6 +171,7 @@ def stage_origin(root, stamp, stage):
             require(keyboard['hwnd'] == final['keyboard']['hwnd'] and not (keyboard.get('sibling') or {}).get('packets'),
                     f'{stage}: substituted keyboard HWND or input reached the sibling')
     call_ids = replay_stage(stage, StageProof(operations, res, cancelled, fixture, decoy), final)
+    _check_final_effects(stage, fixture, final)
     indexed = {name: [pair['request']['id'] for pair in row['calls']] for name, row in observed.items()}
     expected = {name: [ident for ident in ids if ident not in cancelled] for name, ids in call_ids.items()}
     require(indexed == expected, f'{stage}: evidence index does not name the replayed original calls')
@@ -186,6 +190,45 @@ def sample(journal, label):
     matches = [row['observation'] for row in journal if row['label'] == label]
     require(len(matches) == 1, f'missing or repeated original receiver bracket: {label}')
     return matches[0]
+
+
+def _same_key_history(before, after):
+    return before == after or (len(before) == len(after) and all(
+        {k: v for k, v in early.items() if k != 'observedMs'} == {k: v for k, v in late.items() if k != 'observedMs'}
+        for early, late in zip(before, after)
+    ))
+
+
+def _check_final_effects(stage, journal, final):
+    last_fallback_tool = keys.FALLBACK_CALLS[-1][0]
+    label = {
+        'editor-primary': 'scope-loss-settled-receiver',
+        'editor-fallback': f'backend-{last_fallback_tool}',
+        'editor-released': f'reference-{last_fallback_tool}',
+        'held-primary': held.GET_AFTER_EXTERNAL.label,
+        'theme-primary': 'theme-restored',
+        'theme-fallback': 'theme-refused-settled',
+    }[stage]
+    settled = sample(journal, label)
+    if stage == 'held-primary':
+        settled = settled['fixture']
+    require(all(settled.get(field) == final[field] for field in ('pid', 'processStartTicks')),
+            f'{stage}: final receiver lifetime does not match the last bracket')
+    if stage.startswith('editor-'):
+        before, after = settled['keyboard'], final['keyboard']
+        effects = ('hwnd', 'text', 'nextText', 'submenuOpen', 'submenuInvocations', 'shortcutCommands')
+        require(all(field in after and after[field] == before[field] for field in effects) and
+                'packets' in after and _same_key_history(before['packets'], after['packets']) and 'sibling' in after,
+                f'{stage}: final keyboard effects changed or are missing')
+        early_sibling, late_sibling = before['sibling'], after['sibling']
+        require((early_sibling is None and late_sibling is None) or
+                (early_sibling is not None and late_sibling is not None and early_sibling['hwnd'] == late_sibling.get('hwnd') and
+                 'packets' in late_sibling and _same_key_history(early_sibling['packets'], late_sibling['packets'])),
+                f'{stage}: final sibling effects changed or are missing')
+    elif stage == 'held-primary':
+        held.check_final_effects(settled, final)
+    else:
+        require(final.get('theme') == settled['theme'], f'{stage}: final receiver theme changed or is missing')
 
 
 class StageProof:

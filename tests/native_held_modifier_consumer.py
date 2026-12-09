@@ -295,14 +295,33 @@ def external_steps(right_ctrl):
 GET_AFTER_EXTERNAL = OwnershipStep('get-after-foreign-release', GET, {}, {'modifiers': []}, (), ())
 
 
+def _passive_pointer(packets):
+    return all(packet['kind'] == 'move' and packet['signature'] == 0 for packet in packets)
+
+
+def check_final_effects(before, after):
+    require(all(field in after for field in ('keyboard', 'pointer', 'heldSelection')), 'missing final held receiver effects')
+    early, late = before['keyboard'], after['keyboard']
+    require(late.get('hwnd') == early['hwnd'] and late.get('packets') == early['packets'] and
+            after['heldSelection'].get('selected') == before['heldSelection']['selected'],
+            'final held keyboard history or row selection changed')
+    early, late = before['pointer'], after['pointer']
+    start, end = early['lastSequence'], late['lastSequence']
+    packets = late['packets']
+    extra = packets[start:]
+    require(all(late.get(field) == early[field] for field in ('pid', 'processStartTicks', 'hwnd', 'dropped')) and
+            len(packets) == end and packets[:start] == early['packets'] and
+            all(packet['seq'] == index for index, packet in enumerate(extra, start + 1)) and
+            _passive_pointer(extra), 'final held pointer history changed or received input')
+
+
 def check_ownership_sample(before, after, identity, physical, label):
     raw, early = after['fixture'], before['fixture']
     check_sample(after, identity, early['seq'] + 1, early['heldSelection']['selected'], physical)
     require(raw['heldSelection'] == early['heldSelection'] and after['desktop']['rows'] == before['desktop']['rows'],
             f'{label}: original row selection or geometry changed')
     packets = delta(early['pointer'], raw['pointer'])
-    require(suffix(early['pointer']['packets'], raw['pointer']['packets']) == packets and
-            all(packet['kind'] == 'move' and packet['signature'] == 0 for packet in packets),
+    require(suffix(early['pointer']['packets'], raw['pointer']['packets']) == packets and _passive_pointer(packets),
             f'{label}: an unrelated pointer action reached the original receiver')
     return suffix(early['keyboard']['packets'], raw['keyboard']['packets'])
 

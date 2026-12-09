@@ -157,13 +157,17 @@ def recorded_stage(root, stage, pairs, groups, samples, decoys, final, foreign):
 
 
 def neutral_receivers():
-    owned = {'pid': 42, 'processStartTicks': '1234', 'keyboard': {'hwnd': '510', 'packets': [], 'text': ''}}
+    owned = {'pid': 42, 'processStartTicks': '1234', 'keyboard': {
+        'hwnd': '510', 'packets': [], 'text': '', 'nextText': '', 'sibling': None,
+        'submenuOpen': False, 'submenuInvocations': 0, 'shortcutCommands': [0, 0],
+    }}
     foreign = {'pid': 43, 'processStartTicks': '1235', 'handle': '511', 'keyboard': {'hwnd': '511', 'packets': []},
                'events': {'key': 0, 'mouse': 0, 'invoke': 0}}
     return owned, foreign
 
 
-@pytest.mark.parametrize('changed', [False, True])
+@pytest.mark.parametrize('changed', [None, 'bracket', 'packets', 'sibling', 'text', 'nextText', 'submenuOpen',
+                                    'submenuInvocations', 'shortcutCommands', 'birth', 'missing', 'missing-file'])
 def test_released_fallback_receipt_rejects_effect_even_with_matching_index(tmp_path, changed):
     owned, foreign = neutral_receivers()
     pairs = [frame_pair(1, 'start_debug', {}, {'success': True}), frame_pair(2, 'get_debug_state', {}, {'debuggeePid': 42})]
@@ -180,20 +184,34 @@ def test_released_fallback_receipt_rejects_effect_even_with_matching_index(tmp_p
         pairs.append(frame_pair(i, tool, args, body))
         groups['tool:' + tool] = [pairs[-1]]
         receiver = deepcopy(owned) | {'seq': i - 1}
-        if i == 3 and changed:
+        if i == 3 and changed == 'bracket':
             receiver['keyboard']['text'] = 'unexpected input'
         samples.append(bracket('reference-' + tool, i + 1, receiver))
     pairs.append(frame_pair(7, 'stop_debug', {}, {'success': True}))
+    final = deepcopy(samples[-1]['observation'])
+    final['keyboard'].update(foreground='0', focus='')
+    packet = {'hwnd': '510', 'vk': 17, 'scan': 29, 'extended': False, 'down': True, 'signature': SIGNATURE}
+    changes = {'packets': [packet], 'sibling': {'hwnd': '512', 'packets': [packet | {'hwnd': '512'}]},
+               'text': 'unexpected input', 'nextText': 'unexpected input', 'submenuOpen': True,
+               'submenuInvocations': 1, 'shortcutCommands': [1, 0]}
+    if changed in changes:
+        final['keyboard'][changed] = changes[changed]
+    elif changed == 'birth':
+        final['processStartTicks'] = '4321'
+    elif changed == 'missing':
+        del final['keyboard']['submenuInvocations']
     stamp = recorded_stage(tmp_path, 'editor-released', pairs, groups, samples,
-                           [bracket('reference-before', 3, foreign), bracket('reference-after', 7, foreign)], owned, foreign)
-    if changed:
-        with pytest.raises(ValueError, match='fallback changed the receiver'):
-            qualification.stage_origin(tmp_path, stamp, 'editor-released')
-    else:
+                           [bracket('reference-before', 3, foreign), bracket('reference-after', 7, foreign)], final, foreign)
+    if changed == 'missing-file':
+        (tmp_path / 'raw/editor-released/fallback-wpf-reference-observation.json').unlink()
+    if changed is None:
         assert qualification.stage_origin(tmp_path, stamp, 'editor-released')['calls']['tool:ui_key_sequence'] == [3]
+    else:
+        with pytest.raises(ValueError, match='fallback changed the receiver|substituted original receiver|final'):
+            qualification.stage_origin(tmp_path, stamp, 'editor-released')
 
 
-@pytest.mark.parametrize('changed', [None, 'refusal', 'transient-registry', 'registry', 'visual'])
+@pytest.mark.parametrize('changed', [None, 'refusal', 'transient-registry', 'registry', 'visual', 'final-notification'])
 def test_theme_fallback_receipt_requires_the_actual_refusal_and_no_effect(tmp_path, changed):
     owned, foreign = neutral_receivers()
     owned['theme'] = {'marker': 'Light', 'notifications': 1, 'background': 'white'}
@@ -210,16 +228,19 @@ def test_theme_fallback_receipt_requires_the_actual_refusal_and_no_effect(tmp_pa
                bracket('registry-refusal-reply', 4, {'values': {}} if changed == 'transient-registry' else registry),
                bracket('theme-refused-settled', 4, settled),
                bracket('registry-after-refusal', 4, {'values': {}} if changed == 'registry' else registry)]
+    final = deepcopy(owned)
+    if changed == 'final-notification':
+        final['theme']['notifications'] += 1
     stamp = recorded_stage(tmp_path, 'theme-fallback', pairs, {'tool:ui_send_system_event': [pairs[2]]}, samples,
-                           [bracket('theme-decoy-before', 3, foreign), bracket('theme-decoy-after', 4, foreign)], owned, foreign)
+                           [bracket('theme-decoy-before', 3, foreign), bracket('theme-decoy-after', 4, foreign)], final, foreign)
     if changed is None:
         assert qualification.stage_origin(tmp_path, stamp, 'theme-fallback')['calls'] == {'tool:ui_send_system_event': [3]}
     else:
-        with pytest.raises(ValueError, match='refuse without writing|fallback changed the original registry or theme'):
+        with pytest.raises(ValueError, match='refuse without writing|fallback changed the original registry or theme|final'):
             qualification.stage_origin(tmp_path, stamp, 'theme-fallback')
 
 
-@pytest.mark.parametrize('changed', [None, 'registry', 'visual'])
+@pytest.mark.parametrize('changed', [None, 'registry', 'visual', 'final-registry'])
 def test_primary_theme_receipt_rejects_disagreeing_effect_at_original_id(tmp_path, changed):
     owned, foreign = neutral_receivers()
     white, black = '#FFFFFFFF', '#FF000000'
@@ -248,12 +269,15 @@ def test_primary_theme_receipt_rejects_disagreeing_effect_at_original_id(tmp_pat
     samples.extend((bracket('theme-before-restore', 6, current), bracket('theme-restored', 6, restored),
                     bracket('registry-restored', 6, original)))
     pairs.append(frame_pair(6, 'stop_debug', {}, {'success': True}))
+    final = deepcopy(restored)
+    if changed == 'final-registry':
+        final['theme']['systemUsesLightTheme'] = 0
     stamp = recorded_stage(tmp_path, 'theme-primary', pairs, {'tool:ui_send_system_event': pairs[2:-1]}, samples,
-                           [bracket('theme-decoy-before', 3, foreign), bracket('theme-decoy-after', 6, foreign)], restored, foreign)
+                           [bracket('theme-decoy-before', 3, foreign), bracket('theme-decoy-after', 6, foreign)], final, foreign)
     if changed is None:
         assert qualification.stage_origin(tmp_path, stamp, 'theme-primary')['calls'] == {'tool:ui_send_system_event': [3, 4, 5]}
     else:
-        with pytest.raises(ValueError, match='registry and the receiver|did not apply the new visual'):
+        with pytest.raises(ValueError, match='registry and the receiver|did not apply the new visual|final'):
             qualification.stage_origin(tmp_path, stamp, 'theme-primary')
 
 
@@ -321,6 +345,66 @@ def test_formal_held_list_replay_requires_real_ctrl_click_and_release(changed):
     else:
         with pytest.raises(ValueError, match='one physical click|wrong signed Ctrl transition'):
             qualification.replay_held_clicks(proof, before, (PID, BIRTH, HWND))
+
+
+@pytest.mark.parametrize('changed', [None, 'key', 'click', 'selection', 'missing'])
+def test_held_receipt_rejects_effect_after_the_last_bracket(tmp_path, changed):
+    from .native_owned_drag_consumer import EXTERNAL_SIGNATURE, RIGHT_CTRL
+    from .test_native_held_modifier_consumer import HWND, POINTS, decoy, sample, tool_frames
+
+    held = qualification.held
+    req, res, _ = qualification.exchanges(tool_frames([]))
+    pairs = [{'request': req[ident], 'response': res[ident]} for ident in range(1, 11)]
+    points = (POINTS[0], POINTS[2])
+    journal = [bracket('main', 2, sample('main', 2, 0)['observation']['fixture']), sample('before', 4, 1)]
+    for seq, (stage, keys) in enumerate(zip(held.STAGES, [(True,)] * 5 + [(True, False)] * 2, strict=True), 2):
+        journal.append(sample(stage.label, seq + 3, seq, stage.selected, keys, points[:len(stage.selected)]))
+    journal.append(sample('settled', 11, 9, (0, 2), (True, False), points))
+    packets = journal[-1]['observation']['fixture']['keyboard']['packets'].copy()
+
+    def snapshot(label, vk_edges, physical, signature):
+        packets.extend(dict(hwnd=HWND, vk=vk, scan=scan, extended=extended, down=down, signature=signature)
+                       for vk, scan, extended, down in vk_edges)
+        item = sample(label, len(pairs) + 1, len(journal), (0, 2), (), points)
+        item['observation']['fixture']['keyboard']['packets'] = packets.copy()
+        item['observation']['desktop']['pressed'] = list(physical)
+        journal.append(item)
+
+    for step in (*held.OWNERSHIP_STEPS, *held.external_steps(RIGHT_CTRL), held.GET_AFTER_EXTERNAL):
+        if step.label == 'refuse-foreign-ctrl' or step is held.GET_AFTER_EXTERNAL:
+            down = step.label == 'refuse-foreign-ctrl'
+            snapshot('foreign-ctrl-down' if down else 'external-released-own-key', [(RIGHT_CTRL, 29, True, down)],
+                     (17, RIGHT_CTRL) if down else (), EXTERNAL_SIGNATURE)
+        pairs.append(frame_pair(len(pairs) + 1, step.tool, step.args, {'error': step.error} if step.error else step.body))
+        snapshot(step.label, step.edges, step.pressed, SIGNATURE)
+    stop = len(pairs) + 1
+    groups = {'held-modifier-sequence': pairs[3:]}
+    for tool in (held.HOLD, held.GET, held.RELEASE):
+        groups['tool:' + tool] = [pair for pair in pairs[3:] if pair['request']['params']['name'] == tool]
+    pairs.append(frame_pair(stop, 'stop_debug', {}, {'success': True}))
+    decoys = [decoy(label, ident, seq) for seq, (label, ident) in enumerate(
+        [('before', 4), ('after', 11), ('ownership-after', stop)], 1)]
+    for row in decoys:
+        row['observation']['events'].update(key=0, mouse=0, invoke=0)
+        row['observation']['processStartTicks'] = row['observation']['pointer']['processStartTicks'] = '638355968000000001'
+    final = deepcopy(journal[-1]['observation']['fixture'])
+    final['keyboard']['foreground'] = final['pointer']['foregroundHwnd'] = '0'
+    final['heldSelection']['focusWithin'] = False
+    pointer = final['pointer']
+    pointer['lastSequence'] += 1
+    pointer['packets'].append({'seq': pointer['lastSequence'], 'kind': 'left-down' if changed == 'click' else 'move', 'signature': 0})
+    if changed == 'key':
+        final['keyboard']['packets'].append(packets[0])
+    elif changed == 'selection':
+        final['heldSelection']['selected'] = [2]
+    elif changed == 'missing':
+        del final['heldSelection']
+    stamp = recorded_stage(tmp_path, 'held-primary', pairs, groups, journal, decoys, final, decoys[-1]['observation'])
+    if changed is None:
+        assert qualification.stage_origin(tmp_path, stamp, 'held-primary')['calls']['held-modifier-sequence'] == list(range(4, stop))
+    else:
+        with pytest.raises(ValueError, match='final'):
+            qualification.stage_origin(tmp_path, stamp, 'held-primary')
 
 
 @pytest.mark.parametrize('primary', [True, False])
