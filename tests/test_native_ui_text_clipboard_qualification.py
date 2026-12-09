@@ -148,6 +148,34 @@ def test_restarted_write_receiver_must_match_its_own_inventory_entry(tmp_path, s
             _replay_cell(*args)
 
 
+@pytest.mark.parametrize("defect", [None, "wrong-stage-root", "wrong-digest", "alive", "no-wait", "stage-remains"])
+def test_native_attach_uses_the_verified_staged_image_and_its_own_retirement(tmp_path, stamp, defect):
+    from .native_ui_text_clipboard_qualification import _replay_cleanup
+
+    key = "native-attach"
+    group = tmp_path / "writes"
+    group.mkdir()
+    stamp["debuggerSha256"] = "2" * 64
+    stamp["profiles"]["primary"] = {"entry": stamp["profiles"]["fallback"]["entry"], "bridge": r"D:\run\FlaUIBridge.exe"}
+    root = rf"{stamp['work']}\writes\{key}" if defect != "wrong-stage-root" else r"D:\elsewhere"
+    adapter = {"pid": 500, "birth": 6.0, "image": rf"{root}\.native-passive-stage-{'a' * 32}\netcoredbg.exe",
+               "sha256": "3" * 64 if defect == "wrong-digest" else stamp["debuggerSha256"]}
+    owner = {"sample": {"pid": 320, "processStartTicks": "621355968100000000"}, "image": stamp["fixture"]["exe"]}
+    observed = [{"pid": 61, "image": stamp["profiles"]["primary"]["entry"], "birth": 5.0}, adapter,
+                {"pid": 501, "image": stamp["profiles"]["primary"]["bridge"], "birth": 7.0}]
+    waits = [] if defect == "no-wait" else [{**adapter, "state": "alive" if defect == "alive" else "gone"}]
+    exit_record = {"peer": {"pid": 61, "exit_code": 0, "forced": False, "remaining_observed_processes": 0},
+                   "attached": {"pid": 320, "exitCode": 0},
+                   "attachedAdapter": {**adapter, "stageRemoved": defect != "stage-remains"}}
+    (group / f"{key}-exit.json").write_text(json.dumps(exit_record), encoding="utf-8")
+    args = (group, key, "attach", "native", "primary", stamp, owner, {"observed": observed, "waits": waits}, None)
+    if defect is None:
+        _replay_cleanup(*args)
+    else:
+        with pytest.raises(ValueError, match="stock adapter|passive adapter"):
+            _replay_cleanup(*args)
+
+
 @pytest.mark.parametrize("defect", [None, "missing", "foreign", "alternate-operation"])
 def test_maintained_attach_replays_confirmed_retirement_with_the_original_write_refusal(defect):
     from .native_provider_fields import FIELD, MODE

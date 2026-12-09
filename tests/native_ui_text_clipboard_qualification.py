@@ -15,7 +15,7 @@ from .installed_python_reference import DIGEST, RELEASE
 from .installed_reference_consumer import PROTOCOL
 from .native_provider_clipboard import observation as observe_clipboard
 from .native_provider_clipboard import require_host_admission
-from .native_provider_fields import FIELD, MAINTAINED, MODE, provider_schemas, run_cell
+from .native_provider_fields import FIELD, MAINTAINED, MODE, provider_schemas, run_cell, staged_provider_adapter
 from .native_provider_qualification import calls, clipboard, load, result_body, text
 from .native_provider_reads import compare_cell
 from .native_provider_reads import observation as observe_text
@@ -248,9 +248,23 @@ def _replay_cleanup(group, key, lifecycle, side, profile, stamp, owner, processe
     entry = PureWindowsPath(selected["entry"])
     bridge = None if profile == "fallback" else PureWindowsPath(selected["bridge"])
     inventory = processes["observed"]
-    require(len([row for row in inventory if row["pid"] == peer["pid"] and PureWindowsPath(row["image"]) == entry]) == 1
-            and any(PureWindowsPath(row["image"]) == PureWindowsPath(stamp["debugger"]) for row in inventory),
-            f"wrong installed peer or stock adapter: {key}")
+    require(len([row for row in inventory if row["pid"] == peer["pid"] and PureWindowsPath(row["image"]) == entry]) == 1,
+            f"wrong installed peer: {key}")
+    debugger = PureWindowsPath(stamp["debugger"])
+    if side == "native" and lifecycle == "attach":
+        workspace = PureWindowsPath(stamp["work"]) / group.name / key
+        adapters = [row for row in inventory if staged_provider_adapter(row["image"], debugger, workspace)]
+        require(len(adapters) == 1 and type(adapters[0].get("pid")) is int and adapters[0]["pid"] > 0
+                and type(birth := adapters[0].get("birth")) in (int, float) and math.isfinite(birth) and birth > 0
+                and adapters[0].get("sha256") == stamp["debuggerSha256"], f"wrong staged stock adapter: {key}")
+        adapter = adapters[0]
+        ended = [wait for wait in processes["waits"]
+                 if all(wait.get(field) == adapter[field] for field in ("pid", "birth", "image", "sha256"))]
+        require(len(ended) == 1 and ended[0]["state"] in {"exited", "gone", "pid_reused"}
+                and outcome.get("attachedAdapter") == {**adapter, "stageRemoved": True}
+                and outcome["attachedAdapter"]["stageRemoved"] is True, f"passive adapter retirement unconfirmed: {key}")
+    else:
+        require(any(PureWindowsPath(row["image"]) == debugger for row in inventory), f"wrong stock adapter: {key}")
     helpers = {PureWindowsPath(row["image"]) for row in inventory if PureWindowsPath(row["image"]).name.lower() == "flauibridge.exe"}
     require(helpers == ({bridge} if bridge is not None else set()), f"wrong provider bridge profile: {key}")
     pid = owner["sample"]["pid"]

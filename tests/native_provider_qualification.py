@@ -119,6 +119,7 @@ def cleanup(group, key, facts, last, rows, *, clipboard_session=None):
             result_body(rows[stop[0][0] + 1]),
             launched=launched,
             published=key.startswith("published-"),
+            native=key.startswith("native-"),
         )
     return lifetime
 

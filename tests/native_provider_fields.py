@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import psutil
 from mcp import ClientSession, StdioServerParameters
@@ -89,12 +90,24 @@ async def attached_target(fixture, oracle, env, launched):
         if code != 0:
             raise UnsafeToContinue(f"fixture exit code {code}")
 
-def check_stop(stopped, *, launched, published):
+def check_stop(stopped, *, launched, published, native=False):
+    idle = (stopped.get("state") == "idle" and stopped.get("data", {}).get("success") is True
+            and "error" not in stopped)
     if launched or published:
-        require(stopped.get("state") == "idle" and stopped.get("data", {}).get("success") is True and "error" not in stopped, f"stop did not complete: {stopped}")
+        require(idle, f"stop did not complete: {stopped}")
+    elif native and stopped.get("state") == "idle":
+        require(idle and stopped.get("message") == "Debugger adapter stopped; CLR detach is unconfirmed.",
+                f"wrong passive adapter stop: {stopped}")
     else:
         reason = stopped.get("error", "").lower()
         require("detach" in reason and "unconfirmed" in reason, f"unknown attach stop: {stopped}")
+
+
+def staged_provider_adapter(image, debugger, workspace):
+    image = PureWindowsPath(image)
+    return (image.parent.parent == PureWindowsPath(workspace)
+            and image.name.casefold() == PureWindowsPath(debugger).name.casefold()
+            and re.fullmatch(r"\.native-passive-stage-[0-9a-f]{32}", image.parent.name) is not None)
 
 
 async def restart_field(call, oracle, peer, target, old, record, facts):
@@ -118,7 +131,8 @@ async def restart_field(call, oracle, peer, target, old, record, facts):
     return replacement, after
 
 
-async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, published, clipboard):
+async def cells(session, oracle, fixture, launched, record, facts, peer, env, attached, read_fields, side, clipboard):
+    published = side == "published"
     wire = session if isinstance(session, Wire) else None
 
     async def call(name, args):
@@ -194,7 +208,7 @@ async def cells(session, oracle, fixture, launched, record, facts, peer, env, at
     else:
         last = await read_fields(call, sample, oracle, target.pid, first, record, facts)
     stopped = await call("stop_debug", {})
-    check_stop(stopped, launched=launched, published=published)
+    check_stop(stopped, launched=launched, published=published, native=side == "native")
     if clipboard:
         record({"name": "stop_debug", "lifecycleReply": "stopped" if launched or published else "detach-unconfirmed"})
     if read_fields is None:
@@ -300,6 +314,8 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
         child_env.update(clipboard_env, PROVIDER_TEXT_FIELD_PROOF="clipboard")
     server = StdioServerParameters(command=str(command[0]), args=list(map(str, command[1:])), cwd=fixture.parent, env=env)
     launched = lifecycle == "launch"
+    implementation = side.split("-", 1)[0]
+    staged = integrated and implementation == "native" and not launched
     peer_cleanup = {} if integrated else None
     async with attached_target(fixture, oracle, child_env, launched) as attached:
         with (output / f"{label}.jsonl").open("x", encoding="utf-8") as stream, (output / f"{label}.stderr").open("w", encoding="utf-8") as err:
@@ -326,6 +342,8 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                             if p not in inventory:
                                 try:
                                     row = {"pid": p.pid, "birth": p.create_time(), "image": p.exe()}
+                                    if staged and staged_provider_adapter(row["image"], debugger, root):
+                                        row["sha256"] = sha256(Path(row["image"]))
                                     if clipboard and (p == peer or (bridge and Path(row["image"]) == bridge)):
                                         actual = process_session(p)
                                         if actual is None:
@@ -368,7 +386,7 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                                 cursors.add(cursor)
                         record({"schemas": matches})
                         require(len(matches) == len(wanted) and dict(matches) == wanted, "missing or incompatible advertised tool schema")
-                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, side.split("-", 1)[0] == "published", clipboard)
+                    await cells(client, oracle, fixture, launched, record, facts, peer, child_env, attached, read_fields, implementation, clipboard)
                 if attached:
                     (oracle / "post-close.marker").touch()
                     after = await sample(oracle, attached.pid, (await sample(oracle, attached.pid))["sequence"])
@@ -381,17 +399,30 @@ async def run_cell(side, lifecycle, command, env, debugger, bridge, fixture, roo
                 raise
             finally:
                 await finish_cell(watcher, driver, existing, inventory, facts, output, label)
+    exit_record = {"peer": peer_cleanup,
+                   "attached": {"pid": attached.pid, "exitCode": attached.returncode} if attached else None}
+    if staged:
+        adapters = [row for row in inventory.values() if staged_provider_adapter(row["image"], debugger, root)]
+        require(len(adapters) == 1 and adapters[0].get("sha256") == sha256(debugger),
+                f"missing or changed staged stock adapter in {label}")
+        adapter = adapters[0]
+        try:
+            Path(adapter["image"]).parent.lstat()
+        except FileNotFoundError:
+            exit_record["attachedAdapter"] = {**adapter, "stageRemoved": True}
+        else:
+            raise ValueError(f"passive adapter stage survived in {label}")
     if integrated:
         require(exited_cleanly(peer_cleanup), f"{label} did not drain on MCP input EOF")
-        save(output / f"{label}-exit.json", {"peer": peer_cleanup,
-            "attached": {"pid": attached.pid, "exitCode": attached.returncode} if attached else None})
+        save(output / f"{label}-exit.json", exit_record)
     images = {Path(p["image"]) for p in inventory.values()}
-    require(debugger in images, f"missing stock adapter in {label}")
+    if not staged:
+        require(debugger in images, f"missing stock adapter in {label}")
     if bridge is None:
         require(not any(p.name.lower() == "flauibridge.exe" for p in images), f"unexpected bridge in {label}")
     elif expect_ui_helper:
         require(bridge in images, f"missing selected helper in {label}: {images}")
-    if side.split("-", 1)[0] == "native":
+    if implementation == "native":
         require(not any(p.name.lower().startswith(("python", "pypy")) for p in images), "native peer invoked Python")
     return {name: row["data"] for name, row in facts.items() if isinstance(row, dict) and "data" in row}
 
