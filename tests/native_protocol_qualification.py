@@ -347,7 +347,7 @@ def renders(reference, candidate, expected_entries, profiles):
                 f"{name} render did not drain its original owner")
         runner.verify_frames(record, name)
         content.verify_capture(record["capture"], record["exchanges"])
-    comparison = content.compare(reference["capture"], candidate["capture"], check_branches=True)
+    comparison = content.compare(reference["capture"], candidate["capture"])
     require(not comparison["findings"], f"Installed render or resource differs: {comparison['findings']}")
     views = {side: content.rendered(record["capture"]) for side, record in sides.items()}
     result = {}

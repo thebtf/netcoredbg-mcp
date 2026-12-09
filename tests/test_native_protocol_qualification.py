@@ -6,6 +6,7 @@ import pytest
 
 from . import native_protocol_qualification as qualification
 from .native_installed_pair import save
+from .test_native_protocol_content import NOTICE, capture_now
 
 
 @pytest.fixture
@@ -118,6 +119,30 @@ def test_uploaded_zip_needs_the_original_member_even_with_matching_outer_digest(
 
 def frame(direction, **message):
     return {"direction": direction, "text": json.dumps({"jsonrpc": "2.0", **message}) + "\n"}
+
+
+def test_paired_render_extracts_original_default_and_omitted_arguments(staged):
+    candidate, reference, _ = staged
+
+    def paired_render(entry, **options):
+        capture, wire = capture_now(**options)
+        exchanges = wire.exchanges
+        frames = [frame("sent", method="notifications/initialized")]
+        for exchange in exchanges:
+            frames.extend((frame("sent", **exchange["request"]), frame("received", **exchange["response"])))
+        return {"command": [str(entry)], "exchanges": exchanges, "frames": frames, "capture": capture,
+                "eof": {"natural": True, "forced": False, "exit_code": 0, "remaining_observed_processes": 0,
+                        "stdout_residue": ""}, "children": {"unnamedPids": []}}
+
+    profile = "prompt:investigate/app_type"
+    rows = qualification.renders(
+        paired_render(reference.executable), paired_render(candidate.executable, prefix=NOTICE),
+        {"reference": str(reference.executable), "candidate": str(candidate.executable)},
+        {profile: ("investigate", "app_type")},
+    )[profile]
+    assert rows["candidate"].keys() == rows["reference"].keys()
+    requests = [row["request"]["params"] for row in rows["candidate"].values()]
+    assert {"app_type" in (request.get("arguments") or {}) for request in requests} == {False, True}
 
 
 def roots_connection(*, released):
