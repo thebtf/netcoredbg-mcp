@@ -327,6 +327,8 @@ def replay_text(proof, before, *, primary):
     focused = proof.take(text.FOCUSED, {'keys': text.FOCUSED_TEXT})
     focused_state = proof.keyboard('focused-text')
     text.check_focused(focused, focus_state, focused_state, primary)
+    if primary:
+        text.check_batch_topology(focused_state)
     args = text.batch_arguments(primary, True)
     batch = proof.take(text.BATCH, args)
     text.check_batch_reply(batch, primary)

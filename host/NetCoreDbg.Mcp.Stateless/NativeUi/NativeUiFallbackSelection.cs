@@ -137,12 +137,40 @@ internal static class NativeUiFallbackSelection
         return unconfirmed ? FallbackMatch.Unconfirmed : FallbackMatch.Confirmed;
     }
 
-    internal static FallbackMatch MatchInRoot(FallbackMatch selector, FallbackMatch membership)
+    private enum BatchTraversal
     {
-        if (selector == FallbackMatch.Rejected || membership == FallbackMatch.Rejected)
-            return FallbackMatch.Rejected;
-        return selector == FallbackMatch.Confirmed && membership == FallbackMatch.Confirmed
-            ? FallbackMatch.Confirmed : FallbackMatch.Unconfirmed;
+        Foreign,
+        SameProcess,
+        UnknownProcess,
+    }
+
+    internal static (FallbackMatch Match, bool Descend) ObserveBatchCandidate<T>(T element, int selectedPid, long selectedRoot,
+        Func<T, int> readPid, Func<T, long> readNativeRoot, Func<T, FallbackMatch> readSelector,
+        Func<T, FallbackMatch> observeExactRoot)
+    {
+        var traversal = ClassifyBatchTraversal(element, selectedPid, selectedRoot, readPid, readNativeRoot);
+        if (traversal == BatchTraversal.Foreign)
+            return (FallbackMatch.Rejected, false);
+        if (traversal == BatchTraversal.UnknownProcess)
+            return (FallbackMatch.Unconfirmed, false);
+
+        var selector = readSelector(element);
+        if (selector == FallbackMatch.Rejected)
+            return (selector, true);
+        var root = observeExactRoot(element);
+        return (root == FallbackMatch.Confirmed ? selector : root, true);
+    }
+
+    private static BatchTraversal ClassifyBatchTraversal<T>(T element, int selectedPid, long selectedRoot,
+        Func<T, int> readPid, Func<T, long> readNativeRoot)
+    {
+        var pid = readPid(element);
+        if (pid == 0)
+            return BatchTraversal.UnknownProcess;
+        if (pid != selectedPid)
+            return BatchTraversal.Foreign;
+        var root = readNativeRoot(element);
+        return root != 0 && root != selectedRoot ? BatchTraversal.Foreign : BatchTraversal.SameProcess;
     }
 
     /// <summary>

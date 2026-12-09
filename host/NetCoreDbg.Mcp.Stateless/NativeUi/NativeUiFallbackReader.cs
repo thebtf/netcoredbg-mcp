@@ -657,6 +657,9 @@ internal static partial class NativeUiFallbackReader
         else
             context.EnqueueChildren(scope, pending);
 
+        FallbackMatch ObserveSelector(IUIAutomationElement element) => NativeUiFallbackSelection.Judge(automationId, name, controlType,
+            ReadMatchFacts(element, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
+        Func<IUIAutomationElement, FallbackMatch> readSelector = ObserveSelector;
         IUIAutomationElement? match = null;
         var confirmed = 0;
         var unconfirmed = 0;
@@ -666,14 +669,18 @@ internal static partial class NativeUiFallbackReader
             if (!context.Budget.TryTake())
                 throw new InvalidOperationException("The search exceeded the observation limit.");
 
-            if (context.Classify(current) == ElementScope.Foreign)
-                continue;
+            FallbackMatch candidate;
+            var descend = true;
+            if (observeRoot is not null)
+                (candidate, descend) = context.ObserveBatchCandidate(current, readSelector, observeRoot);
+            else
+            {
+                if (context.Classify(current) == ElementScope.Foreign)
+                    continue;
+                candidate = readSelector(current);
+            }
 
-            var selector = NativeUiFallbackSelection.Judge(automationId, name, controlType,
-                ReadMatchFacts(current, automationId, name, controlType, mode), visibleOnly: mode != SearchMode.RealizedFocus);
-            if (observeRoot is not null && selector != FallbackMatch.Rejected)
-                selector = NativeUiFallbackSelection.MatchInRoot(selector, observeRoot(current));
-            switch (selector)
+            switch (candidate)
             {
                 case FallbackMatch.Confirmed:
                     match ??= current;
@@ -686,7 +693,8 @@ internal static partial class NativeUiFallbackReader
                     break;
             }
 
-            context.EnqueueChildren(current, pending);
+            if (descend)
+                context.EnqueueChildren(current, pending);
         }
 
         return NativeUiFallbackSelection.Decide(confirmed, unconfirmed) switch
@@ -833,6 +841,14 @@ internal static partial class NativeUiFallbackReader
         private IUIAutomationCondition? _true;
 
         internal NodeBudget Budget { get; } = new(NativeUiFallbackDiscovery.MaximumNodes);
+
+        internal (FallbackMatch Match, bool Descend) ObserveBatchCandidate(IUIAutomationElement element,
+            Func<IUIAutomationElement, FallbackMatch> readSelector, Func<IUIAutomationElement, FallbackMatch> observeExactRoot) =>
+            NativeUiFallbackSelection.ObserveBatchCandidate(element, processId, rootHwnd.ToInt64(),
+                static item => TryReadInt(item, UiaProcessId, out var pid) ? pid : 0,
+                static item => TryReadInt(item, UiaNativeWindowHandle, out var handle) && handle != 0
+                    ? GetAncestor(new IntPtr(handle), GetAncestorRoot).ToInt64() : 0,
+                readSelector, observeExactRoot);
 
         /// <summary>
         /// Decides the boundary of the bound root for one element.

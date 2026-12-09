@@ -407,19 +407,27 @@ def test_held_receipt_rejects_effect_after_the_last_bracket(tmp_path, changed):
             qualification.stage_origin(tmp_path, stamp, 'held-primary')
 
 
-@pytest.mark.parametrize('primary', [True, False])
-@pytest.mark.parametrize('changed', [None, 'receiver', 'order', 'cadence'])
-def test_text_replay_rejects_wrong_signed_recipient_order_and_timing(primary, changed):
+@pytest.mark.parametrize(('primary', 'changed'), [
+    *((primary, effect) for primary in (True, False) for effect in (None, 'receiver', 'order', 'cadence')),
+    *[(True, topology) for topology in ('missing-topology', 'topology-error', 'nestedInPrimaryUia',
+                                       'separateNativeRoots', 'sameProcess', 'duplicateEditors', 'siblingEditors')],
+])
+def test_text_replay_requires_cross_window_duplicates_and_exact_signed_effects(primary, changed):
     consumer = qualification.text
     owned, foreign = neutral_receivers()
     first, second = 'ScopedKeysEditor', 'ScopedKeysNext'
     before = owned['keyboard'] | {'foreground': '510', 'nextText': '', 'focus': first}
+    if primary:
+        before['sibling'] = {'hwnd': '511', 'packets': [], 'topology': {
+            'nestedInPrimaryUia': True, 'separateNativeRoots': True, 'sameProcess': True,
+            'duplicateEditors': 2, 'siblingEditors': 1, 'ownedByPrimary': False,
+        }}
     state = before
     calls, rows = [], []
 
-    def witness(label):
+    def witness(label, keyboard=None):
         rows.append(bracket(label, len(calls) + 3, owned | {'seq': len(rows) + 1, 'appliedActions': ['snapshot-sample'],
-                                                          'rejections': [], 'keyboard': state}))
+                                                          'rejections': [], 'keyboard': state if keyboard is None else keyboard}))
 
     def call(tool, args, body):
         calls.append(frame_pair(len(calls) + 3, tool, args, body))
@@ -452,7 +460,17 @@ def test_text_replay_rejects_wrong_signed_recipient_order_and_timing(primary, ch
     call(consumer.FOCUSED, {'keys': '雪𐍈'}, {'sent': '雪𐍈', 'target': 'focused'} | ({'method': 'bridge'} if primary else {}))
     state = state | {'nextText': '雪𐍈', 'packets': state['packets'] + signed([(231, 0, False, down, 30) for down in [True, False] * 3],
                                                                         first if changed == 'receiver' else second)}
-    witness('focused-text')
+    pre_batch = state
+    if primary:
+        sibling = deepcopy(state['sibling'])
+        if changed == 'missing-topology':
+            del sibling['topology']
+        elif changed == 'topology-error':
+            sibling['topology']['error'] = 'UIA provider could not answer'
+        elif changed in sibling['topology']:
+            sibling['topology'][changed] = {'duplicateEditors': 1, 'siblingEditors': True}.get(changed, False)
+        pre_batch = state | {'sibling': sibling}
+    witness('focused-text', pre_batch)
     batch_args = {'automation_id': first, 'keys': ['{END}a', '', '{ENTER}', '{NUMPADENTER}', 'b']}
     batch_args |= {} if primary else {'delay_ms': 70}
     call(consumer.BATCH, batch_args, {'sent': True, 'count': 4, 'delay_ms': 50, 'method': 'bridge_batch'} if primary else
@@ -479,5 +497,7 @@ def test_text_replay_rejects_wrong_signed_recipient_order_and_timing(primary, ch
     if changed is None:
         assert qualification.replay_text(proof, before, primary=primary) == state
     else:
-        with pytest.raises(ValueError, match='wrong packet count|wrong keyboard transitions|batch delay'):
+        reason = ('wrong packet count|wrong keyboard transitions|batch delay'
+                  if changed in ('receiver', 'order', 'cadence') else 'same-ID editors across separate native roots')
+        with pytest.raises(ValueError, match=reason):
             qualification.replay_text(proof, before, primary=primary)

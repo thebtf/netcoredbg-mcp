@@ -93,6 +93,16 @@ def check_focused(reply, before, after, primary):
     return packets
 
 
+def check_batch_topology(before):
+    sibling = before.get('sibling')
+    topology = sibling.get('topology') if isinstance(sibling, dict) else None
+    require(isinstance(topology, dict) and 'error' not in topology and
+            all(topology.get(key) is True for key in ('nestedInPrimaryUia', 'separateNativeRoots', 'sameProcess')) and
+            all(type(topology.get(key)) is int and topology[key] == count
+                for key, count in (('duplicateEditors', 2), ('siblingEditors', 1))),
+            'primary pre-batch sample did not prove same-ID editors across separate native roots')
+
+
 def check_batch_reply(reply, primary):
     expected = {'sent': True, 'count': 4, 'delay_ms': 50, 'method': 'bridge_batch'} if primary else {
         'sent': True, 'count': 5, 'method': 'pywinauto_sequential'}
@@ -304,6 +314,8 @@ async def journey(wire, fixture, directory, decoy_directory, framework, side, *,
     focused_state = await observe('focused-text', lambda k: k['nextText'] == FOCUSED_TEXT)
     focused_packets = check_focused(sent, focus_state, focused_state, primary)
 
+    if qualification and primary:
+        check_batch_topology(focused_state)
     batch_args = batch_arguments(primary, qualification)
     batch = await call(wire, BATCH, batch_args)
     try:
