@@ -9,13 +9,13 @@ from . import native_debugger_qualification_foreign as foreign
 from . import native_protocol_active as active
 
 
-def capture(*, stale=False, source="/owned/active/Program.cs"):
+def capture(*, stale=False, source="/owned/active/Program.cs", frame_id=83):
     frames = {"a": [], "b": []}
     calls = {"a": {}, "b": {}}
     order = count(1)
     trace_line, resumed_line, line = 43, 44, 47
     stopped = {"state": "stopped", "debuggeePid": 321, "currentThreadId": 5,
-               "currentFrameId": 83, "stopReason": "breakpoint", "lastStopAt": 400}
+               "currentFrameId": frame_id, "stopReason": "breakpoint", "lastStopAt": 400}
     resumed = {**stopped, "lastStopAt": 401, "currentFrameId": 85}
 
     def exchange(client, label, method, params, result):
@@ -46,16 +46,16 @@ def capture(*, stale=False, source="/owned/active/Program.cs"):
     scope_error = "DAP client not running"
     state("a", "still-stopped", {**stopped, "currentFrameId": None})
     tool("a", "owner-stack", "get_call_stack", {"levels": 1}, state="stopped",
-         data={"frames": [{"source": source, "line": line, "id": 83}]})
+         data={"frames": [{"source": source, "line": line, "id": frame_id}]})
     state("a", "owner-read-before", stopped)
     tool("a", "owner-checkpoint", "output_checkpoint", {"name": checkpoint}, state="stopped",
          data={"status": "PASS", "checkpoint": checkpoint, "entry_count": 6, "byte_offset": 211})
-    tool("b", "foreign-scopes", "get_scopes", {"frame_id": 83}, state="idle", error=scope_error)
+    tool("b", "foreign-scopes", "get_scopes", {"frame_id": frame_id}, state="idle", error=scope_error)
     tool("b", "foreign-output", "output_assert_since", {"checkpoint": checkpoint}, state="idle",
          data={"status": "FAIL", "reason": "output checkpoint not found", "checkpoint": checkpoint})
     state("b", "foreign-read-after", {"state": "idle", "threads": []})
     state("a", "owner-read-after", stopped)
-    tool("a", "owner-scopes", "get_scopes", {"frame_id": 83}, state="stopped",
+    tool("a", "owner-scopes", "get_scopes", {"frame_id": frame_id}, state="stopped",
          data=[{"name": "Locals", "variablesReference": 1024}])
     tool("a", "owner-output", "output_assert_since", {"checkpoint": checkpoint}, state="stopped",
          data={"status": "PASS", "checkpoint": checkpoint, "searched_range": {"start_entry": 6, "start_byte": 211}})
@@ -112,15 +112,23 @@ def change_tool(frames, journey, client, label, change):
     change_original(frames, journey, client, label, "response", update)
 
 
-@pytest.mark.parametrize(("stale", "source"), [
-    (False, "/owned/active/Program.cs"),
-    (True, r"D:\owned\active\Program.cs"),
+@pytest.mark.parametrize(("stale", "source", "frame_id"), [
+    (False, "/owned/active/Program.cs", 83),
+    (True, r"D:\owned\active\Program.cs", 83),
+    (False, "/owned/active/Program.cs", 0),
+    (False, r"D:\owned\active\Program.cs", 0),
 ])
-def test_replay_distinguishes_empty_idle_delta_from_owner_rows(stale, source):
-    observed = asyncio.run(foreign.replay(*capture(stale=stale, source=source)))
+def test_replay_distinguishes_empty_idle_delta_from_owner_rows(stale, source, frame_id):
+    observed = asyncio.run(foreign.replay(*capture(stale=stale, source=source, frame_id=frame_id)))
     assert observed["ownerTraceRows"] == 1
     assert observed["scopeError"] == "DAP client not running"
     assert observed["resumedStop"]["lastStopAt"] > observed["stop"]["lastStopAt"]
+
+
+@pytest.mark.parametrize("frame_id", [-1, False])
+def test_replay_rejects_an_invalid_owner_frame_id(frame_id):
+    with pytest.raises(ValueError, match="frame did not name the fixture breakpoint"):
+        asyncio.run(foreign.replay(*capture(frame_id=frame_id)))
 
 
 def test_replay_rejects_an_empty_owner_delta():

@@ -47,10 +47,17 @@ async def observe(ask, fixture, live_stop):
         raise ValueError("a did not return one stopped frame")
     frame = frames[0]
     frame_id = frame.get("id")
-    require(type(frame_id) is int and frame_id > 0 and same_source(frame.get("source"), fixture["source"])
-            and frame.get("line") == fixture["breakpointLine"], "a's frame did not name the fixture breakpoint")
+    require(
+        type(frame_id) is int and frame_id >= 0
+        and same_source(frame.get("source"), fixture["source"])
+        and frame.get("line") == fixture["breakpointLine"],
+        "a's frame did not name the fixture breakpoint",
+    )
     before = live_stop(await state("a", "owner-read-before"))
-    require(before["currentFrameId"] == frame_id, "a's state did not select the issued frame")
+    selected = before["currentFrameId"]
+    require(
+        type(selected) is int and selected == frame_id, "a's state did not select the issued frame",
+    )
 
     created = await object_data("a", "owner-checkpoint", "output_checkpoint", {"name": CHECKPOINT})
     require(created.get("status") == "PASS" and created.get("checkpoint") == CHECKPOINT
