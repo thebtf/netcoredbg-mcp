@@ -130,22 +130,39 @@ def test_stop_treats_eof_without_the_original_reply_as_unknown():
 def test_stop_retains_the_correlated_cancellation_without_claiming_success():
     response = {"jsonrpc": "2.0", "id": 8, "error": {"code": 0, "message": "Request cancelled"}}
     tail = {"replied": {8: response}, "unknown": []}
-    assert controlled.stop_outcome(
-        tail, 8, {"releaseSent": False, "adapterGone": False, "childGone": False}
-    ) == {
+    sample = {"frame": 12, "releaseSent": False, "adapterGone": False, "childGone": False}
+    assert controlled.stop_outcome(tail, 8, sample, cancelled=10) == {
         "kind": "cancelled",
         "reply": response,
     }
+    with pytest.raises(ValueError, match="matching cancellation"):
+        controlled.stop_outcome(tail, 8, sample)
+    with pytest.raises(ValueError, match="matching cancellation"):
+        controlled.stop_outcome(tail, 8, sample, cancelled=13)
 
 
 @pytest.mark.parametrize("unsafe", ["releaseSent", "adapterGone", "childGone"])
 def test_stop_rejects_success_before_observed_release_and_retirement(unsafe):
     response = reply(8, data={"success": True}, state="idle")
     tail = {"replied": {8: response}, "unknown": []}
-    sample = {"releaseSent": True, "adapterGone": True, "childGone": True}
-    assert controlled.stop_outcome(tail, 8, sample)["kind"] == "success"
-    with pytest.raises(ValueError, match="before release or retirement"):
-        controlled.stop_outcome(tail, 8, {**sample, unsafe: False})
+    sample = {"frame": 12, "releaseSent": True, "adapterGone": True, "childGone": True}
+    assert controlled.stop_outcome(tail, 8, sample, cancelled=10)["kind"] == "success"
+    with pytest.raises(ValueError, match="before release or full incarnation retirement"):
+        controlled.stop_outcome(tail, 8, {**sample, unsafe: False}, cancelled=10)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"jsonrpc": "2.0", "id": 8, "error": {"code": -32603, "message": "Internal error"}},
+        reply(8, error="Stop failed", state="stopped"),
+    ],
+)
+def test_stop_rejects_an_unrelated_rpc_failure_or_tool_refusal(response):
+    tail = {"replied": {8: response}, "unknown": []}
+    sample = {"frame": 12, "releaseSent": True, "adapterGone": True, "childGone": True}
+    with pytest.raises(ValueError):
+        controlled.stop_outcome(tail, 8, sample, cancelled=10)
 
 
 def test_fixture_environment_uses_only_new_owned_control_paths(tmp_path):

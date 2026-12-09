@@ -70,7 +70,345 @@ def _exchange(frames, key, method, params, *, allow_unknown=False):
     return sent[0][0], received[0] if received else None
 
 
-def replay_originals(report, wires, journal, origin):
+EVENTS = (
+    "b-before",
+    "launch",
+    "old-generation-born",
+    "old-stack-request",
+    "evaluate-held",
+    "b-during",
+    "restart-transition",
+    "evaluate-release",
+    "evaluate-written",
+    "restart-disconnect-held",
+    "restart-release",
+    "evaluate-reply",
+    "restart-reply",
+    "fresh-generation-born",
+    "old-retired",
+    "fresh-stack-request",
+    "stop-request",
+    "stop-disconnect-held",
+    "stop-cancelled",
+    "stdin-close",
+    "held-through-eof",
+    "stop-release",
+    "receiver-eof",
+    "receiver-exit",
+    "stop-reply",
+    "owner-retired",
+    "b-after",
+)
+REQUIRED_EVENTS = tuple(name for name in EVENTS if name != "stop-reply")
+
+
+def _canonical(events) -> str:
+    data = json.dumps(events, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _request(frames, ident, name):
+    found = [
+        index
+        for index, (direction, message) in enumerate(frames)
+        if direction == "sent"
+        and message.get("id") == ident
+        and message.get("method") == "tools/call"
+        and message.get("params", {}).get("name") == name
+    ]
+    require(len(found) == 1, f"The original wire does not carry one {name} request {ident}")
+    return found[0]
+
+
+def _reply(frames, start, ident):
+    found = [
+        index
+        for index, (direction, message) in enumerate(frames)
+        if index > start
+        and direction == "received"
+        and message.get("id") == ident
+        and "method" not in message
+    ]
+    require(len(found) == 1, f"The original wire does not carry one reply {ident}")
+    return found[0]
+
+
+def _structured(message):
+    result = message.get("result")
+    require(isinstance(result, dict) and isinstance(result.get("structuredContent"), dict),
+            "A correlated reply carries no structured content")
+    return result["structuredContent"]
+
+
+def _generation_parties(journal, generation):
+    """The adapter and child the journal recorded for one generation, as births."""
+    segment = control.generations(journal)[generation]
+    parties = []
+    for row in segment:
+        if row.get("kind") in ("startup", "descendant"):
+            pid, ticks = row.get("processId"), row.get("processStartTimeUtcTicks")
+            require(type(pid) is int and pid > 0 and type(ticks) is int and ticks > 0,
+                    f"Generation {generation + 1} has no recorded PID and birth")
+            parties.append((pid, (ticks - control.TICKS_AT_UNIX_EPOCH) / 10_000))
+    require(len(parties) == 2, f"Generation {generation + 1} did not record two process births")
+    return parties
+
+
+def verify_timeline(stored, report, streams, journal):
+    """Rebuild the causal chain from its own locators, not from the report's summary."""
+    require(isinstance(stored, dict) and set(stored) == {"sha256", "events"},
+            "Malformed controlled timeline envelope")
+    events = stored["events"]
+    require(isinstance(events, list) and events, "The controlled timeline has no events")
+    require(_canonical(events) == stored["sha256"],
+            "The controlled timeline digest does not cover its own events")
+    for row in events:
+        require(isinstance(row, dict) and type(row.get("order")) is int
+                and isinstance(row.get("event"), str), "Malformed controlled timeline event")
+    require([row["order"] for row in events] == list(range(1, len(events) + 1)),
+            "The controlled timeline is not contiguous")
+    by = {}
+    for row in events:
+        require(row["event"] in EVENTS and row["event"] not in by,
+                f"Unknown or repeated controlled timeline event: {row['event']}")
+        by[row["event"]] = row
+    for name in REQUIRED_EVENTS:
+        require(name in by, f"The controlled timeline omits {name}")
+    require([row["event"] for row in events]
+            == [name for name in EVENTS if name in by],
+            "The controlled timeline events are not in causal order")
+
+    def at(name, direction):
+        locator = by[name].get("wire")
+        require(isinstance(locator, dict) and set(locator) == {"client", "frame"}
+                and type(locator["frame"]) is int and locator["client"] in streams,
+                f"{name} has no usable wire locator")
+        frames = streams[locator["client"]]
+        index = locator["frame"]
+        require(0 <= index < len(frames), f"{name} points outside its original wire")
+        actual, message = frames[index]
+        require(actual == direction, f"{name} is not anchored at a {direction} frame")
+        return index, message
+
+    def journaled(name, kind, command=None):
+        anchor = by[name].get("journal")
+        require(isinstance(anchor, dict)
+                and set(anchor) == {"generation", "row", "kind", "command", "sequence"},
+                f"{name} has no usable journal locator")
+        generations = control.generations(journal)
+        require(type(anchor["generation"]) is int
+                and 0 <= anchor["generation"] < len(generations),
+                f"{name} names a generation the journal does not have")
+        rows = generations[anchor["generation"]]
+        row = anchor["row"]
+        require(type(row) is int and 0 <= row < len(rows),
+                f"{name} points outside its controlled DAP generation")
+        record = rows[row]
+        require(record.get("kind") == kind and record.get("command") == command
+                and record.get("sequence") == anchor["sequence"],
+                f"{name} does not address its own journal record")
+        return anchor["generation"], row
+
+    journey = report["journey"]
+    old, fresh = journey["old"], journey["fresh"]
+    evaluation, restart = journey["evaluation"], journey["restart"]
+    stop = journey["stop"]
+
+    launch_index, launch = at("launch", "received")
+    launch_request = _request(streams["a"], launch.get("id"), "start_debug")
+    require(launch_index > launch_request, "The launch reply precedes its own request")
+    old_birth = journaled("old-generation-born", "startup")
+    fresh_birth = journaled("fresh-generation-born", "startup")
+    require(journaled("launch", "request", "launch")[0] == 0,
+            "The launch did not belong to the first generation")
+    require((old_birth[0], fresh_birth[0]) == (0, 1),
+            "The generations are not anchored in birth order")
+    require(by["old-generation-born"]["processes"]
+            == control.process_sample(old["processes"])
+            and by["fresh-generation-born"]["processes"]
+            == control.process_sample(fresh["processes"]),
+            "A timeline birth does not match its captured process incarnations")
+    old_incarnations = {
+        (row["pid"], row["birth"]) for row in by["old-generation-born"]["processes"].values()
+        if isinstance(row, dict)
+    }
+    fresh_incarnations = {
+        (row["pid"], row["birth"]) for row in by["fresh-generation-born"]["processes"].values()
+        if isinstance(row, dict)
+    }
+    require(len(old_incarnations) == len(fresh_incarnations) == 2
+            and not old_incarnations & fresh_incarnations,
+            "A controlled process incarnation was reused across generations")
+    for generation, captured in ((0, old_incarnations), (1, fresh_incarnations)):
+        known = dict(captured)
+        recorded = _generation_parties(journal, generation)
+        require(
+            {pid for pid, _ in recorded} == set(known)
+            and all(
+                abs(known[pid] * 1000 - birth_ms) <= control.BIRTH_TOLERANCE_MS
+                for pid, birth_ms in recorded
+            ),
+            f"The journal births of generation {generation + 1} "
+            "do not match the captured processes",
+        )
+
+    stack_index, stack = at("old-stack-request", "sent")
+    require(_request(streams["a"], stack["id"], "get_call_stack") == stack_index,
+            "The old stack request is not the recorded call")
+    old_stack_reply = _structured(streams["a"][_reply(streams["a"], stack_index, stack["id"])][1])
+    frames = old_stack_reply.get("data", {}).get("frames")
+    require(isinstance(frames, list) and frames and frames[0].get("id") == old["frame"],
+            "The old stack exchange did not issue the reported frame")
+    evaluate_index, evaluate_call = at("evaluate-held", "sent")
+    require(_request(streams["a"], evaluate_call.get("id"), "evaluate_expression")
+            == evaluate_index, "The held evaluate is not the recorded call")
+    require(evaluate_call["params"]["arguments"] == {
+        "expression": control.EXPRESSION, "frame_id": old["frame"]},
+        "The held evaluate did not address the old stopped frame")
+
+    transition_index, transition = at("restart-transition", "received")
+    require(_structured(transition).get("state") == "unknown",
+            "The restart transition was not witnessed by a state-unknown reply")
+    require(_reply(streams["a"], _request(streams["a"], transition.get("id"), "get_debug_state"),
+                   transition.get("id")) == transition_index,
+            "The restart transition reply is not the polled state reply")
+
+    require(by["evaluate-release"]["wire"]["frame"] == evaluation["releaseFrameCount"],
+            "The evaluation release mark differs from the recorded frame count")
+    journaled("evaluate-written", "evaluate-response-written")
+    require(journaled("restart-disconnect-held", "request", "disconnect")[0] == 0,
+            "The restart disconnect is not in the old generation")
+    require(by["restart-release"]["order"] > by["restart-disconnect-held"]["order"],
+            "The restart release preceded the held disconnect")
+
+    reply_index, evaluate_reply = at("evaluate-reply", "received")
+    require(evaluate_reply.get("id") == evaluation["requestId"]
+            and reply_index >= evaluation["releaseFrameCount"],
+            "The evaluation reply was not received after its release")
+    restart_index, restart_reply = at("restart-reply", "received")
+    require(restart_reply.get("id") == restart["requestId"]
+            and _structured(restart_reply).get("data", {}).get("success") is True
+            and restart_index >= evaluation["releaseFrameCount"],
+            "The restart reply was not a successful reply after its release")
+
+    retired = by["old-retired"]["processes"]
+    require(retired["adapterAlive"] is False and retired["childAlive"] is False
+            and {(retired["adapter"]["pid"], retired["adapter"]["birth"]),
+                 (retired["child"]["pid"], retired["child"]["birth"])} == old_incarnations,
+            "The old generation was not sampled as retired after restart")
+
+    fresh_stack_index, fresh_stack = at("fresh-stack-request", "sent")
+    require(_request(streams["a"], fresh_stack["id"], "get_call_stack") == fresh_stack_index,
+            "The fresh stack request is not the recorded call")
+    fresh_reply = _structured(
+        streams["a"][_reply(streams["a"], fresh_stack_index, fresh_stack["id"])][1]
+    )
+    fresh_frames = fresh_reply.get("data", {}).get("frames")
+    require(isinstance(fresh_frames, list) and fresh_frames
+            and fresh_frames[0].get("id") == fresh["frame"],
+            "The fresh stack exchange did not issue the reported frame")
+
+    stop_index, stop_call = at("stop-request", "sent")
+    require(_request(streams["a"], stop_call.get("id"), "stop_debug") == stop_index
+            and stop_call.get("id") == stop["requestId"], "The stop request is not the original")
+    require(journaled("stop-disconnect-held", "request", "disconnect")[0] == 1,
+            "The stop disconnect is not in the fresh generation")
+    cancel_index, cancel = at("stop-cancelled", "sent")
+    require(cancel.get("method") == "notifications/cancelled"
+            and cancel.get("params", {}).get("requestId") == stop["requestId"]
+            and cancel_index > stop_index, "The stop cancellation does not answer the stop request")
+    require(by["stdin-close"]["wire"]["frame"] >= cancel_index + 1
+            and by["stop-release"]["wire"]["frame"] >= by["stdin-close"]["wire"]["frame"],
+            "stdin closed before the cancellation was sent")
+    require(
+        by["stop-cancelled"]["order"]
+        < by["stdin-close"]["order"]
+        < by["held-through-eof"]["order"]
+        < by["stop-release"]["order"]
+        < by["receiver-eof"]["order"],
+        "The stop gates are not in cancellation, EOF, held barrier, release, EOF-read order",
+    )
+    held = by["held-through-eof"]["processes"]
+    require(held["adapterAlive"] is True and held["childAlive"] is True
+            and {(held["adapter"]["pid"], held["adapter"]["birth"]),
+                 (held["child"]["pid"], held["child"]["birth"])} == fresh_incarnations,
+            "The fresh generation was not held through stdin EOF")
+    require(by["stop-release"]["wire"]["frame"] == stop["releaseFrameCount"],
+            "The stop release mark differs from the recorded frame count")
+    require(by["receiver-eof"]["wire"]["frame"] == len(streams["a"]),
+            "The receiver EOF is not the end of the original wire")
+    require(by["receiver-exit"].get("exit_code") == stop["shimExitCode"] == 0,
+            "The receiver did not exit naturally with the recorded code")
+
+    reply_event = by.get("stop-reply")
+    if reply_event is None:
+        require(by["receiver-eof"].get("unknown") == [stop["requestId"]]
+                and not by["receiver-eof"].get("replied"),
+                "EOF did not retain the original stop as outstanding")
+        sample = None
+    else:
+        require(by["receiver-eof"].get("replied") == [stop["requestId"]]
+                and not by["receiver-eof"].get("unknown"),
+                "EOF did not retain exactly the original stop reply")
+        reply_at, stop_reply = at("stop-reply", "received")
+        require(stop_reply.get("id") == stop["requestId"], "The stop reply answers another request")
+        refused = json.dumps(stop_reply)
+        if "result" in stop_reply:
+            body = _structured(stop_reply)
+            recognized = body.get("data", {}).get("success") is True or (
+                body.get("error", "").casefold() == "request cancelled"
+                if isinstance(body.get("error"), str)
+                else False
+            )
+        else:
+            error = stop_reply.get("error")
+            body = None
+            recognized = isinstance(error, dict) and (
+                error.get("code") == -32800
+                or (
+                    isinstance(error.get("message"), str)
+                    and error["message"].casefold() == "request cancelled"
+                )
+            )
+        require(
+            recognized,
+            f"The stop reply is not a terminal success or cancellation: {refused}",
+        )
+        require(reply_event.get("kind") == stop["kind"],
+                "The stop-reply event does not declare the journey's stop kind")
+        processes = reply_event["processes"]
+        require({(processes["adapter"]["pid"], processes["adapter"]["birth"]),
+                 (processes["child"]["pid"], processes["child"]["birth"])}
+                == fresh_incarnations, "The stop reply sampled a foreign generation")
+        sample = {
+            "frame": reply_at,
+            "releaseSent": by["stop-release"]["order"] < reply_event["order"],
+            "adapterGone": processes["adapterAlive"] is False,
+            "childGone": processes["childAlive"] is False,
+        }
+        require(stop["replySample"] == sample,
+                "The report reply sample differs from the ordered timeline")
+    require(by["owner-retired"].get("exitCode") == 0
+            and by["owner-retired"]["order"] < by["b-after"]["order"]
+            and by["receiver-exit"]["order"] < by["owner-retired"]["order"],
+            "A's owner retirement was not recorded while B remained connected")
+    for name in ("b-before", "b-after"):
+        index, message = at(name, "received")
+        require("method" not in message and message.get("result") == {}
+                and message.get("id") is not None,
+                f"{name} is not a successful B reply")
+    return sample, {
+        "cancelled": cancel_index,
+        "stdinClosed": by["stdin-close"]["wire"]["frame"] == cancel_index + 1,
+        "release": by["stop-release"]["wire"]["frame"],
+        "receiverEof": by["receiver-eof"]["wire"]["frame"] == len(streams["a"]),
+        "releasedBeforeReply": (
+            reply_event is not None and by["stop-release"]["order"] < reply_event["order"]
+        ),
+    }
+
+
+def replay_originals(report, wires, journal, origin, timeline):
     require(
         origin["card"] == CARD and wires["endpoint"] == report["endpoint"],
         "Controlled evidence belongs to a different run",
@@ -114,6 +452,41 @@ def replay_originals(report, wires, journal, origin):
     )
 
     a, b = (_frames(wires["clients"][client]) for client in mux.CLIENTS)
+    require(
+        result.get("timeline") == timeline,
+        "The stored timeline differs from the journey that produced it",
+    )
+    witnessed = result.get("witnessed")
+    require(
+        isinstance(witnessed, list) and len(witnessed) == 6
+        and all(
+            isinstance(row, dict)
+            and row.get("role") in {
+                "old-adapter", "old-child", "fresh-adapter", "fresh-child", "shim-a", "shim-b"
+            }
+            and type(row.get("pid")) is int
+            and isinstance(row.get("birth"), int | float)
+            for row in witnessed
+        )
+        and len({row["role"] for row in witnessed}) == 6,
+        "The journey did not carry its six witnessed incarnations",
+    )
+    custody = {(row["pid"], row["birth"]) for row in witnessed if row["role"] != "shim-b"}
+    require(
+        all(
+            (row["pid"], row["birth"]) in custody
+            for row in report["processes"]
+            if any(row["pid"] == pid for pid, _ in custody) and row.get("birth") is not None
+        ),
+        "The final process snapshot reused a witnessed pid with another birth",
+    )
+    residue = set(cleanup["alive"]) | set(cleanup["unknown"])
+    require(
+        not {pid for pid, _ in custody} & residue,
+        "Cleanup reported a surviving witnessed incarnation as residue",
+    )
+    events, facts = verify_timeline(timeline, report, {"a": a, "b": b}, journal)
+    sample = events
     old, fresh = (result[key] for key in ("old", "fresh"))
     evaluation = result["evaluation"]
     restart = result["restart"]
@@ -201,19 +574,34 @@ def replay_originals(report, wires, journal, origin):
         and stop["receiverEof"] is True,
         "Missing original cancellation and stdin EOF before stop release",
     )
+    require(
+        facts["cancelled"] == cancelled[0]
+        and facts["release"] == stop["releaseFrameCount"]
+        and facts["stdinClosed"] is True
+        and facts["receiverEof"] is True,
+        "The timeline gates disagree with the report's stop marks",
+    )
     stop_id = stop["requestId"]
     recovered = {
         "replied": {stop_id: stop_reply[1]} if stop_reply else {},
         "unknown": [] if stop_reply else [stop_id],
     }
-    sample = stop["replySample"]
     require(
-        stop_reply is None or sample is not None and sample["frame"] == stop_reply[0],
+        (stop_reply is None) == (sample is None)
+        and (stop_reply is None or sample["frame"] == stop_reply[0]),
         "The stop reply sample belongs to a different frame",
     )
     require(
-        control.stop_outcome(recovered, stop_id, sample)["kind"] == stop["kind"],
+        control.stop_outcome(
+            recovered, stop_id, sample, cancelled=cancelled[0]
+        )["kind"] == stop["kind"],
         "The stop outcome did not replay",
+    )
+    require(
+        stop_reply is None
+        or stop["kind"] != "success"
+        or facts["releasedBeforeReply"] is True,
+        "A claimed terminal stop success did not follow its own release",
     )
     updates = {
         client: [
@@ -306,6 +694,7 @@ def capture(
             "adapterSha256": pair.sha256(lifecycle.controlled_adapter),
         },
     )
+    timeline = None
     try:
         result = asyncio.run(
             transport.capture(
@@ -313,12 +702,16 @@ def capture(
             )
         )
         pair.save(output / "result.json", result)
+        timeline = result["journey"]["timeline"]
+        pair.save(output / "timeline.json", timeline)
     finally:
         if fixture.journal.is_file():
             shutil.copyfile(fixture.journal, output / fixture.journal.name)
+    require(timeline is not None, "The controlled capture produced no timeline")
     return replay_originals(
         result,
         load(output / "wires.json"),
         adapter_transcript(output / fixture.journal.name),
         origin,
+        load(output / "timeline.json"),
     )

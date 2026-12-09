@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import sys
 from dataclasses import dataclass
@@ -82,7 +83,7 @@ def _records(rows, kind, command=None):
     ]
 
 
-def _generations(rows):
+def generations(rows):
     starts = [index for index, row in enumerate(rows) if row["kind"] == "startup"]
     require(
         not rows or (bool(starts) and starts[0] == 0), "Journal record before its startup birth"
@@ -128,16 +129,16 @@ def _disconnect(rows):
 
 
 def verify_transcript(rows, old_frame, fresh_frame):
-    generations = _generations(rows)
-    require(len(generations) == 2, "Expected exactly two generations")
-    old, fresh = generations
+    segments = generations(rows)
+    require(len(segments) == 2, "Expected exactly two generations")
+    old, fresh = segments
     births = [
         _birth(only_entry(segment, kind))
-        for segment in generations
+        for segment in segments
         for kind in ("startup", "descendant")
     ]
     require(len(set(births)) == 4, "The startup birth or descendant was reused across generations")
-    for segment in generations:
+    for segment in segments:
         launch = only_entry(segment, "request", "launch")
         stopped = only_entry(segment, "stopped-event")
         disconnect = _disconnect(segment)
@@ -211,11 +212,60 @@ def evaluation_outcome(reply, *, before_release):
     return "confirmed-value"
 
 
-def stop_outcome(tail, request_id, sample):
+def wire_mark(wire) -> int:
+    """The frame count a later event is anchored at on the receiver's own wire."""
+    return len(wire.frames)
+
+
+def event(name, *, wire=None, journal=None, **fields):
+    """One timeline event, anchored to the wire frame or journal row that witnesses it."""
+    return {"event": name, "wire": wire, "journal": journal, **fields}
+
+
+def ordered(events):
+    """Assign the contiguous observation order once every event is appended causally."""
+    return [{"order": index, **row} for index, row in enumerate(events, start=1)]
+
+
+def journal_anchor(generation, rows, row):
+    """One journal record as a generation and an index inside that generation."""
+    matches = [index for index, candidate in enumerate(rows) if candidate == row]
+    require(len(matches) == 1, "The anchored journal record is not unique in its generation")
+    return {
+        "generation": generation,
+        "row": matches[0],
+        "kind": row.get("kind"),
+        "command": row.get("command"),
+        "sequence": row.get("sequence"),
+    }
+
+
+def timeline_value(events) -> dict:
+    """Store one ordered timeline with the digest of its canonical bytes."""
+    data = json.dumps(events, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    return {"sha256": hashlib.sha256(data).hexdigest(), "events": events}
+
+
+def process_sample(incarnations, *, live_now=None):
+    return {
+        "adapter": {"pid": incarnations[0][0], "birth": incarnations[0][1]},
+        "child": {"pid": incarnations[1][0], "birth": incarnations[1][1]},
+        "adapterAlive": bool(live_now(incarnations[0])) if live_now else True,
+        "childAlive": bool(live_now(incarnations[1])) if live_now else True,
+    }
+
+
+def stop_outcome(tail, request_id, sample, *, cancelled=None):
+    """Only a confirmed terminal success or a recognized cancellation counts as stop success.
+
+    An EOF with the original stop still outstanding is retained as unknown; any other
+    refusal or RPC failure is rejected rather than credited as a stop.
+    """
     replied, unknown = tail["replied"], tail["unknown"]
     if not replied:
         require(
-            unknown == [request_id] and sample is None, "EOF did not account for the original stop"
+            unknown == [request_id] and sample is None,
+            "EOF neither accounted for the original stop nor reported an outstanding request",
         )
         return stop_overlap_reply([], request_id)
     require(
@@ -223,10 +273,18 @@ def stop_outcome(tail, request_id, sample):
         "EOF did not account for exactly one original stop reply",
     )
     result = stop_overlap_reply([replied[request_id]], request_id)
+    require(
+        result["kind"] in ("success", "cancelled"),
+        f"Stop ended as {result['kind']}, which does not qualify a terminal stop outcome",
+    )
+    require(
+        isinstance(cancelled, int) and cancelled < sample["frame"],
+        "The terminal stop reply does not follow the matching cancellation",
+    )
     if result["kind"] == "success":
         require(
             sample["releaseSent"] and sample["adapterGone"] and sample["childGone"],
-            "Stop claimed success before release or retirement",
+            "Stop claimed success before release or full incarnation retirement",
         )
     return result
 
@@ -235,9 +293,9 @@ async def _journal_record(control, generation, kind, command=None):
     try:
         async with asyncio.timeout(WAIT):
             while True:
-                generations = _generations(adapter_transcript(control.journal))
-                if len(generations) > generation:
-                    rows = generations[generation]
+                segments = generations(adapter_transcript(control.journal))
+                if len(segments) > generation:
+                    rows = segments[generation]
                     if _records(rows, kind, command):
                         return rows, only_entry(rows, kind, command)
                 await asyncio.sleep(POLL)
@@ -305,6 +363,7 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
     )
     a, b = wires["a"], wires["b"]
     require(a.process.pid != b.process.pid, "Mux clients share one shim process")
+    a_identity = identity(psutil.Process(a.process.pid))
     b_identity = identity(psutil.Process(b.process.pid))
 
     async def exchange(wire, method, params):
@@ -349,6 +408,7 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         return owned, observed["data"]
 
     async def stack():
+        mark = len(a.frames)
         body = require_tool_reply(await tool(a, "get_call_stack", {"levels": 1}))
         frames = body.get("data", {}).get("frames")
         require(
@@ -360,7 +420,7 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         )
         frame_id = frames[0].get("id")
         require(type(frame_id) is int and frame_id > 0, "Stopped frame has no ID")
-        return frame_id
+        return frame_id, mark
 
     for client, wire in wires.items():
         root = Path(markers[client]).parent
@@ -383,6 +443,7 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
     subscription = await exchange(a, "resources/subscribe", {"uri": STATE})
     require(subscription.get("result") == {}, "A did not open its own state subscription")
     b_before = await b_live()
+    timeline = [event("b-before", wire={"client": "b", "frame": len(b.frames) - 1})]
     upstreams = []
     for pid, born in sorted(descendants(daemon)):
         try:
@@ -407,11 +468,33 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
     require(
         launched.get("data", {}).get("success") is True, "A did not launch the controlled fixture"
     )
+    launch_rows = generations(adapter_transcript(control.journal))[0]
+    timeline.append(
+        event(
+            "launch",
+            wire={"client": "a", "frame": len(a.frames) - 1},
+            journal=journal_anchor(0, launch_rows, only_entry(launch_rows, "request", "launch")),
+        )
+    )
     old, old_state = await stopped(0)
-    old_frame = await stack()
+    old_rows = generations(adapter_transcript(control.journal))[0]
+    old_frame, old_stack_at = await stack()
+    timeline += [
+        event(
+            "old-generation-born",
+            journal=journal_anchor(0, old_rows, only_entry(old_rows, "startup")),
+            processes=process_sample(old),
+        ),
+        event(
+            "old-stack-request",
+            wire={"client": "a", "frame": old_stack_at},
+            frame=old_frame,
+        ),
+    ]
     evaluate_id = await begin_tool(
         a, "evaluate_expression", {"expression": EXPRESSION, "frame_id": old_frame}
     )
+    evaluate_at = len(a.frames) - 1
     old_rows, gated = await _journal_record(control, 0, "evaluate-response-gated")
     evaluated = only_entry(old_rows, "request", "evaluate")
     require(
@@ -419,12 +502,28 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         and _arguments(evaluated).get("frameId") == old_frame,
         "Wrong evaluate was held",
     )
+    timeline.append(
+        event(
+            "evaluate-held",
+            wire={"client": "a", "frame": evaluate_at},
+            journal=journal_anchor(0, old_rows, evaluated),
+        )
+    )
     b_during = await b_live()
+    timeline.append(event("b-during", wire={"client": "b", "frame": len(wires["b"].frames) - 1}))
     restart_id = await begin_tool(a, "restart_debug", {"rebuild": False})
     transition = await state_until(
         lambda body: body.get("state") == "unknown", "restart transition"
     )
-    old_rows = _generations(adapter_transcript(control.journal))[0]
+    timeline.append(
+        event(
+            "restart-transition",
+            wire={"client": "a", "frame": len(a.frames) - 1},
+            requestId=restart_id,
+            state=transition.get("state"),
+        )
+    )
+    old_rows = generations(adapter_transcript(control.journal))[0]
     before_release = {
         message.get("id")
         for frame in a.frames
@@ -439,18 +538,44 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
     )
     evaluate_release_at = len(a.frames)
     control.evaluate_release.touch(exist_ok=False)
+    timeline.append(
+        event("evaluate-release", wire={"client": "a", "frame": evaluate_release_at})
+    )
 
     # Restart closes inspection admission before waiting for the in-flight lease.
     # Keep disconnect held until the original adapter has actually written the answer.
-    await _journal_record(control, 0, "evaluate-response-written")
+    written_rows, written = await _journal_record(control, 0, "evaluate-response-written")
+    timeline.append(
+        event(
+            "evaluate-written",
+            wire={"client": "a", "frame": evaluate_release_at},
+            journal=journal_anchor(0, written_rows, written),
+        )
+    )
     old_rows, _ = await _journal_record(control, 0, "request", "disconnect")
-    _disconnect(old_rows)
+    restart_disconnect = _disconnect(old_rows)
     require(not _records(old_rows, "disconnect-response"), "Restart disconnect was not held")
+    timeline.append(
+        event(
+            "restart-disconnect-held",
+            wire={"client": "a", "frame": evaluate_release_at},
+            journal=journal_anchor(0, old_rows, restart_disconnect),
+        )
+    )
     control.graceful_release.touch(exist_ok=False)
+    timeline.append(
+        event("restart-release", wire={"client": "a", "frame": evaluate_release_at})
+    )
     evaluated = await a.response(evaluate_id)
     evaluate_kind = evaluation_outcome(evaluated, before_release=evaluate_id in before_release)
+    timeline.append(
+        event("evaluate-reply", wire={"client": "a", "frame": len(a.frames) - 1})
+    )
     restarted = require_tool_reply(await a.response(restart_id))
     require(restarted.get("data", {}).get("success") is True, "A did not complete its restart")
+    timeline.append(
+        event("restart-reply", wire={"client": "a", "frame": len(a.frames) - 1})
+    )
     await _gone(old)
     fresh, fresh_state = await stopped(1)
     require(
@@ -458,6 +583,21 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         and "currentFrameId" in fresh_state
         and fresh_state["currentFrameId"] is None,
         "Restart did not retire the old generation and its selected frame",
+    )
+    fresh_rows = generations(adapter_transcript(control.journal))[1]
+    timeline.append(
+        event(
+            "fresh-generation-born",
+            journal=journal_anchor(1, fresh_rows, only_entry(fresh_rows, "startup")),
+            processes=process_sample(fresh),
+        )
+    )
+    timeline.append(
+        event(
+            "old-retired",
+            wire={"client": "a", "frame": len(a.frames) - 1},
+            processes=process_sample(old, live_now=live),
+        )
     )
 
     # The fixture reuses raw DAP frame numbers. Probe the old handle before acquiring a new one.
@@ -468,7 +608,14 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         and stale.get("data") is None,
         "A did not reject the old frame without scope data",
     )
-    fresh_frame = await stack()
+    fresh_frame, fresh_stack_at = await stack()
+    timeline.append(
+        event(
+            "fresh-stack-request",
+            wire={"client": "a", "frame": fresh_stack_at},
+            frame=fresh_frame,
+        )
+    )
     scopes = require_tool_reply(await tool(a, "get_scopes", {"frame_id": fresh_frame})).get("data")
     require(
         isinstance(scopes, list)
@@ -482,13 +629,16 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         "A could not read scopes on the newly acquired frame",
     )
 
-    fresh_rows = _generations(adapter_transcript(control.journal))[1]
+    fresh_rows = generations(adapter_transcript(control.journal))[1]
     require(
         not _records(fresh_rows, "request", "disconnect"),
         "The new generation was already disconnecting before stop",
     )
     control.graceful_release.unlink()
     stop_id = await begin_tool(a, "stop_debug", {})
+    timeline.append(
+        event("stop-request", wire={"client": "a", "frame": len(a.frames) - 1}, requestId=stop_id)
+    )
     release_at = None
     reply_sample = None
 
@@ -506,12 +656,26 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
     reader = asyncio.create_task(a.through_eof(sample_reply))
     try:
         rows, _ = await _journal_record(control, 1, "request", "disconnect")
-        _disconnect(rows)
+        stop_disconnect = _disconnect(rows)
+        timeline.append(
+            event(
+                "stop-disconnect-held",
+                wire={"client": "a", "frame": len(a.frames) - 1},
+                journal=journal_anchor(1, rows, stop_disconnect),
+            )
+        )
         await a.send(method="notifications/cancelled", params={"requestId": stop_id})
+        cancelled = len(a.frames) - 1
+        timeline.append(
+            event("stop-cancelled", wire={"client": "a", "frame": cancelled}, requestId=stop_id)
+        )
         a.process.stdin.close()
         async with asyncio.timeout(WAIT):
             await a.process.stdin.wait_closed()
-        held = _generations(adapter_transcript(control.journal))[1]
+        timeline.append(
+            event("stdin-close", wire={"client": "a", "frame": len(a.frames)})
+        )
+        held = generations(adapter_transcript(control.journal))[1]
         sampled = [live(*process) is not None for process in fresh]
         require(
             not control.graceful_release.exists()
@@ -519,24 +683,70 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
             and all(sampled),
             "Fresh processes or disconnect did not stay held through stdin EOF",
         )
+        timeline.append(
+            event(
+                "held-through-eof",
+                wire={"client": "a", "frame": len(a.frames)},
+                processes=process_sample(fresh, live_now=live),
+            )
+        )
         release_at = len(a.frames)
         control.graceful_release.touch(exist_ok=False)
+        timeline.append(
+            event("stop-release", wire={"client": "a", "frame": release_at})
+        )
         tail = await reader
+        timeline.append(
+            event(
+                "receiver-eof",
+                wire={"client": "a", "frame": len(a.frames)},
+                replied=sorted(tail["replied"]),
+                unknown=tail["unknown"],
+            )
+        )
         exit_code = await asyncio.wait_for(a.process.wait(), EOF_TIMEOUT)
         require(exit_code == 0, "A did not exit naturally after stdin EOF")
+        timeline.append(event("receiver-exit", exit_code=exit_code))
     finally:
         if not reader.done():
             reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
 
-    stop = stop_outcome(tail, stop_id, reply_sample)
+    stop = stop_outcome(tail, stop_id, reply_sample, cancelled=cancelled)
+    if reply_sample is not None:
+        at_reply = process_sample(fresh)
+        at_reply["adapterAlive"] = not reply_sample["adapterGone"]
+        at_reply["childAlive"] = not reply_sample["childGone"]
+        timeline.append(
+            event(
+                "stop-reply",
+                wire={"client": "a", "frame": reply_sample["frame"]},
+                requestId=stop_id,
+                processes=at_reply,
+                kind=stop["kind"],
+            )
+        )
     await _gone(fresh)
+    require(
+        all(live(*process) is None for process in (*old, *fresh)),
+        "A witnessed adapter or child incarnation survived both retirements",
+    )
+    require(live(*a_identity) is None, "A's shim receiver stayed live after its exit")
+    timeline.append(
+        event("owner-retired", wire={"client": "a", "frame": len(a.frames)}, exitCode=exit_code)
+    )
     b_after = await b_live()
+    timeline.append(event("b-after", wire={"client": "b", "frame": len(wires["b"].frames) - 1}))
     require(
         control.journal.read_bytes().endswith(b"\n"), "Partial controlled adapter record after EOF"
     )
     journal = adapter_transcript(control.journal)
     sequences = verify_transcript(journal, old_frame, fresh_frame)
+    events = ordered(timeline)
+    require(
+        [row["order"] for row in events] == list(range(1, len(events) + 1)),
+        "The controlled timeline is not contiguous",
+    )
     return {
         "old": {"processes": old, "state": old_state, "frame": old_frame, "retired": True},
         "fresh": {"processes": fresh, "state": fresh_state, "frame": fresh_frame, "retired": True},
@@ -558,6 +768,18 @@ async def journey(wires, markers, daemon, *, control: Control, program: Path, na
         },
         "b": {"process": b_identity, "before": b_before, "during": b_during, "after": b_after},
         "sequences": sequences,
+        "timeline": timeline_value(events),
+        "witnessed": [
+            {"role": role, "pid": process[0], "birth": process[1]}
+            for role, process in (
+                ("old-adapter", old[0]),
+                ("old-child", old[1]),
+                ("fresh-adapter", fresh[0]),
+                ("fresh-child", fresh[1]),
+                ("shim-a", a_identity),
+                ("shim-b", b_identity),
+            )
+        ],
         "upstreams": upstreams,
         "subscriptionId": subscription["id"],
     }
