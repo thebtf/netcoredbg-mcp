@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from .native_held_modifier_consumer import replay
+from .native_held_modifier_consumer import check_decoy, replay
 from .native_window_discovery_consumer import MARKER_ID, MARKERS, ROOT_ID, TITLES, ObservationError
 
 
@@ -52,6 +52,19 @@ def decoy(label, request, seq):
                     'dropped': 0, 'lastSequence': 0, 'packets': []},
         'keyboard': {'hwnd': '54321', 'packets': []},
     }}
+
+
+def test_natural_decoy_activation_is_not_input_but_a_key_is_still_refused():
+    before = decoy('before', 7, 1)['observation']
+    after = decoy('after', 7, 2)['observation']
+    for row, focus in ((before, 1), (after, 2)):
+        row['events'] = {'activated': focus, 'focus': focus, 'key': 0, 'mouse': 0, 'invoke': 0}
+        row['childEvents'] = {'focus': 0, 'mouse': 0}
+    original = receiver(1, [], (), ())
+    check_decoy(before, after, original, natural_focus=True)
+    after['events']['key'] = 1
+    with pytest.raises(ObservationError, match='changed events'):
+        check_decoy(before, after, original, natural_focus=True)
 
 
 def tool_frames(held_after_release):

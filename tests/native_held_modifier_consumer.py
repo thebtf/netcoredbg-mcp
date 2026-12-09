@@ -149,8 +149,17 @@ def check_step(stage, before, after, identity, seq):
                 [packet['clientX'], packet['clientY']] == mapped['client'], 'button packet missed original Ctrl-held row')
 
 
-def check_decoy(first, last, owned):
-    require_fresh_pair((first['sampledSeq'], first), (last['sampledSeq'], last), state(owned, required=('main',)))
+def check_decoy(first, last, owned, *, natural_focus=False):
+    first_observed, last_observed = first, last
+    if natural_focus:
+        first_observed, last_observed = dict(first), dict(last)
+        for field, focus_events in (("events", {"activated", "focus"}), ("childEvents", {"focus"})):
+            before, after = first[field], last[field]
+            require(all(type(before.get(key)) is int and type(after.get(key)) is int and
+                        0 <= before[key] <= after[key] for key in focus_events), 'the decoy focus counters changed identity')
+            first_observed[field] = {key: count for key, count in before.items() if key not in focus_events}
+            last_observed[field] = {key: count for key, count in after.items() if key not in focus_events}
+    require_fresh_pair((first['sampledSeq'], first_observed), (last['sampledSeq'], last_observed), state(owned, required=('main',)))
     for row in (first, last):
         pointer = row['pointer']
         require((pointer['pid'], pointer['processStartTicks'], pointer['hwnd'], pointer['seq']) ==
@@ -347,8 +356,8 @@ async def retire_original(wire, directory, decoy_directory, original):
             'exitCommand': sequence, 'pressed': pressed(desktop), 'foreground': desktop.foreground(),
         }, next_request=wire.next_id)
     _, after = await decoy.bracket()
-    check_decoy(before, after, original)
     witness_log(decoy_directory, 'after-original-exit', after, next_request=wire.next_id)
+    check_decoy(before, after, original, natural_focus=True)
 
 
 def main():
