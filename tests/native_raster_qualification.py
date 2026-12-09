@@ -17,7 +17,7 @@ from .installed_reference_consumer import CLIENT, PROTOCOL, Wire, require
 from .native_physical_click_consumer import DesktopWitness, require_delivery, require_no_delivery
 from .native_raster_receipt import (
     ANNOTATION, CARD, CASES, CLICK, PAIRED_NEGATIVES, PLATFORM, SCREEN, RasterReplay, _check_stage,
-    live_secondary, placed_receiver,
+    PRIMARY_DISPLAY, core_display_key, live_secondary, placed_receiver,
 )
 from .native_target_binding_consumer import ACTION, bundle_processes, observation, require_runner, unbound_witness
 from .native_wpf_journey_consumer import envelope, foreground_observer, next_report, tool_call, window_geometry
@@ -65,9 +65,10 @@ class Observation:
 
     async def image(self, stage, tool, arguments, **witness):
         row, result = await self.call(stage, tool, arguments, **witness)
-        preview, text = result["content"]
-        require(not result.get("isError") and preview["type"] == "image" and text["type"] == "text",
+        content = result["content"]
+        require(not result.get("isError") and [block["type"] for block in content] == ["image", "text"],
                 f"{stage}: installed peer did not return a raster")
+        _, text = content
         meta = json.loads(text["text"])
         row["media"] = {}
         for role in ("hd", "raw", "crop"):
@@ -118,23 +119,25 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
             original, original_cover = first, cover
             placement = {}
             if display is not None:
-                left, top = (display["bounds"][axis] + 160 for axis in ("left", "top"))
+                left, top = ((192, 240) if reference else
+                             (display["bounds"]["left"] + 160, display["bounds"]["top"] + 160))
                 desktop.place(hwnd, target.pid, left, top, 0)
                 first, observed_geometry = await sample_placed(desktop, app, original, display, marked=True)
                 box = observed_geometry[0]
             else:
                 box = window_geometry(hwnd, cover_hwnd)[0][0]
-            desktop.place(cover_hwnd, cover["pid"], (box["left"] + box["right"]) // 2 - 5, box["top"], -1)
+            cover_left = box["left"] if reference else (box["left"] + box["right"]) // 2 - 5
+            desktop.place(cover_hwnd, cover["pid"], cover_left, box["top"], -1)
             if display is not None:
                 cover, cover_geometry = await sample_placed(desktop, cover_root, original_cover, display)
                 placement = {"originalWindow": original, "originalCover": original_cover,
-                             "secondaryDisplay": display, "coverGeometry": cover_geometry}
+                             core_display_key(reference): display, "coverGeometry": cover_geometry}
             geometry, covered = window_geometry(hwnd, cover_hwnd)
             actual = {"window": first, "geometry": geometry, "covered": covered}
             rows.append({"stage": "initial", **actual, "cover": cover, **placement})
             if display is not None:
                 require(placed_receiver(original, first, geometry, display, marked=True),
-                        "original marked fixture moved off the attested secondary")
+                        "original marked fixture moved off its attested display")
             require(covered, "NCD-036 BLOCKED: the owned witness did not cover the target center")
             if trace is not None:
                 observed = inventory(artifacts)
@@ -158,7 +161,8 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
                 await record.stop(target)
                 return
 
-            geometry_admission(geometry, first)
+            if not reference:
+                geometry_admission(geometry, first)
             stages = [
                 ("omitted-width", {}),
                 ("narrow", {"format": "webp", "max_width": 113}),
@@ -224,7 +228,7 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
                 require(current_geometry == geometry and dpi == geometry[2]
                         and placed_receiver(original, before, current_geometry, display, marked=True)
                         and placed_receiver(original_cover, foreign, cover_geometry, display),
-                        "annotation click did not retain both measured receivers on the attested secondary")
+                        "annotation click did not retain both measured receivers on its attested display")
                 overlay_case = stage == "same-bounds-different-receiver"
                 hits = {}
                 if not refused or overlay_case:
@@ -262,10 +266,12 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
             _, refreshed = await record.image("explicit-index", ANNOTATION, options, **actual)
             (fresh_mark,) = [item for item in refreshed["elements"] if item["automationId"] == ACTION]
             cover_origin = desktop.location(cover_hwnd)
+            clear_cover = ((cover_origin[0], display["bounds"]["top"]) if reference
+                           else (point["x"] + 35, cover_origin[1]))
             if not reference:
                 await click("explicit-stale-generation", dict(element_id=fresh_mark["id"], generation=index["generation"]),
                             "explicit-index", refused=True)
-                desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
+                desktop.place(cover_hwnd, cover["pid"], *clear_cover, -1)
                 overlay = app / "overlay.request"
                 overlay.touch()
                 try:
@@ -276,13 +282,13 @@ async def scenario(wire, process, fixture, adapter, root, output, artifacts, row
                     overlay.unlink()
                     desktop.place(cover_hwnd, cover["pid"], *cover_origin, -1)
                 await next_report(app, lambda row: row["annotationOverlay"] is None)
-            desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
+            desktop.place(cover_hwnd, cover["pid"], *clear_cover, -1)
             await click("click-explicit-generation", dict(element_id=fresh_mark["id"], generation=refreshed["generation"]), "explicit-index")
             desktop.place(cover_hwnd, cover["pid"], *cover_origin, -1)
             require(window_geometry(hwnd, cover_hwnd) == (geometry, True), "cover was not restored")
             _, published = await record.image("published-index", ANNOTATION, options, **actual)
             (published_mark,) = [item for item in published["elements"] if item["automationId"] == ACTION]
-            desktop.place(cover_hwnd, cover["pid"], point["x"] + 35, cover_origin[1], -1)
+            desktop.place(cover_hwnd, cover["pid"], *clear_cover, -1)
             await click("click-published-mark", {"element_id": published_mark["id"]}, "published-index")
             if not reference:
                 (app / "move-annotation.request").touch()
@@ -374,7 +380,8 @@ def capture_journeys(work, output, files, identity, display):
         directory = output / side / journey
         replay = RasterReplay(lambda name: (directory / name).read_bytes(), reference=side == "reference")
         if journey == "core":
-            require(replay.core_display() == display, "core did not use the attested secondary")
+            expected_display = PRIMARY_DISPLAY if side == "reference" else display
+            require(replay.core_display() == expected_display, "core did not use its attested display")
         replay.cleanup(expect_retained=journey not in ("affinity", "protected"))
         for stage in stages:
             _check_stage(replay, stage)
@@ -382,7 +389,7 @@ def capture_journeys(work, output, files, identity, display):
 
     both = CASES["AC-036-1"] + PAIRED_NEGATIVES
     asyncio.run(observe(files["reference"], files["frozenBridge"], adapter, fixture, work / "reference-core",
-                        output / "reference/core", identity, reference=True, display=display))
+                        output / "reference/core", identity, reference=True, display=PRIMARY_DISPLAY))
     confirm("reference", "core", both)
     asyncio.run(observe(native, bridge, adapter, fixture, work / "candidate-core", output / "candidate/core",
                         identity, display=display))

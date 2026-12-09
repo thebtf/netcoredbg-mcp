@@ -32,6 +32,7 @@ from .native_wpf_journey_consumer import ACTION, INITIAL, INVOKED, envelope, ver
 
 CARD = "NCD-036"
 PLATFORM = "windows-x64"
+PRIMARY_DISPLAY = {"bounds": {"left": 0, "top": 0, "right": 1024, "bottom": 768}, "dpi": 96}
 SCREEN = "ui_take_screenshot"
 ANNOTATION = "ui_take_annotated_screenshot"
 CLICK = "ui_click_annotated"
@@ -85,6 +86,10 @@ def _secondary(pair):
             and (left >= 1024 or right <= 0 or top >= 768 or bottom <= 0),
             "expected the distinct offset 3840x2160 secondary at 288 DPI")
     return {"bounds": dict(left=left, top=top, right=right, bottom=bottom), "dpi": dpi}
+
+
+def core_display_key(reference):
+    return "primaryDisplay" if reference else "secondaryDisplay"
 
 
 def contains(bounds, rectangle):
@@ -304,17 +309,21 @@ class RasterReplay:
 
     def core_display(self):
         initial = self.rows["initial"]
-        display = initial["secondaryDisplay"]
-        self.require_placed(initial, initial["window"], initial["cover"], initial["coverGeometry"])
-        return display
+        return self.require_placed(initial, initial["window"], initial["cover"], initial["coverGeometry"])
 
     def require_placed(self, initial, target, cover, cover_geometry):
-        display = initial["secondaryDisplay"]
-        require(display["dpi"] == 288 and initial["covered"] is True
+        display = initial.get(core_display_key(self.reference))
+        if self.reference:
+            require(display == PRIMARY_DISPLAY, "frozen wheel did not use the attested 96-DPI primary")
+        else:
+            require(isinstance(display, dict) and display.get("dpi") == 288,
+                    "native raster did not use the attested 288-DPI secondary")
+        require(initial["covered"] is True
                 and placed_receiver(initial["originalWindow"], target, initial["geometry"], display, marked=True)
                 and placed_receiver(initial["originalCover"], cover, cover_geometry, display)
                 and _origin(target)[0] != _origin(cover)[0] and target["pid"] != cover["pid"],
-                "core raster no longer shows both original receivers on the attested secondary")
+                "core raster no longer shows both original receivers on its attested display")
+        return display
 
     def click(self, stage, annotation_stage, *, non_unit_dpi=False):
         row, request, reply = self.call(stage, CLICK)
@@ -331,10 +340,11 @@ class RasterReplay:
         foreign_before, foreign_after = row["foreignBefore"], row["foreignAfter"]
         require(_origin(foreign_before) == _origin(foreign_after) != _origin(before), "decoy witness was substituted")
         placement = {}
-        if "secondaryDisplay" in self.initial:
-            self.require_placed(self.initial, before, foreign_before, row["coverGeometry"])
+        display_key = core_display_key(self.reference)
+        if display_key in self.initial:
+            display = self.require_placed(self.initial, before, foreign_before, row["coverGeometry"])
             self.require_placed(self.initial, after, foreign_after, row["coverGeometry"])
-            placement = {"secondaryDisplay": self.initial["secondaryDisplay"], "targetBounds": annotation["geometry"][0],
+            placement = {display_key: display, "targetBounds": annotation["geometry"][0],
                          "coverBounds": row["coverGeometry"][0], "clientOrigin": row["clientOrigin"]}
         require_no_delivery(foreign_before["pointer"], foreign_after["pointer"])
         require(foreign_before["invokeCount"] == foreign_after["invokeCount"] and
@@ -418,8 +428,9 @@ def _check_stage(replay, stage):
         if stage in PROFILE_CALLS[SCREEN]:
             require(row.get("covered", replay.initial.get("covered")) is True, "ordinary fixture was not independently covered")
         if stage == "omitted-width":
-            require(args == {} and record["media"]["preview"]["size"][0] == 1568,
-                    "oversized fixture did not exercise the literal default width")
+            expect_width = _dimensions(row["geometry"][0])[0] if replay.reference else 1568
+            require(args == {} and record["media"]["preview"]["size"][0] == expect_width,
+                    "omitted width did not preserve the reference size or cap the oversized native raster")
         if stage in ("narrow", "jpeg", "png"):
             codec = {"narrow": "webp", "jpeg": "jpeg", "png": "png"}[stage]
             require(args.get("format") == codec and "max_width" in args and not args.get("evidence"),
@@ -427,12 +438,18 @@ def _check_stage(replay, stage):
         if stage == "raw-with-null-crop":
             require("raw" in record["media"] and "crop" not in record["media"], "uncropped raw evidence was not observed")
         if stage == "raw-and-crop":
-            require("crop" in record["media"], "lossless physical crop not observed")
+            width, height = _dimensions(row["geometry"][0])
+            require("crop" in record["media"] and (args["crop_x"], args["crop_y"], args["crop_width"], args["crop_height"])
+                    == (width // 2 - 14, height // 2 - 9, 29, 19), "centered lossless physical crop not observed")
         if stage == "matched-geometry":
             require("raw" in record["media"], "strict match did not retain evidence")
             _strict_request(row, args, wrong=False)
         if preview_only:
             _strict_request(row, args, wrong=False, match=False)
+            width, height = _dimensions(row["geometry"][0])
+            require((args["expected_physical_width"], args["expected_physical_height"], args["crop_x"],
+                     args["crop_y"], args["crop_width"], args["crop_height"]) == (width + 19, height + 11, width, 0, 1, 1),
+                    "size-only mismatch did not leave an out-of-raster crop unapplied")
             require(row["filesBefore"] == row["filesAfter"], "size mismatch changed retained files")
         return record
     tool = (ANNOTATION if stage == "stale-root" else CLICK if stage in
@@ -664,7 +681,8 @@ def _replay_journeys(output, header, stamp, bridge_hash, display):
             else:
                 require(summary["wheelSha256"] == DIGEST, f"{prefix}: reference is not the pinned wheel")
             if "click-explicit-generation" in stages:
-                require(replay.core_display() == display, f"{prefix}: placement differs from the active attestation")
+                expected_display = PRIMARY_DISPLAY if side == "reference" else display
+                require(replay.core_display() == expected_display, f"{prefix}: placement differs from the active attestation")
             cleanup = replay.cleanup(expect_retained=any(stage not in ("unknown-affinity", "protected-affinity") for stage in stages))
             for stage in stages:
                 require(stage not in observed, f"duplicate {side} case: {stage}")
@@ -676,6 +694,10 @@ def _replay_journeys(output, header, stamp, bridge_hash, display):
         actual = peers["candidate"][stage]["request"]["params"]["arguments"]
         reference = peers["reference"][stage]["request"]["params"]["arguments"]
         local_fields = {"expected_hwnd", "element_id", "generation"}
+        if stage in ("wrong-hwnd", "matched-geometry", "size-only-mismatch-outside-crop"):
+            local_fields.update(("expected_physical_width", "expected_physical_height"))
+        if stage in ("raw-and-crop", "size-only-mismatch-outside-crop"):
+            local_fields.update(("crop_x", "crop_y"))
         require(actual.keys() == reference.keys() and all(actual[k] == reference[k] for k in actual.keys() - local_fields),
                 f"{stage}: compared different public options")
     return peers

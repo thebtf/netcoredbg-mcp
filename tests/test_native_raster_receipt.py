@@ -20,7 +20,7 @@ ARCHIVES = Path(os.environ["NCD036_RETAINED_RUNS"]) if "NCD036_RETAINED_RUNS" in
 
 @unittest.skipUnless(ARCHIVES, "retained NCD-036 diagnostic archive directory not supplied")
 class OriginalRasterReplayTests(unittest.TestCase):
-    def original(self, run, artifact, digest, media=None, *, transform=None):
+    def original(self, run, artifact, digest, media=None, *, transform=None, prefix="", reference=False):
         assert ARCHIVES is not None
         path = ARCHIVES / f"{run}-1" / f"{artifact}.zip"
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
@@ -29,10 +29,27 @@ class OriginalRasterReplayTests(unittest.TestCase):
         self.assertIsNone(archive.testzip())
 
         def read(name):
-            data = archive.read(name)
+            data = archive.read(prefix + name)
             return transform(name, data) if transform else data
 
-        return RasterReplay(read, archived_media=media)
+        return RasterReplay(read, archived_media=media, reference=reference)
+
+    def test_original_virtualized_wheel_cannot_qualify_physical_geometry(self):
+        replay = self.original("48203406387", "16237129444", "2d222f94e2814b07aca4a8fd20ad0a1fc21f1f890087121c7f65c1c6af58faf6",
+                               prefix="evidence/reference/core/", reference=True)
+        _, _, reply = replay.call("raw-with-null-crop", SCREEN)
+        meta = json.loads(reply["result"]["content"][-1]["text"])
+        self.assertEqual((meta["raw_width"], meta["raw_height"]), (640, 420))
+        physical, _, dpi = replay.initial["geometry"]
+        self.assertEqual((physical["right"] - physical["left"], physical["bottom"] - physical["top"], dpi),
+                         (1920, 1260, 288))
+        refusal = replay.refusal("raw-and-crop", SCREEN)
+        args = refusal["request"]["params"]["arguments"]
+        self.assertEqual(tuple(args[k] for k in ("crop_x", "crop_y", "crop_width", "crop_height")), (946, 621, 29, 19))
+        self.assertIn("within image bounds", refusal["error"])
+        self.assertNotIn("media", refusal)
+        with self.assertRaisesRegex(ValueError, "96-DPI primary"):
+            replay.core_display()
 
     def test_original_plain_formats_include_independently_decoded_jpeg_and_png(self):
         replay = self.original("47770633279", "16038680528", "d570397b97a104e7661e08cccebf306010c50e80525a3b0de3c76b325cd8fe98")
@@ -422,11 +439,25 @@ class HostedRasterAdmissionTests(unittest.TestCase):
                    "secondaryDisplay": display, "originalWindow": original, "originalCover": foreign,
                    "coverGeometry": cover_geometry}
 
-        def replay_initial(row):
+        def replay_initial(row, *, reference=False):
             members = {"captures.json": json.dumps([row]).encode(), "frames.json": b"[]"}
-            return RasterReplay(members.__getitem__).core_display()
+            return RasterReplay(members.__getitem__, reference=reference).core_display()
 
         self.assertEqual(replay_initial(initial), display)
+        with self.assertRaisesRegex(ValueError, "96-DPI primary"):
+            replay_initial(initial, reference=True)
+        primary_display = {"bounds": {"left": 0, "top": 0, "right": 1024, "bottom": 768}, "dpi": 96}
+        primary_bounds = {"left": 192, "top": 240, "right": 832, "bottom": 660}
+        primary_geo = (primary_bounds, {}, 96)
+        primary_btn = {"left": 402, "top": 548, "right": 622, "bottom": 582}
+        primary_target = {**original, "annotationGeometry": {"button": primary_btn}}
+        primary_cover = dict(foreign, pointer={**foreign, "dpi": 96})
+        primary_row = dict(initial, window=primary_target, cover=primary_cover, coverGeometry=primary_geo,
+                           geometry=primary_geo, primaryDisplay=primary_display)
+        del primary_row["secondaryDisplay"]
+        self.assertEqual(replay_initial(primary_row, reference=True), primary_display)
+        with self.assertRaisesRegex(ValueError, "288-DPI secondary"):
+            replay_initial(primary_row)
         for invalid in (dict(initial, cover=moved, originalCover=original),
                         dict(initial, coverGeometry=(dict(cover_geometry[0], right=2), {}, 288))):
             with self.subTest(cover=invalid["coverGeometry"]), self.assertRaises((AssertionError, ValueError)):
