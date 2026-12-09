@@ -19,6 +19,7 @@ from .native_window_discovery_consumer import (
 )
 
 SCOPE = 'owned-held-modifiers'
+RETIREMENT = 'owned-held-modifiers-retire'
 HOLD, GET, CLICK, RELEASE = TOOLS = ('ui_hold_modifiers', 'ui_get_held_modifiers', 'ui_click_at', 'ui_release_modifiers')
 SCENE = 'NATIVE_DISCOVERY_HELD_MODIFIERS'
 PROFILE = {SCENE: '1'}
@@ -57,14 +58,14 @@ class SelectionOracle(Oracle):
     commands = (SAMPLE,)
 
 
-def hosted():
+def hosted(scope=SCOPE):
     from .native_target_binding_consumer import require_runner
 
     source = os.environ.get('GITHUB_SHA', '')
     require_runner(source)
     require(re.fullmatch('[0-9a-f]{40}', source) and os.environ.get('RUNNER_OS') == 'Windows' and
             os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and
-            os.environ.get('PARITY_CARD') == 'NCD-032' and os.environ.get('PARITY_MODE') == SCOPE,
+            os.environ.get('PARITY_CARD') == 'NCD-032' and os.environ.get('PARITY_MODE') == scope,
             'wrong hosted held-modifier scope')
     return source
 
@@ -281,11 +282,70 @@ def replay(frames, fixture_journal, decoy_journal, processes):
             'selected': before['fixture']['heldSelection']['selected'], 'requests': origins}
 
 
+async def terminal_hold(wire, fixture, directory, decoy_directory, framework, side):
+    hosted(RETIREMENT)
+    require(framework == 'wpf' and side == 'candidate' and directory != decoy_directory, 'wrong hosted retirement cell')
+    oracle = SelectionOracle(directory)
+    start = await call(wire, 'start_debug', {'program': str(fixture), 'cwd': str(fixture.parent), 'env': {
+        **PROFILE, 'NATIVE_DISCOVERY_ORACLE_DIR': str(directory),
+    }, 'pre_build': False, 'stop_at_entry': False, 'stealth_mode': False})
+    require(not start.error and start.body.get('success') is True, 'could not start the owned receiver')
+    bound = await wait_for_phase(oracle, 'main', required=('main',), next_request=wire.next_id)
+    owner = await call(wire, 'get_debug_state')
+    require(not owner.error and owner.body.get('debuggeePid') == bound['pid'], 'wrong original receiver')
+    check_setup(await call(wire, 'ui_find_element', LIST))
+    with DesktopWitness() as desktop:
+        hwnd = int(bound['windows']['main']['hwnd'])
+        require(desktop.foreground() == hwnd and desktop.owner(hwnd) == bound['pid'] and not pressed(desktop),
+                'the original is not the sole admitted key recipient')
+        held = await call(wire, HOLD, {'modifiers': ['ctrl']})
+        check_reply(STAGES[0], held, {})
+        await oracle.settled(SAMPLE, required=('main',), next_request=wire.next_id)
+        original = read_observation(directory)
+        require(receiver_id(original) == (bound['pid'], bound['started'], str(hwnd)) and
+                transitions(original['keyboard']['packets'], str(hwnd)) == [(0x11, 0x1D, False, True)] and
+                pressed(desktop) == list(CTRL), 'the original did not receive exactly one Ctrl down')
+    record = Recorder(framework, side, 'primary')
+    record.record('terminal-modifier-hold', 'The original held Ctrl before it exited', {}, [held])
+    return record
+
+
+async def retire_original(wire, directory, decoy_directory, original):
+    import psutil
+
+    decoy = DecoyOracle(decoy_directory)
+    _, before = await decoy.bracket()
+    pid, birth, handle = receiver_id(original)
+    require(before['pid'] != pid, 'the independent decoy was substituted')
+    witness_log(decoy_directory, 'before-original-exit', before, next_request=wire.next_id)
+    process = psutil.Process(pid)
+    ticks = int(birth) - 621355968000000000
+    started = process.create_time()
+    require(abs(round(started * 10_000_000) - ticks) <= math.ceil(2 * math.ulp(started) * 10_000_000),
+            'refusing to close an unverified process lifetime')
+    oracle = Oracle(directory)
+    oracle.sequence = original['seq']
+    sequence = oracle.send('exit')
+    code = await asyncio.to_thread(process.wait, timeout=10)
+    with DesktopWitness() as desktop:
+        require(code == 0 and desktop.owner(int(handle)) != pid and desktop.foreground() != int(handle),
+                'the original receiver did not naturally exit before stop_debug')
+        witness_log(directory, 'original-exited-before-stop', {
+            'pid': pid, 'processStartTicks': birth, 'handle': handle, 'exitCode': code,
+            'exitCommand': sequence, 'pressed': pressed(desktop), 'foreground': desktop.foreground(),
+        }, next_request=wire.next_id)
+    _, after = await decoy.bracket()
+    check_decoy(before, after, original)
+    witness_log(decoy_directory, 'after-original-exit', after, next_request=wire.next_id)
+
+
 def main():
     from .native_replacement_verify import load, save, sha256
     from .native_window_discovery_runner import capture_side, fixture_runtime, unpack
 
-    source = hosted()
+    scope = os.environ.get('PARITY_MODE', SCOPE)
+    require(scope in (SCOPE, RETIREMENT), 'unknown held modifier scope')
+    source = hosted(scope)
     with DesktopWitness() as desktop:
         require(not pressed(desktop), 'a checked key or button is already held; no input issued')
     env = os.environ
@@ -300,10 +360,10 @@ def main():
     ))
     require(all(path.is_file() and path.is_relative_to(scratch) for path in (adapter, fixture, package)),
             'unowned installed inputs')
-    output, root = scratch / 'read-diagnostic', scratch / SCOPE
+    output, root = scratch / 'read-diagnostic', scratch / scope
     output.mkdir()
     root.mkdir()
-    stamp = {'card': 'NCD-032', 'scope': SCOPE, 'sourceSha': source, 'runId': run, 'attempt': attempt,
+    stamp = {'card': 'NCD-032', 'scope': scope, 'sourceSha': source, 'runId': run, 'attempt': attempt,
              'jobId': int(env['PARITY_JOB_ID']), 'runnerImage': env['PARITY_RUNNER_IMAGE'],
              'productStatus': 'NOT_QUALIFIED', 'packageSha256': sha256(package),
              'stockDebuggerSha256': sha256(adapter), 'fixtureSha256': sha256(fixture)}
@@ -316,9 +376,25 @@ def main():
         require(bridge.is_file() and dotnet is not None, 'missing installed bridge or fixture runtime')
         stamp.update(hostSha256=sha256(host), bridgeSha256=sha256(bridge))
         runtime = fixture_runtime(Path(dotnet).resolve(strict=True), root / 'fixture-runtime')
+        async def after_retirement(wire, _observations):
+            directory = root / 'run' / 'decoy'
+            decoy = DecoyOracle(directory, sequence=2)
+            _, after = await decoy.bracket()
+            prior = json.loads((directory / 'witnesses.jsonl').read_text(encoding='utf-8').splitlines()[-1])
+            fixture_log = root / 'run' / 'fixture' / 'witnesses.jsonl'
+            original = json.loads(fixture_log.read_text(encoding='utf-8').splitlines()[0])['observation']
+            check_decoy(prior['observation'], after, original)
+            witness_log(directory, 'after-stop', after, next_request=wire.next_id)
+
+        terminal = scope == RETIREMENT
         asyncio.run(capture_side('candidate', 'wpf', (fixture, host, bridge, adapter, runtime),
-                                 root / 'run', output, {}, journey=journey, tools=(*TOOLS, 'ui_find_element'),
-                                 decoy_environment=PROFILE, configured_bridge=True))
+                                 root / 'run', output, {}, journey=terminal_hold if terminal else journey,
+                                 tools=(*TOOLS, 'ui_find_element'), decoy_environment=PROFILE, configured_bridge=True,
+                                 before_stop=retire_original if terminal else None,
+                                 after_stop=after_retirement if terminal else None))
+        if terminal:
+            save(output / 'summary.json', {**stamp, 'observed': 'original exited before one successful stop; decoy unchanged'})
+            return
         journals = [list(map(json.loads, Path(f'{prefix}-{kind}-witnesses.jsonl').read_text(
                         encoding='utf-8').splitlines())) for kind in ('fixture', 'decoy')]
         observed = replay(load(Path(f'{prefix}-wire.json')), *journals, load(Path(f'{prefix}-processes.json')))
