@@ -1,0 +1,243 @@
+"""Stage, capture and publish the single installed Windows NCD-006 qualification."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+from zipfile import ZipFile
+
+from . import native_installed_pair as pair
+from . import native_ui_qualification_receipt as evidence
+from .installed_python_reference import WHEEL, fetch_wheel, install_reference, run
+from .native_replacement_verify import frozen, load, require, save, sha256
+from .native_ui_qualification_pair import admitted_run, attachment_identity, prepared_pair, staged_file
+from .native_window_discovery_runner import fixture_runtime
+
+FIXTURES = {
+    "wpf": "ProviderAttachFixture/ProviderAttachFixture.dll",
+    "provider": "ProviderAttachFixture/ProviderAttachFixture.dll",
+    "winforms": "SmokeTestApp/SmokeTestApp.dll",
+    "avalonia": "AvaloniaSmokeApp/AvaloniaSmokeApp.dll",
+    "winforms10": "WinFormsSelectionTen/SmokeTestApp.dll",
+    "calibration": "WpfSmokeApp/WpfSmokeApp.dll",
+}
+TEXT_REFERENCE = "text-reference.json"
+PENDING = "ui-qualification-pending.json"
+CONTROLLED = "controlled/TypedBitBltFallbackBridgeHost.exe"
+RUNTIME10 = "fixture-runtime-10/dotnet.exe"
+
+
+def stage_text_reference(checkout: Path, scratch: Path) -> dict:
+    from .native_ui_text_clipboard_qualification import MAINTAINED
+
+    work = scratch / "text-reference"
+    work.mkdir()
+    archive, source, dist = (work / name for name in ("source.zip", "source", "dist"))
+    run(
+        "git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=zip",
+        f"--output={archive}", MAINTAINED, "--", "bridge", "src", "pyproject.toml", "uv.lock",
+        "scripts", "tools", "README.md", "LICENSE", cwd=checkout,
+    )
+    with ZipFile(archive) as package:
+        package.extractall(source)
+    run("uv", "build", "--wheel", "--out-dir", dist, cwd=source)
+    wheel, = dist.glob("*.whl")
+    requirements = work / "dependencies.txt"
+    run(
+        "uv", "export", "--frozen", "--no-dev", "--no-emit-project", "--output-file",
+        requirements, cwd=source,
+    )
+    _, entry = install_reference(work / "installed", wheel, requirements)
+    bridge_dir = work / "bridge"
+    run(
+        "dotnet", "publish", source / "bridge/FlaUIBridge.csproj", "-c", "Release", "-o", bridge_dir,
+        cwd=checkout, timeout=180,
+    )
+    result = {"sourceSha": MAINTAINED}
+    for key, path in (("wheel", wheel), ("entry", entry), ("bridge", bridge_dir / "FlaUIBridge.exe")):
+        file = staged_file(path, scratch, f"maintained text {key}")
+        result[key], result[f"{key}Sha256"] = str(file), sha256(file)
+    return result
+
+
+def catalog_owners() -> dict:
+    from .native_grid_qualification import TOOLS as grid
+    from .native_keyboard_qualification import TOOLS as keyboard
+    from .native_monitor_receipt import TOOLS as monitor
+    from .native_pointer_qualification_replay import TOOLS as pointer
+    from .native_provider_reads_consumer import TOOLS as provider
+    from .native_raster_receipt import PROFILE_CALLS as raster
+    from .native_ui_text_clipboard_qualification import TOOLS as clipboard
+    from .native_window_discovery_receipt import TOOLS as discovery
+    from .native_window_life_qualification import TOOLS as window
+
+    families = {
+        "window-life": window, "discovery": discovery, "provider": provider,
+        "keyboard": keyboard, "clipboard": clipboard, "grid-dialog": grid,
+        "monitor": monitor, "pointer": pointer, "raster": raster,
+    }
+    owners = {}
+    for family, tools in families.items():
+        for tool in tools:
+            require(tool not in owners, f"Multiple qualification owners for {tool}")
+            owners[tool] = family
+    released = {tool for tool in frozen("catalog")["catalog"]["tools"] if tool.startswith("ui_")}
+    require(owners.keys() == released, "The nine qualification families do not own the frozen UI catalog")
+    return owners
+
+
+def stage(checkout: Path, boundary: dict) -> None:
+    catalog_owners()
+    scratch = boundary["scratch"]
+    fetch_wheel(scratch)
+    installed = pair.dotnet_host()
+    require(installed is not None, "The selection-removal fixture needs the hosted .NET 10 runtime")
+    runtime = fixture_runtime(installed, scratch / "fixture-runtime-10", major=10)
+    require(runtime == scratch / RUNTIME10, "Unexpected staged .NET 10 runtime")
+    save(scratch / TEXT_REFERENCE, stage_text_reference(checkout, scratch))
+
+
+def add_family(groups: dict, root: Path, output: Path, rows: dict) -> None:
+    require(root.is_dir() and root != output and root.is_relative_to(output), "Invalid family root")
+    require(bool(rows), f"{root.name} returned no replayed rows")
+    locator = root.relative_to(output).as_posix()
+    for tool, records in rows.items():
+        require(tool.startswith("ui_") and tool not in groups, f"Wrong or duplicate owner for {tool}")
+        require(bool(records), f"No paired originals for {tool}")
+        require(all(
+            row.get("status") == "PRODUCT_WORKS"
+            and (row["id"] == f"tool:{tool}" or row["id"].startswith(f"tool:{tool}/"))
+            for row in records
+        ), f"Unproved or misplaced profile for {tool}")
+        groups[tool] = [{**row, "evidenceRoot": locator} for row in records]
+
+
+def capture_families(prepared, debugger: Path, output: Path) -> dict:
+    from . import native_grid_qualification as grid
+    from . import native_pointer_qualification as pointer
+    from . import native_provider_qualification_matrix as provider
+    from . import native_raster_qualification as raster
+    from . import native_keyboard_qualification as keyboard
+    from . import native_ui_monitor_qualification as monitor
+    from . import native_ui_qualification_composed as composed
+    from . import native_ui_qualification_display as display_controller
+    from . import native_ui_text_clipboard_qualification as text
+    from . import native_window_discovery_runner as discovery
+    from . import native_window_life_qualification as window
+
+    scratch = prepared.scratch
+    owners = catalog_owners()
+    groups = {}
+
+    def keep(root, rows):
+        expected = {tool for tool, family in owners.items() if family == root.name}
+        require(rows.keys() == expected, f"Missing or unexpected tool evidence in {root.name}")
+        add_family(groups, root, output, rows)
+
+    for name, capture, extra in (
+        ("window-life", window.capture_prepared_window_life,
+         {"maintained_requirements": scratch / "lock/dependencies.txt"}),
+        ("discovery", discovery.capture_prepared_discovery, {}),
+        ("provider", provider.capture_prepared_provider_matrix,
+         {"winforms10_runtime": scratch / RUNTIME10}),
+        ("keyboard", keyboard.capture_prepared_keyboard, {}),
+        ("clipboard", text.capture_prepared_text_clipboard,
+         {"maintained": load(scratch / TEXT_REFERENCE),
+          "clipboard_admission": scratch / "clipboard-host-admission.json"}),
+        ("grid-dialog", grid.capture_prepared_grid_dialog, {}),
+        ("monitor", monitor.capture_prepared_monitor, {}),
+    ):
+        root = output / name
+        keep(root, capture(prepared, debugger, root, **extra))
+
+    pointer_root, raster_root = output / "pointer", output / "raster"
+    pointer_identity = pointer.capture_prepared_pointer_base(prepared, debugger, pointer_root)
+    with display_controller.live_display(prepared, output / "display") as display:
+        pointer.capture_prepared_pointer_offset(
+            prepared, debugger, pointer_root, pointer_identity, display.pair
+        )
+        raster_capture = raster.capture_prepared_raster(
+            prepared, debugger, raster_root, controlled=scratch / CONTROLLED,
+            calibration=Path(prepared.fixtures["calibration"]["dll"]), displays=display.pair
+        )
+    restored = load(display.trace)
+    pointer.capture_prepared_pointer_restored(prepared, debugger, pointer_root, pointer_identity)
+    keep(pointer_root, pointer.replay_prepared_pointer(pointer_root, pointer_identity, restored))
+    keep(raster_root, raster_capture)
+
+    case_root = output / "composed"
+    case = composed.capture_composed(prepared, debugger, case_root)
+    require(case["id"] == evidence.CASES[1] and case_root.is_dir(), "Wrong composed journey origin")
+    groups[evidence.CASES[1]] = [{**case, "evidenceRoot": case_root.relative_to(output).as_posix()}]
+    groups[evidence.CASES[0]] = [{
+        "id": evidence.CASES[0],
+        "status": "PRODUCT_WORKS",
+        "observed": "Each released UI tool and argument was observed on the installed pair",
+        "request": {"index": "profiles.json"},
+        "reference": {"inputs": "prepared-pair.json", "index": "profiles.json"},
+        "actual": {"inputs": "prepared-pair.json", "index": "profiles.json"},
+    }]
+    return groups
+
+
+def capture(boundary: dict) -> None:
+    scratch = boundary["scratch"]
+    package = staged_file(Path(os.environ["PARITY_PACKAGE"]), scratch, "candidate package")
+    debugger = staged_file(Path(os.environ["PARITY_DEBUGGER"]), scratch, "stock adapter")
+    wheel, bridge = scratch / WHEEL, scratch / "reference-bridge/FlaUIBridge.exe"
+    fixtures = {name: scratch / relative for name, relative in FIXTURES.items()}
+    for relative in (CONTROLLED, RUNTIME10, TEXT_REFERENCE, "clipboard-host-admission.json"):
+        staged_file(scratch / relative, scratch, relative)
+    output = scratch / "evidence"
+    output.mkdir()
+    with prepared_pair(boundary["sourceSha"], package, wheel, bridge, fixtures) as prepared:
+        save(output / "prepared-pair.json", prepared.record)
+        groups = capture_families(prepared, debugger, output)
+    for profile in (prepared.primary, prepared.fallback):
+        attachment_identity(profile.root, prepared.identity["members"])
+    require(sha256(package) == prepared.identity["packageSha256"], "Candidate ZIP changed")
+    member_hashes = prepared.identity["members"]
+    stamp = {
+        **boundary,
+        "packageSha256": prepared.identity["packageSha256"],
+        "hostSha256": member_hashes["NetCoreDbg.Mcp.Stateless.exe"],
+        "packageMembers": {name: member_hashes[name] for name in evidence.MEMBERS},
+    }
+    receipt = evidence.write_evidence(output, stamp, groups, owned_cleanup=True)
+    save(scratch / PENDING, receipt)
+
+
+def linked_receipt(boundary: dict, pending: dict, archive: str, package_archive: str) -> dict:
+    require(all(pending.get(key) == boundary[key] for key in (
+        "card", "platform", "sourceSha", "runId", "attempt", "jobId",
+    )), "The qualification receipt belongs to another job")
+    return evidence.link_upload(pending, archive.removeprefix("sha256:"), package_archive.removeprefix("sha256:"))
+
+
+def emit(boundary: dict) -> None:
+    result = linked_receipt(
+        boundary,
+        load(boundary["scratch"] / PENDING),
+        os.environ.get("PARITY_ARCHIVE_DIGEST", ""),
+        os.environ.get("PARITY_PACKAGE_ARCHIVE_DIGEST", ""),
+    )
+    print("NATIVE_REPLACEMENT_EVIDENCE " + json.dumps(result, separators=(",", ":")))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("stage", "capture", "receipt"))
+    args = parser.parse_args()
+    boundary = admitted_run(os.environ["GITHUB_SHA"])
+    if args.command == "stage":
+        stage(Path(__file__).resolve().parents[1], boundary)
+    elif args.command == "capture":
+        capture(boundary)
+    else:
+        emit(boundary)
+
+
+if __name__ == "__main__":
+    main()
