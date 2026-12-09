@@ -97,14 +97,7 @@ def admit(label):
     return Path(env['RUNNER_TEMP']).resolve(strict=True) / f"install-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
 
 
-def prepare(label, fixture: str | None = 'NativePauseApp', *, qualification_zip: bool = False):
-    root = admit(label)
-    root.mkdir()
-    evidence = root / 'evidence'
-    evidence.mkdir()
-    requirements = release_dependencies(root)
-    readme = subprocess.check_output(['git', 'show', f'{RELEASE}:README.md'], cwd=REPO)
-    (evidence / 'released-readme.md').write_bytes(readme)
+def prepare_native_package(label, root, *, qualification_zip: bool = False):
     windows = label == 'windows-x64'
     _, _, rid, clr = PLATFORMS[label]
     sdk = shutil.which('dotnet')
@@ -146,26 +139,39 @@ def prepare(label, fixture: str | None = 'NativePauseApp', *, qualification_zip:
             'received server DLL differs from the published one')
     require(archive_member(archive, 'NetCoreDbg.Mcp.Stateless.dll') == server_digest,
             'received server DLL is not the member carried by the candidate package')
+    receipt = {'sourceSha': os.environ['GITHUB_SHA'], 'platform': label, 'rid': rid, 'buildSdk': sdk,
+               'runnerImage': f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}",
+               'package': str(archive), 'packageSha256': sha256(archive), 'host': str(host), 'hostSha256': sha256(host),
+               'server': str(server), 'serverSha256': server_digest,
+               'runtimeLibrary': clr, 'runtimeSha256': sha256(installed / clr)}
+    if qualification_zip:
+        receipt['packageMembers'] = pair.qualification_package_members(archive, installed, label)
+    return receipt
+
+
+def prepare(label, fixture: str | None = 'NativePauseApp', *, qualification_zip: bool = False):
+    root = admit(label)
+    root.mkdir()
+    evidence = root / 'evidence'
+    evidence.mkdir()
+    requirements = release_dependencies(root)
+    readme = subprocess.check_output(['git', 'show', f'{RELEASE}:README.md'], cwd=REPO)
+    (evidence / 'released-readme.md').write_bytes(readme)
+    receipt = prepare_native_package(label, root, qualification_zip=qualification_zip)
     wheel = fetch_wheel(root)
     _, reference = install_reference(root / 'oracle', wheel, requirements)
     require(reference.is_file(), 'released console script missing')
     settings = release_settings(wheel)
     (evidence / 'released-settings.json').write_text(json.dumps(settings, indent=2), encoding='utf-8')
-    receipt = {'sourceSha': os.environ['GITHUB_SHA'], 'platform': label, 'rid': rid, 'buildSdk': sdk,
-               'runnerImage': f"{os.environ['ImageOS']}:{os.environ['ImageVersion']}",
-               'package': str(archive), 'packageSha256': sha256(archive), 'host': str(host), 'hostSha256': sha256(host),
-               'server': str(server), 'serverSha256': server_digest,
-               'wheel': str(wheel), 'wheelSha256': DIGEST, 'reference': str(reference),
-               'runtimeLibrary': clr, 'runtimeSha256': sha256(installed / clr), 'releasedReadmeSha256': hashlib.sha256(readme).hexdigest()}
+    receipt.update(wheel=str(wheel), wheelSha256=DIGEST, reference=str(reference),
+                   releasedReadmeSha256=hashlib.sha256(readme).hexdigest())
     if fixture is not None:
         sample = TESTS / 'fixtures' / fixture
         project_dir = root / 'project'
         shutil.copytree(sample, project_dir, ignore=shutil.ignore_patterns('bin', 'obj'))
         project = project_dir / f'{fixture}.csproj'
-        run(sdk, 'build', project, '-c', 'Debug', '--disable-build-servers', cwd=project_dir)
+        run(receipt['buildSdk'], 'build', project, '-c', 'Debug', '--disable-build-servers', cwd=project_dir)
         receipt['project'] = str(project)
-    if qualification_zip:
-        receipt['packageMembers'] = pair.qualification_package_members(archive, installed, label)
     (evidence / 'inputs.json').write_text(json.dumps(receipt, indent=2), encoding='utf-8')
     return root, receipt
 

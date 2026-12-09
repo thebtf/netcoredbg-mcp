@@ -9,8 +9,7 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import native_installed_pair as pair
-from .native_install_runner import PLATFORMS as INSTALL_PLATFORMS, REPO, admit, archive_member, require, save, sha256
+from .native_install_runner import REPO, admit, prepare_native_package, require, save, sha256
 from .native_lifecycle_driver import build_fixture
 from .native_lifecycle_launch import Inputs, observe
 from .native_posix_reference_attach import ATTACHED, stock
@@ -32,13 +31,11 @@ def main() -> int:
               "runId": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
               "productStatus": "NOT_QUALIFIED", "verdict": "setup-or-inconclusive"}
     try:
-        package = pair.build(platform, REPO, root)
-        host = pair.unpack(package, root / "installed", pair.HOSTS[platform])
-        runtime = INSTALL_PLATFORMS[platform][3]
-        members = {name: archive_member(package, name) for name in (host.name, host.name + ".dll", runtime)}
-        require(os.access(host, os.X_OK) and all(sha256(host.parent / name) == digest for name, digest in members.items()),
-                "The installed host, server or runtime differs from the native package")
-        record.update(packageSha256=sha256(package), installedMembers=members)
+        installed = prepare_native_package(platform, root)
+        save(output / "inputs.json", installed)
+        host = Path(installed["host"])
+        record.update(packageSha256=installed["packageSha256"], hostSha256=installed["hostSha256"],
+                      serverSha256=installed["serverSha256"], runtimeSha256=installed["runtimeSha256"])
         with TemporaryDirectory(prefix="ncd-", dir="/private/tmp") as scratch:
             work = Path(scratch).resolve(strict=True)
             debugger = stock(platform, work, output, record)
