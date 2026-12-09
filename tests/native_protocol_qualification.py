@@ -159,6 +159,32 @@ class ReleasedWheel:
     def entry_digest(self):
         return pair.sha256(self.executable)
 
+    def package_files(self, platform):
+        venv = self.executable.parent.parent
+        if platform == "windows-x64":
+            site = venv / "Lib/site-packages"
+        else:
+            sites = list((venv / "lib").glob("python*/site-packages"))
+            require(len(sites) == 1, "The installed reference package location is ambiguous")
+            site = sites[0]
+        require(site.is_dir() and site.resolve(strict=True) == site, "The installed reference package is missing or linked")
+        files = {}
+        with ZipFile(self.wheel) as archive:
+            for member in archive.infolist():
+                if member.is_dir() or not member.filename.startswith("netcoredbg_mcp/"):
+                    continue
+                relative = PurePosixPath(member.filename)
+                require(".." not in relative.parts and member.filename not in files, "Invalid reference package member")
+                installed = site.joinpath(*relative.parts)
+                with archive.open(member) as source:
+                    expected = pair.stream_sha256(source)
+                require(installed.is_file() and installed.resolve(strict=True) == installed
+                        and pair.sha256(installed) == expected,
+                        f"The installed reference package changed: {member.filename}")
+                files[member.filename] = expected
+        require(bool(files), "The pinned wheel has no reference package files")
+        return files
+
 
 def profile_catalog():
     catalog = load(CATALOG)["catalog"]
@@ -297,7 +323,7 @@ def begin_qualification(directory, candidate, reference, *, expected_source, own
     pair.save(directory / "origin.json", qualification_origin(candidate, reference))
     retain_original(directory, "raw/admission.json", candidate, reference, admission)
     retain_original(directory, "raw/reference-install.json", candidate, reference,
-                    {"entrySha256": reference.entry_digest()})
+                    {"entrySha256": reference.entry_digest(), "packageFiles": reference.package_files(job.platform)})
 
 
 def retain_original(directory, name, candidate, reference, capture):
@@ -577,6 +603,10 @@ def replay_pagination(reference, candidate, prompt_reference, prompt_candidate):
             evidence[side][dialect] = {"replies": [reply for _, reply in exchanges], "close": record["afterClose"]}
             if guidance:
                 evidence[side][dialect]["guidance"] = guidance
+    for symptom in negotiation.INVESTIGATE_VARIANTS:
+        require(evidence["reference"]["legacy"]["guidance"][symptom]["description"]
+                == evidence["candidate"]["legacy"]["guidance"][symptom]["description"],
+                f"Paired {symptom} guidance description differs")
     for side, records in (("reference", prompt_reference), ("candidate", prompt_candidate)):
         require(records.keys() == set(runner.PROMPT_PAGINATION_CONNECTIONS[side]), f"Wrong {side} prompt connections")
         for dialect, record in records.items():
@@ -721,8 +751,11 @@ def prepare_receipt(output, candidate, reference, observers, *, store):
             "The reference and candidate must use different installs")
     originals = Originals(output, candidate, reference)
     reference_install = originals.read("raw/reference-install.json")
-    require(reference_install == {"entrySha256": reference.entry_digest()},
+    require(reference_install.get("entrySha256") == reference.entry_digest(),
             "The installed reference entry changed after capture")
+    package_files = reference.package_files(candidate.job.platform)
+    require(reference_install.get("packageFiles") == package_files,
+            "The installed reference package changed after capture")
     render_paths = ("raw/reference.json", "raw/candidate.json")
     expected_entries = {side: originals.origin[f"{side}Entry"] for side in ("reference", "candidate")}
     left, right = (originals.read(name) for name in render_paths)

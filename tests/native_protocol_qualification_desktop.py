@@ -220,9 +220,9 @@ def platform_refusal(connection):
         require(len(set(names)) == len(names) and not set(names) & tools.keys(), "Ambiguous UI inventory")
         tools.update({entry["name"]: row["request"]["id"] for entry in result})
         if index + 1 == len(pages):
-            require(not cursor, "Incomplete Linux UI inventory")
+            require(cursor is None, "Incomplete Linux UI inventory")
         else:
-            require(bool(cursor) and pages[index + 1]["request"]["params"]["cursor"] == cursor,
+            require(isinstance(cursor, str) and pages[index + 1]["request"]["params"].get("cursor") == cursor,
                     "Wrong Linux UI inventory continuation")
     start, *actions, stop = (row for row in rows if row["request"]["method"] == "tools/call")
     state = {"name": "get_debug_state", "arguments": {}}

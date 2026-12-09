@@ -45,7 +45,7 @@ def observe(platform, release):
                     f"The descendant created after EOF escaped the observer: {live}")
         finally:
             release.touch()
-        _, drained = asyncio.run(wait_for_family(platform, family))
+        drained = asyncio.run(wait_for_family(platform, family, family()))
         require(family_empty(platform, drained), f"The controlled family did not drain: {drained}")
         print(json.dumps({"lateChild": live, "drained": drained}))
 

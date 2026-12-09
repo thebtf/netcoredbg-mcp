@@ -103,6 +103,7 @@ def legacy_roots(record, side):
         reply_to(reply, call)
         body = active.payload(reply)
         if expected:
+            active.refusal(body, "Recovered roots lookup", reply)
             data = body.get("data") or {}
             require(target_path(data.get("project_root", "")) == expected
                     and [line["text"] for line in data.get("lines", [])] == ["public class FirstOwnedRoot {}"],
@@ -333,6 +334,8 @@ def breakpoints(reference, candidate, live_reference, live_candidate):
         for label, (method, params) in quiet_expected.items():
             if method == "tools/call":
                 tool(qcalls[label], params["name"], params["arguments"])
+            elif label == "barrier":
+                command(qcalls[label], method, params)
             else:
                 matches(qcalls[label]["request"], method, params)
         order(qframes, [qcalls[label] for label in quiet_expected])

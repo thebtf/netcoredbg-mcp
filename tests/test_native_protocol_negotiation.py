@@ -311,8 +311,8 @@ def test_workstation_cannot_start_negotiation(monkeypatch, tmp_path):
     assert not target.exists()
 
 
-@pytest.mark.parametrize("samples", [(1,), (2, 1), (2,)])
-def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypatch, tmp_path, samples):
+@pytest.mark.parametrize(("samples", "deadline"), [((1,), False), ((2, 1), False), ((2, 1), True), ((2,), True), ((2, None), False)])
+def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypatch, tmp_path, samples, deadline):
     from tests import native_expression_family as family
 
     work = tmp_path.resolve()
@@ -321,7 +321,7 @@ def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypat
     peer.touch()
     monkeypatch.setattr(negotiation, "hosted_work", lambda: ("windows-x64", work))
     monkeypatch.setattr(negotiation.psutil, "Process", lambda pid: SimpleNamespace(create_time=lambda: 123.0))
-    ticks = iter((0.0, 0.0, 0.1, 5.1))
+    ticks = iter((0.0, 0.0, 5.0 if deadline else 0.1, 5.1))
     monkeypatch.setattr(family, "monotonic", lambda: next(ticks), raising=False)
     reaped = set()
     opened = []
@@ -354,8 +354,10 @@ def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypat
 
     def observe():
         assert opened[-1] in reaped
-        return {"kind": "private-self-job", "observerPid": 24, "activeProcesses": next(current, samples[-1]),
-                "totalProcesses": 5}
+        active = next(current, samples[-1])
+        if active is None:
+            raise OSError("kernel accounting interrupted")
+        return {"kind": "private-self-job", "observerPid": 24, "activeProcesses": active, "totalProcesses": 5}
 
     records = asyncio.run(capture(peer, [], work / "reference-negotiation", {}, observe_family=observe))
     modern = records["modern"]
@@ -365,8 +367,11 @@ def test_installed_negotiation_requires_a_drained_job_between_dialects(monkeypat
         assert modern["processFamilyBeforeDrain"]["activeProcesses"] == 2
     else:
         assert "processFamilyBeforeDrain" not in modern
-    if samples[-1] == 2:
+    if samples[-1] != 1:
         assert list(records) == ["modern"] and opened == [40]
+        if samples[-1] is None:
+            assert "kernel accounting interrupted" in modern["ownershipError"]
+            assert "processFamily" not in modern
         with pytest.raises(ValueError, match="original owned lifetime drained"):
             negotiation.require_owned_lifetime(modern, "reference", "windows-x64")
     else:

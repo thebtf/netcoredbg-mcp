@@ -28,7 +28,7 @@ def staged(tmp_path):
             path.write_bytes(name.encode())
             archive.write(path, name)
     candidate = qualification.CandidateInstall.observe(job, bundle, host)
-    reference = qualification.ReleasedWheel(tmp_path / "reference.whl", tmp_path / "reference" / "mcp")
+    reference = qualification.ReleasedWheel(tmp_path / "reference.whl", tmp_path / "reference/env/Scripts/netcoredbg-mcp.exe")
     output = tmp_path / "evidence"
     return candidate, reference, output
 
@@ -40,8 +40,10 @@ def test_formal_drag_launch_admits_a_separate_pointer_witness(tmp_path, monkeypa
     from . import native_protocol_qualification_desktop as desktop
     from . import native_window_discovery_runner as discovery
 
-    class DecoyLaunchObserved(Exception):
+    class DecoyLaunchObservedError(Exception):
         pass
+
+    decoy_started = False
 
     checkout = tmp_path / "source"
     work = tmp_path / "work"
@@ -58,14 +60,17 @@ def test_formal_drag_launch_admits_a_separate_pointer_witness(tmp_path, monkeypa
 
     @asynccontextmanager
     async def managed(command, workspace, env, *_args, **_kwargs):
+        nonlocal decoy_started
         if command[0] == candidate.executable:
-            raise DecoyLaunchObserved
+            assert decoy_started, "candidate launched without the independent pointer witness"
+            raise DecoyLaunchObservedError
         assert workspace == work / "ui" / desktop.DRAG
         assert command[0].name == "ProviderAttachFixture.exe"
         assert env["NATIVE_DISCOVERY_ROLE"] == "decoy"
         assert env["NATIVE_DISCOVERY_ORACLE_DIR"] == str(workspace / "decoy")
         assert env["NATIVE_DISCOVERY_PROMPT_DRAG"] == "1"
         assert env.get("NATIVE_DISCOVERY_PHYSICAL_CLICK_WITNESS") == "1"
+        decoy_started = True
         yield None, None
 
     monkeypatch.delenv("PARITY_POINTER_CASE", raising=False)
@@ -84,7 +89,7 @@ def test_formal_drag_launch_admits_a_separate_pointer_witness(tmp_path, monkeypa
     monkeypatch.setattr(desktop.literal_open, "capture_open", capture_open)
     monkeypatch.setattr(desktop, "window_wire", lambda *_args: {})
     monkeypatch.setattr(desktop, "load", lambda _path: {})
-    with pytest.raises(DecoyLaunchObserved):
+    with pytest.raises(DecoyLaunchObservedError):
         desktop.capture(checkout, work, output, candidate, None, tmp_path / "adapter", lambda *_args: None)
 
 
@@ -120,23 +125,36 @@ def test_receipt_binds_files_outside_the_public_package_subset(staged, extra):
         candidate.verify()
 
 
-def test_receipt_rejects_reference_entry_changed_after_capture(staged, monkeypatch):
-    candidate, reference, output = staged
+def pinned_reference(reference, monkeypatch, launcher=b"original entry"):
+    member = "netcoredbg_mcp/__init__.py"
+    installed = reference.executable.parent.parent / "Lib/site-packages" / member
+    installed.parent.mkdir(parents=True)
+    installed.write_bytes(b"pinned package bytes")
+    with ZipFile(reference.wheel, "x") as archive:
+        archive.write(installed, member)
+    reference.executable.parent.mkdir(parents=True)
+    reference.executable.write_bytes(launcher)
     monkeypatch.setattr(qualification, "WHEEL", reference.wheel.name)
-    reference.wheel.write_bytes(b"pinned wheel")
-    monkeypatch.setattr(qualification, "DIGEST", hashlib.sha256(b"pinned wheel").hexdigest())
-    reference.executable.parent.mkdir()
-    reference.executable.write_bytes(b"original entry")
+    monkeypatch.setattr(qualification, "DIGEST", qualification.pair.sha256(reference.wheel))
+    return installed, {"entrySha256": hashlib.sha256(launcher).hexdigest(),
+                       "packageFiles": {member: qualification.pair.sha256(installed)}}
+
+
+@pytest.mark.parametrize("changed", ("entry", "package"))
+def test_receipt_rejects_reference_install_changed_after_capture(staged, monkeypatch, changed):
+    candidate, reference, output = staged
+    installed, evidence = pinned_reference(reference, monkeypatch)
     save(output / "origin.json", qualification.qualification_origin(candidate, reference))
     qualification.retain_original(output, "raw/reference-install.json", candidate, reference,
-                                  {"entrySha256": hashlib.sha256(b"original entry").hexdigest()})
-    reference.executable.write_bytes(b"substituted entry")
+                                  evidence)
+    path = reference.executable if changed == "entry" else installed
+    path.write_bytes(b"substituted installed bytes")
     fixed = qualification.console_observers()
     _, profiles = qualification.profile_catalog()
     observers = dict.fromkeys(
         qualification.runtime_requirements(candidate.job.platform, profiles) - fixed.keys(),
     )
-    with pytest.raises(ValueError, match="reference entry changed"):
+    with pytest.raises(ValueError, match=f"reference {changed} changed"):
         qualification.prepare_receipt(output, candidate, reference, observers, store=False)
 
 
@@ -264,7 +282,7 @@ def roots_connection(*, released, startup_cwd="/owned"):
             "afterClose": {"exitCode": int(released), "bytes": 0, "text": "", "truncated": False, "stdoutEof": True}}
 
 
-@pytest.mark.parametrize("defect", (None, "already-answered", "wrong-callback", "forced", "unobserved-eof"))
+@pytest.mark.parametrize("defect", (None, "already-answered", "wrong-callback", "forced", "unobserved-eof", "recovery-refused"))
 def test_roots_eof_requires_the_original_pending_lookup_and_natural_exit(defect):
     released = roots_connection(released=True)
     candidate = roots_connection(released=False)
@@ -276,8 +294,14 @@ def test_roots_eof_requires_the_original_pending_lookup_and_natural_exit(defect)
         candidate["forced"] = True
     if defect == "unobserved-eof":
         candidate["afterClose"]["stdoutEof"] = False
+    if defect == "recovery-refused":
+        for row in candidate["frames"]:
+            msg = json.loads(row["text"])
+            if row["direction"] == "received" and msg.get("id") == 3:
+                msg["result"]["isError"] = True
+                row["text"] = json.dumps(msg) + "\n"
     if defect is not None:
-        with pytest.raises(ValueError, match="pending roots|reused roots|did not exit naturally"):
+        with pytest.raises(ValueError, match="pending roots|reused roots|did not exit naturally|Recovered roots lookup was refused"):
             qualification.replay.roots_eof({"legacy": released}, {"legacy": candidate})
         return
     request, baseline, actual = qualification.replay.roots_eof({"legacy": released}, {"legacy": candidate})
@@ -561,7 +585,8 @@ def test_linux_refusal_is_not_a_windows_effect(tool, reply, refused, ownership_d
         assert dispositions["ui_hold_modifiers"] == {"outcome": "not-advertised"}
 
 
-@pytest.mark.parametrize("defect", (None, "opening-error", "closing-error", "debuggeePid", "processId", "changed"))
+@pytest.mark.parametrize("defect", (None, "opening-error", "closing-error", "debuggeePid", "processId", "changed",
+                                    "empty-cursor", "incomplete-empty-cursor"))
 def test_linux_refusal_replays_two_successful_target_free_states(defect):
     from .native_protocol_qualification_desktop import platform_refusal
 
@@ -590,7 +615,20 @@ def test_linux_refusal_replays_two_successful_target_free_states(defect):
     ], "forced": False, "peerPid": 19, "peerBirth": 400.0,
         "processFamily": {"kind": "child-subreaper", "observerPid": 18, "waitStatus": "ECHILD"},
         "afterClose": {"bytes": 0, "exitCode": 0, "stdoutEof": True}}
-    if defect:
+    if defect in ("empty-cursor", "incomplete-empty-cursor"):
+        record["frames"][4] = frame("received", id=2, result={"tools": [], "nextCursor": ""})
+        if defect == "empty-cursor":
+            for row in record["frames"][5:]:
+                msg = json.loads(row["text"])
+                msg["id"] += 1
+                row["text"] = json.dumps(msg) + "\n"
+            record["frames"][5:5] = [frame("sent", id=3, method="tools/list", params={"cursor": ""}),
+                                      frame("received", id=3, result={"tools": []})]
+        else:
+            with pytest.raises(ValueError, match="Incomplete Linux UI inventory"):
+                platform_refusal(record)
+            return
+    if defect and defect != "empty-cursor":
         with pytest.raises(ValueError, match="UI platform checks"):
             platform_refusal(record)
     else:
@@ -760,16 +798,11 @@ def test_receipt_budgets_total_referenced_trace_bytes_before_writing(
     staged, monkeypatch, over_budget,
 ):
     candidate, reference, output = staged
-    payload = b"pinned wheel and entry fixture"
-    digest = hashlib.sha256(payload).hexdigest()
-    monkeypatch.setattr(qualification, "WHEEL", reference.wheel.name)
-    monkeypatch.setattr(qualification, "DIGEST", digest)
-    reference.wheel.write_bytes(payload)
-    reference.executable.parent.mkdir()
-    reference.executable.write_bytes(payload)
+    _, reference_identity = pinned_reference(reference, monkeypatch)
+    digest = qualification.pair.sha256(reference.wheel)
     save(output / "origin.json", qualification.qualification_origin(candidate, reference))
     rendered, _ = capture_now()
-    raw = {"reference-install": {"entrySha256": digest}, "reference": {"capture": rendered},
+    raw = {"reference-install": reference_identity, "reference": {"capture": rendered},
            "candidate": {"capture": rendered},
            "admission": {**candidate.header,
                          "ownedChildren": qualification.console_child_count() + 1},

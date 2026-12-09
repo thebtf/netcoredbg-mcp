@@ -188,7 +188,7 @@ def test_a_stable_native_page_is_not_judged_against_the_wheels_tool_set():
     assert observed["catalog"]["tools/list"]["samePage"] is True
 
 
-@pytest.mark.parametrize("defect", (None, "reference-refusal", "candidate-refusal", "undocumented-edit"))
+@pytest.mark.parametrize("defect", (None, "reference-refusal", "candidate-refusal", "undocumented-edit", "wrong-description"))
 def test_formal_pagination_requires_both_guidance_replies_and_retains_their_wire(defect):
     from tests.native_protocol_qualification import replay_pagination
 
@@ -200,6 +200,8 @@ def test_formal_pagination_requires_both_guidance_replies_and_retains_their_wire
     if defect == "undocumented-edit":
         change(right, -7, lambda msg: msg["result"]["messages"][0]["content"].update(
             text=msg["result"]["messages"][0]["content"]["text"].replace("selected frame", "first frame")))
+    if defect == "wrong-description":
+        change(right, -5, lambda msg: msg["result"].update(description="A different debugging plan"))
     args = ({"legacy": left}, {"legacy": right, "modern": modern},
             {"legacy": recording(False)}, {"legacy": recording(False), "modern": recording(True)})
     if defect:

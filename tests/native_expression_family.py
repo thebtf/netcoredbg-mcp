@@ -24,21 +24,16 @@ def family_empty(platform: str, row: dict) -> bool:
     return platform == 'linux-x64' and row.get('kind') == 'child-subreaper' and row.get('waitStatus') == 'ECHILD'
 
 
-async def wait_for_family(platform: str, observe: Callable[[], dict]) -> tuple[dict, dict]:
-    """Retain the initial and terminal kernel samples after the original peer was reaped."""
-    first = last = observe()
-    if family_empty(platform, first):
-        return first, last
+async def wait_for_family(platform: str, observe: Callable[[], dict], initial: dict) -> dict:
+    """Read the final kernel sample after a bounded passive wait."""
+    if family_empty(platform, initial):
+        return initial
     deadline = monotonic() + 5
-    while not family_empty(platform, last):
-        delay = deadline - monotonic()
-        if delay <= 0:
-            break
-        await asyncio.sleep(min(delay, 0.025))
-        if monotonic() >= deadline:
-            break
+    while True:
+        await asyncio.sleep(max(0, min(deadline - monotonic(), 0.025)))
         last = observe()
-    return first, last
+        if family_empty(platform, last) or monotonic() >= deadline:
+            return last
 
 
 @contextmanager

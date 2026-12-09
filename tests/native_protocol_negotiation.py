@@ -505,6 +505,7 @@ def catalog_guidance_summary(record, *, modern, candidate):
                 body = investigation_body(reply, symptom, candidate)
                 bodies[symptom] = body
                 row["bodySha256"] = text_digest(body)
+                row["description"] = reply["result"].get("description")
             except ValueError as error:
                 row["error"] = str(error)
         observation["guidance"] = guidance
@@ -623,10 +624,10 @@ async def capture(peer, arguments, workspace, env, *, observe_family, profile=NE
                 else:
                     # The peer was reaped. A separate kernel witness can still find an EOF-time orphan.
                     try:
-                        initial, terminal = await wait_for_family(platform, observe_family)
+                        initial = observe_family()
                         if not family_empty(platform, initial):
                             result["processFamilyBeforeDrain"] = initial
-                        result["processFamily"] = terminal
+                        result["processFamily"] = await wait_for_family(platform, observe_family, initial)
                     except OSError as exc:
                         result["ownershipError"] = f"{type(exc).__name__}: {exc}"
                 result["forced"] = forced

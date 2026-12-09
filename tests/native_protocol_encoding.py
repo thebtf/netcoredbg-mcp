@@ -265,6 +265,11 @@ def compare(peers):
             for got in (left, right, current):
                 lines = got['decoded'].get('data', {}).get('lines') if isinstance(got.get('decoded'), dict) else None
                 require(lines and lines[0]['text'] == 'public class ContentMarker {}', 'typed success did not read the marker')
+        if label == 'missing-file':
+            for got in (left, right, current):
+                require(got['channel'] == 'tool-result' and isinstance(got.get('decoded'), dict)
+                        and got['decoded'].get('error') == 'Source file not found: Absent.cs',
+                        'missing-file: owned absent source did not produce its expected tool refusal')
         missing = REQUIRED_FIELDS.get(label)
         if missing:
             for got in (left, right):
