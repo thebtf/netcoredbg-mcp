@@ -11,8 +11,7 @@ from . import native_protocol_prompt_exception as exception
 from . import native_protocol_prompt_examples as examples
 from . import native_protocol_qualification as qualification
 from .native_protocol_prompt_examples import ordered_exchanges
-from .native_protocol_replay import target_path
-from .native_replacement_verify import require
+from .native_replacement_verify import require, target_path
 
 DEBUG = "promptExamples"
 EXCEPTION = "promptException"

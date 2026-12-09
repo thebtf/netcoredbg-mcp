@@ -23,7 +23,7 @@ from . import native_protocol_replay as replay
 from .native_lifecycle_launch import payload, refusal_of
 from .native_provider_evidence import original_tool_pairs
 from .installed_python_reference import DIGEST, RELEASE, TESTS, WHEEL
-from .native_replacement_verify import encoded, load, require
+from .native_replacement_verify import encoded, load, require, target_path
 
 CARD = runner.CARD
 CATALOG = TESTS / "fixtures/installed_python_0.23.17/catalog.json"
@@ -217,7 +217,7 @@ class Originals:
         return row["capture"]
 
     def check_negotiation(self, record, side, profile, dialect):
-        work = replay.target_path(self.origin["candidateEntry"]).parents[1]
+        work = target_path(self.origin["candidateEntry"]).parents[1]
         command = [self.origin[f"{side}Entry"]]
         if side == "candidate":
             command.append("--legacy-compat")
@@ -249,7 +249,7 @@ class Originals:
                     prefix = ["--legacy-compat"] if side == "candidate" else []
                     tail = command[1 + len(prefix):]
                     require(command[1:1 + len(prefix)] == prefix and (not tail or (
-                        len(tail) == 2 and tail[0] == "--project" and replay.target_path(tail[1]).is_absolute())),
+                        len(tail) == 2 and tail[0] == "--project" and target_path(tail[1]).is_absolute())),
                         f"{side} used a different installed MCP entry mode")
                     if dialects:
                         negotiation.require_owned_lifetime(record, f"{side} negotiation", self.origin["platform"])

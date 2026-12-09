@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import re
 import subprocess
 import zipfile
+from pathlib import PurePosixPath, PureWindowsPath
 
 from .installed_python_reference import DIGEST, RELEASE, TESTS, release_counts
 from .installed_reference_compare import differences, verify_negative_controls
@@ -29,6 +31,10 @@ RAW_FILES = ("reference", "candidate", "released-catalog", "released-observation
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def target_path(value):
+    return (PureWindowsPath if ntpath.splitdrive(value)[0] else PurePosixPath)(value)
 
 
 def encoded(obj):

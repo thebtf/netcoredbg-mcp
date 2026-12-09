@@ -10,6 +10,7 @@ import pytest
 
 from . import native_protocol_qualification as qualification
 from .native_installed_pair import save
+from .native_replacement_verify import target_path
 from .test_native_protocol_content import NOTICE, capture_now
 
 
@@ -238,7 +239,7 @@ def test_paired_render_extracts_original_default_and_omitted_arguments(staged):
 
 
 def roots_connection(*, released, startup_cwd="/owned"):
-    root = qualification.replay.target_path(startup_cwd) / "First"
+    root = target_path(startup_cwd) / "First"
     init = qualification.negotiation.LEGACY_ROOTS_INIT
     lookup = qualification.negotiation.fallback_lookup("Marker.cs")
     frames = [frame("sent", id=1, method="initialize", params=init),

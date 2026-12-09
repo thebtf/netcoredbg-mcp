@@ -16,9 +16,8 @@ from . import native_protocol_prompt_open as literal_open
 from . import native_protocol_qualification as qualification
 from .native_lifecycle_launch import payload, refusal_of
 from .native_protocol_prompt_examples import ordered_exchanges
-from .native_protocol_replay import target_path
 from .native_provider_evidence import original_tool_pairs
-from .native_replacement_verify import load, require
+from .native_replacement_verify import load, require, target_path
 from .native_window_discovery_consumer import Call
 from .native_window_read_pair import drained
 

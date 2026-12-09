@@ -511,7 +511,7 @@ def test_literal_query_requires_the_same_sql_and_retains_a_stock_refusal():
 @pytest.mark.parametrize("path", ("/hosted/fixture/Program.cs", r"D:\hosted\fixture\Program.cs"))
 def test_archived_exception_stack_must_name_its_original_source(path):
     from .native_inspection_runner import top_fixture_frame
-    from .native_protocol_replay import target_path
+    from .native_replacement_verify import target_path
 
     frame = {"source": {"path": path}, "line": 76, "name": "NativeInspectApp.Program.Throw()"}
     reply = {"state": "stopped", "data": {"frames": [frame]}}

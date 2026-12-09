@@ -2,8 +2,7 @@
 
 import hashlib
 import json
-import ntpath
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import PurePosixPath
 
 from . import native_protocol_active as active
 from . import native_protocol_execution as execution
@@ -13,11 +12,7 @@ from . import native_protocol_negotiation as negotiation
 from . import native_protocol_prompt_console as console
 from . import native_protocol_subscriptions as subscriptions
 from .native_inspection_oracle import read_journal
-from .native_replacement_verify import encoded, require
-
-
-def target_path(value):
-    return (PureWindowsPath if ntpath.splitdrive(value)[0] else PurePosixPath)(value)
+from .native_replacement_verify import encoded, require, target_path
 
 
 def messages(frames):

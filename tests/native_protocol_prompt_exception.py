@@ -16,7 +16,7 @@ from .native_inspection_oracle import (PHASES, frame_coordinates, marker_lines, 
                                        matches_source_window, read_journal, require_exception_info, require_exception_profile)
 from .native_inspection_runner import FIXTURE, data, top_fixture_frame
 from .native_protocol_content import NOTICE, encoded
-from .native_protocol_replay import target_path
+from .native_replacement_verify import target_path
 
 JOURNEY = "prompt-exception-console"
 PROMPT = {"name": "debug-exception"}
