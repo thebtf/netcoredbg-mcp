@@ -1,7 +1,11 @@
+import asyncio
 import json
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
+from . import native_held_modifier_consumer as consumer
 from .native_held_modifier_consumer import check_decoy, replay
 from .native_window_discovery_consumer import MARKER_ID, MARKERS, ROOT_ID, TITLES, ObservationError
 
@@ -52,6 +56,56 @@ def decoy(label, request, seq):
                     'dropped': 0, 'lastSequence': 0, 'packets': []},
         'keyboard': {'hwnd': '54321', 'packets': []},
     }}
+
+
+def test_terminal_hold_records_fresh_ctrl_sample_before_exit(monkeypatch, tmp_path):
+    fixture = tmp_path / 'fixture'
+    fixture.mkdir()
+    observation_path = fixture / 'observation.json'
+    observation_path.write_text(json.dumps(receiver(0, [], (), ())), encoding='utf-8')
+    tool_results = {
+        'start_debug': {'success': True},
+        'get_debug_state': {'debuggeePid': PID},
+        'ui_find_element': {'found': True, 'automationId': 'HeldModifierList', 'controlType': 'List'},
+        consumer.HOLD: {'held': True, 'modifiers': ['ctrl']},
+    }
+
+    class Wire:
+        next_id = 3
+        held = False
+
+        async def begin(self, method, payload):
+            self.response_data = tool_results[payload['name']]
+            self.held |= payload['name'] == consumer.HOLD
+            request_id = self.next_id
+            self.next_id += 1
+            return request_id
+
+        async def response(self, request_id):
+            return {'id': request_id, 'result': {'structuredContent': {'data': self.response_data}}}
+
+    wire = Wire()
+
+    class SamplingOracle(consumer.SelectionOracle):
+        def send(self, action):
+            assert action == consumer.SAMPLE and wire.held
+            observation_path.write_text(json.dumps(receiver(1, [], (True,), ())), encoding='utf-8')
+            return 1
+
+        async def settled(self, action, **_options):
+            raise KeyError(action)
+
+    monkeypatch.setattr(consumer, 'hosted', lambda _scope: None)
+    monkeypatch.setattr(consumer, 'SelectionOracle', SamplingOracle)
+    monkeypatch.setattr(consumer, 'DesktopWitness', lambda: nullcontext(
+        SimpleNamespace(foreground=lambda: int(HWND), owner=lambda _hwnd: PID)))
+    monkeypatch.setattr(consumer, 'pressed', lambda _desktop: list(consumer.CTRL) if wire.held else [])
+
+    asyncio.run(consumer.terminal_hold(wire, tmp_path / 'program.dll', fixture, tmp_path / 'decoy', 'wpf', 'candidate'))
+
+    _, held = map(json.loads, (fixture / 'witnesses.jsonl').read_text(encoding='utf-8').splitlines())
+    assert (held['label'], held['nextRequest'], held['observation']['seq']) == ('held-before-exit', 7, 1)
+    assert consumer.transitions(held['observation']['keyboard']['packets'], HWND) == [(0x11, 0x1D, False, True)]
 
 
 def test_natural_decoy_activation_is_not_input_but_a_key_is_still_refused():
