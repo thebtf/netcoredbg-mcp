@@ -48,7 +48,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, BinaryIO, TypeVar
 
 import psutil
 
@@ -1098,7 +1098,8 @@ def child_environment(
 
 
 async def spawn(
-    entry: Path, arguments: list[str], project: Path, env: dict[str, str]
+    entry: Path, arguments: list[str], project: Path, env: dict[str, str], *,
+    stderr: int | BinaryIO = asyncio.subprocess.PIPE,
 ) -> asyncio.subprocess.Process:
     options: dict[str, Any] = {}
     if os.name == "nt":
@@ -1112,14 +1113,13 @@ async def spawn(
         env=env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=stderr,
         limit=4 * 1024 * 1024,
         **options,
     )
 
 
 async def recover(process: asyncio.subprocess.Process) -> str:
-    """Read whatever the peer wrote to stderr without blocking its shutdown."""
     if process.stderr is None:
         return ""
     try:
@@ -1127,6 +1127,13 @@ async def recover(process: asyncio.subprocess.Process) -> str:
     except (asyncio.TimeoutError, ValueError):
         return ""
     return chunk.decode("utf-8", "replace")[-4000:]
+
+
+def read_diagnostics(log: Path) -> str:
+    with log.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - 16_000))
+        return stream.read(16_000).decode("utf-8", "replace")[-4000:]
 
 
 async def await_facts(
@@ -3443,7 +3450,6 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
     )
     if inputs.peer == "native" and inputs.platform == "windows-x64" and inputs.journey == "owner-tools":
         env["LOG_LEVEL"] = "DEBUG"
-        env["LOG_FILE"] = str(inputs.output / "native-trace-debug.log")
     shim = None
     if inputs.shim_inputs is not None:
         stock, alternate = inputs.shim_inputs
@@ -3459,7 +3465,9 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         startup_failure.prepare(inputs, env)
     frames: list[dict[str, Any]] = []
     peer_arguments = inputs.arguments + ["--project", str(project)]
-    process = await spawn(inputs.entry, peer_arguments, project, env)
+    diagnostic_log = inputs.output / "peer.stderr"
+    with diagnostic_log.open("xb") as stderr:
+        process = await spawn(inputs.entry, peer_arguments, project, env, stderr=stderr)
     owned = Owned.anchor_at(process.pid, inputs.entry,
                             shim.debugger if shim is not None else inputs.debugger, program)
     mux = inputs.journey == "mux" or (inputs.journey == "attach" and inputs.peer == "native" and
@@ -3503,7 +3511,7 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
         except (Exception, asyncio.CancelledError) as error:
             record_teardown("peer EOF", error)
         try:
-            diagnostics = await recover(process)
+            diagnostics = read_diagnostics(diagnostic_log)
         except (Exception, asyncio.CancelledError) as error:
             record_teardown("peer stderr", error)
         try:
@@ -3536,8 +3544,6 @@ async def observe(inputs: Inputs) -> dict[str, Any]:
             except Exception as error:
                 record_teardown("verify teardown", error)
         write_evidence(inputs.output, "frames.json", frames)
-        if diagnostics:
-            (inputs.output / "peer.stderr").write_text(diagnostics, encoding="utf-8")
         write_evidence(
             inputs.output,
             "cleanup.json",
